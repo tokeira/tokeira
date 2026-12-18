@@ -298,18 +298,26 @@ respectively (`proto/upstream/temporal/api/workflowservice/v1/request_response.p
 The started event carries that string and the first workflow task's backoff
 (`proto/upstream/temporal/api/history/v1/message.proto:71-74`).
 An empty string requests no cron. Both calls validate a nonempty expression
-before starting the workflow. The first delay is measured from the start
-instant and rounded up to whole seconds (`service/frontend/workflow_handler.go:562-570,
-633, 2345`, `service/history/api/signalwithstartworkflow/convert.go:17-43`,
+before starting the workflow. History computes the delay again at the start
+instant and rounds it up to whole seconds. If no next time is reachable then,
+the first task is ready immediately. For example, validation can see a leap
+day that has passed by the time history starts the run
+(`service/frontend/workflow_handler.go:633, 2345`,
+`service/history/api/signalwithstartworkflow/convert.go:17-43`,
 `common/util.go:576`, `common/backoff/cron.go:14-72 @ v1.32.0`).
 
 `crates/tokeira-runtime/src/schedule/workflow_cron.rs` evaluates workflow cron
-separately from the schedule service's calendars. It follows robfig/cron
-v3.0.1 (`go.mod:48 @ v1.32.0`). Standard expressions have minute, hour, day
+separately from the schedule service's calendars. Temporal uses
+`ParseStandard` and `Next` from robfig/cron v3.0.1
+(`go.mod:48`, `common/backoff/cron.go:19-23, 38-54 @ v1.32.0`).
+Standard expressions have minute, hour, day
 of month, month and weekday fields. Seconds are zero. The two day fields
 form a union unless either contains `*` or `?` with step one, in which case
 both must match. For example, `0 0 13 * FRI` includes Friday the second.
-Names are specific to their field. `CRON_TZ=` and `TZ=` select a zone before
+Names are specific to their field. Each character maps to its simple
+Unicode lowercase form, so `FRİ` means Friday (robfig/cron v3.0.1
+`parser.go:321-327`, Go 1.26.8 `src/strings/strings.go:727-763`,
+`src/unicode/tables.go:8635`). `CRON_TZ=` and `TZ=` select a zone before
 the parser reads fields or a descriptor. Without a zone, and for `Local`,
 the caller's UTC clock applies. The edge maps a missing space after a zone
 prefix to the internal error that the frontend catches. Other syntax errors
@@ -323,21 +331,39 @@ string length, with five fixed masks and at most 60 bits to set per range.
 least one second. Arithmetic on whole seconds preserves the execution
 time's phase in constant time even after many missed intervals
 (`constantdelay.go:14-26`, Go 1.26.8 `src/time/format.go:1615-1728`).
-The calendar walk begins at the next whole second and ends with the fifth
-following local year (`spec.go:81-174`). It skips excluded months and dates,
-advances by whole hour boundaries on the instant timeline, and jumps to
-the next selected minute or hour boundary. Each search covers at most 72
-months and 2,196 dates. Within a matching date it visits at most the hour
-boundaries and one selected minute per hour, including any repeated hours
-when the offset changes. No workflow cron search runs on the schedule tick.
+
+The calendar walk starts at the next whole second. Each call to `Next`
+checks the year through the fifth following local year, a span of at most
+72 months and 2,192 dates. It steps over unselected months and days. Only
+matching days enter the hour loop and only matching hours enter the minute
+loop. The first field to advance discards the smaller fields. The walk
+keeps that choice across restarts. Month, day and hour truncation use local
+calendar fields. Minute truncation uses the instant. Calendar arithmetic
+resolves a local time using the offset at the wall fields read as UTC,
+then the offset at the proposed instant. Only the day loop adjusts the
+hour after adding a date across a missing midnight
+(robfig/cron v3.0.1 `spec.go:81-160`, Go 1.26.8
+`src/time/time.go:1262-1266, 1734-1789`).
+
+The walk restarts at the year check when a month step reaches January,
+a day step reaches day one, or an hour, minute or second step reaches
+zero in its own field. Hours and minutes advance by elapsed time. For
+example, in the Azores a step from 23 to 1 can give a Saturday expression
+a Sunday start. On Lord Howe a one-hour step from 1 can land at 1:30
+and the next at 2:30. A search for 2:00 then advances to the next day.
+A minute step from 1:59 to 2:30 can satisfy minute 30 without checking the
+hour again (robfig/cron v3.0.1 `spec.go:90-174`). No workflow cron search
+runs on the schedule tick.
 
 At close, a retry takes precedence. Otherwise the next cron time is strictly
 after the run's execution time and may equal the close time. If execution
-is still in the future it is itself the target. A search from the close
-can skip missed occurrences within the execution time's horizon. To reach
+is still in the future it is itself the target. In a named zone other than
+UTC the walk starts again after each missed occurrence, since a clock
+change can make the answer depend on which field was advancing. In UTC
+each wrap reaches zero, so the search can skip straight to the close. To reach
 an answer beyond that horizon, each later year with a match extends the
 limit by the same amount regardless of which match in that year is used.
-The search therefore checks at most one additional walk per elapsed year,
+The UTC search therefore checks at most one additional walk per elapsed year,
 stopping at the first gap longer than the horizon. For example, a run
 scheduled on 29 February 2096 cannot reach 2104 even if it closes in 2104
 (`common/backoff/cron.go:33-64`, `service/history/workflow/mutable_state_impl.go:1786-1794
@@ -1159,8 +1185,17 @@ and filters in place.
 
 The tick fires each due time on the tick that reaches it, and walks only its window,
 from the last instant walked to the tick's `now`, so its walk grows with the window,
-at most one candidate for each second of it, and never with the distance to 2100. For
-a spec with exclusions (`search_window` in
+at most one candidate for each second of it, and never with the distance to 2100.
+The previous tick's endpoint is excluded. With or without exclusions, a nominal
+time in the window whose jitter puts it past the tick is saved as `Wakeup::At`.
+For example, a start at second 10 with 9.389 seconds of jitter stays pending
+until the tick at second 20. Jitter ends before the next nominal time, so one
+wakeup suffices and the search can resume just after it. Retention also
+counts this pending start even if it is the last one
+(`service/worker/scheduler/spec.go:333-340, 403-406`,
+`service/worker/scheduler/workflow.go:578-591, 629-635, 708-711 @ v1.32.0`).
+Without exclusions the next tick can start a fresh search once no jittered
+time is pending. For a spec with exclusions (`search_window` in
 `crates/tokeira-runtime/src/schedule/search.rs`), when the window ends the run without
 a next time, the tick records where the run stands, `Wakeup::Ahead` with the run's
 start, the last instant walked and the excluded candidates counted, and hands the

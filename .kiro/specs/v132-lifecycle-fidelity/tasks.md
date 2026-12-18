@@ -873,6 +873,16 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - DONE. History tests cover a successor two years away and a gap past
       the search horizon on completion, failure and run timeout.
     - _Requirements: 27.10, 27.11_
+  - [x] 15.4 Follow the workflow cron walk across clock changes
+    - DONE. Go results pin missing midnights, half-hour changes, catch-up
+      and Unicode names. History tests cover immediate dispatch when the
+      next leap day is beyond reach.
+    - _Requirements: 27.9, 27.10, 27.11_
+  - [x] 15.5 Keep jittered starts until the tick that reaches them
+    - DONE. One-second ticks cover schedules with and without exclusions.
+      Tests cover a cached time passed while paused, the previous tick's
+      boundary and retention before the final start.
+    - _Requirements: 27.7_
 
 ## Task Dependency Graph
 
@@ -908,7 +918,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "14.5": ["13.1"], "14.6": ["13.6", "14.1", "14.2"],
   "14.7": ["14.1", "14.2", "14.3", "14.4", "14.5", "14.6"],
   "14.8": ["14.4"], "14.9": ["14.1", "14.4", "14.6"],
-  "15.1": ["14.8", "14.9"], "15.2": [], "15.3": ["15.2"]
+  "15.1": ["14.8", "14.9"], "15.2": [], "15.3": ["15.2"],
+  "15.4": ["15.3"], "15.5": ["15.1"]
 }
 ```
 

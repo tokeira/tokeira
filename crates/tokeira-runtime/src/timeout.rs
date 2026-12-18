@@ -471,9 +471,11 @@ pub(crate) async fn submit_workflow_timeout<R: tokeira_storage::RunRepository + 
                 cause: SuccessorCause::RunTimeout,
             });
         } else if let Some(schedule) = started.cron_schedule.as_deref().filter(|s| !s.is_empty()) {
-            // Only a real next time gives the timeout a successor ID
-            // (service/history/timer_queue_active_task_executor.go:690-719
-            // and service/history/workflow/mutable_state_impl.go:1786-1794 @ v1.32.0).
+            // Execution time includes the first task's delay. Anchoring
+            // there keeps @every in phase even when timeout processing is
+            // late. Only a real next time gives the timeout a successor ID
+            // (service/history/workflow/mutable_state_impl.go:1786-1794,3061-3063
+            // and service/history/timer_queue_active_task_executor.go:690-719 @ v1.32.0).
             let scheduled_time = deadline_after(
                 state.started_at,
                 state.workflow_start_delay.unwrap_or(Duration::ZERO),

@@ -1,8 +1,13 @@
 //! The tick's own window and the look-ahead that finds the rest of a run on
-//! the blocking pool, for specs with exclusions.
+//! the blocking pool for specs with exclusions. Both paths must deliver a
+//! jittered start on the tick that reaches it.
 
 use super::*;
-use crate::schedule::search::{look_ahead, probe, search_window};
+use crate::{
+    schedule::search::{look_ahead, probe, search_window},
+    test_clock::TestClock,
+};
+use tokeira_clock::Clock;
 
 const START: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
 
@@ -208,6 +213,118 @@ async fn a_delayed_paused_tick_keeps_the_jittered_time_after_its_window() {
     store.background_searches_settled().await;
     assert_eq!(wakeup, Wakeup::At(due));
     assert_eq!(times, [due]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_jittered_start_fires_once_on_the_first_tick_that_reaches_it() {
+    for exclusions in [false, true] {
+        let clock = Arc::new(TestClock::new());
+        let mut runtime =
+            make_runtime(Arc::new(InMemoryStore::default().with_clock(clock.clone())));
+        let store = ScheduleStore::new();
+        let mut entry = excluding("jittered", 30, (2, 2));
+        if !exclusions {
+            entry.spec.exclude_calendars.clear();
+        }
+        entry.namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
+        entry.spec.jitter = Some(Duration::seconds(10));
+        entry.policies.overlap_policy = OverlapPolicy::AllowAll;
+        let start = clock.now();
+        entry.info = ScheduleInfo::new(start);
+        let (namespace, id) = keys(&entry);
+        store.create(entry).unwrap();
+        // Go's UTC MarshalBinary and farm.Fingerprint32 for this seed
+        // (service/worker/scheduler/spec.go:388-406 and
+        // service/worker/scheduler/workflow.go:1579-1584 @ v1.32.0).
+        let expected =
+            [19_389, 42_530, 71_546, 109_300].map(|ms| start + Duration::milliseconds(ms));
+        for _ in 0..120 {
+            let last = clock.now();
+            tokio::time::advance(StdDuration::from_secs(1)).await;
+            let now = clock.now();
+            evaluate_all_schedules(&store, &runtime, last, now).await;
+            let info = store.describe(namespace, &id).unwrap().info;
+            let count = expected.partition_point(|time| *time <= now);
+            assert_eq!(
+                info.action_count, count as i64,
+                "{now}, exclusions={exclusions}"
+            );
+            if let Some(action) = info.recent_actions.last() {
+                assert_eq!(action.schedule_time, expected[count - 1]);
+                if action.schedule_time > last {
+                    assert_eq!(action.actual_time, now);
+                }
+            }
+        }
+        store.background_searches_settled().await;
+        shutdown(&mut runtime).await;
+    }
+}
+
+#[test]
+fn the_last_jittered_start_prevents_idle_removal_until_it_fires() {
+    let store = ScheduleStore::new();
+    let mut entry = sample_entry("jittered");
+    let nominal = OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap();
+    let due = nominal + Duration::milliseconds(9389);
+    entry.namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
+    entry.spec.intervals[0].interval = Duration::seconds(30);
+    entry.spec.jitter = Some(Duration::seconds(10));
+    entry.spec.end_time = Some(nominal);
+    let (namespace, id) = keys(&entry);
+    store.create(entry).unwrap();
+    let read = || store.describe(namespace, &id).unwrap();
+    assert!(
+        store
+            .due_times(&read(), nominal - Duration::SECOND, nominal)
+            .is_empty()
+    );
+    assert!(store.remove_expired(nominal).is_empty());
+    assert_eq!(store.due_times(&read(), nominal, due), [due]);
+}
+
+#[test]
+fn the_previous_ticks_boundary_is_never_due_twice() {
+    let store = ScheduleStore::new();
+    let entry = sample_entry("boundary");
+    let (namespace, id) = keys(&entry);
+    store.create(entry).unwrap();
+    let read = || store.describe(namespace, &id).unwrap();
+    let boundary = START + Duration::seconds(60);
+    assert_eq!(
+        store.due_times(&read(), boundary - Duration::SECOND, boundary),
+        [boundary]
+    );
+    assert!(
+        store
+            .due_times(&read(), boundary, boundary + Duration::SECOND)
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_paused_tick_passing_a_cached_start_keeps_the_next_jittered_start() {
+    let store = ScheduleStore::new();
+    let mut entry = excluding("jittered", 30, (2, 2));
+    entry.namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
+    entry.spec.jitter = Some(Duration::seconds(1));
+    let (namespace, id) = keys(&entry);
+    store.create(entry).unwrap();
+    let read = || store.describe(namespace, &id).unwrap();
+    let first = START + Duration::seconds(1);
+    let delayed = START + Duration::seconds(60);
+    let due = delayed + Duration::milliseconds(84);
+    assert!(store.due_times(&read(), START, first).is_empty());
+    store.background_searches_settled().await;
+    assert!(matches!(read().info.search.wakeup, Wakeup::At(time) if time < delayed));
+    store
+        .update(namespace, &id, &[], |e| e.state.paused = true)
+        .unwrap();
+    assert!(store.due_times(&read(), first, delayed).is_empty());
+    store
+        .update(namespace, &id, &[], |e| e.state.paused = false)
+        .unwrap();
+    assert_eq!(store.due_times(&read(), delayed, due), [due]);
 }
 
 // A time that falls in a later tick's window fires on that tick while the

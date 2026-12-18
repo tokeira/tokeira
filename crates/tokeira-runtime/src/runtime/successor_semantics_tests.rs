@@ -355,6 +355,33 @@ async fn leap_day_cron_delays_both_client_starts_until_the_same_instant() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn history_starts_immediately_when_the_next_leap_day_is_out_of_reach() {
+    let runtime = cron_runtime(datetime!(2096-02-29 00:00 UTC)).await;
+    let mut start = request(vec![1]);
+    start.now = runtime.clock.now();
+    start.request.received_at = start.now;
+    start.cron_schedule = Some("0 0 29 FEB *".into());
+    start.client_cron_schedule = start.cron_schedule.clone();
+    runtime.start_workflow(start.clone()).await.unwrap();
+    let history = runtime
+        .repo
+        .read_history(start.run_key, 0, 64)
+        .await
+        .unwrap();
+    assert!(matches!(
+        &history[0].kind,
+        HistoryEventKind::WorkflowExecutionStartedV2 {
+            workflow_start_delay: None, cron_schedule, ..
+        } if cron_schedule == &start.cron_schedule
+    ));
+    assert!(
+        history
+            .iter()
+            .any(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskScheduled { .. }))
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn leap_day_cron_completion_links_the_next_run_two_years_away() {
     let runtime = cron_runtime(datetime!(2030-03-01 00:00:00.100 UTC)).await;
     let mut start = request(vec![1]);

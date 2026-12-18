@@ -1573,6 +1573,11 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    the smaller of the requested jitter, the time to the next nominal match and
    4,294,967,295 milliseconds. A bound below one millisecond adds nothing
    (`service/worker/scheduler/spec.go:333-340, 388-407 @ v1.32.0`).
+   WHEN a tick reaches a jittered time, THE scheduler SHALL consider it due
+   exactly once, even if a previous tick passed its nominal time, with or
+   without exclusions. For example, a start at second 10 with 9.389 seconds
+   of jitter falls due on the tick at second 20
+   (`service/worker/scheduler/workflow.go:578-591, 629-635, 708-711 @ v1.32.0`).
    WHEN a pause or exhausted action count skips a range, THE scheduler SHALL
    keep a pending time whose jitter places it after the range even if an earlier
    time passed in the same tick. For example, unpausing at second 60 lets a
@@ -1643,9 +1648,21 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
     field SHALL suffice when both are restricted. Otherwise both SHALL match
     (robfig/cron v3.0.1 `parser.go:236-317, 365-433`, `spec.go:58-188`).
     For example, `0 0 13 * FRI` fires every Friday and on the thirteenth.
+    THE runtime SHALL match month and weekday names using Go's Unicode
+    lowercase mapping. For example, `FRİ` names Friday
+    (robfig/cron v3.0.1 `parser.go:320-327`, Go 1.26.8
+    `src/strings/strings.go:727-763`).
+    WHEN a clock change skips a field's zero, THE runtime SHALL continue
+    advancing that field until it matches or reaches zero. For example,
+    an hour step from 23 to 1 in the Azores can fire a Saturday expression
+    on Sunday (robfig/cron v3.0.1 `spec.go:138-174`).
     A start on 1 March 2026 with `0 0 29 FEB *` SHALL delay its first workflow
     task until 29 February 2028, rounding the delay up to whole seconds
     (`common/util.go:576`, `common/backoff/cron.go:43-72 @ v1.32.0`).
+    IF history finds no next time after admission, THEN THE runtime SHALL
+    start with zero delay. For example, a leap day expression can pass
+    validation just before the last leap day within reach and start on it
+    (`common/util.go:576`, `common/backoff/cron.go:56-72 @ v1.32.0`).
 11. WHEN a cron run completes, fails or reaches its run timeout without a
     retry, THE runtime SHALL keep the closing event and use the run's execution
     time to find the next occurrence at or after the close. It SHALL link a

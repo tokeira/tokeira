@@ -611,7 +611,9 @@ impl ScheduleStore {
             return Err(ScheduleError::StaleConflictToken);
         }
         // Backfill may have reported a search before the first tick.
-        let previous_spec = (!entry.spec.exclude_calendars.is_empty()).then(|| entry.spec.clone());
+        let previous_spec = (!entry.spec.exclude_calendars.is_empty()
+            || matches!(entry.info.search.wakeup, Wakeup::At(_)))
+        .then(|| entry.spec.clone());
         let previous_update_time = entry.info.update_time;
         updater(&mut entry);
         // Only UpdateSchedule sets update_time. It recompiles even an unchanged
@@ -1007,8 +1009,8 @@ fn retention_expired(entry: &ScheduleEntry, now: OffsetDateTime) -> bool {
 /// spec that matches no time before 2100 is idle, as v1.32.0's
 /// `compiledCalendar.next` gives the zero time past `maxCalendarYear`
 /// (`calendar.go:30-35, 115-161 @ v1.32.0`). A held answer to that search
-/// ([`ScheduleEntry::held_future_action_times`]) or a pending wakeup of a
-/// spec with exclusions answers without one.
+/// ([`ScheduleEntry::held_future_action_times`]) or a pending wakeup answers
+/// without one, even when the final nominal time has already passed.
 fn retention_without_search(entry: &ScheduleEntry, now: OffsetDateTime) -> Option<bool> {
     if entry.state.paused
         || deadline_after(schedule_last_event(&entry.info), SCHEDULE_RETENTION) > now
@@ -1020,8 +1022,7 @@ fn retention_without_search(entry: &ScheduleEntry, now: OffsetDateTime) -> Optio
     }
     // An exhausted or over-excluded search has no next wakeup even for a
     // repeating spec (chasm/lib/scheduler/generator_tasks.go:146-184 @ v1.32.0).
-    if !entry.spec.exclude_calendars.is_empty()
-        && let Wakeup::At(time) = entry.info.search.wakeup
+    if let Wakeup::At(time) = entry.info.search.wakeup
         && time > now
     {
         return Some(false);
@@ -1497,21 +1498,6 @@ impl ScheduleStore {
         let start = last_tick
             .max(entry.info.create_time)
             .max(entry.info.update_time.unwrap_or(last_tick));
-        if entry.spec.exclude_calendars.is_empty() {
-            if entry.state.paused {
-                return Vec::new();
-            }
-            return search(
-                &entry.spec,
-                start,
-                now,
-                &entry.jitter_seed(),
-                usize::MAX,
-                Limits::current(),
-            )
-            .times;
-        }
-
         // A skipped range still needs the next wakeup. v1.32.0 asks
         // from its end but usually reuses a cache whose exclusion count
         // began earlier (service/worker/scheduler/workflow.go:548-596,
@@ -1519,15 +1505,26 @@ impl ScheduleStore {
         // already in progress across ticks.
         let skip = entry.state.paused
             || (entry.state.limited_actions && entry.state.remaining_actions <= 0);
+        let exclusions = !entry.spec.exclude_calendars.is_empty();
+        let jitter = entry.spec.jitter.is_some_and(|d| d.is_positive());
+        if skip && !exclusions && !jitter {
+            return Vec::new();
+        }
         let mut due = Vec::new();
         // The run this tick continues: where it began, the last instant
         // already walked, and the excluded candidates counted since it began.
         let (from, after, excluded) = match entry.info.search.wakeup {
             Wakeup::Stopped => return due,
             Wakeup::At(time) if time > now => return due,
-            _ if skip && !matches!(entry.info.search.wakeup, Wakeup::Ahead { .. }) => (now, now, 0),
+            // With jitter, even a skipped window can contain the nominal
+            // time of a later start. Walk it after consuming the cached time.
+            _ if skip && !jitter && !matches!(entry.info.search.wakeup, Wakeup::Ahead { .. }) => {
+                (now, now, 0)
+            }
             Wakeup::At(time) => {
-                due.push(time);
+                if !skip {
+                    due.push(time);
+                }
                 (time, time, 0)
             }
             Wakeup::Unsearched => (start, start, 0),
@@ -1559,6 +1556,13 @@ impl ScheduleStore {
         // action whose nominal time passed but whose jittered time is ahead.
         let wakeup = if let Some(next) = matches.next {
             Wakeup::At(next)
+        } else if !exclusions {
+            // Without exclusions the walk stops at now. No count carries
+            // into the next tick and only a jittered time needs publishing.
+            if entry.info.search.wakeup == Wakeup::Unsearched {
+                return if skip { Vec::new() } else { matches.times };
+            }
+            Wakeup::Unsearched
         } else if skip && !matches.times.is_empty() {
             // With no pending time, a fresh search counts exclusions from
             // the end of the skipped range.

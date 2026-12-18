@@ -1,5 +1,5 @@
 kind: fixed
-body: Schedules keep due starts across patches and updates until the next tick, which uses the current action and policies and drops starts if paused or out of actions.
+body: Schedule changes keep due starts in order without waiting for them, even on disconnect. Busy schedules catch up on the next free tick. Only attempted starts spend an action.
 time: 2026-12-18T01:43:20+00:00
 custom:
     Slice: 47761e04-3893-4745-81b2-63f353539b9a

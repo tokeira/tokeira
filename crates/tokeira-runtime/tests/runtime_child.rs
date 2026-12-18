@@ -14,10 +14,16 @@ use tokeira_types::{
     ExecutionRef, Memo, NamespaceId, Payloads, QueueKey, RequestContext, RequestId,
     SearchAttributes, TaskKind, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowType,
 };
+use tokio::sync::Notify;
+use tracing_subscriber::{
+    Layer, Registry,
+    layer::{Context, SubscriberExt},
+};
 
 #[tokio::test]
 async fn child_workflow_happy_path_delivers_start_and_completion_back_to_parent() -> Result<()> {
-    let store = Arc::new(InMemoryStore::default());
+    let history = History::new();
+    let store = &history.store;
     let runtime = TokeiraRuntime::new(
         store.clone(),
         2,
@@ -88,7 +94,7 @@ async fn child_workflow_happy_path_delivers_start_and_completion_back_to_parent(
         })
         .await?;
 
-    wait_for_history(&store, parent_run_key, |history| {
+    wait_for_history(&history, parent_run_key, |history| {
         history.iter().any(|event| {
             matches!(
                 event.kind,
@@ -136,7 +142,7 @@ async fn child_workflow_happy_path_delivers_start_and_completion_back_to_parent(
         })
         .await?;
 
-    wait_for_history(&store, parent_run_key, |history| {
+    wait_for_history(&history, parent_run_key, |history| {
         history.iter().any(|event| {
             matches!(
                 &event.kind,
@@ -162,7 +168,8 @@ async fn child_workflow_happy_path_delivers_start_and_completion_back_to_parent(
 
 #[tokio::test]
 async fn parent_close_policy_terminate_closes_started_child() -> Result<()> {
-    let store = Arc::new(InMemoryStore::default());
+    let history = History::new();
+    let store = &history.store;
     let runtime = TokeiraRuntime::new(
         store.clone(),
         2,
@@ -176,7 +183,7 @@ async fn parent_close_policy_terminate_closes_started_child() -> Result<()> {
 
     let _parent_run_key = start_parent_with_child(
         &runtime,
-        &store,
+        &history,
         namespace_id,
         &parent_workflow_id,
         &child_workflow_id,
@@ -223,7 +230,7 @@ async fn parent_close_policy_terminate_closes_started_child() -> Result<()> {
         })
         .await?;
 
-    wait_for_history(&store, child_run_key, |history| {
+    wait_for_history(&history, child_run_key, |history| {
         history.iter().any(|event| {
             matches!(
                 event.kind,
@@ -237,7 +244,8 @@ async fn parent_close_policy_terminate_closes_started_child() -> Result<()> {
 
 #[tokio::test]
 async fn parent_close_policy_request_cancel_requests_cancel_on_child() -> Result<()> {
-    let store = Arc::new(InMemoryStore::default());
+    let history = History::new();
+    let store = &history.store;
     let runtime = TokeiraRuntime::new(
         store.clone(),
         2,
@@ -251,7 +259,7 @@ async fn parent_close_policy_request_cancel_requests_cancel_on_child() -> Result
 
     start_parent_with_child(
         &runtime,
-        &store,
+        &history,
         namespace_id,
         &parent_workflow_id,
         &child_workflow_id,
@@ -298,7 +306,7 @@ async fn parent_close_policy_request_cancel_requests_cancel_on_child() -> Result
         })
         .await?;
 
-    wait_for_history(&store, child_run_key, |history| {
+    wait_for_history(&history, child_run_key, |history| {
         history.iter().any(|event| {
             matches!(
                 event.kind,
@@ -313,7 +321,8 @@ async fn parent_close_policy_request_cancel_requests_cancel_on_child() -> Result
 
 #[tokio::test]
 async fn duplicate_child_start_delivers_failed_confirmation_to_parent() -> Result<()> {
-    let store = Arc::new(InMemoryStore::default());
+    let history = History::new();
+    let store = &history.store;
     let runtime = TokeiraRuntime::new(
         store.clone(),
         2,
@@ -395,7 +404,7 @@ async fn duplicate_child_start_delivers_failed_confirmation_to_parent() -> Resul
         })
         .await?;
 
-    wait_for_history(&store, parent_run_key, |history| {
+    wait_for_history(&history, parent_run_key, |history| {
         history.iter().any(|event| {
             matches!(
                 &event.kind,
@@ -413,7 +422,8 @@ async fn duplicate_child_start_delivers_failed_confirmation_to_parent() -> Resul
 
 #[tokio::test]
 async fn a_child_with_no_next_cron_time_dispatches_immediately() -> Result<()> {
-    let store = Arc::new(InMemoryStore::default());
+    let history = History::new();
+    let store = &history.store;
     let runtime = TokeiraRuntime::new(
         store.clone(),
         2,
@@ -427,7 +437,7 @@ async fn a_child_with_no_next_cron_time_dispatches_immediately() -> Result<()> {
     // and common/backoff/cron.go:15-29 @ v1.32.0).
     start_parent_with_child(
         &runtime,
-        &store,
+        &history,
         namespace,
         &WorkflowId("parent".into()),
         &WorkflowId("child".into()),
@@ -441,7 +451,7 @@ async fn a_child_with_no_next_cron_time_dispatches_immediately() -> Result<()> {
 
 async fn start_parent_with_child(
     runtime: &TokeiraRuntime<InMemoryStore>,
-    store: &InMemoryStore,
+    history: &History,
     namespace_id: NamespaceId,
     parent_workflow_id: &WorkflowId,
     child_workflow_id: &WorkflowId,
@@ -457,7 +467,7 @@ async fn start_parent_with_child(
         cron_schedule,
     )
     .await?;
-    wait_for_history(store, parent_run_key, |history| {
+    wait_for_history(history, parent_run_key, |history| {
         history.iter().any(|event| {
             matches!(
                 &event.kind,
@@ -558,24 +568,57 @@ async fn poll_wft(
         .ok_or_else(|| anyhow::anyhow!("expected workflow task"))
 }
 
+// Notification depends on the `lane.process` span name and a current-thread runtime.
+// A lane finishes after its commit. Subscribe before starting any work so even
+// a command already in flight when we read history can wake the waiter.
+struct LaneCompletions(Arc<Notify>);
+
+impl Layer<Registry> for LaneCompletions {
+    fn on_close(&self, id: tracing::span::Id, context: Context<'_, Registry>) {
+        if context
+            .metadata(&id)
+            .is_some_and(|span| span.name() == "lane.process")
+        {
+            self.0.notify_one();
+        }
+    }
+}
+
+struct History {
+    store: Arc<InMemoryStore>,
+    changed: Arc<Notify>,
+    _subscriber: tracing::subscriber::DefaultGuard,
+}
+
+impl History {
+    fn new() -> Self {
+        let changed = Arc::new(Notify::new());
+        let subscriber = Registry::default().with(LaneCompletions(changed.clone()));
+        Self {
+            store: Arc::new(InMemoryStore::default()),
+            changed,
+            _subscriber: tracing::subscriber::set_default(subscriber),
+        }
+    }
+}
+
 async fn wait_for_history<F>(
-    store: &InMemoryStore,
+    history: &History,
     run_key: tokeira_types::RunKey,
     predicate: F,
 ) -> Result<()>
 where
     F: Fn(&[tokeira_kernel::HistoryEvent]) -> bool,
 {
-    // The bare memory store has no commit notifications. Yield to the
-    // delivery task between reads and let Tokio bound the whole wait,
-    // including a history read that has yet to return.
+    // A notification may concern another run. Only the history proves
+    // delivery, and notify_one retains a permit across the read-to-wait gap.
     tokio::time::timeout(tokio::time::Duration::from_secs(2), async {
         loop {
-            let history = store.read_history(run_key, 0, 256).await?;
-            if predicate(&history) {
+            let events = history.store.read_history(run_key, 0, 256).await?;
+            if predicate(&events) {
                 return Ok(());
             }
-            tokio::task::yield_now().await;
+            history.changed.notified().await;
         }
     })
     .await

@@ -5,6 +5,8 @@ use std::{io::Write, sync::Mutex};
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 use super::*;
+use crate::{schedule::search::probe, test_clock::TestClock};
+use tokeira_clock::Clock;
 
 const START: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
 
@@ -195,10 +197,7 @@ fn backfill_warns_for_each_search_including_exhaustion_and_reads_are_silent() {
     entry.spec.end_time = Some(day(3) - Duration::seconds(1));
     let recorder = DebuggingRecorder::new();
     metrics::with_local_recorder(&recorder, || {
-        assert_eq!(
-            entry.future_action_times(START - Duration::seconds(1), 1),
-            [day(1)]
-        );
+        assert_eq!(entry.times_after(START - Duration::seconds(1), 1), [day(1)]);
         assert_eq!(
             list_schedule_matching_times(&entry, START - Duration::seconds(1), day(1)).unwrap(),
             [day(1)]
@@ -333,6 +332,29 @@ async fn a_full_update_can_warn_again_for_the_same_wakeup() {
     assert_counters(&recorder, "default", 2, 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_paused_schedule_at_the_exclusion_limit_does_not_repeat_a_preview_search() {
+    let clock = TestClock::new();
+    let store = ScheduleStore::new();
+    let mut entry = every_second();
+    entry.info = ScheduleInfo::new(clock.now());
+    entry.state.paused = true;
+    let (namespace, id) = keys(&entry);
+    store.create(entry).unwrap();
+    let read = || store.describe(namespace, &id).unwrap();
+    let start = clock.now();
+    tokio::time::advance(StdDuration::from_secs(1)).await;
+    assert!(store.due_times(&read(), start, clock.now()).is_empty());
+    store.background_searches_settled().await;
+    assert!(read().future_action_times(10).is_empty());
+    let searches = probe::NEXT_TIME_SEARCHES.get();
+    tokio::time::advance(StdDuration::from_secs(1)).await;
+    assert_eq!(read().held_future_action_times(10), Some(vec![]));
+    assert!(read().future_action_times(10).is_empty());
+    assert!(read().list_future_action_times(5).is_empty());
+    assert_eq!(probe::NEXT_TIME_SEARCHES.get(), searches);
+}
+
 #[tokio::test]
 async fn a_full_update_retries_a_hard_stop_but_pause_and_unpause_keep_it() {
     let (store, recorder) = recorded_store();
@@ -345,7 +367,7 @@ async fn a_full_update_retries_a_hard_stop_but_pause_and_unpause_keep_it() {
         let _guard = metrics::set_default_local_recorder(&*recorder);
         assert!(store.due_times(&read(), START, at(1)).is_empty());
         store.background_searches_settled().await;
-        assert_eq!(read().info.search.wakeup, Wakeup::Stopped);
+        assert_eq!(read().info.search.wakeup, Wakeup::LimitExceeded);
         let changed = store
             .update(namespace, &id, &token, |current| {
                 current.state.notes = "updated".into();
@@ -355,13 +377,13 @@ async fn a_full_update_retries_a_hard_stop_but_pause_and_unpause_keep_it() {
         assert_eq!(changed.info.search.wakeup, Wakeup::Unsearched);
         assert!(store.due_times(&changed, at(1), at(2)).is_empty());
         store.background_searches_settled().await;
-        assert_eq!(read().info.search.wakeup, Wakeup::Stopped);
+        assert_eq!(read().info.search.wakeup, Wakeup::LimitExceeded);
 
         for (second, paused) in [(2, true), (3, false)] {
             let patched = store
                 .update(namespace, &id, &[], |current| current.state.paused = paused)
                 .unwrap();
-            assert_eq!(patched.info.search.wakeup, Wakeup::Stopped);
+            assert_eq!(patched.info.search.wakeup, Wakeup::LimitExceeded);
             assert!(
                 store
                     .due_times(&patched, at(second), at(second + 1))
@@ -432,6 +454,7 @@ fn hard_stop_keeps_earlier_warnings_and_logs_each_search_with_schedule_identity(
 #[tokio::test]
 async fn a_hard_stop_survives_ticks_until_update_and_obeys_idle_retention() {
     let (store, recorder) = recorded_store();
+    let store = Arc::new(store);
     let mut entry = every_second();
     entry.state.notes = "owned by user".into();
     entry.spec.exclude_calendars[0].day_of_month = vec![Range {
@@ -441,24 +464,24 @@ async fn a_hard_stop_survives_ticks_until_update_and_obeys_idle_retention() {
     }];
     let (namespace, id) = keys(&entry);
     let token = store.create(entry).unwrap();
-    let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+    let mut runtime = Arc::new(make_runtime(Arc::new(InMemoryStore::default())));
     // Only the ticks record on this thread: the runtime's own tasks run
     // while the test waits for the look-ahead.
     for now in [START, day(5)] {
         {
             let _guard = metrics::set_default_local_recorder(&*recorder);
-            evaluate_all_schedules(&store, &runtime, now, now + Duration::seconds(1)).await;
+            tick_and_settle(&store, &runtime, now, now + Duration::seconds(1)).await;
         }
         store.background_searches_settled().await;
     }
     assert_counters(&recorder, "default", 0, 1);
     let stopped = store.describe(namespace, &id).unwrap();
-    assert_eq!(stopped.info.search.wakeup, Wakeup::Stopped);
+    assert_eq!(stopped.info.search.wakeup, Wakeup::LimitExceeded);
     assert_eq!(stopped.info.action_count, 0);
     assert_eq!(stopped.state.notes, "owned by user");
     assert!(!stopped.state.paused);
     assert_eq!(stopped.conflict_token, token);
-    assert!(stopped.future_action_times(day(5), 10).is_empty());
+    assert!(stopped.times_after(day(5), 10).is_empty());
 
     let idle = ScheduleStore::new();
     idle.create(stopped).unwrap();
@@ -474,9 +497,9 @@ async fn a_hard_stop_survives_ticks_until_update_and_obeys_idle_retention() {
             current.info.update_time = Some(day(5));
         })
         .unwrap();
-    evaluate_all_schedules(&store, &runtime, day(5), day(5) + Duration::seconds(1)).await;
+    tick_and_settle(&store, &runtime, day(5), day(5) + Duration::seconds(1)).await;
     assert_eq!(store.describe(namespace, &id).unwrap().info.action_count, 1);
-    shutdown(&mut runtime).await;
+    shutdown(Arc::get_mut(&mut runtime).unwrap()).await;
 }
 
 #[cfg(feature = "conformance")]
@@ -493,7 +516,7 @@ async fn a_failed_lookahead_discards_only_the_query_prefix() {
     let recorder = DebuggingRecorder::new();
     metrics::with_local_recorder(&recorder, || {
         assert!(list_schedule_matching_times(&entry, START, end).is_err());
-        assert_eq!(entry.future_action_times(START, 10), [end]);
+        assert_eq!(entry.future_action_times(10), [end]);
     });
     assert_counters(&recorder, "default", 0, 0);
     let store = ScheduleStore::new();
@@ -504,7 +527,7 @@ async fn a_failed_lookahead_discards_only_the_query_prefix() {
     store.background_searches_settled().await;
     assert_eq!(
         store.describe(namespace, &id).unwrap().info.search.wakeup,
-        Wakeup::Stopped
+        Wakeup::LimitExceeded
     );
     tokeira_conformance::overrides().clear(key);
 }
@@ -521,9 +544,9 @@ fn a_hard_stop_before_any_time_is_not_held() {
         .unwrap();
     let mut entry = every_second();
     entry.spec.exclude_calendars = vec![seconds(1, 3)];
-    assert!(entry.future_action_times(START, 1).is_empty());
+    assert!(entry.future_action_times(1).is_empty());
     assert_eq!(
-        entry.future_action_times(START + Duration::seconds(2), 1),
+        entry.times_after(START + Duration::seconds(2), 1),
         [START + Duration::seconds(4)]
     );
     tokeira_conformance::overrides().clear(key);

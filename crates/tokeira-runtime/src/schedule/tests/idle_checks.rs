@@ -53,7 +53,7 @@ fn never(id: &str) -> ScheduleEntry {
 #[tokio::test]
 async fn a_slow_idle_check_holds_up_no_other_schedule() {
     let probe = Arc::new(SearchGate::closed());
-    let store = ScheduleStore::with_search_gate(Arc::clone(&probe));
+    let store = Arc::new(ScheduleStore::with_search_gate(Arc::clone(&probe)));
     let slow = never("slow");
     let (namespace_id, slow_id) = keys(&slow);
     store.create(slow).expect("create slow");
@@ -62,17 +62,17 @@ async fn a_slow_idle_check_holds_up_no_other_schedule() {
     due.info = ScheduleInfo::new(day(8) - Duration::minutes(1));
     let due_id = due.schedule_id.clone();
     store.create(due).expect("create due");
-    let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+    let mut runtime = Arc::new(make_runtime(Arc::new(InMemoryStore::default())));
 
     let first = day(8) + Duration::seconds(1);
-    evaluate_all_schedules(&store, &runtime, first - Duration::seconds(1), first).await;
+    tick_and_settle(&store, &runtime, first - Duration::seconds(1), first).await;
     let arrived = Arc::clone(&probe);
     tokio::task::spawn_blocking(move || arrived.wait_for_arrivals(1))
         .await
         .expect("wait for the slow check");
 
     let second = day(8) + Duration::minutes(1);
-    evaluate_all_schedules(&store, &runtime, second - Duration::seconds(1), second).await;
+    tick_and_settle(&store, &runtime, second - Duration::seconds(1), second).await;
     let fired = store.describe(namespace_id, &due_id).expect("due stays");
     assert_eq!(fired.info.action_count, 1);
     assert!(store.describe(namespace_id, &slow_id).is_ok());
@@ -86,7 +86,7 @@ async fn a_slow_idle_check_holds_up_no_other_schedule() {
     );
     assert!(store.describe(namespace_id, &due_id).is_ok());
     assert_eq!(probe.counts(), (1, 1));
-    shutdown(&mut runtime).await;
+    shutdown(Arc::get_mut(&mut runtime).unwrap()).await;
 }
 
 // A removal judged on a copy is made only if nothing that could keep the
@@ -138,11 +138,11 @@ fn a_removal_judged_before_a_change_leaves_the_schedule() {
 // the schedule.
 #[tokio::test]
 async fn reconciling_running_workflows_writes_nothing_while_they_run() {
-    let store = ScheduleStore::new();
+    let store = Arc::new(ScheduleStore::new());
     let entry = sample_entry("running");
     let (namespace_id, schedule_id) = keys(&entry);
     store.create(entry).expect("create");
-    let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+    let mut runtime = Arc::new(make_runtime(Arc::new(InMemoryStore::default())));
     trigger_schedule_action(
         &store,
         &runtime,
@@ -166,7 +166,7 @@ async fn reconciling_running_workflows_writes_nothing_while_they_run() {
             .expect("still running"),
         started
     );
-    shutdown(&mut runtime).await;
+    shutdown(Arc::get_mut(&mut runtime).unwrap()).await;
 }
 
 // A scheduled start that fails uses one of the remaining actions and moves

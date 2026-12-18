@@ -2896,7 +2896,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 now,
                 Some(attributes),
             )?;
-        schedule::validate_create_schedule_memo(&store, &memo, &entry, now).await?;
+        schedule::validate_create_schedule_memo(&store, &memo, &entry).await?;
         let conflict_token = match store.create(entry) {
             Ok(token) => token,
             Err(ScheduleError::AlreadyExists) => {
@@ -2940,8 +2940,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .describe(namespace_id, &schedule_id)
             .map_err(schedule_error_status)?;
         entry.info.future_action_times =
-            schedule::describe_future_action_times(&store, &entry, self.inner.clock().now())
-                .await?;
+            schedule::describe_future_action_times(&store, &entry).await?;
         entry.info.running_workflows = self
             .inner
             .schedule_running_workflows(&req.namespace, &entry.info.running_workflows)
@@ -2981,6 +2980,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             self.inner.clock().now(),
             Some(attributes),
         )?;
+        let mut dispatch = self
+            .inner
+            .dispatch_elapsed_schedule_actions(namespace_id, &replacement.schedule_id)
+            .await
+            .map_err(schedule_error_status)?;
         let store = self.inner.schedule_store();
         let clock = Arc::clone(self.inner.clock());
         // The old spec walks only the elapsed tick window, at most one
@@ -2991,10 +2995,25 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .spec
             .jitter
             .is_some_and(|amount| amount.is_positive());
+        let permit = if jitter {
+            Some(
+                store
+                    .replacement_permit(&mut dispatch, namespace_id, &replacement.schedule_id)
+                    .await
+                    .map_err(schedule_error_status)?,
+            )
+        } else {
+            None
+        };
         let writer = Arc::clone(&store);
-        let apply = move || writer.replace(replacement, replace_search_attributes, clock.now());
-        if jitter {
-            schedule::search_off_worker(&store, apply).await?
+        // A blocking search can outlive a dropped RPC. Keep the turn
+        // with the writer until the change or conflict is visible.
+        let apply = move || {
+            let _turn = dispatch;
+            writer.replace(replacement, replace_search_attributes, clock.now())
+        };
+        if let Some(permit) = permit {
+            schedule::search_with_permit(permit, apply).await?
         } else {
             apply()
         }
@@ -3097,9 +3116,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 (!query.is_empty()).then_some(query),
             )
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        let entries =
-            schedule::fill_list_future_action_times(&store, entries, self.inner.clock().now())
-                .await?;
+        let entries = schedule::fill_list_future_action_times(&store, entries).await?;
         Ok(Response::new(schedule::list_schedules_response_to_proto(
             entries,
             next_page_token,
@@ -5257,6 +5274,16 @@ mod tests {
 
     #[async_trait]
     impl WorkflowRuntimeApi for PollNoneRuntime {
+        async fn dispatch_elapsed_schedule_actions(
+            &self,
+            _store: &Arc<tokeira_runtime::ScheduleStore>,
+            _namespace_id: tokeira_types::NamespaceId,
+            _schedule_id: &tokeira_runtime::ScheduleId,
+            _now: time::OffsetDateTime,
+        ) -> Result<tokeira_runtime::ScheduleDispatch, tokeira_runtime::ScheduleError> {
+            Ok(Default::default())
+        }
+
         async fn start_workflow(
             &self,
             _req: tokeira_kernel::StartRequest,

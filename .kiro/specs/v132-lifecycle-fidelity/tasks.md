@@ -647,8 +647,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       triggers and reconciliation and the edge's due actions and triggers use it.
       `reconcile_running_workflows` writes nothing when no tracked run finished and
       removes only the runs it saw finish. `apply_schedule_patch` in
-      `crates/tokeira-edge/src/workflow_service.rs` calls `update` only for a pause or
-      an unpause. `remove_expired` also compares the last event it judged.
+      `crates/tokeira-edge/src/workflow_service.rs` calls `pause_and_unpause` for every
+      patch. `remove_expired` also compares the last event it judged.
       `a_running_workflow_leaves_the_token_and_the_held_times_alone`,
       `bookkeeping_moves_the_token_only_for_a_pause_or_a_used_action` and
       `only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token` pin it.
@@ -671,7 +671,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   - [x] 12.4 Show no more future times than remaining actions, and five on a list
     entry
     - DONE 2026-12-17. `future_action_times` caps its count by the remaining actions
-      of a limited schedule; `list_future_action_times` in
+      of a limited schedule. `fill_list_future_action_times` in
       `crates/tokeira-edge/src/translate/schedule.rs` asks for five, and
       `schedule_list_page_size` caps a page at 1,000.
       `a_limited_schedule_shows_no_more_times_than_actions_left`,
@@ -759,7 +759,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 15.8, 27.8_
   - [x] 13.5 Read tokens, use actions and move the token as the default scheduler
     does
-    - DONE 2026-12-17. `ScheduleStore::update` reads a token's first 8 bytes and
+    - DONE 2026-12-17. `ScheduleStore::replace` reads a token's first 8 bytes and
       checks none that reads as 0; `ScheduleStore::pause_and_unpause` moves the token
       once for a pause and once for an unpause; `trigger_schedule_action` uses a
       scheduled start's action before it starts and records nothing for a start
@@ -903,10 +903,78 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 27.10, 27.11_
   - [x] 16.5 Process elapsed starts once across patches and updates
     - DONE. One-second ticks cover separate patches between ticks, skipped
-      wakes, the action and limits at dispatch, and changes during tick
+      wakes, starts due during dispatch, and changes during tick
       evaluation. Only replacements with positive jitter wait for a search
       permit. A delayed tick preserves the exclusions a patch counted.
     - _Requirements: 27.7, 27.8_
+
+- [x] 17. Show future times from the last processed time
+  - [x] 17.1 Claim due starts before patches and replacements
+    - DONE. One-second ticks cover pause, Skip and a conflict after a limited
+      start. A blocked start checks that the old budget pays for it.
+      The permit test describes the inline replacement while all permits are held.
+    - _Requirements: 27.7, 27.8_
+  - [x] 17.2 Anchor describe, list and held previews to schedule progress
+    - DONE. RPC tests cover jitter, pause, unpause and replacement. Runtime
+      tests cover a cached wakeup, equality at update and a missed catchup.
+      The child delivery tests wait for lane completion before rereading history.
+    - _Requirements: 27.7, 27.8, 27.11_
+  - [x] 17.3 Finish claimed starts through RPC cancellation
+    - DONE. An update cancelled after charging the last action still
+      records the start and tracks the run. A held search permit keeps
+      the replacement from taking effect.
+    - _Requirements: 27.7, 27.8_
+  - [x] 17.4 Serialize automatic starts and refresh tracked runs before overlap
+    - DONE. A completed run frees its place under Skip. A tick releasing
+      a buffered action keeps that place until the start is recorded.
+    - _Requirements: 27.7_
+  - [x] 17.5 Preserve the exclusion limit on paused previews
+    - DONE. Repeated describe and list reads after an exclusion stop
+      use no further search. Finite calendars keep their paused previews.
+    - _Requirements: 27.4, 27.5, 27.7, 27.8_
+  - [x] 17.6 Count missed catchups at workflow wakes
+    - DONE. Tests cover a patch, an update and the next timer after a miss,
+      idle ticks between wakes and the cursor advancing past a miss.
+    - _Requirements: 27.7, 27.8_
+  - [x] 17.7 Keep admitted starts through a signal that counts a miss
+    - DONE. A delayed tick dispatches seconds 5–13 once. The next tick
+      takes second 14 and leaves the four misses unchanged.
+    - _Requirements: 27.7, 27.8_
+  - [x] 17.8 Let a tick pass a busy schedule
+    - DONE. A held turn lets another schedule start. Tests cover both a
+      retry at the original time and recovery of the window on the next pass.
+    - _Requirements: 27.7, 27.8_
+  - [x] 17.9 Return from a change after claiming its due starts
+    - DONE. A blocked start lets a pause and an update return. Tests
+      cover the previous action and budget, cancellation during a jitter
+      search and a released action taking the slot before Skip.
+    - _Requirements: 27.7, 27.8_
+  - [x] 17.10 Record due times in the turn and execute them in order
+    - DONE. A gated start lets another pause return. A tick records a
+      hundred starts without delaying a pause. The executor preserves
+      order and uses the preceding outcome for Skip and the old budget.
+      Cancellation of the executor is logged when joining its task.
+    - _Requirements: 27.7, 27.8_
+  - [x] 17.11 Count a missed time once per change
+    - DONE. A patch at 31 counts 19.389 once. The following update
+      counts it once more while the preview stays at the same time.
+    - _Requirements: 27.7, 27.8_
+  - [x] 17.12 Keep busy ticks at the schedule's cursor
+    - DONE. Fourteen ticks during a held start add no batches. The next
+      available tick counts four misses and includes the window boundary.
+      A change still records at receipt. A paused schedule needs no
+      executor for an automatic time.
+    - _Requirements: 27.7, 27.8_
+  - [x] 17.13 Charge only eligible starts to the admitting definition
+    - DONE. An expired signal time counts once and costs no action.
+      Tests cover refunds on a miss, Skip and both buffer policies,
+      including a manual start followed by a replacement. The design
+      covers the token check after a positive-jitter update yields.
+    - _Requirements: 27.7, 27.8_
+  - [x] 17.14 Stop schedule executors with the engine
+    - DONE. Shutdown releases a held start and discards a waiting
+      change batch before the engine returns.
+    - _Requirements: 27.7_
 
 ## Task Dependency Graph
 
@@ -945,7 +1013,12 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "15.1": ["14.8", "14.9"], "15.2": [], "15.3": ["15.2"],
   "15.4": ["15.3"], "15.5": ["15.1"],
   "16.1": ["14.7"], "16.2": ["16.1"], "16.3": ["15.5"], "16.4": ["15.4"],
-  "16.5": ["16.3"]
+  "16.5": ["16.3"],
+  "17.1": ["16.5"], "17.2": ["17.1", "16.4"],
+  "17.3": ["17.1"], "17.4": ["17.3"], "17.5": ["17.2"], "17.6": ["17.2", "17.4"],
+  "17.7": ["17.6"], "17.8": ["17.4", "17.7"], "17.9": ["17.3", "17.8"],
+  "17.10": ["17.9"], "17.11": ["17.6", "17.10"],
+  "17.12": ["17.10", "17.11"], "17.13": ["17.10", "17.11"], "17.14": ["17.10"]
 }
 ```
 

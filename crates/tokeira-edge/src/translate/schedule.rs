@@ -75,23 +75,12 @@ pub(crate) const SCHEDULE_LIST_MAX_PAGE_SIZE: usize = 1000;
 /// one or over [`SCHEDULE_LIST_MAX_PAGE_SIZE`] becomes that maximum, with no
 /// error (`service/frontend/workflow_handler.go:5101-5104 @ v1.32.0`). The cap
 /// also bounds the next-time searches one page can make: one per schedule on
-/// it, each held for the schedule's version until its first time arrives.
+/// it, each held until the schedule changes or processes that time.
 pub(crate) fn schedule_list_page_size(requested: i32) -> usize {
     match usize::try_from(requested) {
         Ok(size) if (1..=SCHEDULE_LIST_MAX_PAGE_SIZE).contains(&size) => size,
         _ => SCHEDULE_LIST_MAX_PAGE_SIZE,
     }
-}
-
-/// The future action times a ListSchedules entry shows: five, not
-/// describe's ten (`FutureActionCountForList`,
-/// `service/worker/scheduler/workflow.go:208, 1219 @ v1.32.0`). It asks the
-/// search for no more than it shows.
-pub(crate) fn list_future_action_times(
-    entry: &domain::ScheduleEntry,
-    now: OffsetDateTime,
-) -> Vec<OffsetDateTime> {
-    entry.future_action_times(now, SCHEDULE_LIST_ACTION_COUNT)
 }
 
 /// Run a schedule search on the blocking pool, holding one of the store's
@@ -107,7 +96,15 @@ pub(crate) async fn search_off_worker<T: Send + 'static>(
     store: &domain::ScheduleStore,
     search: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Status> {
-    let permit = store.search_permit().await;
+    search_with_permit(store.search_permit().await, search).await
+}
+
+/// Keep the permit with the blocking closure so cancelling a caller
+/// cannot free capacity while the search is still running.
+pub(crate) async fn search_with_permit<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    search: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Status> {
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         search()
@@ -116,20 +113,19 @@ pub(crate) async fn search_off_worker<T: Send + 'static>(
     .map_err(search_failed)
 }
 
-/// Fill each listed schedule's future action times at `now`.
+/// Fill each list entry from that schedule's last processed time.
 ///
 /// When any schedule on the page has no held answer
-/// ([`domain::ScheduleEntry::held_future_action_times`]), the page's times
+/// ([`domain::ScheduleEntry::held_list_future_action_times`]), the page's times
 /// are found off the async worker ([`search_off_worker`]); a page whose
 /// answers are all held is filled in place.
 pub(crate) async fn fill_list_future_action_times(
     store: &domain::ScheduleStore,
     mut entries: Vec<domain::ScheduleEntry>,
-    now: OffsetDateTime,
 ) -> Result<Vec<domain::ScheduleEntry>, Status> {
     let mut cold = false;
     for entry in &mut entries {
-        match entry.held_future_action_times(now, SCHEDULE_LIST_ACTION_COUNT) {
+        match entry.held_list_future_action_times(SCHEDULE_LIST_ACTION_COUNT) {
             Some(times) => entry.info.future_action_times = times,
             None => cold = true,
         }
@@ -139,26 +135,26 @@ pub(crate) async fn fill_list_future_action_times(
     }
     search_off_worker(store, move || {
         for entry in &mut entries {
-            entry.info.future_action_times = list_future_action_times(entry, now);
+            entry.info.future_action_times =
+                entry.list_future_action_times(SCHEDULE_LIST_ACTION_COUNT);
         }
         entries
     })
     .await
 }
 
-/// The future action times describe shows at `now`, found off the async
-/// worker ([`search_off_worker`]) unless the answer is held.
+/// Describe uses the schedule's own progress even between ticks. Search
+/// off the async worker ([`search_off_worker`]) unless the answer is held.
 pub(crate) async fn describe_future_action_times(
     store: &domain::ScheduleStore,
     entry: &domain::ScheduleEntry,
-    now: OffsetDateTime,
 ) -> Result<Vec<OffsetDateTime>, Status> {
-    if let Some(times) = entry.held_future_action_times(now, SCHEDULE_DESCRIBE_ACTION_COUNT) {
+    if let Some(times) = entry.held_future_action_times(SCHEDULE_DESCRIBE_ACTION_COUNT) {
         return Ok(times);
     }
     let entry = entry.clone();
     search_off_worker(store, move || {
-        entry.future_action_times(now, SCHEDULE_DESCRIBE_ACTION_COUNT)
+        entry.future_action_times(SCHEDULE_DESCRIBE_ACTION_COUNT)
     })
     .await
 }
@@ -646,7 +642,6 @@ pub(crate) async fn validate_create_schedule_memo(
     store: &domain::ScheduleStore,
     measure: &InitialMemoSize,
     entry: &domain::ScheduleEntry,
-    now: OffsetDateTime,
 ) -> Result<(), Status> {
     let count = if entry.state.limited_actions {
         SCHEDULE_LIST_ACTION_COUNT.min(usize::try_from(entry.state.remaining_actions).unwrap_or(0))
@@ -664,7 +659,7 @@ pub(crate) async fn validate_create_schedule_memo(
     } else {
         let entry = entry.clone();
         let times = search_off_worker(store, move || {
-            entry.future_action_times(now, SCHEDULE_LIST_ACTION_COUNT)
+            entry.future_action_times(SCHEDULE_LIST_ACTION_COUNT)
         })
         .await?;
         let times: Vec<_> = times.into_iter().map(to_proto_timestamp).collect();
@@ -2841,7 +2836,9 @@ mod tests {
         )
         .expect("valid schedule");
         assert_eq!(
-            list_future_action_times(&entry, OffsetDateTime::UNIX_EPOCH).len(),
+            entry
+                .list_future_action_times(SCHEDULE_LIST_ACTION_COUNT)
+                .len(),
             5
         );
     }
@@ -3786,7 +3783,7 @@ mod tests {
                     tokeira_types::DEFAULT_NAMESPACE_ID,
                     now,
                 )?;
-                validate_create_schedule_memo(store, &measure, &entry, now).await
+                validate_create_schedule_memo(store, &measure, &entry).await
             }
         };
 

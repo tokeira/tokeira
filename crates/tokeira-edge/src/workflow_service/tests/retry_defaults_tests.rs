@@ -32,7 +32,7 @@ use crate::{
 };
 
 #[derive(Debug, Default)]
-struct TestClock(AtomicI64);
+pub(super) struct TestClock(AtomicI64);
 
 impl Clock for TestClock {
     fn now(&self) -> OffsetDateTime {
@@ -41,12 +41,12 @@ impl Clock for TestClock {
 }
 
 impl TestClock {
-    fn advance(&self, milliseconds: i64) {
+    pub(super) fn advance(&self, milliseconds: i64) {
         self.0.fetch_add(milliseconds, Ordering::SeqCst);
     }
 }
 
-async fn fixture() -> (
+pub(super) async fn fixture() -> (
     WorkflowService,
     Arc<TokeiraRuntime<InMemoryStore>>,
     Arc<TestClock>,
@@ -610,7 +610,7 @@ fn workflow_retry_defaults_preserve_explicit_and_unlimited_policies() {
     }
 }
 
-fn schedule(policy: Option<RetryPolicy>) -> schedule::Schedule {
+pub(super) fn schedule(policy: Option<RetryPolicy>) -> schedule::Schedule {
     let start = wire_start();
     schedule::Schedule {
         spec: Some(schedule::ScheduleSpec {

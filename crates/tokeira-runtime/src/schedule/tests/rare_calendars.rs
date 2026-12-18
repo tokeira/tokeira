@@ -96,7 +96,7 @@ fn a_leap_day_monday_calendar_shows_its_next_times_and_stays() {
     let entry = calendar_entry("leap-day-monday", leap_day_monday());
     let (namespace_id, schedule_id) = keys(&entry);
     assert_eq!(
-        entry.future_action_times(NOW, 10),
+        entry.future_action_times(10),
         [
             datetime!(2044-02-29 12:00 UTC),
             datetime!(2072-02-29 12:00 UTC)
@@ -106,7 +106,7 @@ fn a_leap_day_monday_calendar_shows_its_next_times_and_stays() {
     eastern.spec.timezone_name = "America/New_York".to_string();
     eastern.conflict_token = encode_token(2);
     assert_eq!(
-        eastern.future_action_times(NOW, 10),
+        eastern.future_action_times(10),
         [
             datetime!(2044-02-29 17:00 UTC),
             datetime!(2072-02-29 17:00 UTC)
@@ -137,7 +137,7 @@ fn a_held_answer_speaks_for_its_version_only() {
         })
         .expect("update");
 
-    assert!(before.future_action_times(NOW, 10).is_empty());
+    assert!(before.future_action_times(10).is_empty());
     let search = &before.info.search;
     let later = NOW + Duration::days(1);
     assert_eq!(
@@ -146,14 +146,14 @@ fn a_held_answer_speaks_for_its_version_only() {
     );
     assert_eq!(search.held_times(&updated.conflict_token, later, 10), None);
     assert_eq!(
-        updated.future_action_times(NOW, 1),
+        updated.future_action_times(1),
         [datetime!(2026-12-17 12:00 UTC)]
     );
     let stored = store
         .describe(namespace_id, &schedule_id)
         .expect("describe");
     assert_eq!(
-        stored.future_action_times(NOW, 1),
+        stored.future_action_times(1),
         [datetime!(2026-12-17 12:00 UTC)]
     );
 }
@@ -164,10 +164,10 @@ fn a_held_answer_speaks_only_for_later_instants() {
     let mut entry = sample_entry("ended");
     entry.spec.end_time = Some(day(5));
 
-    assert!(entry.future_action_times(day(6), 1).is_empty());
-    assert!(entry.future_action_times(day(7), 1).is_empty());
+    assert!(entry.times_after(day(6), 1).is_empty());
+    assert!(entry.times_after(day(7), 1).is_empty());
     assert_eq!(
-        entry.future_action_times(day(4), 1),
+        entry.times_after(day(4), 1),
         [day(4) + Duration::minutes(1)]
     );
 }
@@ -182,28 +182,25 @@ fn describe_list_and_the_idle_check_search_once_per_next_time() {
     let first = datetime!(2044-02-29 12:00 UTC);
     let second = datetime!(2072-02-29 12:00 UTC);
 
-    assert_eq!(entry.future_action_times(NOW, 10), [first, second]);
+    assert_eq!(entry.future_action_times(10), [first, second]);
     assert_eq!(
-        entry.future_action_times(NOW + Duration::hours(1), 5),
+        entry.times_after(NOW + Duration::hours(1), 5),
         [first, second]
     );
+    assert_eq!(entry.times_after(NOW + Duration::days(8), 1), [first]);
     assert_eq!(
-        entry.future_action_times(NOW + Duration::days(8), 1),
-        [first]
-    );
-    assert_eq!(
-        entry.future_action_times(first - Duration::nanoseconds(1), 10),
+        entry.times_after(first - Duration::nanoseconds(1), 10),
         [first, second]
     );
     assert_eq!(searches(), 1);
-    assert_eq!(entry.future_action_times(first, 10), [second]);
+    assert_eq!(entry.times_after(first, 10), [second]);
     assert_eq!(searches(), 2);
 
     // A held answer that stopped at its count cannot answer for more.
     let interval = sample_entry("every-minute");
-    assert_eq!(interval.future_action_times(day(1), 5).len(), 5);
-    assert_eq!(interval.future_action_times(day(1), 10).len(), 10);
-    assert_eq!(interval.future_action_times(day(1), 3).len(), 3);
+    assert_eq!(interval.times_after(day(1), 5).len(), 5);
+    assert_eq!(interval.times_after(day(1), 10).len(), 10);
+    assert_eq!(interval.times_after(day(1), 3).len(), 3);
     assert_eq!(searches(), 4);
 }
 
@@ -216,13 +213,13 @@ fn a_limited_schedule_shows_no_more_times_than_actions_left() {
     entry.state.limited_actions = true;
     entry.state.remaining_actions = 2;
     assert_eq!(
-        entry.future_action_times(day(1), 10),
+        entry.times_after(day(1), 10),
         [day(1) + Duration::minutes(1), day(1) + Duration::minutes(2)]
     );
     entry.state.remaining_actions = 0;
-    assert!(entry.future_action_times(day(1), 10).is_empty());
+    assert!(entry.times_after(day(1), 10).is_empty());
     entry.state.limited_actions = false;
-    assert_eq!(entry.future_action_times(day(1), 10).len(), 10);
+    assert_eq!(entry.times_after(day(1), 10).len(), 10);
 }
 
 // v1.32.0 compiles each calendar field but the year into the set of values
@@ -232,18 +229,18 @@ fn a_limited_schedule_shows_no_more_times_than_actions_left() {
 #[test]
 fn an_empty_calendar_field_matches_nothing_but_an_empty_year_matches_all() {
     let entry = calendar_entry("no-weekday", noon(only(1), only(1), Vec::new()));
-    assert!(entry.future_action_times(NOW, 1).is_empty());
+    assert!(entry.future_action_times(1).is_empty());
     let mut no_second = daily_at(12);
     no_second.second = Vec::new();
     assert!(
         calendar_entry("no-second", no_second)
-            .future_action_times(NOW, 1)
+            .future_action_times(1)
             .is_empty()
     );
 
     let entry = calendar_entry("any-year", noon(only(1), only(1), every(0, 6)));
     assert_eq!(
-        entry.future_action_times(NOW, 1),
+        entry.future_action_times(1),
         [datetime!(2027-01-01 12:00 UTC)]
     );
 }
@@ -260,7 +257,7 @@ fn a_calendar_that_can_match_nothing_is_never_walked() {
     probe::STEPS.set(0);
     for calendar in [minute_sixty.clone(), thirtieth_of_february()] {
         let entry = calendar_entry("never", calendar);
-        assert!(entry.future_action_times(NOW, 1).is_empty());
+        assert!(entry.future_action_times(1).is_empty());
     }
     assert_eq!(probe::STEPS.get(), 0);
 
@@ -269,7 +266,7 @@ fn a_calendar_that_can_match_nothing_is_never_walked() {
         .structured_calendars
         .push(noon(only(1), only(1), every(0, 6)));
     assert_eq!(
-        both.future_action_times(NOW, 2),
+        both.future_action_times(2),
         [
             datetime!(2027-01-01 12:00 UTC),
             datetime!(2028-01-01 12:00 UTC)
@@ -321,7 +318,7 @@ fn the_last_calendar_times_are_those_of_local_and_utc_year_2100() {
     let mut tokyo = calendar_entry("tokyo", daily_at(3));
     tokyo.spec.timezone_name = "Asia/Tokyo".to_string();
     assert_eq!(
-        tokyo.future_action_times(from, 10),
+        tokyo.times_after(from, 10),
         [
             datetime!(2100-12-29 18:00 UTC),
             datetime!(2100-12-30 18:00 UTC)
@@ -330,7 +327,7 @@ fn the_last_calendar_times_are_those_of_local_and_utc_year_2100() {
     let mut new_york = calendar_entry("new-york", daily_at(22));
     new_york.spec.timezone_name = "America/New_York".to_string();
     assert_eq!(
-        new_york.future_action_times(from, 10),
+        new_york.times_after(from, 10),
         [
             datetime!(2100-12-29 03:00 UTC),
             datetime!(2100-12-30 03:00 UTC),
@@ -358,7 +355,7 @@ fn jitter_uses_the_namespace_and_whole_milliseconds_up_to_the_next_time_or_cap()
         entry.spec.intervals[0].phase = Some(Duration::seconds(1 % interval));
         entry.spec.jitter = Some(jitter);
         let expected = nominal + Duration::milliseconds(millis);
-        assert_eq!(entry.future_action_times(start, 1), [expected]);
+        assert_eq!(entry.future_action_times(1), [expected]);
         assert_eq!(
             list_schedule_matching_times(&entry, start, expected).unwrap(),
             [expected]
@@ -385,7 +382,7 @@ fn jitter_may_carry_the_last_time_past_2100() {
         nominal + Duration::milliseconds(1_060_223_460)
     );
     assert_eq!(
-        entry.future_action_times(datetime!(2100-12-31 00:00 UTC), 10),
+        entry.times_after(datetime!(2100-12-31 00:00 UTC), 10),
         [jittered]
     );
 }
@@ -398,11 +395,11 @@ fn jitter_may_carry_the_last_time_past_2100() {
 // check of a rare calendar searches once, not once per tick.
 #[tokio::test]
 async fn a_running_workflow_leaves_the_token_and_the_held_times_alone() {
-    let store = ScheduleStore::new();
+    let store = Arc::new(ScheduleStore::new());
     let entry = calendar_entry("leap-day-monday-running", leap_day_monday());
     let (namespace_id, schedule_id) = keys(&entry);
     store.create(entry).expect("create");
-    let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+    let mut runtime = Arc::new(make_runtime(Arc::new(InMemoryStore::default())));
     let described = store
         .describe(namespace_id, &schedule_id)
         .expect("describe");
@@ -414,7 +411,7 @@ async fn a_running_workflow_leaves_the_token_and_the_held_times_alone() {
     let idle = NOW + Duration::days(8);
     for tick in 1..=3 {
         let now = idle + Duration::seconds(tick);
-        evaluate_all_schedules(&store, &runtime, now - Duration::seconds(1), now).await;
+        tick_and_settle(&store, &runtime, now - Duration::seconds(1), now).await;
         store.background_searches_settled().await;
     }
     let stored = store
@@ -434,7 +431,7 @@ async fn a_running_workflow_leaves_the_token_and_the_held_times_alone() {
             |entry| entry.state.notes = "edited".into(),
         )
         .expect("an update with the token describe gave");
-    shutdown(&mut runtime).await;
+    shutdown(Arc::get_mut(&mut runtime).unwrap()).await;
 }
 
 #[test]

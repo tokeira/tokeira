@@ -600,6 +600,23 @@ pub(crate) enum ActivityPollResult {
 
 #[async_trait]
 pub trait WorkflowRuntimeApi: Send + Sync + 'static {
+    /// Hold the returned turn until the change is applied so automatic
+    /// starts already due use the preceding definition. A runtime
+    /// without a scheduler cannot safely apply a change over a due start.
+    /// Test doubles that keep this default fail schedule patches and
+    /// updates with `INVALID_ARGUMENT`.
+    async fn dispatch_elapsed_schedule_actions(
+        &self,
+        _store: &Arc<ScheduleStore>,
+        _namespace_id: tokeira_types::NamespaceId,
+        _schedule_id: &tokeira_runtime::ScheduleId,
+        _now: OffsetDateTime,
+    ) -> Result<tokeira_runtime::ScheduleDispatch, tokeira_runtime::ScheduleError> {
+        Err(tokeira_runtime::ScheduleError::InvalidArgument(
+            "schedule runtime unavailable".into(),
+        ))
+    }
+
     /// Start a workflow and return mutation metadata for callers that only
     /// care about the committed transition, not conflict-policy nuance.
     async fn start_workflow(&self, req: StartRequest) -> Result<WorkflowMutationOutcome>;
@@ -1611,6 +1628,8 @@ pub struct WorkflowService {
     /// Worker reads and observations must use the same namespace route.
     pub(crate) inventory: crate::grpc::worker_registry::Registry,
     schedule_store: Arc<ScheduleStore>,
+    #[cfg(test)]
+    patch_actions_finished: Arc<tokio::sync::Notify>,
     task_queue_config_store: Arc<dyn TaskQueueConfigStore>,
     worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore>,
     batch_store: Arc<BatchOperationStore>,
@@ -2244,6 +2263,8 @@ impl WorkflowService {
             history_waiters,
             worker_registry,
             schedule_store,
+            #[cfg(test)]
+            patch_actions_finished: Arc::default(),
             task_queue_config_store,
             worker_task_provenance: Arc::new(tokeira_storage::InMemoryStore::default()),
             batch_store,
@@ -4722,20 +4743,82 @@ impl WorkflowService {
         resolve_reset_target_from_history(&history, target)
     }
 
+    pub(crate) async fn dispatch_elapsed_schedule_actions(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        schedule_id: &tokeira_runtime::ScheduleId,
+    ) -> Result<tokeira_runtime::ScheduleDispatch, tokeira_runtime::ScheduleError> {
+        self.runtime
+            .dispatch_elapsed_schedule_actions(
+                &self.schedule_store,
+                namespace_id,
+                schedule_id,
+                self.clock().now(),
+            )
+            .await
+    }
+
+    /// Record automatic times under the preceding state. A manual action
+    /// that depends on their outcomes continues after the RPC returns.
     pub async fn apply_schedule_patch(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         schedule_id: &tokeira_runtime::ScheduleId,
-        patch: SchedulePatch,
+        mut patch: SchedulePatch,
     ) -> EdgeResult<()> {
+        let dispatch = self
+            .dispatch_elapsed_schedule_actions(namespace_id, schedule_id)
+            .await
+            .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
         let now = self.clock().now();
         // Every patch wakes the scheduler, including a trigger or backfill
         // that leaves the conflict token unchanged
         // (service/worker/scheduler/workflow.go:305-325,465-518,784-787 @ v1.32.0).
         self.schedule_store
-            .pause_and_unpause(namespace_id, schedule_id, patch.pause, patch.unpause, now)
+            .pause_and_unpause(
+                namespace_id,
+                schedule_id,
+                patch.pause.take(),
+                patch.unpause.take(),
+                now,
+            )
             .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
 
+        if patch.trigger_immediately.is_none() && patch.backfill_request.is_empty() {
+            return Ok(());
+        }
+        // A later trigger needs the outcome of the due start to decide
+        // overlap. Keep that ordering without making the signal wait for
+        // the start permit (service/frontend/workflow_handler.go:4863-4878
+        // and service/worker/scheduler/workflow.go:305-325,364-368 @ v1.32.0).
+        if dispatch.has_pending() {
+            let service = self.clone();
+            let id = schedule_id.clone();
+            tokio::spawn(async move {
+                dispatch.finish().await;
+                if let Err(error) = service
+                    .run_patch_actions(namespace_id, &id, patch, now)
+                    .await
+                {
+                    tracing::warn!(%error, schedule_id = %id.0, "schedule patch action failed");
+                }
+                #[cfg(test)]
+                service.patch_actions_finished.notify_one();
+            });
+            return Ok(());
+        }
+        drop(dispatch);
+        self.run_patch_actions(namespace_id, schedule_id, patch, now)
+            .await
+    }
+
+    async fn run_patch_actions(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        schedule_id: &tokeira_runtime::ScheduleId,
+        patch: SchedulePatch,
+        now: OffsetDateTime,
+    ) -> EdgeResult<()> {
         if let Some(trigger) = patch.trigger_immediately {
             self.handle_schedule_due_action(
                 namespace_id,
@@ -12720,6 +12803,7 @@ mod tests {
     }
 
     mod retry_defaults_tests;
+    mod schedule_wakes;
     use std::{collections::BTreeMap, sync::Arc};
 
     use super::{

@@ -161,7 +161,10 @@ async fn only_a_replacement_with_jitter_waits_for_a_search_permit() {
     while let Poll::Ready(permit) = ready_at_once(store.search_permit()).await {
         held.push(permit);
     }
-    assert!(!held.is_empty());
+    assert_eq!(
+        held.len(),
+        std::thread::available_parallelism().map_or(4, usize::from)
+    );
     let update = |schedule| {
         grpc.update_schedule(Request::new(UpdateScheduleRequest {
             namespace: "default".into(),
@@ -172,8 +175,28 @@ async fn only_a_replacement_with_jitter_waits_for_a_search_permit() {
     };
     let mut waiting = pin!(update(jittered));
     assert!(ready_at_once(waiting.as_mut()).await.is_pending());
-    let inline = ready_at_once(update(calendar_schedule(false))).await;
+    // Zero remaining actions lets describe return the replacement
+    // immediately even though a cold preview would wait for a permit.
+    let mut replacement = calendar_schedule(false);
+    replacement.state = Some(ScheduleState {
+        limited_actions: true,
+        ..Default::default()
+    });
+    let inline = ready_at_once(update(replacement)).await;
     assert!(matches!(inline, Poll::Ready(Ok(_))), "{inline:?}");
+    let Poll::Ready(Ok(response)) = ready_at_once(grpc.describe_schedule(Request::new(
+        DescribeScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: "inline".into(),
+        },
+    )))
+    .await
+    else {
+        panic!("describe must see the inline replacement without waiting for a search");
+    };
+    let spec = response.into_inner().schedule.unwrap().spec.unwrap();
+    assert_eq!(spec.jitter, None);
+    assert_eq!(spec.structured_calendar.len(), 1);
     drop(held);
     waiting.await.unwrap();
 }
@@ -198,7 +221,10 @@ async fn matching_times_and_backfills_search_under_a_permit() {
     while let Poll::Ready(permit) = ready_at_once(store.search_permit()).await {
         held.push(permit);
     }
-    assert!(!held.is_empty());
+    assert_eq!(
+        held.len(),
+        std::thread::available_parallelism().map_or(4, usize::from)
+    );
 
     let at = |seconds| Some(Timestamp { seconds, nanos: 0 });
     let mut matching = pin!(grpc.list_schedule_matching_times(Request::new(

@@ -1,0 +1,582 @@
+//! Workflow task completion must agree with history about both the first
+//! rejected command and the fields of a successful scheduling command.
+
+use super::*;
+use enums::WorkflowTaskFailedCause as Cause;
+use tokeira_proto::public::temporal::api::command::v1::{
+    RequestCancelExternalWorkflowExecutionCommandAttributes as Cancel,
+    SignalExternalWorkflowExecutionCommandAttributes as Signal,
+};
+
+async fn service() -> WorkflowServiceGrpc {
+    let grpc = grpc_with_registered_attributes().await;
+    grpc.register_namespace(Request::new(register("shipping", period(86400, 0))))
+        .await
+        .unwrap();
+    grpc
+}
+
+async fn complete(grpc: &WorkflowServiceGrpc, commands: Vec<Command>) -> Vec<HistoryEvent> {
+    let run = grpc
+        .start_workflow_execution(Request::new(start_request("parent")))
+        .await
+        .unwrap()
+        .into_inner();
+    let task = legacy_poll(grpc, false).await;
+    grpc.respond_workflow_task_completed(Request::new(legacy_reply(
+        task.task_token,
+        false,
+        commands,
+    )))
+    .await
+    .unwrap();
+    run_history(grpc, "parent", &run.run_id).await
+}
+
+fn targets(namespace: &str) -> [Command; 3] {
+    [
+        child_command(StartChildWorkflowExecutionCommandAttributes {
+            namespace: namespace.into(),
+            workflow_id: "child".into(),
+            workflow_type: start_request("child").workflow_type,
+            ..Default::default()
+        }),
+        Command {
+            command_type: enums::CommandType::SignalExternalWorkflowExecution as i32,
+            attributes: Some(
+                command::Attributes::SignalExternalWorkflowExecutionCommandAttributes(Signal {
+                    namespace: namespace.into(),
+                    execution: Some(WorkflowExecution {
+                        workflow_id: "signal".into(),
+                        run_id: String::new(),
+                    }),
+                    signal_name: "poke".into(),
+                    ..Default::default()
+                }),
+            ),
+            ..Default::default()
+        },
+        Command {
+            command_type: enums::CommandType::RequestCancelExternalWorkflowExecution as i32,
+            attributes: Some(
+                command::Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
+                    Cancel {
+                        namespace: namespace.into(),
+                        workflow_id: "cancel".into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ..Default::default()
+        },
+    ]
+}
+
+async fn accepted(grpc: &WorkflowServiceGrpc, name: &str, id: NamespaceId) {
+    let history = complete(grpc, targets(name).into()).await;
+    let mut initiated = Vec::new();
+    for event in history {
+        match event.attributes.unwrap() {
+            Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(a) => {
+                initiated.push(a.namespace_id)
+            }
+            Attributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(a) => {
+                initiated.push(a.namespace_id)
+            }
+            Attributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(a) => {
+                initiated.push(a.namespace_id)
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(initiated, vec![id.0.to_string(); 3]);
+}
+
+async fn refused_targets(commands: [Command; 3]) {
+    for (cmd, cause) in commands.into_iter().zip([
+        Cause::BadStartChildExecutionAttributes,
+        Cause::BadSignalWorkflowExecutionAttributes,
+        Cause::BadRequestCancelExternalWorkflowExecutionAttributes,
+    ]) {
+        assert_command_failure_on(
+            service().await,
+            vec![cmd],
+            cause,
+            &format!("{cause:?}: cross namespace commands are not allowed"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn cross_namespace_commands_compare_resolved_ids() {
+    for name in ["", "default", "alias"] {
+        let grpc = build_grpc_with_namespaces(
+            Arc::new(InMemoryStore::default()),
+            vec![
+                ResolvedNamespace::default(),
+                ResolvedNamespace {
+                    name: "alias".into(),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await;
+        accepted(&grpc, name, tokeira_types::DEFAULT_NAMESPACE_ID).await;
+    }
+    refused_targets(targets("shipping")).await;
+}
+
+#[tokio::test]
+async fn cross_namespace_denial_precedes_target_fields() {
+    let mut commands = targets("shipping");
+    for cmd in &mut commands {
+        match cmd.attributes.as_mut().unwrap() {
+            command::Attributes::StartChildWorkflowExecutionCommandAttributes(a) => {
+                a.workflow_id.clear()
+            }
+            command::Attributes::SignalExternalWorkflowExecutionCommandAttributes(a) => {
+                a.execution.as_mut().unwrap().run_id = "bad".into()
+            }
+            command::Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(a) => {
+                a.run_id = "bad".into()
+            }
+            _ => unreachable!(),
+        }
+    }
+    refused_targets(commands.clone()).await;
+    let [_, mut signal, mut cancel] = commands;
+    let command::Attributes::SignalExternalWorkflowExecutionCommandAttributes(a) =
+        signal.attributes.as_mut().unwrap()
+    else {
+        unreachable!()
+    };
+    a.namespace.clear();
+    let command::Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(a) =
+        cancel.attributes.as_mut().unwrap()
+    else {
+        unreachable!()
+    };
+    a.namespace.clear();
+    assert_command_failure(
+        vec![signal],
+        Cause::BadSignalWorkflowExecutionAttributes,
+        "BadSignalWorkflowExecutionAttributes: Invalid RunId set on SignalExternalWorkflowExecutionCommand. \
+         WorkflowId=signal Namespace= RunId=bad SignalName=poke",
+    ).await;
+    assert_command_failure(
+        vec![cancel],
+        Cause::BadRequestCancelExternalWorkflowExecutionAttributes,
+        "BadRequestCancelExternalWorkflowExecutionAttributes: Invalid RunId set on RequestCancelExternalWorkflowExecutionCommand. \
+         WorkflowId=cancel RunId=bad Namespace=",
+    ).await;
+}
+
+#[tokio::test]
+async fn signal_checks_workflow_id_before_run_id() {
+    let [_, mut signal, _] = targets("");
+    let command::Attributes::SignalExternalWorkflowExecutionCommandAttributes(attrs) =
+        signal.attributes.as_mut().unwrap()
+    else {
+        unreachable!()
+    };
+    let execution = attrs.execution.as_mut().unwrap();
+    execution.workflow_id.clear();
+    execution.run_id = "bad".into();
+    assert_command_failure(
+        vec![signal],
+        Cause::BadSignalWorkflowExecutionAttributes,
+        "BadSignalWorkflowExecutionAttributes: WorkflowId is not set on SignalExternalWorkflowExecutionCommand. \
+         Namespace= RunId=bad SignalName=poke",
+    ).await;
+}
+
+#[tokio::test]
+async fn cancel_checks_workflow_id_before_run_id() {
+    let [_, _, mut cancel] = targets("");
+    let command::Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(attrs) =
+        cancel.attributes.as_mut().unwrap()
+    else {
+        unreachable!()
+    };
+    attrs.workflow_id.clear();
+    attrs.run_id = "bad".into();
+    assert_command_failure(
+        vec![cancel],
+        Cause::BadRequestCancelExternalWorkflowExecutionAttributes,
+        "BadRequestCancelExternalWorkflowExecutionAttributes: WorkflowId is not set on RequestCancelExternalWorkflowExecutionCommand. \
+         Namespace= RunId=bad",
+    ).await;
+}
+
+#[tokio::test]
+async fn external_target_lengths_use_bytes_and_preserve_the_wire_run_id() {
+    let long = "é".repeat(500) + "x";
+    for (namespace, id, run) in [
+        (long.as_str(), long.as_str(), "bad"),
+        ("", long.as_str(), "AABBCCDD-1234-5678-9012-123456789ABC"),
+    ] {
+        let [_, mut signal, mut cancel] = targets(namespace);
+        let command::Attributes::SignalExternalWorkflowExecutionCommandAttributes(attrs) =
+            signal.attributes.as_mut().unwrap()
+        else {
+            unreachable!()
+        };
+        attrs.execution = Some(WorkflowExecution {
+            workflow_id: id.into(),
+            run_id: run.into(),
+        });
+        let command::Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(attrs) =
+            cancel.attributes.as_mut().unwrap()
+        else {
+            unreachable!()
+        };
+        attrs.workflow_id = id.into();
+        attrs.run_id = run.into();
+        let (signal_error, cancel_error) = if namespace.is_empty() {
+            (
+                format!(
+                    "WorkflowId on SignalExternalWorkflowExecutionCommand exceeds length limit. WorkflowId={id} Length=1001 Limit=1000 Namespace= RunId={run} SignalName=poke"
+                ),
+                format!(
+                    "WorkflowId on RequestCancelExternalWorkflowExecutionCommand exceeds length limit. WorkflowId={id} Length=1001 Limit=1000 RunId={run} Namespace="
+                ),
+            )
+        } else {
+            (
+                format!(
+                    "Namespace on SignalExternalWorkflowExecutionCommand exceeds length limit. WorkflowId={id} Namespace={namespace} Length=1001 Limit=1000 RunId={run} SignalName=poke"
+                ),
+                format!(
+                    "Namespace on RequestCancelExternalWorkflowExecutionCommand exceeds length limit. WorkflowId={id} RunId={run} Namespace={namespace} Length=1001 Limit=1000"
+                ),
+            )
+        };
+        for (cmd, cause, error) in [
+            (
+                signal,
+                Cause::BadSignalWorkflowExecutionAttributes,
+                signal_error,
+            ),
+            (
+                cancel,
+                Cause::BadRequestCancelExternalWorkflowExecutionAttributes,
+                cancel_error,
+            ),
+        ] {
+            let grpc = build_grpc_with_namespaces(
+                Arc::new(InMemoryStore::default()),
+                vec![
+                    ResolvedNamespace::default(),
+                    ResolvedNamespace {
+                        name: long.clone(),
+                        ..Default::default()
+                    },
+                ],
+            )
+            .await;
+            assert_command_failure_on(grpc, vec![cmd], cause, &format!("{cause:?}: {error}")).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn cross_namespace_denial_follows_mapping_and_execution_presence() {
+    let [mut child, mut signal, _] = targets("shipping");
+    let command::Attributes::StartChildWorkflowExecutionCommandAttributes(a) =
+        child.attributes.as_mut().unwrap()
+    else {
+        unreachable!()
+    };
+    a.search_attributes = attributes(&[("CustomKeyword", nil())]);
+    assert_command_failure_on(
+        service().await,
+        vec![child],
+        Cause::BadSearchAttributes,
+        "BadSearchAttributes: Namespace shipping has no mapping defined for search attribute CustomKeyword",
+    ).await;
+    let command::Attributes::SignalExternalWorkflowExecutionCommandAttributes(a) =
+        signal.attributes.as_mut().unwrap()
+    else {
+        unreachable!()
+    };
+    a.execution = None;
+    assert_command_failure_on(
+        service().await,
+        vec![signal],
+        Cause::BadSignalWorkflowExecutionAttributes,
+        "BadSignalWorkflowExecutionAttributes: Execution is not set on SignalExternalWorkflowExecutionCommand.",
+    ).await;
+}
+
+#[tokio::test]
+async fn cross_namespace_denial_stays_at_the_command_position() {
+    let [child, _, _] = targets("shipping");
+    let [_, signal, _] = targets("unknown");
+    assert_command_failure_on(
+        service().await,
+        vec![schedule_on_deployment_queue(), child, signal],
+        Cause::BadStartChildExecutionAttributes,
+        "BadStartChildExecutionAttributes: cross namespace commands are not allowed",
+    )
+    .await;
+}
+
+#[cfg(feature = "conformance")]
+#[tokio::test]
+async fn cross_namespace_override_allows_commands_until_cleared() {
+    const KEY: &str = "system.enableCrossNamespaceCommands";
+    tokeira_edge::conformance::overrides::install(
+        tokeira_edge::conformance::overrides::OverrideReads {
+            read_bool: |key| tokeira_conformance::overrides().get_bool(key),
+            read_i64: |_| None,
+            read_duration: |_| None,
+            read_json: |_| None,
+        },
+    );
+    let registry = tokeira_conformance::overrides();
+    registry
+        .set(KEY, tokeira_conformance::OverrideValue::Bool(true))
+        .unwrap();
+    let shipping = ResolvedNamespace::active("shipping");
+    let id = shipping.namespace_id;
+    let grpc = build_grpc_with_namespaces(
+        Arc::new(InMemoryStore::default()),
+        vec![ResolvedNamespace::default(), shipping],
+    )
+    .await;
+    accepted(&grpc, "shipping", id).await;
+    registry.clear(KEY);
+    refused_targets(targets("shipping")).await;
+}
+
+#[tokio::test]
+async fn activity_names_before_timeouts_with_valid_priority() {
+    let long = "é".repeat(500) + "x";
+    for (id, kind, reason) in [
+        ("", Some("work"), "activityId is not set"),
+        ("a", None, "activityType is not set"),
+        (
+            long.as_str(),
+            Some("work"),
+            "activityId exceeds length limit. Length=1001 Limit=1000",
+        ),
+        (
+            "a",
+            Some(long.as_str()),
+            "activityType exceeds length limit. Length=1001 Limit=1000",
+        ),
+    ] {
+        let cmd = activity_command(|a| {
+            a.priority = Some(Priority {
+                priority_key: 1,
+                ..Default::default()
+            });
+            a.activity_id = id.into();
+            a.activity_type = kind.map(|name| ActivityType { name: name.into() });
+            a.start_to_close_timeout = period(-1, 0);
+        });
+        assert_command_failure(
+            vec![cmd],
+            Cause::BadScheduleActivityAttributes,
+            &format!("BadScheduleActivityAttributes: {reason}"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn activity_queue_and_required_names_precede_retry_and_lengths() {
+    for (queue, reason) in [
+        (None, "taskQueue is not set"),
+        (Some(TaskQueue::default()), "missing task queue name"),
+        (
+            Some(TaskQueue {
+                name: "q".repeat(1001),
+                ..Default::default()
+            }),
+            "taskQueue length exceeds limit",
+        ),
+        (
+            Some(TaskQueue {
+                name: "temporal-sys-per-ns-private".into(),
+                kind: enums::TaskQueueKind::Sticky as i32,
+                normal_name: "q".repeat(1001),
+            }),
+            "taskQueue length exceeds limit",
+        ),
+    ] {
+        let cmd = activity_command(|a| {
+            a.priority = Some(Priority {
+                priority_key: 1,
+                ..Default::default()
+            });
+            a.task_queue = queue;
+            a.start_to_close_timeout = period(-1, 0);
+        });
+        assert_command_failure(
+            vec![cmd],
+            Cause::BadScheduleActivityAttributes,
+            &format!("BadScheduleActivityAttributes: {reason}"),
+        )
+        .await;
+    }
+    for (queue, id, reason) in [
+        (
+            "temporal-sys-per-ns-".to_owned() + &"x".repeat(1000),
+            "",
+            "taskQueue length exceeds limit",
+        ),
+        ("q".repeat(1001), "a", "taskQueue length exceeds limit"),
+        ("q".into(), "", "activityId is not set"),
+        (
+            "q".into(),
+            &"x".repeat(1001),
+            "MaximumAttempts cannot be negative on retry policy.",
+        ),
+    ] {
+        let cmd = activity_command(|a| {
+            a.task_queue.as_mut().unwrap().name = queue;
+            a.activity_id = id.into();
+            a.retry_policy = Some(RetryPolicy {
+                maximum_attempts: -1,
+                ..Default::default()
+            });
+            a.start_to_close_timeout = period(-1, 0);
+        });
+        assert_command_failure(
+            vec![cmd],
+            Cause::BadScheduleActivityAttributes,
+            &format!("BadScheduleActivityAttributes: {reason}"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn activity_id_fairness_precedes_priority_validation() {
+    let cmd = activity_command(|a| {
+        a.activity_id = "x-temporal-internal-fairness-key[client:-1]suffix".into();
+        a.start_to_close_timeout = period(-1, 0);
+    });
+    assert_command_failure(
+        vec![cmd],
+        Cause::BadScheduleActivityAttributes,
+        "BadScheduleActivityAttributes: invalid priorities: must be greater than zero",
+    )
+    .await;
+    let priority = Priority {
+        priority_key: 3,
+        fairness_key: "original".into(),
+        fairness_weight: 4.0,
+    };
+    let ids = [
+        "x-temporal-internal-fairness-key[client:1.25]suffix",
+        "x-temporal-internal-fairness-key[bad:1:2]",
+        "ordinary",
+    ];
+    let commands = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            activity_command(|a| {
+                a.activity_id = id.to_string();
+                a.priority = Some(Priority {
+                    fairness_weight: if i == 0 { -1.0 } else { 4.0 },
+                    ..priority.clone()
+                });
+            })
+        })
+        .collect();
+    let history = complete(&service().await, commands).await;
+    let scheduled: Vec<_> = history
+        .into_iter()
+        .filter_map(|event| match event.attributes? {
+            Attributes::ActivityTaskScheduledEventAttributes(a) => {
+                Some((a.activity_id, a.priority.unwrap()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        scheduled,
+        vec![
+            (
+                ids[0].into(),
+                Priority {
+                    fairness_key: "client".into(),
+                    fairness_weight: 1.25,
+                    ..priority.clone()
+                }
+            ),
+            (ids[1].into(), priority.clone()),
+            (ids[2].into(), priority),
+        ]
+    );
+}
+
+fn translated_priority(id: &str, original: Option<Priority>) -> Option<tokeira_kernel::Priority> {
+    let cmd = activity_command(|a| {
+        a.priority = original;
+        a.activity_id = id.into();
+    });
+    let tokeira_kernel::WorkflowCommand::ScheduleActivity {
+        priority,
+        activity_id,
+        ..
+    } = tokeira_edge::grpc::translate::proto_command_to_workflow_command(cmd, "default").unwrap()
+    else {
+        panic!("unexpected refusal for {id}")
+    };
+    assert_eq!(activity_id, id);
+    priority
+}
+
+#[test]
+fn activity_id_fairness_parses_the_whole_weight_as_float32() {
+    for (text, weight) in [
+        ("+1_2.5e-1", 1.25),
+        ("0X_1.4p+0", 1.25),
+        ("0x1.0000010000000001p0", 1.0f32.next_up()),
+        ("0x1p-149", f32::from_bits(1)),
+        ("1e-100", 0.0),
+        ("+INFINITY", f32::INFINITY),
+        ("NaN", f32::NAN),
+    ] {
+        let id = format!("x-temporal-internal-fairness-key[:{text}]tail");
+        let actual = translated_priority(&id, None).unwrap();
+        assert_eq!(actual.fairness_key, "");
+        assert_eq!(actual.fairness_weight.to_bits(), weight.to_bits(), "{text}");
+    }
+    for text in [
+        "", "abc", " 1", "1 ", "1__2", "1:2", "1e99", "+NaN", "0x1", "0x1p128", "0x.p0",
+    ] {
+        let id = format!("x-temporal-internal-fairness-key[key:{text}]");
+        assert_eq!(translated_priority(&id, None), None, "{text}");
+    }
+    for id in [
+        "x-temporal-internal-fairness-key[key]",
+        "x-temporal-internal-fairness-key[key:2",
+        "other-x-temporal-internal-fairness-key[key:2]",
+        "x-temporal-internal-fairness-key[key]:2]",
+    ] {
+        assert_eq!(translated_priority(id, None), None);
+    }
+}
+
+proptest! {
+    // Feature: temporal-v1.32-compatibility, Property 17
+    // An encoded weight replaces both fairness fields while preserving the priority key.
+    #[test]
+    fn activity_id_fairness_preserves_the_priority_key(
+        key in "[a-zé]{0,32}", priority_key in 0..=i32::MAX, weight in 0u32..=0x7f7fffff,
+    ) {
+        let weight = f32::from_bits(weight);
+        let id = format!("x-temporal-internal-fairness-key[{key}:{weight}]suffix");
+        let original = Priority { priority_key, fairness_key: "original".into(), fairness_weight: -1.0 };
+        let actual = translated_priority(&id, Some(original)).unwrap();
+        prop_assert_eq!(actual.priority_key, priority_key);
+        prop_assert_eq!(actual.fairness_key, key);
+        prop_assert_eq!(actual.fairness_weight, weight);
+    }
+}

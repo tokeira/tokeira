@@ -416,10 +416,23 @@ pub struct PollWorkflowTaskQueueResponse {
     pub poller_scaling_decision: Option<i32>,
 }
 
+/// A signal or cancellation must retain its target for authorization and
+/// namespace resolution even if the wire execution cannot be represented
+/// (service/history/api/command_attr_validator.go:265-293,310-345 @ v1.32.0).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExternalCommandError {
+    /// A signal needs its execution before checking namespace IDs.
+    MissingExecution,
+    /// The target error includes the run ID exactly as the worker supplied it.
+    InvalidTarget(String),
+}
+
 /// Wire inputs whose validation depends on the destination namespace or the
 /// authoritative close. The index follows any inserted protocol messages.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CommandAdmission {
+    /// Keep an unrepresentable target attached to its command until lookup.
+    pub external_error: Option<ExternalCommandError>,
     /// Preserve original bytes until the namespace supplies the type.
     pub search_attributes: Option<tokeira_proto::common::SearchAttributes>,
     /// Converting durations loses mixed signs. Retain the first timing

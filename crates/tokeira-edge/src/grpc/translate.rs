@@ -112,9 +112,9 @@ use crate::{
         DescribeTaskQueueResponse as EdgeDescribeTaskQueueResponse,
         DescribeWorkflowExecutionRequest,
         ExecuteMultiOperationRequest as EdgeExecuteMultiOperationRequest,
-        ExecuteMultiOperationResponse as EdgeExecuteMultiOperationResponse, Link as EdgeLink,
-        LinkWorkflowEventReference, ListActivityExecutionsRequest, ListActivityExecutionsResponse,
-        ListNamespacesResponse as EdgeListNamespacesResponse,
+        ExecuteMultiOperationResponse as EdgeExecuteMultiOperationResponse, ExternalCommandError,
+        Link as EdgeLink, LinkWorkflowEventReference, ListActivityExecutionsRequest,
+        ListActivityExecutionsResponse, ListNamespacesResponse as EdgeListNamespacesResponse,
         ListTaskQueuePartitionsRequest as EdgeListTaskQueuePartitionsRequest,
         ListTaskQueuePartitionsResponse as EdgeListTaskQueuePartitionsResponse,
         ListWorkflowExecutionsRequest, ListWorkflowExecutionsResponse, MultiOperationFailure,
@@ -372,14 +372,14 @@ fn validate_activity_attributes(
     retry_policy: Option<&proto_common::RetryPolicy>,
     priority: Option<&proto_common::Priority>,
     max_id_length: usize,
-) -> Result<(), ProtoConversionError> {
+) -> Result<(RetryPolicy, Option<KernelPriority>), ProtoConversionError> {
     if activity_id.is_empty() {
         return Err(invalid_argument("activityId is not set"));
     }
     if activity_type.is_empty() {
         return Err(invalid_argument("activityType is not set"));
     }
-    validate_activity_retry_policy(activity_retry_policy_with_defaults(retry_policy))?;
+    let policy = validate_activity_retry_policy(activity_retry_policy_with_defaults(retry_policy))?;
     for (field, value) in [("activityId", activity_id), ("activityType", activity_type)] {
         if value.len() > max_id_length {
             return Err(ProtoConversionError::InvalidArgument(format!(
@@ -388,10 +388,13 @@ fn validate_activity_attributes(
             )));
         }
     }
-    priority_to_edge(priority).map_err(|error| {
-        ProtoConversionError::InvalidArgument(format!("invalid priorities: {error}"))
-    })?;
-    Ok(())
+    let priority = priority.map(priority_to_kernel);
+    if let Some(priority) = &priority {
+        priority.validate().map_err(|error| {
+            ProtoConversionError::InvalidArgument(format!("invalid priorities: {error}"))
+        })?;
+    }
+    Ok((policy, priority))
 }
 
 /// Validate standalone activity timeouts before folding away the wire signs.
@@ -1279,10 +1282,6 @@ fn parent_close_policy_from_domain(value: ParentClosePolicy) -> i32 {
         ParentClosePolicy::Abandon => 2,
         ParentClosePolicy::RequestCancel => 3,
     }
-}
-
-fn invalid_run_id(run_id: &str) -> ProtoConversionError {
-    ProtoConversionError::InvalidArgument(format!("Invalid RunId {run_id}."))
 }
 
 /// The google/uuid v1.6.0 function a run ID check mirrors. v1.32.0 checks a
@@ -7293,7 +7292,6 @@ fn invalid_command_attributes(
     attributes: &Attributes,
     default_namespace: &str,
 ) -> Option<WorkflowCommand> {
-    let mut task_queue = "";
     let mut namespace = default_namespace;
     let search_attributes = match attributes {
         Attributes::StartChildWorkflowExecutionCommandAttributes(a) => {
@@ -7348,98 +7346,6 @@ fn invalid_command_attributes(
                 "ScheduledEventId is not set on RequestCancelActivityTaskCommand.".to_owned()
             }),
         ),
-        Attributes::ScheduleActivityTaskCommandAttributes(a) => {
-            let queue_error = activity_task_queue_error(a.task_queue.as_ref());
-            // Only a well-formed queue reaches the kernel's reserved-name
-            // check, which precedes the other attribute checks.
-            if queue_error.is_none() {
-                task_queue = a.task_queue.as_ref().map_or("", |q| q.name.as_str());
-            }
-            (
-                WorkflowTaskFailedCause::BadScheduleActivityAttributes,
-                queue_error.or_else(|| invalid_activity_duration(a)),
-            )
-        }
-        Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(a) => (
-            WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes,
-            if a.workflow_id.is_empty() {
-                Some(format!(
-                    "WorkflowId is not set on RequestCancelExternalWorkflowExecutionCommand. \
-                     Namespace={} RunId={}",
-                    a.namespace, a.run_id
-                ))
-            } else if exceeds_id_length_limit(&a.workflow_id) {
-                Some(format!(
-                    "WorkflowId on RequestCancelExternalWorkflowExecutionCommand exceeds length limit. \
-                     WorkflowId={} Length={} Limit={MAX_ID_LENGTH_LIMIT} RunId={} Namespace={}",
-                    a.workflow_id,
-                    a.workflow_id.len(),
-                    a.run_id,
-                    a.namespace
-                ))
-            } else if !a.run_id.is_empty() && command_run_id(&a.run_id).is_none() {
-                Some(format!(
-                    "Invalid RunId set on RequestCancelExternalWorkflowExecutionCommand. \
-                     WorkflowId={} RunId={} Namespace={}",
-                    a.workflow_id, a.run_id, a.namespace
-                ))
-            } else {
-                // A NUL in the target's ID is refused by the kernel, after the
-                // pending-cancel limit that follows this validator.
-                None
-            },
-        ),
-        Attributes::SignalExternalWorkflowExecutionCommandAttributes(a) => {
-            let Some(execution) = &a.execution else {
-                return Some(WorkflowCommand::InvalidDuration {
-                    cause: WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
-                    message: "Execution is not set on SignalExternalWorkflowExecutionCommand."
-                        .into(),
-                    workflow_type: String::new(),
-                    task_queue: String::new(),
-                });
-            };
-            (
-                WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
-                if execution.workflow_id.is_empty() {
-                    Some(format!(
-                        "WorkflowId is not set on SignalExternalWorkflowExecutionCommand. \
-                         Namespace={} RunId={} SignalName={}",
-                        a.namespace, execution.run_id, a.signal_name
-                    ))
-                } else if exceeds_id_length_limit(&execution.workflow_id) {
-                    Some(format!(
-                        "WorkflowId on SignalExternalWorkflowExecutionCommand exceeds length limit. \
-                         WorkflowId={} Length={} Limit={MAX_ID_LENGTH_LIMIT} Namespace={} RunId={} SignalName={}",
-                        execution.workflow_id,
-                        execution.workflow_id.len(),
-                        a.namespace,
-                        execution.run_id,
-                        a.signal_name
-                    ))
-                } else if !execution.run_id.is_empty()
-                    && command_run_id(&execution.run_id).is_none()
-                {
-                    Some(format!(
-                        "Invalid RunId set on SignalExternalWorkflowExecutionCommand. \
-                         WorkflowId={} Namespace={} RunId={} SignalName={}",
-                        execution.workflow_id, a.namespace, execution.run_id, a.signal_name
-                    ))
-                } else if a.signal_name.is_empty() {
-                    // The validator's last check
-                    // (service/history/api/command_attr_validator.go:343-345 @ v1.32.0).
-                    // A NUL in the target's ID is refused by the kernel, after
-                    // the pending-signals limit and the input size.
-                    Some(format!(
-                        "SignalName is not set on SignalExternalWorkflowExecutionCommand. \
-                         WorkflowId={} Namespace={} RunId={}",
-                        execution.workflow_id, a.namespace, execution.run_id
-                    ))
-                } else {
-                    None
-                },
-            )
-        }
         Attributes::ScheduleNexusOperationCommandAttributes(a) => (
             WorkflowTaskFailedCause::BadScheduleNexusOperationAttributes,
             invalid_nexus_duration(a),
@@ -7450,7 +7356,7 @@ fn invalid_command_attributes(
         cause,
         message,
         workflow_type: String::new(),
-        task_queue: task_queue.to_owned(),
+        task_queue: String::new(),
     })
 }
 
@@ -7459,23 +7365,26 @@ fn invalid_command_attributes(
 /// workflow's queue, so the kernel makes it next
 /// (chasm/lib/activity/validator.go:64-66 and
 /// common/tqid/task_queue_validator.go:73-147 @ v1.32.0).
-fn activity_task_queue_error(task_queue: Option<&taskqueue_proto::TaskQueue>) -> Option<String> {
-    let Some(task_queue) = task_queue else {
-        return Some("taskQueue is not set".to_owned());
-    };
+fn activity_task_queue(
+    task_queue: Option<&taskqueue_proto::TaskQueue>,
+) -> Result<&taskqueue_proto::TaskQueue, String> {
+    let task_queue = task_queue.ok_or_else(|| "taskQueue is not set".to_owned())?;
     if task_queue.name.is_empty() {
-        return Some("missing task queue name".to_owned());
+        return Err("missing task queue name".to_owned());
     }
     if exceeds_id_length_limit(&task_queue.name) {
-        return Some("taskQueue length exceeds limit".to_owned());
+        return Err("taskQueue length exceeds limit".to_owned());
     }
     if task_queue.name.starts_with("/_sys/") {
-        return Some("task queue name cannot start with reserved prefix /_sys/".to_owned());
+        return Err("task queue name cannot start with reserved prefix /_sys/".to_owned());
     }
     // A sticky queue's normal name gets the length check only.
-    (task_queue.kind == enums::TaskQueueKind::Sticky as i32
-        && exceeds_id_length_limit(&task_queue.normal_name))
-    .then(|| "taskQueue length exceeds limit".to_owned())
+    if task_queue.kind == enums::TaskQueueKind::Sticky as i32
+        && exceeds_id_length_limit(&task_queue.normal_name)
+    {
+        return Err("taskQueue length exceeds limit".to_owned());
+    }
+    Ok(task_queue)
 }
 
 // An empty ID, then its length, as both timer validators check them
@@ -7502,24 +7411,20 @@ fn invalid_timer_duration(attrs: &command::StartTimerCommandAttributes) -> Optio
         })
 }
 
+#[path = "activity_fairness.rs"]
+mod activity_fairness;
+
+// Retry validation precedes the length and priority checks. Only the raw
+// timeout signs remain to check here (chasm/lib/activity/validator.go:101-128 @ v1.32.0).
 fn invalid_activity_duration(
     attrs: &command::ScheduleActivityTaskCommandAttributes,
 ) -> Option<String> {
-    validate_activity_attributes(
-        &attrs.activity_id,
-        attrs.activity_type.as_ref().map_or("", |kind| &kind.name),
-        attrs.retry_policy.as_ref(),
-        attrs.priority.as_ref(),
-        MAX_ID_LENGTH_LIMIT,
+    validate_activity_durations(
+        attrs.schedule_to_close_timeout.as_ref(),
+        attrs.schedule_to_start_timeout.as_ref(),
+        attrs.start_to_close_timeout.as_ref(),
+        attrs.heartbeat_timeout.as_ref(),
     )
-    .and_then(|_| {
-        validate_activity_durations(
-            attrs.schedule_to_close_timeout.as_ref(),
-            attrs.schedule_to_start_timeout.as_ref(),
-            attrs.start_to_close_timeout.as_ref(),
-            attrs.heartbeat_timeout.as_ref(),
-        )
-    })
     .err()
     .map(|error| error.to_string())
 }
@@ -7602,6 +7507,107 @@ pub(crate) fn child_attribute_error(
     ))
 }
 
+// Even a valid UUID can lose its original spelling when parsed. Capture the
+// first target error while the wire fields are intact, but defer it until
+// the namespace check (service/history/api/command_attr_validator.go:271-293,318-345 @ v1.32.0).
+fn external_run_id(
+    namespace: &str,
+    id: &str,
+    run: &str,
+    signal: Option<&str>,
+    admission: &mut CommandAdmission,
+) -> Option<RunId> {
+    let limit = MAX_ID_LENGTH_LIMIT;
+    let message = if id.is_empty() {
+        match signal {
+            Some(name) => format!(
+                "WorkflowId is not set on SignalExternalWorkflowExecutionCommand. Namespace={namespace} RunId={run} SignalName={name}"
+            ),
+            None => format!(
+                "WorkflowId is not set on RequestCancelExternalWorkflowExecutionCommand. Namespace={namespace} RunId={run}"
+            ),
+        }
+    } else if exceeds_id_length_limit(namespace) {
+        let len = namespace.len();
+        match signal {
+            Some(name) => format!(
+                "Namespace on SignalExternalWorkflowExecutionCommand exceeds length limit. WorkflowId={id} Namespace={namespace} Length={len} Limit={limit} RunId={run} SignalName={name}"
+            ),
+            None => format!(
+                "Namespace on RequestCancelExternalWorkflowExecutionCommand exceeds length limit. WorkflowId={id} RunId={run} Namespace={namespace} Length={len} Limit={limit}"
+            ),
+        }
+    } else if exceeds_id_length_limit(id) {
+        let len = id.len();
+        match signal {
+            Some(name) => format!(
+                "WorkflowId on SignalExternalWorkflowExecutionCommand exceeds length limit. WorkflowId={id} Length={len} Limit={limit} Namespace={namespace} RunId={run} SignalName={name}"
+            ),
+            None => format!(
+                "WorkflowId on RequestCancelExternalWorkflowExecutionCommand exceeds length limit. WorkflowId={id} Length={len} Limit={limit} RunId={run} Namespace={namespace}"
+            ),
+        }
+    } else {
+        let run_id = command_run_id(run);
+        if run.is_empty() || run_id.is_some() {
+            if signal != Some("") {
+                return run_id;
+            }
+            format!(
+                "SignalName is not set on SignalExternalWorkflowExecutionCommand. WorkflowId={id} Namespace={namespace} RunId={run}"
+            )
+        } else {
+            match signal {
+                Some(name) => format!(
+                    "Invalid RunId set on SignalExternalWorkflowExecutionCommand. WorkflowId={id} Namespace={namespace} RunId={run} SignalName={name}"
+                ),
+                None => format!(
+                    "Invalid RunId set on RequestCancelExternalWorkflowExecutionCommand. WorkflowId={id} RunId={run} Namespace={namespace}"
+                ),
+            }
+        }
+    };
+    admission.external_error = Some(ExternalCommandError::InvalidTarget(message));
+    None
+}
+
+/// A missing signal execution precedes the namespace check. Other target
+/// faults follow it (service/history/api/command_attr_validator.go:263-295,308-345 @ v1.32.0).
+pub(crate) fn external_command_failure(
+    command: &WorkflowCommand,
+    error: Option<&ExternalCommandError>,
+    denied: bool,
+) -> Option<WorkflowCommand> {
+    let cause = match command {
+        WorkflowCommand::SignalExternalWorkflowExecution { .. } => {
+            WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes
+        }
+        WorkflowCommand::RequestCancelExternalWorkflowExecution { .. } => {
+            WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes
+        }
+        _ => return None,
+    };
+    let message = match error {
+        Some(ExternalCommandError::MissingExecution) => {
+            "Execution is not set on SignalExternalWorkflowExecutionCommand.".to_owned()
+        }
+        _ if denied => CROSS_NAMESPACE_DENIED.to_owned(),
+        Some(ExternalCommandError::InvalidTarget(message)) => message.clone(),
+        None => return None,
+    };
+    Some(WorkflowCommand::InvalidDuration {
+        cause,
+        message,
+        workflow_type: String::new(),
+        task_queue: String::new(),
+    })
+}
+
+/// Keep the validator text bare (service/history/api/command_attr_validator.go:597-599 @ v1.32.0).
+/// Task failure supplies the command-specific prefix
+/// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1555-1570,1614-1620 @ v1.32.0).
+pub(crate) const CROSS_NAMESPACE_DENIED: &str = "cross namespace commands are not allowed";
+
 /// A wire fault must occupy the child's command position so a prior command
 /// can still fail the task (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1188-1201 @ v1.32.0).
 pub(crate) fn invalid_child(message: String) -> WorkflowCommand {
@@ -7660,6 +7666,11 @@ pub fn proto_command_to_workflow_command(
         return Ok(WorkflowCommand::InvalidSearchAttributes {
             message: crate::search_attribute_admission::missing_mapping(default_namespace, name),
         });
+    }
+    if let Some(failure) =
+        external_command_failure(&command, admission.external_error.as_ref(), false)
+    {
+        return Ok(failure);
     }
     match command.semantic_command() {
         WorkflowCommand::StartChildWorkflow {
@@ -7733,25 +7744,40 @@ fn proto_command_to_workflow_command_with_identities(
     }
 
     match cmd.attributes {
-        Some(Attributes::ScheduleActivityTaskCommandAttributes(attrs)) => {
+        Some(Attributes::ScheduleActivityTaskCommandAttributes(mut attrs)) => {
+            activity_fairness::apply(&mut attrs);
+            let invalid = |message, queue: &str| WorkflowCommand::InvalidDuration {
+                cause: WorkflowTaskFailedCause::BadScheduleActivityAttributes,
+                message,
+                workflow_type: String::new(),
+                task_queue: queue.to_owned(),
+            };
+            // Only a well-formed queue reaches the reservation check against
+            // the parent's queue. An empty name on a shape error prevents the
+            // kernel from reporting a reservation ahead of it
+            // (common/tqid/task_queue_validator.go:74-85,93-117 @ v1.32.0).
+            let queue = match activity_task_queue(attrs.task_queue.as_ref()) {
+                Ok(queue) => queue,
+                Err(error) => return Ok(invalid(error, "")),
+            };
+            let activity_type = attrs.activity_type.take().unwrap_or_default().name;
+            let (retry_policy, priority) = match validate_activity_attributes(
+                &attrs.activity_id,
+                &activity_type,
+                attrs.retry_policy.as_ref(),
+                attrs.priority.as_ref(),
+                MAX_ID_LENGTH_LIMIT,
+            ) {
+                Ok(validated) => validated,
+                Err(error) => return Ok(invalid(error.to_string(), &queue.name)),
+            };
+            if let Some(message) = invalid_activity_duration(&attrs) {
+                return Ok(invalid(message, &queue.name));
+            }
             Ok(WorkflowCommand::ScheduleActivity {
                 activity_id: attrs.activity_id,
-                activity_type: attrs
-                    .activity_type
-                    .as_ref()
-                    .map(|activity_type| activity_type.name.clone())
-                    .unwrap_or_default(),
-                // `invalid_command_attributes` has refused a missing or empty
-                // queue, as v1.32.0 does (chasm/lib/activity/validator.go:64-66,
-                // common/tqid/task_queue_validator.go:73-147 @ v1.32.0), so a
-                // wire activity always names one. The
-                // kernel's default to the run's queue serves only commands
-                // built through the Rust API.
-                task_queue: attrs
-                    .task_queue
-                    .as_ref()
-                    .map(task_queue_to_domain)
-                    .unwrap_or_default(),
+                activity_type,
+                task_queue: task_queue_to_domain(queue),
                 input: attrs
                     .input
                     .as_ref()
@@ -7760,14 +7786,7 @@ fn proto_command_to_workflow_command_with_identities(
                 header: attrs.header.as_ref().map(headers_to_domain),
                 request_eager_execution: attrs.request_eager_execution,
                 use_workflow_build_id: attrs.use_workflow_build_id,
-                // The scheduled event records the validated policy, including caps
-                // (service/history/historybuilder/event_factory.go:228-245 @ v1.31.0).
-                retry_policy: Some(
-                    validate_activity_retry_policy(activity_retry_policy_with_defaults(
-                        attrs.retry_policy.as_ref(),
-                    ))
-                    .expect("command retry policy validated before translation"),
-                ),
+                retry_policy: Some(retry_policy),
                 deployment: None,
                 build_id: None,
                 schedule_to_close_timeout: activity_timeout_to_time(
@@ -7780,7 +7799,7 @@ fn proto_command_to_workflow_command_with_identities(
                     attrs.start_to_close_timeout.as_ref(),
                 ),
                 heartbeat_timeout: activity_timeout_to_time(attrs.heartbeat_timeout.as_ref()),
-                priority: attrs.priority.as_ref().map(priority_to_kernel),
+                priority,
             })
         }
         Some(Attributes::StartTimerCommandAttributes(attrs)) => {
@@ -7854,15 +7873,18 @@ fn proto_command_to_workflow_command_with_identities(
             })
         }
         Some(Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(attrs)) => {
+            let target_run_id = external_run_id(
+                &attrs.namespace,
+                &attrs.workflow_id,
+                &attrs.run_id,
+                None,
+                admission,
+            );
             Ok(WorkflowCommand::RequestCancelExternalWorkflowExecution {
                 target_namespace_id: NamespaceId(Uuid::nil()),
                 target_namespace: non_empty(attrs.namespace),
                 target_workflow_id: WorkflowId(attrs.workflow_id),
-                // `invalid_command_attributes` has failed the task for a run
-                // ID v1.32.0 refuses.
-                target_run_id: non_empty(attrs.run_id)
-                    .map(|run_id| command_run_id(&run_id).ok_or_else(|| invalid_run_id(&run_id)))
-                    .transpose()?,
+                target_run_id,
                 control: attrs.control,
             })
         }
@@ -8034,19 +8056,24 @@ fn proto_command_to_workflow_command_with_identities(
             })
         }
         Some(Attributes::SignalExternalWorkflowExecutionCommandAttributes(attrs)) => {
-            let execution = attrs
-                .execution
-                .as_ref()
-                .ok_or(ProtoConversionError::MissingField(
-                    "SignalExternalWorkflowExecutionCommandAttributes.execution",
-                ))?;
+            let (workflow_id, target_run_id) = if let Some(execution) = attrs.execution {
+                let run_id = external_run_id(
+                    &attrs.namespace,
+                    &execution.workflow_id,
+                    &execution.run_id,
+                    Some(&attrs.signal_name),
+                    admission,
+                );
+                (execution.workflow_id, run_id)
+            } else {
+                admission.external_error = Some(ExternalCommandError::MissingExecution);
+                (String::new(), None)
+            };
             Ok(WorkflowCommand::SignalExternalWorkflowExecution {
                 target_namespace_id: NamespaceId(Uuid::nil()),
                 target_namespace: non_empty(attrs.namespace),
-                target_workflow_id: WorkflowId(execution.workflow_id.clone()),
-                target_run_id: non_empty(execution.run_id.clone())
-                    .map(|run_id| command_run_id(&run_id).ok_or_else(|| invalid_run_id(&run_id)))
-                    .transpose()?,
+                target_workflow_id: WorkflowId(workflow_id),
+                target_run_id,
                 signal_name: attrs.signal_name,
                 input: attrs
                     .input
@@ -13093,6 +13120,7 @@ mod tests {
             &crate::EmptyVisibilityApi,
             tokeira_types::DEFAULT_NAMESPACE_ID,
             &req.namespace,
+            false,
             &mut req.commands,
             &req.command_sizes,
             &req.command_admission,

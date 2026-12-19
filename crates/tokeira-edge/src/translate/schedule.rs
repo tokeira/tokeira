@@ -566,16 +566,38 @@ pub fn patch_schedule_request_to_edge(
     Ok((namespace_id, domain::ScheduleId(request.schedule_id), patch))
 }
 
+// Admission removes the scheduler's private attributes. Check presence after
+// encoding too, since Describe can drop nil values. Clients distinguish an
+// absent message from an empty map (service/frontend/workflow_handler.go:4556-4560,
+// 5235-5237,6962-6981 @ v1.32.0).
+fn schedule_attributes(attributes: common::SearchAttributes) -> Option<common::SearchAttributes> {
+    (!attributes.indexed_fields.is_empty()).then_some(attributes)
+}
+
+fn schedule_memo(memo: &Memo) -> common::Memo {
+    let mut memo = memo_from_domain(memo);
+    // Temporal overwrites a client-supplied ScheduleInfo at creation and
+    // strips it on read. Tokeira stores no scheduler value under that key.
+    // service/worker/scheduler/workflow.go:88 and
+    // service/frontend/workflow_handler.go:3682,6984-7016 @ v1.32.0.
+    memo.fields.remove("ScheduleInfo");
+    memo
+}
+
+/// Workflow-backed describe uses both cleaners' return values, so each
+/// message is absent when it has no public fields. The start action retains
+/// its own values (service/frontend/workflow_handler.go:4417-4426,4556-4569 @ v1.32.0).
 pub fn describe_schedule_response_to_proto(
     entry: &domain::ScheduleEntry,
 ) -> workflowservice::DescribeScheduleResponse {
     let mut info = schedule_info_to_proto(&entry.info);
     info.state_size_bytes = schedule_state_size_bytes(entry);
+    let memo = schedule_memo(&entry.memo);
     workflowservice::DescribeScheduleResponse {
         schedule: Some(schedule_to_proto(entry)),
         info: Some(info),
-        memo: Some(memo_from_domain(&entry.memo)),
-        search_attributes: Some(search_attributes_without_nil_from_domain(
+        memo: (!memo.fields.is_empty()).then_some(memo),
+        search_attributes: schedule_attributes(search_attributes_without_nil_from_domain(
             &entry.search_attributes,
         )),
         conflict_token: entry.conflict_token.clone(),
@@ -616,6 +638,10 @@ pub fn schedule_state_size_bytes(entry: &domain::ScheduleEntry) -> i64 {
         .max(1)
 }
 
+/// Each entry keeps its memo even when empty and omits empty search attributes.
+/// The default CHASM list path cleans the workflow memo in place and ignores
+/// the cleaner's return value (common/dynamicconfig/constants.go:3159-3161,3174-3176
+/// and service/frontend/workflow_handler.go:3895-3902,5117,5128-5131,5219-5237 @ v1.32.0).
 pub fn list_schedules_response_to_proto(
     entries: Vec<domain::ScheduleEntry>,
     next_page_token: Option<Vec<u8>>,
@@ -625,8 +651,10 @@ pub fn list_schedules_response_to_proto(
             .iter()
             .map(|entry| proto_schedule::ScheduleListEntry {
                 schedule_id: entry.schedule_id.0.clone(),
-                memo: Some(memo_from_domain(&entry.memo)),
-                search_attributes: Some(search_attributes_from_domain(&entry.search_attributes)),
+                memo: Some(schedule_memo(&entry.memo)),
+                search_attributes: schedule_attributes(search_attributes_from_domain(
+                    &entry.search_attributes,
+                )),
                 info: Some(proto_schedule::ScheduleListInfo {
                     state_size_bytes: 0,
                     spec: Some(schedule_spec_to_proto_without_timezone_data(&entry.spec)),

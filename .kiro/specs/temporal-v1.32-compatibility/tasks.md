@@ -332,6 +332,23 @@ reviews each PR against Target_Release before the integration seat merges. Delta
     with invalid priority. The shared ID limit documents its API rationale.
     - _Requirements: 15.17, 15.22_
 
+- [x] 13. Validate command destinations and scheduled activities
+  - [x] 13.1 Check destination IDs after lookup and child name mapping.
+    DONE. Service tests cover all three commands, aliases, inherited targets,
+    missing executions, required workflow IDs, byte limits, the original
+    run ID in errors, command order and the override.
+    They verify the response, failure event and absence of initiations.
+    - _Requirements: 15.23, 15.24, 15.27_
+  - [x] 13.2 Validate the queue, activity ID and type on every schedule.
+    DONE. Service tests check queue shape, reservation, required names,
+    retry policy, byte limits and timeout precedence with valid priority.
+    - _Requirements: 15.17, 15.22, 15.25_
+  - [x] 13.3 Apply fairness fields from the activity ID before validation.
+    DONE. Property 17 checks the ID and priority key across float32 weights.
+    Examples cover malformed hints, suffixes, hexadecimal inputs, invalid
+    priorities and the scheduled event.
+    - _Requirements: 15.17, 15.26_
+
 ## Task Dependency Graph
 
 ```json
@@ -351,7 +368,8 @@ reviews each PR against Target_Release before the integration seat merges. Delta
   "9.1": ["8.2"], "9.2": ["8.2"], "9.3": ["9.2"],
   "10.1": ["9.3"], "10.2": ["9.2"], "10.3": ["9.2"], "10.4": ["10.2"],
   "11.1": ["10.2"], "11.2": ["10.4"],
-  "12.1": ["9.2"], "12.2": ["12.1", "10.1"], "12.3": ["11.2"]
+  "12.1": ["9.2"], "12.2": ["12.1", "10.1"], "12.3": ["11.2"],
+  "13.1": ["10.2"], "13.2": ["12.3"], "13.3": ["13.2"]
 }
 ```
 

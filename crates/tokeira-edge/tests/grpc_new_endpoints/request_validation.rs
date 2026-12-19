@@ -50,6 +50,9 @@ use workflowservice::{
     start_batch_operation_request::Operation as BatchOperation,
 };
 
+#[path = "command_validation.rs"]
+mod command_validation;
+
 #[path = "keyword_list_presence.rs"]
 mod keyword_list_presence;
 
@@ -3679,6 +3682,15 @@ async fn assert_command_failure(
     message: &str,
 ) {
     let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+    assert_command_failure_on(grpc, commands, cause, message).await;
+}
+
+async fn assert_command_failure_on(
+    grpc: WorkflowServiceGrpc,
+    commands: Vec<Command>,
+    cause: enums::WorkflowTaskFailedCause,
+    message: &str,
+) {
     let run = grpc
         .start_workflow_execution(Request::new(start_request("parent")))
         .await
@@ -3702,7 +3714,10 @@ async fn assert_command_failure(
             Some(
                 Attributes::WorkflowTaskCompletedEventAttributes(_)
                 | Attributes::ActivityTaskScheduledEventAttributes(_)
-                | Attributes::WorkflowExecutionContinuedAsNewEventAttributes(_),
+                | Attributes::WorkflowExecutionContinuedAsNewEventAttributes(_)
+                | Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(_)
+                | Attributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(_)
+                | Attributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(_),
             ) => panic!("command took effect"),
             _ => None,
         })

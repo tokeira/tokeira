@@ -380,6 +380,29 @@ New functions in `crates/tokeira-edge/src/translate/schedule.rs`:
 | `schedule_spec_to_proto()` | domain → proto | Convert internal spec to proto |
 | `compile_calendar_spec()` | proto → domain | Compile `CalendarSpec`/`cron_string` to `StructuredCalendarSpec` |
 
+Both schedule reads omit empty search attributes. For example, a schedule
+with `BuildIds` and `Region` returns only `Region`. Clearing `Region` leaves
+no `search_attributes` message. Admission removes `TemporalSchedulePaused`,
+`TemporalScheduleInfoJSON`, `BinaryChecksums`, `BuildIds` and
+`TemporalNamespaceDivision` from the schedule's attributes
+(`service/frontend/workflow_handler.go:4556-4557,5235-5237,6962-6981 @ v1.32.0`).
+
+Only `DescribeSchedule` omits an empty memo. For example, if a client supplies
+only `ScheduleInfo`, the list entry has a memo with no fields. Temporal
+overwrites that key at creation and removes it on read. Tokeira filters it
+when translating the response. Neither filter affects the start action's
+own fields (`service/worker/scheduler/workflow.go:88` and
+`service/frontend/workflow_handler.go:3682,6984-7016 @ v1.32.0`).
+
+By default, Temporal creates workflow-backed schedules and routes
+`ListSchedules` through CHASM. Visibility passes through the workflow memo.
+The list handler removes `ScheduleInfo` in place and keeps the memo, whereas
+the workflow describe handler uses the cleaner's return value, which is
+absent when the last field is removed
+(`common/dynamicconfig/constants.go:3159-3161,3174-3176`,
+`common/persistence/visibility/visibility_manager_impl.go:286-303` and
+`service/frontend/workflow_handler.go:3895-3902,4417-4426,4556-4560,5117,5128-5131,5219-5237,6984-6994 @ v1.32.0`).
+
 **Intentionally lossy fields (documented in UNSUPPORTED_FIELDS.md):**
 - `ScheduleSpec.timezone_data` — dropped on describe/list per proto documentation
 - `CalendarSpec` / `cron_string` — compiled to `StructuredCalendarSpec` on ingest; originals not stored

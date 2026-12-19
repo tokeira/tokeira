@@ -6178,6 +6178,7 @@ impl WorkflowService {
         reply: &WorkerReply<tokeira_types::WorkflowTaskToken>,
         targets: Vec<(usize, &str, Action)>,
         reached: usize,
+        allow_cross_namespace: bool,
     ) -> EdgeResult<(
         HashMap<String, tokeira_types::NamespaceId>,
         Option<(usize, TargetNamespaceRefusal)>,
@@ -6205,7 +6206,7 @@ impl WorkflowService {
             );
             return Err(scoped_worker_denied());
         }
-        if cross_namespace_commands_enabled() {
+        if allow_cross_namespace {
             for (target_namespace, action) in &distinct {
                 self.interceptors
                     .authorize_existing_context(&reply.context, *action, target_namespace)
@@ -6309,6 +6310,7 @@ impl WorkflowService {
         headers: &HeaderMap,
         reply: &WorkerReply<tokeira_types::WorkflowTaskToken>,
         completion: AdmittedCompletion,
+        allow_cross_namespace: bool,
     ) -> EdgeResult<(
         RespondWorkflowTaskCompletedRequest,
         HashMap<String, tokeira_types::NamespaceId>,
@@ -6341,7 +6343,7 @@ impl WorkflowService {
                     req.commands.len()
                 };
                 let (bindings, refusal) = self
-                    .admit_completion_targets(reply, targets, reached)
+                    .admit_completion_targets(reply, targets, reached, allow_cross_namespace)
                     .await?;
                 if let Some(message) = sequence {
                     // The kernel refuses this once the task matches.
@@ -6421,7 +6423,7 @@ impl WorkflowService {
                         .collect()
                 };
                 let (bindings, target_refusal) = self
-                    .admit_completion_targets(reply, targets, reached)
+                    .admit_completion_targets(reply, targets, reached, allow_cross_namespace)
                     .await?;
                 // Only the commands before a missing target are reached, so
                 // only they can answer from the Nexus registry.
@@ -6489,8 +6491,11 @@ impl WorkflowService {
             None,
             None,
             async move {
+                // A live override must never enable a target we skipped
+                // authorizing, even if it changes while a lookup is in flight.
+                let allow_cross_namespace = cross_namespace_commands_enabled();
                 let (mut req, bindings) = self
-                    .admit_completion_commands(headers, &reply, completion)
+                    .admit_completion_commands(headers, &reply, completion, allow_cross_namespace)
                     .await?;
                 let WorkerReply {
                     token: task_token,
@@ -6618,17 +6623,16 @@ impl WorkflowService {
                         } => (target_namespace.as_deref(), target_namespace_id),
                         _ => continue,
                     };
-                    if let Some(name) = name.filter(|name| !name.is_empty()) {
-                        *id = if name == namespace {
-                            namespace_id
-                        } else {
+                    *id = match name {
+                        Some(name) if !name.is_empty() && name != namespace => {
                             *bindings.get(name).ok_or_else(|| {
                                 EdgeError::Internal(
                                     "workflow command target was not admitted".into(),
                                 )
                             })?
-                        };
-                    }
+                        }
+                        _ => namespace_id,
+                    };
                 }
                 let answer_queries = self.deliver_query_results(&bytes, &results);
 
@@ -6636,6 +6640,7 @@ impl WorkflowService {
                     self.visibility.as_ref(),
                     namespace_id,
                     &namespace,
+                    allow_cross_namespace,
                     &mut req.commands,
                     &req.command_sizes,
                     &command_admission,
@@ -14013,10 +14018,12 @@ mod tests {
 
     // v1.32.0 answers the request's own checks, then, once the task matches,
     // the command order, then each command's target in order; none of these
-    // refusals persists anything. A deleted target is no refusal: the command
-    // is recorded (service/frontend/workflow_handler.go:1219-1231,
+    // refusals persists anything. A deleted entry still resolves and an
+    // alias with the source ID passes the namespace check
+    // (service/frontend/workflow_handler.go:1219-1231,
     // service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-175,
-    // common/namespace/nsregistry/registry.go:558-570 @ v1.32.0).
+    // common/namespace/nsregistry/registry.go:558-570 and
+    // service/history/api/command_attr_validator.go:592-599 @ v1.32.0).
     #[tokio::test]
     #[allow(deprecated)] // Target namespaces are deprecated on the wire.
     async fn request_and_command_order_checks_precede_every_target() -> Result<()> {
@@ -14119,6 +14126,7 @@ mod tests {
         service
             .namespaces
             .insert(ResolvedNamespace {
+                namespace_id,
                 state: crate::namespace_cache::NamespaceState::Deleted,
                 ..ResolvedNamespace::active("gone")
             })
@@ -14150,6 +14158,31 @@ mod tests {
                 } if namespace == "gone"
             )),
             "{history:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_deleted_target_with_a_different_id_reaches_the_namespace_check() -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        service
+            .namespaces
+            .insert(ResolvedNamespace {
+                state: crate::namespace_cache::NamespaceState::Deleted,
+                ..ResolvedNamespace::active("gone")
+            })
+            .await?;
+        let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service);
+        let task = poll_default_task(&runtime, namespace_id).await?;
+        let token = crate::task_token::encode(task.token, namespace_id)?;
+        let status = grpc
+            .respond_workflow_task_completed(wire_reply(&token, vec![wire_child("gone")]))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "BadStartChildExecutionAttributes: cross namespace commands are not allowed"
         );
         Ok(())
     }
@@ -14728,6 +14761,13 @@ mod tests {
                 signal_cause.clone(),
                 "BadSignalWorkflowExecutionAttributes: SignalName is not set on \
                  SignalExternalWorkflowExecutionCommand. WorkflowId=target Namespace= RunId=",
+            ),
+            (
+                signal("target", "12345678-ABCD-1234-ABCD-123456789ABC", ""),
+                signal_cause.clone(),
+                "BadSignalWorkflowExecutionAttributes: SignalName is not set on \
+                 SignalExternalWorkflowExecutionCommand. WorkflowId=target Namespace= \
+                 RunId=12345678-ABCD-1234-ABCD-123456789ABC",
             ),
             (
                 signal("target\u{0}", "", ""),

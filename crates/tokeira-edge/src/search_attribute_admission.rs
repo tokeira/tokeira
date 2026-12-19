@@ -1,7 +1,7 @@
 //! Search attribute admission for requests and workflow task commands.
 //!
-//! [`admit_commands`] checks upserts, child starts and continue-as-new in
-//! command order. Mapping precedes the key count, so an unmapped name wins
+//! [`admit_commands`] checks bound command targets and search attributes
+//! in command order. Mapping precedes the key count, so an unmapped name wins
 //! even on an oversized map. A continue-as-new refusal waits for the lane
 //! because a remaining buffered event must fail the close first
 //! (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1047-1078,1172-1199,1328-1351`
@@ -51,7 +51,9 @@ use crate::{
     errors::{EdgeError, EdgeResult},
     grpc::{
         payload_limits,
-        translate::{child_attribute_error, invalid_child},
+        translate::{
+            CROSS_NAMESPACE_DENIED, child_attribute_error, external_command_failure, invalid_child,
+        },
     },
     text_admission::check_text,
     translate::CommandAdmission,
@@ -321,23 +323,51 @@ pub(crate) fn to_stored(
     Ok(tokeira_types::SearchAttributes(stored))
 }
 
-/// Resolve names before checking the key count or decoding the values.
+/// Use the namespace IDs bound during authorization and target lookup.
+/// A second lookup could see a new namespace under the same name.
+/// Resolve attribute names before checking the key count or decoding values.
 /// The first refusal remains in command order so an earlier command can
 /// still fail the task (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1199,1328-1351 @ v1.32.0).
 pub(crate) async fn admit_commands(
     visibility: &dyn VisibilityApi,
     namespace_id: NamespaceId,
     namespace: &str,
+    allow_cross_namespace: bool,
     commands: &mut [WorkflowCommand],
     sizes: &[tokeira_kernel::CommandPayloadSizes],
     pending: &BTreeMap<usize, CommandAdmission>,
 ) -> EdgeResult<Option<ContinueAsNewError>> {
+    // All registered namespaces are local. An alias with the same ID
+    // passes even when commands to other namespaces are disabled
+    // (service/history/api/command_attr_validator.go:585-614 @ v1.32.0).
+    let denied = |target| !allow_cross_namespace && target != namespace_id;
     for (index, original) in commands.iter_mut().enumerate() {
         let command = original.semantic_command_mut();
-        if matches!(command, WorkflowCommand::InvalidSearchAttributes { .. }) {
-            break;
-        }
         let admission = pending.get(&index);
+        match command {
+            WorkflowCommand::InvalidSearchAttributes { .. }
+            | WorkflowCommand::InvalidDuration { .. } => break,
+            WorkflowCommand::SignalExternalWorkflowExecution {
+                target_namespace_id,
+                ..
+            }
+            | WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                target_namespace_id,
+                ..
+            } => {
+                let denied = denied(*target_namespace_id);
+                if let Some(failure) = external_command_failure(
+                    command,
+                    admission.and_then(|entry| entry.external_error.as_ref()),
+                    denied,
+                ) {
+                    *original = failure;
+                    break;
+                }
+                continue;
+            }
+            _ => {}
+        }
         let wire = admission.and_then(|entry| entry.search_attributes.as_ref());
         let (target, name, keys) = match &*command {
             WorkflowCommand::UpsertSearchAttributesPatch(patch) => (
@@ -413,6 +443,13 @@ pub(crate) async fn admit_commands(
                 cron_schedule,
                 ..
             } => {
+                // Unalias in the destination before comparing IDs, then
+                // validate the child's own fields (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1199
+                // and service/history/api/command_attr_validator.go:467-505 @ v1.32.0).
+                if denied(target) {
+                    *original = invalid_child(CROSS_NAMESPACE_DENIED.to_owned());
+                    break;
+                }
                 if let Some(message) = child_attribute_error(
                     &child_workflow_id.0,
                     &workflow_type.0,

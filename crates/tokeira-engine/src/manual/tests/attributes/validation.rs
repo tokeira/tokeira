@@ -174,14 +174,14 @@ async fn schedule_attributes_use_the_registered_type_and_preserve_update_presenc
             .await
             .unwrap()
             .into_inner();
-        let fields = result.search_attributes.unwrap();
         if update
             .search_attributes
             .as_ref()
             .is_some_and(|attrs| attrs.indexed_fields.is_empty())
         {
-            assert!(fields.indexed_fields.is_empty());
+            assert!(result.search_attributes.is_none());
         } else {
+            let fields = result.search_attributes.unwrap();
             assert_eq!(fields.indexed_fields.len(), 1);
             assert_text(fields);
         }
@@ -203,6 +203,120 @@ async fn schedule_attributes_use_the_registered_type_and_preserve_update_presenc
             .search_attributes
             .unwrap(),
     );
+    stack.tasks.cancel_and_join().await;
+}
+
+async fn create_schedule_examples(stack: &ManualStack) {
+    register(stack, NAME, IndexedValueType::Text).await;
+    register(stack, "TemporalScheduleInfoJSON", IndexedValueType::Text).await;
+    let payload = |data: &str| common::Payload {
+        metadata: [("encoding".into(), b"json/plain".to_vec())].into(),
+        data: data.as_bytes().to_vec(),
+        ..Default::default()
+    };
+    for id in ["empty", "internal", "mixed"] {
+        let mut request = schedule_with_attributes();
+        request.schedule_id = id.into();
+        request.request_id = id.into();
+        request.search_attributes = None;
+        if id != "empty" {
+            let mut fields = common::SearchAttributes {
+                indexed_fields: [
+                    ("TemporalSchedulePaused".into(), payload("true")),
+                    ("TemporalScheduleInfoJSON".into(), payload(r#""info""#)),
+                    ("BinaryChecksums".into(), payload(r#"["checksum"]"#)),
+                    ("BuildIds".into(), payload(r#"["build"]"#)),
+                ]
+                .into(),
+            };
+            let mut memo = common::Memo {
+                fields: [("ScheduleInfo".into(), payload(r#""internal""#))].into(),
+            };
+            if id == "mixed" {
+                fields
+                    .indexed_fields
+                    .extend(untyped_attributes().indexed_fields);
+                memo.fields.insert("owner".into(), payload(r#""orders""#));
+            }
+            request.search_attributes = Some(fields);
+            request.memo = Some(memo);
+        }
+        stack
+            .workflow
+            .create_schedule(Request::new(request))
+            .await
+            .unwrap();
+    }
+}
+
+fn assert_mixed_schedule_fields(
+    attrs: Option<common::SearchAttributes>,
+    memo: Option<common::Memo>,
+) {
+    let attrs = attrs.unwrap();
+    assert_eq!(attrs.indexed_fields.len(), 1);
+    assert_text(attrs);
+    let fields = memo.unwrap().fields;
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields["owner"].data, br#""orders""#);
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_schedule_omits_empty_public_fields() {
+    let stack = stack(30).await;
+    create_schedule_examples(&stack).await;
+    for id in ["empty", "internal", "mixed"] {
+        let response = stack
+            .workflow
+            .describe_schedule(Request::new(api::DescribeScheduleRequest {
+                namespace: "default".into(),
+                schedule_id: id.into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        if id == "mixed" {
+            assert_mixed_schedule_fields(response.search_attributes, response.memo);
+        } else {
+            assert_eq!(
+                (response.search_attributes, response.memo),
+                (None, None),
+                "{id}"
+            );
+        }
+    }
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_schedules_keeps_empty_memos_and_omits_empty_search_attributes() {
+    let stack = stack(31).await;
+    create_schedule_examples(&stack).await;
+    let response = stack
+        .workflow
+        .list_schedules(Request::new(api::ListSchedulesRequest {
+            namespace: "default".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut ids = Vec::new();
+    for entry in response.schedules {
+        if entry.schedule_id == "mixed" {
+            assert_mixed_schedule_fields(entry.search_attributes, entry.memo);
+        } else {
+            assert_eq!(
+                (entry.search_attributes, entry.memo),
+                (None, Some(common::Memo::default())),
+                "{}",
+                entry.schedule_id
+            );
+        }
+        ids.push(entry.schedule_id);
+    }
+    ids.sort();
+    assert_eq!(ids, ["empty", "internal", "mixed"]);
     stack.tasks.cancel_and_join().await;
 }
 

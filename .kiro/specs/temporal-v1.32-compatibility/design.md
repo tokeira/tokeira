@@ -433,7 +433,7 @@ reserved names and values before payload sizes
 | Request | Validation and outcome |
 | --- | --- |
 | Upsert | Require the search attributes message and at least one indexed field. A nil value clears its key. |
-| Start child | Resolve the child namespace and map names. Check required names, byte limits, timeouts, retry policy and cron before search attribute values and priority. |
+| Start child | Resolve the child namespace, map names and check the namespace ID. Check required names, byte limits, timeouts, retry policy and cron before search attribute values and priority. |
 | Continue as new | Check remaining buffered events, mapping, effective workflow type, effective queue, timeouts, retry policy and search attribute values in order. |
 | Create a schedule | Compile the spec and check the action including its attributes. Add the scheduler division to the schedule's map before checking it. |
 | Update a schedule | Check the action including its attributes, compile the spec, then check the schedule's own map before payload size and memo. An omitted map preserves the attributes and a present empty map clears them. |
@@ -456,8 +456,11 @@ and update reports the attribute error
 A schedule uses the registered type even if the payload lacks type metadata.
 For example, Describe returns a registered Text value as Text. Workflow-backed
 creation includes `TemporalNamespaceDivision` set to `TemporalScheduler` in
-the count and encoded size. The public schedule omits this internal field
-(`service/frontend/workflow_handler.go:3641-3655,4556-4568,4664-4680,6962-6980`,
+the count and encoded size. Both reads omit empty search attributes after
+filtering. Only `DescribeSchedule` omits an empty memo. `ListSchedules`
+keeps it on each entry, as specified in
+[the schedule transport design](../edge-schedule-transport/design.md#proto-translation)
+(`service/frontend/workflow_handler.go:3641-3655,3895-3902,4417-4426,4556-4568,4664-4680,5117,5128-5131,5219-5237,6962-6994`,
 `service/worker/scheduler/fx.go:27`, `chasm/lib/workflow/validator.go:126-146`
 and `common/searchattribute/validator.go:79-113,155-170,203-232 @ v1.32.0`).
 
@@ -527,7 +530,67 @@ and `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_ha
 The tentative close supplies inherited names. The runtime discards the
 transition before either run commits and follows normal task failure handling.
 
-#### Activity priority
+#### Commands targeting another namespace
+
+A workflow can start a child, signal a workflow or request cancellation
+in its own namespace. For example, a worker in `orders` can name `orders`
+or leave the destination empty. A different name that resolves to the same
+ID passes too. Tokeira has one cluster, so global namespaces and replication
+are outside this contract.
+
+The edge uses the same value of `system.enableCrossNamespaceCommands` for
+target authorization and command validation throughout a completion. Its
+default is false. Only the conformance registry can enable it. When enabled,
+the edge authorizes each distinct destination and API pair first and
+allows commands between registered local namespaces
+(`common/authorization/interceptor.go:351-416`,
+`common/dynamicconfig/constants.go:144-148` and
+`service/history/api/command_attr_validator.go:585-614 @ v1.32.0`).
+
+The edge resolves each destination at its command's position. Lookup errors
+go directly to the caller. With the switch off, unequal IDs fail the task
+with the command's cause and `cross namespace commands are not allowed`.
+For example, a signal to `shipping` returns `INVALID_ARGUMENT` with
+`BadSignalWorkflowExecutionAttributes: cross namespace commands are not allowed`
+even with a malformed run ID. The first failed attempt records that message
+and discards the completion, including earlier commands.
+
+| Command | Check before comparing IDs | Failure prefix |
+| --- | --- | --- |
+| Start a child | Map search attribute names in the destination | `BadStartChildExecutionAttributes` |
+| Signal an external workflow | Require the execution message | `BadSignalWorkflowExecutionAttributes` |
+| Request external cancellation | Require the command attributes | `BadRequestCancelExternalWorkflowExecutionAttributes` |
+
+A child with an unmapped attribute fails with `BadSearchAttributes`.
+The worker's command retains the target name even when the signal omits
+its execution or the run ID cannot be parsed. This lets authorization and
+lookup run first. All three commands check the target workflow ID after the
+namespace check. Signals and cancellations require a workflow ID, check the
+namespace and workflow ID byte lengths in that order, then validate the run
+ID. For example, an empty workflow ID and run ID `bad` report
+`WorkflowId is not set` with `RunId=bad`. Errors preserve the run ID exactly
+as sent, including the case of a valid UUID
+(`service/history/api/command_attr_validator.go:263-295,308-345,467-505`,
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:173-185,978-1006,1156-1201,1267-1295,1555-1570,1614-1620`
+and `service/history/api/respondworkflowtaskcompleted/api.go:486-512,776-780 @ v1.32.0`).
+
+#### Scheduled activity admission
+
+An activity ID can supply both fairness fields. For example,
+`x-temporal-internal-fairness-key[orders:2.5]send` sets key `orders` and
+weight 2.5, preserving the entire ID and the numeric priority key. The
+edge reads only an exact prefix at the start, takes the text up to the
+first `]` and splits it at the first `:`. The key can be empty. The
+whole weight must parse with Go's `strconv.ParseFloat` at 32 bits. Decimal
+and hexadecimal values, digit separators, unsigned NaN and signed or
+unsigned infinities follow that parser. An overflow or malformed hint
+leaves the original priority untouched, including when absent. A valid
+hint creates a priority if needed before validation. The scheduled event
+carries the resulting priority
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:474-501`
+and `service/history/historybuilder/event_factory.go:238-249 @ v1.32.0`,
+`internal/strconv/atof.go:37-67,171-305,563-576,692-704` and
+`internal/strconv/atoi.go:251-296` in Go 1.26.8).
 
 An invalid activity priority fails the workflow task at the scheduling
 command's position. For example, a key of −1 gives
@@ -540,9 +603,15 @@ same limit applies to a sticky queue's normal name
 `common/primitives/task_queues.go:57-71 @ v1.32.0`). Tokeira keeps this
 API limit constant across deployments
 (`common/dynamicconfig/constants.go:494-499 @ v1.32.0`).
-Queue validation, required activity ID and type, retry policy and ID and
-type byte limits all precede priority.
-Timeouts follow it (`service/history/api/command_attr_validator.go:81-129`,
+Every schedule requires a queue and a nonempty queue name. The edge
+checks the activity ID and type for presence, validates the defaulted retry
+policy once, then checks the ID and type against the same 1,000-byte limit.
+For example, a missing ID and a negative attempt limit give
+`activityId is not set`. With a 1,001-byte ID the attempt limit wins.
+A missing type gives `activityType is not set`. A 1,001-byte type with a
+valid policy gives `activityType exceeds length limit. Length=1001 Limit=1000`
+even with a negative timeout. Priority comes next and timeouts follow it
+(`service/history/api/command_attr_validator.go:81-129`,
 `chasm/lib/activity/validator.go:65-77,101-128` and
 `common/tqid/task_queue_validator.go:74-117 @ v1.32.0`).
 
@@ -894,9 +963,9 @@ exactly when it exceeds 1,000 UTF-8 bytes.
 
 ### Property 15: Activity priority order
 
-For any activity priority with valid preceding fields, the first invalid
+For any effective activity priority with valid preceding fields, the first invalid
 field in priority key, fairness key and weight order SHALL determine the
-task failure. A valid priority SHALL reach the activity command unchanged.
+task failure. A valid effective priority SHALL reach the activity command unchanged.
 
 **Validates: Requirements 15.17**
 
@@ -907,6 +976,14 @@ array, writing the returned workflow attributes again SHALL preserve the
 key exactly when the original bytes differed from `[]`.
 
 **Validates: Requirements 15.9, 15.18, 15.19, 15.20, 15.21**
+
+### Property 17: Fairness fields from the activity ID
+
+For any nonnegative priority key, encodable fairness key of at most 64 bytes
+and finite nonnegative float32 weight, a valid decimal hint SHALL replace
+both fairness fields, preserve the priority key and leave the ID intact.
+
+**Validates: Requirements 15.17, 15.26**
 
 ### Cross-spec invariant (owned by each delta spec)
 

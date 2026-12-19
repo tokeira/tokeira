@@ -737,10 +737,35 @@ For example, if I register a Double called `Score` again as Int, a run with
     schedule's own attributes from the authored start action. For example,
     `Tags = [ ]` keeps the key in both maps. An explicit `Tags = []` appears
     in the action and leaves the key out of the schedule's own attributes.
-22. IF an activity with invalid priority names a malformed task queue, THEN
+22. IF a scheduled activity names a malformed task queue, THEN
     THE WorkflowService SHALL report the queue format error before checking
     the reservation. For example, a 1,001-byte name starting with
     `temporal-sys-per-ns-` gives `taskQueue length exceeds limit`.
+23. WHEN a worker starts a child, signals an external workflow or requests
+    its cancellation, THE WorkflowService SHALL resolve a named destination
+    after authorization and use the source namespace for an empty destination.
+    An equal namespace ID passes the namespace check.
+24. IF the destination ID differs and `system.enableCrossNamespaceCommands`
+    is false, THEN THE WorkflowService SHALL fail the task at that command
+    and return `INVALID_ARGUMENT` without recording any initiations. For
+    example, a child from `orders` to `shipping` gives
+    `BadStartChildExecutionAttributes: cross namespace commands are not allowed`.
+    Child name mapping and signal execution presence precede this check.
+    Target workflow and run IDs follow it.
+25. WHEN a worker schedules an activity, THE WorkflowService SHALL check the
+    queue, required ID and type, retry policy, ID and type byte lengths,
+    priority and timeouts in order. For example, a missing ID and a negative
+    timeout give `BadScheduleActivityAttributes: activityId is not set`.
+26. WHEN an activity ID starts with a valid internal fairness key and weight,
+    THE WorkflowService SHALL replace the two fairness fields before validating
+    priority and retain the priority key and full ID. For example,
+    `x-temporal-internal-fairness-key[orders:1.5]send` supplies key `orders`
+    and weight 1.5. An absent or malformed prefix leaves priority unchanged.
+27. WHEN an external signal or cancellation passes the namespace check,
+    THE WorkflowService SHALL require a workflow ID, check the namespace
+    and workflow ID byte lengths in order, then validate the run ID.
+    For example, an empty workflow ID and a run ID of `bad` give
+    `WorkflowId is not set` and include `RunId=bad` in the error.
 
 ## Iteration and Feedback Notes
 

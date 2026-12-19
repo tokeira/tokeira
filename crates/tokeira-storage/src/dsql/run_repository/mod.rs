@@ -103,6 +103,8 @@ mod derived_record_tests;
 mod dispatch;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod history_event_tests;
+#[cfg(test)]
+mod hot_probe_tests;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod large_value_tests;
 #[cfg(all(test, feature = "dsql-integration"))]
@@ -149,6 +151,10 @@ pub(crate) mod pause_point {
     /// What a pause point holds.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum PauseKey {
+        /// A competing starter can commit after the empty read but before the insert.
+        BeforeOutboundMarkerInsert,
+        /// Both inserts can be in flight before either starter commits.
+        AfterOutboundMarkerInsert,
         /// A fenced write of this run, after its fence read.
         Write(RunKey),
         /// An acquisition of this home, before its commit.

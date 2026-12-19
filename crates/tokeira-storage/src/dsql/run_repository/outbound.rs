@@ -22,6 +22,15 @@ use crate::{
 
 const OPERATION_SELECT: &str = "SELECT source_run_key, kind, initiating_event_id, source_home,
     requested_event_id, attempt, due_at, target_namespace, target_workflow_id FROM run_operation";
+
+/// Only published sources participate in the bound or its pages. Consume the
+/// non-null sequence for each source so the recovery index cannot cover this
+/// probe even when many operations refer to the same run.
+pub(super) const OPERATION_BOUND: &str =
+    "SELECT source_run_key, initiating_event_id FROM run_operation
+     WHERE source_home = $1 AND kind = $2
+       AND (SELECT transition_seq FROM workflow_hot WHERE run_key = run_operation.source_run_key) IS NOT NULL
+     ORDER BY source_run_key DESC, initiating_event_id DESC LIMIT 1";
 const INTENT_SELECT: &str = "SELECT source_run_key, intent_id, source_home, close_seq, kind,
     created_at FROM run_intent";
 
@@ -384,6 +393,40 @@ pub(super) async fn maintain(
     )
 }
 
+/// Keep the source check in the same snapshot as the operation and apply
+/// it before the page limit so unpublished sources cannot truncate a page.
+pub(super) fn operation_page_query(
+    home: ShardId,
+    kind: OperationKind,
+    after: Option<OperationKey>,
+    end: OperationKey,
+    limit: i64,
+) -> sqlx::QueryBuilder<sqlx::Postgres> {
+    let mut query = sqlx::QueryBuilder::new(OPERATION_SELECT);
+    query
+        .push(" WHERE source_home=")
+        .push_bind(DsqlRunRepository::shard_id_to_uuid(home))
+        .push(" AND kind=")
+        .push_bind(kind as i16)
+        .push(" AND (SELECT transition_seq FROM workflow_hot WHERE run_key = run_operation.source_run_key) IS NOT NULL");
+    if let Some(after) = after {
+        query
+            .push(" AND (source_run_key,initiating_event_id)>(")
+            .push_bind(after.source_run.0)
+            .push(",")
+            .push_bind(after.initiating_event)
+            .push(")");
+    }
+    query
+        .push(" AND (source_run_key,initiating_event_id)<=(")
+        .push_bind(end.source_run.0)
+        .push(",")
+        .push_bind(end.initiating_event)
+        .push(") ORDER BY source_run_key,initiating_event_id LIMIT ")
+        .push_bind(limit);
+    query
+}
+
 impl DsqlRunRepository {
     pub(super) async fn do_read_operation_page(
         &self,
@@ -398,9 +441,16 @@ impl DsqlRunRepository {
         let mut tx = permit.begin_read_only().await?;
         let through = match bound {
             ScanBound::Through(key) => Some(key),
-            ScanBound::Capture => sqlx::query_as::<_, (Uuid, i64)>("SELECT source_run_key,initiating_event_id FROM run_operation WHERE source_home=$1 AND kind=$2 AND EXISTS(SELECT 1 FROM workflow_hot WHERE run_key=run_operation.source_run_key) ORDER BY source_run_key DESC,initiating_event_id DESC LIMIT 1")
-                .bind(Self::shard_id_to_uuid(home)).bind(kind as i16).fetch_optional(&mut *tx).await?
-                .map(|(source, initiating_event)| OperationKey { source_run: RunKey(source), kind, initiating_event }),
+            ScanBound::Capture => sqlx::query_as::<_, (Uuid, i64)>(OPERATION_BOUND)
+                .bind(Self::shard_id_to_uuid(home))
+                .bind(kind as i16)
+                .fetch_optional(&mut *tx)
+                .await?
+                .map(|(source, initiating_event)| OperationKey {
+                    source_run: RunKey(source),
+                    kind,
+                    initiating_event,
+                }),
         };
         let Some(end) = through else {
             tx.commit().await?;
@@ -409,29 +459,7 @@ impl DsqlRunRepository {
                 rows: Vec::new(),
             });
         };
-        let mut query = sqlx::QueryBuilder::new(OPERATION_SELECT);
-        query
-            .push(" WHERE source_home=")
-            .push_bind(Self::shard_id_to_uuid(home))
-            .push(" AND kind=")
-            .push_bind(kind as i16)
-            .push(" AND EXISTS(SELECT 1 FROM workflow_hot WHERE run_key=run_operation.source_run_key)");
-        if let Some(after) = after {
-            query
-                .push(" AND (source_run_key,initiating_event_id)>(")
-                .push_bind(after.source_run.0)
-                .push(",")
-                .push_bind(after.initiating_event)
-                .push(")");
-        }
-        query
-            .push(" AND (source_run_key,initiating_event_id)<=(")
-            .push_bind(end.source_run.0)
-            .push(",")
-            .push_bind(end.initiating_event)
-            .push(") ORDER BY source_run_key,initiating_event_id LIMIT ")
-            .push_bind(i64::try_from(limit)?);
-        let rows = query
+        let rows = operation_page_query(home, kind, after, end, i64::try_from(limit)?)
             .build()
             .fetch_all(&mut *tx)
             .await?

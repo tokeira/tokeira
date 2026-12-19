@@ -14,6 +14,23 @@ use super::{
 const READ_HOT_STATE: &str =
     "SELECT state_data, history_size_bytes, state_parts FROM workflow_hot WHERE run_key = $1";
 
+/// V004 gives each run one non-null `transition_seq`. No secondary index
+/// carries it, whereas any of them can cover `SELECT 1` or `SELECT run_key`.
+/// Boolean guards must consume the scalar with `IS NOT NULL` because
+/// `EXISTS` can discard its projection and scan the recovery index again.
+pub(super) const PROBE_HOT_RUN: &str = "SELECT transition_seq FROM workflow_hot WHERE run_key = $1";
+
+/// DSQL treats `FOR UPDATE` as a write of the matching row for conflict
+/// detection. Both publication paths fence that row by run key. An absent
+/// row still needs the separate creation claim.
+pub(super) const LOCK_HOT_RUN: &str =
+    "SELECT transition_seq FROM workflow_hot WHERE run_key = $1 FOR UPDATE";
+
+/// The shard alone is covered by the recovery and shard indexes.
+#[cfg(test)]
+pub(super) const READ_HOT_SHARD: &str =
+    "SELECT shard_id, transition_seq FROM workflow_hot WHERE run_key = $1";
+
 /// Bind both primary keys so even a hash join builds from at most one
 /// reservation. Publication moves the pointer and removes that reservation
 /// together, so a single statement sees the successor on either side.
@@ -273,11 +290,10 @@ impl DsqlRunRepository {
                     &execution.workflow_id,
                     requested_run_id,
                 );
-                let row =
-                    sqlx::query_as::<_, (i32,)>("SELECT 1 FROM workflow_hot WHERE run_key = $1")
-                        .bind(run_key.0)
-                        .fetch_optional(permit.connection()?)
-                        .await?;
+                let row = sqlx::query(PROBE_HOT_RUN)
+                    .bind(run_key.0)
+                    .fetch_optional(permit.connection()?)
+                    .await?;
                 return Ok(row.map(|_| run_key));
             }
 

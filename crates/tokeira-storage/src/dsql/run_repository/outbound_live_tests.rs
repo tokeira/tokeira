@@ -20,6 +20,70 @@ use tokeira_kernel::{
 };
 use tokeira_types::{Payload, Payloads, RequestContext};
 
+#[tokio::test]
+#[ignore = "requires an empty disposable Aurora DSQL database before any other preparations"]
+async fn outbound_live_concurrent_empty_database_preparation() -> Result<()> {
+    race_empty_database_preparation(pause_point::PauseKey::AfterOutboundMarkerInsert).await
+}
+
+#[tokio::test]
+#[ignore = "requires an empty disposable Aurora DSQL database before any other preparations"]
+async fn outbound_live_marker_committed_before_insert() -> Result<()> {
+    race_empty_database_preparation(pause_point::PauseKey::BeforeOutboundMarkerInsert).await
+}
+
+async fn race_empty_database_preparation(pause: pause_point::PauseKey) -> Result<()> {
+    let fixture = Fixture::connect()
+        .await?
+        .context("requires a disposable database")?;
+    let first = fixture.store.run_repository();
+    let second = DsqlRunRepository::new(
+        fixture.store.connection_director_arc(),
+        first.shard_count,
+        first.projection_partition_count,
+        CurrentExecutionConflictPolicy::Reject,
+        first.lease_duration,
+    )?;
+    assert!(first.outbound_upgrade_status().await?.progress.is_none());
+    let (reached, resume) = pause_point::arm(pause);
+    let preparation = first.ensure_outbound_prepared();
+    tokio::pin!(preparation);
+    tokio::select! {
+        result = &mut preparation => bail!("expected to pause at {pause:?}, got {result:?}"),
+        signal = reached => signal?,
+    }
+    second.ensure_outbound_prepared().await?;
+    assert!(second.outbound_ready());
+    assert!(!first.outbound_ready());
+    drop(resume);
+    preparation.await?;
+    assert!(first.outbound_ready());
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM outbound_recovery_upgrade")
+        .fetch_one(&fixture.pool)
+        .await?;
+    assert_eq!(count, 1);
+    let marker = first
+        .outbound_upgrade_status()
+        .await?
+        .progress
+        .context("both starters became ready without the outbound marker")?;
+    assert!(marker.complete);
+    assert_eq!(marker.revision, 1);
+    // Both schedules need an absent marker on the same disposable database.
+    // Remove only the completed marker this test observed after the race.
+    let deleted = sqlx::query(
+        "DELETE FROM outbound_recovery_upgrade WHERE name = $1 AND revision = 1 AND phase = 1 AND progress_data = $2",
+    )
+    .bind(OUTBOUND_UPGRADE)
+    .bind(postcard::to_allocvec(&marker)?)
+    .execute(&fixture.pool)
+    .await?;
+    assert_eq!(deleted.rows_affected(), 1);
+    fixture.store.shutdown().await?;
+    fixture.pool.close().await;
+    Ok(())
+}
+
 fn close(state: &WorkflowState) -> Transition {
     BasicKernel
         .apply(
@@ -373,16 +437,20 @@ async fn outbound_live_owed_release_survives_parent_deletion() -> Result<()> {
     Ok(())
 }
 
-fn assert_lookup_seek<'a>(plan: &'a [String], table: &str, condition: &str) -> &'a str {
+/// Returns the seek node so callers can also check whether it ran.
+pub(super) fn assert_lookup_seek<'a>(plan: &'a [String], table: &str, condition: &str) -> &'a str {
     let index = format!("{table}_pkey");
-    let Some(probe) = plan.iter().find(|line| line.contains(&index)) else {
-        panic!("expected {index}: {plan:#?}");
+    // A filter on a scan can mention the same key as a seek. Require the
+    // condition on the primary index node itself, before its next child.
+    let Some((_, probe)) = plan.iter().enumerate().find(|(i, line)| {
+        line.contains(&index)
+            && plan[i + 1..]
+                .iter()
+                .take_while(|detail| !detail.contains("->"))
+                .any(|detail| detail.contains("Index Cond:") && detail.contains(condition))
+    }) else {
+        panic!("expected {index} seek on {condition}: {plan:#?}");
     };
-    assert!(
-        plan.iter()
-            .any(|line| line.contains("Index Cond:") && line.contains(condition)),
-        "expected a seek on {condition}: {plan:#?}"
-    );
     assert!(
         !plan.iter().any(|line| line.contains(table)
             && (line.contains("Full Scan") || line.contains("Seq Scan"))),

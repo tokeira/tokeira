@@ -2344,9 +2344,11 @@ proptest! {
 }
 
 proptest! {
+    // Feature: kernel-child-workflows, Property 13: A fresh run has no pending children.
     #[test]
     fn property_1_start_field_pass_through(req in arb_start_request()) {
         let transition = kernel().apply(LoadedRun::Absent, Command::Start(req.clone())).unwrap();
+        prop_assert!(transition.next_state.children.is_empty());
         let started = match &transition.history_events[0].kind {
             HistoryEventKind::WorkflowExecutionStartedV2 {
                 continued_execution_run_id,
@@ -5600,7 +5602,35 @@ fn property_24_cancel_timer_removes_timer() {
     );
 }
 
+fn assert_child_task_coalescing(before: &WorkflowState, transition: &Transition) {
+    let pending = transition
+        .next_state
+        .pending_workflow_task
+        .as_ref()
+        .unwrap();
+    let enqueues = transition
+        .dispatch_ops
+        .iter()
+        .filter(|op| matches!(op, DispatchOp::EnqueueWorkflowTask { .. }))
+        .count();
+    if let Some(existing) = &before.pending_workflow_task {
+        assert_eq!(pending, existing);
+        assert_eq!(enqueues, 0);
+        assert_eq!(transition.history_events.len(), 1);
+    } else {
+        assert_eq!(enqueues, 1);
+        assert_eq!(transition.history_events.len(), 2);
+        let scheduled = &transition.history_events[1];
+        assert!(matches!(
+            scheduled.kind,
+            HistoryEventKind::WorkflowTaskScheduled { .. }
+        ));
+        assert_eq!(pending.scheduled_event_id, scheduled.event_id);
+    }
+}
+
 proptest! {
+    // Feature: kernel-child-workflows, Property 1: The pending child and dispatch name the same initiation.
     #[test]
     fn property_33_start_child_workflow_happy_path(
         child_workflow_id in arb_small_string(),
@@ -5666,39 +5696,129 @@ proptest! {
             }),
         ).unwrap();
 
-        let child = transition.next_state.children.get(&WorkflowId(child_workflow_id)).unwrap();
+        let id = WorkflowId(child_workflow_id);
+        let child = &transition.next_state.children[&id];
+        let initiated = &transition.history_events[1];
+        prop_assert_eq!(child.initiated_event_id, initiated.event_id);
         prop_assert_eq!(child.child_run_id, None);
         prop_assert_eq!(child.started_event_id, None);
         prop_assert_eq!(child.parent_close_policy, parent_close_policy);
-        prop_assert_eq!(transition.history_events.iter().any(|event| matches!(
-            event.kind,
-            HistoryEventKind::StartChildWorkflowExecutionInitiated { .. }
-        | HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 { .. }
-        )), true);
-        prop_assert_eq!(transition.dispatch_ops.iter().any(|op| matches!(
-            op,
-            DispatchOp::StartChildWorkflow { .. }
-        )), true);
+        prop_assert!(matches!(&initiated.kind,
+            HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 { child_workflow_id, .. }
+                if child_workflow_id == &id
+        ), "wrong child initiation");
+        let starts: Vec<_> = transition.dispatch_ops.iter().filter_map(|op| match op {
+            DispatchOp::StartChildWorkflow { child_workflow_id, initiated_event_id, .. } =>
+                Some((child_workflow_id, *initiated_event_id)),
+            _ => None,
+        }).collect();
+        prop_assert_eq!(starts, vec![(&id, initiated.event_id)]);
     }
 
+    // Feature: kernel-child-workflows, Property 3: A successful start binds the run to its Started event.
+    // Feature: kernel-child-workflows, Property 4: A failed start removes the child and records the cause.
+    // Feature: kernel-child-workflows, Property 5: Either outcome wakes the parent exactly once.
+    #[test]
+    fn child_confirmation_records_the_outcome_and_coalesces_tasks(
+        id in arb_small_string(),
+        result in arb_child_start_result(),
+        pending in any::<bool>(),
+    ) {
+        let now = fixed_now();
+        let mut state = with_child(make_open_state(now), &id, 10, ParentClosePolicy::Terminate, false);
+        if pending {
+            state = with_pending_wft(state, 30, None, 1);
+        }
+        let id = WorkflowId(id);
+        let transition = kernel().apply(LoadedRun::Existing(state.clone()),
+            Command::ChildStartConfirmed(ChildStartConfirmedRequest {
+                child_workflow_id: id.clone(), initiated_event_id: 10, result: result.clone(), now,
+            }),
+        ).unwrap();
+        let event = &transition.history_events[0];
+        match (result, &event.kind) {
+            (ChildStartResult::Started { child_run_id, .. }, HistoryEventKind::ChildWorkflowExecutionStarted {
+                child_workflow_id, child_run_id: recorded, initiated_event_id, workflow_type, ..
+            }) => {
+                prop_assert_eq!(child_workflow_id, &id);
+                prop_assert_eq!(*initiated_event_id, 10);
+                prop_assert_eq!(workflow_type, &state.children[&id].workflow_type);
+                prop_assert_eq!(*recorded, child_run_id);
+                let child = &transition.next_state.children[&id];
+                prop_assert_eq!(child.child_run_id, Some(child_run_id));
+                prop_assert_eq!(child.started_event_id, Some(event.event_id));
+            }
+            (ChildStartResult::Failed { cause }, HistoryEventKind::StartChildWorkflowExecutionFailed {
+                child_workflow_id, initiated_event_id, cause: recorded, ..
+            }) => {
+                prop_assert_eq!(child_workflow_id, &id);
+                prop_assert_eq!(*initiated_event_id, 10);
+                prop_assert_eq!(recorded, &cause);
+                prop_assert!(!transition.next_state.children.contains_key(&id));
+            }
+            (outcome, kind) => prop_assert!(false, "unexpected event {kind:?} for {outcome:?}"),
+        }
+        assert_child_task_coalescing(&state, &transition);
+    }
+
+    // Feature: kernel-child-workflows, Property 6: An earlier initiation cannot confirm a reused ID.
+    #[test]
+    fn child_start_confirmed_stale_fencing(
+        id in arb_small_string(),
+        initiation in 3i64..13,
+        result in arb_child_start_result(),
+        confirmed in any::<bool>(),
+    ) {
+        let now = fixed_now();
+        let state = with_child(make_open_state(now), &id, initiation, ParentClosePolicy::Terminate, confirmed);
+        let id = WorkflowId(id);
+        let command = Command::ChildStartConfirmed(ChildStartConfirmedRequest {
+            child_workflow_id: id.clone(), initiated_event_id: initiation - 1, result, now,
+        });
+        prop_assert_eq!(kernel().apply(LoadedRun::Existing(state), command),
+            Err(Reject::StaleChildConfirmation {
+                child_workflow_id: id, expected_initiated_event_id: initiation,
+            }));
+    }
+
+    // Feature: kernel-child-workflows, Property 7: The event matches the terminal outcome.
+    // Feature: kernel-child-workflows, Property 8: A resolved child leaves the pending set.
+    // Feature: kernel-child-workflows, Property 9: A result preserves any scheduled task.
     #[test]
     fn property_40_child_resolved_removes_child(
         child_workflow_id in arb_small_string(),
         resolution in arb_child_resolution(),
+        pending in any::<bool>(),
     ) {
         let now = fixed_now();
-        let state = with_child(make_open_state(now), &child_workflow_id, 22, ParentClosePolicy::Terminate, true);
+        let mut state = with_child(make_open_state(now), &child_workflow_id, 10, ParentClosePolicy::Terminate, true);
+        if pending {
+            state = with_pending_wft(state, 30, None, 1);
+        }
         let transition = kernel().apply(
-            LoadedRun::Existing(state),
+            LoadedRun::Existing(state.clone()),
             Command::ChildResolved(ChildResolvedRequest {
                 resolved_run_id: None,
                 child_workflow_id: WorkflowId(child_workflow_id.clone()),
-                resolution,
+                resolution: resolution.clone(),
                 now,
             }),
         ).unwrap();
 
+        match (resolution, &transition.history_events[0].kind) {
+            (ChildResolution::Completed { result },
+                HistoryEventKind::ChildWorkflowExecutionCompleted { result: recorded, .. }) =>
+                prop_assert_eq!(&result, recorded),
+            (ChildResolution::Failed { failure },
+                HistoryEventKind::ChildWorkflowExecutionFailed { failure: recorded, .. }) =>
+                prop_assert_eq!(&failure, recorded),
+            (ChildResolution::Canceled, HistoryEventKind::ChildWorkflowExecutionCanceled { .. })
+            | (ChildResolution::Terminated, HistoryEventKind::ChildWorkflowExecutionTerminated { .. })
+            | (ChildResolution::TimedOut, HistoryEventKind::ChildWorkflowExecutionTimedOut { .. }) => {}
+            (outcome, kind) => prop_assert!(false, "unexpected event {kind:?} for {outcome:?}"),
+        }
         prop_assert!(!transition.next_state.children.contains_key(&WorkflowId(child_workflow_id)));
+        assert_child_task_coalescing(&state, &transition);
     }
 
     #[test]
@@ -5991,6 +6111,7 @@ proptest! {
     }
 }
 
+// Feature: kernel-child-workflows, Property 10: Only a confirmed child has a run to cancel or terminate.
 #[test]
 fn property_42_parent_close_policy_all_paths() {
     let now = fixed_now();
@@ -5999,28 +6120,21 @@ fn property_42_parent_close_policy_all_paths() {
         ParentClosePolicy::RequestCancel,
         ParentClosePolicy::Abandon,
     ] {
+        let state = with_child(
+            with_child(make_open_state(now), "child-1", 10, policy, true),
+            "unstarted",
+            12,
+            policy,
+            false,
+        );
         let direct_close = |command| {
             kernel()
-                .apply(
-                    LoadedRun::Existing(with_child(
-                        make_open_state(now),
-                        "child-1",
-                        10,
-                        policy,
-                        true,
-                    )),
-                    command,
-                )
+                .apply(LoadedRun::Existing(state.clone()), command)
                 .unwrap()
         };
 
         let wf_close = |command| {
-            let started = with_pending_wft(
-                with_child(make_open_state(now), "child-1", 10, policy, true),
-                31,
-                Some(14),
-                1,
-            );
+            let started = with_pending_wft(state.clone(), 31, Some(14), 1);
             kernel()
                 .apply(
                     LoadedRun::Existing(started.clone()),
@@ -6102,31 +6216,38 @@ fn property_42_parent_close_policy_all_paths() {
             }),
         ];
 
+        let id = WorkflowId("child-1".into());
+        let run = state.children[&id].child_run_id.unwrap();
         for transition in transitions {
             assert!(transition.next_state.children.is_empty());
-            let terminate_count = transition
+            let actions: Vec<_> = transition
                 .dispatch_ops
                 .iter()
-                .filter(|op| matches!(op, DispatchOp::TerminateChild { .. }))
-                .count();
-            let cancel_count = transition
-                .dispatch_ops
-                .iter()
-                .filter(|op| matches!(op, DispatchOp::CancelChild { .. }))
-                .count();
+                .filter_map(|op| match op {
+                    DispatchOp::TerminateChild {
+                        child_workflow_id,
+                        child_run_id,
+                        ..
+                    } => Some((
+                        ParentClosePolicy::Terminate,
+                        child_workflow_id,
+                        *child_run_id,
+                    )),
+                    DispatchOp::CancelChild {
+                        child_workflow_id,
+                        child_run_id,
+                        ..
+                    } => Some((
+                        ParentClosePolicy::RequestCancel,
+                        child_workflow_id,
+                        *child_run_id,
+                    )),
+                    _ => None,
+                })
+                .collect();
             match policy {
-                ParentClosePolicy::Terminate => {
-                    assert_eq!(terminate_count, 1);
-                    assert_eq!(cancel_count, 0);
-                }
-                ParentClosePolicy::RequestCancel => {
-                    assert_eq!(terminate_count, 0);
-                    assert_eq!(cancel_count, 1);
-                }
-                ParentClosePolicy::Abandon => {
-                    assert_eq!(terminate_count, 0);
-                    assert_eq!(cancel_count, 0);
-                }
+                ParentClosePolicy::Abandon => assert!(actions.is_empty()),
+                _ => assert_eq!(actions, [(policy, &id, run)]),
             }
         }
     }

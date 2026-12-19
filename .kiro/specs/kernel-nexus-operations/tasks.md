@@ -13,12 +13,14 @@ Add Nexus operation support to `tokeira-kernel`. Types first (state, command, ev
     - _Requirements: 1.1.1–1.1.6, 1.3.1_
 
   - [x] 1.2 Add `NexusResolution`, `NexusOperationResolvedRequest`, and new `WorkflowCommand` variants to `command.rs`
-    - `NexusResolution` enum: `Started`, `Completed { result: Payloads }`, `Failed { failure: String }`, `Canceled`, `TimedOut` with `Clone, Debug, PartialEq`
-    - `NexusOperationResolvedRequest { operation_id: String, scheduled_event_id: i64, resolution: NexusResolution, now: OffsetDateTime }` with `Clone, Debug, PartialEq`
+    - DONE. `NexusResolution` separates retryable attempt failures from terminal outcomes and callbacks.
+    - Commit subject — feat(nexus): retry outbound operations on retryable StartOperation failures
+    - DONE. `NexusOperationResolvedRequest` includes the optional expected attempt for checking delivery after the scheduled event.
+    - Commit subject — fix(runtime): recover durable workflow outbound work
     - Add `NexusOperationResolved(NexusOperationResolvedRequest)` variant to `Command` enum
     - Add `ScheduleNexusOperation { operation_id: String, endpoint: String, service: String, operation: String, input: Payloads, schedule_to_close_timeout: Option<Duration> }` variant to `WorkflowCommand`
     - Add `CancelNexusOperation { scheduled_event_id: i64 }` variant to `WorkflowCommand`
-    - _Requirements: 1.2.1–1.2.6, 1.4.1, 1.4.2, 1.5.1–1.5.6_
+    - _Requirements: 1.2.1–1.2.7, 1.4.1, 1.4.2, 1.5.1–1.5.7_
 
   - [x] 1.3 Add 7 `HistoryEventKind` variants to `event.rs`
     - `NexusOperationScheduled { operation_id, endpoint, service, operation, input, schedule_to_close_timeout }`
@@ -35,25 +37,32 @@ Add Nexus operation support to `tokeira-kernel`. Types first (state, command, ev
     - `CancelNexusOperation { scheduled_event_id: i64 }`
     - _Requirements: 1.7.1, 1.7.2_
 
-  - [x] 1.5 Add 3 `Reject` variants to `kernel.rs`
+  - [x] 1.5 Distinguish schedule and resolution rejections in `kernel.rs`
     - `DuplicateNexusOperationId(String)` with `#[error("duplicate nexus operation id: {0}")]`
     - `UnknownNexusOperation(String)` with `#[error("unknown nexus operation: {0}")]`
     - `StaleNexusResolution { operation_id: String, expected_scheduled_event_id: i64 }` with `#[error("stale nexus resolution for {operation_id}: expected scheduled_event_id {expected_scheduled_event_id}")]`
-    - `NexusOperationAlreadyStarted(String)` with `#[error("nexus operation already started: {0}")]`
+    - DONE. `StaleNexusAttempt` takes precedence over `NexusOperationAlreadyStarted` for an obsolete delivery.
+    - Commit subject — Keep Nexus delivery stopped across ownership changes
     - _Requirements: 1.8.1, 1.8.2, 1.8.3, 1.8.4_
 
 - [x] 2. Implement kernel logic
   - [x] 2.1 Add `apply_nexus_operation_resolved` method and `Command::NexusOperationResolved` match arm in `kernel.rs`
     - New match arm in `BasicKernel::apply`: `Command::NexusOperationResolved(req) => self.apply_nexus_operation_resolved(loaded, req)`
-    - `apply_nexus_operation_resolved` follows ExternalSignalResolved pattern: `expect_open` → lookup pending by `operation_id` (reject `UnknownNexusOperation`) → validate `scheduled_event_id` fencing (reject `StaleNexusResolution`) → emit appropriate event per resolution variant → if terminal: remove from pending + schedule WFT if none pending → `finish`
-    - Started is non-terminal: reject with `NexusOperationAlreadyStarted` if `started` flag is already `true`, otherwise set `started = true`, do NOT remove from pending, do NOT schedule WFT
+    - DONE. Validate the open run, operation ID, scheduled event ID and delivery in order. Reject stale deliveries with `StaleNexusAttempt` before checking for a repeated start. An accepted start retains the operation without scheduling a workflow task.
+    - Commit subject — Keep Nexus delivery stopped across ownership changes
+    - DONE. A start releases a waiting cancellation. Terminal outcomes retire the entry and request a workflow task if needed.
+    - Commit subject — Complete Tier 7.37 Nexus workflow conformance
     - No `RequestDedupeOp` (internal runtime machinery)
-    - _Requirements: 4.1.1–4.6.2, 5.1.1, 5.1.2, 7.6.1, 7.7.1, 7.7.2_
+    - _Requirements: 4.1.1–4.6.3, 5.1.1, 5.1.2, 7.6.1, 7.7.1, 7.7.2_
 
   - [x] 2.2 Add `ScheduleNexusOperation` and `CancelNexusOperation` match arms in `apply_workflow_command`
-    - `ScheduleNexusOperation`: check duplicate `operation_id` (reject `DuplicateNexusOperationId`) → emit `NexusOperationScheduled` → insert `PendingNexusOperation` with `started: false` → push `DispatchOp::ScheduleNexusOperation` → return `Ok(false)`
-    - `CancelNexusOperation`: validate `scheduled_event_id` references a pending Nexus operation (reject `UnknownNexusOperation` if not found) → emit `NexusOperationCancelRequested` → push `DispatchOp::CancelNexusOperation` → return `Ok(false)`
-    - _Requirements: 2.1.1–2.1.4, 2.2.1, 3.1.1–3.1.4, 5.2.1, 5.2.2_
+    - DONE. Apply schedule validation errors at the command's position. A valid schedule records and dispatches the operation. A reused internal operation ID gives `DuplicateNexusOperationId`.
+    - Commit subject — Validate Nexus schedules and fence asynchronous completions
+    - DONE. A missing operation without a buffered finish or a repeated pending cancel fails the task. A buffered finish allows just the request event.
+    - Commit subject — Fail the task for refused commands and read run IDs as v1.32.0
+    - DONE. Dispatch the first pending cancellation on start or immediately if already started.
+    - Commit subject — Complete Tier 7.37 Nexus workflow conformance
+    - _Requirements: 2.1.1–2.1.4, 2.2.1, 3.1.1–3.1.4, 3.2.1, 3.2.2, 5.2.1, 5.2.2_
 
   - [x] 2.3 Extend `apply_start` initializer and `TransitionBuilder::close()`
     - Add `pending_nexus_operations: BTreeMap::new()` to `WorkflowState` initializer in `apply_start`
@@ -80,7 +89,8 @@ Add Nexus operation support to `tokeira-kernel`. Types first (state, command, ev
     - _Requirements: 2.2.1_
 
   - [x] 5.3 Add `cancel_nexus_operation_happy_path` test
-    - WFT completion with `CancelNexusOperation`. Assert: `NexusOperationCancelRequested` event, `DispatchOp::CancelNexusOperation`, operation still in pending map, run still open.
+    - DONE. Check immediate dispatch for an already started operation and deferred dispatch in `cancel_nexus_operation_before_start_dispatches_after_started_resolution`.
+    - Commit subject — Complete Tier 7.37 Nexus workflow conformance
     - _Requirements: 3.1.1, 3.1.2, 3.1.3, 3.1.4_
 
   - [x] 5.4 Add `nexus_operation_resolved_started` test
@@ -116,12 +126,14 @@ Add Nexus operation support to `tokeira-kernel`. Types first (state, command, ev
     - _Requirements: 4.6.2_
 
   - [x] 5.11a Add `nexus_operation_resolved_started_duplicate` test
-    - `NexusOperationResolved` with Started variant for an operation whose `started` flag is already `true`. Assert: `Reject::NexusOperationAlreadyStarted`.
+    - DONE. A second `Started` without an attempt on a live operation gives `Reject::NexusOperationAlreadyStarted` after delivery checks.
+    - Commit subject — Keep Nexus delivery stopped across ownership changes
     - _Requirements: 4.1.6_
 
   - [x] 5.11b Add `cancel_nexus_operation_unknown` test
-    - `CancelNexusOperation` with a `scheduled_event_id` that does not match any pending operation. Assert: `Reject::UnknownNexusOperation`.
-    - _Requirements: 3.2.1_
+    - DONE. Assert `InvalidCommandAttributes` with `BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES` and the missing operation message. `cancel_nexus_operation_twice_or_after_a_buffered_finish` checks the repeated request message and the buffered finish without dispatch.
+    - Commit subject — Fail the task for refused commands and read run IDs as v1.32.0
+    - _Requirements: 3.2.1, 3.2.2_
 
   - [x] 5.12 Add `nexus_operation_resolved_absent_run` test
     - `NexusOperationResolved` against `LoadedRun::Absent`. Assert: `Reject::MissingRun`.
@@ -163,7 +175,8 @@ Add Nexus operation support to `tokeira-kernel`. Types first (state, command, ev
     - **Validates: Requirements 2.2.1**
 
   - [x] 6.5 Add Property 4 test: CancelNexusOperation event and dispatch
-    - `proptest!` block: generate random `CancelNexusOperation` in WFT completion with pending nexus operation, assert `NexusOperationCancelRequested` event + `DispatchOp::CancelNexusOperation` + operation still pending + run still open
+    - DONE. Vary whether the operation has started. Assert the request event, retained cancellation state and dispatch exactly when started.
+    - Commit subject — Complete Tier 7.37 Nexus workflow conformance
     - **Property 4: CancelNexusOperation event and dispatch**
     - **Validates: Requirements 3.1.1, 3.1.2, 3.1.3, 3.1.4**
 

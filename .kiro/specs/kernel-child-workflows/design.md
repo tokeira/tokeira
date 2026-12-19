@@ -4,9 +4,9 @@
 
 This feature adds child workflow lifecycle support to `tokeira-kernel`. It depends on Features 1 (foundation), 3 (cancel/terminate), and 4 (continue-as-new/timeout) — all complete. It introduces:
 
-- **StartChildWorkflow** workflow command (within `WorkflowTaskCompleted`): emit initiated event, create `ChildWorkflowState` entry, push `DispatchOp::StartChildWorkflow`.
-- **ChildStartConfirmed** top-level command (from runtime): success → emit started event, update child entry; failure → emit failed event, remove child. Fenced by `initiated_event_id`.
-- **ChildResolved** top-level command (from runtime): emit terminal event per resolution variant, remove child, schedule WFT.
+- **StartChildWorkflow** records each valid initiation. Only the first pending start for an ID gets a child entry and a start dispatch.
+- **ChildStartConfirmed** checks the initiating event before applying the first result. A repeated confirmation of the same run is a no-op. A conflicting result gives `ChildStartAlreadyConfirmed`.
+- **ChildResolved** checks any supplied outbound identity before recording the outcome and retiring the child. A missing task is scheduled to deliver the outcome.
 - **Parent Close Policy** shared helper on `TransitionBuilder`: iterates children, emits `DispatchOp::TerminateChild` or `CancelChild` for started non-Abandon children, clears children map. Called from ALL close paths.
 
 Neither `ChildStartConfirmed` nor `ChildResolved` carry `RequestContext` or emit `RequestDedupeOp`. They are internal runtime machinery.
@@ -18,11 +18,16 @@ This feature is both additive (new types, commands, methods) and invasive: it mo
 ```mermaid
 graph TD
     subgraph "Workflow Commands in WFT Completed"
-        SCW[StartChildWorkflow] --> V1{child_id unique?}
-        V1 -->|Yes| E1[emit Initiated event]
-        E1 --> CS1[create ChildWorkflowState]
-        CS1 --> D1[push DispatchOp::StartChildWorkflow]
-        V1 -->|No| R1[Reject::DuplicateChildWorkflowId]
+        SCW[StartChildWorkflow] --> V0{Command checks pass?}
+        V0 -->|Yes| E1[Record initiation]
+        V0 -->|No| F1[Return the first command error]
+        E1 --> V1{Child workflow ID free?}
+        V1 -->|Yes| CS1[Create ChildWorkflowState]
+        CS1 --> D1[Dispatch start]
+        V1 -->|No| R1[Keep pending child and defer start failure]
+        R1 --> V4{Parent still open after completion?}
+        V4 -->|Yes| F2[Append or buffer WORKFLOW_ALREADY_EXISTS]
+        V4 -->|No| F3[Omit failure]
     end
 
     subgraph "Top-Level: ChildStartConfirmed"
@@ -30,7 +35,9 @@ graph TD
         EO1 --> V2{child known? event_id matches?}
         V2 -->|Unknown| R2[Reject::UnknownChild]
         V2 -->|Stale| R3[Reject::StaleChildConfirmation]
-        V2 -->|Started| E2[emit ChildWorkflowExecutionStarted]
+        V2 -->|Same run confirmed| NO[No change]
+        V2 -->|Conflicting confirmation| RC[ChildStartAlreadyConfirmed]
+        V2 -->|First success| E2[Record ChildWorkflowExecutionStarted]
         E2 --> U1[update child: run_id + started_event_id]
         V2 -->|Failed| E3[emit StartChildWorkflowExecutionFailed]
         E3 --> RM1[remove child from map]
@@ -44,7 +51,9 @@ graph TD
         CR[ChildResolved] --> EO2[expect_open]
         EO2 --> V3{child known?}
         V3 -->|No| R4[Reject::UnknownChild]
-        V3 -->|Yes| E4[emit terminal event per variant]
+        V3 -->|Yes| VF{Supplied identity matches or absent?}
+        VF -->|No| RS[StaleChildResult]
+        VF -->|Yes| E4[Record terminal event]
         E4 --> RM2[remove child from map]
         RM2 --> WFT2{WFT pending?}
         WFT2 -->|No| S2[schedule_workflow_task]
@@ -74,7 +83,7 @@ The `close()` method on `TransitionBuilder` already handles clearing pending WFT
 - **CancelWorkflow**: emit event → `close(Cancelled)` → `apply_parent_close_policy()` → return true
 - **ContinueAsNew**: emit event → `close(ContinuedAsNew)` → `apply_parent_close_policy()` → return true
 
-For Terminate and WorkflowExecutionTimedOut, `close` takes the timers and pending activities stay in state, as v1.31.0 keeps a closed run's activity infos (kernel-cancel-terminate Requirement 3.2). Children cleanup follows the `std::mem::take` pattern.
+Closing the parent releases timers and retains pending activities for Describe. Parent close policy applies to the pending children. A start that reused an ID has no separate entry to close.
 
 ## Components and Interfaces
 
@@ -127,6 +136,7 @@ pub enum ChildStartResult {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChildResolvedRequest {
     pub child_workflow_id: WorkflowId,
+    pub resolved_run_id: Option<RunId>,
     pub resolution: ChildResolution,
     pub now: OffsetDateTime,
 }
@@ -134,19 +144,21 @@ pub struct ChildResolvedRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChildResolution {
     Completed { result: Payloads },
-    Failed { failure: String },
+    Failed { failure: Payload },
     Canceled,
     Terminated,
     TimedOut,
 }
 ```
 
-### New Command Variants
+### Child commands
+
+A terminal event identifies the child run that finished. For example, when a child continues as new, the completion can name a different run from the start. The kernel uses the supplied final run ID or falls back to the recorded start. A failed child passes its failure payload through to history (`proto/upstream/temporal/api/history/v1/message.proto:841-854`, `service/history/api/recordchildworkflowcompleted/api.go:126-152 @ v1.32.0`, `service/history/workflow/mutable_state_impl.go:6595-6604 @ v1.32.0`).
 
 ```rust
-// Add to Command enum:
 ChildStartConfirmed(ChildStartConfirmedRequest),
 ChildResolved(ChildResolvedRequest),
+ChildResolvedV2 { request: ChildResolvedRequest, metadata: ChildOutcomeMetadata },
 ```
 
 ### New WorkflowCommand Variant
@@ -181,6 +193,7 @@ ChildWorkflowExecutionStarted {
 },
 StartChildWorkflowExecutionFailed {
     child_workflow_id: WorkflowId,
+    initiated_event_id: i64,
     cause: String,
 },
 ChildWorkflowExecutionCompleted {
@@ -189,7 +202,7 @@ ChildWorkflowExecutionCompleted {
 },
 ChildWorkflowExecutionFailed {
     child_workflow_id: WorkflowId,
-    failure: String,
+    failure: Payload,
 },
 ChildWorkflowExecutionCanceled {
     child_workflow_id: WorkflowId,
@@ -224,14 +237,22 @@ CancelChild {
 },
 ```
 
-### New Reject Variants
+### Reusing a pending child ID
+
+A successful completion records each valid initiation. For example, if two valid starts name `child-a`, only the first is dispatched. The second counts toward the child limit and blocks a cancel of that ID later in the same completion. If the parent stays open, its failure follows the completion's other events, including any inline task start. The kernel buffers the failure while a task runs and requests a task if none is pending.
+
+Temporal keys pending children by initiated event and applies the reuse policy at start time (`service/history/workflow/mutable_state_impl.go:6386-6409 @ v1.32.0`, `service/history/transfer_queue_active_task_executor.go:1125-1140,1710 @ v1.32.0`). Tokeira stores one pending child per workflow ID. Replacing the entry would lose the identity of the first child. The kernel keeps that entry and fails the second start even with `TERMINATE_IF_RUNNING`. [`.kiro/specs/v132-visibility-query-converter/`](../v132-visibility-query-converter/design.md) covers the policy and ordering decisions.
+
+Replay and reset match both workflow ID and initiated event ID. A buffered outcome for an older child cannot remove a later start with the same ID. Event numbers can repeat across runs, so reset reapplies a start failure only once and only when both IDs match. For each such initiation in the copied prefix still awaiting its failure, reset records `WORKFLOW_ALREADY_EXISTS` after scheduling the new task.
+
+### Child message rejections
 
 ```rust
-#[error("duplicate child workflow id: {0}")]
-DuplicateChildWorkflowId(WorkflowId),
-#[error("unknown child: {0}")]
+ChildStartAlreadyConfirmed(WorkflowId),
+StaleChildResult,
+#[error("unknown child: {0:?}")]
 UnknownChild(WorkflowId),
-#[error("stale child confirmation for {child_workflow_id}: expected initiated_event_id {expected_initiated_event_id}")]
+#[error("stale child confirmation for {child_workflow_id:?}: expected initiated_event_id {expected_initiated_event_id}")]
 StaleChildConfirmation {
     child_workflow_id: WorkflowId,
     expected_initiated_event_id: i64,
@@ -242,7 +263,7 @@ StaleChildConfirmation {
 
 ```rust
 fn apply_child_start_confirmed(&self, loaded: LoadedRun, req: ChildStartConfirmedRequest) -> Result<Transition, Reject>;
-fn apply_child_resolved(&self, loaded: LoadedRun, req: ChildResolvedRequest) -> Result<Transition, Reject>;
+fn apply_child_resolved(&self, loaded: LoadedRun, req: ChildResolvedRequest, metadata: Option<ChildOutcomeMetadata>) -> Result<Transition, Reject>;
 ```
 
 ### Parent Close Policy Helper on TransitionBuilder
@@ -282,7 +303,7 @@ impl TransitionBuilder {
 
 | Condition | Reject Variant | Applies To |
 |---|---|---|
-| Duplicate child_workflow_id | `DuplicateChildWorkflowId(id)` | StartChildWorkflow |
+| Confirmation conflicts with a confirmed run | `ChildStartAlreadyConfirmed(id)` | ChildStartConfirmed |
 | Unknown child_workflow_id | `UnknownChild(id)` | ChildStartConfirmed, ChildResolved |
 | Stale initiated_event_id | `StaleChildConfirmation { .. }` | ChildStartConfirmed |
 | `LoadedRun::Absent` | `MissingRun` | ChildStartConfirmed, ChildResolved |
@@ -294,12 +315,12 @@ No new standalone data model types beyond those listed in Components. `WorkflowS
 
 ### State Mutations Summary
 
-| Field | StartChildWorkflow | ChildStartConfirmed(Started) | ChildStartConfirmed(Failed) | ChildResolved |
+| Field | StartChildWorkflow with a free ID | First ChildStartConfirmed(Started) | First ChildStartConfirmed(Failed) | ChildResolved |
 |---|---|---|---|---|
 | `status` | Unchanged | Unchanged | Unchanged | Unchanged |
 | `children` | +1 entry | Entry updated (run_id, started_event_id) | Entry removed | Entry removed |
 | `pending_workflow_task` | Unchanged | Unchanged or new WFT | Unchanged or new WFT | Unchanged or new WFT |
-| `last_event_id` | +1 (within WFT) | +1 or +2 | +1 or +2 | +1 or +2 |
+| `last_event_id` | Advances for the initiation | Advances when events are appended | Advances when events are appended | Advances when events are appended |
 | `transition_seq` | +1 (part of WFT) | +1 | +1 | +1 |
 
 ### Downstream Breakage
@@ -319,31 +340,31 @@ Adding new variants to these enums will break exhaustive matches in downstream c
 
 ### Property 1: StartChildWorkflow creates child entry, emits event, and emits dispatch op
 
-*For any* valid open WorkflowState and *for any* valid StartChildWorkflow command with a unique child_workflow_id, when applied within WorkflowTaskCompleted: (a) `next_state.children` SHALL contain an entry for the child_workflow_id with `child_run_id: None`, `started_event_id: None`, the correct `initiated_event_id`, and the specified `parent_close_policy`; (b) `history_events` SHALL contain a `StartChildWorkflowExecutionInitiated` event with matching fields; (c) `dispatch_ops` SHALL contain a `DispatchOp::StartChildWorkflow` with matching child_workflow_id, namespace_id, workflow_type, task_queue, and input.
+*For any* valid open WorkflowState and *for any* valid StartChildWorkflow command with a unique child_workflow_id, when applied within a completion that leaves the parent open: (a) `next_state.children` SHALL contain an entry for the child_workflow_id with `child_run_id: None`, `started_event_id: None`, the correct `initiated_event_id`, and the specified `parent_close_policy`; (b) `history_events` SHALL contain a `StartChildWorkflowExecutionInitiated` event with matching fields; (c) `dispatch_ops` SHALL contain a `DispatchOp::StartChildWorkflow` with matching child_workflow_id, namespace_id, workflow_type, task_queue, and input.
 
 **Validates: Requirements 2.1, 7.4.1, 8.1, 8.2**
 
-### Property 2: StartChildWorkflow rejects duplicate child_workflow_id
+### Property 2: A second initiation preserves the pending child
 
-*For any* valid open WorkflowState with a child_workflow_id already in the children map, when a StartChildWorkflow command with the same child_workflow_id is applied, the Kernel SHALL reject with `DuplicateChildWorkflowId`.
+*For any* valid completion with a start for an ID held by a pending child, the kernel SHALL record the new initiation without dispatching it. If the parent stays open, the pending entry SHALL be unchanged and the new initiation SHALL have a `WORKFLOW_ALREADY_EXISTS` failure in history or the buffer. If the completion closes the parent, it SHALL omit that failure.
 
 **Validates: Requirements 2.2, 8.11**
 
 ### Property 3: ChildStartConfirmed(Started) emits started event and updates child entry
 
-*For any* valid open WorkflowState with a known child whose `initiated_event_id` matches, when `ChildStartConfirmed(Started)` is applied: (a) `history_events` SHALL contain a `ChildWorkflowExecutionStarted` event with the child_workflow_id, child_run_id, and workflow_type; (b) `next_state.children` SHALL contain the child entry with `started_event_id: Some` and `child_run_id: Some`.
+*For any* valid open WorkflowState with an unconfirmed child whose `initiated_event_id` matches, when `ChildStartConfirmed(Started)` is applied: (a) the kernel SHALL append or buffer a `ChildWorkflowExecutionStarted` event with the child_workflow_id, child_run_id, and workflow_type; (b) `next_state.children` SHALL contain the child entry with `started_event_id: Some` and `child_run_id: Some`.
 
 **Validates: Requirements 3.1, 7.4.2, 8.3**
 
 ### Property 4: ChildStartConfirmed(Failed) emits failed event and removes child
 
-*For any* valid open WorkflowState with a known child whose `initiated_event_id` matches, when `ChildStartConfirmed(Failed)` is applied: (a) `history_events` SHALL contain a `StartChildWorkflowExecutionFailed` event with the child_workflow_id and cause; (b) `next_state.children` SHALL NOT contain the child_workflow_id.
+*For any* valid open WorkflowState with an unconfirmed child whose `initiated_event_id` matches, when `ChildStartConfirmed(Failed)` is applied: (a) the kernel SHALL append or buffer a `StartChildWorkflowExecutionFailed` event with the child_workflow_id and cause; (b) `next_state.children` SHALL NOT contain the child_workflow_id.
 
 **Validates: Requirements 3.2, 7.4.3, 8.4**
 
 ### Property 5: ChildStartConfirmed WFT coalescing
 
-*For any* valid open WorkflowState with a known child and no pending WFT, when ChildStartConfirmed is applied, `next_state` SHALL have a pending WFT and `dispatch_ops` SHALL contain one `EnqueueWorkflowTask`. Conversely, *for any* valid open WorkflowState with a known child and a pending WFT, when ChildStartConfirmed is applied, `dispatch_ops` SHALL NOT contain an `EnqueueWorkflowTask`.
+*For any* valid open WorkflowState with a matching, unconfirmed child and no pending WFT, when ChildStartConfirmed is applied, `next_state` SHALL have a pending WFT and `dispatch_ops` SHALL contain one `EnqueueWorkflowTask`. Conversely, *for any* valid open WorkflowState with a matching, unconfirmed child and a pending WFT, when ChildStartConfirmed is applied, `dispatch_ops` SHALL NOT contain an `EnqueueWorkflowTask`.
 
 **Validates: Requirements 3.1.3, 3.1.4, 3.2.3, 7.3.1, 8.3**
 
@@ -385,7 +406,7 @@ Adding new variants to these enums will break exhaustive matches in downstream c
 
 ### Property 12: Structural invariants hold for child transitions (via arb_valid_pair extension)
 
-*For any* valid child workflow transition (generated by extending `arb_valid_pair()`), the existing structural invariant properties SHALL hold: event IDs are contiguous (Property 4), `transition_seq` increments exactly once (Property 5), closed workflows have no pending WFT or dispatch (Property 7), `last_event_id` equals the last emitted event's ID (Property 8), activity/timer ops are consistent with state (Property 9), and request dedup ops match the command type (Property 10).
+*For any* state-changing child transition, event IDs SHALL be contiguous and the transition sequence SHALL increment once. A repeated confirmation of the same run SHALL leave both sequences unchanged. Closed parents SHALL have no pending workflow task. Parent close policy may dispatch child termination or cancellation.
 
 **Validates: Requirements 7.1, 7.2, 7.3**
 
@@ -401,98 +422,51 @@ Adding new variants to these enums will break exhaustive matches in downstream c
 |---|---|---|
 | `LoadedRun::Absent` | `MissingRun` | ChildStartConfirmed, ChildResolved |
 | Run is closed | `RunClosed(status)` | ChildStartConfirmed, ChildResolved |
-| Duplicate child_workflow_id in children map | `DuplicateChildWorkflowId(id)` | StartChildWorkflow |
+| Start for a pending workflow ID | No command rejection | The new initiation has its own outcome if the parent stays open. |
 | child_workflow_id not in children map | `UnknownChild(id)` | ChildStartConfirmed, ChildResolved |
 | initiated_event_id mismatch | `StaleChildConfirmation { child_workflow_id, expected_initiated_event_id }` | ChildStartConfirmed |
-| Command after close | `CommandsAfterClose { index }` | StartChildWorkflow after a close command |
+| Confirmation conflicts with a recorded run | `ChildStartAlreadyConfirmed(id)` | ChildStartConfirmed |
+| Supplied initiation or first run conflicts with the child | `StaleChildResult` | ChildResolved |
+| Child start after a close | `CommandsAfterClose { index }` for direct kernel input | On the wire the invalid sequence gives `InvalidArgument` before applying any command. |
 
-Rejection checks follow the existing pattern: `expect_open` first (handles MissingRun and RunClosed), then entity-specific validation.
+`expect_open` checks the run before lookup. The kernel checks the initiation before comparing confirmed runs. A valid result can arrive before confirmation, in which case the kernel records the start before the terminal event.
 
 ## Testing Strategy
 
-### Property-Based Tests (proptest)
+The tests below live under `crates/tokeira-kernel/tests/`. A rejection returns only an error. Comparing the whole result with `Err` checks that there is no transition to commit, including no history, buffered events or dispatch.
 
-All property tests use `proptest! { }` block style in `tests/property_tests.rs`. Minimum 100 iterations (proptest default is 256). Each test is tagged with a comment: `// Feature: kernel-child-workflows, Property {N}: {title}`.
+### Generated cases and the parent close matrix
 
-**Generator extension — `arb_valid_pair()`:** Add the following arms:
+| Property | Test | What it checks |
+|---|---|---|
+| 1 | `property_33_start_child_workflow_happy_path` (`property_tests.rs:5635`) | The entry and dispatch name the initiation. The child has the requested policy and no run or started event yet. |
+| 2 | `pending_child_ids_survive_duplicate_starts_and_reset` (`golden_tests.rs:8631`) | Generated batches mix fresh and reused IDs under all four reuse policies. Each free ID dispatches once. Each later initiation has its own failure if the parent stays open. |
+| 3, 4, 5 | `child_confirmation_records_the_outcome_and_coalesces_tasks` (`property_tests.rs:5722`) | Success records the run and started event. Failure records the cause and removes the entry. Either preserves a scheduled task or schedules one if absent. |
+| 6 | `child_start_confirmed_stale_fencing` (`property_tests.rs:5766`) | An earlier initiation gives `StaleChildConfirmation` with the workflow ID and expected initiation, even when the child already has a run. |
+| 7, 8, 9 | `property_40_child_resolved_removes_child` (`property_tests.rs:5788`) | Each of the five outcomes records its matching event, removes the child and preserves or schedules one task. |
+| 7, 8 | `child_terminal_identity_and_attributes_survive_buffering` (`support/outbound.rs:61`) | Results with outbound metadata preserve the final run and started event through buffering. Conflicting identities are rejected. |
+| 10 | `property_42_parent_close_policy_all_paths` (`property_tests.rs:6116`) | A fixed matrix crosses termination, timeout, completion, failure, cancellation and continue-as-new with all three policies. Each case includes a started and an unstarted child. Both leave the map. Only a started child can receive a termination or cancellation, and the action names its run. |
+| 11 | `property_10_request_dedup_correctness` (`property_tests.rs:3458`) | Child confirmations and resolutions produce no request deduplication entries. |
+| 12 | `property_4_event_id_contiguity` (`property_tests.rs:3319`) and `property_8_last_event_id_consistency` (`property_tests.rs:3410`) | Event IDs follow the prior history and the run tracks the last ID. |
+| 12 | `property_5_transition_sequence_increment` (`property_tests.rs:3331`) and `property_7_closed_workflow_no_schedule` (`property_tests.rs:3397`) | A state change advances the sequence once. A closed run has no pending task. |
+| 12 | `repeated_confirmation_is_event_free_and_buffered_proof_waits_for_flush` (`support/outbound.rs:276`) | A repeated success leaves the state and history unchanged. A conflicting failure is rejected. |
+| 13 | `property_1_start_field_pass_through` (`property_tests.rs:2349`) | A fresh run has no pending children. |
 
-1. **ChildStartConfirmed(Started), no pending WFT:** Generate open state with a child entry (initiated but not started), apply `ChildStartConfirmed(Started)` with matching `initiated_event_id`.
-2. **ChildStartConfirmed(Started), with pending WFT:** Same but state has a pending WFT.
-3. **ChildStartConfirmed(Failed):** Generate open state with a child entry, apply `ChildStartConfirmed(Failed)`.
-4. **ChildResolved (all variants):** Generate open state with a started child entry, apply `ChildResolved` with random `ChildResolution`.
-5. **WorkflowTaskCompleted with StartChildWorkflow:** Add `StartChildWorkflow` to the existing WFT completed arm's `prop_oneof!`.
-6. **Terminate with children:** Extend existing Terminate arm to include 0–3 random children with random policies and random `child_run_id` (Some or None).
-7. **WorkflowExecutionTimedOut with children:** Extend existing TimedOut arm similarly.
-8. **Close workflow commands with children:** Extend CompleteWorkflow, FailWorkflow, CancelWorkflow, ContinueAsNew arms to include random children.
+The generated duplicate-ID test uses the workflow task, replay and reset helpers in `golden_tests.rs`. For example, when a second start names `child-a` beside an inline task, the failure waits in the buffer. Completing the task writes it once. Resetting to the inline task reapplies the failure or supplies it after scheduling the reset task. Both paths keep the first child. The [child ID and reset decisions](../v132-visibility-query-converter/design.md) explain why the failure belongs to the second initiation.
 
-This automatically extends existing properties 4, 5, 7, 8, 9, 10 to cover all new commands (Property 12).
+### Golden cases
 
-**New generators needed:**
-
-- `arb_parent_close_policy()` — generates random `ParentClosePolicy` variant
-- `arb_child_workflow_state(initiated_event_id)` — generates a `ChildWorkflowState` with random policy, optional `child_run_id`/`started_event_id`
-- `arb_child_start_result()` — generates random `ChildStartResult` (Started or Failed)
-- `arb_child_resolution()` — generates random `ChildResolution` variant
-- `arb_start_child_workflow_command()` — generates random `StartChildWorkflow` workflow command
-- `arb_children(n, initiated_event_id_base)` — generates 0–n random children in a `BTreeMap`
-- `with_child(state, child_workflow_id, initiated_event_id, policy, started)` — helper to add a child to state
-
-**New property tests (11 tests):**
-
-- `property_33_start_child_workflow_happy_path` — Feature: kernel-child-workflows, Property 1: StartChildWorkflow creates child entry, emits event, and emits dispatch op
-- `property_34_start_child_workflow_rejects_duplicate` — Feature: kernel-child-workflows, Property 2: StartChildWorkflow rejects duplicate child_workflow_id
-- `property_35_child_start_confirmed_started` — Feature: kernel-child-workflows, Property 3: ChildStartConfirmed(Started) emits started event and updates child entry
-- `property_36_child_start_confirmed_failed` — Feature: kernel-child-workflows, Property 4: ChildStartConfirmed(Failed) emits failed event and removes child
-- `property_37_child_start_confirmed_wft_coalescing` — Feature: kernel-child-workflows, Property 5: ChildStartConfirmed WFT coalescing
-- `property_38_child_start_confirmed_fencing` — Feature: kernel-child-workflows, Property 6: ChildStartConfirmed fencing rejects stale initiated_event_id
-- `property_39_child_resolved_event_matches_variant` — Feature: kernel-child-workflows, Property 7: ChildResolved event matches resolution variant
-- `property_40_child_resolved_removes_child` — Feature: kernel-child-workflows, Property 8: ChildResolved removes child
-- `property_41_child_resolved_wft_coalescing` — Feature: kernel-child-workflows, Property 9: ChildResolved WFT coalescing
-- `property_42_parent_close_policy_all_paths` — Feature: kernel-child-workflows, Property 10: Parent Close Policy on all close paths
-- `property_43_start_initializes_children_empty` — Feature: kernel-child-workflows, Property 13: Start initializes children to empty
-
-Properties 11 and 12 are covered by extending `arb_valid_pair()` and the existing property tests (property_10 for dedup, properties 4/5/7/8/9 for structural invariants).
-
-### Golden Tests
-
-Individual `#[test]` functions in `tests/golden_tests.rs`:
-
-**StartChildWorkflow (3 tests):**
-- `start_child_workflow_happy_path` — Unique child_workflow_id → initiated event + child entry + dispatch op
-- `start_child_workflow_duplicate_rejected` — Duplicate child_workflow_id → `DuplicateChildWorkflowId`
-- `start_child_workflow_does_not_close` — Run remains open after StartChildWorkflow
-
-**ChildStartConfirmed (5 tests):**
-- `child_start_confirmed_started_no_wft` — Started result, no pending WFT → started event + WFT scheduled
-- `child_start_confirmed_started_with_wft` — Started result, WFT pending → started event, no second WFT
-- `child_start_confirmed_failed` — Failed result → failed event + child removed + WFT scheduled
-- `child_start_confirmed_unknown_child` — Unknown child_workflow_id → `UnknownChild`
-- `child_start_confirmed_stale_fencing` — Mismatched initiated_event_id → `StaleChildConfirmation`
-
-**ChildResolved (4 tests):**
-- `child_resolved_completed` — Completed resolution → completed event + child removed + WFT
-- `child_resolved_failed` — Failed resolution → failed event + child removed
-- `child_resolved_all_terminal_variants` — Canceled/Terminated/TimedOut each emit correct event
-- `child_resolved_unknown_child` — Unknown child_workflow_id → `UnknownChild`
-
-**Parent Close Policy (4 tests):**
-- `terminate_with_children_policy_terminate` — Terminate with Terminate-policy started children → TerminateChild ops
-- `terminate_with_children_policy_cancel` — Terminate with RequestCancel-policy started children → CancelChild ops
-- `terminate_with_children_policy_abandon` — Terminate with Abandon-policy children → no child dispatch ops
-- `terminate_with_unstarted_children` — Children with child_run_id None → no dispatch ops, children still cleared
-
-**Close path coverage (3 tests):**
-- `complete_workflow_with_children` — CompleteWorkflow clears children + emits policy ops
-- `continue_as_new_with_children` — ContinueAsNew clears children + emits policy ops
-- `workflow_execution_timed_out_with_children` — TimedOut clears children + emits policy ops
-
-**End-to-end (1 test):**
-- `child_workflow_full_lifecycle_e2e` — StartChildWorkflow → ChildStartConfirmed(Started) → ChildResolved(Completed) → child removed, WFT scheduled
-
-### Test File Organization
-
-All tests extend existing files:
-- Property tests → `tokeira/crates/tokeira-kernel/tests/property_tests.rs`
-- Golden tests → `tokeira/crates/tokeira-kernel/tests/golden_tests.rs`
-
-No new test files are created.
+| Scenario | Test |
+|---|---|
+| A start leaves the parent running and dispatches the new child | `start_child_workflow_happy_path` (`golden_tests.rs:7970`) |
+| A second initiation counts toward the limit, blocks a same-batch cancel and fails after completion unless the parent closes | `a_start_for_a_pending_childs_workflow_id_fails_after_the_completion` (`golden_tests.rs:8148`) |
+| `TERMINATE_IF_RUNNING` preserves the pending child | `terminate_if_running_still_fails_a_start_for_a_pending_childs_workflow_id` (`golden_tests.rs:8740`) |
+| An inline task delays the failure until it closes | `a_refused_start_beside_an_inline_task_fails_when_the_task_closes` (`golden_tests.rs:8782`) |
+| Reset supplies a missing failure and ignores another child's failure for the same event number | `reset_fails_a_refused_start_the_reapply_leaves_unanswered` (`golden_tests.rs:8445`) |
+| Reset answers each of two refused starts exactly once | `reset_answers_two_refused_starts_for_one_workflow_id_independently` (`golden_tests.rs:8489`) |
+| Replay retains a new start beside the previous child's buffered outcome | `replay_keeps_a_child_started_again_beside_its_holders_buffered_outcome` (`golden_tests.rs:8866`) |
+| A start confirmation schedules a task on an idle parent | `child_start_confirmed_started_no_wft` (`golden_tests.rs:9029`) |
+| A completed child leaves the map and wakes the parent | `child_resolved_completed` (`golden_tests.rs:9072`) |
+| An unknown workflow ID gives `UnknownChild` on confirmation or resolution | `child_start_confirmed_unknown_child` (`golden_tests.rs:8925`) and `child_resolved_unknown_child` (`golden_tests.rs:8950`) |
+| Termination targets the started child with the terminate policy | `terminate_applies_parent_close_policy_to_started_children` (`golden_tests.rs:9111`) |
+| The completion refers to the actual initiation, started event and child run, and wakes the parent again | `child_workflow_full_lifecycle_e2e` (`golden_tests.rs:8974`) |

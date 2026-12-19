@@ -8,16 +8,16 @@ The authoritative specification is [docs/architecture/020-kernel.md](../../../do
 
 Feature 9 adds Nexus operation support to the kernel. Nexus is Temporal's mechanism for cross-namespace workflow invocation through typed service contracts. This follows the same initiation/resolution pattern as external signals (Feature 6) and child workflows (Feature 5), but with a key structural difference:
 
-- **The Started resolution is non-terminal.** Unlike entity resolution patterns (activities, children, external signals/cancels), the `Started` variant does NOT remove the operation from the pending set and does NOT schedule a WFT. The operation continues running asynchronously. Only terminal resolutions (`Completed`, `Failed`, `Canceled`, `TimedOut`) remove the operation from pending and schedule a WFT. (Note: non-terminal runtime callbacks exist elsewhere in the kernel — WFT failure/timeout also leave the entity live — but Started is the first non-terminal *entity resolution* pattern where the pending entry is retained.)
+- **Started is non-terminal.** It leaves the operation pending and schedules no workflow task. A retryable attempt failure also keeps the operation pending. Only a terminal resolution retires it and requests a task if needed.
 - **No parent close policy.** When the parent closes, the kernel discards all pending Nexus operation entries by clearing the map. No dispatch ops are emitted for discarded entries. Any late runtime resolution arriving after the close will be rejected with `RunClosed` before the pending map lookup.
 - **Fencing via scheduled_event_id.** The `NexusOperationResolved` command carries a `scheduled_event_id` for fencing against stale resolutions, following the same pattern as `ChildStartConfirmed` and `ExternalSignalResolved`.
 - **No RequestDedupeOp.** `NexusOperationResolved` is internal runtime machinery.
 
 The feature introduces two workflow commands (within `WorkflowTaskCompleted`) and one top-level command (from the runtime):
 
-1. `ScheduleNexusOperation` — workflow command that initiates a Nexus operation. Emits NexusOperationScheduled event. Adds PendingNexusOperation to the pending set. Pushes DispatchOp::ScheduleNexusOperation. Rejects with DuplicateNexusOperationId if the operation_id is already pending.
-2. `CancelNexusOperation` — workflow command that requests cancellation of a pending Nexus operation. Emits NexusOperationCancelRequested event. Pushes DispatchOp::CancelNexusOperation. The operation remains pending until resolved.
-3. `NexusOperationResolved` — top-level command issued by the runtime when the Nexus operation reaches a result. Has five resolution variants: Started (non-terminal), Completed, Failed, Canceled, TimedOut.
+1. `ScheduleNexusOperation` records and dispatches a valid schedule. [`.kiro/specs/v132-nexus/`](../v132-nexus/design.md) defines endpoint, attribute and limit checks. The kernel also guards its internal operation ID against collisions.
+2. `CancelNexusOperation` identifies an operation by scheduled event ID. [`.kiro/specs/v132-visibility-query-converter/`](../v132-visibility-query-converter/design.md) defines the failure and buffered finish cases.
+3. `NexusOperationResolved` carries a start, an attempt failure, a callback or a terminal result. The kernel checks the scheduled event and delivery before applying the result.
 
 ## Glossary
 
@@ -31,7 +31,7 @@ The feature introduces two workflow commands (within `WorkflowTaskCompleted`) an
 - **PendingWorkflowTask**: The authoritative record that a WFT exists for the run.
 - **WFT**: Workflow Task — the unit of work dispatched to a worker for executing workflow code.
 - **PendingNexusOperation**: Tracking record for a scheduled but not yet terminally resolved Nexus operation in WorkflowState. Keyed by operation_id (String). Tracks operation_id, scheduled_event_id, endpoint, service, and operation.
-- **NexusResolution**: Enum distinguishing the five resolution outcomes: Started (non-terminal), Completed, Failed, Canceled, TimedOut.
+- **NexusResolution** distinguishes starts, retryable attempt failures, callbacks and terminal outcomes.
 - **DispatchOp**: A value emitted by the Kernel telling the runtime what task delivery action must follow from the committed transition.
 - **ProjectionOp**: A semantic mutation emitted by the Kernel for the read-model plane (visibility).
 - **RequestDedupeOp**: A request ID persisted in the same fenced commit as history to enable idempotent external command handling.
@@ -60,16 +60,17 @@ The feature introduces two workflow commands (within `WorkflowTaskCompleted`) an
 
 ### Requirement 1.2: NexusResolution Enum
 
-**User Story:** As a Tokeira developer, I want a NexusResolution enum to distinguish the five resolution outcomes, so that the kernel can handle each variant correctly.
+**User Story:** As a developer, I want to distinguish a failed attempt from a terminal failure so a retry can still complete the operation.
 
 #### Acceptance Criteria
 
-1. THE `NexusResolution` enum SHALL include a `Started` variant representing an async operation accepted by the handler (non-terminal — the operation remains pending).
-2. THE `NexusResolution` enum SHALL include a `Completed` variant with field: `result` (Payloads).
-3. THE `NexusResolution` enum SHALL include a `Failed` variant with field: `failure` (String).
+1. THE `Started` resolution SHALL carry the operation token and links and leave the operation pending.
+2. THE `Completed` resolution SHALL carry the result and links.
+3. THE `Failed` resolution SHALL carry a failure payload.
 4. THE `NexusResolution` enum SHALL include a `Canceled` variant.
-5. THE `NexusResolution` enum SHALL include a `TimedOut` variant.
+5. THE `TimedOut` resolution SHALL carry the timeout type.
 6. THE `NexusResolution` enum SHALL derive `Clone, Debug, PartialEq`.
+7. THE enum SHALL distinguish `AttemptFailed`, `CompletionReceived` and `CanceledWithFailure` so delivery checks can distinguish a retryable failure from a callback or terminal cancellation.
 
 ### Requirement 1.3: WorkflowState Pending Nexus Operations Map
 
@@ -101,6 +102,7 @@ The feature introduces two workflow commands (within `WorkflowTaskCompleted`) an
 4. THE `NexusOperationResolvedRequest` struct SHALL include a `resolution` field of type `NexusResolution`.
 5. THE `NexusOperationResolvedRequest` struct SHALL include a `now` field of type `OffsetDateTime`.
 6. THE `NexusOperationResolvedRequest` struct SHALL derive `Clone, Debug, PartialEq`.
+7. THE request SHALL carry `expected_attempt: Option<u32>` so a late delivery cannot acknowledge a later attempt.
 
 ### Requirement 1.6: New HistoryEventKind Variants
 
@@ -134,7 +136,7 @@ The feature introduces two workflow commands (within `WorkflowTaskCompleted`) an
 1. THE Reject enum SHALL include a `DuplicateNexusOperationId(String)` variant for when ScheduleNexusOperation references an operation_id that is already in the pending Nexus operations map.
 2. THE Reject enum SHALL include an `UnknownNexusOperation(String)` variant for when NexusOperationResolved references an operation_id not in the pending Nexus operations map.
 3. THE Reject enum SHALL include a `StaleNexusResolution` variant with fields `operation_id` (String) and `expected_scheduled_event_id` (i64) for when NexusOperationResolved carries a scheduled_event_id that does not match the pending operation's scheduled_event_id.
-4. THE Reject enum SHALL include a `NexusOperationAlreadyStarted(String)` variant for when a Started resolution is received for an operation whose `started` flag is already `true`.
+4. WHEN a second `Started` passes the delivery checks, THE Kernel SHALL reject it with `NexusOperationAlreadyStarted` carrying the operation ID.
 
 ---
 
@@ -146,10 +148,10 @@ The feature introduces two workflow commands (within `WorkflowTaskCompleted`) an
 
 #### Acceptance Criteria
 
-1. WHEN a ScheduleNexusOperation workflow command is received within WorkflowTaskCompleted with a unique operation_id, THE Kernel SHALL emit a NexusOperationScheduled event carrying the operation_id, endpoint, service, operation, input, and schedule_to_close_timeout.
-2. WHEN a ScheduleNexusOperation workflow command is received, THE Kernel SHALL add a PendingNexusOperation entry to the pending_nexus_operations map keyed by operation_id, recording the operation_id, scheduled_event_id, endpoint, service, and operation.
-3. WHEN a ScheduleNexusOperation workflow command is received, THE Kernel SHALL push a DispatchOp::ScheduleNexusOperation with the operation_id, endpoint, service, operation, input, and schedule_to_close_timeout.
-4. WHEN a ScheduleNexusOperation workflow command is received, THE apply_workflow_command function SHALL return `false` (the run is not closed).
+1. WHEN a schedule passes command validation and the pending limit, THE Kernel SHALL record `NexusOperationScheduled` with the endpoint, service, operation, input and effective timeouts.
+2. WHEN the schedule succeeds, THE Kernel SHALL add the operation to the pending map by internal operation ID and retain the scheduled event ID.
+3. WHEN the schedule succeeds, THE Kernel SHALL issue `DispatchOp::ScheduleNexusOperation` with the resolved timeouts.
+4. WHEN the schedule succeeds, THE command SHALL leave the run open.
 
 ### Requirement 2.2: ScheduleNexusOperation Duplicate Rejection
 
@@ -157,7 +159,7 @@ The feature introduces two workflow commands (within `WorkflowTaskCompleted`) an
 
 #### Acceptance Criteria
 
-1. WHEN a ScheduleNexusOperation workflow command is received with an operation_id that is already in the pending_nexus_operations map, THE Kernel SHALL reject with DuplicateNexusOperationId carrying the operation_id.
+1. IF a direct `ScheduleNexusOperation` supplies a pending internal operation ID, THEN THE Kernel SHALL reject it with `DuplicateNexusOperationId` carrying that ID.
 
 ---
 
@@ -169,18 +171,19 @@ The feature introduces two workflow commands (within `WorkflowTaskCompleted`) an
 
 #### Acceptance Criteria
 
-1. WHEN a CancelNexusOperation workflow command is received within WorkflowTaskCompleted for a `scheduled_event_id` that matches a pending Nexus operation, THE Kernel SHALL emit a NexusOperationCancelRequested event carrying the scheduled_event_id.
-2. WHEN a CancelNexusOperation workflow command is received for a valid pending operation, THE Kernel SHALL push a DispatchOp::CancelNexusOperation with the scheduled_event_id.
-3. WHEN a CancelNexusOperation workflow command is received, THE Kernel SHALL keep the Nexus operation in the pending_nexus_operations map until it is resolved.
-4. WHEN a CancelNexusOperation workflow command is received, THE apply_workflow_command function SHALL return `false` (the run is not closed).
+1. WHEN the first cancellation names a pending operation, THE Kernel SHALL record `NexusOperationCancelRequested` for its scheduled event ID.
+2. WHEN the operation has started, THE Kernel SHALL dispatch the cancellation immediately. IF it has yet to start, THEN THE Kernel SHALL retain the request for dispatch on `Started`.
+3. WHEN cancellation is requested, THE Kernel SHALL keep the operation pending until resolution or workflow close.
+4. WHEN a cancellation succeeds, THE command SHALL leave the run open.
 
-### Requirement 3.2: CancelNexusOperation Rejection Path
+### Requirement 3.2: Missing, completed and repeated Nexus cancellations
 
-**User Story:** As a Tokeira developer, I want the Kernel to reject CancelNexusOperation for unknown operations, so that cancel requests for non-existent or already-resolved operations are caught.
+**User Story:** As a workflow author, I want a cancellation to account for an operation that finished while the workflow task ran.
 
 #### Acceptance Criteria
 
-1. WHEN a CancelNexusOperation workflow command is received with a `scheduled_event_id` that does not match any pending Nexus operation's `scheduled_event_id`, THE Kernel SHALL reject with UnknownNexusOperation.
+1. IF the scheduled event ID matches neither a pending operation nor a buffered finish, or the pending operation already has a cancellation, THEN THE Kernel SHALL return `InvalidCommandAttributes` with `BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES`. The workflow task fails and the completion RPC answers `InvalidArgument`.
+2. IF the operation has left the pending map and its finish is buffered, THEN THE Kernel SHALL record the cancel request without dispatching it or recreating the operation.
 
 ---
 
@@ -192,12 +195,12 @@ The feature introduces two workflow commands (within `WorkflowTaskCompleted`) an
 
 #### Acceptance Criteria
 
-1. WHEN a NexusOperationResolved command is received with a Started variant for a known pending Nexus operation whose scheduled_event_id matches and whose `started` flag is `false`, THE Kernel SHALL emit a NexusOperationStarted event carrying the operation_id and scheduled_event_id.
+1. WHEN a NexusOperationResolved command passes the delivery checks with a Started variant for a known pending Nexus operation whose scheduled_event_id matches and whose `started` flag is `false`, THE Kernel SHALL emit a NexusOperationStarted event carrying the operation_id and scheduled_event_id.
 2. WHEN a NexusOperationResolved command is received with a Started variant, THE Kernel SHALL set the `started` flag on the pending operation to `true`.
 3. WHEN a NexusOperationResolved command is received with a Started variant, THE Kernel SHALL keep the operation in the pending_nexus_operations map (the operation is still running asynchronously).
 4. WHEN a NexusOperationResolved command is received with a Started variant, THE Kernel SHALL NOT schedule a workflow task (the operation has not reached a terminal state).
 5. WHEN a NexusOperationResolved command is received with a Started variant, THE Kernel SHALL NOT emit a RequestDedupeOp (this is internal runtime machinery).
-6. WHEN a NexusOperationResolved command is received with a Started variant for a pending operation whose `started` flag is already `true`, THE Kernel SHALL reject with NexusOperationAlreadyStarted carrying the operation_id.
+6. WHEN `Started` passes the delivery checks for an already started operation, THE Kernel SHALL reject it with `NexusOperationAlreadyStarted`.
 
 ### Requirement 4.2: NexusOperationResolved — Completed (Terminal)
 
@@ -251,6 +254,7 @@ The feature introduces two workflow commands (within `WorkflowTaskCompleted`) an
 
 1. WHEN a NexusOperationResolved command is received with an operation_id not in the pending_nexus_operations map, THE Kernel SHALL reject with UnknownNexusOperation carrying the operation_id.
 2. WHEN a NexusOperationResolved command is received with a scheduled_event_id that does not match the pending operation's scheduled_event_id, THE Kernel SHALL reject with StaleNexusResolution carrying the operation_id and the expected scheduled_event_id.
+3. WHEN the scheduled event matches but the delivery attempt is stale, THE Kernel SHALL reject with `StaleNexusAttempt` before checking for a repeated start.
 
 ---
 
@@ -263,7 +267,7 @@ The feature introduces two workflow commands (within `WorkflowTaskCompleted`) an
 #### Acceptance Criteria
 
 1. WHEN a NexusOperationResolved command is received, THE BasicKernel::apply match arm SHALL delegate to an `apply_nexus_operation_resolved` method.
-2. THE `apply_nexus_operation_resolved` method SHALL follow the same pattern as existing apply methods: call `expect_open`, construct a TransitionBuilder, look up the pending entry by operation_id, validate scheduled_event_id fencing, emit the appropriate event, conditionally remove from pending set, conditionally schedule WFT, and call `finish`.
+2. WHEN processing a resolution, THE Kernel SHALL check the open run, operation ID, scheduled event ID and delivery attempt in order before applying the result.
 
 ### Requirement 5.2: Workflow Command Dispatch for Nexus Operations
 
@@ -271,8 +275,8 @@ The feature introduces two workflow commands (within `WorkflowTaskCompleted`) an
 
 #### Acceptance Criteria
 
-1. THE `apply_workflow_command` function SHALL include a match arm for `WorkflowCommand::ScheduleNexusOperation` that emits NexusOperationScheduled, creates PendingNexusOperation, and pushes DispatchOp::ScheduleNexusOperation.
-2. THE `apply_workflow_command` function SHALL include a match arm for `WorkflowCommand::CancelNexusOperation` that emits NexusOperationCancelRequested and pushes DispatchOp::CancelNexusOperation.
+1. WHEN a schedule passes validation, THE Kernel SHALL create the scheduled event, pending entry and dispatch together.
+2. WHEN applying `CancelNexusOperation`, THE Kernel SHALL check the pending operation and buffered finishes before deciding whether to fail the task, record just the request or arrange cancellation.
 
 ---
 
@@ -328,7 +332,7 @@ The feature introduces two workflow commands (within `WorkflowTaskCompleted`) an
 
 #### Acceptance Criteria
 
-1. FOR ALL ScheduleNexusOperation workflow commands that succeed, THE next_state.pending_nexus_operations map SHALL contain an entry keyed by operation_id with the correct scheduled_event_id, endpoint, service, and operation.
+1. FOR ALL ScheduleNexusOperation commands in successful completions that leave the run open, THE next_state.pending_nexus_operations map SHALL contain an entry keyed by operation_id with the correct scheduled_event_id, endpoint, service, and operation.
 2. FOR ALL NexusOperationResolved transitions with a Started variant, THE next_state.pending_nexus_operations map SHALL still contain the operation entry (Started is non-terminal).
 3. FOR ALL NexusOperationResolved transitions with a terminal variant (Completed, Failed, Canceled, TimedOut), THE next_state.pending_nexus_operations map SHALL NOT contain the resolved operation entry.
 

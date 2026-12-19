@@ -324,6 +324,78 @@ fn every_reports_duration_errors_before_checking_interval_bounds() {
     }
 }
 
+#[tokio::test]
+async fn cron_zones_use_the_embedded_names_and_preserve_their_spelling() {
+    for name in ["Factory", "US/Pacific", "UTC", "Local", ""] {
+        let input = crons(&[
+            &format!("CRON_TZ={name} @daily"),
+            &format!("TZ={name} @daily"),
+        ]);
+        round_trip(
+            input,
+            ScheduleSpec {
+                timezone_name: name.into(),
+                structured_calendar: vec![daily(), daily()],
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    for name in ["us/pacific", "utc", "Etc/Unknown", "Mars/Olympus"] {
+        let reason = format!("unknown time zone {name}");
+        reject(crons(&[&format!("TZ={name} @daily")]), &reason);
+        reject(
+            ScheduleSpec {
+                timezone_name: name.into(),
+                ..crons(&["@daily"])
+            },
+            &reason,
+        );
+    }
+}
+
+proptest::proptest! {
+    // Feature: v132-lifecycle-fidelity, Property 31
+    // Either cron prefix gives the runtime the same calendar and exclusions as explicit fields.
+    #[test]
+    fn zoned_cron_and_calendar_produce_the_same_schedule(
+        name in proptest::sample::select(vec![
+            "Europe/London", "Europe/Dublin", "Australia/Lord_Howe", "Antarctica/Troll",
+            "Asia/Beirut", "Pacific/Apia", "America/Havana", "Atlantic/Azores",
+            "America/Santiago", "Africa/Cairo", "America/New_York",
+        ]),
+        step in 1..60,
+        hour in proptest::option::of(0..24),
+        excluded in proptest::option::of(0..24),
+        year in 2010..=2035,
+    ) {
+        let exclude_structured_calendar: Vec<_> = excluded.into_iter().map(|h| StructuredCalendarSpec {
+            minute: ranges(0, 59, 1),
+            hour: ranges(h, h, 1),
+            ..daily()
+        }).collect();
+        let expected = schedule_spec_to_domain(ScheduleSpec {
+            timezone_name: name.into(),
+            structured_calendar: vec![StructuredCalendarSpec {
+                minute: ranges(0, 59, step),
+                hour: hour.map_or_else(|| ranges(0, 23, 1), |h| ranges(h, h, 1)),
+                year: ranges(year, year, 1),
+                ..daily()
+            }],
+            exclude_structured_calendar: exclude_structured_calendar.clone(),
+            ..Default::default()
+        }).unwrap();
+        let hours = hour.map_or_else(|| "*".to_string(), |h| h.to_string());
+        for prefix in ["TZ", "CRON_TZ"] {
+            let input = ScheduleSpec {
+                exclude_structured_calendar: exclude_structured_calendar.clone(),
+                ..crons(&[&format!("{prefix}={name} */{step} {hours} * * * {year}")])
+            };
+            proptest::prop_assert_eq!(&schedule_spec_to_domain(input).unwrap(), &expected);
+        }
+    }
+}
+
 #[test]
 fn conflicting_zone_names_precede_structured_validation_and_zone_loading() {
     let reason = "conflicting timezone names";

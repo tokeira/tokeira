@@ -337,54 +337,24 @@ time's phase in constant time even after many missed intervals
 The calendar walk starts at the next whole second. Each call to `Next`
 checks the year through the fifth following local year, a span of at most
 72 months and 2,192 dates. It steps over unselected months and days.
-The day matches when the hour walk begins. A step across a clock change
-can reach another day before the walk checks the date again.
-The first field to advance discards the smaller fields. The walk
-keeps that choice across restarts. Month, day and hour truncation use local
-calendar fields. Minute truncation uses the instant. Calendar arithmetic
-resolves a local time using the offset at the wall fields read as UTC,
-then the offset at the proposed instant. Only the day loop adjusts the
-hour after adding a date across a missing midnight
-(robfig/cron v3.0.1 `spec.go:81-160`, Go 1.26.8
-`src/time/time.go:1262-1266, 1734-1789`).
-
-The walk restarts at the year check when a month step reaches January,
-a day step reaches day one, or an hour, minute or second step reaches
-zero in its own field. Hours and minutes advance by elapsed time. For
-example, in the Azores a step from 23 to 1 can give a Saturday expression
-a Sunday start. On Lord Howe a one-hour step from 1 can land at 1:30
-and the next at 2:30. A search for 2:00 then advances to the next day.
-A minute step from 1:59 to 2:30 can satisfy minute 30 without checking the
-hour again (robfig/cron v3.0.1 `spec.go:90-174`). Seconds must be zero, so
-one step reaches the next whole minute. If that step changes the local
-second through a historical offset change, the walk checks the intervening
-seconds individually. No workflow cron search runs on the schedule tick.
-
-**Decision for a skipped date.** If adding a day and adjusting the hour
-returns to the same instant, Tokeira ends the search with no next time.
-For example, in Pacific/Apia the midnight for 30 December 2011 resolves
-back to 29 December. The day loop in robfig/cron v3.0.1 `spec.go:117-136`
-then repeats indefinitely. Ending the search keeps the lane available
-for other workflows.
+A workflow start, a child start and each successor resolve clock changes
+by the same rule as schedule calendars (see Repeated and skipped local
+times). A search without a match gives the admission error for no next
+time. At execution it gives no initial delay or ends the chain
+(`common/backoff/cron.go:15-28,46-72 @ v1.32.0`, robfig/cron v3.0.1
+`spec.go:81-93`).
 
 At close, a retry takes precedence. Otherwise the next cron time is strictly
 after the run's execution time and may equal the close time. If execution
-is still in the future it is itself the target. In a named zone other than
-UTC the walk starts again after each missed occurrence, since a clock
-change can make the answer depend on which field was advancing. For
-example, with `CRON_TZ=Australia/Lord_Howe 0 2 * * *`, execution at
-2026-04-03 13:00 UTC and close at 2026-04-04 15:30 UTC give a delay of
-24 hours. The closing lane runs one search per missed occurrence plus
-one for the answer. A year of minutely starts can take about 525,600
-searches and delay other work on that lane until the close completes.
-In UTC each wrap reaches zero, so the search can skip straight to the close. To reach
-an answer beyond that horizon, each later year with a match extends the
-limit by the same amount regardless of which match in that year is used.
-The UTC search therefore checks at most one additional walk per elapsed year,
-stopping at the first gap longer than the horizon. For example, a run
-scheduled on 29 February 2096 cannot reach 2104 even if it closes in 2104
-(`common/backoff/cron.go:33-64`, `service/history/workflow/mutable_state_impl.go:1786-1794
-@ v1.32.0`).
+is still in the future it is itself the target. A local match depends only
+on the selected fields and the zone. The search can jump to the close
+without visiting every missed occurrence. To reach an answer beyond the
+initial horizon it checks for a match in a later year within that horizon.
+Each such match extends the horizon through the fifth year after its own.
+This costs at most one additional search per elapsed year and stops at the
+first gap beyond the horizon. For example, a leap day run in 2096 cannot
+reach 2104 even if it closes in 2104
+(`common/backoff/cron.go:33-64 @ v1.32.0`).
 
 The closing task records completion or failure even if there is no next
 time. A run timeout likewise records its timeout. Only a successor gets
@@ -1331,32 +1301,20 @@ and goes to the nearest. A calendar answers with the 1st of the next local month
 its year or month rules out this one or none of its days is left in it; with the
 first day left in the month whose day of month and day of week both match; and on a
 matching day with its first matching hour, then minute, then second. v1.32.0 skips by
-the same fields (`calendar.go:162-200`). A step that would cross a change of UTC
-offset lands on the change's first second instead, found by bisection in about 22
-offset look-ups, so neither occurrence of a repeated hour is skipped; a step spans at
-most one local month, which holds at most one such change.
+the same fields (`calendar.go:162-200`). The walk stops at the next
+transition reported by Jiff. It also stops at the end of the skipped or
+repeated period. Inside a gap it checks at most two readings at a step,
+the displayed fields and the fields the clock skipped. It never scans the
+seconds of a change to discover its length.
 
-Every live calendar has a matching time on each day it matches, so a step either
-reaches a local month start, reaches a change of offset, or leads within three more
-steps to a time found or excluded. A search to the end of 2100 from 2026 therefore
-takes at most about 900 steps for the month starts, 150 for the offset changes in a
-zone with daylight saving, and a few for each time found or excluded, however many
-calendars the spec has; Requirement 27's limit bounds the excluded times. Each step
-reads every range of every live calendar, so a search costs O(steps × the ranges of
-its live calendars). Neither v1.32.0 nor Tokeira limits the number of calendars as
-such, but both refuse a create or update whose scheduler input is over
-`limit.blobSize.error`, 2 MiB (`common/dynamicconfig/constants.go:387-391
-@ v1.32.0`; Requirement 13.8), which admits about 85,000 to 115,000 one-value
-calendars, by how their fields are filled. Specs in practice carry one calendar or a
-few. In a debug build,
-a search for ten times takes:
-
-| Spec | UTC | America/New_York | Australia/Lord_Howe |
-|---|---|---|---|
-| 30 February (left out) | 0 steps, 2 µs | 0 steps, 1 µs | 0 steps, 1 µs |
-| 29 February on a Monday (two times) | 899 steps, 0.7 ms | 1,045 steps, 4.0 ms | 1,046 steps, 4.1 ms |
-| Friday the 13th at 09:00 (ten times) | 134 steps, 0.2 ms | 147 steps, 0.6 ms | 147 steps, 0.6 ms |
-| Ten calendars for 29 February on a Monday, 2045–2071 (none) | 889 steps, 1.5 ms | 1,035 steps, 5.3 ms | 1,036 steps, 5.4 ms |
+A search costs O(steps × the ranges of its live calendars). It takes
+one step per ruled-out month, at most two extra boundaries per clock
+change, and steps to reach each matching day, hour, minute and second.
+Requirement 27 bounds the number of excluded candidates. A search from
+2026 through 2100 covers at most 900 local months and about 150 transitions
+in a zone with two changes per year. The scheduler input limit of 2 MiB
+bounds the number of calendars on create and update
+(`common/dynamicconfig/constants.go:387-391 @ v1.32.0`, Requirement 13.8).
 
 *Searches per call.* A list or count query searches nothing. Describe makes at most
 one search, for ten times; a list page at most one for each schedule on it, for five,
@@ -1417,37 +1375,65 @@ token it is given as v1.32.0 does: the big-endian number in its first 8 bytes, 0
 a shorter token, and a token that reads as 0 passes without a check
 (`workflow_handler.go:4736-4738`; `checkConflict`, `workflow.go:1311-1316`).
 
-*Repeated and skipped local times.* Tokeira matches a calendar against each
-instant's local wall-clock time, so a repeated time fires at both occurrences and a
-skipped time does not fire. v1.32.0's walk builds each candidate with Go's
-`time.Date` and then corrects it by the change in offset (`compiledCalendar.next`,
-`service/worker/scheduler/calendar.go:131-209 @ v1.32.0`). For a repeated local
-time `time.Date` picks the first occurrence in a zone whose offset after the change
-is west of UTC, and the second in one whose offset after the change is UTC or east
-of it, while the correction assumes the first. In a zone whose offset after the
-autumn change is west of UTC, every zone in the Americas and the Azores among them,
-the two agree and Tokeira's answers are v1.32.0's: `TestCalendarNextDST` checks
-US/Pacific (`calendar_test.go:195-247`), and `FuzzCalendar`, whose zones include
-Europe/London, checks only that each answer is stable and later than the last
-(`:372-429`). In a zone whose offset after the autumn change is UTC or east of it,
-which includes London, Dublin, Lisbon, Antarctica/Troll and every zone east of UTC
-that changes its clocks, v1.32.0's answers differ from the wall-clock times only
-around that change: from the start of the wall hour before the repeated times to
-less than an hour after they end. For a one-hour change that is the two hours
-before the change and the two after it; in a zone that changes at midnight, such as
-Asia/Beirut, it starts on the previous local date. Within it a time in the hour
-before the repeated times can fire twice, and a frequent schedule skips times and
-then runs an hour ahead until its next match. Australia/Lord_Howe, whose changes
-are 30 minutes, also differs at its spring change: a time in the skipped half-hour
-fires 30 minutes late, where Tokeira does not fire it, as v1.32.0 does not fire a
-time that a one-hour change skips. No other change differs. For example, on
-2026-10-25 in Europe/London v1.32.0 fires a daily 00:30 at 00:30 BST and again at
-01:30 BST, and a schedule for every minute at 01:00 BST, then 01:01 GMT and 02:02
-GMT, with no time between; on 2027-04-04 in Australia/Lord_Howe it fires a daily
-01:15 at 01:15 +11:00 and again at 01:45 +10:30; and on 2026-10-04 there it fires a
-daily 02:15, a time the change skips, at 02:45 +11:00. Tokeira fires the daily
-schedules once a day at their wall-clock times, does not fire the skipped 02:15,
-and fires the minute schedule every minute.
+*Repeated and skipped local times.* Each local date and time a user
+schedules is one event, so it runs once. Schedule calendars, cron strings
+and workflow cron use the same rule in the selected zone.
+
+- A repeated time runs at its first occurrence. In London a daily 01:30
+  runs at 01:30 BST. A calendar for every quarter hour runs at 01:00,
+  01:15, 01:30 and 01:45 BST, then at 02:00 GMT.
+- A skipped time uses the offset in force before the change (RFC 5545
+  §3.3.5). In London the skipped 01:15 and 01:45 run at 02:15 and 02:45
+  BST. If the calendar also selects 02:45, that instant gets one run.
+  The selected local date and weekday still apply, even for a skipped
+  midnight in Beirut or a skipped Friday in Apia.
+- An interval spec gives a fixed real-time rhythm. A 15-minute interval
+  stays 15 minutes apart through either change.
+
+Exclusions match the time the clock shows at the candidate instant, before
+jitter. A Sunday exclusion from 01:00 through 01:59 allows a run moved
+from 01:30 to 02:30 BST. An exclusion for 02:30 suppresses it. In autumn,
+an exclusion for 01:30 covers both times an interval can reach that reading
+(`service/worker/scheduler/calendar.go:96-110` and
+`service/worker/scheduler/spec.go:315-340,377-385 @ v1.32.0`).
+
+The walk in `crates/tokeira-runtime/src/schedule/local_time.rs` uses
+Jiff's `Disambiguation::Compatible` (PEP 495 `fold=0`). It checks adjacent
+transitions even when a window starts inside a change. It skips the second
+occurrence of a repeated period. For the duration of a gap it also reads
+the skipped fields using the old offset. Taking the earliest instant across
+all matches merges ties before exclusions and jitter. Firing, catch-up,
+backfill, `ListScheduleMatchingTimes`, describe, list and their held answers
+use this walk. Each excluded instant counts once towards the search limit.
+
+Named zones come from Jiff's bundled IANA 2026f data so all hosts agree.
+The compiler accepts exact spellings and backward links such as
+`US/Pacific`. It refuses a name found only in the host's zone files.
+An empty name, `UTC` and `Local` use UTC to keep results independent of
+the host. Go's `LoadLocation` uses the host for `Local` and checks host
+files before the embedded data (`cmd/server/main.go:10 @ v1.32.0`, Go
+1.26.8 `src/time/zoneinfo.go:663-695`, `src/time/zoneinfo_read.go:531-553`).
+Workflow cron uses its caller's UTC clock for `Local`
+(robfig/cron v3.0.1 `spec.go:68-82`). Schedule cron prefixes must agree
+with one another, including absent prefixes. A nonempty prefix conflicts
+with a different explicit name or supplied zone data
+(`service/worker/scheduler/calendar.go:241-265`,
+`service/worker/scheduler/spec.go:77-111,167-212,272-285` and
+`service/frontend/workflow_handler.go:6924-6941 @ v1.32.0`).
+
+Temporal v1.32.0 omits a skipped time and runs a repeated time at both
+occurrences, as in US/Pacific. It constructs each candidate with Go's
+`time.Date` and applies an hour correction
+(`service/worker/scheduler/calendar.go:115-209` and
+`service/worker/scheduler/calendar_test.go:205-247 @ v1.32.0`).
+When the offset after the change is UTC or east of it, Go can select
+the second occurrence (Go 1.26.8 `src/time/time.go:1750-1772`).
+The correction can then repeat a time in the preceding hour or skip
+matches of a frequent schedule. For example, a London 00:30 can also
+run at 01:30 BST. Temporal's workflow cron advances hours and minutes
+by elapsed time, which can carry a match across a local date boundary
+(`common/backoff/cron.go:19-23,38-54 @ v1.32.0`, robfig/cron v3.0.1
+`spec.go:117-174`).
 
 *No waiting on a search.* No search whose length grows with the spec or with the
 distance to 2100 runs under a map lock, on an async worker or on the engine's tick.
@@ -2007,7 +1993,7 @@ Duplicate inclusions, duplicate exclusions and gaps leave the outcome unchanged.
 *For any* calendars and time zone, the walk that skips the months, days,
 hours and minutes a calendar rules out and lands on each change of UTC offset
 finds exactly the times a check of every candidate in the window finds,
-including both occurrences of a repeated hour.
+resolving each local candidate under the clock-change rule.
 
 **Validates: Requirements 27.1, 27.2, 27.3, 27.5, 27.6, 27.8**
 
@@ -2021,6 +2007,17 @@ from the command, predecessor and 10 seconds, the 120-second maximum and
 any resulting run limit.
 
 **Validates: Requirements 28.1, 28.2, 28.3, 28.4**
+
+### Property 31: Local times agree across searches and firing
+
+*For any* calendar or cron string, each scheduled local date and time
+contributes exactly one instant before exclusions, including when the
+clock skips or repeats it. Coincident matches merge and the runs strictly
+increase. Adding exclusions can only remove runs. Matching times and
+backfill agree with firing. Describe and list give the same prefixes as
+firing, including when the answers are held.
+
+**Validates: Requirements 27.7, 27.8, 27.10, 27.12**
 
 ## Error Handling
 

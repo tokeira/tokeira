@@ -126,33 +126,29 @@ fn interval_and_calendar_ties_count_once_before_jitter() {
 }
 
 #[test]
-fn both_occurrences_of_a_repeated_hour_count() {
+fn every_calendar_counts_an_excluded_repeated_time_once() {
     let mut entry = every_second();
     entry.spec.timezone_name = "America/New_York".into();
     entry.spec.intervals.clear();
-    let mut at_one = seconds(0, 0);
-    at_one.minute = vec![Range {
-        start: 0,
-        end: 0,
-        step: 1,
-    }];
-    at_one.hour = vec![Range {
-        start: 1,
-        end: 1,
-        step: 1,
-    }];
-    entry.spec.structured_calendars = vec![at_one];
-    let start = time::macros::datetime!(2026-11-01 04:00 UTC);
+    let start = time::macros::datetime!(2026-11-01 04:00:01 UTC);
     entry.spec.end_time = Some(start + Duration::hours(2));
-    let matches = search(
-        &entry.spec,
-        start,
-        start,
-        &entry.jitter_seed(),
-        1,
-        Limits { warn: 1, max: 2 },
-    );
-    assert!(matches.exceeded);
+    let mut calendar = seconds(0, 0);
+    calendar.minute = every(0, 0);
+    for hours in [every(1, 1), every(0, 23)] {
+        calendar.hour = hours;
+        entry.spec.structured_calendars = vec![calendar.clone()];
+        let matches = search(
+            &entry.spec,
+            start,
+            start,
+            &entry.jitter_seed(),
+            1,
+            Limits { warn: 1, max: 2 },
+        );
+        assert_eq!(matches.excluded, 1);
+        assert!(!matches.exceeded);
+        assert_eq!(matches.warnings, [None]);
+    }
 }
 
 #[test]

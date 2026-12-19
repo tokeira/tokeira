@@ -12,12 +12,12 @@ use std::{
     },
 };
 
+use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use time::{Duration, OffsetDateTime, macros::datetime};
 
 use super::{
     Range, ScheduleEntry, ScheduleError, ScheduleSpec, StructuredCalendarSpec, Wakeup,
-    apply_jitter, calendar_matches, field_matches, local_time_in, month_number, schedule_zone,
-    weekday_number, year_matches,
+    apply_jitter, field_matches, local_time, year_matches,
 };
 
 // The installed getters use these defaults even with no dynamic configuration
@@ -482,13 +482,13 @@ pub(super) fn pending_at_update(
         .min(CALENDAR_END)
         .min(spec.end_time.unwrap_or(CALENDAR_END));
     let calendars = live_calendars(spec, start);
-    let zone = schedule_zone(&spec.timezone_name);
-    let mut nominal = next_nominal(spec, &calendars, zone, start, end)?;
+    let zone = local_time::zone(&spec.timezone_name).unwrap_or(TimeZone::UTC);
+    let mut nominal = next_nominal(spec, &calendars, &zone, start, end)?;
     let mut high = end.unix_timestamp();
     while nominal.unix_timestamp() < high {
         let middle = (nominal.unix_timestamp() + high + 1).div_euclid(2);
         let probe = OffsetDateTime::from_unix_timestamp(middle).ok()?;
-        if let Some(found) = next_nominal(spec, &calendars, zone, probe, end) {
+        if let Some(found) = next_nominal(spec, &calendars, &zone, probe, end) {
             nominal = found;
         } else {
             high = middle - 1;
@@ -530,19 +530,14 @@ fn walk(
     };
     let through = spec.end_time.map_or(ceiling, |t| t.min(ceiling));
     let walk_to = through.min(run.horizon);
-    let zone = schedule_zone(&spec.timezone_name);
+    let zone = local_time::zone(&spec.timezone_name).unwrap_or(TimeZone::UTC);
     let calendars = live_calendars(spec, start);
     let mut excluded = run.excluded;
     while cursor <= walk_to && result.times.len() < count {
-        let Some(nominal) = next_nominal(spec, &calendars, zone, cursor, walk_to) else {
+        let Some(nominal) = next_nominal(spec, &calendars, &zone, cursor, walk_to) else {
             break;
         };
-        let local = local_time_in(nominal, zone);
-        if spec
-            .exclude_calendars
-            .iter()
-            .any(|cal| calendar_matches(cal, local))
-        {
+        if excluded_at(spec, &zone, nominal.unix_timestamp()) {
             // The next iteration tests the bound before looking for another
             // candidate, even if the spec ends exactly here
             // (service/worker/scheduler/spec.go:315-330 @ v1.32.0).
@@ -566,7 +561,7 @@ fn walk(
                     return amount;
                 };
                 let through = nominal.saturating_add(amount.min(MAX_JITTER));
-                next_nominal(spec, &calendars, zone, first, through)
+                next_nominal(spec, &calendars, &zone, first, through)
                     .map_or(amount, |next| next - nominal)
             });
             let actual = apply_jitter(nominal, jitter, seed);
@@ -667,7 +662,7 @@ fn longest_month(month: i32) -> i32 {
 fn next_nominal(
     spec: &ScheduleSpec,
     calendars: &[&StructuredCalendarSpec],
-    zone: Option<chrono_tz::Tz>,
+    zone: &TimeZone,
     start: OffsetDateTime,
     end: OffsetDateTime,
 ) -> Option<OffsetDateTime> {
@@ -692,77 +687,65 @@ fn next_nominal(
     if calendars.is_empty() {
         return interval;
     }
-    let offset_at = |time: OffsetDateTime| local_time_in(time, zone).offset();
-    let mut at = OffsetDateTime::from_unix_timestamp(second).ok()?;
-    while at <= interval.unwrap_or(end) {
+    let last = interval.unwrap_or(end).unix_timestamp();
+    local_time::next(zone, second, last, |local| {
         #[cfg(test)]
         probe::STEPS.set(probe::STEPS.get() + 1);
-        let local = local_time_in(at, zone);
-        // A calendar past its local year 2100 has nothing more to give.
-        let Some(wait) = calendars
+        calendars
             .iter()
             .filter_map(|cal| calendar_wait(cal, local))
             .min()
-        else {
-            return interval;
-        };
-        if wait == 0 {
-            return Some(at);
-        }
-        let mut next = at.checked_add(Duration::seconds(wait))?;
-        // A wall-clock field can change early at an offset transition, so
-        // a jump that crosses one lands on the transition's first second
-        // instead, and the walk goes on from there in the new offset.
-        // Neither occurrence of a repeated hour is skipped. Every second
-        // before the transition keeps the old offset, so the bisection
-        // finds the transition in about 22 look-ups; the largest jump is one
-        // local month, which holds at most one transition.
-        if wait > 1 && offset_at(next) != local.offset() {
-            let (mut kept, mut changed) = (0, wait);
-            while changed - kept > 1 {
-                let middle = kept + (changed - kept) / 2;
-                if offset_at(at.checked_add(Duration::seconds(middle))?) == local.offset() {
-                    kept = middle;
-                } else {
-                    changed = middle;
-                }
-            }
-            next = at.checked_add(Duration::seconds(changed))?;
-        }
-        at = next;
-    }
-    interval
+    })
+    .and_then(|second| OffsetDateTime::from_unix_timestamp(second).ok())
+    .or(interval)
 }
 
-// How many seconds from `local` to the first wall-clock time the calendar
-// might match, assuming the offset holds that long (`next_nominal` lands on
-// any transition first), or `None` once the calendar's local year passes
-// 2100 (service/worker/scheduler/calendar.go:159-161 @ v1.32.0). The wait
-// goes to the first day this month whose day of month and weekday both
-// match, else to the 1st of the next month; on a matching day, to its first
-// matching hour, minute and second. v1.32.0 skips by the same fields, a
-// year, month, day, hour or minute at a time (`calendar.go:162-200`). So a
-// calendar costs at most one step for each local month it rules out or
-// finds no day in, and on a day it matches, one each for the hour, the
-// minute and the second.
-fn calendar_wait(cal: &StructuredCalendarSpec, local: OffsetDateTime) -> Option<i64> {
+// Exclusions describe the clock at the nominal instant, before jitter.
+// A skipped time can move outside the exclusion, and an interval can
+// reach either occurrence of a repeated time
+// (service/worker/scheduler/calendar.go:96-110 and
+// service/worker/scheduler/spec.go:315-340,377-385 @ v1.32.0).
+fn excluded_at(spec: &ScheduleSpec, zone: &TimeZone, second: i64) -> bool {
+    if spec.exclude_calendars.is_empty() {
+        return false;
+    }
+    let at = Timestamp::from_second(second).expect("schedule timestamps through 2100 fit Jiff");
+    let local = zone.to_datetime(at);
+    spec.exclude_calendars.iter().any(|cal| {
+        field_matches(&cal.second, i32::from(local.second()))
+            && field_matches(&cal.minute, i32::from(local.minute()))
+            && field_matches(&cal.hour, i32::from(local.hour()))
+            && field_matches(&cal.day_of_month, i32::from(local.day()))
+            && field_matches(&cal.month, i32::from(local.month()))
+            && field_matches(
+                &cal.day_of_week,
+                i32::from(local.weekday().to_sunday_zero_offset()),
+            )
+            && year_matches(&cal.year, i32::from(local.year()))
+    })
+}
+
+// The calendar stops at local year 2100. Jump over impossible months
+// and dates before checking the smaller fields
+// (service/worker/scheduler/calendar.go:159-200 @ v1.32.0).
+fn calendar_wait(cal: &StructuredCalendarSpec, local: DateTime) -> Option<i64> {
     const DAY: i64 = 24 * 60 * 60;
-    if local.year() > MAX_CALENDAR_YEAR {
+    if i32::from(local.year()) > MAX_CALENDAR_YEAR {
         return None;
     }
     let second = i64::from(local.second());
     let minute = i64::from(local.minute());
     let hour = i64::from(local.hour());
     let day = local.day();
-    let month_days = local.month().length(local.year());
+    let month_days = local.days_in_month();
     let to_midnight = ((24 - hour) * 60 - minute) * 60 - second;
     let to_next_month = i64::from(month_days - day) * DAY + to_midnight;
-    if !year_matches(&cal.year, local.year())
-        || !field_matches(&cal.month, month_number(local.month()))
+    if !year_matches(&cal.year, i32::from(local.year()))
+        || !field_matches(&cal.month, i32::from(local.month()))
     {
         return Some(to_next_month);
     }
-    let weekday = weekday_number(local.weekday());
+    let weekday = i32::from(local.weekday().to_sunday_zero_offset());
     let matching_day = (day..=month_days).find(|&later| {
         let ahead = i32::from(later - day);
         field_matches(&cal.day_of_month, i32::from(later))

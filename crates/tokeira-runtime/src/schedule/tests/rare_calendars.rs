@@ -1,6 +1,7 @@
 //! Calendars that fire rarely or never: their next times and idle retention
 //! searched to the last calendar year, and the walk that finds them.
 
+use jiff::{SignedDuration, Timestamp};
 use time::macros::datetime;
 
 use super::*;
@@ -274,13 +275,8 @@ fn a_calendar_that_can_match_nothing_is_never_walked() {
     );
 }
 
-// A month skip lands at local midnight on the 1st; the jump past the
-// matching hour that follows crosses the 2026-11-01 transition in New York,
-// so it lands on the transition and both occurrences of the repeated hour
-// fire. The walk finds each transition by bisection, at the cost of one
-// step of the walk.
 #[test]
-fn a_month_skip_keeps_both_occurrences_of_a_repeated_hour() {
+fn a_month_skip_finds_only_the_first_copy_of_a_fixed_hour() {
     let mut calendar = noon(only(1), only(11), every(0, 6));
     calendar.hour = only(1);
     calendar.minute = only(30);
@@ -300,7 +296,6 @@ fn a_month_skip_keeps_both_occurrences_of_a_repeated_hour() {
         times,
         [
             datetime!(2026-11-01 05:30 UTC),
-            datetime!(2026-11-01 06:30 UTC),
             datetime!(2027-11-01 05:30 UTC),
         ]
     );
@@ -478,9 +473,8 @@ fn arb_field(low: i32, high: i32) -> impl Strategy<Value = Vec<Range>> {
     ]
 }
 
-// The walk in `a_month_skip_keeps_both_occurrences_of_a_repeated_hour`
-// takes 34 steps: one a month, one a transition and a few an occurrence.
-// Stepping toward each transition by halving the jump takes 70.
+// Sixteen months, three offset changes with two boundaries each,
+// and room to reach both matching days, hours and minutes.
 const STEP_BOUND: u64 = 40;
 
 // Every minute value is 0 or 30 and every offset is a whole half hour, so
@@ -519,9 +513,7 @@ fn arb_half_hour_calendar() -> impl Strategy<Value = StructuredCalendarSpec> {
 // Feature: v132-lifecycle-fidelity, Property 29
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
-    // The walk that skips months, days, hours and minutes, and lands on each
-    // offset transition, finds exactly the times a check of every half hour
-    // in the window finds, in and around repeated and skipped hours.
+    // Skipping fields finds the same instants as resolving every half hour in civil order.
     #[test]
     fn prop_the_calendar_walk_finds_every_matching_time(
         calendars in prop::collection::vec(arb_half_hour_calendar(), 1..=2),
@@ -540,15 +532,29 @@ proptest! {
         };
         let start = datetime!(2026-01-01 00:00 UTC) + Duration::days(start_days);
         let end = start + Duration::days(400);
+        let tz = local_time::zone(zone).unwrap();
         let mut expected = Vec::new();
-        let mut at = start;
-        while at <= end {
-            let local = local_time_in(at, schedule_zone(zone));
-            if spec.structured_calendars.iter().any(|cal| calendar_matches(cal, local)) {
-                expected.push(at);
+        let mut local = tz.to_datetime(Timestamp::from_second((start - Duration::days(1)).unix_timestamp()).unwrap());
+        let until = tz.to_datetime(Timestamp::from_second((end + Duration::days(1)).unix_timestamp()).unwrap());
+        while local <= until {
+            for cal in &spec.structured_calendars {
+                if field_matches(&cal.minute, i32::from(local.minute()))
+                    && field_matches(&cal.hour, i32::from(local.hour()))
+                    && field_matches(&cal.day_of_month, i32::from(local.day()))
+                    && field_matches(&cal.month, i32::from(local.month()))
+                    && year_matches(&cal.year, i32::from(local.year()))
+                    && field_matches(&cal.day_of_week, i32::from(local.weekday().to_sunday_zero_offset())) {
+                    let ts = tz.to_ambiguous_timestamp(local).compatible().unwrap();
+                    let time = OffsetDateTime::from_unix_timestamp(ts.as_second()).unwrap();
+                    if (start..=end).contains(&time) {
+                        expected.push(time);
+                    }
+                }
             }
-            at += Duration::minutes(30);
+            local += SignedDuration::from_secs(1800);
         }
+        expected.sort_unstable();
+        expected.dedup();
         let found = search(
             &spec,
             start,

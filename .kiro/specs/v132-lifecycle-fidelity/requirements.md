@@ -1782,7 +1782,8 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    month in none of its months, or with no year from the search's start to 2100. It
    SHALL take at most one step for each local month a calendar rules out or finds
    no day in, one to reach a matching day, one each for the hour, minute and second
-   it matches there, and one for each change of UTC offset, so each step reads
+   it matches there, and a step at each end of a clock change with at most
+   one extra reading of the skipped fields per step. Each step reads
    every live calendar and a search costs O(steps × the ranges of its live
    calendars). For example, a calendar for 30 February is never walked, and a
    calendar for 29 February on a Monday is searched once between 2026 and
@@ -1810,10 +1811,8 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
     lowercase mapping. For example, `FRİ` names Friday
     (robfig/cron v3.0.1 `parser.go:320-327`, Go 1.26.8
     `src/strings/strings.go:727-763`).
-    WHEN a clock change skips a field's zero, THE runtime SHALL continue
-    advancing that field until it matches or reaches zero. For example,
-    an hour step from 23 to 1 in the Azores can fire a Saturday expression
-    on Sunday (robfig/cron v3.0.1 `spec.go:138-174`).
+    WHEN the clock changes, THE runtime SHALL apply the same local time
+    rule as schedule calendars (Requirement 27.12).
     A start on 1 March 2026 with `0 0 29 FEB *` SHALL delay its first workflow
     task until 29 February 2028, rounding the delay up to whole seconds
     (`common/util.go:576`, `common/backoff/cron.go:43-72 @ v1.32.0`).
@@ -1832,6 +1831,28 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
     (`service/history/workflow/mutable_state_impl.go:1786-1794`,
     `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:832-849, 887-919`,
     `service/history/timer_queue_active_task_executor.go:690-719 @ v1.32.0`).
+
+12. WHEN a schedule calendar, schedule cron string or workflow cron selects a
+    local date and time, THE runtime SHALL treat it as one event, so it runs
+    once unless excluded or merged with another match. The date and weekday
+    belong to the selected zone, including a zone from `TZ=` or `CRON_TZ=`.
+    Named zones use the bundled IANA database. An empty name, `UTC` and
+    `Local` use UTC.
+    WHEN the clock repeats a time, THE runtime SHALL use its first occurrence.
+    For example, London quarter hours run at 01:00, 01:15, 01:30 and 01:45
+    BST, then at 02:00 GMT. WHEN the clock skips a time, THE runtime SHALL
+    use the offset in force before the change (RFC 5545 §3.3.5). In London
+    a daily 01:30 then runs at 02:30 BST.
+    WHEN several matches resolve to one instant, THE scheduler SHALL count
+    it once. THE scheduler SHALL check exclusions against the time the clock
+    shows at that instant before applying jitter. A Sunday exclusion from
+    01:00 through 01:59 allows the run moved to 02:30 BST.
+    THE scheduler SHALL use the same rule for firing, describe, list, held
+    times, matching times, catch-up, backfill and search limits. Interval
+    specs SHALL count elapsed time for users who need a fixed real-time rhythm.
+    Temporal v1.32.0 omits a skipped time and runs a repeated time at both
+    occurrences, as in US/Pacific (`service/worker/scheduler/calendar.go:115-209`
+    and `service/worker/scheduler/calendar_test.go:205-247 @ v1.32.0`).
 
 ### Requirement 28: Timeouts when a workflow continues as new
 

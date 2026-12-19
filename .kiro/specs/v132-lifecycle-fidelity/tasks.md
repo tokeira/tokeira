@@ -616,7 +616,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `a_held_answer_speaks_for_its_version_only`,
       `a_held_answer_speaks_only_for_later_instants`,
       `a_calendar_that_can_match_nothing_is_never_walked` and
-      `a_month_skip_keeps_both_occurrences_of_a_repeated_hour` pin the answers and the
+      `a_month_skip_finds_only_the_first_copy_of_a_fixed_hour` pin the answers and the
       walk.
     - _Requirements: 27.8_
   - [x] 11.4 Property test: Property 29 — the calendar walk finds every matching time
@@ -687,8 +687,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       and minute; a search reads its zone once.
       `an_empty_calendar_field_matches_nothing_but_an_empty_year_matches_all` and
       `a_calendar_that_can_match_nothing_is_never_walked` pin them, and
-      `a_month_skip_keeps_both_occurrences_of_a_repeated_hour` bounds the walk's steps
-      (34; stepping toward a change of offset by halving takes 70).
+      `a_month_skip_finds_only_the_first_copy_of_a_fixed_hour` bounds the walk's steps.
     - _Requirements: 15.7, 27.8_
   - [x] 12.6 Refuse calendar ranges and intervals as the spec compiler does
     - DONE 2026-12-17. `validate_schedule_spec_ranges` in
@@ -699,9 +698,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 13.5, 13.8_
   - [x] 12.7 Record the search's cost and how repeated and skipped local times are
     matched
-    - DONE 2026-12-17. `design.md` states the cost of a search with measured times,
-      the searches each call can make, the token rule, and the wall-clock rule with
-      where v1.32.0's walk gives other times (corrected in 13.6). No code change.
+    - DONE. `design.md` states the cost of a search, the searches each call
+      can make, the token rule and the local time rule.
     - _Requirements: 27.8_
   - [x] 12.8 Checkpoint
     - DONE 2026-12-17. Scoped to `tokeira-runtime` and `tokeira-edge`: rustfmt,
@@ -874,7 +872,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       the search horizon on completion, failure and run timeout.
     - _Requirements: 27.10, 27.11_
   - [x] 15.4 Follow the workflow cron walk across clock changes
-    - DONE. Go results pin missing midnights, half-hour changes, catch-up
+    - DONE. Tests cover missing midnights, half-hour changes, catch-up
       and Unicode names. History tests cover immediate dispatch when the
       next leap day is beyond reach.
     - _Requirements: 27.9, 27.10, 27.11_
@@ -898,7 +896,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       tests check equality, changed timing and an already processed start.
     - _Requirements: 27.7, 27.8_
   - [x] 16.4 Bound the seconds walk and deliver a child without a next cron time
-    - DONE. Lord Howe distinguishes catch-up from a fresh search at close.
+    - DONE. Lord Howe covers a match at the instant of close.
       The delivery test waits for the child start event before polling its first task.
     - _Requirements: 27.10, 27.11_
   - [x] 16.5 Process elapsed starts once across patches and updates
@@ -995,6 +993,23 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       Boundary tests cover nested failures and enclosing lengths.
     - _Requirements: 13.8, 26.1, 26.2, 26.5_
 
+- [x] 19. Resolve schedule and workflow cron times on clock-change days
+  - [x] 19.1 Use the bundled time zone database for named zones
+    - DONE. The runtime uses Jiff and exact IANA names. Create and update
+      tests cover both prefixes, links, case, conflicts and unknown names.
+    - _Requirements: 13.5, 27.9, 27.12_
+  - [x] 19.2 Resolve local times before jitter across all search paths
+    - DONE. A common walk resolves each local event once. Tests cover
+      first occurrences, gaps, collisions, exclusions by displayed time,
+      interval spacing, search limits and the workflow cron horizon.
+    - _Requirements: 27.7, 27.8, 27.10, 27.11, 27.12_
+  - [x] 19.3 Check civil matches and firing across clock changes
+    - DONE. Property 29 compares the walk with independent civil matches.
+      Property 31 checks calendars and cron strings for unique instants,
+      one run per local event, exclusions that only remove runs and
+      agreement between previews and the tick.
+    - _Requirements: 27.7, 27.8, 27.10, 27.12_
+
 ## Task Dependency Graph
 
 ```json
@@ -1039,7 +1054,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "17.10": ["17.9"], "17.11": ["17.6", "17.10"],
   "17.12": ["17.10", "17.11"], "17.13": ["17.10", "17.11"], "17.14": ["17.10"],
   "17.15": ["17.14"],
-  "18.1": ["17.11"], "18.2": ["17.4"], "18.3": ["14.3"]
+  "18.1": ["17.11"], "18.2": ["17.4"], "18.3": ["14.3"],
+  "19.1": ["16.1"], "19.2": ["19.1", "16.4", "18.2"], "19.3": ["19.2"]
 }
 ```
 

@@ -2,13 +2,14 @@
 //! @ v1.32.0). Its day rule and search horizon belong to workflow starts and
 //! successors alone. Schedule calendars have their own parser and search.
 
-use chrono::{
-    DateTime, Datelike, Months, NaiveDate, NaiveDateTime, Offset, TimeDelta, TimeZone, Timelike,
+use jiff::{
+    Timestamp,
+    civil::{Date, DateTime},
+    tz::TimeZone,
 };
-use chrono_tz::Tz;
 use time::{Duration, OffsetDateTime};
 
-use super::ScheduleError;
+use super::{ScheduleError, local_time};
 
 /// Validate a client's cron and compute its first workflow task delay. An
 /// impossible date and a malformed expression have distinct admission errors
@@ -53,13 +54,9 @@ impl Cron {
                 let (name, spec) = rest.split_once(' ')?;
                 // robfig treats time.Local as the caller's zone. The
                 // workflow clock is UTC (common/backoff/cron.go:43-44 @ v1.32.0).
-                let zone = match name {
-                    "" | "Local" => Tz::UTC,
-                    _ => name.parse().ok()?,
-                };
-                (zone, spec.trim())
+                (local_time::zone(name)?, spec.trim())
             }
-            None => (Tz::UTC, text),
+            None => (TimeZone::UTC, text),
         };
         if let Some(duration) = spec.strip_prefix("@every ") {
             return every_seconds(duration).map(Self::Every);
@@ -176,7 +173,7 @@ impl Field {
 }
 
 struct Calendar {
-    zone: Tz,
+    zone: TimeZone,
     minute: Field,
     hour: Field,
     day: Field,
@@ -185,9 +182,11 @@ struct Calendar {
 }
 
 impl Calendar {
-    fn matches_day(&self, date: NaiveDate) -> bool {
-        let day = self.day.contains(date.day());
-        let weekday = self.weekday.contains(date.weekday().num_days_from_sunday());
+    fn matches_day(&self, date: Date) -> bool {
+        let day = self.day.contains(date.day() as u32);
+        let weekday = self
+            .weekday
+            .contains(date.weekday().to_sunday_zero_offset() as u32);
         // robfig/cron v3.0.1 spec.go:177-187 uses OR only for two
         // restricted fields. Schedule calendars always require both.
         if self.day.wildcard || self.weekday.wildcard {
@@ -197,152 +196,80 @@ impl Calendar {
         }
     }
 
-    fn local_date(&self, wall: NaiveDateTime) -> DateTime<Tz> {
-        // Go's Date resolves ambiguous and missing wall times by looking
-        // up the offset first at the wall fields read as UTC, then at the
-        // proposed instant. The second lookup can pick the other side of
-        // a transition (Go 1.26.8 src/time/time.go:1750-1772). AddDate
-        // uses the same resolution (src/time/time.go:1262-1266).
-        let offset = |t| self.zone.offset_from_utc_datetime(t).fix();
-        let guess = wall - offset(&wall);
-        self.zone.from_utc_datetime(&(wall - offset(&guess)))
-    }
-
     fn next(&self, first: i64, target: i64) -> Option<i64> {
-        let local = |second| self.zone.timestamp_opt(second, 0).single();
-        let mut start = local(first)?;
-        if self.zone != Tz::UTC {
-            // A clock change can make the result depend on which field
-            // was advancing. Restarting at the close could find a time
-            // that the walk from execution skipped, or miss one it found
-            // (common/backoff/cron.go:46-55 @ v1.32.0). This costs one
-            // walk per missed occurrence inline on the closing lane. A
-            // year of minutely starts means about 525,600 walks, delaying
-            // other work on that lane until the close finishes.
-            loop {
-                let next = self.find(start)?;
-                if next.timestamp() >= target {
-                    return Some(next.timestamp());
-                }
-                start = next + TimeDelta::seconds(1);
-            }
-        }
-
-        // In UTC the fields wrap together, so the first match at or
-        // after target is independent of the walk's starting point. Do
-        // not jump over a five-year gap (e.g. 2096 to 2104). All matches
-        // in a year extend the limit equally since they fire at second zero.
-        let answer = self.find(local(target)?)?;
-        while answer.year() > start.year() + 5 {
-            let january = NaiveDate::from_ymd_opt(start.year() + 1, 1, 1)?;
-            let witness = self.find(self.local_date(january.and_hms_opt(0, 0, 0)?))?;
-            if witness.year() > start.year() + 5 {
-                return None;
-            }
-            start = witness;
-        }
-        Some(answer.timestamp())
-    }
-
-    fn find(&self, mut time: DateTime<Tz>) -> Option<DateTime<Tz>> {
-        // The upcoming whole second and the five following local years
-        // cover at most 72 months and 2,192 dates. The day must match
-        // when the hour walk begins, but a clock change can carry it
-        // into a different day (robfig/cron v3.0.1 spec.go:81-174).
         if self.minute.bits == 0 || self.hour.bits == 0 || self.month.bits == 0 {
             return None;
         }
-        let limit = time.year() + 5;
-        // Only the first field that advances truncates smaller fields.
-        // A wrap restarts the checks without resetting this flag, so
-        // partial hours left by an offset change survive the restart.
-        let mut added = false;
-        'wrap: while time.year() <= limit {
-            while !self.month.contains(time.month()) {
-                if !added {
-                    time = self.local_date(time.date_naive().with_day(1)?.and_hms_opt(0, 0, 0)?);
-                    added = true;
-                }
-                // AddDate normalizes a day beyond the new month's end
-                // into the following month, unlike a clamped month add.
-                let first = time
-                    .date_naive()
-                    .with_day(1)?
-                    .checked_add_months(Months::new(1))?;
-                let date = first + TimeDelta::days(i64::from(time.day0()));
-                time = self.local_date(date.and_time(time.time()));
-                if time.month() == 1 {
-                    continue 'wrap;
-                }
-            }
-            while !self.matches_day(time.date_naive()) {
-                if !added {
-                    time = self.local_date(time.date_naive().and_hms_opt(0, 0, 0)?);
-                    added = true;
-                }
-                let previous = time;
-                time = self.local_date(time.date_naive().succ_opt()?.and_time(time.time()));
-                // Only the day loop compensates for a missing midnight.
-                // The correction itself can cross the change in offset
-                // (robfig/cron v3.0.1 spec.go:112-136).
-                let hour = i64::from(time.hour());
-                time += TimeDelta::hours(if hour > 12 { 24 - hour } else { -hour });
-                if time == previous {
-                    // Deliberately end the search where robfig repeats
-                    // forever (e.g. Apia skipped 30 December 2011).
-                    // Repeating the same step would block the whole lane.
-                    return None;
-                }
-                if time.day() == 1 {
-                    continue 'wrap;
-                }
-            }
-            // These are elapsed hours and minutes. Only landing on zero
-            // rechecks the larger fields. A 23 to 1 step skips that check,
-            // as does a minute step from 01:59 to 02:30 on Lord Howe
-            // (robfig/cron v3.0.1 spec.go:138-160).
-            while !self.hour.contains(time.hour()) {
-                if !added {
-                    time = self.local_date(time.date_naive().and_hms_opt(time.hour(), 0, 0)?);
-                    added = true;
-                }
-                time += TimeDelta::hours(1);
-                if time.hour() == 0 {
-                    continue 'wrap;
-                }
-            }
-            while !self.minute.contains(time.minute()) {
-                if !added {
-                    // Truncate works on the instant, even for historic
-                    // offsets with seconds (Go 1.26.8 src/time/time.go:1775-1789).
-                    time -= TimeDelta::seconds(time.timestamp().rem_euclid(60));
-                    added = true;
-                }
-                time += TimeDelta::minutes(1);
-                if time.minute() == 0 {
-                    continue 'wrap;
-                }
-            }
-            if time.second() == 0 {
-                return Some(time);
-            }
-            // ParseStandard fixes seconds at zero. The initial time is
-            // already whole, and reaching zero always wraps to the year
-            // check (robfig/cron v3.0.1 spec.go:81-82,162-174).
-            added = true;
-            // Modern offsets change by whole minutes. If a historic
-            // change also shifts seconds, keep the one-second walk
-            // across it so the first local zero cannot be skipped.
-            let boundary = time + TimeDelta::seconds(60 - i64::from(time.second()));
-            if boundary.second() == 0 {
-                time = boundary;
-            } else {
-                while time.second() != 0 {
-                    time += TimeDelta::seconds(1);
-                }
-            }
+        let year = |second| {
+            Some(
+                self.zone
+                    .to_datetime(Timestamp::from_second(second).ok()?)
+                    .year(),
+            )
+        };
+        let mut start = year(first)?;
+        let answer = self.find(target, year(target)?)?;
+
+        // A civil match is independent of which field advanced across
+        // a change. Jump straight to close, but require a witness in
+        // each successive horizon so a long catch-up cannot revive an
+        // exhausted chain (2096 to 2104 for leap day). Every match in a
+        // later year extends the horizon equally. This costs at most one
+        // search per elapsed year, even for minutely cron.
+        let answer_year = year(answer)?;
+        while answer_year > start + 5 {
+            let january = Date::new(start + 1, 1, 1).ok()?.at(0, 0, 0, 0);
+            let from = self
+                .zone
+                .to_ambiguous_timestamp(january)
+                .compatible()
+                .ok()?;
+            let witness = self.find(from.as_second(), start)?;
+            start = year(witness)?;
         }
-        None
+        Some(answer)
+    }
+
+    fn find(&self, first: i64, year: i16) -> Option<i64> {
+        // The upcoming whole second through the fifth following local
+        // year spans at most 72 months (robfig/cron v3.0.1 spec.go:81-93).
+        // The last second follows the same rule as any possible match.
+        let limit = (year + 5).min(9999);
+        let last = Date::new(limit, 12, 31).ok()?.at(23, 59, 59, 0);
+        let end = self
+            .zone
+            .to_ambiguous_timestamp(last)
+            .compatible()
+            .unwrap_or(Timestamp::MAX);
+        local_time::next(&self.zone, first, end.as_second(), |local| {
+            (local.year() <= limit).then(|| self.wait(local))
+        })
+    }
+
+    fn wait(&self, local: DateTime) -> i64 {
+        let hour = i64::from(local.hour());
+        let minute = i64::from(local.minute());
+        let second = i64::from(local.second());
+        let midnight = ((24 - hour) * 60 - minute) * 60 - second;
+        if !self.month.contains(local.month() as u32) {
+            return midnight + i64::from(local.days_in_month() - local.day()) * 86400;
+        }
+        if !self.matches_day(local.date()) {
+            return midnight;
+        }
+        let Some(h) = (local.hour()..24).find(|&h| self.hour.contains(h as u32)) else {
+            return midnight;
+        };
+        if h != local.hour() {
+            return ((i64::from(h) - hour) * 60 - minute) * 60 - second;
+        }
+        // Standard cron fixes the seconds field at zero. Rounding to
+        // the next civil minute also handles offsets with seconds.
+        let first = local.minute() + i8::from(second != 0);
+        let m = (first..60)
+            .find(|&m| self.minute.contains(m as u32))
+            .unwrap_or(60);
+        (i64::from(m) - minute) * 60 - second
     }
 }
 
@@ -456,12 +383,12 @@ mod tests {
             (
                 "CRON_TZ=America/New_York 30 2 * * *",
                 datetime!(2026-03-08 06:45 UTC),
-                datetime!(2026-03-09 06:30 UTC),
+                datetime!(2026-03-08 07:30 UTC),
             ),
             (
                 "TZ=America/New_York 30 1 * * *",
                 datetime!(2026-11-01 05:30 UTC),
-                datetime!(2026-11-01 06:30 UTC),
+                datetime!(2026-11-02 06:30 UTC),
             ),
         ] {
             assert_eq!(cron_initial_backoff(spec, from).unwrap(), next - from);
@@ -469,37 +396,37 @@ mod tests {
     }
 
     #[test]
-    fn the_hour_walk_crosses_a_missing_midnight_without_rechecking_the_day() {
+    fn a_missing_midnight_keeps_the_requested_local_weekday() {
         for (spec, from, next) in [
             (
                 "CRON_TZ=Atlantic/Azores 0 1 * * SAT",
                 datetime!(2026-03-28 02:00 UTC),
-                datetime!(2026-03-29 01:00 UTC),
+                datetime!(2026-04-04 01:00 UTC),
             ),
             (
                 "CRON_TZ=America/Havana 0 1 7 3 *",
                 datetime!(2026-03-07 06:00 UTC),
-                datetime!(2026-03-08 05:00 UTC),
+                datetime!(2027-03-07 05:00 UTC),
             ),
             (
                 "CRON_TZ=America/Santiago 0 1 * * SAT",
                 datetime!(2026-09-05 06:00 UTC),
-                datetime!(2026-09-06 04:00 UTC),
+                datetime!(2026-09-12 04:00 UTC),
             ),
             (
                 "CRON_TZ=Asia/Beirut 0 1 * * SAT",
                 datetime!(2026-03-28 00:00 UTC),
-                datetime!(2026-03-28 22:00 UTC),
+                datetime!(2026-04-03 22:00 UTC),
             ),
             (
                 "CRON_TZ=Asia/Beirut 0 1 * * SUN",
                 datetime!(2026-03-28 00:00 UTC),
-                datetime!(2026-04-04 22:00 UTC),
+                datetime!(2026-03-28 22:00 UTC),
             ),
             (
                 "CRON_TZ=Africa/Cairo 0 1 * * THU",
                 datetime!(2026-04-23 00:00 UTC),
-                datetime!(2026-04-23 22:00 UTC),
+                datetime!(2026-04-29 22:00 UTC),
             ),
         ] {
             assert_eq!(
@@ -511,22 +438,22 @@ mod tests {
     }
 
     #[test]
-    fn lord_howe_keeps_the_half_hour_until_the_walk_wraps() {
+    fn lord_howe_keeps_the_requested_fields_outside_the_half_hour_change() {
         for (spec, from, next) in [
             (
                 "CRON_TZ=Australia/Lord_Howe 0 2 * * *",
                 datetime!(2026-04-04 13:00 UTC),
-                datetime!(2026-04-05 15:30 UTC),
+                datetime!(2026-04-04 15:30 UTC),
             ),
             (
                 "CRON_TZ=Australia/Lord_Howe 0 3 * * *",
                 datetime!(2026-10-03 13:30 UTC),
-                datetime!(2026-10-04 16:00 UTC),
+                datetime!(2026-10-03 16:00 UTC),
             ),
             (
                 "CRON_TZ=Australia/Lord_Howe 30 1 * * *",
                 datetime!(2026-10-03 15:15 UTC),
-                datetime!(2026-10-03 15:30 UTC),
+                datetime!(2026-10-04 14:30 UTC),
             ),
         ] {
             assert_eq!(
@@ -538,27 +465,25 @@ mod tests {
     }
 
     #[test]
-    fn catch_up_walks_from_the_last_match_across_clock_changes() {
+    fn catch_up_includes_a_match_at_close_across_clock_changes() {
         for (spec, from, now, next) in [
             (
                 "CRON_TZ=Atlantic/Azores 0 1 * * SAT",
                 datetime!(2026-03-21 02:00 UTC),
                 datetime!(2026-03-29 00:00 UTC),
-                datetime!(2026-03-29 01:00 UTC),
+                datetime!(2026-04-04 01:00 UTC),
             ),
             (
                 "CRON_TZ=Australia/Lord_Howe 0 2 * * *",
                 datetime!(2026-04-03 13:00 UTC),
                 datetime!(2026-04-04 15:00 UTC),
-                datetime!(2026-04-05 15:30 UTC),
+                datetime!(2026-04-04 15:30 UTC),
             ),
-            // A fresh search starting at close would accept the
-            // 15:30 instant the walk from execution skipped.
             (
                 "CRON_TZ=Australia/Lord_Howe 0 2 * * *",
                 datetime!(2026-04-03 13:00 UTC),
                 datetime!(2026-04-04 15:30 UTC),
-                datetime!(2026-04-05 15:30 UTC),
+                datetime!(2026-04-04 15:30 UTC),
             ),
         ] {
             assert_eq!(
@@ -567,6 +492,65 @@ mod tests {
                 "{spec}"
             );
         }
+    }
+
+    #[test]
+    fn zoned_cron_resolves_gaps_folds_and_leap_day_within_the_local_horizon() {
+        for (spec, from, expected) in [
+            (
+                "TZ=Pacific/Apia 0 9 30 12 *",
+                datetime!(2011-12-29 20:00 UTC),
+                datetime!(2011-12-30 19:00 UTC),
+            ),
+            (
+                "CRON_TZ=Europe/London 30 1 * * *",
+                datetime!(2027-03-28 01:00 UTC),
+                datetime!(2027-03-28 01:30 UTC),
+            ),
+            (
+                "TZ=Europe/London 30 0-23 * * *",
+                datetime!(2026-10-25 00:30 UTC),
+                datetime!(2026-10-25 02:30 UTC),
+            ),
+            (
+                "TZ=Europe/London */15 * * * *",
+                datetime!(2026-10-25 01:10 UTC),
+                datetime!(2026-10-25 02:00 UTC),
+            ),
+            (
+                "TZ=US/Pacific 0 0 29 2 *",
+                datetime!(2026-03-01 00:00 UTC),
+                datetime!(2028-02-29 08:00 UTC),
+            ),
+            (
+                "TZ=Factory 0 0 29 2 *",
+                datetime!(2026-03-01 00:00 UTC),
+                datetime!(2028-02-29 00:00 UTC),
+            ),
+        ] {
+            assert_eq!(
+                cron_initial_backoff(spec, from),
+                Ok(expected - from),
+                "{spec}"
+            );
+            assert_eq!(
+                cron_backoff_for_next_schedule(spec, from, expected),
+                Some(Duration::ZERO),
+                "{spec}"
+            );
+        }
+        let leap = "CRON_TZ=US/Pacific 0 0 29 2 *";
+        let from = datetime!(2099-01-01 07:59:58 UTC);
+        assert_eq!(
+            cron_initial_backoff(leap, from),
+            Err(ScheduleError::InvalidArgument(
+                "invalid CronSchedule, no time can be found to satisfy the schedule".into()
+            ))
+        );
+        assert_eq!(
+            cron_backoff_for_next_schedule(leap, from, datetime!(2104-02-29 08:00 UTC)),
+            None
+        );
     }
 
     #[test]

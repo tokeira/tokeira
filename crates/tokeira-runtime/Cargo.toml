@@ -22,9 +22,9 @@ base64.workspace = true
 buffa = { version = "0.9", features = ["json"] }
 buffa-types = { version = "0.9", features = ["json"] }
 chrono.workspace = true
-chrono-tz.workspace = true
 connectrpc = { version = "0.9.1", default-features = false, features = ["client", "gzip", "json"] }
 dashmap.workspace = true
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 metrics.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true

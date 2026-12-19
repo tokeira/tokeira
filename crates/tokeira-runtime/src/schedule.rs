@@ -7,6 +7,7 @@
 //! translate protobufs without owning schedule behavior.
 
 mod dispatch;
+mod local_time;
 mod search;
 mod workflow_cron;
 
@@ -22,10 +23,9 @@ use std::{
     time::Duration as StdDuration,
 };
 
-use chrono::{DateTime, Offset as _, Utc};
 use dashmap::DashMap;
 use thiserror::Error;
-use time::{Duration, Month, OffsetDateTime, UtcOffset, Weekday};
+use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
     CancelRequest, LoadedRun, StartRequest, TerminateRequest, WorkflowIdConflictPolicy,
     WorkflowIdReusePolicy,
@@ -1489,16 +1489,6 @@ pub fn compute_matching_times(
     .times
 }
 
-fn calendar_matches(spec: &StructuredCalendarSpec, time: OffsetDateTime) -> bool {
-    field_matches(&spec.second, time.second() as i32)
-        && field_matches(&spec.minute, time.minute() as i32)
-        && field_matches(&spec.hour, time.hour() as i32)
-        && field_matches(&spec.day_of_month, time.day() as i32)
-        && field_matches(&spec.month, month_number(time.month()))
-        && year_matches(&spec.year, time.year())
-        && field_matches(&spec.day_of_week, weekday_number(time.weekday()))
-}
-
 /// Whether a calendar field other than the year matches `value`. v1.32.0
 /// compiles each such field into the set of values its ranges list, so a
 /// field with no ranges matches no value and its calendar never fires, while
@@ -1526,21 +1516,6 @@ fn range_contains(range: &Range, value: i32) -> bool {
     value >= start && value <= end && (value - start) % step == 0
 }
 
-/// The zone a spec's calendar fields are read in, `None` for UTC.
-///
-/// Create and update refuse a name [`check_schedule_time_zone`] refuses, so
-/// a stored spec names a zone the database knows, UTC, or `Local`. `Local`
-/// reads as UTC here, where v1.32.0 reads it as the zone of the host its
-/// scheduler runs on: Tokeira does not let a schedule's times depend on the
-/// host. Any other name the database does not know also reads as UTC rather
-/// than stopping the schedule.
-fn schedule_zone(timezone_name: &str) -> Option<chrono_tz::Tz> {
-    if timezone_name.is_empty() || timezone_name == "UTC" || timezone_name == "Etc/UTC" {
-        return None;
-    }
-    timezone_name.parse::<chrono_tz::Tz>().ok()
-}
-
 /// Check a spec's time zone name as v1.32.0 loads it, and give the text
 /// v1.32.0 refuses a name with.
 ///
@@ -1566,10 +1541,9 @@ pub fn check_schedule_time_zone(timezone_name: &str) -> Result<(), String> {
     if timezone_name.contains("..") || timezone_name.starts_with(['/', '\\']) {
         return Err("time: invalid location name".to_owned());
     }
-    timezone_name
-        .parse::<chrono_tz::Tz>()
+    local_time::zone(timezone_name)
         .map(drop)
-        .map_err(|_| format!("unknown time zone {timezone_name}"))
+        .ok_or_else(|| format!("unknown time zone {timezone_name}"))
 }
 
 /// Check a spec's own zone data as v1.32.0 reads it, and give the text
@@ -1660,25 +1634,6 @@ fn tz_data_is_readable(data: &[u8]) -> Option<()> {
     readable.then_some(())
 }
 
-/// `time` with the offset `zone` keeps at that instant. A search resolves its
-/// zone once and reads every candidate through this, rather than parsing the
-/// zone's name again at each step of the walk.
-fn local_time_in(time: OffsetDateTime, zone: Option<chrono_tz::Tz>) -> OffsetDateTime {
-    let Some(timezone) = zone else {
-        return time;
-    };
-    let Some(utc) = DateTime::<Utc>::from_timestamp(time.unix_timestamp(), time.nanosecond())
-    else {
-        return time;
-    };
-    let local = utc.with_timezone(&timezone);
-    let offset_seconds = local.offset().fix().local_minus_utc();
-    let Ok(offset) = UtcOffset::from_whole_seconds(offset_seconds) else {
-        return time;
-    };
-    time.to_offset(offset)
-}
-
 /// Match the scheduler's deterministic offset. A different draw can change
 /// the encoded length of the timestamp in the initial memo as well as the
 /// start time (service/worker/scheduler/spec.go:333-340, 388-407 @ v1.32.0).
@@ -1704,22 +1659,6 @@ fn apply_jitter(time: OffsetDateTime, jitter: Option<Duration>, seed: &str) -> O
     input.extend_from_slice(seed.as_bytes());
     let millis = (u64::from(crate::fingerprint32(&input)) * span) >> 32;
     deadline_after(time, Duration::milliseconds(millis as i64))
-}
-
-fn month_number(month: Month) -> i32 {
-    month as i32
-}
-
-fn weekday_number(weekday: Weekday) -> i32 {
-    match weekday {
-        Weekday::Sunday => 0,
-        Weekday::Monday => 1,
-        Weekday::Tuesday => 2,
-        Weekday::Wednesday => 3,
-        Weekday::Thursday => 4,
-        Weekday::Friday => 5,
-        Weekday::Saturday => 6,
-    }
 }
 
 /// Spawn the schedule engine's tick loop.
@@ -2948,6 +2887,7 @@ fn decode_page_token(token: &[u8]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    mod clock_changes;
     mod executor;
     mod idle_checks;
     mod look_ahead;
@@ -2956,6 +2896,7 @@ mod tests {
 
     use super::*;
     use proptest::prelude::*;
+    use time::Month;
     use tokeira_storage::{InMemoryStore, RunRepository};
     use tokeira_types::SearchAttrValue;
 

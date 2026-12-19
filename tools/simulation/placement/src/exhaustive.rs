@@ -9,10 +9,8 @@
 //! ownership, Start/Signal routing with the OCC fence, request dedupe, and
 //! runtime crash.
 //!
-//! The model implements the engine's [`ExhaustiveModel`]; `run_with_bug` selects
-//! between the correct model and the buggy variant via the [`buggy_model!`]
-//! macro, exactly as the broker simulator does, so the bug is threaded into both
-//! verification modes from a single [`InjectedBug`] source.
+//! [`run_with_bug`] selects the [`MiniModel`] variant from the same [`InjectedBug`]
+//! as the stress run so both modes exercise the same routing behaviour.
 
 use sim_engine::ExhaustiveModel;
 

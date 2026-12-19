@@ -7,12 +7,12 @@
 //! so the engine evaluates them following each step and stops the seed at the
 //! first violation.
 //!
-//! Most are pure predicates over the authoritative [`Dsql`] and advisory
-//! [`Edge`] state. Two conditions are detected at the moment they occur (a
-//! commit resolving off a workflow's execution-home, and a drain relinquishing
-//! before its routing was withdrawn) and recorded into model fields; the I1 and
-//! I6 predicates simply surface those recordings, keeping all verdicts in the
-//! invariant layer.
+//! Most are pure predicates over the authoritative [`Dsql`](crate::model::Dsql)
+//! and advisory [`Edge`](crate::model::Edge) state. Two conditions are detected
+//! at the moment they occur (a commit resolving off a workflow's execution-home,
+//! and a drain relinquishing before its routing was withdrawn) and recorded
+//! into model fields. The I1 and I6 predicates surface those recordings,
+//! keeping all verdicts in the invariant layer.
 
 use sim_engine::{Invariant, InvariantClass, InvariantRegistry};
 

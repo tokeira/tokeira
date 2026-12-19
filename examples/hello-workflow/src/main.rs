@@ -58,7 +58,7 @@ async fn main() -> Result<()> {
     let client = Client::new(connection, ClientOptions::new("default").build())?;
 
     // One worker on this process's runtime, serving the workflow above.
-    let runtime = Runtime::new_assume_tokio(Default::default())?;
+    let runtime = Runtime::from_current_tokio(Default::default())?;
     let worker_options = WorkerOptions::new("hello")
         .register_workflow::<HelloWorkflow>()?
         .register_activities(Greetings)

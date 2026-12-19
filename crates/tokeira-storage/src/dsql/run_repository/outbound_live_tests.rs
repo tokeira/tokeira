@@ -10,8 +10,8 @@ use crate::{
     dsql::value_parts,
     memory::projection_accumulator_tests::{applied, fresh_transition},
     outbound_upgrade::{
-        OUTBOUND_UPGRADE, OutboundUpgradeProgress, apply_outbound_recovery, classify,
-        plan_outbound_recovery,
+        OUTBOUND_UPGRADE, OutboundPreparationError, OutboundUpgradeProgress,
+        apply_outbound_recovery, classify, plan_outbound_recovery,
     },
 };
 use tokeira_kernel::{
@@ -25,6 +25,7 @@ fn close(state: &WorkflowState) -> Transition {
         .apply(
             LoadedRun::Existing(state.clone()),
             Command::Terminate(TerminateRequest {
+                first_execution_run_id: None,
                 reason: "live fixture".into(),
                 details: None,
                 identity: "live-test".into(),
@@ -372,6 +373,24 @@ async fn outbound_live_owed_release_survives_parent_deletion() -> Result<()> {
     Ok(())
 }
 
+fn assert_lookup_seek<'a>(plan: &'a [String], table: &str, condition: &str) -> &'a str {
+    let index = format!("{table}_pkey");
+    let Some(probe) = plan.iter().find(|line| line.contains(&index)) else {
+        panic!("expected {index}: {plan:#?}");
+    };
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("Index Cond:") && line.contains(condition)),
+        "expected a seek on {condition}: {plan:#?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains(table)
+            && (line.contains("Full Scan") || line.contains("Seq Scan"))),
+        "unexpected table scan of {table}: {plan:#?}"
+    );
+    probe
+}
+
 #[tokio::test]
 async fn outbound_live_successor_reservation_and_interrupted_publication() -> Result<()> {
     let Some(fixture) = Fixture::connect().await? else {
@@ -457,6 +476,98 @@ async fn outbound_live_successor_reservation_and_interrupted_publication() -> Re
     let token = repo
         .prepare_run_publication(Box::new(manifest.clone()), WriteFence::Unfenced)
         .await?;
+    assert_eq!(
+        repo.find_latest_run(source.namespace_id, &source.workflow_id)
+            .await?,
+        Some(source.run_key)
+    );
+    for id in [None, Some(request.run_id)] {
+        assert_eq!(
+            repo.lookup_run(source.namespace_id, &source.workflow_id, id)
+                .await?,
+            Some(RunLookup {
+                published: source.run_key,
+                reserved: Some(request.run_key)
+            })
+        );
+    }
+    assert_eq!(
+        repo.lookup_run(
+            source.namespace_id,
+            &source.workflow_id,
+            Some(source.run_id)
+        )
+        .await?,
+        Some(RunLookup {
+            published: source.run_key,
+            reserved: None
+        })
+    );
+    assert_eq!(
+        repo.lookup_run(
+            source.namespace_id,
+            &source.workflow_id,
+            Some(competing.run_id)
+        )
+        .await?,
+        None
+    );
+    for (sql, table, condition, reservation) in [
+        (
+            load::LOOKUP_CURRENT_RUN,
+            "current_execution",
+            "c.key = $1",
+            "r.key = $1",
+        ),
+        (
+            load::LOOKUP_NAMED_RUN,
+            "workflow_hot",
+            "workflow_hot.run_key = $1",
+            "successor_reservation.key = $2",
+        ),
+    ] {
+        let plan = crate::dsql::query_plan_for_tests::generic_plan(
+            &mut *fixture.pool.acquire().await?,
+            sql,
+        )
+        .await?;
+        assert_lookup_seek(&plan, table, condition);
+        assert_lookup_seek(&plan, "successor_reservation", reservation);
+    }
+    let workflow_key =
+        DsqlRunRepository::current_execution_key(source.namespace_id, &source.workflow_id);
+    for (run, published) in [(source.run_key, true), (request.run_key, false)] {
+        let mut explain = sqlx::QueryBuilder::<sqlx::Postgres>::new("EXPLAIN (ANALYZE, VERBOSE) ");
+        explain.push(load::LOOKUP_NAMED_RUN);
+        let plan = explain
+            .build_query_scalar::<String>()
+            .bind(run.0)
+            .bind(workflow_key)
+            .fetch_all(&fixture.pool)
+            .await?;
+        assert_lookup_seek(&plan, "workflow_hot", "workflow_hot.run_key = ");
+        let probe = assert_lookup_seek(
+            &plan,
+            "successor_reservation",
+            "successor_reservation.key = ",
+        );
+        if published {
+            assert!(
+                probe.contains("(never executed)"),
+                "a published run must skip the reservation probe: {plan:#?}"
+            );
+        } else {
+            // The unpublished successor has one matching reservation. Ignore the
+            // estimate and accept both DSQL's "actual rows=1" and PostgreSQL's
+            // "actual time=... rows=1" on the scan itself.
+            assert!(
+                probe.split_once("actual ").is_some_and(|(_, stats)| {
+                    stats.split_whitespace().any(|field| field == "rows=1")
+                }),
+                "the reservation probe must return the successor's row: {plan:#?}"
+            );
+        }
+    }
     assert_eq!(repo.load_run(request.run_key).await?, LoadedRun::Absent);
     assert_eq!(
         repo.load_run(source.run_key).await?,
@@ -504,6 +615,16 @@ async fn outbound_live_successor_reservation_and_interrupted_publication() -> Re
         PublicationResult::AlreadyPublished { .. }
     ));
     assert!(repo.load_intent(key).await?.is_none());
+    for id in [None, Some(request.run_id)] {
+        assert_eq!(
+            repo.lookup_run(source.namespace_id, &source.workflow_id, id)
+                .await?,
+            Some(RunLookup {
+                published: request.run_key,
+                reserved: None
+            })
+        );
+    }
     assert_eq!(
         repo.find_latest_run(source.namespace_id, &source.workflow_id)
             .await?,
@@ -718,7 +839,11 @@ async fn outbound_live_interrupted_large_legacy_cutover() -> Result<()> {
         .bind(OUTBOUND_UPGRADE)
         .execute(&fixture.pool)
         .await?;
-    assert!(repo.ensure_outbound_prepared().await.is_err());
+    let error = repo.ensure_outbound_prepared().await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(OutboundPreparationError::PlanRequired)
+    ));
     let plan = plan_outbound_recovery(repo, &[]).await?;
     assert_eq!(plan.unresolved_count, 0);
     assert!(plan.legacy >= 1 && plan.pending >= 33);
@@ -770,7 +895,11 @@ async fn outbound_live_interrupted_large_legacy_cutover() -> Result<()> {
             .await?;
         progress = next;
     }
-    assert!(repo.ensure_outbound_prepared().await.is_err());
+    let error = repo.ensure_outbound_prepared().await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(OutboundPreparationError::Incomplete)
+    ));
     assert!(
         apply_outbound_recovery(repo, &plan.digest, true, &[])
             .await?
@@ -839,6 +968,7 @@ async fn outbound_live_interrupted_large_legacy_cutover() -> Result<()> {
     let ending = BasicKernel.apply(
         LoadedRun::Existing(prepared.clone()),
         Command::Terminate(TerminateRequest {
+            first_execution_run_id: None,
             reason: "fixture cleanup".into(),
             details: None,
             identity: "live-test".into(),

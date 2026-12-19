@@ -20,13 +20,12 @@ wire the real client into tokeirad in place of `NoopNexusHttpClient`. Ground-tru
   - reqwest `POST {base}/{pct(service)}/{pct(operation)}`, body = input payload (content-type per
     `payload_serializer.go @ v1.31.0`); set `Nexus-Request-Id`, content-type, operation-timeout header,
     trace headers; per-request timeout from schedule-to-close.
-  - Parse: 200 → `SyncCompleted{result, links}`; 201 + `OperationStateRunning` + non-empty token →
+  - Parse a valid result for 200 → `SyncCompleted{result, links}`; 201 + `OperationStateRunning` + non-empty token →
     `AsyncAccepted{token, links}`; 424 → `SyncFailed{message}`; else `Err`. Response `Nexus-Link`
     headers decoded (RFC 8288) and workflow-event links converted to kernel `Link` via the
     `temporal://` scheme (`link_converter.go @ v1.31.0`).
-  - DEVIATION (Req 1.5 caller-links/callback): the trait carries neither caller links nor a callback
-    URL, and tokeira hosts no inbound callback endpoint yet (deferred surface), so neither is sent.
-  - _Requirements: 1.1, 1.2, 1.3, 1.4_
+  - DONE. A configured callback carries its URL, token and caller link.
+  - _Requirements: 1.1, 1.2, 1.3, 1.4, 1.5_
 
 - [x] 3. Implement `HttpNexusClient` CancelOperation
   - reqwest `POST {base}/{pct(service)}/{pct(operation)}/cancel` with `Nexus-Operation-Token`; trait
@@ -56,14 +55,19 @@ wire the real client into tokeirad in place of `NoopNexusHttpClient`. Ground-tru
 
 - [x] 6. Verification gate and operator re-run
   - `cargo +nightly fmt`, `cargo lint`, `cargo test`, `cargo doc -D warnings` on touched crates: DONE.
-  - Operator re-run of `^TestNexusWorkflowTestSuite`: **DONE (2026-06-22).** The HTTP client itself is
-    confirmed working (sync 200 / async 201 / 424 mapping, link parse, op-token). The suite is not yet
-    green, but the residual blockers are **outside this spec**: (a) conflict-policy resolution + the
-    v1.62 `RespondNexusTaskFailed.failure` DTO + the `worker_may_ignore` replay flag + UseExisting→success
-    (all landed separately on `main`), and (b) **async Nexus completion-callback delivery** — the started
-    operation's result is never delivered back to the caller (`DispatchCompletionCallback` is a no-op
-    stub), tracked in the new `nexus-async-completion` spec. This HTTP-client spec's own scope is complete.
+  - DONE. The HTTP client covers synchronous completion, asynchronous acceptance, operation
+    failure, links and tokens. Callback delivery belongs to `nexus-async-completion`.
   - _Requirements: 4.1, 4.2_
+
+- [x] 7. Match Nexus payload headers and failure handling
+  - DONE. Tests cover RFC 2231 continuations, quoted bytes, invalid request fields, failure
+    messages and retry classification for start, cancel and completion.
+  - _Requirements: 1.2, 2.1, 3.1, 6.1-6.3_
+
+- [x] 8. Match MIME case conversion, POST diagnostics and callback error classification
+  - DONE. Tests cover Unicode lowercase mappings, escaped POST routes, masked passwords,
+    local delivery and the callback body limit with retry overrides.
+  - _Requirements: 6.3-6.5_
 
 ## Task Dependency Graph
 
@@ -73,7 +77,9 @@ wire the real client into tokeirad in place of `NoopNexusHttpClient`. Ground-tru
     { "wave": 1, "tasks": ["1"] },
     { "wave": 2, "tasks": ["2", "3"] },
     { "wave": 3, "tasks": ["4", "5"] },
-    { "wave": 4, "tasks": ["6"] }
+    { "wave": 4, "tasks": ["6"] },
+    { "wave": 5, "tasks": ["7"] },
+    { "wave": 6, "tasks": ["8"] }
   ]
 }
 ```

@@ -831,7 +831,7 @@ where
             Ok(CompletionDeliveryOutcome::Delivered) => CallbackAttemptOutcome::Succeeded,
             Ok(CompletionDeliveryOutcome::NonRetryableError { detail }) => {
                 CallbackAttemptOutcome::NonRetryableFailure {
-                    failure: attempt_failure_payload(&detail),
+                    failure: attempt_failure_payload(&detail, true),
                 }
             }
             // A retryable status or a pre-flight `Err` (treated as a transient transport
@@ -848,7 +848,7 @@ where
                 if max != 0 && next_attempt >= max {
                     // Attempts exhausted → terminal Failed (design Error Handling).
                     CallbackAttemptOutcome::NonRetryableFailure {
-                        failure: attempt_failure_payload(&detail),
+                        failure: attempt_failure_payload(&detail, true),
                     }
                 } else {
                     // Per-callback jitter seed so distinct callbacks de-correlate their
@@ -864,7 +864,7 @@ where
                         ),
                     );
                     CallbackAttemptOutcome::RetryableFailure {
-                        failure: attempt_failure_payload(&detail),
+                        failure: attempt_failure_payload(&detail, false),
                         next_attempt_at,
                     }
                 }
@@ -1210,13 +1210,14 @@ fn completion_failure_body(message: &str, failure: Payload) -> Vec<u8> {
 
 /// A small application failure recording why a delivery attempt failed (carried on the
 /// callback's `last_attempt_failure` for the Describe surface; not the operation outcome).
-fn attempt_failure_payload(detail: &str) -> Payload {
+fn attempt_failure_payload(detail: &str, non_retryable: bool) -> Payload {
     failure_to_payload(&failure_proto::Failure {
         message: detail.to_string(),
         failure_info: Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
             failure_proto::ApplicationFailureInfo {
-                r#type: "NexusCompletionDeliveryFailure".to_string(),
-                non_retryable: false,
+                // CallbackInfo carries the message and retry flag with no
+                // application type (components/callbacks/statemachine.go:225-232,248-255 @ v1.32.0).
+                non_retryable,
                 ..Default::default()
             },
         )),

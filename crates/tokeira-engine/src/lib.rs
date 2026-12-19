@@ -93,6 +93,9 @@ mod single_node_claim_live_tests;
 #[cfg(test)]
 mod start_admission_tests;
 mod storage_maintenance;
+pub use storage_maintenance::{
+    embedded_maintenance_store, run_visibility_upgrade, visibility_maintenance,
+};
 
 pub use listener::{EngineListenError, EngineListener, EngineListenerShutdownError};
 pub use node_transport::NodeTransport;
@@ -112,7 +115,16 @@ pub use tokeira_config::{
     DsqlMigrationPolicy, EmbeddedEngineConfig, EmbeddedStorageConfig, SnapshotPolicyConfig,
     StartAdmission, TokeiraConfig,
 };
-pub use tokeira_storage::dsql::{SchemaIncompatibility, SchemaIncompatibilityCategory};
+// A host can inspect the refusal and prepare either a stopped DSQL store
+// or a snapshot without taking a separate storage dependency. InMemoryStore's
+// public test hooks affect only the host's private copy of the snapshot.
+pub use tokeira_storage::{
+    InMemoryStore, SnapshotError,
+    dsql::{SchemaIncompatibility, SchemaIncompatibilityCategory},
+    outbound_upgrade::{
+        OutboundPreparationError, OutboundRepair, apply_outbound_recovery, plan_outbound_recovery,
+    },
+};
 
 use tokeira_edge::{
     Authenticator, CacheBackedRouter, CallbackResponse, CallbackStart, EdgeInterceptors,
@@ -284,6 +296,7 @@ use tokeira_observability::{
 use tokeira_projection::{
     DsqlVisibilityStore, InMemoryVisibilityStore, ProjectionSink, ProjectorHome,
     ProjectorSupervisor, SearchAttrType, VisibilityQueryService, VisibilitySink, VisibilityStore,
+    VisibilityUpgradeRequired,
 };
 use tokeira_runtime::{
     ChannelDemandObservationSink, ChannelWorkerComputeReconcileSink,
@@ -297,20 +310,22 @@ use tokeira_runtime::{
     RuntimeConfig, RuntimeShutdownHandle, ScheduleEngineConfig, ScheduleStore, SweepResult,
     TEMPORAL_CALLBACK_TOKEN_HEADER, TokeiraRuntime, WorkerComputeControllerService,
     WorkerComputeOutbox, WorkerComputeReconciler, WorkflowTaskReportedProblem,
-    nexus_content_headers, nexus_content_type_header, nexus_payload_to_body,
-    reported_problem_from_state, run_schedule_engine, system_callback_post_url,
+    nexus_completion_headers, nexus_content_headers, nexus_content_type_header,
+    nexus_payload_to_body, reported_problem_from_state, run_schedule_engine,
+    system_callback_post_url,
 };
 use tokeira_storage::{
-    ConnectionDirector, DbClass, InMemoryStore, InMemoryWorkerComputeRepository, LeaseOutcome,
-    LeaseRepository, ProjectionLog, RunRepository, TaskQueueConfigRepository,
-    WorkerComputeRepository, WorkerDeploymentRepository, WorkerTaskProvenanceStore,
+    ConnectionDirector, DbClass, InMemoryWorkerComputeRepository, LeaseOutcome, LeaseRepository,
+    ProjectionLog, RunRepository, TaskQueueConfigRepository, WorkerComputeRepository,
+    WorkerDeploymentRepository, WorkerTaskProvenanceStore,
     dsql::{
         ConnectionControlLeaseRepository, ControlLeaseAcquireOutcome, ControlLeaseAcquireRequest,
         ControlLeaseClusterIdentity, ControlLeaseError, DsqlAuthConfig, DsqlConnectionDirector,
         DsqlCoordinationConfig, DsqlPoolConfig, DsqlStore, EXPIRED_TAKEOVER_QUIESCENCE,
         EmbeddedDsqlPoolConfig, MigrationRunner, OWNER_ADMISSION_MARGIN, OWNER_LEASE_DURATION,
         OwnershipAdmissionGate, SCHEMA_MIGRATION_ADMISSION_MARGIN, SCHEMA_MIGRATION_LEASE_DURATION,
-        SchemaCompatibilityError, SchemaDecision, SchemaMigrationPolicy, WarmupDeadline,
+        SchemaCompatibilityContract, SchemaCompatibilityError, SchemaDecision,
+        SchemaMigrationPolicy, WarmupDeadline,
     },
 };
 use tokeira_types::{
@@ -601,7 +616,8 @@ pub enum EmbeddedStartupPhase {
     ConnectionWarmup,
     /// Assess and apply the release-pinned schema policy.
     Schema,
-    /// Acquire the exclusive embedded owner claim.
+    /// Acquire the exclusive embedded owner claim or check for live writers
+    /// during maintenance without taking a claim.
     Ownership,
     /// Reconstruct runtime state and acquire self-assigned shard leases.
     RuntimeRestore,
@@ -620,9 +636,9 @@ impl std::fmt::Display for EmbeddedStartupPhase {
     }
 }
 
-/// Redacted failure from explicit embedded startup.
+/// Redacted failure from explicit embedded startup or DSQL maintenance admission.
 ///
-/// Lease contention, schema policy, and quiescence failures carry actionable
+/// Lease contention, schema policy, maintenance and quiescence failures carry actionable
 /// diagnostics without a source chain. Other phase failures log their outermost
 /// cause once at error level after redaction. Hosts must allow for future variants.
 #[derive(Debug)]
@@ -682,6 +698,11 @@ pub enum EmbeddedEngineStartError {
     },
     /// The stored schema is unsafe for this release; inspect the compatibility evidence.
     SchemaIncompatible(SchemaIncompatibility),
+    /// Stop all writers and finish any required outbound recovery before
+    /// reviewing and applying [`visibility_maintenance`].
+    VisibilityUpgradeRequired,
+    /// Outbound delivery cannot resume until the store is prepared with all writers stopped.
+    OutboundRecoveryRequired(OutboundPreparationError),
     /// An expired owner was taken over, but the quiescence that follows would
     /// end after the startup deadline. The claim is left to expire rather than
     /// released, so a retry takes it over again and waits a full quiescence.
@@ -789,6 +810,29 @@ impl std::fmt::Display for EmbeddedEngineStartError {
                     incompatibility.target_version,
                 )
             }
+            Self::VisibilityUpgradeRequired => formatter.write_str(
+                "Visibility upgrade required. Stop all writers. \
+                 Complete any required outbound recovery before reviewing the visibility upgrade. \
+                 In tokeira_engine, open \
+                 embedded_maintenance_store(&config), review visibility_maintenance(&store, None) \
+                 and call visibility_maintenance(&store, Some((&plan.digest, true))). \
+                 For a fleet use tokeirad storage visibility-upgrade plan and apply. \
+                 See docs/operations/visibility-upgrade.md",
+            ),
+            Self::OutboundRecoveryRequired(reason @ OutboundPreparationError::LiveLeases) => {
+                write!(
+                    formatter,
+                    "{reason}. See docs/operations/outbound-recovery-cutover.md"
+                )
+            }
+            Self::OutboundRecoveryRequired(reason) => write!(
+                formatter,
+                "{reason}. For embedded maintenance with all writers stopped, use \
+                 tokeira_engine::embedded_maintenance_store(&config) and its run_repository() \
+                 or restore_maintenance_snapshot(&bytes) for an in-memory snapshot. \
+                 Use plan_outbound_recovery for review and \
+                 apply_outbound_recovery with the reviewed digest. See docs/operations/outbound-recovery-cutover.md"
+            ),
             Self::OwnerQuiescenceExceedsDeadline { remaining } => write!(
                 formatter,
                 "expired owner quiescence exceeds the startup deadline with {:.3} seconds remaining; the claim is left to expire and a retry waits the full {}-second quiescence again, so retry with a startup budget that covers it after the earlier phases",
@@ -1119,7 +1163,7 @@ impl Engine {
     /// recover managed Aurora DSQL infrastructure.
     ///
     /// Failures distinguish held owner/migration leases, required migrations,
-    /// incompatible schemas, quiescence beyond the budget, and exhausted startup
+    /// incompatible schemas, required maintenance, quiescence beyond the budget, and exhausted startup
     /// deadlines. Other failures return [`EmbeddedEngineStartError::Phase`] and
     /// log the outermost cause once at error level after redaction. No failed
     /// start returns a service handle; hosts must handle future error variants.
@@ -1376,6 +1420,17 @@ async fn start_embedded_dsql(
             return Err(error);
         }
     };
+
+    if let Err(error) = startup_phase(
+        deadline,
+        EmbeddedStartupPhase::Schema,
+        DsqlVisibilityStore::new(director.clone()).ensure_visibility_upgraded(),
+    )
+    .await
+    {
+        let _ = director.shutdown_with_deadline(deadline).await;
+        return Err(error);
+    }
 
     let (mut ownership, ownership_report) = match startup_phase(
         deadline,
@@ -2066,6 +2121,14 @@ fn embedded_startup_error(
         Ok(error) => return error,
         Err(error) => error,
     };
+    // Only the gate's typed refusal proves maintenance is needed. A failed
+    // probe still takes the redacted path, even if its message looks similar.
+    if error.is::<VisibilityUpgradeRequired>() {
+        return EmbeddedEngineStartError::VisibilityUpgradeRequired;
+    }
+    if let Some(reason) = error.downcast_ref::<OutboundPreparationError>() {
+        return EmbeddedEngineStartError::OutboundRecoveryRequired(*reason);
+    }
     if matches!(
         error.downcast_ref::<ControlLeaseError>(),
         Some(ControlLeaseError::DeadlineElapsed)
@@ -2138,18 +2201,14 @@ async fn restore_snapshot_store(config: &TokeiraConfig) -> Result<(InMemoryStore
     };
     match fs::read(&snapshot.location).await {
         Ok(bytes) => {
-            let store = InMemoryStore::from_snapshot(&bytes).with_context(|| {
-                format!(
-                    "failed to restore engine snapshot from {}",
-                    snapshot.location.display()
-                )
-            })?;
-            retire_snapshot_leases(&store).await.with_context(|| {
-                format!(
-                    "failed to retire prior embedded-engine leases from {}",
-                    snapshot.location.display()
-                )
-            })?;
+            let store = restore_maintenance_snapshot(&bytes)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to restore engine snapshot from {}",
+                        snapshot.location.display()
+                    )
+                })?;
             info!(
                 snapshot_path = %snapshot.location.display(),
                 "restored engine snapshot"
@@ -2166,6 +2225,27 @@ async fn restore_snapshot_store(config: &TokeiraConfig) -> Result<(InMemoryStore
             )
         }),
     }
+}
+
+/// Restore a private copy of a snapshot and retire the previous engine's leases.
+///
+/// Stop every process that writes the snapshot first. This takes no file lock and
+/// leaves the original bytes untouched. Replace the file only after apply completes.
+///
+/// Snapshots preserve owners but omit expiry times, so an owned lease would
+/// block recovery forever. Only this fresh copy can safely retire those leases.
+/// DSQL maintenance must refuse live leases because another engine may own them.
+///
+/// # Errors
+///
+/// Corrupt input, unsupported versions and unexpected trailing bytes return
+/// an error that downcasts to [`SnapshotError`]. Restore never migrates,
+/// repairs or guesses at snapshot contents. If lease retirement is fenced,
+/// it returns a plain [`anyhow::Error`] naming the current owner and epoch.
+pub async fn restore_maintenance_snapshot(bytes: &[u8]) -> Result<InMemoryStore> {
+    let store = InMemoryStore::from_snapshot(bytes)?;
+    retire_snapshot_leases(&store).await?;
+    Ok(store)
 }
 
 async fn retire_snapshot_leases(store: &InMemoryStore) -> Result<()> {
@@ -2350,6 +2430,10 @@ const EMBEDDED_NEXUS_CALLBACK_BASE: &str = "http://tokeira-engine.invalid";
 /// Completion client that keeps `temporal://system` callbacks inside the engine
 /// while retaining the normal HTTP client for explicitly external callback URLs.
 struct InProcessNexusCompletionClient {
+    // The routing marker must stay distinct from external URLs. Errors name
+    // the local frontend that would receive the POST over HTTP
+    // (components/callbacks/request.go:79-86 and common/nexus/routes.go:35 @ v1.32.0).
+    local_callback_url: String,
     runtime: RwLock<Option<Weak<dyn WorkflowRuntimeApi>>>,
     http: HttpNexusCompletionClient,
 }
@@ -2362,18 +2446,11 @@ impl std::fmt::Debug for InProcessNexusCompletionClient {
 }
 
 impl InProcessNexusCompletionClient {
-    #[cfg(any(test, feature = "test-support"))]
-    fn for_manual_stack() -> Self {
+    fn new(local_base: &str, http: HttpNexusCompletionClient) -> Self {
         Self {
             runtime: RwLock::new(None),
-            http: HttpNexusCompletionClient::for_manual_stack(),
-        }
-    }
-
-    fn new() -> Self {
-        Self {
-            runtime: RwLock::new(None),
-            http: HttpNexusCompletionClient::new(),
+            local_callback_url: system_callback_post_url(local_base),
+            http,
         }
     }
 
@@ -2424,6 +2501,22 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
                 .await;
         }
 
+        let state = completion.operation_state();
+        let (body, content) = match completion {
+            NexusCompletion::Succeeded(payloads) => nexus_payload_to_body(&payloads),
+            NexusCompletion::Failed(body) | NexusCompletion::Canceled(body) => {
+                (body, nexus_content_type_header(Some("application/json")))
+            }
+        };
+        let content = match nexus_completion_headers(
+            &self.local_callback_url,
+            token,
+            operation_token,
+            &content,
+        ) {
+            Ok(headers) => content_headers_after_http(nexus_content_headers(&headers)),
+            Err(outcome) => return Ok(outcome),
+        };
         let runtime = self
             .runtime
             .read()
@@ -2435,16 +2528,6 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
             });
         };
 
-        let state = completion.operation_state();
-        let (body, content) = match completion {
-            NexusCompletion::Succeeded(payloads) => {
-                let (body, content) = nexus_payload_to_body(&payloads);
-                (body, content_headers_after_http(content))
-            }
-            NexusCompletion::Failed(body) | NexusCompletion::Canceled(body) => {
-                (body, nexus_content_type_header(Some("application/json")))
-            }
-        };
         let response = handle_nexus_callback_with_start(
             runtime.as_ref(),
             Some(token),
@@ -2464,9 +2547,10 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
             .unwrap_or_else(|| format!("Nexus callback returned status {}", response.status));
         Ok(match response.status {
             200..=299 => CompletionDeliveryOutcome::Delivered,
-            400 | 401 | 403 | 404 | 409 | 501 => {
-                CompletionDeliveryOutcome::NonRetryableError { detail }
-            }
+            400 => CompletionDeliveryOutcome::NonRetryableError {
+                detail: format!("handler error (BAD_REQUEST): {detail}"),
+            },
+            401 | 403 | 404 | 409 | 501 => CompletionDeliveryOutcome::NonRetryableError { detail },
             _ => CompletionDeliveryOutcome::RetryableError { detail },
         })
     }
@@ -3236,20 +3320,7 @@ fn refuse_distributed_migration_policy(config: &TokeiraConfig) -> Result<()> {
 /// every other read.
 async fn check_distributed_schema(dsql_store: &DsqlStore) -> Result<()> {
     let contract = MigrationRunner::compatibility_contract();
-    let decision = {
-        let mut permit = dsql_store
-            .connection_director()
-            .acquire(DbClass::Control)
-            .await?;
-        MigrationRunner::embedded()
-            .assess_connection(
-                permit.connection()?,
-                &contract,
-                SchemaMigrationPolicy::ValidateOnly,
-            )
-            .await
-            .context("failed to read the DSQL schema's migration ledger")?
-    };
+    let decision = assess_read_only_schema(dsql_store, &contract).await?;
     let current = distributed_schema_admission(decision)?;
     info!(
         schema_version = current,
@@ -3258,6 +3329,26 @@ async fn check_distributed_schema(dsql_store: &DsqlStore) -> Result<()> {
         "DSQL schema check passed"
     );
     Ok(())
+}
+
+// Both openers need the same read-only evidence. Each interprets it for
+// its caller so a host never receives a daemon's migration instructions.
+async fn assess_read_only_schema(
+    store: &DsqlStore,
+    contract: &SchemaCompatibilityContract,
+) -> Result<SchemaDecision> {
+    let mut permit = store
+        .connection_director()
+        .acquire(DbClass::Control)
+        .await?;
+    MigrationRunner::embedded()
+        .assess_connection(
+            permit.connection()?,
+            contract,
+            SchemaMigrationPolicy::ValidateOnly,
+        )
+        .await
+        .context("failed to read the DSQL schema's migration ledger")
 }
 
 /// Admit a listener-backed distributed node only to a schema that a
@@ -3401,6 +3492,13 @@ async fn build_and_serve(
                 }
                 return Err(refusal);
             }
+            if let Err(refusal) = DsqlVisibilityStore::new(dsql_store.connection_director_arc())
+                .ensure_visibility_upgraded()
+                .await
+            {
+                let _ = dsql_store.shutdown().await;
+                return Err(refusal);
+            }
             // A node without a controller assigns itself every home and writes
             // unfenced, so it serves only while it holds the cluster's
             // single-node claim. Refusing the claim leaves nothing started, as
@@ -3528,15 +3626,6 @@ async fn build_dsql_stack(
     // surface records through this director (`load-driven-admission`).
     let storage_signals = Some(director.signals());
     let visibility_store = DsqlVisibilityStore::new(director);
-    // Before anything here can apply an image (the projectors, the CHASM visibility
-    // adapter, the visibility repair scanner), copy an earlier release's attribute
-    // index into its versioned layout. The listener-backed and embedded engines both
-    // build their stack here; a finished copy returns at once, and an interrupted one
-    // resumes from its stored position (`bounded-visibility-apply`).
-    visibility_store
-        .copy_legacy_attributes()
-        .await
-        .context("failed to copy the visibility attribute index")?;
     let worker_deployment_repository: Arc<dyn WorkerDeploymentRepository> =
         Arc::new(worker_deployment_repository);
     build_service_stack_with_storage(
@@ -4126,18 +4215,11 @@ where
 
     let nexus_completion_cfg = effective_config.policy.nexus_completion.clone();
     let new_http_completion = HttpNexusCompletionClient::new;
-    let new_in_process_completion = InProcessNexusCompletionClient::new;
     #[cfg(any(test, feature = "test-support"))]
     let new_http_completion: fn() -> HttpNexusCompletionClient = if background {
         new_http_completion
     } else {
         HttpNexusCompletionClient::for_manual_stack
-    };
-    #[cfg(any(test, feature = "test-support"))]
-    let new_in_process_completion: fn() -> InProcessNexusCompletionClient = if background {
-        new_in_process_completion
-    } else {
-        InProcessNexusCompletionClient::for_manual_stack
     };
     let (
         nexus_callback_listener,
@@ -4186,7 +4268,10 @@ where
         StackTransport::Embedded | StackTransport::Provided { .. } => {
             // A weak runtime attachment closes the system-callback loop without a
             // socket and without creating a runtime→client→runtime ownership cycle.
-            let client = Arc::new(new_in_process_completion());
+            let client = Arc::new(InProcessNexusCompletionClient::new(
+                &nexus_completion_cfg.system_callback_url,
+                new_http_completion(),
+            ));
             (
                 None,
                 Some(client.clone()),
@@ -5367,7 +5452,7 @@ async fn nexus_callback_response(
         Ok(time) => time,
         Err((status, message)) => return nexus_response(status, Some(message.as_bytes().to_vec())),
     };
-    let CallbackResponse { status, body } = handle_nexus_callback_with_start(
+    let callback: CallbackResponse = handle_nexus_callback_with_start(
         runtime,
         token.as_deref(),
         operation_token.as_deref(),
@@ -5378,8 +5463,16 @@ async fn nexus_callback_response(
     )
     .await;
 
-    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    nexus_response(status, body)
+    let result = tokeira_edge::nexus_http::NexusHttpResponse::from(callback);
+    let status = StatusCode::from_u16(result.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = nexus_response(status, Some(result.body));
+    if status == StatusCode::BAD_REQUEST {
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+    }
+    response
 }
 
 // Reject a malformed date on the listener just as on the namespaced route
@@ -5881,20 +5974,12 @@ where
             return Ok(None);
         };
         let namespace_id = namespace.namespace_id;
-        let result = self
-            .repo
-            .resolve_execution(&ExecutionRef {
-                namespace_id,
-                workflow_id: WorkflowId(workflow_id.to_string()),
-                run_id: None,
-            })
-            .await?;
-        if result.is_some() {
-            return Ok(result);
-        }
+        // The successor may already be reserved while its predecessor
+        // is still the latest readable description.
         self.repo
-            .find_latest_run(namespace_id, &WorkflowId(workflow_id.to_string()))
+            .lookup_run(namespace_id, &WorkflowId(workflow_id.to_string()), None)
             .await
+            .map(|lookup| lookup.map(|run| run.current()))
     }
 
     async fn describe_execution(
@@ -5907,27 +5992,27 @@ where
             return Ok(None);
         };
         let namespace_id = namespace.namespace_id;
-        let run_key = match self
-            .repo
-            .resolve_execution(&ExecutionRef {
-                namespace_id,
-                workflow_id: WorkflowId(workflow_id.to_string()),
-                run_id,
-            })
-            .await?
-        {
-            Some(rk) => rk,
-            None if run_id.is_none() => {
-                match self
-                    .repo
-                    .find_latest_run(namespace_id, &WorkflowId(workflow_id.to_string()))
-                    .await?
-                {
-                    Some(rk) => rk,
-                    None => return Ok(None),
-                }
+        let workflow_id = WorkflowId(workflow_id.to_string());
+        let selected = match run_id {
+            Some(_) => {
+                tokeira_runtime::resolve_published_run(
+                    self.repo.as_ref(),
+                    &ExecutionRef {
+                        namespace_id,
+                        workflow_id,
+                        run_id,
+                    },
+                )
+                .await?
             }
-            None => return Ok(None),
+            None => {
+                self.repo
+                    .find_latest_run(namespace_id, &workflow_id)
+                    .await?
+            }
+        };
+        let Some(run_key) = selected else {
+            return Ok(None);
         };
 
         let (loaded, stats) = self.repo.load_run_with_stats(run_key).await?;
@@ -6168,8 +6253,6 @@ fn content_headers_after_http(content: NexusContentHeaders) -> NexusContentHeade
     content
         .into_iter()
         .map(|(name, value)| {
-            // Other whitespace bytes are control bytes, which no header holds;
-            // `nexus_payload_to_body` sends such a payload in another form.
             let blank = |byte: &u8| matches!(byte, b' ' | b'\t');
             let start = value
                 .iter()
@@ -6245,7 +6328,8 @@ mod tests {
             external_payloads: Vec::new(),
         };
         let (body, content) = nexus_payload_to_body(&tokeira_types::Payloads(vec![payload]));
-        let read = tokeira_runtime::body_to_payloads(&body, &content_headers_after_http(content));
+        let read =
+            tokeira_runtime::body_to_payloads(&body, &content_headers_after_http(content)).unwrap();
         assert_eq!(
             read.0[0].metadata,
             std::collections::BTreeMap::from([
@@ -6255,37 +6339,25 @@ mod tests {
         );
     }
 
-    // `bounded-visibility-apply`: the listener-backed and embedded engines both build
-    // their DSQL stack in `build_dsql_stack`, which copies the attribute index before it
-    // builds anything that can apply an image (the projectors, the CHASM visibility
-    // adapter and the visibility repair scanner all come from
-    // `build_service_stack_with_storage`).
     #[test]
-    fn the_dsql_stack_copies_the_attribute_index_before_anything_applies_an_image() {
+    fn both_engines_check_visibility_before_claiming_ownership() {
         let source = include_str!("lib.rs");
-        assert_eq!(
-            source.matches("build_dsql_stack(\n").count(),
-            3,
-            "the definition, build_and_serve's DSQL branch and the embedded engine"
-        );
-        let start = source
-            .find("async fn build_dsql_stack(")
-            .expect("build_dsql_stack is defined");
-        let body = &source[start..];
-        let end = body[1..]
-            .find("\nasync fn ")
-            .map_or(body.len(), |end| end + 1);
-        let body = &body[..end];
-        let copy = body
-            .find(".copy_legacy_attributes()")
-            .expect("build_dsql_stack copies the attribute index");
-        let services = body
-            .find("build_service_stack_with_storage(")
-            .expect("build_dsql_stack builds the services");
-        assert!(
-            copy < services,
-            "the copy runs before the services are built"
-        );
+        for (start, claim) in [
+            (
+                "let schema = match startup_phase(",
+                "acquire_embedded_ownership(",
+            ),
+            (
+                "if let Err(refusal) = check_distributed_schema(",
+                "take_node_claim(&dsql_store)",
+            ),
+        ] {
+            let body = &source[source.find(start).unwrap()..];
+            assert!(
+                body.find(".ensure_visibility_upgraded()").unwrap() < body.find(claim).unwrap()
+            );
+        }
+        assert!(!source.contains(concat!(".copy_legacy_", "attributes()")));
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7417,8 +7489,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn embedded_callback_rejects_invalid_metadata_before_local_delivery() {
+        let target = system_callback_post_url(EMBEDDED_NEXUS_CALLBACK_BASE);
+        let payload = tokeira_types::Payload {
+            metadata: [
+                ("encoding".into(), b"unknown/nexus-content".to_vec()),
+                ("bad name".into(), b"value".to_vec()),
+            ]
+            .into(),
+            data: vec![],
+            external_payloads: vec![],
+        };
+        let outcome = InProcessNexusCompletionClient::new(
+            "http://127.0.0.1:7253",
+            HttpNexusCompletionClient::new(),
+        )
+        .complete_operation(
+            &target,
+            "token",
+            "operation",
+            NexusCompletion::Succeeded(tokeira_types::Payloads(vec![payload])),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, CompletionDeliveryOutcome::RetryableError { detail }
+            if detail == r#"Post "http://127.0.0.1:7253/nexus/callback": net/http: invalid header field name "Content-bad name""#)
+        );
+    }
+
+    #[tokio::test]
     async fn embedded_system_nexus_callback_never_falls_through_to_http() {
-        let client = InProcessNexusCompletionClient::new();
+        let client = InProcessNexusCompletionClient::new(
+            "http://127.0.0.1:7253",
+            HttpNexusCompletionClient::new(),
+        );
         let target = system_callback_post_url(EMBEDDED_NEXUS_CALLBACK_BASE);
         let outcome = client
             .complete_operation(

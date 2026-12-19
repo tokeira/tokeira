@@ -315,6 +315,34 @@ pub(crate) fn speculative_sticky_matches(loaded: &LoadedRun, token: &WorkflowTas
             && task.attempt == token.attempt))
 }
 
+/// The `outcome` label of one completion call, decided here for every path
+/// (see [`runtime_metrics::WORKFLOW_TASK_COMPLETED_TOTAL`]).
+///
+/// `rejected`: the call was refused and its own transition committed nothing.
+/// The token, the task match, a version or page check, a command, or a
+/// heartbeat timeout refused it; a failed or timed-out task may be recorded in
+/// its place. `failure`: storage failed or the commit lost a conflict, so
+/// the call's effect is unknown and a retry may succeed.
+fn completion_outcome(result: std::result::Result<&CommitResult, &anyhow::Error>) -> OutcomeLabel {
+    match result {
+        Ok(CommitResult::Applied { .. } | CommitResult::Duplicate) => OutcomeLabel::Success,
+        Ok(CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. }) => {
+            OutcomeLabel::Failure
+        }
+        Err(error)
+            if error.is::<crate::KernelRejected>()
+                || error.is::<crate::WorkflowTaskPageError>()
+                || error.is::<crate::NotShardOwner>()
+                || error.is::<crate::errors::InvalidWorkflowCommand>()
+                || error.is::<crate::errors::UpdateMessageNotFound>()
+                || error.is::<crate::errors::WorkflowTaskHeartbeatTimedOut>() =>
+        {
+            OutcomeLabel::Rejected
+        }
+        Err(_) => OutcomeLabel::Failure,
+    }
+}
+
 fn validate_completion_task(
     loaded: LoadedRun,
     mut req: WorkflowTaskCompletedRequest,
@@ -490,6 +518,42 @@ pub(crate) fn directive_target_with_revision(
             .map(version_key_to_ref),
         routing_config.current_version_revision_number,
     )
+}
+
+// Validate only a new command. A recorded close already owns both values,
+// including an absent run timeout, so rebuilding its successor must never
+// apply these defaults again (service/history/api/command_attr_validator.go:435-445,
+// service/history/historybuilder/event_factory.go:489-490 @ v1.32.0).
+fn resolve_continue_as_new_timeouts(
+    predecessor: &WorkflowState,
+    requested_run: Option<Duration>,
+    requested_task: Duration,
+) -> (Option<Duration>, Duration) {
+    // The chain duration bounds the run even when neither run sets a limit.
+    // The timeout scanner separately enforces the chain's absolute deadline
+    // (service/history/api/create_workflow_util.go:362-374 and
+    // service/history/workflow/mutable_state_impl.go:3070-3084 @ v1.32.0).
+    let run = requested_run
+        .filter(|timeout| timeout.is_positive())
+        .or(predecessor.workflow_run_timeout);
+    let run = [run, predecessor.workflow_execution_timeout]
+        .into_iter()
+        .flatten()
+        .filter(|timeout| timeout.is_positive())
+        .min();
+
+    // The stock default is a fallback only if the run has none. The server's
+    // task maximum applies even on an unlimited run (common/primitives/constants.go:15-16,
+    // service/history/api/create_workflow_util.go:28-29,376-395 @ v1.32.0).
+    let task = if requested_task.is_positive() {
+        requested_task
+    } else if predecessor.workflow_task_timeout.is_positive() {
+        predecessor.workflow_task_timeout
+    } else {
+        Duration::seconds(10)
+    };
+    let task = task.min(Duration::seconds(120));
+    (run, run.map_or(task, |limit| task.min(limit)))
 }
 
 /// Resolve the versioning state committed with a Continue-as-New successor.
@@ -1133,7 +1197,7 @@ where
         Ok((target, routing))
     }
 
-    async fn prepare_continue_as_new_versioning(
+    async fn prepare_continue_as_new(
         &self,
         predecessor: &WorkflowState,
         completion_behavior: VersioningBehavior,
@@ -1222,24 +1286,42 @@ where
         );
         if let WorkflowCommand::ContinueAsNew {
             successor_versioning_info: slot,
+            workflow_run_timeout,
+            workflow_task_timeout,
             ..
         } = commands[command_index].semantic_command_mut()
         {
             *slot = successor_versioning_info;
+            // These defaults are fixed by this run's start, so a fenced retry
+            // for the same run key can reuse the prepared command.
+            (*workflow_run_timeout, *workflow_task_timeout) = resolve_continue_as_new_timeouts(
+                &predecessor,
+                *workflow_run_timeout,
+                *workflow_task_timeout,
+            );
         }
         Ok(())
     }
 
-    /// Check version refusals before the edge resolves command targets. The
-    /// lane repeats this check because the read cannot fence a later commit.
+    /// Check version refusals before the edge reads a registry for a
+    /// command's inputs. The lane repeats this check because the read cannot
+    /// fence a later commit.
     pub async fn preflight_workflow_task_completion(
         &self,
         req: &WorkflowTaskCompletedRequest,
         deployment: CompletionDeployment,
     ) -> Result<()> {
-        self.validate_workflow_task_token(&req.token).await?;
-        self.load_completion_for_commands(req, deployment).await?;
-        Ok(())
+        let result = async {
+            self.validate_workflow_task_token(&req.token).await?;
+            self.load_completion_for_commands(req, deployment).await
+        }
+        .await;
+        // A preflight that passes is followed by the completion, which counts
+        // the call; one that refuses ends it here.
+        if let Err(error) = &result {
+            runtime_metrics::record_workflow_task_completed(completion_outcome(Err(error)));
+        }
+        result.map(drop)
     }
 
     async fn load_completion_for_commands(
@@ -1291,16 +1373,22 @@ where
         namespace: &str,
         deployment: CompletionDeployment,
     ) -> Result<std::convert::Infallible> {
-        self.validate_workflow_task_token(&req.token).await?;
-        // This refusal has no commit fence. Read the authoritative image once
-        // so a cached task cannot mask a concurrent completion or timeout.
-        let loaded = self.load_completion_for_commands(&req, deployment).await?;
-        runtime_metrics::record_workflow_task_completed(OutcomeLabel::Rejected);
-        if speculative_sticky_matches(&loaded, &req.token) {
-            self.clear_speculative_sticky(&req.token).await;
+        let result = async {
+            self.validate_workflow_task_token(&req.token).await?;
+            // This refusal has no commit fence. Read the authoritative image once
+            // so a cached task cannot mask a concurrent completion or timeout.
+            let loaded = self.load_completion_for_commands(&req, deployment).await?;
+            if speculative_sticky_matches(&loaded, &req.token) {
+                self.clear_speculative_sticky(&req.token).await;
+            }
+            validate_completion_task(loaded, req)?;
+            Err(crate::WorkflowTaskPageError::Disabled(namespace.to_owned()).into())
         }
-        validate_completion_task(loaded, req)?;
-        Err(crate::WorkflowTaskPageError::Disabled(namespace.to_owned()).into())
+        .await;
+        if let Err(error) = &result {
+            runtime_metrics::record_workflow_task_completed(completion_outcome(Err(error)));
+        }
+        result
     }
 
     /// Record the completion of a workflow task and
@@ -1343,10 +1431,94 @@ where
         let inline_requested = req.inline_workflow_task.is_some();
         let inline_identity = req.identity.clone();
         let completed_seq = req.token.logical_seq;
-        if let Err(error) = self.validate_workflow_task_token(&req.token).await {
-            runtime_metrics::record_workflow_task_completed(OutcomeLabel::Rejected);
-            return Err(error);
+        let run_key = req.token.run_key;
+        let result = self.commit_workflow_task_completion(req, deployment).await;
+        // Counted at the commit, once per call. Later reads that build the
+        // inline or eager responses cannot change what was committed.
+        runtime_metrics::record_workflow_task_completed(completion_outcome(
+            result.as_ref().map(|(commit, _)| commit),
+        ));
+        let (commit, eager_commands) = result?;
+        let workflow_task = match &commit {
+            CommitResult::Applied { new_state }
+                if inline_requested
+                    && new_state
+                        .pending_workflow_task
+                        .as_ref()
+                        .is_some_and(|pending| {
+                            pending.logical_seq != completed_seq
+                                && pending.started_event_id.is_some()
+                        }) =>
+            {
+                let mut started = self
+                    .started_workflow_task_from_state(new_state, true, inline_identity)
+                    .await?;
+                if let Some(version) = new_state.effective_deployment() {
+                    started.origin.deployment =
+                        tokeira_types::DeploymentId(version.deployment_name.clone());
+                    started.origin.build_id = tokeira_types::BuildId(version.build_id.clone());
+                }
+                Some(started)
+            }
+            _ => None,
+        };
+        let mut activity_tasks = Vec::new();
+        if let CommitResult::Applied { new_state } = &commit
+            && !eager_commands.is_empty()
+        {
+            let epoch = self.current_shard_epoch(new_state).await?;
+            for (command, request_id) in eager_commands {
+                if let WorkflowCommand::ScheduleActivity {
+                    activity_id,
+                    input,
+                    header,
+                    ..
+                } = command
+                    && let Some(receipt) = new_state.activity_start_receipts.get(&activity_id)
+                    && receipt.request_id == request_id
+                    && let Some(activity) = new_state.activities.get(&activity_id)
+                {
+                    let mut task =
+                        super::activity::activity_dispatch_task(run_key, new_state, activity);
+                    task.queue = receipt.selected_queue.clone();
+                    task.dispatch_revision = receipt.dispatch_revision;
+                    let scheduled = super::activity::ActivitySchedule {
+                        input,
+                        header,
+                        scheduled_time: activity.scheduled_at,
+                        // v1.31.0 normalizes command attributes before its eager
+                        // response reads them (command_attr_validator.go:112-131;
+                        // workflow_task_completed_handler.go:605-608 @ v1.31.0).
+                        schedule_to_close_timeout: activity.schedule_to_close_timeout,
+                        start_to_close_timeout: activity.start_to_close_timeout,
+                        heartbeat_timeout: activity.heartbeat_timeout,
+                    };
+                    let mut response = super::activity::activity_start_response(
+                        new_state, activity, &task, &scheduled, epoch, false,
+                    );
+                    // Eager dispatch sends the activity's own priority; ordinary
+                    // starts inherit workflow fields (workflow_task_completed_handler.go:614;
+                    // recordactivitytaskstarted/api.go:147 @ v1.31.0).
+                    response.priority = activity.priority.clone();
+                    activity_tasks.push(response);
+                }
+            }
         }
+        Ok(WorkflowTaskCompletionOutcome {
+            commit,
+            workflow_task,
+            activity_tasks,
+        })
+    }
+
+    /// Everything up to and including the completion's commit. Each refusal
+    /// returns as an error, which the caller classifies once.
+    async fn commit_workflow_task_completion(
+        &self,
+        req: WorkflowTaskCompletedRequest,
+        deployment: CompletionDeployment,
+    ) -> Result<(CommitResult, Vec<(WorkflowCommand, uuid::Uuid)>)> {
+        self.validate_workflow_task_token(&req.token).await?;
         let run_key = req.token.run_key;
         let completion_token = req.token.clone();
         let completion_identity = req.identity.clone();
@@ -1491,7 +1663,6 @@ where
                 Some(cause_err) => format!("{}: {}", cause.as_str(), cause_err),
                 None => cause.as_str().to_string(),
             };
-            runtime_metrics::record_workflow_task_completed(OutcomeLabel::Rejected);
             let task_failed = self
                 .submit_for_owned_shard(
                     run_key,
@@ -1553,7 +1724,6 @@ where
             // ("{cause}: {causeErr}",
             // workflow_task_completed_handler.go:1502-1510 @ v1.31.0).
             let persisted_message = format!("{}: {}", cause.as_str(), message);
-            runtime_metrics::record_workflow_task_completed(OutcomeLabel::Rejected);
             let task_failed = self
                 .submit_for_owned_shard(
                     run_key,
@@ -1598,86 +1768,7 @@ where
             }
             .into());
         }
-        match &result {
-            Ok(CommitResult::Applied { .. } | CommitResult::Duplicate) => {
-                runtime_metrics::record_workflow_task_completed(OutcomeLabel::Success);
-            }
-            Ok(CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. })
-            | Err(_) => {
-                runtime_metrics::record_workflow_task_completed(OutcomeLabel::Failure);
-            }
-        }
-        let commit = result?;
-        let workflow_task = match &commit {
-            CommitResult::Applied { new_state }
-                if inline_requested
-                    && new_state
-                        .pending_workflow_task
-                        .as_ref()
-                        .is_some_and(|pending| {
-                            pending.logical_seq != completed_seq
-                                && pending.started_event_id.is_some()
-                        }) =>
-            {
-                let mut started = self
-                    .started_workflow_task_from_state(new_state, true, inline_identity)
-                    .await?;
-                if let Some(version) = new_state.effective_deployment() {
-                    started.origin.deployment =
-                        tokeira_types::DeploymentId(version.deployment_name.clone());
-                    started.origin.build_id = tokeira_types::BuildId(version.build_id.clone());
-                }
-                Some(started)
-            }
-            _ => None,
-        };
-        let mut activity_tasks = Vec::new();
-        if let CommitResult::Applied { new_state } = &commit
-            && !eager_commands.is_empty()
-        {
-            let epoch = self.current_shard_epoch(new_state).await?;
-            for (command, request_id) in eager_commands {
-                if let WorkflowCommand::ScheduleActivity {
-                    activity_id,
-                    input,
-                    header,
-                    ..
-                } = command
-                    && let Some(receipt) = new_state.activity_start_receipts.get(&activity_id)
-                    && receipt.request_id == request_id
-                    && let Some(activity) = new_state.activities.get(&activity_id)
-                {
-                    let mut task =
-                        super::activity::activity_dispatch_task(run_key, new_state, activity);
-                    task.queue = receipt.selected_queue.clone();
-                    task.dispatch_revision = receipt.dispatch_revision;
-                    let scheduled = super::activity::ActivitySchedule {
-                        input,
-                        header,
-                        scheduled_time: activity.scheduled_at,
-                        // v1.31.0 normalizes command attributes before its eager
-                        // response reads them (command_attr_validator.go:112-131;
-                        // workflow_task_completed_handler.go:605-608 @ v1.31.0).
-                        schedule_to_close_timeout: activity.schedule_to_close_timeout,
-                        start_to_close_timeout: activity.start_to_close_timeout,
-                        heartbeat_timeout: activity.heartbeat_timeout,
-                    };
-                    let mut response = super::activity::activity_start_response(
-                        new_state, activity, &task, &scheduled, epoch, false,
-                    );
-                    // Eager dispatch sends the activity's own priority; ordinary
-                    // starts inherit workflow fields (workflow_task_completed_handler.go:614;
-                    // recordactivitytaskstarted/api.go:147 @ v1.31.0).
-                    response.priority = activity.priority.clone();
-                    activity_tasks.push(response);
-                }
-            }
-        }
-        Ok(WorkflowTaskCompletionOutcome {
-            commit,
-            workflow_task,
-            activity_tasks,
-        })
+        Ok((result?, eager_commands))
     }
 
     /// `RespondWorkflowTaskFailed`: route on the reported cause.
@@ -1781,7 +1872,11 @@ where
         };
         let started = Box::new(load_started_event_inputs(&*self.repo, run_key).await?);
         if matches!(close, Some(WorkflowCommand::ContinueAsNew { .. })) {
-            self.prepare_continue_as_new_versioning(
+            // Resolve queue membership and timeouts before the pure transition.
+            // The close event must suffice to start the successor after a crash
+            // without consulting a registry that may have changed in the meantime
+            // (service/history/workflow/mutable_state_impl.go:2641-2746 @ v1.32.0).
+            self.prepare_continue_as_new(
                 &state,
                 req.versioning_behavior,
                 req.deployment_version.clone(),
@@ -4963,6 +5058,37 @@ pub(crate) mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
+
+        // Feature: v132-lifecycle-fidelity, Property 30
+        // A command overrides the corresponding run default before either timeout is capped.
+        #[test]
+        fn continue_as_new_timeout_limits(
+            execution in prop::option::of(0i64..400),
+            current_run in prop::option::of(0i64..400),
+            current_task in prop_oneof![Just(0i64), 1i64..200],
+            requested_run in prop_oneof![Just(None), Just(Some(0i64)), (1i64..400).prop_map(Some)],
+            requested_task in prop_oneof![Just(0i64), 1i64..200],
+        ) {
+            let mut state = open_state("continue-timeouts".into(), None);
+            state.workflow_execution_timeout = execution.map(Duration::seconds);
+            state.workflow_run_timeout = current_run.map(Duration::seconds);
+            state.workflow_task_timeout = Duration::seconds(current_task);
+            let actual = resolve_continue_as_new_timeouts(
+                &state, requested_run.map(Duration::seconds), Duration::seconds(requested_task),
+            );
+            let run = match requested_run {
+                None | Some(0) => current_run.unwrap_or_default(),
+                Some(explicit) => explicit,
+            };
+            let expected_run = match execution {
+                Some(limit) if limit > 0 && (run == 0 || run > limit) => Some(limit),
+                _ if run > 0 => Some(run),
+                _ => None,
+            };
+            let task = [requested_task, current_task, 10].into_iter().find(|t| *t > 0).unwrap();
+            let expected_task = task.min(120).min(expected_run.unwrap_or(i64::MAX));
+            prop_assert_eq!(actual, (expected_run.map(Duration::seconds), Duration::seconds(expected_task)));
+        }
 
         // Feature: worker-deployments, Property 23: Continue-as-New versioning decision
         #[test]

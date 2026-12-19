@@ -56,9 +56,8 @@ to `v132-lifecycle-fidelity`.
 ### Sibling work this spec depends on or defers to
 
 - `.kiro/specs/projection-visibility/` builds the visibility index, its attribute
-  registry and the stored match semantics of each value type (Keyword equality,
-  KeywordList membership, Text token match, null handling). This spec changes how a
-  query is read, not how a stored value matches.
+  registry and the normalized tokens stored for each Text value. Requirement 13
+  defines public Text comparisons and KeywordList membership over that index.
 - `.kiro/specs/chasm-extension-visibility/` and
   `.kiro/specs/chasm-foundation/reference/DECISION-temporal-namespace-division.md`
   define the archetype scope each endpoint forces and the embedder component query.
@@ -142,9 +141,9 @@ works against Tokeira, and one that fails fails the same way.
 
 1. THE Workflow_Endpoints and Activity_Endpoints SHALL parse every Public_Query with one
    converter that follows the Unified_Converter.
-2. WHEN a Public_Query is refused, THE endpoint SHALL return a Query_Refusal whose text
+2. WHEN the Unified_Converter refuses a Public_Query, THE endpoint SHALL return a Query_Refusal whose text
    after `invalid query: ` is the Unified_Converter's text for that query, as given in
-   Requirements 2–8.
+   Requirements 2–8 and 13.
    - Example: `CountWorkflowExecutions(query = "GROUP BY WorkflowType")` →
      `INVALID_ARGUMENT`, `invalid query: operation is not supported: 'GROUP BY' clause
      is not supported for search attribute WorkflowType`.
@@ -154,10 +153,10 @@ works against Tokeira, and one that fails fails the same way.
 4. THE converter SHALL return a refusal, never abort the process, for any input string;
    an internal fault while converting SHALL surface as an error on that request only
    (`converter.go:189-194 @ v1.32.0`, `metrics.CapturePanic`).
-5. THE converter SHALL refuse a query with the first failure it meets in this order:
-   parse; `LIMIT`; the `WHERE` expression, left to right; the number of `GROUP BY`
-   fields; each `GROUP BY` field; each `ORDER BY` field; then the store's `ORDER BY`
-   refusal (`converter.go:238-323 @ v1.32.0`;
+5. THE converter SHALL report the first failure it encounters while checking
+   syntax, statement depth, `LIMIT`, the `WHERE` expression from left to right, the number of `GROUP BY`
+   fields, each `GROUP BY` field, each `ORDER BY` field, then the store's `ORDER BY`
+   refusal (`converter.go:238-323 @ v1.32.0`,
    `store/sql/visibility_store.go:935-975 @ v1.32.0`).
    - Example: `WorkflowType = 'a' AND Bogus = 1 GROUP BY TaskQueue` →
      `invalid query: invalid search attribute: Bogus`.
@@ -189,7 +188,7 @@ query builders and saved queries are portable.
    refuses them by type with the Requirement 4.2 text.
 4. WHEN the text is not a valid statement of that grammar, THE converter SHALL refuse it
    with `invalid query: malformed SQL query: ` followed by a description of the syntax
-   error (`converter.go:250-252 @ v1.32.0`).
+   error (`common/persistence/visibility/store/query/converter.go:245-249 @ v1.32.0`).
    - Example: `WorkflowType = ` → `invalid query: malformed SQL query: syntax error at
      position …`.
    - Example: a query nesting 200 parentheses → `invalid query: malformed SQL query: max
@@ -211,10 +210,29 @@ query builders and saved queries are portable.
    `<form>` as in Criterion 6 (`converter.go:485-492 @ v1.32.0`).
    - Example: `'a' = WorkflowId` → `invalid query: invalid expression: must be a column
      name but was *sqlparser.SQLVal`.
-8. WHEN `IS` is used with anything other than `NULL` or `NOT NULL`, THE converter SHALL
+8. WHEN a resolved column uses `IS TRUE`, `IS FALSE` or their negations, THE converter SHALL
    refuse it with `invalid query: invalid expression: 'IS' operator can only be used as
    'IS NULL' or 'IS NOT NULL'` (`converter.go:467-483 @ v1.32.0`).
    - Example: `CustomBoolField IS TRUE` → that refusal.
+9. WHEN a syntactically valid statement reaches depth 1,000 from its root
+   at depth zero, THE parser SHALL refuse it before conversion. For example,
+   `WorkflowId` followed by 995 `IS NULL` suffixes reaches the column check.
+   With 996 suffixes a visibility read returns `INVALID_ARGUMENT` with
+   `invalid query: malformed SQL query: max ast depth reached`. A batch
+   selector returns `invalid visibility query: max ast depth reached`.
+   The limit includes both arms of an outer `UNION`. For example, a sum of
+   998 literals in either arm's filter reaches depth 1,000. A trailing
+   `AND` without an operand gives the syntax error in either case
+   (sqlparser v0.1.0 `ast.go:44-67,112-129,458-467`, `go.mod:52 @ v1.32.0`,
+   `common/persistence/visibility/store/query/converter.go:238-254 @ v1.32.0`,
+   `common/persistence/visibility/store/query/errors.go:18-35 @ v1.32.0`,
+   `service/frontend/workflow_handler.go:5765-5771 @ v1.32.0`).
+10. WHEN a batch selector fails to parse, THE batch frontend SHALL return
+    `INVALID_ARGUMENT` with `invalid visibility query: ` followed directly by
+    the parser's error. For example, empty parentheses give
+    `invalid visibility query: syntax error at position 29`
+    (`service/frontend/workflow_handler.go:5765-5771` and
+    `common/sqlquery/query.go:14 @ v1.32.0`).
 
 ### Requirement 3: Field resolution
 
@@ -249,7 +267,10 @@ attribute as in Temporal, so that aliases and prefixes behave the same.
 4. THE converter SHALL resolve the predefined attributes users may not set, such as
    `TemporalWorkerDeployment`, as ordinary query fields; a query may read what a
    request may not write.
-5. THE converter SHALL treat field names case-sensitively.
+5. THE converter SHALL resolve field names case-sensitively after the scanner
+   lowercases unquoted keywords and `dual` (sqlparser v0.1.0
+   `token.go:608-624` and `sql.y:2956-2964,3101-3199`).
+   For example, `Share = 'x'` looks up `share` and `` `Share` = 'x' `` looks up `Share`.
 
 ### Requirement 4: Operators by type
 
@@ -292,8 +313,7 @@ that a filter that is refused in Temporal is refused here too.
    THE converter SHALL refuse the query with `invalid query: invalid expression:
    unexpected value type (expected tuple of strings, got <value>)`
    (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:66-74 @ v1.32.0`).
-6. THE converter SHALL keep each operator's stored match meaning as
-   `projection-visibility` defines it, and SHALL evaluate every expression with SQL's
+6. THE converter SHALL evaluate every expression with SQL's
    three-valued logic, as `1.32.0`'s SQL store does: a comparison on a field the run
    has no value for is unknown, `NOT` of unknown is unknown, `AND` and `OR` combine
    unknown as SQL does, and a run is returned only when the whole expression is true.
@@ -573,3 +593,360 @@ done.
    re-run once after this spec lands and their outcomes reported to their owning specs.
 3. WHEN this spec lands, `docs/conformance/v1.32.0/tokeira-configuration.md` SHALL record the
    switch's flip to `true` with its `1.32.0` citation (umbrella Requirement 12.6).
+
+### Requirement 13: SQL expressions, scalar comparisons and indexed terms
+
+**User Story:** As a visibility client, I want the same answer for a saved query
+in development and in production, including the error that tells me how to fix it.
+
+#### Acceptance Criteria
+
+1. WHEN a query is syntactically incomplete, THE parser SHALL report the position
+   in the prefixed statement and include the token only when the scanner supplies
+   one (`common/persistence/visibility/store/query/converter.go:238-254 @ v1.32.0`,
+   `github.com/temporalio/sqlparser` v0.1.0 `token.go:434-441`).
+   - `WorkflowId = 'a' HAVING` returns `INVALID_ARGUMENT` with
+     `invalid query: malformed SQL query: syntax error at position 51`.
+   - `WorkflowId IN (SELECT FROM runs)` reports `syntax error at position 54 near 'from'`.
+2. WHEN a trailing `HAVING` parses, THE converter SHALL ignore it, including all
+   fields it mentions (`converter.go:257-324 @ v1.32.0`).
+   - `GROUP BY ExecutionStatus HAVING count(*) > 1` counts every status, including
+     a status with only one run.
+3. WHEN `LIKE` or `NOT LIKE` has a valid `ESCAPE` expression, THE converter SHALL
+   check the comparison as it checks one without `ESCAPE` (`sql.y:1975-1983,2067-2074`
+   in sqlparser v0.1.0 and `converter.go:401-435 @ v1.32.0`).
+   - `WorkflowId LIKE 'a%' ESCAPE '!'` returns the unsupported Keyword operator
+     message for `LIKE`.
+4. WHEN arithmetic, a subquery, a unary operator, a function, `CASE`,
+   `COLLATE` or `INTERVAL` parses,
+   THE converter SHALL use the SQL node and its position to select the refusal
+   (`sql.y:1961-2009,2076-2094,2106-2448` in sqlparser v0.1.0 and
+   `converter.go:326-354,485-493,518-598 @ v1.32.0`).
+   - `HistoryLength + 1 = 3` reports `must be a column name but was *sqlparser.BinaryExpr`.
+     `HistoryLength = 1 + 2` reports `unexpected value type *sqlparser.BinaryExpr`.
+   - `WorkflowId IN (SELECT 'x')` reports `unexpected value type *sqlparser.Subquery`.
+     `WorkflowId = !true` reports `unary operator "!"` and
+     `WorkflowId = CURRENT_TIMESTAMP` reports `nested func`.
+   - `WorkflowId = CASE WHEN 1 THEN 2 END` reports `unexpected value type *sqlparser.CaseExpr`.
+     `'a' COLLATE utf8mb4_bin` and `INTERVAL 1 DAY` in the same position
+     identify `*sqlparser.CollateExpr` and `*sqlparser.IntervalExpr`.
+   - A parenthesised value followed by `COLLATE` also forms a
+     `*sqlparser.CollateExpr`. As the whole condition it gives
+     `operation is not supported: expression of type *sqlparser.CollateExpr`
+     (sqlparser v0.1.0 `sql.y:2183-2186`,
+     `common/persistence/visibility/store/query/converter.go:333-354 @ v1.32.0`).
+   - `COUNT(t.*)` as a value reports `nested func`. The value `x->'$.a'`
+     or `x->>'$.a'` reports `*sqlparser.BinaryExpr`. Extraction takes a column
+     on the left and a literal on the right. `WorkflowId = x->y` fails near
+     `'y'` (sqlparser v0.1.0 `sql.y:2175-2182,2591-2623`).
+   - `WorkflowId = CAST('x' AS CHAR CHARACTER SET utf8)` reports
+     `*sqlparser.ConvertExpr`. A `CHAR` length can precede the character set.
+     `WorkflowId = CAST('x' AS VARCHAR)` fails parsing at position 60 near `'varchar'`
+     (sqlparser v0.1.0 `sql.y:982-993,2478-2532` and `token.go:375`).
+   - A subquery in a value position reports `*sqlparser.Subquery`. It can
+     contain a derived table with an alias, parenthesised table references,
+     `USE INDEX`, `IGNORE INDEX` or `FORCE INDEX` with a nonempty column list,
+     or `UNION` with either arm in parentheses. For example,
+     `WorkflowId IN ((SELECT 1) UNION (SELECT 2))` reports that type.
+     `SELECT` accepts `SQL_CACHE` or `SQL_NO_CACHE`, then optional `DISTINCT`
+     and `STRAIGHT_JOIN`. `WorkflowId IN (SELECT ALL 1)` fails near `'all'`
+     (sqlparser v0.1.0 `sql.y:333-382,1568-1611,1693-1715,1877-1892,2076-2094`).
+   - `JOIN`, `INNER JOIN` and `CROSS JOIN` allow an optional `ON` or `USING`.
+     `LEFT JOIN` and `RIGHT JOIN` require one of the two. `STRAIGHT_JOIN`
+     allows an optional `ON`. `NATURAL JOIN`, `NATURAL LEFT JOIN` and
+     `NATURAL RIGHT JOIN` take no condition. `OUTER` is optional after
+     `LEFT` or `RIGHT`. For example, `WorkflowId IN (SELECT 1 FROM t NATURAL JOIN u)`
+     reports `*sqlparser.Subquery` and adding `ON 1` fails near `'on'`
+     (sqlparser v0.1.0 `sql.y:1744-1778,1805-1855`).
+5. WHEN a value is a bind variable, a hex or bit literal or a number with an
+   incomplete exponent, THE converter SHALL read the scanner's value with
+   `ParseValue` and print the SQL spelling on failure
+   (`token.go:463-485,507-511,627-650,681-749` and `ast.go:2349-2362` in
+   sqlparser v0.1.0, `converter.go:606-638` and `common/sqlquery/query.go:51-71 @ v1.32.0`).
+   - `WorkflowId = ?` reports `unable to parse value ":v1"`. A named bind
+     keeps its colon. `WorkflowId IN ::ids` reports `unexpected value type sqlparser.ListArg`.
+   - `HistoryLength = x'10'` compares with ten and `HistoryLength = b'11'` with
+     eleven. `HistoryLength = 1E+` reports `unable to parse value "1E+"`.
+6. WHEN a tuple occupies a scalar position, THE converter SHALL validate its
+   members and the remaining clauses in conversion order before reporting a SQL
+   execution failure (`converter.go:401-465,533-543` and
+   `common/persistence/visibility/store/sql/query_converter.go:143-200,228-249,284-293 @ v1.32.0`).
+   - `HistoryLength = (1,2) AND Bad = 1` reports `invalid search attribute: Bad`.
+     `CustomTextField = ('x','y')` reports
+     `unexpected value type (expected string, got ('x', 'y'))`
+     (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:92-104 @ v1.32.0`).
+7. WHEN a scalar comparison reaches execution with a record operand, THE public
+   endpoint SHALL return `UNAVAILABLE` with the operation prefix below followed by
+   `: ERROR: operator does not exist: <column type> <operator> record (SQLSTATE 42883)`
+   (`common/persistence/visibility/store/sql/visibility_store.go:97-102,291-299,420-422,644-650,704-707 @ v1.32.0`,
+   `pgconn/errors.go:53-55` in pgx v5.10.0).
+   - Counting `WorkflowId = ('x','y')` returns
+     `CountWorkflowExecutions operation failed.: ERROR: operator does not exist: character varying = record (SQLSTATE 42883)`.
+   - `HistoryLength BETWEEN (1,2) AND 3` names `bigint >= record`.
+     `ExecutionStatus != ('Running','Completed')` on workflows names `integer <> record`.
+
+   | Request | Operation prefix |
+   |---|---|
+   | Workflow or activity list | `ListWorkflowExecutions operation failed.` |
+   | Workflow count | `CountWorkflowExecutions operation failed.` |
+   | Activity count | `CountChasmExecutions operation failed. Query failed` |
+   | Count with grouping | `CountExecutions operation failed.` |
+
+8. WHEN a run has a Text value, THE stores SHALL match `=` if any phrase occurs as
+   consecutive folded words and `!=` if none occurs. Neither selects a missing value.
+   - A run with `hello` matches `Notes = 'hello world'`. Only consecutive `hello` and
+     `world` in that order match `Notes = 'hello-world'`. A space separates alternatives.
+   - A nonblank literal with no words matches no value. For example, `Notes != '!!!'`
+     selects every run with Notes, including an empty string. A double quote separates
+     words, so `Notes = 'hello"world'` also searches for a phrase.
+   - WHEN a Text literal contains a raw NUL or the escape `\0`, THE stores SHALL
+     treat it as a word separator within the phrase. For example, `Notes != 'a\0b'`
+     selects `a x b` and excludes `a b`.
+   - THE converter SHALL answer nonblank Text literals without interpreting
+     full-text operators. The [design](design.md#sql-store-decisions) explains the SQL store choices.
+9. WHEN a run has a KeywordList value, THE stores SHALL test whole element
+   membership for `=`, any overlap for `IN` and their complements for `!=` and
+   `NOT IN` (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-81,212-246 @ v1.32.0`).
+   - A list containing only `red fox` matches `Tags IN ('red fox','blue')`.
+     `Tags = 'fox'` does not match it. Missing values follow Requirement 4.6.
+   - A tuple is a JSON object inside the array tested for containment.
+     `Tags = ('x','y')` selects nothing. `Tags != ('x','y')` selects every
+     run with Tags. `Tags IN ('red',('x','y'))` matches only lists containing `red`.
+10. WHEN listing executions, THE query service SHALL convert the query, check
+    the page token and then execute the query, in that order
+    (`common/persistence/visibility/store/sql/visibility_store.go:383-423 @ v1.32.0`).
+    - With token `garbage`, `WorkflowId = ('x','y')` reports the page token error.
+      Adding `AND Bad = 1` reports `invalid search attribute: Bad`.
+11. WHEN a component query reaches a SQL execution failure, THE component
+    handle SHALL return `ComponentQueryError::Store` with a `VisibilityQueryFailed`
+    source. For example, counting `WorkflowId = ('x','y')` reports SQLSTATE 42883.
+12. WHEN a Text comparison or an `IN` predicate has many terms, THE DSQL
+    compiler SHALL bind candidates by type so the number of parameters is
+    independent of the number of terms. For example, a literal with 70,000
+    distinct words uses one text array and matches any of those words.
+13. WHEN a query stays within the parser's nesting bound, THE visibility
+    and batch parsers SHALL handle it on a 1 MiB debug thread stack.
+    For example, 199 nested `(SELECT 1 FROM t WHERE …)` expressions parse,
+    and a 200th opening parenthesis gives the nesting error.
+    Type lengths, decimal precision and scale, and `USING` column lists
+    consume no levels. Index hints and parenthesised table references each
+    consume one (sqlparser v0.1.0 `sql.y:864-903,1693-1705,1762-1766,1877-1892,3201-3214`).
+    With 198 pairs of parentheses around `CAST(1 AS CHAR(10))`, a comparison
+    to `WorkflowId` reports `*sqlparser.ParenExpr`.
+14. WHEN a query or subquery ends with `FOR UPDATE` or `LOCK IN SHARE MODE`,
+    THE converter SHALL ignore the lock clause after checking its syntax
+    (sqlparser v0.1.0 `sql.y:333-345,2717-2728` and
+    `common/persistence/visibility/store/query/converter.go:257-324 @ v1.32.0`).
+    For example, `WorkflowId = 'a' FOR UPDATE` selects the same executions
+    as `WorkflowId = 'a'`. `WorkflowId IN (SELECT 1 LOCK IN SHARE MODE)`
+    reports `*sqlparser.Subquery`.
+15. WHEN the operand of a sign is a string literal or any node other than
+    `*sqlparser.SQLVal`,
+    THE converter SHALL quote the signed expression as `sqlparser.String`
+    formats it (`common/persistence/visibility/store/query/converter.go:544-559 @ v1.32.0`
+    and sqlparser v0.1.0 `sql.y:143-145,2211-2248`, `ast.go:2593-2600`).
+    For example, `WorkflowId = - f(1)` reports `unary operator not supported in "-f(1)"`.
+    `COLLATE` binds before a sign, so `WorkflowId = - 'a' COLLATE x`
+    reports `unary operator not supported in "-'a' collate x"`.
+16. WHEN an outer `UNION` passes syntax and depth checks, THE visibility
+    converter SHALL return `INVALID_ARGUMENT` at the first `UNION`. For example,
+    `WorkflowId = 'a' UNION SELECT 1` fails at position 50 near `'union'`.
+    The design explains this deliberate difference from v1.32.0. The same
+    statement passes the batch frontend's syntax check
+    (`service/frontend/workflow_handler.go:5765-5771 @ v1.32.0`).
+17. WHEN a parenthesised expression starts with a subquery, THE parser
+    SHALL require a complete SELECT or UNION as the left arm of a UNION
+    (sqlparser v0.1.0 `sql.y:333-349,364-383`). For example,
+    `WorkflowId IN (((SELECT 1)) UNION (SELECT 2))` fails at position 61
+    near `'union'`. The expression `((SELECT 1) UNION SELECT 2) UNION SELECT 3`
+    is a valid subquery.
+18. WHEN SQL contains any of these forms, THE parser SHALL accept them in
+    the following positions before conversion (sqlparser v0.1.0
+    `sql.y:346-349,1707-1715,1936-1949,2298-2310,2577-2590,2625-2643`
+    and `token.go:478-481,608-624,887-893`).
+    - A table name can take `PARTITION (p,q)` before its alias.
+    - A keyword after a qualifier and dot can name a column or function.
+      For example, `WorkflowId IN (SELECT t.select FROM t PARTITION (p))`
+      reports `unexpected value type *sqlparser.Subquery`.
+    - `DEFAULT` and `DEFAULT(name)` are expressions. A comparison can take
+      `(DEFAULT)` on the right. A bare `DEFAULT` there is a syntax error.
+    - `SELECT NEXT` takes `VALUE` or a number or bind argument followed by
+      `VALUES`, then `FOR` or `FROM` and a table name. `NEXT VALUE` means one.
+    - A system variable starting with `@@` is one identifier, including
+      embedded dots, single quotes, double quotes and backquotes.
+19. WHEN workflow List, Scan, archived List, Count or activity List or Count
+    encounters an unclassified error executing the SQL, THE endpoint SHALL
+    return `UNAVAILABLE` with the operation prefix in 13.7. For example,
+    Scan uses `ListWorkflowExecutions operation failed.` and a grouped
+    count uses `CountExecutions operation failed.` even on the status rollup.
+    Typed errors keep their status. A persistence limit returns
+    `RESOURCE_EXHAUSTED` with cause `PERSISTENCE_LIMIT` and scope `SYSTEM`.
+    Query and cursor refusals keep `INVALID_ARGUMENT`. WHEN a search attribute
+    lookup fails, THE edge SHALL preserve typed errors and return `UNAVAILABLE`
+    for unclassified registry failures without the list or count prefix.
+    For example, a provider failure reading `Custom = 1` returns
+    `UNAVAILABLE` with `registry offline`. The same lookup at capacity returns
+    `RESOURCE_EXHAUSTED`, including on a batch operation's internal list
+    (`common/persistence/sql/cluster_metadata.go:62-70 @ v1.32.0`,
+    `common/persistence/sql/common.go:128-137 @ v1.32.0`,
+    `common/searchattribute/manager.go:123-144 @ v1.32.0`,
+    `common/persistence/visibility/store/sql/visibility_store.go:97-102,259-262,291-299,373-380,395-423,610-613,632-651,704-707 @ v1.32.0`,
+    `common/persistence/visibility/visibility_manager_rate_limited.go:110-147 @ v1.32.0`,
+    `common/persistence/persistence_rate_limited_clients.go:24-28 @ v1.32.0`).
+20. WHEN a Keyword or KeywordList literal contains a raw NUL or the
+    escape `\0`, THE query service SHALL answer as on a store that orders
+    UTF-8 bytes and holds no value containing NUL. For example, `Owner > 'a\0'`
+    includes `ab` and excludes `a`. THE service SHALL compare ordered
+    bounds in byte order, discard impossible members of an `IN` list
+    and preserve unknown results for missing attributes under negation.
+    For example, `Tags IN ('a','b\0')` matches a list containing `a`.
+    Its negation excludes a run without Tags. Batch selectors follow
+    the same rule. See [SQL store decisions](design.md#sql-store-decisions).
+21. WHEN a predicate takes one or more `IS` suffixes, THE parser SHALL
+    attach each suffix to the preceding expression before applying `NOT`,
+    `AND` or `OR`. THE converter SHALL check the immediate operand for a
+    column before checking the suffix. For example, `WorkflowId IS NULL IS NULL`
+    reports `must be a column name but was *sqlparser.IsExpr` and
+    `WorkflowId = 'a' IS TRUE` names `*sqlparser.ComparisonExpr`
+    (sqlparser v0.1.0 `sql.y:132-136,1903-1937,1961-2036` and
+    `common/persistence/visibility/store/query/converter.go:467-493 @ v1.32.0`).
+22. WHEN a visibility image fails to apply, THE projector SHALL retain
+    its [retry history](../projection-passes/bugfix.md) while space permits.
+    For example, a newer transition of the same run can apply while the
+    failed image waits. WHEN a new run fails at capacity, THE projector SHALL
+    slow the partition and keep all live histories.
+    At the 70th unexpected failure the projector logs
+    the run, transition and last error and counts the event once per retained
+    retry history. The image stays in the log for recovery.
+23. WHEN a caller supplies U+0000 in a name, identifier or other value that
+    would reach a DSQL text column, THE edge SHALL refuse the request with
+    `INVALID_ARGUMENT` before committing it. Earlier validation and
+    lookup errors take precedence. On a workflow task completion that
+    includes the run load, the task match and the command order, so a
+    stale retry with a NUL binary checksum gives `Workflow task not found.`. A request for a namespace containing
+    NUL gives `NamespaceNotFound` after authorization. Only registration
+    stores the name, so it checks for NUL after the global flag and
+    retention period. For example, an ID containing
+    NUL gives `WorkflowId must not contain the NUL character (U+0000).`
+    This includes a decoded Keyword, Text or KeywordList member, including
+    in a scheduled action. A Keyword named Owner gives
+    `invalid value for search attribute Owner of type Keyword: value must not contain the NUL character (U+0000).`
+24. WHEN a workflow command supplies such a value, THE server SHALL fail the
+    workflow task with the cause for that command's invalid attributes.
+    For example, an invalid timer ID gives `BAD_START_TIMER_ATTRIBUTES`.
+    An invalid search attribute on an upsert, child start or continue-as-new
+    gives `BAD_SEARCH_ATTRIBUTES`. A missing child workflow type takes
+    precedence and gives `BAD_START_CHILD_EXECUTION_ATTRIBUTES`. An
+    activity, child, continue-as-new, upsert, timer start, or cancel or
+    signal of another run is checked for NUL, search values included, only
+    after every other check on it, including the pending limit, the size
+    limits and a duplicate timer. A timer cancel naming an ID with NUL gets
+    the missing-timer answer. A duplicate activity ID answers
+    after the activity's input size and pending limit. Once the task matches, a
+    close command that is not last gives `InvalidArgument` with
+    `invalid command sequence` before any command is checked or any target
+    is looked up, and leaves history unchanged. Each command is read by its
+    declared type: `COMMAND_TYPE_UNSPECIFIED` gives
+    `unknown command type: COMMAND_TYPE_UNSPECIFIED`, and a type without its
+    own attributes fails the task with that type's cause and
+    `<Type>CommandAttributes is not set on <Type>Command.`. A target
+    namespace is looked up when the task reaches that command, and a
+    deleted namespace is recorded as v1.32.0 records it. A target run ID
+    that google/uuid does not accept fails the task with that command's
+    cause and `Invalid RunId set on <Type>Command.`, and a signal with no
+    name then fails it with
+    `SignalName is not set on SignalExternalWorkflowExecutionCommand.`. A
+    run ID on any call that names a run is accepted in each form
+    google/uuid's `Validate` accepts and read in the standard form. Any
+    other value gives `InvalidArgument`, with `Invalid RunId.` where the
+    frontend checks it, `DescribeMutableState` included, and with
+    `RunId is not valid UUID.` where history checks it as it loads the run.
+    A batch refuses such an execution in its list with `InvalidArgument`.
+    A standalone activity call also admits the forms google/uuid's `Parse`
+    accepts, and history then refuses those `Validate` does not. An
+    update's first execution run ID is compared as sent, so any text but
+    the standard form of that ID gives `NotFound`. A heartbeat reply past
+    its limit is timed out unless the sticky queue or identity it would
+    store contains NUL. If an earlier command
+    fails, the task fails with that command's cause. Otherwise a target
+    that does not exist, including a name containing NUL, gives
+    `NamespaceNotFound` on the RPC and leaves the task and history
+    unchanged. For example, an activity with no ID
+    followed by a child in a missing namespace gives
+    `BAD_SCHEDULE_ACTIVITY_ATTRIBUTES`; in the opposite order the call
+    gives `NamespaceNotFound`. A child start checks the search attribute
+    key count before priority and priority before its queue. An activity
+    sent with no task queue gives `BAD_SCHEDULE_ACTIVITY_ATTRIBUTES` with
+    `taskQueue is not set` before its other checks. A completion whose run
+    no longer exists gives `NotFound` naming the workflow and run IDs, and
+    one whose run has closed gives `Workflow task not found.`.
+25. THE server SHALL preserve opaque bytes and replay accepted history
+    unchanged. For example, a zero byte in workflow input survives a start
+    and a Keyword with U+0000 in a recorded start survives replay.
+26. WHEN a workflow command reuses a timer or activity ID, names an empty
+    timer ID, or cancels an activity or Nexus operation that the run cannot
+    cancel, THE server SHALL fail the workflow task with v1.32.0's cause
+    and text, and the completion call SHALL answer `InvalidArgument` with
+    them. For example, a second timer `t` gives `START_TIMER_DUPLICATE_ID`
+    with `invalid history builder state for action: add-timer-started-event,
+    TimerID: t`, a second activity `a` gives
+    `SCHEDULE_ACTIVITY_DUPLICATE_ID`, a cancel of no pending activity gives
+    `BAD_REQUEST_CANCEL_ACTIVITY_ATTRIBUTES` with
+    `invalid history builder state for action:
+    add-activitytask-cancel-requested-event, ScheduledEventID: 7`, and a
+    cancel of no pending Nexus operation gives
+    `BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES`. A cancel of an activity
+    or operation whose finish is buffered records the cancel request and
+    nothing else. A child start whose workflow ID a pending child holds
+    does not fail the task: its initiated event is recorded, and after the
+    completion's other events its start fails with
+    `WORKFLOW_ALREADY_EXISTS` and a workflow task is scheduled unless one
+    is pending. A completion that closes the run records no failure, and
+    the pending child keeps its place.
+27. WHEN a terminate, cancel, pause or unpause names a run ID, THE server
+    SHALL act on that run, closed or not, and on the current run when the
+    ID is empty. WHEN a terminate or cancel carries a first execution run
+    ID, THE server SHALL act on the current run whatever the run ID says,
+    and SHALL answer `NotFound` with `workflow execution not found` when
+    the current run's chain did not start with the run that ID names,
+    compared as sent. A terminate, pause or unpause of a closed run gives
+    `NotFound` with `workflow execution already completed`, before that
+    comparison. A cancel of a closed run succeeds and changes nothing, and
+    a cancel of an open run is compared before an earlier cancel request
+    makes it change nothing. A run ID that names no run gives `NotFound`
+    with `workflow execution not found for workflow ID "<id>" and run ID
+    "<id>"`. For example, a terminate that names an older, closed run gives
+    `workflow execution already completed` and leaves the current run
+    running.
+28. IF a call takes a lease by workflow ID and finds the selected run
+    closed, THEN THE server SHALL confirm it is still current before
+    answering or changing it. IF the workflow has a different current run
+    or has reserved a successor, THEN THE server SHALL repeat the lookup
+    and operation for up to eight attempts in all, without waiting past
+    the call's deadline. IF the same closed run is current and has no
+    reservation, THEN THE server SHALL keep its answer. IF the run keeps
+    changing or the reservation outlasts the retries, THEN THE server
+    SHALL return `Unavailable` with `unable to locate current workflow execution`.
+    For example, if a workflow continues as new twice while a cancel
+    acquires it, the third attempt cancels the third run. A cancel naming
+    the first run alone succeeds without changing any run.
+29. WHEN a query, either direction of history, or an activity task
+    heartbeat, completion, failure or cancellation by ID has an empty
+    run ID, THE server SHALL pin the first run it resolves without a
+    pending successor reservation. IF publication is pending, THEN THE
+    server SHALL retry only the lookup within the same eight attempts and
+    return `Unavailable` on exhaustion. For example, a completion by
+    activity ID waits for the successor and completes its activity.
+30. IF the running workflow selected for signal-with-start or
+    update-with-start finishes before accepting the command and is still
+    current, THEN THE server SHALL resolve the start again under its reuse
+    policy. For example, allowing duplicates starts a new run with the
+    signal or update, and the finished run has neither.
+31. IF a call targets an explicit run ID that names a reserved
+    successor, THEN THE server SHALL retry the same ID within the same
+    eight attempts and return `Unavailable` on exhaustion. This applies
+    to every call that selects a specific run, including query, history,
+    describe, signal, terminate, the admin mutable-state read, update
+    polling and activity task calls by ID. For example, history follows
+    the ID in a continue-as-new event even if that run closes before the
+    next attempt. An unrelated missing ID gives `NotFound`.

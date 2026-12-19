@@ -205,6 +205,7 @@ async fn resume_replacement() {
                 .apply(
                     LoadedRun::Existing(before),
                     Command::Terminate(tokeira_kernel::TerminateRequest {
+                        first_execution_run_id: None,
                         reason: "TerminateIfRunning WorkflowIdReusePolicy".into(),
                         identity: "history-service".into(),
                         details: None,

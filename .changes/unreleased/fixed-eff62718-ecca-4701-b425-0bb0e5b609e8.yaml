@@ -1,0 +1,5 @@
+kind: fixed
+body: Text searches match Unicode words and consecutive phrases in List and Count. A space separates alternatives and punctuation can join words into a phrase.
+time: 2026-12-16T15:57:38+00:00
+custom:
+    Slice: eff62718-ecca-4701-b425-0bb0e5b609e8

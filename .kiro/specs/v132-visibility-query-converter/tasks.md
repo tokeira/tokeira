@@ -272,3 +272,194 @@ has a required property-based test task. Corpus checkpoints run the named suites
       record the registry exclusions. [Schedules](../v132-lifecycle-fidelity/tasks.md)
       record one pass each for the counts and next-action filters.
     - _Requirements: 11.1–11.3, 12.1, 12.2_
+
+- [x] 3. Match SQL parsing, execution errors and indexed comparisons
+  - [x] 3.1 Distinguish syntax failures from conversion failures.
+    - DONE. `unsupported_sql_preserves_the_node_and_its_position` checks the
+      SQL node, clause handling and error position. `sql_literals_keep_the_parser_value_and_error_spelling`
+      checks bind variables, numeric literals and malformed input.
+      `unsupported_expressions_share_the_nesting_limit` checks both sides of the bound.
+    - _Requirements: 13.1–13.5_
+  - [x] 3.2 Report scalar tuple errors after conversion.
+    - DONE. `scalar_tuple_does_not_mask_conversion_failures` checks precedence.
+      Workflow and activity tests check operation names. The edge test
+      `visibility_sql_execution_failure_reaches_the_wire_unchanged` checks the
+      status and message.
+    - _Requirements: 13.6–13.7_
+  - [x] 3.3 Check Text and KeywordList matching in both stores.
+    - DONE. `text_comparison_matches_any_phrase_and_negates_the_entire_match`
+      checks both SQL polarities. `text_literal_probes_match_in_memory_and_in_framed_patterns`
+      covers NUL in a stored value and a query, other control characters,
+      quotes and wordless literals. The live List and
+      Count cases include a late match in 70,000 alternatives.
+    - DONE. `text_treats_raw_and_escaped_nul_as_word_separators` checks both
+      operators, a wordless literal and a literal backslash. List and Count
+      check both stores with raw and escaped NUL.
+    - _Requirements: 4.6, 13.8–13.9_
+  - [x] 3.4 Property test for Text comparisons.
+    - DONE. `prop_text_matches_any_query_term` checks consecutive phrases,
+      duplicate words, whole-match negation and absence.
+    - _Requirements: 4.6, 13.8_
+
+  - [x] 3.5 Keep SQL parsing and conversion within the worker stack.
+    - DONE. `deepest_expressions_fit_a_small_debug_stack` and
+      `deeply_nested_visibility_queries_convert_on_a_small_stack` exercise
+      the nesting bound. `case_bodies_preserve_syntax_and_enclosing_nesting`
+      checks nested CASE syntax. The converter tests cover qualified stars,
+      COLLATE, INTERVAL, CAST and subqueries with joins, derived tables,
+      UNION and FOR UPDATE.
+    - _Requirements: 13.1, 13.4, 13.13_
+  - [x] 3.6 Match PostgreSQL record comparisons and error ordering.
+    - DONE. `postgres_tuple_errors_name_the_physical_column_and_operator`
+      checks pgx messages. `keyword_list_records_cannot_match_strings_and_preserve_unknown`
+      checks containment. `lists_convert_before_decoding_then_execute` and
+      `component_queries_separate_conversion_cursor_and_sql_failures`
+      cover token precedence and the embedder's store error.
+    - _Requirements: 13.6–13.7, 13.9–13.11_
+  - [x] 3.7 Keep membership parameter counts independent of list length.
+    - DONE. `large_memberships_bind_the_candidates_that_match_in_memory`
+      checks 70,000 terms against memory and SQLx encoding.
+      `mixed_numeric_membership_preserves_exact_integers` checks mixed types.
+    - _Requirements: 13.8–13.9, 13.12_
+  - [x] 3.8 Match lock clauses, subquery forms, nesting and signed SQL diagnostics.
+    - DONE. `locks_are_ignored_only_in_the_final_clause` covers both lock forms
+      and the top-level UNION decision. `subquery_grammar_selects_the_converter_error`
+      checks joins, hints, union arms, casts and extraction.
+      `rejected_signs_quote_the_complete_sql_operand` checks both signs.
+      `type_lengths_and_join_columns_do_not_consume_nesting` and the 1 MiB
+      parser and conversion tests cover the nesting boundary.
+    - _Requirements: 13.1, 13.4, 13.13–13.16_
+  - [x] 3.9 Recognize subquery and identifier forms and quote rejected operands.
+    - DONE. `subquery_grammar_selects_the_converter_error` covers UNION arms.
+      `only_unquoted_keyword_names_and_dual_fold_case` checks each spelling.
+      `rejected_signs_quote_the_complete_sql_operand` covers character sets,
+      qualified functions, system variables, DEFAULT and SELECT NEXT.
+      The parser shares one expression frame across both Boolean operators.
+    - _Requirements: 3.5, 13.13, 13.15, 13.17–13.18_
+  - [x] 3.10 Preserve SQL error status on workflow and activity visibility reads.
+    - DONE. `keyword_nul_is_valid_for_lists_and_counts`
+      checks both attribute types. `lists_convert_before_decoding_then_execute`
+      checks precedence. The `visibility_reads_` tests exercise List, Count,
+      Scan and archived List through gRPC. A failing store covers both
+      activity reads, both grouped count paths, persistence limits and
+      typed and unclassified registry failures. The batch list test checks
+      capacity through the registry wrapper.
+    - _Requirements: 13.7, 13.10, 13.19–13.20_
+  - [x] 3.11 Check each IS operand and the complete signed expression.
+    - DONE. `is_checks_the_immediate_operand_before_the_suffix` covers the
+      node types. The sign tests include a comparison and repeated IS on
+      DEFAULT. The runtime compares Go printability for every scalar.
+    - _Requirements: 2.7–2.8, 13.15, 13.21_
+  - [x] 3.12 Isolate failed applies from the rest of a partition.
+    - DONE. [Projection passes](../projection-passes/tasks.md) covers timing,
+      the failure threshold, a later correction, overflow and manual passes.
+    - _Requirements: 13.22_
+  - [x] 3.13 Check the original SQL statement depth after syntax validation.
+    - DONE. Boundary tests cover both parser entry points, precedence,
+      nested statements and deferred CASE bodies. `prop_refusal_precedence`
+      combines depth failures with malformed syntax and conversion errors.
+      Both stack tests exercise the parser on 1 MiB threads.
+    - _Requirements: 1.5, 2.9, 13.13_
+  - [x] 3.14 Check outer UNION arms and parenthesised COLLATE operands and
+    preserve the batch parser's error text.
+    - DONE. Tests cover both arms at the depth boundary, syntax precedence,
+      the converter's COLLATE diagnostics and exact batch validation errors.
+    - _Requirements: 2.4, 2.9–2.10, 13.4, 13.16_
+
+  - [x] 3.15 Refuse NUL in incoming DSQL text and preserve query semantics.
+    - DONE. The edge checks direct calls and nested starts, and each command
+      is checked after the last check v1.32.0 makes on it. The history codec
+      and replay test preserve accepted strings. Query tests cover absence,
+      negation, mixed lists, batch selectors and DSQL parameters. Ordered
+      comparisons and both range bounds preserve byte order. Tests check
+      each SQL operator with its bound value, authorization before lookup,
+      request checks before target lookup, the task match before the command
+      order and a completion's own NUL text, the command order before any
+      target, the declared command type, an earlier command's failure before
+      a missing target, a recorded deleted target, target run IDs and signal
+      names, run IDs in each form `Validate` takes with the frontend's or
+      history's refusal, on standalone activity, operator, update poll,
+      batch and `DescribeMutableState` calls, a first execution run ID
+      compared as sent, a missing or
+      closed run, an expired heartbeat, a query held under either token
+      encoding, schedule aliases before stored text, command priorities, NUL
+      after each command's last check, a NUL target or timer behind its
+      limit or duplicate check, from the wire command through the kernel,
+      size and limit checks before a NUL search value or a duplicate ID,
+      queue text in errors, activity queues, one count per answer, one
+      completion outcome per call, a forward with no answer, task failure
+      and delivery of the replacement. An ignored live test checks the DSQL
+      text restriction.
+    - _Requirements: 13.20, 13.23–13.25_
+
+  - [x] 3.16 Fail the workflow task for commands the run's state refuses.
+    - DONE. A reused timer or activity ID, an empty timer ID, an activity
+      cancel with no scheduled event ID or no pending activity, and a Nexus
+      cancel of no pending operation or a second cancel fail the task with
+      v1.32.0's cause and text, and the completion call answers
+      `InvalidArgument`. A cancel of an operation whose finish is buffered
+      records the request only. Kernel tests check each cause and text,
+      the duplicate activity after its pending limit, and both Nexus
+      cases. An edge test sends each command over the wire and checks the
+      call's answer and the recorded failure.
+    - _Requirements: 13.24, 13.26_
+
+  - [x] 3.17 Act on the run a terminate, cancel, pause or unpause names.
+    - DONE. The edge picks the named run, closed or not, or the current run
+      when the ID is empty or a first execution run ID is sent, and passes
+      that ID as sent. The kernel compares it after the closed-run check
+      and, for a cancel, before the already-requested no-op. Kernel tests
+      cover a match and a mismatch on an open and a closed run for both
+      calls, an earlier cancel request and a run stored without a first
+      run ID. Wire tests name an older, closed run by run ID and by first
+      execution run ID, a run ID no run has, and the current chain's own
+      first run ID, and check the current run is untouched until it is
+      named. A wire test pauses and unpauses by run ID the same way.
+      Describe and query of a run ID no run has give the same `NotFound`
+      text as the other calls, and a wire test covers both.
+    - _Requirements: 13.27_
+
+  - [x] 3.18 Record a child start whose workflow ID a pending child holds.
+    - DONE. The kernel records the initiated event, keeps the start out of
+      the pending children, counts it toward the child limit and refuses a
+      cancel of the ID for the rest of the batch, and records the
+      `WORKFLOW_ALREADY_EXISTS` failure after the completion's other events,
+      whatever the start's reuse policy. Replay and a reset's reapply match
+      a child's events by initiated event ID and workflow ID. Replay waits
+      for the holder's outcome before promoting another start for the ID.
+      A reset reapplies a failure only to a pending child or an unanswered
+      refusal in the prefix. It records `WORKFLOW_ALREADY_EXISTS` after
+      scheduling the new task for each refusal still unanswered.
+      `NONE` still reapplies child events. Excluding every type
+      skips the tail and later runs but keeps eligible child events and
+      options updates flushed when the reset terminates the base.
+      Kernel tests cover two starts in one completion, the limit, the
+      same-batch cancel, a completion that closes the run, a
+      `TERMINATE_IF_RUNNING` start, a failure buffered beside an
+      inline task with resets to that task and to the one before, replay of
+      a child started again beside its holder's buffered outcome, a reset's
+      reapply of each child event kind by initiated event, a failure from a
+      later run of the chain, and two refused starts for one ID through
+      the fork. Runtime tests cover `NONE`, buffered events with every type
+      excluded, and stopping before the next run when the base is older.
+    - _Requirements: 13.24, 13.26_
+
+  - [x] 3.19 Follow a change of current run while acquiring the workflow.
+    - DONE. Closed observations check the pointer and reservation together.
+      Wire tests cover publication, two moves, eight attempts, expiration,
+      the call deadline, pinned requests, duplicate signals and reset fences.
+      They exercise cancel, terminate, signal, describe, update, update
+      polling, pause, activity pause, options, delete, reset, the admin
+      read and both combined starts. A shorter client delay can fit after
+      the history handler stops at the deadline.
+    - _Requirements: 13.28_
+  - [x] 3.20 Resolve the run and its reservation in one read.
+    - DONE. Wire tests hold back publication for query, both directions
+      of history and activity completion by ID. They follow an explicit
+      successor ID and count reads for empty, known and missing IDs.
+      The DSQL test checks both lookup plans and publication.
+    - _Requirements: 13.29, 13.31_
+  - [x] 3.21 Resolve a combined start again if the selected run finishes.
+    - DONE. Wire tests finish the run before submission and verify the
+      new run alone receives the signal or update.
+    - _Requirements: 13.30_

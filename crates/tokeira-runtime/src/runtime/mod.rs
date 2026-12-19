@@ -161,6 +161,7 @@ mod successor_semantics_tests;
 mod timer_deadline_tests;
 pub(crate) mod workflow_task;
 
+pub use query::resolve_published_run;
 pub use queue_stats::{TaskQueueVersionStats, unversioned_share};
 pub use ramp::fingerprint32;
 pub use workflow_task::{PreparedWorkflowStart, continue_as_new_advice_policy};
@@ -4766,6 +4767,15 @@ pub(crate) mod tests {
             _namespace_id: tokeira_types::NamespaceId,
             _workflow_id: &tokeira_types::WorkflowId,
         ) -> Result<Option<RunKey>> {
+            panic!("unused in timer scanner tests")
+        }
+
+        async fn lookup_run(
+            &self,
+            _namespace_id: tokeira_types::NamespaceId,
+            _workflow_id: &tokeira_types::WorkflowId,
+            _run_id: Option<tokeira_types::RunId>,
+        ) -> Result<Option<tokeira_storage::RunLookup>> {
             panic!("unused in timer scanner tests")
         }
 

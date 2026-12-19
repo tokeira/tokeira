@@ -1,0 +1,5 @@
+kind: fixed
+body: Typed HTTP error details use the selected payload shorthand, so fields such as encodedAttributes can contain a JSON value or null.
+time: 2026-12-16T02:03:54+00:00
+custom:
+    Slice: cc2f81b9-5f08-41be-9691-ba604136c015

@@ -351,6 +351,10 @@ impl InMemoryStore {
         fence.ensure_home(home)?;
         store.check_fence(&fence)?;
         pair_checkpoint(&mut store, 1)?;
+        #[cfg(feature = "test-support")]
+        if std::mem::take(&mut store.refuse_next_pair) {
+            return Ok(PairCommitResult::SizeRefused);
+        }
         if let Some((authority, source_fence)) = &guard {
             store.check_fence(source_fence)?;
             // Provenance proves this exact pair already published. Confirmation

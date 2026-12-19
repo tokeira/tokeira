@@ -2,7 +2,10 @@
 
 use super::*;
 use prost::Message;
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 use tokeira_proto::{
     common,
     enums::{CommandType, EventType},
@@ -139,6 +142,72 @@ fn count(events: &[tokeira_proto::history::HistoryEvent], kind: EventType) -> us
         .iter()
         .filter(|e| e.event_type == kind as i32)
         .count()
+}
+
+struct FailingSink(Arc<AtomicU64>);
+
+#[async_trait]
+impl ProjectionSink for FailingSink {
+    async fn apply(
+        &self,
+        _: &tokeira_storage::ProjectionRecord,
+        _: u32,
+    ) -> anyhow::Result<tokeira_projection::ApplyOutcome> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        anyhow::bail!("offline")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_projection_retains_deadlines_until_the_home_changes() {
+    let log = InMemoryStore::default();
+    let stack = build_manual_stack_with_options(
+        Arc::new(TestClock::new()),
+        Arc::new(SeededIdentities::new(7)),
+        ManualOptions {
+            store: Some(log.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    start(&stack, "poison", 120).await;
+    let calls = Arc::new(AtomicU64::new(0));
+    let generation = Arc::new(AtomicU64::new(1));
+    let mut driver = ProjectionPass {
+        supervisor: ProjectorSupervisor {
+            log,
+            sink: {
+                let calls = calls.clone();
+                move || FailingSink(calls.clone())
+            },
+            partitions: 16,
+            fanout: 1,
+            page_size: tokeira_projection::PAGE_SIZE,
+            homes: {
+                let generation = generation.clone();
+                move |_| {
+                    Some(ProjectorHome {
+                        generation: generation.load(Ordering::Relaxed),
+                        cancel: CancellationToken::new(),
+                    })
+                }
+            },
+        },
+        running: BTreeMap::new(),
+        cancel: CancellationToken::new(),
+    };
+    for _ in 0..11 {
+        driver.run_once().await;
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 10);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    driver.run_once().await;
+    assert_eq!(calls.load(Ordering::Relaxed), 11);
+    generation.store(2, Ordering::Relaxed);
+    driver.run_once().await;
+    assert_eq!(calls.load(Ordering::Relaxed), 12);
+    stack.tasks.cancel_and_join().await;
 }
 
 #[tokio::test(start_paused = true)]

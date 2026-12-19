@@ -290,6 +290,19 @@ pub enum EdgeError {
 pub type EdgeResult<T> = Result<T, EdgeError>;
 
 impl EdgeError {
+    /// Only an unclassified database read failure takes the SQL operation
+    /// prefix. Registry lookups precede execution, and admission limits
+    /// keep RESOURCE_EXHAUSTED even on grouped reads
+    /// (common/persistence/visibility/store/sql/visibility_store.go:97-102,291-299,373-380,420-422,644-650,704-707,
+    /// common/persistence/visibility/visibility_manager_rate_limited.go:110-147,
+    /// common/persistence/persistence_rate_limited_clients.go:24-28 @ v1.32.0).
+    pub(crate) fn visibility_read(error: anyhow::Error, prefix: &str) -> Self {
+        match Self::from(error) {
+            Self::Internal(message) => Self::ServiceUnavailable(format!("{prefix}: {message}")),
+            classified => classified,
+        }
+    }
+
     /// Map edge errors to HTTP status codes.
     ///
     /// These status codes are also useful for gRPC translation later because they
@@ -390,6 +403,22 @@ impl EdgeError {
 
 impl From<anyhow::Error> for EdgeError {
     fn from(value: anyhow::Error) -> Self {
+        // Batch dispatch also lists workflows. Unwrap here so typed causes
+        // inside the provider's own anyhow chain reach every caller. A
+        // registry outage precedes SQL execution and has no list/count prefix
+        // (common/persistence/sql/cluster_metadata.go:62-70,
+        // common/persistence/sql/common.go:128-137,
+        // common/searchattribute/manager.go:123-144 and
+        // common/persistence/visibility/store/sql/visibility_store.go:373-376 @ v1.32.0).
+        let value = match value.downcast::<tokeira_projection::AttributeLookupError>() {
+            Ok(provider) => {
+                return match Self::from(provider.0) {
+                    Self::Internal(message) => Self::ServiceUnavailable(message),
+                    classified => classified,
+                };
+            }
+            Err(value) => value,
+        };
         if let Some(error) = value.downcast_ref::<tokeira_storage::NamespaceWriteError>() {
             return match error {
                 tokeira_storage::NamespaceWriteError::NameExists(name) => {
@@ -464,6 +493,29 @@ impl From<anyhow::Error> for EdgeError {
         )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
         {
             return Self::Unimplemented(message.clone());
+        }
+        // The registry's answer for a command target, returned when the
+        // transition reached that command and committed nothing
+        // (workflow_task_completed_handler.go:985-990,1161-1167,1274-1279 @ v1.32.0).
+        if let Some(tokeira_runtime::KernelRejected(
+            tokeira_kernel::Reject::TargetNamespaceRefused(refusal),
+        )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
+        {
+            return match refusal {
+                tokeira_kernel::TargetNamespaceRefusal::NotFound(name) => {
+                    Self::NamespaceNotFound(name.clone())
+                }
+            };
+        }
+        // An invalid command sequence or a NUL in a stored request field,
+        // raised once the task matched. History returns it as the call's
+        // error and records nothing
+        // (workflow_task_completed_handler.go:168-175 @ v1.32.0).
+        if let Some(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::RefusedOnReceipt(
+            message,
+        ))) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
+        {
+            return Self::BadRequest(message.clone());
         }
         if let Some(tokeira_runtime::KernelRejected(
             tokeira_kernel::Reject::ForcedWorkflowTaskWhilePaused,
@@ -705,6 +757,20 @@ impl From<anyhow::Error> for EdgeError {
         {
             return Self::NotFound("workflow execution already completed".to_string());
         }
+        // A terminate or cancel whose first execution run ID names another
+        // chain: `ErrWorkflowExecutionNotFound`
+        // (service/history/consts/const.go:55 @ v1.32.0).
+        if value
+            .downcast_ref::<tokeira_runtime::KernelRejected>()
+            .is_some_and(|rejected| {
+                matches!(
+                    rejected.0,
+                    tokeira_kernel::Reject::FirstExecutionRunMismatch
+                )
+            })
+        {
+            return Self::NotFound("workflow execution not found".to_string());
+        }
         // A workflow-task mutation whose token no longer matches the run's
         // current task — the task was completed, timed out, or superseded — is
         // v1.31.0's `ErrWorkflowTaskNotFound`: NOT_FOUND "Workflow task not
@@ -734,6 +800,14 @@ impl From<anyhow::Error> for EdgeError {
                 current_owner_node_id: not_owner.current_owner_node_id,
             },
             Err(value) => {
+                // Grouped counts attach their SQL message as context.
+                // Consult it last so no typed cause loses its status
+                // (common/persistence/visibility/store/sql/visibility_store.go:97-102,704-707 @ v1.32.0).
+                if let Some(failed) =
+                    value.downcast_ref::<tokeira_projection::VisibilityQueryFailed>()
+                {
+                    return Self::ServiceUnavailable(failed.to_string());
+                }
                 // Kernel rejections surface as stringified anyhow errors
                 // (`kernel rejected command: <Display of Reject>`) because the
                 // lane boundary does not preserve the typed `Reject`. Pause and
@@ -795,6 +869,15 @@ mod tests {
             status.message(),
             "invalid query: invalid search attribute: Bogus"
         );
+    }
+
+    #[test]
+    fn visibility_sql_execution_failure_reaches_the_wire_unchanged() {
+        let message = "ListWorkflowExecutions operation failed.: ERROR: operator does not exist: character varying = record (SQLSTATE 42883)";
+        let error = anyhow::Error::new(tokeira_projection::VisibilityQueryFailed(message.into()));
+        let status = tonic::Status::from(EdgeError::from(error));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), message);
     }
 
     #[test]

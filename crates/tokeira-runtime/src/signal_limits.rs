@@ -16,8 +16,8 @@
 //! v1.31.0`).
 
 use anyhow::Result;
-use tokeira_kernel::Reject;
-use tokeira_storage::RunRepository;
+use tokeira_kernel::{HistoryEventKind, Reject};
+use tokeira_storage::{HISTORY_READ_PAGE, RunRepository};
 use tokeira_types::{ExecutionRef, NamespaceId, RequestId, RunKey, WorkflowId};
 
 use crate::lane::KernelRejected;
@@ -74,6 +74,7 @@ pub(crate) async fn run_applied_request<R: RunRepository + ?Sized>(
     namespace_id: NamespaceId,
     workflow_id: &WorkflowId,
     request_id: &RequestId,
+    closed: bool,
 ) -> Result<bool> {
     if request_id.0.is_empty() {
         return Ok(false);
@@ -83,8 +84,37 @@ pub(crate) async fn run_applied_request<R: RunRepository + ?Sized>(
         workflow_id: workflow_id.clone(),
         run_id: None,
     };
-    Ok(repo
-        .lookup_request_dedupe(&execution, request_id)
-        .await?
-        .is_some_and(|record| record.run_key == run_key))
+    let Some(record) = repo.lookup_request_dedupe(&execution, request_id).await? else {
+        return Ok(false);
+    };
+    if record.run_key == run_key {
+        return Ok(true);
+    }
+    if !closed {
+        return Ok(false);
+    }
+
+    // The successor can reuse the ID and replace the workflow-wide receipt.
+    // A retry pinned to the closed predecessor still succeeds on its own
+    // signal (service/history/api/signalworkflow/api.go:42-57,87-90 and
+    // service/history/workflow/mutable_state_impl.go:2511-2530 @ v1.32.0).
+    // Only this collision needs history. The standard history page bounds
+    // memory while searching an immutable, already closed stream.
+    let mut cursor = 0;
+    loop {
+        let page = repo
+            .read_history(run_key, cursor, HISTORY_READ_PAGE)
+            .await?;
+        if page.iter().any(|event| matches!(&event.kind,
+            HistoryEventKind::WorkflowExecutionSignaled { request_id: id, .. } if id == &request_id.0)) {
+            return Ok(true);
+        }
+        if page.len() < HISTORY_READ_PAGE {
+            return Ok(false);
+        }
+        cursor = page
+            .last()
+            .expect("a full history page contains events")
+            .event_id;
+    }
 }

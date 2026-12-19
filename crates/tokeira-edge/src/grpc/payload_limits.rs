@@ -858,6 +858,7 @@ mod tests {
 
     fn sent_command(attributes: command::command::Attributes) -> command::Command {
         command::Command {
+            command_type: translate::attributes_command_type(&attributes) as i32,
             attributes: Some(attributes),
             ..Default::default()
         }

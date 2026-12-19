@@ -2908,6 +2908,20 @@ where
             cache.insert(run_key, loaded.clone());
             check.validate(&loaded)?;
         }
+        // A closed cancel succeeds without advancing even the transition
+        // sequence (service/history/api/requestcancelworkflow/api.go:44-53 @ v1.32.0).
+        // Return this image so the caller can distinguish that no-op from
+        // cancelling an open run. Outbound delivery still needs its receipt.
+        if matches!(command, Command::Cancel(_))
+            && outbound.is_none()
+            && observed.is_none()
+            && let LoadedRun::Existing(state) = &loaded
+            && !state.is_open()
+        {
+            return Ok(LaneOutcome::bare(CommitResult::Applied {
+                new_state: state.clone(),
+            }));
+        }
         let command = &command;
         if let Some(check) = workflow_check
             && let Err(error) = check.validate(&loaded, command)
@@ -3571,6 +3585,10 @@ fn close_continues_into_successor(history_events: &[HistoryEvent]) -> bool {
 
 /// Select eligible reapply events from a captured lineage segment. The caller
 /// retains attribution alongside these kinds; this selection performs no I/O.
+/// The reset coordinator limits the history walk. Child events and options
+/// updates remain eligible in the current base's termination batch even
+/// when the walk skips the entire tail
+/// (service/history/ndc/workflow_resetter.go:179-203,730-734,1038-1102 @ v1.32.0).
 pub(crate) fn collect_reset_reapply(
     base_history: &[HistoryEvent],
     fork_event_id: i64,
@@ -3624,16 +3642,9 @@ pub(crate) fn collect_reset_reapply(
                 ),
                 origin: tokeira_kernel::UpdateAdmittedOrigin::Reapply,
             }),
-            // Child lifecycle events on the tail re-deliver onto the successor
-            // when it still holds the matching pending child (whose Initiated
-            // event lies inside the copied prefix) — v1.31.0 `reapplyChildEvents`
-            // (workflow_resetter.go:1039 @ v1.31.0). `StartChildWorkflowExecution-
-            // Initiated` is NOT reapplied (no switch case; the phase-2
-            // terminate-and-start producer is commented out upstream). Child
-            // events are not gated by the signal/update exclude bits except the
-            // all-eligible-excluded short-circuit (`shouldExcludeAllReapplyEvents`,
-            // workflow_resetter.go:662-665). The pending-child guard itself
-            // lives in the kernel's reapply loop, which holds successor state.
+            // Initiations stay in the copied prefix. Only the kernel has the
+            // successor state needed to match subsequent child events to them
+            // (service/history/ndc/workflow_resetter.go:1088-1102,1252-1346 @ v1.32.0).
             HistoryEventKind::ChildWorkflowExecutionStarted { .. }
             | HistoryEventKind::StartChildWorkflowExecutionFailed { .. }
             | HistoryEventKind::ChildWorkflowExecutionCompleted { .. }
@@ -3642,11 +3653,7 @@ pub(crate) fn collect_reset_reapply(
             | HistoryEventKind::ChildWorkflowExecutionTerminated { .. }
             | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 { .. }
             | HistoryEventKind::ChildWorkflowExecutionTimedOut { .. }
-            | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 { .. }
-                if !(exclude_signal && exclude_update) =>
-            {
-                Some(event.kind.clone())
-            }
+            | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 { .. } => Some(event.kind.clone()),
             _ => None,
         })
         .collect()
@@ -4272,6 +4279,15 @@ mod tests {
             _namespace_id: tokeira_types::NamespaceId,
             _workflow_id: &tokeira_types::WorkflowId,
         ) -> Result<Option<RunKey>> {
+            Ok(None)
+        }
+
+        async fn lookup_run(
+            &self,
+            _namespace_id: tokeira_types::NamespaceId,
+            _workflow_id: &tokeira_types::WorkflowId,
+            _run_id: Option<tokeira_types::RunId>,
+        ) -> Result<Option<tokeira_storage::RunLookup>> {
             Ok(None)
         }
 

@@ -98,6 +98,7 @@ pub(super) fn close(state: &WorkflowState) -> Transition {
         .apply(
             LoadedRun::Existing(state.clone()),
             Command::Terminate(TerminateRequest {
+                first_execution_run_id: None,
                 reason: "test close".into(),
                 details: None,
                 identity: "test".into(),

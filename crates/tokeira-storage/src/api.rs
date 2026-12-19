@@ -1072,6 +1072,23 @@ pub struct RunHistoryStats {
 /// [`RunRepository::read_attributed_history_to_end`] reads a run's history.
 pub const HISTORY_READ_PAGE: usize = 1024;
 
+/// A published run and any successor promised by its committed close.
+/// Both keys come from one snapshot so publication cannot fall between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunLookup {
+    /// The readable run. For a named reservation this is its predecessor.
+    pub published: RunKey,
+    /// An unpublished successor, present only if the lookup targets it.
+    pub reserved: Option<RunKey>,
+}
+
+impl RunLookup {
+    /// Compare a lease against this identity. A reserved key cannot be loaded yet.
+    pub fn current(self) -> RunKey {
+        self.reserved.unwrap_or(self.published)
+    }
+}
+
 /// Query surface the runtime needs from storage.
 ///
 /// The interface is intentionally shaped around semantics rather than a
@@ -1402,6 +1419,17 @@ pub trait RunRepository: Send + Sync {
         namespace_id: NamespaceId,
         workflow_id: &WorkflowId,
     ) -> Result<Option<RunKey>>;
+
+    /// Resolve the latest run (open or closed) or a specific run in one snapshot.
+    /// An explicit ID matches only that published run or its own reservation.
+    /// Checking the reservation separately could miss a successor that publishes
+    /// and closes again between reads, falsely reporting an unknown ID.
+    async fn lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<RunLookup>>;
 
     /// List every authoritative run owned by `namespace_id`.
     ///
@@ -3629,6 +3657,15 @@ where
         workflow_id: &WorkflowId,
     ) -> Result<Option<RunKey>> {
         (**self).find_latest_run(namespace_id, workflow_id).await
+    }
+
+    async fn lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<RunLookup>> {
+        (**self).lookup_run(namespace_id, workflow_id, run_id).await
     }
 
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {

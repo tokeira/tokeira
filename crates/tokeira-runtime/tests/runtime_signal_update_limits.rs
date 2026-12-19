@@ -304,6 +304,7 @@ async fn terminate(runtime: &TokeiraRuntime<InMemoryStore>, execution: Execution
         .terminate_workflow(
             execution,
             TerminateRequest {
+                first_execution_run_id: None,
                 reason: "done".to_string(),
                 details: None,
                 identity: "tester".to_string(),
@@ -511,6 +512,7 @@ proptest! {
                 if target == 2 {
                     let transition = BasicKernel.apply(store.load_run(target_run).await.unwrap(),
                         Command::Terminate(TerminateRequest {
+                            first_execution_run_id: None,
                             reason: "done".into(), details: None, identity: "tester".into(),
                             links: Vec::new(), request: context("terminate"), now: OffsetDateTime::now_utc(),
                         })).unwrap();

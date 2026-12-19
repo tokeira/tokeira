@@ -103,6 +103,9 @@ mod memo_parts;
 
 #[path = "dsql_attributes.rs"]
 mod attributes;
+#[path = "dsql_upgrade.rs"]
+mod upgrade;
+pub use upgrade::{ActivityTextSource, VisibilityUpgradePlan, VisibilityUpgradeRequired};
 
 use attributes::{
     ATTR_CELL_TABLE, ApplyPlan, ApplyRows, ImageAttributes, ImageCell, TRANSACTION_ROW_BUDGET,
@@ -1317,6 +1320,13 @@ fn stored_attr_cells(
     if (preserve_empty || attr_type == SearchAttrType::Text) && cells.is_empty() {
         cells.push(AttrCell::default());
     }
+    if let SearchAttrValue::Text(text) = value {
+        cells.push(AttrCell {
+            discriminator: crate::text::ORDERED.into(),
+            text_token: Some(crate::text::sequence(text)),
+            ..AttrCell::default()
+        });
+    }
     Ok(cells)
 }
 
@@ -1377,6 +1387,11 @@ enum SqlValue {
     Text(String),
     Timestamp(time::OffsetDateTime),
     Uuid(Uuid),
+    Bools(Vec<bool>),
+    Floats(Vec<f64>),
+    Ints(Vec<i64>),
+    Strings(Vec<String>),
+    Timestamps(Vec<time::OffsetDateTime>),
 }
 
 struct SqlCompiler {
@@ -1542,8 +1557,9 @@ fn compile_multi_value_none(
         "search attribute id",
     )?));
     let type_id = attr_type.to_db_smallint();
+    let scope = token_scope(attr_type);
     Ok(format!(
-        "(SELECT SUM(CASE WHEN {matching} THEN 1 ELSE 0 END) FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr} AND idx.attr_type = {type_id}) = 0"
+        "(SELECT SUM(CASE WHEN {matching} THEN 1 ELSE 0 END) FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr} AND idx.attr_type = {type_id}{scope}) = 0"
     ))
 }
 
@@ -1600,25 +1616,21 @@ fn compile_custom_compare(
         bail!("{attr_type:?} does not support ordered comparison operators");
     }
     if attr_type == SearchAttrType::Text {
-        // A literal that is not one token matches no cell: `=` is false, and `!=` is
-        // true exactly when the run has a value.
-        let Some(value) = (match value {
-            FilterValue::String(value) => normalize_text_literal(value),
-            _ => None,
-        }) else {
-            return match op {
-                CompareOp::Ne => compile_presence(
-                    &FieldRef::Custom {
-                        name: String::new(),
-                        attr_id,
-                        attr_type,
-                    },
-                    compiler,
-                ),
-                _ => Ok("FALSE".to_owned()),
-            };
-        };
-        return compile_text_token_compare(attr_id, op, value, compiler);
+        // Require the ordered cell even for inequality. Negating ANY inside
+        // EXISTS preserves absence through outer NOT and complements the OR,
+        // including an empty array of alternatives (common/persistence/sql/
+        // sqlplugin/postgresql/query_converter.go:105-124 @ v1.32.0).
+        let patterns = crate::text::patterns(&expect_string_filter(value, attr_type)?);
+        let attr = compiler.push(SqlValue::Int(i64_from_u64(
+            attr_id.0,
+            "search attribute id",
+        )?));
+        let array = compiler.push(SqlValue::Strings(patterns));
+        let polarity = if op == CompareOp::Ne { "FALSE" } else { "TRUE" };
+        let ordered = crate::text::ORDERED;
+        return Ok(format!(
+            "EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr} AND idx.attr_type = 6 AND idx.value_discriminator = '{ordered}' AND (idx.text_token LIKE ANY({array}::text[])) = {polarity})"
+        ));
     }
     if attr_type == SearchAttrType::KeywordList {
         let value = expect_string_filter(value, attr_type)?;
@@ -1631,21 +1643,6 @@ fn compile_custom_compare(
         );
     }
     compile_scalar_custom_compare(attr_id, attr_type, op, value, compiler)
-}
-
-fn compile_text_token_compare(
-    attr_id: AttrId,
-    op: CompareOp,
-    value: String,
-    compiler: &mut SqlCompiler,
-) -> Result<String> {
-    compile_multi_value_compare(
-        SearchAttrType::Text,
-        attr_id,
-        op,
-        SqlValue::Text(value),
-        compiler,
-    )
 }
 
 fn compile_multi_value_compare(
@@ -1704,6 +1701,57 @@ fn compile_scalar_custom_compare(
     ))
 }
 
+// The PostgreSQL Bind message has a 16-bit parameter count. Use the same
+// array parameters as the run-key reads in this store, so list length never
+// determines the number of parameters. An Int field also accepts fractions.
+// Separate the two numeric types to avoid rounding large i64 candidates
+// through f64. Negating a union of matches requires every set to miss.
+fn compile_membership(
+    column: &str,
+    values: Vec<SqlValue>,
+    negated: bool,
+    compiler: &mut SqlCompiler,
+) -> Result<String> {
+    let mut strings = Vec::new();
+    let mut ints = Vec::new();
+    let mut floats = Vec::new();
+    let mut bools = Vec::new();
+    let mut times = Vec::new();
+    for value in values {
+        match value {
+            SqlValue::Text(s) => strings.push(s),
+            SqlValue::Int(i) => ints.push(i),
+            SqlValue::Float(f) => floats.push(f),
+            SqlValue::Bool(b) => bools.push(b),
+            SqlValue::Timestamp(t) => times.push(t),
+            _ => bail!("expected scalar search attribute candidates"),
+        }
+    }
+    let mut tests = Vec::new();
+    let operator = if negated { "<> ALL" } else { "= ANY" };
+    for array in [
+        (!strings.is_empty()).then_some(SqlValue::Strings(strings)),
+        (!ints.is_empty()).then_some(SqlValue::Ints(ints)),
+        (!floats.is_empty()).then_some(SqlValue::Floats(floats)),
+        (!bools.is_empty()).then_some(SqlValue::Bools(bools)),
+        (!times.is_empty()).then_some(SqlValue::Timestamps(times)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let bind = compiler.push(array);
+        tests.push(format!("{column} {operator}({bind})"));
+    }
+    match tests.len() {
+        0 => bail!("empty membership must be handled as a presence test"),
+        1 => Ok(tests.remove(0)),
+        _ => Ok(format!(
+            "({})",
+            tests.join(if negated { " AND " } else { " OR " })
+        )),
+    }
+}
+
 fn compile_in(
     field: &FieldRef,
     values: &[FilterValue],
@@ -1719,16 +1767,11 @@ fn compile_in(
     }
     match field {
         FieldRef::System(field) => {
-            let placeholders = values
+            let values = values
                 .iter()
-                .map(|value| Ok(compiler.push(sql_value_from_filter(value)?)))
+                .map(sql_value_from_filter)
                 .collect::<Result<Vec<_>>>()?;
-            Ok(format!(
-                "{} {} ({})",
-                system_column(*field),
-                if negated { "NOT IN" } else { "IN" },
-                placeholders.join(", ")
-            ))
+            compile_membership(system_column(*field), values, negated, compiler)
         }
         FieldRef::Custom {
             attr_id, attr_type, ..
@@ -1743,9 +1786,6 @@ fn compile_custom_in(
     negated: bool,
     compiler: &mut SqlCompiler,
 ) -> Result<String> {
-    let table = index_table(attr_type)?;
-    let column = attr_value_column(attr_type);
-    let type_id = attr_type.to_db_smallint();
     let sql_values = if attr_type == SearchAttrType::Text {
         values
             .iter()
@@ -1762,6 +1802,29 @@ fn compile_custom_in(
             .map(|value| sql_value_for_attr(attr_type, value))
             .collect::<Result<Vec<_>>>()?
     };
+    compile_cell_in(attr_id, attr_type, sql_values, negated, compiler)
+}
+
+// Internal Text membership and prefix filters still address the distinct
+// ASCII tokens. Even an empty prefix must miss the ordered sequence.
+fn token_scope(kind: SearchAttrType) -> &'static str {
+    if kind == SearchAttrType::Text {
+        " AND value_discriminator <> '~u1'"
+    } else {
+        ""
+    }
+}
+
+fn compile_cell_in(
+    attr_id: AttrId,
+    attr_type: SearchAttrType,
+    sql_values: Vec<SqlValue>,
+    negated: bool,
+    compiler: &mut SqlCompiler,
+) -> Result<String> {
+    let table = index_table(attr_type)?;
+    let column = attr_value_column(attr_type);
+    let type_id = attr_type.to_db_smallint();
     if sql_values.is_empty() {
         return if negated {
             compile_presence(
@@ -1782,25 +1845,17 @@ fn compile_custom_in(
             SearchAttrType::KeywordList | SearchAttrType::Text
         )
     {
-        let placeholders = sql_values
-            .into_iter()
-            .map(|value| compiler.push(value))
-            .collect::<Vec<_>>();
-        let matching = format!("idx.{column} IN ({})", placeholders.join(", "));
+        let matching = compile_membership(&format!("idx.{column}"), sql_values, false, compiler)?;
         return compile_multi_value_none(attr_type, attr_id, &matching, compiler);
     }
     let attr = compiler.push(SqlValue::Int(i64_from_u64(
         attr_id.0,
         "search attribute id",
     )?));
-    let placeholders = sql_values
-        .into_iter()
-        .map(|value| compiler.push(value))
-        .collect::<Vec<_>>();
+    let matching = compile_membership(column, sql_values, negated, compiler)?;
+    let scope = token_scope(attr_type);
     Ok(format!(
-        "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} {} ({}))",
-        if negated { "NOT IN" } else { "IN" },
-        placeholders.join(", ")
+        "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id}{scope} AND {matching})"
     ))
 }
 
@@ -1876,6 +1931,7 @@ fn compile_starts_with(
             let table = index_table(*attr_type)?;
             let column = attr_value_column(*attr_type);
             let type_id = attr_type.to_db_smallint();
+            let scope = token_scope(*attr_type);
             let prefix = if *attr_type == SearchAttrType::Text {
                 prefix.to_ascii_lowercase()
             } else {
@@ -1892,7 +1948,7 @@ fn compile_starts_with(
             )?));
             let pattern = compiler.push(SqlValue::Text(like_prefix(&prefix)));
             Ok(format!(
-                "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} {like} {pattern} ESCAPE '\\')"
+                "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id}{scope} AND {column} {like} {pattern} ESCAPE '\\')"
             ))
         }
     }
@@ -2118,6 +2174,11 @@ fn bind_sql_values<'q>(
             SqlValue::Text(value) => query.bind(value.clone()),
             SqlValue::Timestamp(value) => query.bind(*value),
             SqlValue::Uuid(value) => query.bind(*value),
+            SqlValue::Bools(values) => query.bind(values),
+            SqlValue::Floats(values) => query.bind(values),
+            SqlValue::Ints(values) => query.bind(values),
+            SqlValue::Strings(values) => query.bind(values),
+            SqlValue::Timestamps(values) => query.bind(values),
         };
     }
     query
@@ -2642,6 +2703,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use proptest::prelude::*;
+    use sqlx::{Arguments, Execute};
     use time::OffsetDateTime;
     use tokeira_storage::ProjectionContext;
     #[cfg(feature = "dsql-integration")]
@@ -2653,6 +2715,71 @@ mod tests {
 
     use super::*;
     use crate::types::{workflow_lifecycle_state, workflow_status_keyword};
+
+    #[tokio::test]
+    async fn keyword_nul_never_reaches_a_dsql_bind() {
+        let store = crate::InMemoryVisibilityStore::default();
+        let ns = NamespaceId(Uuid::nil());
+        store
+            .register_attr(ns, "Tags".into(), SearchAttrType::KeywordList)
+            .await
+            .unwrap();
+        let text = |value: &str| SqlValue::Text(value.to_owned());
+        let keep = || SqlValue::Strings(vec!["keep".to_owned()]);
+        for (query, binds) in [
+            (r"WorkflowId = 'x\0'", vec![]),
+            ("WorkflowId NOT STARTS_WITH 'x\0'", vec![]),
+            (
+                r"WorkflowId BETWEEN 'a\0' AND 'z\0'",
+                vec![
+                    ("business_id > $", text("a")),
+                    ("business_id <= $", text("z")),
+                ],
+            ),
+            (
+                r"WorkflowId >= 'a\0b'",
+                vec![("business_id > $", text("a"))],
+            ),
+            (
+                r"WorkflowId < 'a\0b'",
+                vec![("business_id <= $", text("a"))],
+            ),
+            (r"Tags != '\0'", vec![]),
+            (
+                r"Tags IN ('keep', 'x\0')",
+                vec![("keyword_value = ANY($", keep())],
+            ),
+            (
+                r"WorkflowId NOT IN ('x\0', 'keep')",
+                vec![("business_id <> ALL($", keep())],
+            ),
+        ] {
+            let filter =
+                crate::compile_query(Some(query), ns, &store, crate::QuerySurface::Workflow)
+                    .await
+                    .unwrap()
+                    .filter;
+            let (sql, values, _) = compile_filter(&filter, 2).unwrap();
+            assert!(!sql.contains('\0'));
+            let text_binds = values
+                .iter()
+                .filter(|value| matches!(value, SqlValue::Text(_) | SqlValue::Strings(_)))
+                .count();
+            assert_eq!(text_binds, binds.len(), "{query}: {sql}");
+            for (operator, expected) in binds {
+                let (_, rest) = sql
+                    .split_once(operator)
+                    .unwrap_or_else(|| panic!("{query}: {operator} missing from {sql}"));
+                let param: usize = rest
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse()
+                    .unwrap();
+                assert_eq!(values[param - 2], expected, "{query}: {sql}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn workflow_division_sql_uses_only_the_current_version() {
@@ -2757,7 +2884,10 @@ mod tests {
             (SearchAttrType::Text, SearchAttrValue::Text("  !!! ".into())),
         ] {
             let cells = stored_attr_cells(kind, &value, true).unwrap();
-            assert_eq!(cells.len(), 1);
+            assert_eq!(
+                cells.len(),
+                if kind == SearchAttrType::Text { 2 } else { 1 }
+            );
             assert!(cells[0].keyword_value.is_none());
             assert!(cells[0].text_token.is_none());
         }
@@ -2783,7 +2913,9 @@ mod tests {
         for text in ["", "  ", " !!! "] {
             let value = SearchAttrValue::Text(text.into());
             let cells = stored_attr_cells(SearchAttrType::Text, &value, false).unwrap();
-            assert_eq!(cells.len(), 1, "{text:?}");
+            assert_eq!(cells.len(), 2, "{text:?}");
+            assert_eq!(cells[1].discriminator, "~u1");
+            assert_eq!(cells[1].text_token.as_deref(), Some("/"));
             assert!(cells[0].text_token.is_none());
             let image = ImageAttributes::build(
                 &[(
@@ -2974,6 +3106,9 @@ mod tests {
     /// per-run count of matching cells (`NULL`, hence unknown, without one).
     fn requires_presence(sql: &str) -> bool {
         sql.starts_with("AND (run_key, authority_epoch, source_transition_seq) IN (SELECT ")
+            || (sql.starts_with("AND EXISTS (SELECT ")
+                && sql.contains("LIKE ANY(")
+                && sql.ends_with("= FALSE)"))
             || (sql.starts_with("AND (SELECT SUM(CASE WHEN ") && sql.ends_with(") = 0"))
     }
 
@@ -3009,7 +3144,7 @@ mod tests {
                     field: close_time.clone(),
                     values: vec![at.clone()],
                 }),
-                "AND close_time NOT IN ($2)",
+                "AND close_time <> ALL($2)",
             ),
             (
                 not(FilterExpr::Between {
@@ -3107,7 +3242,7 @@ mod tests {
     }
 
     #[test]
-    fn text_eq_normalizes_single_token_and_rejects_multi_token() {
+    fn text_comparison_matches_any_phrase_and_negates_the_entire_match() {
         let field = FieldRef::Custom {
             name: "text".to_owned(),
             attr_id: AttrId(9),
@@ -3135,11 +3270,157 @@ mod tests {
         assert!(sql.contains("text_token"));
         assert_eq!(
             values,
-            vec![SqlValue::Int(9), SqlValue::Text("hello".to_owned())]
+            vec![
+                SqlValue::Int(9),
+                SqlValue::Strings(vec!["%/68656c6c6f/%".to_owned()])
+            ]
         );
         let (sql, values, _) = compile_filter(&multi, 2).unwrap();
-        assert_eq!(sql, "AND FALSE");
-        assert!(values.is_empty());
+        assert!(sql.contains("text_token LIKE ANY($3::text[])) = TRUE"));
+        assert_eq!(values[0], SqlValue::Int(9));
+        let SqlValue::Strings(tokens) = &values[1] else {
+            panic!("expected text array")
+        };
+        assert_eq!(tokens.len(), 2);
+        assert!(tokens.contains(&"%/68656c6c6f/%".into()));
+        assert!(tokens.contains(&"%/776f726c64/%".into()));
+        for expr in [
+            not(multi.expr.unwrap()),
+            FilterExpr::Compare {
+                field: custom(SearchAttrType::Text),
+                op: CompareOp::Ne,
+                value: FilterValue::String("Hello world hello".into()),
+            },
+        ] {
+            let (sql, values, _) = compile_filter(
+                &CompiledFilter {
+                    expr: Some(expr),
+                    archetype: None,
+                },
+                2,
+            )
+            .unwrap();
+            assert!(sql.contains("idx.text_token LIKE ANY($3::text[])"));
+            assert!(sql.ends_with("= FALSE)"));
+            assert_eq!(values.len(), 2);
+            assert_eq!(values[0], SqlValue::Int(9));
+        }
+    }
+
+    #[test]
+    fn mixed_numeric_membership_preserves_exact_integers() {
+        let exact = 9_007_199_254_740_993;
+        for (negated, expected) in [
+            (false, "(value = ANY($2) OR value = ANY($3))"),
+            (true, "(value <> ALL($2) AND value <> ALL($3))"),
+        ] {
+            let mut compiler = SqlCompiler::new(2);
+            let sql = compile_membership(
+                "value",
+                vec![SqlValue::Int(exact), SqlValue::Float(0.5)],
+                negated,
+                &mut compiler,
+            )
+            .unwrap();
+            assert_eq!(sql, expected);
+            assert_eq!(
+                compiler.values,
+                [SqlValue::Ints(vec![exact]), SqlValue::Floats(vec![0.5])]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn large_memberships_bind_the_candidates_that_match_in_memory() {
+        let store = crate::InMemoryVisibilityStore::default();
+        let mut context = test_projection_context(ExecutionStatus::Running);
+        let ns = context.namespace_id;
+        let words = (0..70_000).map(|n| format!("word{n}")).collect::<Vec<_>>();
+        let last = words.last().unwrap().clone();
+        for (name, ty) in [
+            ("Notes", SearchAttrType::Text),
+            ("Kw", SearchAttrType::Keyword),
+        ] {
+            store.register_attr(ns, name.into(), ty).await.unwrap();
+        }
+        context.search_attributes = SearchAttributes(
+            [
+                ("Notes".into(), SearchAttrValue::Text(last.clone())),
+                ("Kw".into(), SearchAttrValue::Keyword(last.clone())),
+            ]
+            .into(),
+        );
+        context.workflow_id = WorkflowId(last.clone());
+        context.business_id = last.clone();
+        let record = ProjectionRecord {
+            partition_id: 0,
+            fanout: 1,
+            run_key: RunKey(Uuid::new_v4()),
+            transition_seq: TransitionSeq(1),
+            context,
+        };
+        crate::VisibilitySink::new(store.clone())
+            .apply(&record, 0)
+            .await
+            .unwrap();
+        for query in [
+            format!("Notes = '{}'", words.join(" ")),
+            format!("Kw IN ('{}')", words.join("','")),
+            format!("WorkflowId IN ('{}')", words.join("','")),
+        ] {
+            let filter =
+                crate::compile_query(Some(&query), ns, &store, crate::QuerySurface::Component)
+                    .await
+                    .unwrap()
+                    .filter;
+            let count = store.count_executions(ns, &filter, None).await.unwrap();
+            assert_eq!(count.total_count, 1);
+            let (sql, values, _) = compile_filter(&filter, 2).unwrap();
+            assert!(sql.contains("ANY("));
+            assert!(values.len() <= 2);
+            // Only exercise sqlx's argument encoding here. The filter is a
+            // WHERE fragment and cannot execute on its own.
+            assert!(sql.contains(&format!("${}", values.len() + 1)));
+            let query = sqlx::query("SELECT $1").bind(ns.0);
+            let mut query = bind_sql_values(query, &values);
+            let arguments = query.take_arguments().unwrap().unwrap();
+            assert_eq!(arguments.len(), values.len() + 1);
+            let Some(SqlValue::Strings(array)) = values.last() else {
+                panic!("expected a single text array")
+            };
+            assert_eq!(array.len(), words.len());
+            assert!(
+                array.contains(&last)
+                    || array.contains(&format!("%{}%", crate::text::sequence(&last)))
+            );
+        }
+    }
+
+    #[test]
+    fn internal_token_predicates_exclude_ordered_cells_in_both_directions() {
+        let field = custom(SearchAttrType::Text);
+        for term in [
+            FilterExpr::In {
+                field: field.clone(),
+                values: vec![FilterValue::String("hello".into())],
+            },
+            FilterExpr::StartsWith {
+                field,
+                prefix: String::new(),
+            },
+        ] {
+            for expr in [term.clone(), not(term)] {
+                let (sql, _, _) = compile_filter(
+                    &CompiledFilter {
+                        archetype: None,
+                        expr: Some(expr),
+                    },
+                    2,
+                )
+                .unwrap();
+                assert!(sql.contains("value_discriminator <> '~u1'"), "{sql}");
+            }
+        }
     }
 
     #[test]
@@ -3165,7 +3446,10 @@ mod tests {
         assert!(sql.contains("text_token"));
         assert_eq!(
             values,
-            vec![SqlValue::Int(9), SqlValue::Text("hello".to_owned())]
+            vec![
+                SqlValue::Int(9),
+                SqlValue::Strings(vec!["hello".to_owned()])
+            ]
         );
     }
 

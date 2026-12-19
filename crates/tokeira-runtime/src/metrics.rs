@@ -102,6 +102,14 @@ pub const NOT_SHARD_OWNER_TOTAL: &str = "tokeira_runtime_not_shard_owner_total";
 pub const QUERY_DISPATCH_TOTAL: &str = "tokeira_runtime_query_dispatch_total";
 pub const QUERY_BUFFER_WAIT_SECONDS: &str = "tokeira_runtime_query_buffer_wait_seconds";
 pub const WORKFLOW_TASK_STARTED_TOTAL: &str = "tokeira_runtime_workflow_task_started_total";
+/// Workflow-task completion calls, one per call, by `outcome`:
+/// `success` when the completion committed; `rejected` when the call was
+/// refused and its own transition committed nothing (a stale token or task, a
+/// version or page check, an invalid command, a heartbeat timeout; a failed or
+/// timed-out task may be recorded in its place); `failure` when storage failed
+/// or the commit lost a conflict. Refusals the edge makes before the runtime
+/// sees the call, and a forwarded call that got no answer from its owner, are
+/// counted by the edge's request metrics instead.
 pub const WORKFLOW_TASK_COMPLETED_TOTAL: &str = "tokeira_runtime_workflow_task_completed_total";
 pub const WORKFLOW_TASK_TIMED_OUT_TOTAL: &str = "tokeira_runtime_workflow_task_timed_out_total";
 /// Workflow-task starts whose recorded Advice suggested continue-as-new, one

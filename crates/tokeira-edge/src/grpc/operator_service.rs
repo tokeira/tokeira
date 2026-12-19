@@ -48,6 +48,12 @@ impl OperatorServiceGrpcApi for OperatorServiceGrpc {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
 
+        // Each registration commits independently. Check every name before
+        // the first write so a bad later key cannot leave a partial request.
+        for name in req.search_attributes.keys() {
+            crate::text_admission::check_text("SearchAttributeName", name)
+                .map_err(Status::invalid_argument)?;
+        }
         for (name, attr_type) in req.search_attributes {
             let attr = SearchAttributeDefinition {
                 name,

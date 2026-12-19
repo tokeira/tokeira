@@ -48,6 +48,7 @@ use crate::{
         peer_transport::PeerChannel,
         translate,
     },
+    text_admission::check_text,
     translate::{batch, nexus, schedule, worker_heartbeat},
     workflow_service::{ActivityReplyToken, WorkerReply, WorkflowService},
 };
@@ -299,6 +300,7 @@ impl WorkflowServiceGrpc {
                 },
             ));
         }
+        check_text("WorkflowId", workflow_id).map_err(Status::invalid_argument)?;
         Ok(ctx)
     }
 
@@ -322,13 +324,9 @@ impl WorkflowServiceGrpc {
         validate_sa_run_id(run_id)
     }
 
-    /// v1.31.0's request checks of an activity response by ID, in its order: an
-    /// activity ID, the identity's length where the call checks it, and a
-    /// workflow ID unless standalone activities can take the response
-    /// (`service/frontend/workflow_handler.go:1472-1484, 1662-1678, 1871-1886,
-    /// 2071-2086; errors.go:13,14,40 @ v1.31.0`). They come before the payload
-    /// limits, so a response they refuse fails no activity. A response with no
-    /// workflow ID that passes goes to the standalone bridge as before.
+    /// Missing IDs and an overlong identity precede any storage lookup.
+    /// The response identity belongs to the event, so only its length matters
+    /// (service/frontend/workflow_handler.go:1712-1731 @ v1.32.0).
     fn validate_activity_by_id(
         &self,
         activity_id: &str,
@@ -348,6 +346,8 @@ impl WorkflowServiceGrpc {
                 "WorkflowId is not set on request.",
             ));
         }
+        check_text("WorkflowId", workflow_id).map_err(Status::invalid_argument)?;
+        check_text("ActivityId", activity_id).map_err(Status::invalid_argument)?;
         Ok(())
     }
 
@@ -565,7 +565,9 @@ impl WorkflowServiceGrpc {
                 }
             }
         } else {
-            run_id
+            // The activity validators parsed the ID on admission; history
+            // validates it more strictly as it loads the execution.
+            crate::chasm_activity::standalone_run_id(&run_id)?
         };
         Ok(tokeira_chasm::ExecutionKey::new(
             namespace_id.0.to_string(),
@@ -957,16 +959,30 @@ fn validate_sa_activity_id(activity_id: &str, max_id_length: usize) -> Result<()
             max_id_length
         )));
     }
+    check_text("ActivityId", activity_id).map_err(Status::invalid_argument)?;
     Ok(())
 }
 
 /// Validate an optional run id on a standalone-activity request: empty is allowed
 /// (the server resolves the activity's current run), but a non-empty run id must be
-/// a valid UUID (`chasm/lib/activity/validator.go @ v1.31.0`).
+/// one google/uuid parses (`chasm/lib/activity/validator.go:339-342,359-362 @ v1.32.0`).
 fn validate_sa_run_id(run_id: &str) -> Result<(), Status> {
-    if !run_id.is_empty() && uuid::Uuid::parse_str(run_id).is_err() {
+    if !run_id.is_empty() && translate::go_uuid(run_id, translate::GoUuid::Parse).is_none() {
         return Err(Status::invalid_argument(
             "invalid run id: must be a valid UUID",
+        ));
+    }
+    Ok(())
+}
+
+/// An activity operator call that names a workflow goes on to that workflow's
+/// history, which loads the run and validates its ID as sent, more strictly
+/// than the activity validator's parse
+/// (chasm/lib/activity/handler.go:377-398, service/history/workflow/cache/cache.go:435-437 @ v1.32.0).
+fn validate_workflow_activity_run_id(run_id: &str) -> Result<(), Status> {
+    if !run_id.is_empty() && translate::go_uuid(run_id, translate::GoUuid::Validate).is_none() {
+        return Err(Status::invalid_argument(
+            crate::workflow_service::HISTORY_INVALID_RUN_ID,
         ));
     }
     Ok(())
@@ -1001,6 +1017,7 @@ fn validate_sa_request_metadata(
             max_id_length
         )));
     }
+    check_text("RequestId", request_id).map_err(Status::invalid_argument)?;
     Ok(())
 }
 
@@ -1348,6 +1365,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         mut request: Request<workflowservice::RespondWorkflowTaskCompletedRequest>,
     ) -> Result<Response<workflowservice::RespondWorkflowTaskCompletedResponse>, Status> {
+        const METHOD: &str = "respond_workflow_task_completed";
+        let started = std::time::Instant::now();
         let headers = metadata_to_header_map(request.metadata());
         let req = request.get_mut();
         let reply = self
@@ -1358,46 +1377,65 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 std::mem::take(&mut req.task_token),
                 Action::RespondWorkflowTaskCompleted,
             )
-            .await?;
-        let versioned_options =
-            translate::completion_deployment_options(req).map_err(proto_conversion_status)?;
-        // Owner-local queries and updates must see the original wire request.
-        if let Some(mut client) = self.workflow_reply_client(&headers, &reply).await? {
+            .await
+            .inspect_err(|error| {
+                crate::workflow_service::record_unobserved_edge_error(
+                    METHOD,
+                    started,
+                    crate::workflow_service::grpc_error_code(error),
+                );
+            })?;
+        // Routing can load the run. Identity and versioning errors must win
+        // first, even on a page (service/frontend/workflow_handler.go:1218-1244
+        // @ v1.32.0). Count local refusals in the observed call below. The
+        // owner of the queries and updates counts each forwarded reply it
+        // answers; a forward that gets no answer is counted here.
+        let versioned_options = translate::completion_deployment_options(req);
+        if versioned_options.is_ok()
+            && let Some(mut client) = self
+                .workflow_reply_client(&headers, &reply)
+                .await
+                .inspect_err(|status| {
+                    crate::workflow_service::record_unobserved_edge_error(
+                        METHOD,
+                        started,
+                        crate::workflow_service::status_error_code(status.code()),
+                    );
+                })?
+        {
             request.get_mut().task_token = reply.into_task_token();
             return client
                 .respond_workflow_task_completed(Self::forwarded_workflow_reply(request))
                 .await
                 .map(Self::forwarded_workflow_reply_response)
-                .map_err(Self::forwarded_workflow_reply_error);
+                .map_err(|status| {
+                    // The owner counts every call it answers. A status the
+                    // client built from a transport error carries that error
+                    // as its source and means no answer arrived, so this node
+                    // counts the call. If the owner did handle it and only its
+                    // answer was lost, both count it: the two cannot be told
+                    // apart here, and a call nobody counts would hide the
+                    // failure from operators.
+                    if std::error::Error::source(&status).is_some() {
+                        crate::workflow_service::record_unobserved_edge_error(
+                            METHOD,
+                            started,
+                            crate::workflow_service::status_error_code(status.code()),
+                        );
+                    }
+                    Self::forwarded_workflow_reply_error(status)
+                });
         }
-        let mut request = request.into_inner();
-        // A Nexus registry error must not mask the runtime's task, pause,
-        // versioning or pagination refusal. Only complete replies have commands
-        // to process (service/history/api/respondworkflowtaskcompleted/api.go:202-291,833-840 @ v1.32.0).
-        let refusal = if translate::is_completion_page(&request) {
-            None
-        } else {
-            translate::disable_eager_activity_for_buggy_clients(&mut request, &headers);
-            self.inner
-                .nexus_command_refusal(&reply, &request.commands)
-                .await?
-        };
-        let edge_req = translate::translate_completion(
-            request,
-            self.inner.identities().as_ref(),
-            refusal,
-            versioned_options,
-        )
-        .map_err(proto_conversion_status)?;
+        let request = request.into_inner();
         debug!(
-            num_commands = edge_req.commands.len(),
-            num_query_results = edge_req.query_results.len(),
-            num_messages = edge_req.messages.len(),
+            num_commands = request.commands.len(),
+            num_query_results = request.query_results.len(),
+            num_messages = request.messages.len(),
             "respond_workflow_task_completed"
         );
         let edge_resp = self
             .inner
-            .respond_workflow_task_completed_admitted(&headers, reply, edge_req)
+            .respond_wire_workflow_task_completed(&headers, reply, request, versioned_options)
             .await?;
         debug!("respond_workflow_task_completed success");
         Ok(Response::new(translate::completed_response_to_proto(
@@ -2694,6 +2732,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .as_ref()
             .map(|namespace| namespace.namespace_id)
             .ok_or_else(|| Status::internal("worker shutdown admitted without namespace"))?;
+        check_text("TaskQueue", &req.task_queue).map_err(Status::invalid_argument)?;
+        check_text("TaskQueue", &req.sticky_task_queue).map_err(Status::invalid_argument)?;
         let shutdown_heartbeat = req.worker_heartbeat.map(|proto| {
             worker_heartbeat::worker_heartbeat_from_proto(
                 namespace_id,
@@ -2860,6 +2900,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = self
             .admit_namespace_call(&headers, &req.namespace, Action::DescribeSchedule)
             .await?;
+        check_text("ScheduleId", &req.schedule_id).map_err(Status::invalid_argument)?;
         let schedule_id = tokeira_runtime::ScheduleId(req.schedule_id);
         let store = self.inner.schedule_store();
         let mut entry = store
@@ -2938,6 +2979,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = self
             .admit_namespace_call(&headers, &req.namespace, Action::ListScheduleMatchingTimes)
             .await?;
+        check_text("ScheduleId", &req.schedule_id).map_err(Status::invalid_argument)?;
         let schedule_id = tokeira_runtime::ScheduleId(req.schedule_id);
         let store = self.inner.schedule_store();
         let entry = store
@@ -2969,6 +3011,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = self
             .admit_namespace_call(&headers, &req.namespace, Action::DeleteSchedule)
             .await?;
+        check_text("ScheduleId", &req.schedule_id).map_err(Status::invalid_argument)?;
         let schedule_id = tokeira_runtime::ScheduleId(req.schedule_id);
         self.inner
             .schedule_store()
@@ -3106,6 +3149,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             return Err(Status::invalid_argument("update_ref.update_id is required"));
         }
 
+        check_text("WorkflowId", &execution.workflow_id).map_err(Status::invalid_argument)?;
+        check_text("RunId", &execution.run_id).map_err(Status::invalid_argument)?;
         let wait_policy = match req
             .wait_policy
             .as_ref()
@@ -3742,6 +3787,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let spec = req
             .spec
             .ok_or_else(|| Status::invalid_argument("Rule Specification is not set."))?;
+        check_text("Workflow Rule Id", &spec.id).map_err(Status::invalid_argument)?;
         if spec.id.is_empty() {
             return Err(Status::invalid_argument("Workflow Rule ID is not set."));
         }
@@ -3772,6 +3818,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         }
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
+        check_text("Workflow Rule Id", &req.rule_id).map_err(Status::invalid_argument)?;
         if req.rule_id.is_empty() {
             return Err(Status::invalid_argument("Workflow Rule ID is not set."));
         }
@@ -3797,6 +3844,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         }
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
+        check_text("Workflow Rule Id", &req.rule_id).map_err(Status::invalid_argument)?;
         if req.rule_id.is_empty() {
             return Err(Status::invalid_argument("Workflow Rule ID is not set."));
         }
@@ -3852,6 +3900,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = self
             .admit_namespace_call(&headers, &req.namespace, Action::UpdateTaskQueueConfig)
             .await?;
+        check_text("TaskQueue", &req.task_queue).map_err(Status::invalid_argument)?;
         if req.task_queue.trim().is_empty() {
             return Err(Status::invalid_argument("task queue is required"));
         }
@@ -3952,6 +4001,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             &req.run_id,
         )?;
         validate_sa_reason(true, &req.reason, "PauseActivityExecution")?;
+        validate_workflow_activity_run_id(&req.run_id)?;
         let legacy = workflowservice::PauseActivityRequest {
             namespace: req.namespace,
             identity: req.identity,
@@ -3966,7 +4016,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             request_id: req.request_id,
         };
         let edge = translate::pause_activity_to_edge(legacy).map_err(proto_conversion_status)?;
-        self.inner.pause_activity_admitted(ctx, edge).await?;
+        super::deadline::within_deadline(&headers, self.inner.pause_activity_admitted(ctx, edge))
+            .await?;
         Ok(Response::new(
             workflowservice::PauseActivityExecutionResponse {},
         ))
@@ -3993,6 +4044,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             &req.run_id,
         )?;
 
+        validate_workflow_activity_run_id(&req.run_id)?;
         let legacy = workflowservice::UnpauseActivityRequest {
             namespace: req.namespace,
             identity: req.identity,
@@ -4008,7 +4060,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             reset_heartbeat: false,
         };
         let edge = translate::unpause_activity_to_edge(legacy).map_err(proto_conversion_status)?;
-        self.inner.unpause_activity_admitted(ctx, edge).await?;
+        super::deadline::within_deadline(&headers, self.inner.unpause_activity_admitted(ctx, edge))
+            .await?;
         Ok(Response::new(
             workflowservice::UnpauseActivityExecutionResponse {},
         ))
@@ -4035,6 +4088,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             &req.run_id,
         )?;
 
+        validate_workflow_activity_run_id(&req.run_id)?;
         let legacy = workflowservice::ResetActivityRequest {
             namespace: req.namespace,
             identity: req.identity,
@@ -4051,7 +4105,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             restore_original_options: req.restore_original_options,
         };
         let edge = translate::reset_activity_to_edge(legacy).map_err(proto_conversion_status)?;
-        self.inner.reset_activity_admitted(ctx, edge).await?;
+        super::deadline::within_deadline(&headers, self.inner.reset_activity_admitted(ctx, edge))
+            .await?;
         Ok(Response::new(
             workflowservice::ResetActivityExecutionResponse {},
         ))
@@ -4079,6 +4134,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         )?;
         translate::validate_activity_execution_options(&mut req)
             .map_err(proto_conversion_status)?;
+        validate_workflow_activity_run_id(&req.run_id)?;
         let legacy = workflowservice::UpdateActivityOptionsRequest {
             namespace: req.namespace,
             identity: req.identity,
@@ -4095,10 +4151,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         };
         let edge =
             translate::update_activity_options_to_edge(legacy).map_err(proto_conversion_status)?;
-        let result = self
-            .inner
-            .update_activity_options_admitted(ctx, edge)
-            .await?;
+        let result = super::deadline::within_deadline(
+            &headers,
+            self.inner.update_activity_options_admitted(ctx, edge),
+        )
+        .await?;
         Ok(Response::new(
             workflowservice::UpdateActivityExecutionOptionsResponse {
                 activity_options: translate::update_activity_options_to_proto(result)
@@ -4851,6 +4908,7 @@ mod tests {
 
     mod schedule_search;
     mod standalone;
+    mod visibility;
     mod worker_inventory;
 
     use tokeira_storage::WriteFence;
@@ -6371,6 +6429,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nul_namespace_is_absent_and_only_registration_checks_storage_text() {
+        let grpc = describe_namespace_service(None, false).await;
+        for (global, seconds, message) in [
+            (true, 0, "Cannot register global namespace when not enabled"),
+            (false, 0, "A valid retention period is not set on request."),
+            (
+                false,
+                86_400,
+                "Namespace must not contain the NUL character (U+0000).",
+            ),
+        ] {
+            let error = grpc
+                .register_namespace(Request::new(workflowservice::RegisterNamespaceRequest {
+                    namespace: "ns\0".into(),
+                    is_global_namespace: global,
+                    workflow_execution_retention_period: Some(prost_types::Duration {
+                        seconds,
+                        nanos: 0,
+                    }),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(error.message(), message);
+        }
+        let status = grpc
+            .describe_workflow_execution(Request::new(
+                workflowservice::DescribeWorkflowExecutionRequest {
+                    namespace: "ns\0".into(),
+                    execution: Some(tokeira_proto::common::WorkflowExecution {
+                        workflow_id: "id".into(),
+                        ..Default::default()
+                    }),
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        assert_eq!(status.message(), "Namespace ns\0 is not found.");
+        assert!(
+            crate::grpc::errors::status_details(&status)[0]
+                .0
+                .ends_with("NamespaceNotFoundFailure")
+        );
+    }
+
+    #[tokio::test]
     async fn duplicate_register_names_the_namespace_with_a_typed_detail() {
         let grpc = describe_namespace_service(None, false).await;
         for name in ["metadata", "my \"quoted\" (name)"] {
@@ -6932,13 +7038,26 @@ mod tests {
         assert_eq!(not_found.code(), tonic::Code::NotFound);
 
         // Malformed run id → INVALID_ARGUMENT with history's text, before the
-        // lookup (service/history/workflow/cache/cache.go:427-429 @ v1.31.0).
-        let bad_run = grpc
-            .update_workflow_execution_options(Request::new(request("not-a-uuid")))
-            .await
-            .unwrap_err();
-        assert_eq!(bad_run.code(), tonic::Code::InvalidArgument);
-        assert_eq!(bad_run.message(), "RunId is not valid UUID.");
+        // lookup (service/history/workflow/cache/cache.go:435-437 @ v1.32.0).
+        // google/uuid validates a braced form but not other brackets.
+        for run_id in ["not-a-uuid", "[0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9]"] {
+            let bad_run = grpc
+                .update_workflow_execution_options(Request::new(request(run_id)))
+                .await
+                .unwrap_err();
+            assert_eq!(bad_run.code(), tonic::Code::InvalidArgument);
+            assert_eq!(bad_run.message(), "RunId is not valid UUID.");
+        }
+        for run_id in [
+            "URN:UUID:0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9",
+            "{0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9}",
+        ] {
+            let missing = grpc
+                .update_workflow_execution_options(Request::new(request(run_id)))
+                .await
+                .unwrap_err();
+            assert_eq!(missing.code(), tonic::Code::NotFound, "{run_id}");
+        }
 
         // An absent mask, then absent options, are refused before the lookup
         // (service/frontend/workflow_handler.go:6811-6817 @ v1.31.0).
@@ -6986,6 +7105,38 @@ mod tests {
     }
 
     #[test]
+    fn nul_does_not_mask_activity_or_namespace_validation() {
+        let (grpc, _) = versioning_test_service();
+        let error = grpc.validate_activity_by_id("", None, "w\0").unwrap_err();
+        assert_eq!(error.message(), "ActivityId is not set on request.");
+        grpc.validate_activity_by_id("a", Some("worker\0"), "w")
+            .unwrap();
+        assert_eq!(
+            validate_sa_activity_id("a\0", 1).unwrap_err().message(),
+            "activity ID exceeds length limit. Length=2 Limit=1"
+        );
+        assert_eq!(
+            validate_sa_request_metadata(true, 1, "r\0", "")
+                .unwrap_err()
+                .message(),
+            "request ID exceeds length limit. Length=2 Limit=1"
+        );
+        assert_eq!(
+            validate_sa_request_metadata(true, 1, "", "i\0")
+                .unwrap_err()
+                .message(),
+            "identity exceeds length limit. Length=2 Limit=1"
+        );
+        let name = format!(
+            "{}\0",
+            "x".repeat(crate::namespace_cache::MAX_NAMESPACE_NAME_LENGTH)
+        );
+        let status =
+            Status::from(crate::interceptors::check_namespace_name_length(&name).unwrap_err());
+        assert_eq!(status.message(), "Namespace length exceeds limit.");
+    }
+
+    #[test]
     fn standalone_activity_id_validation_matches_v131_messages() {
         // Mirrors `chasm/lib/activity/validator.go @ v1.31.0` and the conformance
         // `TestStandaloneActivityTestSuite/TestDelete/RequestValidations` expectations.
@@ -7008,6 +7159,20 @@ mod tests {
         let bad_run = validate_sa_run_id("invalid-run-id").unwrap_err();
         assert_eq!(bad_run.code(), tonic::Code::InvalidArgument);
         assert_eq!(bad_run.message(), "invalid run id: must be a valid UUID");
+        // google/uuid's parse takes any form its validation does, and ignores
+        // the characters around a 38-character one. A workflow's history then
+        // validates the ID as sent, so only it refuses that form.
+        let canonical = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9";
+        let upper_urn = format!("URN:UUID:{}", canonical.to_uppercase());
+        let unbraced = format!("x{canonical}y");
+        for run_id in [upper_urn.as_str(), unbraced.as_str()] {
+            assert!(validate_sa_run_id(run_id).is_ok(), "{run_id}");
+        }
+        assert!(validate_workflow_activity_run_id("").is_ok());
+        assert!(validate_workflow_activity_run_id(&upper_urn).is_ok());
+        let unbraced = validate_workflow_activity_run_id(&unbraced).unwrap_err();
+        assert_eq!(unbraced.code(), tonic::Code::InvalidArgument);
+        assert_eq!(unbraced.message(), "RunId is not valid UUID.");
 
         // The enable gate: validation is skipped when disabled so a present-but-off
         // bridge still answers UNIMPLEMENTED (baseline) rather than InvalidArgument.
@@ -7604,11 +7769,13 @@ mod tests {
         let (grpc, _broker) = worker_heartbeat_test_service().await;
         let store = grpc.inner.heartbeat_store();
 
+        let mut heartbeat = test_worker_heartbeat("worker-a");
+        heartbeat.task_queue.push('\0');
         grpc.record_worker_heartbeat(Request::new(
             workflowservice::RecordWorkerHeartbeatRequest {
                 namespace: "default".to_string(),
                 identity: "client".to_string(),
-                worker_heartbeat: vec![test_worker_heartbeat("worker-a")],
+                worker_heartbeat: vec![heartbeat.clone()],
                 resource_id: String::new(),
             },
         ))
@@ -7629,7 +7796,7 @@ mod tests {
         assert_eq!(
             worker_heartbeat::worker_heartbeat_to_proto(&stored)
                 .expect("encoded heartbeat should decode"),
-            test_worker_heartbeat("worker-a")
+            heartbeat
         );
     }
 

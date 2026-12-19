@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow calls including query and history retry while a successor awaits publication. Signal-with-start and update-with-start recheck reuse when a run finishes.
+time: 2026-12-18T00:54:40+00:00
+custom:
+    Slice: dc8a59f4-2e2e-4762-97f8-a97a4260f78d

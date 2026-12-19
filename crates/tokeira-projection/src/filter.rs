@@ -20,12 +20,36 @@ use crate::{store::VisibilityStore, types::CompiledFilter};
 
 mod query;
 
-pub use query::{CompiledQuery, QueryRefusal, QuerySurface, compile_query};
+pub use query::{CompiledQuery, QueryRefusal, QuerySurface, compile_query, is_go_printable};
+
+/// A failure that SQL would report only after conversion and cursor
+/// validation. Grouped counts use a distinct operation name.
+#[derive(Debug, thiserror::Error)]
+#[error("{cause}")]
+pub(crate) struct SqlFailure {
+    pub(crate) cause: SqlFailureCause,
+    pub(crate) grouped: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SqlFailureCause {
+    /// Use pgx's message (pgconn/errors.go:53-55 in pgx v5.10.0) because
+    /// lib/pq's character offset refers to SQL generated only by Temporal.
+    #[error("ERROR: operator does not exist: {column_type} {operator} record (SQLSTATE 42883)")]
+    ScalarTuple {
+        column_type: &'static str,
+        operator: &'static str,
+    },
+}
 
 /// Preserves registry availability failures separately from invalid predicates.
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
-pub(crate) struct AttributeLookupError(#[from] pub(crate) anyhow::Error);
+pub struct AttributeLookupError(
+    /// The provider's original error, including any typed persistence limit.
+    #[from]
+    pub anyhow::Error,
+);
 
 /// Compile a query as the embedder component surface reads it, returning only the
 /// filter. Callers that serve a public endpoint use [`compile_query`] with that

@@ -7,8 +7,8 @@ use super::{
     *,
 };
 use crate::{
-    successor::started_event_inputs,
-    timeout::{WorkflowTimeoutViolation, submit_workflow_timeout},
+    successor::{SuccessorPlan, build_successor_start, started_event_inputs},
+    timeout::{WorkflowTimeoutViolation, evaluate_workflow_timeout, submit_workflow_timeout},
     update::{UpdateResolution, UpdateWaitPolicy},
 };
 use metrics_util::debugging::DebuggingRecorder;
@@ -16,9 +16,10 @@ use proptest::prelude::*;
 use prost::Message as _;
 use std::sync::atomic::Ordering;
 use tokeira_kernel::{
-    BasicKernel, HistoryEvent, Kernel, Link, OfferedBuild, RetryState, StartWorkflowTaskRequest,
-    VersioningBehavior, VersioningOverride, WorkerDeploymentVersionRef, WorkerVersionStamp,
-    WorkflowStartDelayElapsedRequest, WorkflowTaskWorkerVersion, WorkflowVersioningInfo,
+    BasicKernel, HistoryEvent, Kernel, Link, OfferedBuild, ReplayContext, RetryState,
+    StartWorkflowTaskRequest, VersioningBehavior, VersioningOverride, WorkerDeploymentVersionRef,
+    WorkerVersionStamp, WorkflowStartDelayElapsedRequest, WorkflowTaskWorkerVersion,
+    WorkflowVersioningInfo,
 };
 use tokeira_proto::failure::{ApplicationFailureInfo, Failure, failure::FailureInfo};
 use tokeira_storage::{InMemoryStore, WorkerDeploymentRepository, WriteFence};
@@ -913,6 +914,142 @@ async fn invalid_duration_commands_fail_and_reschedule_atomically() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn continue_as_new_timeouts_reach_both_events_and_the_run_deadline() {
+    for (requested_run, requested_task, expected_run, expected_task) in [
+        (None, 0, 30, 7),
+        (Some(5), 0, 5, 5),
+        (Some(90), 80, 60, 60),
+        (Some(40), 10, 40, 10),
+    ] {
+        let (_, runtime) = timer_deadline_tests::fixture().await;
+        let mut start = timer_deadline_tests::start(&runtime, false);
+        start.workflow_execution_timeout = Some(Duration::seconds(60));
+        start.workflow_run_timeout = Some(Duration::seconds(30));
+        start.workflow_task_timeout = Duration::seconds(7);
+        runtime.start_workflow(start.clone()).await.unwrap();
+        let mut completion = completion(&runtime, &start).await;
+        let mut requested = start.clone();
+        requested.workflow_run_timeout = requested_run.map(Duration::seconds);
+        requested.workflow_task_timeout = Duration::seconds(requested_task);
+        let command = continue_command(&requested);
+        completion.commands = vec![if requested_run.is_none() {
+            WorkflowCommand::ContinueAsNewWithBackoff {
+                command: Box::new(command),
+                backoff: Duration::seconds(2),
+            }
+        } else {
+            command
+        }];
+        runtime.complete_workflow_task(completion).await.unwrap();
+        let (state, started) = successor(&runtime, &start).await.unwrap();
+        let history = runtime
+            .repo
+            .read_history(start.run_key, 0, 64)
+            .await
+            .unwrap();
+        let HistoryEventKind::WorkflowExecutionContinuedAsNew {
+            workflow_run_timeout,
+            workflow_task_timeout,
+            ..
+        } = history.last().unwrap().kind
+        else {
+            panic!("expected continued-as-new close")
+        };
+        let expected = (
+            Some(Duration::seconds(expected_run)),
+            Duration::seconds(expected_task),
+        );
+        assert_eq!((workflow_run_timeout, workflow_task_timeout), expected);
+        let HistoryEventKind::WorkflowExecutionStartedV2 {
+            workflow_run_timeout,
+            workflow_task_timeout,
+            ..
+        } = started.kind
+        else {
+            panic!("expected successor start")
+        };
+        assert_eq!((workflow_run_timeout, workflow_task_timeout), expected);
+        assert_eq!(
+            (state.workflow_run_timeout, state.workflow_task_timeout),
+            expected
+        );
+        let tracked = runtime
+            .workflow_timeout_tracking
+            .snapshot()
+            .into_iter()
+            .find(|entry| entry.run_key == state.run_key)
+            .unwrap();
+        assert_eq!(tracked.workflow_run_timeout, expected.0);
+        if requested_run.is_none() {
+            let due = state.started_at + Duration::seconds(32);
+            assert_eq!(
+                evaluate_workflow_timeout(&tracked, due - Duration::NANOSECOND),
+                None
+            );
+            assert_eq!(
+                evaluate_workflow_timeout(&tracked, due + Duration::NANOSECOND),
+                Some(WorkflowTimeoutViolation::RunTimeout)
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_preserves_a_continued_as_new_event_without_a_run_timeout() {
+    let runtime = runtime().await;
+    let mut start = request(vec![1]);
+    start.workflow_execution_timeout = Some(Duration::minutes(1));
+    start.workflow_run_timeout = Some(Duration::seconds(30));
+    start.workflow_task_timeout = Duration::seconds(7);
+    let mut completion = seed_history(&runtime, &start, 0).await;
+    completion.commands = vec![continue_command(&start)];
+    let mut close = BasicKernel
+        .apply(
+            runtime.repo.load_run(start.run_key).await.unwrap(),
+            Command::WorkflowTaskCompleted(completion),
+        )
+        .unwrap();
+    let HistoryEventKind::WorkflowExecutionContinuedAsNew {
+        workflow_run_timeout,
+        workflow_task_timeout,
+        ..
+    } = &mut close.history_events.last_mut().unwrap().kind
+    else {
+        panic!("expected continued-as-new close")
+    };
+    *workflow_run_timeout = None;
+    *workflow_task_timeout = Duration::seconds(10);
+    let successor = build_successor_start(
+        &close,
+        Some(&SuccessorPlan::ContinueAsNew { links: Vec::new() }),
+        clock() + Duration::seconds(1),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(successor.workflow_run_timeout, None);
+    assert_eq!(successor.workflow_task_timeout, Duration::seconds(10));
+    let context = ReplayContext {
+        run_key: successor.run_key,
+        namespace_id: successor.namespace_id,
+        workflow_id: successor.workflow_id.clone(),
+        run_id: successor.run_id,
+        deployment: None,
+        build_id: None,
+        parent_run_key: None,
+        parent_workflow_id: None,
+        first_run_started_at: successor.first_run_started_at,
+    };
+    let opened = BasicKernel
+        .apply(LoadedRun::Absent, Command::Start(successor))
+        .unwrap();
+    let replayed = BasicKernel
+        .replay_history_prefix(context, &opened.history_events)
+        .unwrap();
+    assert_eq!(replayed.workflow_run_timeout, None);
+    assert_eq!(replayed.workflow_task_timeout, Duration::seconds(10));
+}
+
+#[tokio::test(start_paused = true)]
 async fn continue_as_new_records_capped_backoff_in_successor_history() {
     let runtime = runtime().await;
     let start = request(vec![1]);
@@ -1739,6 +1876,28 @@ async fn legacy_build_queries_share_the_worker_directive() {
     }
 }
 
+/// Each `outcome` the completion counter recorded, with its count.
+fn completion_outcomes(
+    recorder: &DebuggingRecorder,
+) -> Vec<(String, metrics_util::debugging::DebugValue)> {
+    recorder
+        .snapshotter()
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == crate::metrics::WORKFLOW_TASK_COMPLETED_TOTAL)
+        .map(|(key, .., value)| {
+            let outcome = key
+                .key()
+                .labels()
+                .find(|label| label.key() == "outcome")
+                .map(|label| label.value().to_owned())
+                .unwrap_or_default();
+            (outcome, value)
+        })
+        .collect()
+}
+
 #[tokio::test(start_paused = true)]
 async fn ordinary_completion_version_refusals_preserve_stored_task_and_effects() {
     for expected in [
@@ -1868,13 +2027,13 @@ async fn ordinary_completion_version_refusals_preserve_stored_task_and_effects()
                 .len(),
             1
         );
-        assert!(
-            !recorder
-                .snapshotter()
-                .snapshot()
-                .into_vec()
-                .iter()
-                .any(|(key, ..)| key.key().name() == crate::metrics::WORKFLOW_TASK_COMPLETED_TOTAL)
+        // A refusal that commits nothing counts once as rejected.
+        assert_eq!(
+            completion_outcomes(&recorder),
+            [(
+                "rejected".to_owned(),
+                metrics_util::debugging::DebugValue::Counter(1)
+            )]
         );
         if matches!(expected, crate::WorkflowTaskPageError::WrongBuild { .. }) {
             reply.commands.clear();
@@ -1888,6 +2047,35 @@ async fn ordinary_completion_version_refusals_preserve_stored_task_and_effects()
                 .unwrap();
         }
     }
+}
+
+// A storage read that fails before the commit leaves the call's effect
+// unknown, so it counts as a failure, once.
+#[tokio::test(start_paused = true)]
+async fn a_completion_whose_storage_read_fails_counts_as_failure() {
+    let runtime = runtime().await;
+    let start = request(vec![1]);
+    runtime.start_workflow(start.clone()).await.unwrap();
+    let mut reply = start_task(&runtime, &start).await;
+    reply.commands = vec![WorkflowCommand::CompleteWorkflow {
+        result: Payloads::default(),
+    }];
+    let history = runtime.repo.history_snapshot().await;
+    runtime.repo.fail_history_event_reads(1).await;
+    let recorder = DebuggingRecorder::new();
+    let _guard = ::metrics::set_default_local_recorder(&recorder);
+    runtime
+        .complete_workflow_task_with_deployment(reply, CompletionDeployment::None)
+        .await
+        .expect_err("the successor's start event cannot be read");
+    assert_eq!(runtime.repo.history_snapshot().await, history);
+    assert_eq!(
+        completion_outcomes(&recorder),
+        [(
+            "failure".to_owned(),
+            metrics_util::debugging::DebugValue::Counter(1)
+        )]
+    );
 }
 
 #[tokio::test]

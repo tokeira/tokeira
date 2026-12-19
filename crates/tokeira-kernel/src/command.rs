@@ -874,6 +874,14 @@ pub struct CancelRequest {
     /// `WorkflowExecutionCancelRequested` history event.
     #[serde(default)]
     pub links: Vec<Link>,
+    /// The caller's `first_execution_run_id`, exactly as sent. A closed run
+    /// still takes the cancel as a no-op. An open run whose chain did not
+    /// start with this run, compared as text with the standard form,
+    /// refuses it before the already-requested no-op, and nothing is
+    /// recorded. v1.32.0 never validates the ID; it compares it under the
+    /// run's lock (service/history/api/requestcancelworkflow/api.go:31-81 @ v1.32.0).
+    #[serde(default)]
+    pub first_execution_run_id: Option<String>,
     /// Caller-supplied request context for dedupe and tracing.
     pub request: RequestContext,
     /// Wall-clock time the command was accepted.
@@ -894,6 +902,14 @@ pub struct TerminateRequest {
     /// `WorkflowExecutionTerminated` history event.
     #[serde(default)]
     pub links: Vec<Link>,
+    /// The caller's `first_execution_run_id`, exactly as sent. A closed run
+    /// answers that it already completed. An open run whose chain did not
+    /// start with this run, compared as text with the standard form,
+    /// refuses the terminate, and nothing is recorded. v1.32.0 never
+    /// validates the ID; it compares it under the run's lock
+    /// (service/history/api/terminateworkflow/api.go:32-56 @ v1.32.0).
+    #[serde(default)]
+    pub first_execution_run_id: Option<String>,
     /// Caller-supplied request context for dedupe and tracing.
     pub request: RequestContext,
     /// Wall-clock time the command was accepted.
@@ -910,12 +926,19 @@ pub struct ResetRequest {
     /// Pre-assigned run ID for the new (reset) run.
     pub new_run_id: RunId,
     /// Exclude signals from the post-fork event reapply (derived from
-    /// `ResetReapplyType`/`ResetReapplyExcludeTypes`, resetworkflow/api.go:199-219).
+    /// `ResetReapplyType`/`ResetReapplyExcludeTypes`,
+    /// service/history/api/resetworkflow/api.go:233-259 @ v1.32.0).
     #[serde(default)]
     pub reapply_exclude_signal: bool,
     /// Exclude updates from the post-fork event reapply.
     #[serde(default)]
     pub reapply_exclude_update: bool,
+    /// Excluding every type skips the base's tail and all later runs. If the
+    /// base is current, child events and options updates flushed by termination
+    /// are still eligible for reapply
+    /// (service/history/ndc/workflow_resetter.go:179-203,730-734,1038-1102,1380-1391 @ v1.32.0).
+    #[serde(default)]
+    pub reapply_exclude_all: bool,
     /// Ordered versioning changes applied to the successor before its fresh WFT.
     #[serde(default)]
     pub post_reset_versioning_overrides: Vec<VersioningOverrideChange>,
@@ -1918,8 +1941,10 @@ pub struct WorkflowTaskFailedRequest {
     /// Reset-only: the post-fork events the resetter reapplies onto the
     /// successor branch, emitted BETWEEN the authored `WorkflowTaskFailed`
     /// and the freshly-scheduled workflow task (empty for a normal failure).
-    /// The lane populates this from the base run's post-fork history filtered
-    /// by the request's reapply exclude bits (`collect_reset_reapply`).
+    /// The coordinator filters the base's tail and its continue-as-new
+    /// chain. Excluding all skips that walk, but when the base is current
+    /// its termination can still flush child and options events for reapply
+    /// (service/history/ndc/workflow_resetter.go:179-203,730-734,1038-1102 @ v1.32.0).
     #[serde(default)]
     pub reset_reapply: Vec<HistoryEventKind>,
     /// Persisted History Size of the run this command applies to. Used only
@@ -2703,13 +2728,15 @@ pub enum WorkflowCommand {
     /// the compatibility edge; this sentinel lets the pure kernel author the
     /// durable v1.31.0 failure event atomically with WFT rescheduling.
     InvalidSearchAttributes { message: String },
-    /// Preserve wire validation errors (durations and child override shape)
-    /// that the typed command cannot represent until the kernel can atomically fail
-    /// and reschedule the workflow task. Continue-as-new context is resolved
+    /// Preserve wire validation errors that the typed command cannot represent
+    /// (durations, text refusals and child override shape) until the kernel can
+    /// atomically fail and reschedule the task. Continue-as-new context is resolved
     /// against the authoritative run, because omitted names inherit its values.
     /// An activity schedule carries its task queue too, because `1.32.0` checks
     /// the queue before the retry policy and the timeouts, and only the run
-    /// knows whether its own queue exempts a reserved one.
+    /// knows whether its own queue exempts a reserved one. Both names are the
+    /// wire text; the kernel escapes the queue where `1.32.0` prints it as
+    /// protobuf text.
     InvalidDuration {
         cause: WorkflowTaskFailedCause,
         message: String,
@@ -2732,6 +2759,70 @@ pub enum WorkflowCommand {
     StartTimerWithTimeout { timer_id: String, timeout: Duration },
     /// Preserve command order and the task fence without consulting the registry in the kernel.
     InvalidNexusOperation { refusal: NexusCommandRefusal },
+    /// The edge could not bind this command's target namespace. History looks
+    /// the target up before checking the command's attributes and stops the
+    /// whole completion on a miss, so earlier commands still decide first
+    /// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-185,985-993,1161-1170,1274-1282 @ v1.32.0).
+    UnresolvedTargetNamespace { refusal: TargetNamespaceRefusal },
+    /// A command whose declared type names attributes it does not carry.
+    /// History dispatches on the declared type and reads that type's
+    /// attributes, so a missing or mismatched set fails the task with that
+    /// type's cause when the command is reached. For example, a declared
+    /// `StartTimer` carrying `CompleteWorkflowExecution` attributes gives
+    /// `BAD_START_TIMER_ATTRIBUTES` with `StartTimerCommandAttributes is not
+    /// set on StartTimerCommand.` A close type checks for buffered events
+    /// first, as its handler does
+    /// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:289-345,801-803,1047-1049,
+    /// service/history/api/command_attr_validator.go:56-470 @ v1.32.0).
+    MissingAttributes {
+        cause: WorkflowTaskFailedCause,
+        message: String,
+    },
+    /// A refusal the edge finds on receipt that v1.32.0 makes only after it
+    /// has loaded the run and matched the task: an invalid command sequence,
+    /// or a NUL in a request field Tokeira stores as text. The edge sends it
+    /// as the completion's only command. The kernel refuses it right after the
+    /// task match and the pause check, before anything is recorded, so a
+    /// missing run, a stale token or a closed run answers first and nothing
+    /// is committed
+    /// (service/history/api/respondworkflowtaskcompleted/api.go:132-243,
+    /// workflow_task_completed_handler.go:168-175 @ v1.32.0).
+    ///
+    /// A heartbeat reply whose heartbeat has expired is timed out instead,
+    /// and that path stores only the sticky queue and the identity bound to
+    /// it (api.go:304-365 @ v1.32.0). `on_timeout` is the refusal for that
+    /// text alone. The kernel raises it only if the timeout records the
+    /// request's sticky affinity; otherwise the timeout answers.
+    RefusedOnReceipt {
+        message: String,
+        on_timeout: Option<String>,
+    },
+}
+
+/// The registry's answer for a command target the edge could not bind. The
+/// lookup is a read before the commit; this outcome carries it into the pure
+/// transition, which refuses only when it reaches the command.
+///
+/// A deleted namespace is not a refusal. v1.32.0's registry keeps deleted
+/// entries, so history binds the target and records the command, and its
+/// transfer task proceeds as for any namespace; only one the registry no
+/// longer holds gives `NAMESPACE_NOT_FOUND`
+/// (common/namespace/nsregistry/registry.go:558-570,
+/// service/history/transfer_queue_active_task_executor.go:692-709,2001-2032 @ v1.32.0).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TargetNamespaceRefusal {
+    /// No namespace has this name. A name no store can hold is never looked
+    /// up and is equally absent.
+    NotFound(String),
+}
+
+impl std::fmt::Display for TargetNamespaceRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // common/namespace/nsregistry/registry.go:768 @ v1.32.0.
+            Self::NotFound(name) => write!(f, "Namespace {name} is not found."),
+        }
+    }
 }
 
 /// The command position decides whether a Nexus refusal can take effect

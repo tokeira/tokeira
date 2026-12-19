@@ -238,6 +238,7 @@ async fn a_lost_fence_ends_a_deletion() {
         .submit(
             run_key,
             Command::Terminate(tokeira_kernel::TerminateRequest {
+                first_execution_run_id: None,
                 reason: "lease-fence".to_owned(),
                 details: None,
                 identity: "lease-fence".to_owned(),
@@ -493,6 +494,7 @@ mod system_nexus {
         let lane = runtime.pick_lane(record.run_key);
         let now = OffsetDateTime::now_utc();
         let close = Command::Terminate(tokeira_kernel::TerminateRequest {
+            first_execution_run_id: None,
             reason: "closed".into(),
             details: None,
             identity: "client".into(),

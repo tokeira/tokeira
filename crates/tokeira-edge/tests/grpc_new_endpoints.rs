@@ -59,12 +59,12 @@ fn worker_poll<T>(message: T) -> Request<T> {
 }
 
 struct StoreExecutionResolver {
-    repo: Arc<InMemoryStore>,
+    repo: Arc<dyn RunRepository>,
     namespace_id: NamespaceId,
 }
 
 impl StoreExecutionResolver {
-    fn new(repo: Arc<InMemoryStore>, namespace_id: NamespaceId) -> Self {
+    fn new(repo: Arc<dyn RunRepository>, namespace_id: NamespaceId) -> Self {
         Self { repo, namespace_id }
     }
 }
@@ -77,12 +77,13 @@ impl ExecutionResolver for StoreExecutionResolver {
         workflow_id: &str,
     ) -> Result<Option<tokeira_types::RunKey>> {
         self.repo
-            .resolve_execution(&ExecutionRef {
-                namespace_id: self.namespace_id,
-                workflow_id: WorkflowId(workflow_id.to_string()),
-                run_id: None,
-            })
+            .lookup_run(
+                self.namespace_id,
+                &WorkflowId(workflow_id.to_string()),
+                None,
+            )
             .await
+            .map(|lookup| lookup.map(|run| run.current()))
     }
 
     async fn describe_execution(
@@ -91,28 +92,28 @@ impl ExecutionResolver for StoreExecutionResolver {
         workflow_id: &str,
         run_id: Option<tokeira_types::RunId>,
     ) -> Result<Option<WorkflowExecutionDescription>> {
-        let Some(run_key) = self
-            .repo
-            .resolve_execution(&ExecutionRef {
-                namespace_id: self.namespace_id,
-                workflow_id: WorkflowId(workflow_id.to_string()),
-                run_id,
-            })
-            .await?
-        else {
-            if run_id.is_some() {
-                return Ok(None);
-            }
-            let Some(run_key) = self
-                .repo
-                .find_latest_run(self.namespace_id, &WorkflowId(workflow_id.to_string()))
+        let workflow_id = WorkflowId(workflow_id.to_string());
+        let selected = match run_id {
+            Some(_) => {
+                tokeira_runtime::resolve_published_run(
+                    self.repo.as_ref(),
+                    &ExecutionRef {
+                        namespace_id: self.namespace_id,
+                        workflow_id,
+                        run_id,
+                    },
+                )
                 .await?
-            else {
-                return Ok(None);
-            };
-            return self.describe_loaded_run(run_key).await;
+            }
+            None => {
+                self.repo
+                    .find_latest_run(self.namespace_id, &workflow_id)
+                    .await?
+            }
         };
-
+        let Some(run_key) = selected else {
+            return Ok(None);
+        };
         self.describe_loaded_run(run_key).await
     }
 }
@@ -1644,6 +1645,333 @@ async fn cancel_workflow_via_grpc() {
     // Workflow is still running (cancel is cooperative)
     // Status 1 = Running
     assert_eq!(info.status, 1);
+}
+
+/// Terminate and cancel act on the run v1.32.0 picks: the run the run ID
+/// names, or, when a first execution run ID is sent, the current run, whose
+/// chain must have started with that run. Naming an older run never touches
+/// the current one
+/// (service/history/api/terminateworkflow/api.go:31-57;
+/// service/history/api/requestcancelworkflow/api.go:29-81 @ v1.32.0).
+#[tokio::test]
+async fn terminate_and_cancel_act_on_the_run_they_name() {
+    let store = Arc::new(InMemoryStore::default());
+    let grpc = build_grpc(store.clone()).await;
+    let workflow_id = "older-run-wf";
+    let start = |request_id: &str| {
+        Request::new(workflowservice::StartWorkflowExecutionRequest {
+            namespace: "default".to_string(),
+            workflow_id: workflow_id.to_string(),
+            workflow_type: Some(tokeira_proto::common::WorkflowType {
+                name: "test".to_string(),
+            }),
+            task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
+                name: "q".to_string(),
+                ..Default::default()
+            }),
+            request_id: request_id.to_string(),
+            ..Default::default()
+        })
+    };
+    let execution = |run_id: &str| {
+        Some(tokeira_proto::common::WorkflowExecution {
+            workflow_id: workflow_id.to_string(),
+            run_id: run_id.to_string(),
+        })
+    };
+    let terminate = |run_id: &str, first: &str| {
+        Request::new(workflowservice::TerminateWorkflowExecutionRequest {
+            namespace: "default".to_string(),
+            workflow_execution: execution(run_id),
+            first_execution_run_id: first.to_string(),
+            reason: "test".to_string(),
+            ..Default::default()
+        })
+    };
+    let cancel = |run_id: &str, first: &str| {
+        Request::new(workflowservice::RequestCancelWorkflowExecutionRequest {
+            namespace: "default".to_string(),
+            workflow_execution: execution(run_id),
+            first_execution_run_id: first.to_string(),
+            reason: "test".to_string(),
+            ..Default::default()
+        })
+    };
+
+    let older = grpc
+        .start_workflow_execution(start("older"))
+        .await
+        .expect("start the older run")
+        .into_inner()
+        .run_id;
+    grpc.terminate_workflow_execution(terminate("", ""))
+        .await
+        .expect("close the older run");
+    let current = grpc
+        .start_workflow_execution(start("current"))
+        .await
+        .expect("start the current run")
+        .into_inner()
+        .run_id;
+    assert_ne!(older, current);
+
+    // The older run is named and found closed.
+    let status = grpc
+        .terminate_workflow_execution(terminate(&older, ""))
+        .await
+        .expect_err("the older run has closed");
+    assert_eq!(status.code(), Code::NotFound);
+    assert_eq!(status.message(), "workflow execution already completed");
+    grpc.request_cancel_workflow_execution(cancel(&older, ""))
+        .await
+        .expect("a cancel of a closed run succeeds and does nothing");
+
+    // A first execution run ID targets the current run, whatever the run ID
+    // says, and the current chain did not start with the older run.
+    for run_id in ["", older.as_str(), current.as_str()] {
+        let status = grpc
+            .terminate_workflow_execution(terminate(run_id, &older))
+            .await
+            .expect_err("another chain");
+        assert_eq!(status.code(), Code::NotFound);
+        assert_eq!(status.message(), "workflow execution not found");
+        let status = grpc
+            .request_cancel_workflow_execution(cancel(run_id, &older))
+            .await
+            .expect_err("another chain");
+        assert_eq!(status.code(), Code::NotFound);
+        assert_eq!(status.message(), "workflow execution not found");
+    }
+
+    // A run ID no run has.
+    let unknown = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9";
+    let status = grpc
+        .terminate_workflow_execution(terminate(unknown, ""))
+        .await
+        .expect_err("no such run");
+    assert_eq!(status.code(), Code::NotFound);
+    assert_eq!(
+        status.message(),
+        format!(
+            "workflow execution not found for workflow ID \"{workflow_id}\" and run ID \"{unknown}\""
+        )
+    );
+
+    let current_key = store
+        .resolve_execution(&ExecutionRef {
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+            workflow_id: WorkflowId(workflow_id.to_string()),
+            run_id: Some(tokeira_types::RunId(current.parse().expect("a UUID"))),
+        })
+        .await
+        .unwrap()
+        .expect("the current run");
+    let load = || async {
+        match store.load_run(current_key).await.unwrap() {
+            LoadedRun::Existing(state) => state,
+            LoadedRun::Absent => panic!("the current run exists"),
+        }
+    };
+    let state = load().await;
+    assert_eq!(state.status, tokeira_types::ExecutionStatus::Running);
+    assert!(!state.cancel_requested);
+
+    // The current chain's own first run ID matches, even beside the older
+    // run's ID.
+    grpc.request_cancel_workflow_execution(cancel(&older, &current))
+        .await
+        .expect("cancel the current run");
+    assert!(load().await.cancel_requested);
+    grpc.terminate_workflow_execution(terminate(&older, &current))
+        .await
+        .expect("terminate the current run");
+    assert_eq!(
+        load().await.status,
+        tokeira_types::ExecutionStatus::Terminated
+    );
+}
+
+/// Describe and query load a named run by both IDs, so a run ID that names
+/// no run gets the execution manager's answer; an empty run ID looks up the
+/// current run, whose miss names the workflow ID alone
+/// (service/history/api/describeworkflow/api.go:77-87;
+/// service/history/api/queryworkflow/api.go:50-75;
+/// common/persistence/execution_manager.go:474-481,895-901 @ v1.32.0).
+#[tokio::test]
+async fn describe_and_query_answer_an_unknown_run() {
+    let store = Arc::new(InMemoryStore::default());
+    let grpc = build_grpc(store.clone()).await;
+    let execution = |workflow_id: &str, run_id: &str| {
+        Some(tokeira_proto::common::WorkflowExecution {
+            workflow_id: workflow_id.to_string(),
+            run_id: run_id.to_string(),
+        })
+    };
+    let describe = |workflow_id: &str, run_id: &str| {
+        Request::new(workflowservice::DescribeWorkflowExecutionRequest {
+            namespace: "default".to_string(),
+            execution: execution(workflow_id, run_id),
+        })
+    };
+    let query = |workflow_id: &str, run_id: &str| {
+        Request::new(workflowservice::QueryWorkflowRequest {
+            namespace: "default".to_string(),
+            execution: execution(workflow_id, run_id),
+            query: Some(
+                tokeira_proto::public::temporal::api::query::v1::WorkflowQuery {
+                    query_type: "state".to_string(),
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        })
+    };
+    grpc.start_workflow_execution(Request::new(
+        workflowservice::StartWorkflowExecutionRequest {
+            namespace: "default".to_string(),
+            workflow_id: "known-wf".to_string(),
+            workflow_type: Some(tokeira_proto::common::WorkflowType {
+                name: "test".to_string(),
+            }),
+            task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
+                name: "q".to_string(),
+                ..Default::default()
+            }),
+            request_id: "known".to_string(),
+            ..Default::default()
+        },
+    ))
+    .await
+    .expect("start");
+
+    let unknown = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9";
+    for workflow_id in ["known-wf", "unknown-wf"] {
+        let expected = format!(
+            "workflow execution not found for workflow ID \"{workflow_id}\" and run ID \"{unknown}\""
+        );
+        let status = grpc
+            .describe_workflow_execution(describe(workflow_id, unknown))
+            .await
+            .expect_err("no such run");
+        assert_eq!(status.code(), Code::NotFound);
+        assert_eq!(status.message(), expected);
+        let status = grpc
+            .query_workflow(query(workflow_id, unknown))
+            .await
+            .expect_err("no such run");
+        assert_eq!(status.code(), Code::NotFound);
+        assert_eq!(status.message(), expected);
+    }
+    let status = grpc
+        .describe_workflow_execution(describe("unknown-wf", ""))
+        .await
+        .expect_err("no such workflow");
+    assert_eq!(status.code(), Code::NotFound);
+    assert_eq!(status.message(), "workflow not found for ID: unknown-wf");
+    let status = grpc
+        .query_workflow(query("unknown-wf", ""))
+        .await
+        .expect_err("no such workflow");
+    assert_eq!(status.code(), Code::NotFound);
+    assert_eq!(status.message(), "workflow not found for ID: unknown-wf");
+}
+
+/// Pause and unpause act on the run the run ID names, as v1.32.0 loads it
+/// (service/history/api/pauseworkflow/api.go:38-56;
+/// service/history/api/unpauseworkflow/api.go:38-61 @ v1.32.0).
+#[tokio::test]
+async fn pause_and_unpause_act_on_the_run_they_name() {
+    let store = Arc::new(InMemoryStore::default());
+    let grpc = build_grpc_with_workflow_pause(store.clone()).await;
+    let workflow_id = "older-paused-wf";
+    let start = |request_id: &str| {
+        Request::new(workflowservice::StartWorkflowExecutionRequest {
+            namespace: "default".to_string(),
+            workflow_id: workflow_id.to_string(),
+            workflow_type: Some(tokeira_proto::common::WorkflowType {
+                name: "test".to_string(),
+            }),
+            task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
+                name: "q".to_string(),
+                ..Default::default()
+            }),
+            request_id: request_id.to_string(),
+            ..Default::default()
+        })
+    };
+    let older = grpc
+        .start_workflow_execution(start("older"))
+        .await
+        .expect("start the older run")
+        .into_inner()
+        .run_id;
+    grpc.terminate_workflow_execution(Request::new(
+        workflowservice::TerminateWorkflowExecutionRequest {
+            namespace: "default".to_string(),
+            workflow_execution: Some(tokeira_proto::common::WorkflowExecution {
+                workflow_id: workflow_id.to_string(),
+                run_id: String::new(),
+            }),
+            ..Default::default()
+        },
+    ))
+    .await
+    .expect("close the older run");
+    let current = grpc
+        .start_workflow_execution(start("current"))
+        .await
+        .expect("start the current run")
+        .into_inner()
+        .run_id;
+    let pause = |run_id: &str, request_id: usize| {
+        let mut request = pause_request(workflow_id, 1, request_id, 1);
+        request.run_id = run_id.to_string();
+        Request::new(request)
+    };
+    let unpause = |run_id: &str| {
+        let mut request = unpause_request(workflow_id, 1, 2, 1);
+        request.run_id = run_id.to_string();
+        Request::new(request)
+    };
+
+    let status = grpc
+        .pause_workflow_execution(pause(&older, 1))
+        .await
+        .expect_err("the older run has closed");
+    assert_eq!(status.code(), Code::NotFound);
+    assert_eq!(status.message(), "workflow execution already completed");
+    let status = grpc
+        .unpause_workflow_execution(unpause(&older))
+        .await
+        .expect_err("the older run has closed");
+    assert_eq!(status.code(), Code::NotFound);
+    assert_eq!(status.message(), "workflow execution already completed");
+
+    let current_key = store
+        .resolve_execution(&ExecutionRef {
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+            workflow_id: WorkflowId(workflow_id.to_string()),
+            run_id: Some(tokeira_types::RunId(current.parse().expect("a UUID"))),
+        })
+        .await
+        .unwrap()
+        .expect("the current run");
+    let status = || async {
+        match store.load_run(current_key).await.unwrap() {
+            LoadedRun::Existing(state) => state.status,
+            LoadedRun::Absent => panic!("the current run exists"),
+        }
+    };
+    assert_eq!(status().await, tokeira_types::ExecutionStatus::Running);
+
+    grpc.pause_workflow_execution(pause(&current, 3))
+        .await
+        .expect("pause the current run");
+    assert_eq!(status().await, tokeira_types::ExecutionStatus::Paused);
+    grpc.unpause_workflow_execution(unpause(&current))
+        .await
+        .expect("unpause the current run");
+    assert_eq!(status().await, tokeira_types::ExecutionStatus::Running);
 }
 
 #[tokio::test]

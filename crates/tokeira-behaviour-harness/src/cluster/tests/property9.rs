@@ -311,7 +311,7 @@ fn generated_case(
                 *action = read("run", &format!("response-read-{index}"), index % 2 == 0);
             }
         }
-        scenario.steps.push(Step::Overlap { actions: overlap });
+        overlap_with_retries(&mut scenario, overlap);
     }
     scenario.steps.push(read("run", "final-run", false));
     if two {
@@ -740,244 +740,250 @@ fn fault_candidates(run: &exploration::Run, parent: &[TaskSegment]) -> Vec<Opera
 // Emit aggregate nonvacuity counts into the test runner's retained log.
 #[allow(clippy::print_stderr)]
 fn generated_overlap_witnesses_and_invalid_traces() {
-    let began = std::time::Instant::now();
-    let unstarted_completions = Cell::new(0usize);
-    let replacements = RefCell::new([0usize; 2]);
-    let refused_pairs = Cell::new(0usize);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .start_paused(true)
-        .build()
-        .unwrap();
-    let counts = RefCell::new([0usize; 10]);
-    let faults = RefCell::new([0usize; 4]);
-    let cases = Cell::new(0usize);
-    let arities = RefCell::new([0usize; 3]);
-    let mut runner = TestRunner::new_with_rng(
-        Config {
-            cases: 100,
-            max_shrink_iters: 0,
-            failure_persistence: None,
-            ..Config::default()
-        },
-        TestRng::from_seed(RngAlgorithm::ChaCha, &[91; 32]),
-    );
-    let strategy = (
-        any::<u64>(),
-        prop::collection::vec(any::<u32>(), 0..48),
-        0u8..7,
-        any::<bool>(),
-        prop::collection::vec(prop::collection::vec((0u8..9, 0u8..20), 2..5), 1..4),
-        prop::collection::vec((0usize..4, any::<usize>()), 0..3),
-    );
-    runner
-        .run(
-            &strategy,
-            |(seed, choices, recipe, two, groups, requested)| {
-                rt.block_on(Box::pin(async {
-                    let mut case = generated_case(seed, choices, recipe, two, &groups);
-                    let mut run = replay_ok(&case).await;
-                    let parent = overlap_parent(&run);
-                    for (kind, pick) in requested {
-                        let candidates = fault_candidates(&run, &parent);
-                        if candidates.is_empty() {
-                            break;
-                        }
-                        let key = &candidates[pick % candidates.len()];
-                        let operation = scheduler::faults::named("store", key);
-                        if case.fault_choices.iter().any(|f| f.operation == operation) {
-                            continue;
-                        }
-                        case.choices = run.case.choices.clone();
-                        case.fault_choices.push(FaultChoice {
-                            operation,
-                            fault: FAULTS[kind].into(),
-                        });
-                        run = replay_ok(&case).await;
-                        faults.borrow_mut()[kind] += 1;
-                    }
-                    arities.borrow_mut()[run.case.fault_choices.len()] += 1;
-                    check_faults(&run);
-                    let checked = run.witness.as_ref().unwrap();
-                    unstarted_completions.set(
-                        unstarted_completions.get()
-                            + checked
-                                .contracts
-                                .iter()
-                                .filter(|contract| {
-                                    contract.contract.rule == "atomicity.activity-completion-by-id"
-                                        && checked.commits.iter().any(|c| {
-                                            c.owner == contract.owner
-                                                && !c.receipt.applied_runs.is_empty()
-                                        })
-                                })
-                                .count(),
-                    );
-                    for contract in &checked.contracts {
-                        let kind = match contract.contract.rule.as_str() {
-                            "atomicity.start-replacement" => Some(0),
-                            "atomicity.signal-with-start-replacement" => Some(1),
-                            _ => None,
-                        };
-                        if let Some(kind) = kind
-                            && contract.applied
-                            && checked.commits.iter().any(|c| {
-                                c.owner == contract.owner && c.receipt.applied_runs.len() == 2
-                            })
-                        {
-                            replacements.borrow_mut()[kind] += 1;
-                        }
-                    }
-                    for event in &run.trace {
-                        let Event::Invoke { task, request, .. } = event else {
-                            continue;
-                        };
-                        let (conflict, reuse) = match request.as_ref() {
-                            RpcRequest::StartWorkflowExecution(r) => {
-                                (r.workflow_id_conflict_policy, r.workflow_id_reuse_policy)
-                            }
-                            RpcRequest::SignalWithStartWorkflowExecution(r) => {
-                                (r.workflow_id_conflict_policy, r.workflow_id_reuse_policy)
-                            }
-                            _ => continue,
-                        };
-                        if !(reuse == 4 && conflict != 0 || reuse == 3 && conflict == 3) {
-                            continue;
-                        }
-                        let refused = run.trace.iter().any(|event| {
-                            matches!(event,
-                            Event::Return { task: returned, result: Ok(reply) }
-                                if returned == task && reply.outcome.as_ref().is_err_and(|error|
-                                    error.code == tonic::Code::InvalidArgument as i32))
-                        });
-                        if refused {
-                            assert!(
-                                !checked
-                                    .commits
-                                    .iter()
-                                    .any(|c| c.call.origin.as_ref() == Some(task)
-                                        && !c.receipt.applied_runs.is_empty())
-                            );
-                            refused_pairs.set(refused_pairs.get() + 1);
-                        }
-                    }
-                    mutate(&run, &mut counts.borrow_mut());
-                    cases.set(cases.get() + 1);
-                }));
-                Ok(())
+    on_cluster_stack(|| {
+        let began = std::time::Instant::now();
+        let unstarted_completions = Cell::new(0usize);
+        let replacements = RefCell::new([0usize; 2]);
+        let refused_pairs = Cell::new(0usize);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let counts = RefCell::new([0usize; 10]);
+        let faults = RefCell::new([0usize; 4]);
+        let cases = Cell::new(0usize);
+        let arities = RefCell::new([0usize; 3]);
+        let mut runner = TestRunner::new_with_rng(
+            Config {
+                cases: 100,
+                max_shrink_iters: 0,
+                failure_persistence: None,
+                ..Config::default()
             },
-        )
-        .unwrap();
-    assert_eq!(cases.get(), 100);
-    assert!(
-        counts.borrow().iter().all(|n| *n > 0),
-        "{RULES:?}: {:?}",
-        counts.borrow()
-    );
-    assert!(
-        faults.borrow().iter().all(|n| *n > 0),
-        "{:?}",
-        faults.borrow()
-    );
-    assert!(
-        arities.borrow().iter().all(|n| *n > 0),
-        "{:?}",
-        arities.borrow()
-    );
-    assert!(unstarted_completions.get() > 0);
-    assert!(replacements.borrow().iter().sum::<usize>() > 0);
-    assert!(refused_pairs.get() > 0);
-    eprintln!(
-        "replacements_start_signal={:?} refused_policy_pairs={}",
-        replacements.borrow(),
-        refused_pairs.get()
-    );
-    // The fixed case count keeps a clean local run well under 30 seconds. The time
-    // is logged rather than asserted: run alongside the rest of the suite, the
-    // test can take several times as long.
-    eprintln!(
-        "unstarted_completions={} elapsed={:?}",
-        unstarted_completions.get(),
-        began.elapsed()
-    );
-    eprintln!(
-        "cases={} mutation_counts={:?} fault_counts={:?} fault_arities={:?}",
-        cases.get(),
-        counts.borrow(),
-        faults.borrow(),
-        arities.borrow()
-    );
+            TestRng::from_seed(RngAlgorithm::ChaCha, &[91; 32]),
+        );
+        let strategy = (
+            any::<u64>(),
+            prop::collection::vec(any::<u32>(), 0..48),
+            0u8..7,
+            any::<bool>(),
+            prop::collection::vec(prop::collection::vec((0u8..9, 0u8..20), 2..5), 1..4),
+            prop::collection::vec((0usize..4, any::<usize>()), 0..3),
+        );
+        runner
+            .run(
+                &strategy,
+                |(seed, choices, recipe, two, groups, requested)| {
+                    rt.block_on(Box::pin(async {
+                        let mut case = generated_case(seed, choices, recipe, two, &groups);
+                        let mut run = replay_ok(&case).await;
+                        let parent = overlap_parent(&run);
+                        for (kind, pick) in requested {
+                            let candidates = fault_candidates(&run, &parent);
+                            if candidates.is_empty() {
+                                break;
+                            }
+                            let key = &candidates[pick % candidates.len()];
+                            let operation = scheduler::faults::named("store", key);
+                            if case.fault_choices.iter().any(|f| f.operation == operation) {
+                                continue;
+                            }
+                            case.choices = run.case.choices.clone();
+                            case.fault_choices.push(FaultChoice {
+                                operation,
+                                fault: FAULTS[kind].into(),
+                            });
+                            run = replay_ok(&case).await;
+                            faults.borrow_mut()[kind] += 1;
+                        }
+                        arities.borrow_mut()[run.case.fault_choices.len()] += 1;
+                        check_faults(&run);
+                        let checked = run.witness.as_ref().unwrap();
+                        unstarted_completions.set(
+                            unstarted_completions.get()
+                                + checked
+                                    .contracts
+                                    .iter()
+                                    .filter(|contract| {
+                                        contract.contract.rule
+                                            == "atomicity.activity-completion-by-id"
+                                            && checked.commits.iter().any(|c| {
+                                                c.owner == contract.owner
+                                                    && !c.receipt.applied_runs.is_empty()
+                                            })
+                                    })
+                                    .count(),
+                        );
+                        for contract in &checked.contracts {
+                            let kind = match contract.contract.rule.as_str() {
+                                "atomicity.start-replacement" => Some(0),
+                                "atomicity.signal-with-start-replacement" => Some(1),
+                                _ => None,
+                            };
+                            if let Some(kind) = kind
+                                && contract.applied
+                                && checked.commits.iter().any(|c| {
+                                    c.owner == contract.owner && c.receipt.applied_runs.len() == 2
+                                })
+                            {
+                                replacements.borrow_mut()[kind] += 1;
+                            }
+                        }
+                        for event in &run.trace {
+                            let Event::Invoke { task, request, .. } = event else {
+                                continue;
+                            };
+                            let (conflict, reuse) = match request.as_ref() {
+                                RpcRequest::StartWorkflowExecution(r) => {
+                                    (r.workflow_id_conflict_policy, r.workflow_id_reuse_policy)
+                                }
+                                RpcRequest::SignalWithStartWorkflowExecution(r) => {
+                                    (r.workflow_id_conflict_policy, r.workflow_id_reuse_policy)
+                                }
+                                _ => continue,
+                            };
+                            if !(reuse == 4 && conflict != 0 || reuse == 3 && conflict == 3) {
+                                continue;
+                            }
+                            let refused = run.trace.iter().any(|event| {
+                                matches!(event,
+                                Event::Return { task: returned, result: Ok(reply) }
+                                    if returned == task && reply.outcome.as_ref().is_err_and(|error|
+                                        error.code == tonic::Code::InvalidArgument as i32))
+                            });
+                            if refused {
+                                assert!(
+                                    !checked
+                                        .commits
+                                        .iter()
+                                        .any(|c| c.call.origin.as_ref() == Some(task)
+                                            && !c.receipt.applied_runs.is_empty())
+                                );
+                                refused_pairs.set(refused_pairs.get() + 1);
+                            }
+                        }
+                        mutate(&run, &mut counts.borrow_mut());
+                        cases.set(cases.get() + 1);
+                    }));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(cases.get(), 100);
+        assert!(
+            counts.borrow().iter().all(|n| *n > 0),
+            "{RULES:?}: {:?}",
+            counts.borrow()
+        );
+        assert!(
+            faults.borrow().iter().all(|n| *n > 0),
+            "{:?}",
+            faults.borrow()
+        );
+        assert!(
+            arities.borrow().iter().all(|n| *n > 0),
+            "{:?}",
+            arities.borrow()
+        );
+        assert!(unstarted_completions.get() > 0);
+        assert!(replacements.borrow().iter().sum::<usize>() > 0);
+        assert!(refused_pairs.get() > 0);
+        eprintln!(
+            "replacements_start_signal={:?} refused_policy_pairs={}",
+            replacements.borrow(),
+            refused_pairs.get()
+        );
+        // The fixed case count keeps a clean local run well under 30 seconds. The time
+        // is logged rather than asserted: run alongside the rest of the suite, the
+        // test can take several times as long.
+        eprintln!(
+            "unstarted_completions={} elapsed={:?}",
+            unstarted_completions.get(),
+            began.elapsed()
+        );
+        eprintln!(
+            "cases={} mutation_counts={:?} fault_counts={:?} fault_arities={:?}",
+            cases.get(),
+            counts.borrow(),
+            faults.borrow(),
+            arities.borrow()
+        );
+    });
 }
 
-#[tokio::test(start_paused = true)]
-async fn model_legacy_reuse_with_explicit_conflict() {
-    let mut case = generated_case(
-        52360211609639395,
-        vec![0; 29],
-        5,
-        true,
-        &[
-            vec![(1, 13), (5, 19), (6, 15), (3, 8)],
-            vec![(0, 9), (0, 12)],
-            vec![(8, 16), (7, 6), (4, 6), (5, 16)],
-        ],
-    );
-    for step in &mut case.scenario.steps {
-        if let Step::Overlap { actions } = step {
-            for action in actions {
-                if let Step::Call { call } = action
-                    && call.handle == "client-1-0"
-                    && let RpcRequest::StartWorkflowExecution(request) = &mut call.request
-                {
-                    request.workflow_id_reuse_policy = 4;
+#[test]
+fn model_legacy_reuse_with_explicit_conflict() {
+    run_paused(async || {
+        let mut case = generated_case(
+            52360211609639395,
+            vec![0; 29],
+            5,
+            true,
+            &[
+                vec![(1, 13), (5, 19), (6, 15), (3, 8)],
+                vec![(0, 9), (0, 12)],
+                vec![(8, 16), (7, 6), (4, 6), (5, 16)],
+            ],
+        );
+        for step in &mut case.scenario.steps {
+            if let Step::Overlap { actions } = step {
+                for action in actions {
+                    if let Step::Call { call } = action
+                        && call.handle == "client-1-0"
+                        && let RpcRequest::StartWorkflowExecution(request) = &mut call.request
+                    {
+                        request.workflow_id_reuse_policy = 4;
+                    }
                 }
             }
         }
-    }
-    let run = exploration::replay(&case).await.unwrap();
-    // Admission refuses this pair before persistence
-    // (service/frontend/workflow_handler.go:6184-6197 @ v1.31.0).
-    assert!(run.witness.is_ok(), "{:?}", run.witness);
-    let legacy = run
-        .trace
-        .iter()
-        .find_map(|e| match e {
-            Event::Invoke { task, request, .. } => match request.as_ref() {
-                RpcRequest::StartWorkflowExecution(r) if r.workflow_id_reuse_policy == 4 => {
-                    Some(task)
-                }
-                _ => None,
-            },
-            _ => None,
-        })
-        .unwrap();
-    let reply = run
-        .trace
-        .iter()
-        .find_map(|e| match e {
-            Event::Return { task, result } if task == legacy => Some(result),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(
-        reply.as_ref().unwrap().outcome.as_ref().unwrap_err().code,
-        tonic::Code::InvalidArgument as i32
-    );
-    assert_eq!(
-        reply
-            .as_ref()
-            .unwrap()
-            .outcome
-            .as_ref()
-            .unwrap_err()
-            .message,
-        "Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING cannot be used together with a WorkflowIDConflictPolicy"
-    );
-    assert!(
-        !run.witness
-            .unwrap()
-            .commits
+        let run = exploration::replay(&case).await.unwrap();
+        // Admission refuses this pair before persistence
+        // (service/frontend/workflow_handler.go:6184-6197 @ v1.31.0).
+        assert!(run.witness.is_ok(), "{:?}", run.witness);
+        let legacy = run
+            .trace
             .iter()
-            .any(|c| c.call.origin.as_ref() == Some(legacy) && !c.receipt.applied_runs.is_empty())
-    );
+            .find_map(|e| match e {
+                Event::Invoke { task, request, .. } => match request.as_ref() {
+                    RpcRequest::StartWorkflowExecution(r) if r.workflow_id_reuse_policy == 4 => {
+                        Some(task)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap();
+        let reply = run
+            .trace
+            .iter()
+            .find_map(|e| match e {
+                Event::Return { task, result } if task == legacy => Some(result),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            reply.as_ref().unwrap().outcome.as_ref().unwrap_err().code,
+            tonic::Code::InvalidArgument as i32
+        );
+        assert_eq!(
+            reply
+                .as_ref()
+                .unwrap()
+                .outcome
+                .as_ref()
+                .unwrap_err()
+                .message,
+            "Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING cannot be used together with a WorkflowIDConflictPolicy"
+        );
+        assert!(
+            !run.witness
+                .unwrap()
+                .commits
+                .iter()
+                .any(|c| c.call.origin.as_ref() == Some(legacy)
+                    && !c.receipt.applied_runs.is_empty())
+        );
+    });
 }

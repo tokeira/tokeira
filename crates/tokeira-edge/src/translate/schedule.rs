@@ -32,9 +32,14 @@ use tokeira_types::{
 };
 use tonic::Status;
 
-use crate::grpc::{
-    payload_limits::{BLOB_SIZE_EXCEEDS_LIMIT, blob_exceeds_limit},
-    translate::{MAX_ID_LENGTH_LIMIT, exceeds_maximum_allowed_length, validate_user_task_queue},
+use crate::{
+    grpc::{
+        payload_limits::{BLOB_SIZE_EXCEEDS_LIMIT, blob_exceeds_limit},
+        translate::{
+            MAX_ID_LENGTH_LIMIT, exceeds_maximum_allowed_length, validate_user_task_queue,
+        },
+    },
+    text_admission::check_text,
 };
 
 /// v1.31.0 limits each repeated spec field in the ListSchedules memo view to
@@ -160,9 +165,12 @@ fn validate_schedule_spec_durations(
 /// task queue, the three timeouts, no cron schedule, and no ID reuse policy
 /// but `ALLOW_DUPLICATE` (`validateStartWorkflowArgsForSchedule`,
 /// `service/frontend/workflow_handler.go:3928-3984 @ v1.32.0`). Create and
-/// update make these checks; an absent action passes them. The search
-/// attributes it checks last are checked when the action is translated.
+/// update make these checks. An absent action passes them. Validate
+/// decoded search text last, before the schedule can be stored. The
+/// action's own text is checked by [`check_schedule_text`] once every check
+/// v1.32.0 makes has passed.
 fn validate_start_workflow_args_for_schedule(
+    namespace: &str,
     start: Option<&workflow::NewWorkflowExecutionInfo>,
 ) -> Result<(), Status> {
     let Some(start) = start else {
@@ -207,6 +215,32 @@ fn validate_start_workflow_args_for_schedule(
             "Scheduled workflow must not contain WorkflowIDReusePolicy",
         ));
     }
+    crate::search_attribute_admission::check_text_fields(
+        namespace,
+        start.search_attributes.as_ref(),
+    )
+    .map_err(Status::invalid_argument)?;
+    Ok(())
+}
+
+/// The schedule stores its IDs and the action's workflow ID and type as text
+/// that cannot hold NUL. v1.32.0 accepts NUL there, so these Tokeira checks
+/// follow every check it makes, the search attribute names included.
+fn check_schedule_text(
+    schedule_id: &str,
+    request_id: &str,
+    start: Option<&workflow::NewWorkflowExecutionInfo>,
+) -> Result<(), Status> {
+    check_text("ScheduleId", schedule_id).map_err(Status::invalid_argument)?;
+    check_text("RequestId", request_id).map_err(Status::invalid_argument)?;
+    if let Some(start) = start {
+        check_text("WorkflowId", &start.workflow_id).map_err(Status::invalid_argument)?;
+        let workflow_type = start
+            .workflow_type
+            .as_ref()
+            .map_or("", |workflow_type| workflow_type.name.as_str());
+        check_text("WorkflowType", workflow_type).map_err(Status::invalid_argument)?;
+    }
     Ok(())
 }
 
@@ -239,8 +273,17 @@ pub fn validate_create_schedule_request(
     }
     validate_schedule_request_id_length(&request.request_id)?;
     let schedule = request.schedule.as_ref();
+    let start = start_workflow_action(schedule);
     validate_schedule_spec_durations(schedule.and_then(|schedule| schedule.spec.as_ref()))?;
-    validate_start_workflow_args_for_schedule(start_workflow_action(schedule))
+    validate_start_workflow_args_for_schedule(&request.namespace, start)?;
+    // The request's aliases follow the action's
+    // (service/frontend/workflow_handler.go:3550-3552,3649-3655 @ v1.32.0).
+    crate::search_attribute_admission::check_text_fields(
+        &request.namespace,
+        request.search_attributes.as_ref(),
+    )
+    .map_err(Status::invalid_argument)?;
+    check_schedule_text(&request.schedule_id, &request.request_id, start)
 }
 
 /// UpdateSchedule's checks, in v1.32.0's order: the request ID's length, the
@@ -260,8 +303,15 @@ pub fn validate_update_schedule_request(
     validate_schedule_request_id_length(&request.request_id)?;
     let schedule = request.schedule.as_ref();
     let start = start_workflow_action(schedule);
-    validate_start_workflow_args_for_schedule(start)?;
+    validate_start_workflow_args_for_schedule(&request.namespace, start)?;
     validate_schedule_spec_durations(schedule.and_then(|schedule| schedule.spec.as_ref()))?;
+    // Schedule aliases precede the size and memo checks, even for
+    // workflow-backed schedules (service/frontend/workflow_handler.go:4664-4694 @ v1.32.0).
+    crate::search_attribute_admission::check_text_fields(
+        &request.namespace,
+        request.search_attributes.as_ref(),
+    )
+    .map_err(Status::invalid_argument)?;
     let Some(start) = start else {
         return Err(Status::invalid_argument(
             "Only StartWorkflow action is supported for schedules",
@@ -280,7 +330,7 @@ pub fn validate_update_schedule_request(
             "memo updates are not supported on workflow-backed schedules",
         ));
     }
-    Ok(())
+    check_schedule_text(&request.schedule_id, &request.request_id, Some(start))
 }
 
 /// PatchSchedule's checks, in v1.32.0's order: a patch is present, the request
@@ -326,6 +376,8 @@ pub fn validate_patch_schedule_request(
     if blob_exceeds_limit(prost::Message::encoded_len(&encoded), "PatchSchedule") {
         return Err(Status::invalid_argument(BLOB_SIZE_EXCEEDS_LIMIT));
     }
+    check_text("ScheduleId", &request.schedule_id).map_err(Status::invalid_argument)?;
+    check_text("RequestId", &request.request_id).map_err(Status::invalid_argument)?;
     Ok(())
 }
 
@@ -1536,6 +1588,120 @@ mod tests {
             schedule: Some(minimal_schedule()),
             request_id: "request".to_string(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn schedule_nul_is_rejected_in_both_maps_and_the_action() {
+        let attrs = common::SearchAttributes {
+            indexed_fields: [(
+                "Owner".into(),
+                common::Payload {
+                    data: br#""a\u0000b""#.to_vec(),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        };
+        for action in [false, true] {
+            let mut create = create_request("schedule");
+            create.namespace = "orders".into();
+            let mut bad_alias = attrs.clone();
+            bad_alias
+                .indexed_fields
+                .insert("tag\0".into(), Default::default());
+            if action {
+                start_of(create.schedule.as_mut().unwrap().action.as_mut().unwrap())
+                    .search_attributes = Some(bad_alias);
+            } else {
+                create.search_attributes = Some(bad_alias);
+            }
+            // The schedule's own NUL text is Tokeira's storage check, so the
+            // aliases v1.32.0 maps are refused first.
+            create.schedule_id = "s\0".into();
+            let workflow_id =
+                &mut start_of(create.schedule.as_mut().unwrap().action.as_mut().unwrap())
+                    .workflow_id;
+            *workflow_id = "w\0".into();
+            let update = workflowservice::UpdateScheduleRequest {
+                namespace: create.namespace.clone(),
+                schedule_id: create.schedule_id.clone(),
+                schedule: create.schedule.clone(),
+                search_attributes: create.search_attributes.clone(),
+                ..update_request()
+            };
+            for result in [
+                validate_create_schedule_request(&create),
+                validate_update_schedule_request(&update),
+            ] {
+                assert_eq!(
+                    result.unwrap_err().message(),
+                    "Namespace orders has no mapping defined for search attribute tag\0"
+                );
+            }
+            create.schedule_id = "schedule".into();
+            start_of(create.schedule.as_mut().unwrap().action.as_mut().unwrap()).workflow_id =
+                "wf".into();
+            if action {
+                start_of(create.schedule.as_mut().unwrap().action.as_mut().unwrap())
+                    .search_attributes = Some(attrs.clone());
+            } else {
+                create.search_attributes = Some(attrs.clone());
+            }
+            let update = workflowservice::UpdateScheduleRequest {
+                schedule: create.schedule.clone(),
+                search_attributes: create.search_attributes.clone(),
+                ..update_request()
+            };
+            for result in [
+                validate_create_schedule_request(&create),
+                validate_update_schedule_request(&update),
+            ] {
+                let error = result.unwrap_err();
+                assert_eq!(error.code(), tonic::Code::InvalidArgument);
+                assert!(error.message().contains("invalid value for search attribute Owner of type Keyword: value must not contain the NUL"));
+            }
+        }
+        // Each NUL field alone also follows the aliases, on create and update.
+        for (schedule_id, workflow_id, field) in [
+            ("s\0", "wf", "ScheduleId"),
+            ("schedule", "id\0", "WorkflowId"),
+        ] {
+            let mut create = create_request(schedule_id);
+            create.namespace = "orders".into();
+            start_of(create.schedule.as_mut().unwrap().action.as_mut().unwrap()).workflow_id =
+                workflow_id.into();
+            let update = |create: &workflowservice::CreateScheduleRequest| {
+                workflowservice::UpdateScheduleRequest {
+                    namespace: create.namespace.clone(),
+                    schedule_id: create.schedule_id.clone(),
+                    schedule: create.schedule.clone(),
+                    search_attributes: create.search_attributes.clone(),
+                    ..update_request()
+                }
+            };
+            create.search_attributes = Some(common::SearchAttributes {
+                indexed_fields: [("tag\0".into(), Default::default())].into(),
+            });
+            for result in [
+                validate_create_schedule_request(&create),
+                validate_update_schedule_request(&update(&create)),
+            ] {
+                assert_eq!(
+                    result.unwrap_err().message(),
+                    "Namespace orders has no mapping defined for search attribute tag\0"
+                );
+            }
+            create.search_attributes = None;
+            for result in [
+                validate_create_schedule_request(&create),
+                validate_update_schedule_request(&update(&create)),
+            ] {
+                assert_eq!(
+                    result.unwrap_err().message(),
+                    format!("{field} must not contain the NUL character (U+0000).")
+                );
+            }
         }
     }
 

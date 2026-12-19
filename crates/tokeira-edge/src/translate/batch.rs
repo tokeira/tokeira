@@ -748,10 +748,13 @@ pub fn batch_operation_state_to_proto(value: BatchOperationState) -> enums::Batc
     }
 }
 
+// Only an empty run ID means the current run. Any other text reaches the
+// item's call as sent, which refuses one that is not a UUID
+// (service/worker/batcher/activities.go:255-300 @ v1.32.0).
 fn workflow_execution_to_ref(value: &proto_common::WorkflowExecution) -> WorkflowExecutionRef {
     WorkflowExecutionRef {
         workflow_id: value.workflow_id.clone(),
-        run_id: (!value.run_id.trim().is_empty()).then(|| value.run_id.clone()),
+        run_id: (!value.run_id.is_empty()).then(|| value.run_id.clone()),
     }
 }
 
@@ -827,6 +830,9 @@ fn reset_target_from_proto(
 mod tests {
     use proptest::prelude::*;
     use time::OffsetDateTime;
+    use tokeira_proto::public::temporal::api::{
+        deployment::v1::WorkerDeploymentVersion, workflow::v1 as workflow,
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -1278,7 +1284,7 @@ mod tests {
                 _ => return None,
             };
             Some(format!(
-                "invalid visibility query: malformed SQL query: syntax error at position {position}"
+                "invalid visibility query: syntax error at position {position}"
             ))
         })
     }
@@ -1318,20 +1324,86 @@ mod tests {
     }
 
     #[test]
+    fn batch_accepts_nul_in_queries_explicit_targets_and_job_ids() {
+        let mut request = batch_reset_request(None);
+        request.visibility_query = r"WorkflowId IN ('keep','x\0')".into();
+        start_batch_request_to_edge(request.clone()).unwrap();
+        request.job_id.push('\0');
+        start_batch_request_to_edge(request.clone()).unwrap();
+        request.visibility_query.clear();
+        request.target_executions.push(proto_common::Execution {
+            r#type: enums::ExecutionType::Workflow as i32,
+            business_id: "w\0".into(),
+            ..Default::default()
+        });
+        start_batch_request_to_edge(request).unwrap();
+    }
+
+    #[test]
+    fn nul_in_a_batch_override_is_an_item_fault() {
+        let mut request = batch_reset_request(None);
+        request.operation = Some(StartOperation::UpdateWorkflowOptionsOperation(
+            proto_batch::BatchOperationUpdateWorkflowExecutionOptions {
+                workflow_execution_options: Some(workflow::WorkflowExecutionOptions {
+                    versioning_override: Some(workflow::VersioningOverride {
+                        r#override: Some(workflow::versioning_override::Override::Pinned(
+                            workflow::versioning_override::PinnedOverride {
+                                behavior:
+                                    workflow::versioning_override::PinnedOverrideBehavior::Pinned
+                                        as i32,
+                                version: Some(WorkerDeploymentVersion {
+                                    deployment_name: "deploy".into(),
+                                    build_id: "build\0".into(),
+                                }),
+                            },
+                        )),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                update_mask: Some(prost_types::FieldMask {
+                    paths: vec!["versioning_override".into()],
+                }),
+                ..Default::default()
+            },
+        ));
+        let batch = start_batch_request_to_edge(request).unwrap();
+        let BatchOperationParams::UpdateWorkflowExecutionOptions { faults, .. } =
+            batch.operation_params
+        else {
+            panic!("expected an options update")
+        };
+        assert_eq!(
+            faults.versioning_override.as_deref(),
+            Some("BuildId must not contain the NUL character (U+0000).")
+        );
+    }
+
+    #[test]
     fn batch_query_requires_a_condition_but_does_not_resolve_names() {
         let mut request = batch_reset_request(None);
-        for query in [
-            "()",
-            "WorkflowId =",
-            "ORDER BY WorkflowId",
-            "GROUP BY WorkflowType",
+        for (query, error) in [
+            ("()", "syntax error at position 29"),
+            ("WorkflowId =", "syntax error at position 39"),
+            (
+                "ORDER BY WorkflowId",
+                "syntax error at position 32 near 'order'",
+            ),
+            (
+                "GROUP BY WorkflowType",
+                "syntax error at position 32 near 'group'",
+            ),
+            (
+                &"(".repeat(200),
+                "max nesting level reached at position 227",
+            ),
         ] {
             request.visibility_query = query.into();
-            assert!(
+            assert_eq!(
                 start_batch_request_to_edge(request.clone())
                     .unwrap_err()
-                    .to_string()
-                    .starts_with("invalid visibility query: ")
+                    .to_string(),
+                format!("invalid visibility query: {error}")
             );
         }
         request.visibility_query = "NotRegistered = 'x'".into();
@@ -1524,7 +1596,6 @@ mod tests {
             tokeira_proto::public::temporal::api::deployment::v1::WorkerDeploymentVersion,
         >,
     ) -> workflowservice::StartBatchOperationRequest {
-        use tokeira_proto::public::temporal::api::workflow::v1 as workflow;
         let pinned = workflow::VersioningOverride {
             r#override: Some(workflow::versioning_override::Override::Pinned(
                 workflow::versioning_override::PinnedOverride {
@@ -1653,25 +1724,41 @@ mod tests {
         };
         assert_eq!(
             reapply(options(enums::ResetReapplyType::Unspecified, vec![])),
-            (false, false)
+            (false, false, false)
         );
         assert_eq!(
             reapply(options(enums::ResetReapplyType::None, vec![])),
-            (true, true)
+            (true, true, false)
         );
         assert_eq!(
             reapply(options(
                 enums::ResetReapplyType::AllEligible,
                 vec![enums::ResetReapplyExcludeType::Signal as i32],
             )),
-            (true, false)
+            (true, false, false)
         );
         assert_eq!(
             reapply(options(
                 enums::ResetReapplyType::Unspecified,
                 vec![enums::ResetReapplyExcludeType::Update as i32],
             )),
-            (false, true)
+            (false, true, false)
+        );
+        // NONE needs both Nexus and the deprecated CANCEL_REQUEST to skip the
+        // history walk (service/history/api/resetworkflow/api.go:233-259 @ v1.32.0,
+        // service/history/ndc/workflow_resetter.go:730-734,1380-1391 @ v1.32.0).
+        #[allow(deprecated)]
+        let all = vec![
+            enums::ResetReapplyExcludeType::Nexus as i32,
+            enums::ResetReapplyExcludeType::CancelRequest as i32,
+        ];
+        assert_eq!(
+            reapply(options(enums::ResetReapplyType::None, all.clone())),
+            (true, true, true)
+        );
+        assert_eq!(
+            reapply(options(enums::ResetReapplyType::Signal, all)),
+            (false, true, false)
         );
         // Without `options`, the deprecated reapply type applies; the
         // top-level one is ignored once `options` is set.
@@ -1681,11 +1768,11 @@ mod tests {
                 reset_reapply_type: enums::ResetReapplyType::Signal as i32,
                 ..Default::default()
             }),
-            (false, true)
+            (false, true, false)
         );
         let mut ignored = options(enums::ResetReapplyType::AllEligible, vec![]);
         ignored.reset_reapply_type = 42;
-        assert_eq!(reapply(ignored), (false, false));
+        assert_eq!(reapply(ignored), (false, false, false));
     }
 
     #[test]

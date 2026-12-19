@@ -153,6 +153,13 @@ fn command_cases(value: prost_types::Duration) -> Vec<(Attributes, Cause, String
     for field in 0..4 {
         let mut attrs = command::ScheduleActivityTaskCommandAttributes {
             activity_id: "activity".into(),
+            activity_type: Some(proto_common::ActivityType {
+                name: "activity".into(),
+            }),
+            task_queue: Some(taskqueue_proto::TaskQueue {
+                name: "queue".into(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let (slot, name) = match field {
@@ -410,9 +417,6 @@ fn command_durations_record_capped_values() {
 fn capped_command_durations_are_recorded_in_history() {
     for (mut attributes, _, _) in command_cases(wire(i64::MAX, i32::MAX)) {
         if let Attributes::ScheduleActivityTaskCommandAttributes(attrs) = &mut attributes {
-            attrs.activity_type = Some(proto_common::ActivityType {
-                name: "activity".into(),
-            });
             attrs
                 .start_to_close_timeout
                 .get_or_insert(wire(3_153_600_000, 0));
@@ -947,4 +951,919 @@ proptest! {
             prop_assert_eq!(proto_duration_to_time(Some(&value)), Some(time::Duration::nanoseconds(expected).min(CAP)));
         }
     }
+}
+
+// From the wire command on, a target ID with NUL past a pending limit gets
+// the limit's answer: v1.32.0 checks the limit after the attribute validator
+// and before anything stores the ID
+// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1006-1008,1294-1296
+// @ v1.32.0).
+#[test]
+fn a_nul_target_past_a_pending_limit_answers_the_limit() {
+    let signal = |workflow_id: &str| {
+        Attributes::SignalExternalWorkflowExecutionCommandAttributes(
+            command::SignalExternalWorkflowExecutionCommandAttributes {
+                execution: Some(proto_common::WorkflowExecution {
+                    workflow_id: workflow_id.into(),
+                    ..Default::default()
+                }),
+                signal_name: "go".into(),
+                ..Default::default()
+            },
+        )
+    };
+    let cancel = |workflow_id: &str| {
+        Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
+            command::RequestCancelExternalWorkflowExecutionCommandAttributes {
+                workflow_id: workflow_id.into(),
+                ..Default::default()
+            },
+        )
+    };
+    for (attributes, limits, expected, message) in [
+        (
+            [signal("first"), signal("w\0")],
+            tokeira_kernel::WorkflowTaskCompletionLimits {
+                pending_signals: Some(1),
+                ..Default::default()
+            },
+            Cause::PendingSignalsLimitExceeded,
+            "the number of pending signals to external workflows, 1, has reached the \
+             per-workflow limit of 1",
+        ),
+        (
+            [cancel("first"), cancel("w\0")],
+            tokeira_kernel::WorkflowTaskCompletionLimits {
+                pending_cancel_requests: Some(1),
+                ..Default::default()
+            },
+            Cause::PendingRequestCancelLimitExceeded,
+            "the number of pending requests to cancel external workflows, 1, has reached \
+             the per-workflow limit of 1",
+        ),
+    ] {
+        let commands: Vec<_> = attributes
+            .into_iter()
+            .map(|attributes| {
+                proto_command_to_workflow_command(
+                    command::Command {
+                        attributes: Some(attributes),
+                        ..Default::default()
+                    },
+                    "default",
+                )
+                .unwrap()
+            })
+            .collect();
+        let (state, mut request) = completion(commands[0].clone());
+        request.commands = commands;
+        request.limits = limits;
+        assert_eq!(
+            BasicKernel.apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            ),
+            Err(Reject::InvalidCommandAttributes {
+                cause: expected,
+                message: Some(message.into()),
+            })
+        );
+    }
+}
+
+#[test]
+fn nul_commands_reach_task_failure_with_their_attribute_cause() {
+    let sa = Some(proto_common::SearchAttributes {
+        indexed_fields: [(
+            "Tags".into(),
+            proto_common::Payload {
+                data: br#"["ok","a\u0000b"]"#.to_vec(),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    });
+    for (attributes, expected) in [
+        (
+            Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
+                command::UpsertWorkflowSearchAttributesCommandAttributes {
+                    search_attributes: sa.clone(),
+                },
+            ),
+            Cause::BadSearchAttributes,
+        ),
+        (
+            Attributes::StartChildWorkflowExecutionCommandAttributes(
+                command::StartChildWorkflowExecutionCommandAttributes {
+                    workflow_id: "child".into(),
+                    workflow_type: Some(proto_common::WorkflowType {
+                        name: "Child".into(),
+                    }),
+                    search_attributes: sa.clone(),
+                    ..Default::default()
+                },
+            ),
+            Cause::BadSearchAttributes,
+        ),
+        (
+            Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
+                command::ContinueAsNewWorkflowExecutionCommandAttributes {
+                    search_attributes: sa,
+                    ..Default::default()
+                },
+            ),
+            Cause::BadSearchAttributes,
+        ),
+        (
+            Attributes::StartChildWorkflowExecutionCommandAttributes(
+                command::StartChildWorkflowExecutionCommandAttributes {
+                    workflow_type: Some(proto_common::WorkflowType {
+                        name: "Child".into(),
+                    }),
+                    workflow_id: "w\0".into(),
+                    ..Default::default()
+                },
+            ),
+            Cause::BadStartChildExecutionAttributes,
+        ),
+        (
+            Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
+                command::ContinueAsNewWorkflowExecutionCommandAttributes {
+                    workflow_type: Some(proto_common::WorkflowType { name: "t\0".into() }),
+                    ..Default::default()
+                },
+            ),
+            Cause::BadContinueAsNewAttributes,
+        ),
+        (
+            Attributes::StartTimerCommandAttributes(command::StartTimerCommandAttributes {
+                timer_id: "t\0".into(),
+                ..Default::default()
+            }),
+            Cause::BadStartTimerAttributes,
+        ),
+        (
+            Attributes::ScheduleActivityTaskCommandAttributes(
+                command::ScheduleActivityTaskCommandAttributes {
+                    activity_id: "a\0".into(),
+                    activity_type: Some(proto_common::ActivityType {
+                        name: "Activity".into(),
+                    }),
+                    task_queue: Some(taskqueue_proto::TaskQueue {
+                        name: "queue".into(),
+                        ..Default::default()
+                    }),
+                    start_to_close_timeout: Some(wire(1, 0)),
+                    ..Default::default()
+                },
+            ),
+            Cause::BadScheduleActivityAttributes,
+        ),
+        (
+            Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
+                command::RequestCancelExternalWorkflowExecutionCommandAttributes {
+                    workflow_id: "w\0".into(),
+                    ..Default::default()
+                },
+            ),
+            Cause::BadRequestCancelExternalWorkflowExecutionAttributes,
+        ),
+        (
+            Attributes::SignalExternalWorkflowExecutionCommandAttributes(
+                command::SignalExternalWorkflowExecutionCommandAttributes {
+                    execution: Some(proto_common::WorkflowExecution {
+                        workflow_id: "w\0".into(),
+                        ..Default::default()
+                    }),
+                    signal_name: "go".into(),
+                    ..Default::default()
+                },
+            ),
+            Cause::BadSignalWorkflowExecutionAttributes,
+        ),
+        (
+            Attributes::StartChildWorkflowExecutionCommandAttributes(
+                command::StartChildWorkflowExecutionCommandAttributes {
+                    workflow_id: "w".into(),
+                    workflow_type: Some(proto_common::WorkflowType { name: "t".into() }),
+                    versioning_override: Some(workflow::VersioningOverride {
+                        r#override: Some(workflow::versioning_override::Override::OneTime(
+                            workflow::versioning_override::OneTimeOverride {
+                                target_deployment_version: Some(
+                                    deployment_proto::WorkerDeploymentVersion {
+                                        deployment_name: "d\0".into(),
+                                        build_id: "b".into(),
+                                    },
+                                ),
+                            },
+                        )),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+            Cause::BadStartChildExecutionAttributes,
+        ),
+    ] {
+        let command = proto_command_to_workflow_command(
+            command::Command {
+                attributes: Some(attributes),
+                ..Default::default()
+            },
+            "default",
+        )
+        .unwrap();
+        let (state, request) = completion(command);
+        let failure = BasicKernel
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap_err();
+        let Reject::InvalidCommandAttributes {
+            cause,
+            message: Some(message),
+        } = failure
+        else {
+            panic!("{failure:?}")
+        };
+        assert_eq!(cause, expected);
+        assert!(
+            message.contains("NUL character (U+0000)") && !message.contains('\0'),
+            "{message}"
+        );
+    }
+
+    // A cancel stores nothing, and no stored timer holds NUL, so v1.32.0's
+    // missing-timer answer applies
+    // (service/history/workflow/mutable_state_impl.go:5477-5501 @ v1.32.0).
+    let command = proto_command_to_workflow_command(
+        command::Command {
+            attributes: Some(Attributes::CancelTimerCommandAttributes(
+                command::CancelTimerCommandAttributes {
+                    timer_id: "t\0".into(),
+                },
+            )),
+            ..Default::default()
+        },
+        "default",
+    )
+    .unwrap();
+    let (state, request) = completion(command);
+    assert_eq!(
+        BasicKernel.apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskCompleted(request),
+        ),
+        Err(Reject::InvalidCommandAttributes {
+            cause: Cause::BadCancelTimerAttributes,
+            message: Some(
+                "invalid history builder state for action: add-timer-canceled-event, TimerID: t\0"
+                    .into()
+            ),
+        })
+    );
+}
+
+fn command_failure(attributes: Attributes) -> Reject {
+    let command = proto_command_to_workflow_command(
+        command::Command {
+            attributes: Some(attributes),
+            ..Default::default()
+        },
+        "default",
+    )
+    .unwrap();
+    let (state, request) = completion(command);
+    BasicKernel
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap_err()
+}
+
+#[test]
+fn external_run_id_validation_follows_required_workflow_id() {
+    for id in ["", "child"] {
+        let cancel = Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
+            command::RequestCancelExternalWorkflowExecutionCommandAttributes {
+                workflow_id: id.into(),
+                run_id: "run\0".into(),
+                ..Default::default()
+            },
+        );
+        let signal = Attributes::SignalExternalWorkflowExecutionCommandAttributes(
+            command::SignalExternalWorkflowExecutionCommandAttributes {
+                execution: Some(proto_common::WorkflowExecution {
+                    workflow_id: id.into(),
+                    run_id: "run\0".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        for (attrs, cause) in [
+            (
+                cancel,
+                Cause::BadRequestCancelExternalWorkflowExecutionAttributes,
+            ),
+            (signal, Cause::BadSignalWorkflowExecutionAttributes),
+        ] {
+            let Reject::InvalidCommandAttributes {
+                cause: actual,
+                message: Some(message),
+            } = command_failure(attrs)
+            else {
+                panic!("command failure")
+            };
+            assert_eq!(actual, cause);
+            let prefix = if id.is_empty() {
+                "WorkflowId is not set"
+            } else {
+                "Invalid RunId set"
+            };
+            assert!(message.starts_with(prefix), "{message}");
+        }
+    }
+}
+
+#[test]
+fn activity_queue_precedes_priority_and_priority_precedes_timeouts() {
+    let mut attrs = command::ScheduleActivityTaskCommandAttributes {
+        activity_id: "id".into(),
+        activity_type: Some(proto_common::ActivityType {
+            name: "Activity".into(),
+        }),
+        priority: Some(proto_common::Priority {
+            priority_key: -1,
+            ..Default::default()
+        }),
+        start_to_close_timeout: Some(wire(-1, 0)),
+        ..Default::default()
+    };
+    let schedule = Attributes::ScheduleActivityTaskCommandAttributes;
+    let failure = |message: &str| Reject::InvalidCommandAttributes {
+        cause: Cause::BadScheduleActivityAttributes,
+        message: Some(message.into()),
+    };
+    assert_eq!(
+        command_failure(schedule(attrs.clone())),
+        failure("taskQueue is not set")
+    );
+    attrs.task_queue = Some(taskqueue_proto::TaskQueue::default());
+    assert_eq!(
+        command_failure(schedule(attrs.clone())),
+        failure("missing task queue name")
+    );
+    attrs.task_queue = Some(taskqueue_proto::TaskQueue {
+        name: "q\0".into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        command_failure(schedule(attrs.clone())),
+        failure("invalid priorities: priority key can't be negative")
+    );
+    attrs.priority = None;
+    assert!(matches!(
+        command_failure(schedule(attrs.clone())),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadScheduleActivityAttributes,
+            message: Some(message),
+        } if message.starts_with("invalid StartToCloseTimeout")
+    ));
+    attrs.start_to_close_timeout = Some(wire(1, 0));
+    assert_eq!(
+        command_failure(schedule(attrs)),
+        failure("TaskQueue must not contain the NUL character (U+0000).")
+    );
+}
+
+#[test]
+fn reserved_activity_queue_precedes_a_missing_activity_id() {
+    let attrs = command::ScheduleActivityTaskCommandAttributes {
+        task_queue: Some(taskqueue_proto::TaskQueue {
+            name: "temporal-sys-per-ns-tq".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        command_failure(Attributes::ScheduleActivityTaskCommandAttributes(attrs)),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadScheduleActivityAttributes,
+            message: Some(
+                "cannot use internal per-namespace task queue:temporal-sys-per-ns-tq \
+                 (in parent component task queue: queue)"
+                    .into()
+            ),
+        }
+    );
+}
+
+#[test]
+fn child_nul_follows_priority_and_search_values() {
+    let mut child = command::StartChildWorkflowExecutionCommandAttributes {
+        workflow_id: "c\0".into(),
+        workflow_type: Some(proto_common::WorkflowType { name: "T".into() }),
+        priority: Some(proto_common::Priority {
+            priority_key: -1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let start = Attributes::StartChildWorkflowExecutionCommandAttributes;
+    assert_eq!(
+        command_failure(start(child.clone())),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadStartChildExecutionAttributes,
+            message: Some("priority key can't be negative".into()),
+        }
+    );
+    child.search_attributes = Some(proto_common::SearchAttributes {
+        indexed_fields: [(
+            "Owner".into(),
+            proto_common::Payload {
+                data: br#""a\u0000b""#.to_vec(),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    });
+    // v1.32.0 accepts a NUL search value, so the priority check still answers.
+    assert_eq!(
+        command_failure(start(child.clone())),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadStartChildExecutionAttributes,
+            message: Some("priority key can't be negative".into()),
+        }
+    );
+    child.priority = None;
+    assert!(matches!(
+        command_failure(start(child.clone())),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadSearchAttributes,
+            ..
+        }
+    ));
+    child.search_attributes = None;
+    assert_eq!(
+        command_failure(start(child)),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadStartChildExecutionAttributes,
+            message: Some("WorkflowId must not contain the NUL character (U+0000).".into()),
+        }
+    );
+}
+
+#[test]
+fn continue_as_new_nul_follows_its_timeouts() {
+    let mut successor = command::ContinueAsNewWorkflowExecutionCommandAttributes {
+        workflow_type: Some(proto_common::WorkflowType { name: "t\0".into() }),
+        task_queue: Some(taskqueue_proto::TaskQueue {
+            name: "q\0".into(),
+            ..Default::default()
+        }),
+        workflow_task_timeout: Some(wire(-1, 0)),
+        ..Default::default()
+    };
+    let next = Attributes::ContinueAsNewWorkflowExecutionCommandAttributes;
+    assert!(matches!(
+        command_failure(next(successor.clone())),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadContinueAsNewAttributes,
+            message: Some(message),
+        } if message.starts_with("Invalid WorkflowTaskTimeout")
+    ));
+    successor.workflow_task_timeout = None;
+    assert_eq!(
+        command_failure(next(successor)),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadContinueAsNewAttributes,
+            message: Some("WorkflowType must not contain the NUL character (U+0000).".into()),
+        }
+    );
+}
+
+fn nul_search_attributes() -> Option<proto_common::SearchAttributes> {
+    Some(proto_common::SearchAttributes {
+        indexed_fields: [(
+            "Owner".into(),
+            proto_common::Payload {
+                data: br#""a\u0000b""#.to_vec(),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    })
+}
+
+fn limited_failure(
+    attributes: Attributes,
+    limit: impl FnOnce(&mut tokeira_kernel::WorkflowTaskCompletionLimits),
+) -> Reject {
+    let wire = command::Command {
+        attributes: Some(attributes),
+        ..Default::default()
+    };
+    let sizes = command_payload_sizes(&wire);
+    let (state, mut request) =
+        completion(proto_command_to_workflow_command(wire, "default").unwrap());
+    request.command_sizes = vec![sizes];
+    limit(&mut request.limits);
+    BasicKernel
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap_err()
+}
+
+// A NUL search value or override version is Tokeira's refusal, so each size
+// or limit check v1.32.0 makes on the command answers first.
+#[test]
+fn size_and_limit_checks_precede_a_nul_search_value() {
+    let child = Attributes::StartChildWorkflowExecutionCommandAttributes(
+        command::StartChildWorkflowExecutionCommandAttributes {
+            workflow_id: "child".into(),
+            workflow_type: Some(proto_common::WorkflowType {
+                name: "Child".into(),
+            }),
+            search_attributes: nul_search_attributes(),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        limited_failure(child.clone(), |_| {}),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadSearchAttributes,
+            ..
+        }
+    ));
+    assert_eq!(
+        limited_failure(child, |limits| limits.pending_child_workflows = Some(0)),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::PendingChildWorkflowsLimitExceeded,
+            message: Some(
+                "the number of pending child workflow executions, 0, has reached the \
+                 per-workflow limit of 0"
+                    .into()
+            ),
+        }
+    );
+
+    let nul_version = || deployment_proto::WorkerDeploymentVersion {
+        deployment_name: "d\0".into(),
+        build_id: "b".into(),
+    };
+    for override_ in [
+        workflow::versioning_override::Override::OneTime(
+            workflow::versioning_override::OneTimeOverride {
+                target_deployment_version: Some(nul_version()),
+            },
+        ),
+        workflow::versioning_override::Override::Pinned(
+            workflow::versioning_override::PinnedOverride {
+                behavior: 7,
+                version: Some(nul_version()),
+            },
+        ),
+    ] {
+        let child = Attributes::StartChildWorkflowExecutionCommandAttributes(
+            command::StartChildWorkflowExecutionCommandAttributes {
+                workflow_id: "child".into(),
+                workflow_type: Some(proto_common::WorkflowType {
+                    name: "Child".into(),
+                }),
+                versioning_override: Some(workflow::VersioningOverride {
+                    r#override: Some(override_),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            limited_failure(child.clone(), |_| {}),
+            Reject::InvalidCommandAttributes {
+                cause: Cause::BadStartChildExecutionAttributes,
+                message: Some("DeploymentName must not contain the NUL character (U+0000).".into()),
+            }
+        );
+        assert!(matches!(
+            limited_failure(child, |limits| limits.pending_child_workflows = Some(0)),
+            Reject::InvalidCommandAttributes {
+                cause: Cause::PendingChildWorkflowsLimitExceeded,
+                ..
+            }
+        ));
+    }
+
+    let successor = Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
+        command::ContinueAsNewWorkflowExecutionCommandAttributes {
+            workflow_type: Some(proto_common::WorkflowType {
+                name: "Next".into(),
+            }),
+            input: Some(proto_common::Payloads {
+                payloads: vec![proto_common::Payload {
+                    data: b"input".to_vec(),
+                    ..Default::default()
+                }],
+            }),
+            search_attributes: nul_search_attributes(),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        limited_failure(successor.clone(), |_| {}),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadSearchAttributes,
+            ..
+        }
+    ));
+    assert_eq!(
+        limited_failure(successor, |limits| limits.blob_size_limit = 1),
+        Reject::CommandExceedsLimit {
+            cause: Cause::BadContinueAsNewAttributes,
+            message: "ContinueAsNewWorkflowExecutionCommandAttributes. Input exceeds size limit."
+                .into(),
+        }
+    );
+
+    let upsert = Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
+        command::UpsertWorkflowSearchAttributesCommandAttributes {
+            search_attributes: nul_search_attributes(),
+        },
+    );
+    assert!(matches!(
+        limited_failure(upsert.clone(), |_| {}),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadSearchAttributes,
+            ..
+        }
+    ));
+    assert_eq!(
+        limited_failure(upsert, |limits| limits.blob_size_limit = 1),
+        Reject::CommandExceedsLimit {
+            cause: Cause::BadSearchAttributes,
+            message: "UpsertWorkflowSearchAttributesCommandAttributes exceeds size limit.".into(),
+        }
+    );
+}
+
+// v1.32.0 prints a type name with `%s` and a `TaskQueue` message as protobuf
+// text, which escapes the queue name.
+#[test]
+fn queue_names_print_as_protobuf_text_and_type_names_print_raw() {
+    let queue = |name: &str| {
+        Some(taskqueue_proto::TaskQueue {
+            name: name.into(),
+            ..Default::default()
+        })
+    };
+    let message = |failure: Reject| match failure {
+        Reject::InvalidCommandAttributes {
+            message: Some(message),
+            ..
+        } => message,
+        other => panic!("{other:?}"),
+    };
+    let next = Attributes::ContinueAsNewWorkflowExecutionCommandAttributes;
+    let timeout = message(command_failure(next(
+        command::ContinueAsNewWorkflowExecutionCommandAttributes {
+            workflow_type: Some(proto_common::WorkflowType { name: "t\0".into() }),
+            task_queue: queue("q\0\"\\\u{85}é"),
+            workflow_task_timeout: Some(wire(-1, 0)),
+            ..Default::default()
+        },
+    )));
+    assert!(
+        timeout.ends_with(&format!(
+            ". WorkflowType=t\0 {}",
+            r#"TaskQueue=name:"q\x00\"\\\u0085é" kind:TASK_QUEUE_KIND_NORMAL"#
+        )),
+        "{timeout:?}"
+    );
+
+    let reserved = message(command_failure(next(
+        command::ContinueAsNewWorkflowExecutionCommandAttributes {
+            workflow_type: Some(proto_common::WorkflowType {
+                name: "Next".into(),
+            }),
+            task_queue: queue("temporal-sys-per-ns-tq\0"),
+            ..Default::default()
+        },
+    )));
+    assert!(
+        reserved.contains("temporal-sys-per-ns-tq\0 ")
+            && reserved.ends_with(
+                r#"WorkflowType=Next TaskQueue=name:"temporal-sys-per-ns-tq\x00" kind:TASK_QUEUE_KIND_NORMAL"#
+            ),
+        "{reserved:?}"
+    );
+
+    let search = message(command_failure(next(
+        command::ContinueAsNewWorkflowExecutionCommandAttributes {
+            workflow_type: Some(proto_common::WorkflowType {
+                name: "Next".into(),
+            }),
+            task_queue: queue("q\0"),
+            search_attributes: nul_search_attributes(),
+            ..Default::default()
+        },
+    )));
+    assert!(
+        search.starts_with("invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand")
+            && search.ends_with(
+                r#"WorkflowType=Next TaskQueue=name:"q\x00" kind:TASK_QUEUE_KIND_NORMAL"#
+            ),
+        "{search:?}"
+    );
+
+    let child = message(command_failure(
+        Attributes::StartChildWorkflowExecutionCommandAttributes(
+            command::StartChildWorkflowExecutionCommandAttributes {
+                workflow_id: "child".into(),
+                workflow_type: Some(proto_common::WorkflowType {
+                    name: "Child".into(),
+                }),
+                task_queue: queue("temporal-sys-per-ns-tq\0"),
+                ..Default::default()
+            },
+        ),
+    ));
+    assert!(
+        child.contains("temporal-sys-per-ns-tq\0 ")
+            && child.ends_with(
+                r#"Namespace=default TaskQueue=name:"temporal-sys-per-ns-tq\x00" kind:TASK_QUEUE_KIND_NORMAL"#
+            ),
+        "{child:?}"
+    );
+}
+
+#[test]
+fn nul_search_value_follows_child_fields_and_uses_the_command_context() {
+    let sa = Some(proto_common::SearchAttributes {
+        indexed_fields: [(
+            "Owner".into(),
+            proto_common::Payload {
+                data: br#""a\u0000b""#.to_vec(),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    });
+    let mut child = command::StartChildWorkflowExecutionCommandAttributes {
+        workflow_id: "child".into(),
+        search_attributes: sa.clone(),
+        ..Default::default()
+    };
+    let start = Attributes::StartChildWorkflowExecutionCommandAttributes;
+    assert_eq!(
+        command_failure(start(child.clone())),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadStartChildExecutionAttributes,
+            message: Some(
+                "Required field WorkflowType is not set on StartChildWorkflowExecutionCommand. \
+                       WorkflowId=child Namespace=default"
+                    .into()
+            ),
+        }
+    );
+    child.workflow_type = Some(proto_common::WorkflowType {
+        name: "Child".into(),
+    });
+    let error = "invalid value for search attribute Owner of type Keyword: value must not contain the NUL character (U+0000).";
+    child.task_queue = Some(taskqueue_proto::TaskQueue {
+        name: "q\0".into(),
+        ..Default::default()
+    });
+    let search_failure = command_failure(start(child.clone()));
+    assert_eq!(
+        search_failure,
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadSearchAttributes,
+            message: Some(format!(
+                "invalid SearchAttributes on StartChildWorkflowCommand: {error} \
+                               WorkflowId=child WorkflowType=Child Namespace=default"
+            )),
+        }
+    );
+    child.priority = Some(proto_common::Priority {
+        priority_key: -1,
+        ..Default::default()
+    });
+    assert_eq!(
+        command_failure(start(child.clone())),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadStartChildExecutionAttributes,
+            message: Some("priority key can't be negative".into()),
+        }
+    );
+    child.priority = None;
+    child.search_attributes = None;
+    assert_eq!(
+        command_failure(start(child)),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadStartChildExecutionAttributes,
+            message: Some("TaskQueue must not contain the NUL character (U+0000).".into()),
+        }
+    );
+    let mut successor = command::ContinueAsNewWorkflowExecutionCommandAttributes {
+        workflow_type: Some(proto_common::WorkflowType {
+            name: "Next".into(),
+        }),
+        search_attributes: sa.clone(),
+        ..Default::default()
+    };
+    let next = Attributes::ContinueAsNewWorkflowExecutionCommandAttributes;
+    assert_eq!(
+        command_failure(next(successor.clone())),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadSearchAttributes,
+            message: Some(format!(
+                "invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: \
+                               {error} WorkflowType=Next TaskQueue=name:\"queue\" kind:TASK_QUEUE_KIND_NORMAL"
+            )),
+        }
+    );
+    successor.workflow_run_timeout = Some(wire(-1, 0));
+    assert!(
+        matches!(command_failure(next(successor.clone())), Reject::InvalidCommandAttributes {
+        cause: Cause::BadContinueAsNewAttributes, message: Some(message),
+    } if message.starts_with("Invalid WorkflowRunTimeout"))
+    );
+    successor.task_queue = Some(taskqueue_proto::TaskQueue {
+        name: "q\0".into(),
+        ..Default::default()
+    });
+    assert!(
+        matches!(command_failure(next(successor.clone())), Reject::InvalidCommandAttributes {
+        cause: Cause::BadContinueAsNewAttributes, message: Some(message),
+    } if message.starts_with("Invalid WorkflowRunTimeout"))
+    );
+    successor.workflow_run_timeout = None;
+    successor.search_attributes = None;
+    assert_eq!(
+        command_failure(next(successor)),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadContinueAsNewAttributes,
+            message: Some("TaskQueue must not contain the NUL character (U+0000).".into()),
+        }
+    );
+    assert_eq!(
+        command_failure(Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
+            command::UpsertWorkflowSearchAttributesCommandAttributes {
+                search_attributes: sa
+            }
+        )),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadSearchAttributes,
+            message: Some(error.into()),
+        }
+    );
+}
+
+#[test]
+fn a_missing_target_refuses_only_when_the_kernel_reaches_it() {
+    let missing = WorkflowCommand::UnresolvedTargetNamespace {
+        refusal: tokeira_kernel::TargetNamespaceRefusal::NotFound("missing".into()),
+    };
+    let timer = proto_command_to_workflow_command(
+        command::Command {
+            attributes: Some(Attributes::StartTimerCommandAttributes(
+                command::StartTimerCommandAttributes {
+                    timer_id: "t\0".into(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        },
+        "default",
+    )
+    .unwrap();
+    let (state, mut request) = completion(missing.clone());
+    request.commands = vec![missing.clone(), timer.clone()];
+    assert_eq!(
+        BasicKernel
+            .apply(
+                LoadedRun::Existing(state.clone()),
+                Command::WorkflowTaskCompleted(request.clone()),
+            )
+            .unwrap_err(),
+        Reject::TargetNamespaceRefused(tokeira_kernel::TargetNamespaceRefusal::NotFound(
+            "missing".into()
+        ))
+    );
+    request.commands = vec![timer, missing];
+    assert!(matches!(
+        BasicKernel
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap_err(),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadStartTimerAttributes,
+            ..
+        }
+    ));
 }

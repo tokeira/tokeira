@@ -350,8 +350,8 @@ async fn dsql_a_visibility_memo_over_one_mib_applies_and_reads_back() -> Result<
 }
 
 // Feature: bounded-visibility-apply, exploration 1: a first apply past 3,000 rows.
-// Five `Text` attributes, each a 2 KiB value of 694 distinct tokens, within the
-// search-attribute limits: 3,470 index rows. The run appears in List.
+// Five legal 2 KiB values with 694 distinct tokens each cross the row limit
+// even before counting the ordered words.
 #[tokio::test]
 async fn dsql_an_image_past_3000_index_rows_applies() -> Result<()> {
     let Some(live) = Live::connect().await? else {
@@ -395,8 +395,8 @@ async fn dsql_an_image_past_3000_index_rows_applies() -> Result<()> {
 }
 
 // Feature: bounded-visibility-apply, exploration 2: an update past 3,000 rows.
-// Three attributes of 694 two-character tokens apply. The next image replaces them
-// with 511 three-letter tokens each: today, 2,082 deletes and 1,533 inserts.
+// Both images fit separately. Replacing all their token cells in one
+// transaction would exceed the row limit even without the ordered words.
 #[tokio::test]
 async fn dsql_an_update_past_3000_rows_applies() -> Result<()> {
     let Some(live) = Live::connect().await? else {
@@ -559,7 +559,7 @@ impl Live {
         for ((_, attr), value) in attributes {
             let attr_id = i64::try_from(attr.attr_id.0)?;
             let value_data = tokeira_storage::dsql::codec::encode(value)?;
-            let cells = super::stored_attr_cells(attr.attr_type, value, false)?;
+            let cells = super::attr_cells(attr.attr_type, value)?;
             for chunk in cells.chunks(100) {
                 let mut insert = sqlx::QueryBuilder::<sqlx::Postgres>::new(
                     "INSERT INTO execution_visibility_attr_index (namespace_id, run_key, attr_id, \
@@ -801,7 +801,8 @@ async fn dsql_cleanup_leaves_nothing_below_and_orphans_match_nothing() -> Result
         "the third image's apply left nothing below it"
     );
     assert_eq!(
-        orphan_left, 1,
+        orphan_left,
+        i64::try_from(orphan_above.image.cells.len())?,
         "an orphan above the version waits for a newer image"
     );
     assert_eq!(below_last, (0, 0), "the newer image's cleanup removed it");
@@ -883,7 +884,35 @@ async fn check_copied(live: &Live, runs: &[(RunKey, Attributes)]) -> Result<Vec<
                 unreachable!("the corpus holds Text values")
             };
             for token in crate::types::text_search_tokens(text) {
-                if !live.matching(attr, &token).await?.contains(run_key) {
+                // The copy preserves the legacy tokens. Public equality uses
+                // the separate ordered-word rebuild.
+                let filter = CompiledFilter {
+                    archetype: None,
+                    expr: Some(FilterExpr::In {
+                        field: FieldRef::Custom {
+                            name: attr.0.clone(),
+                            attr_id: attr.1.attr_id,
+                            attr_type: attr.1.attr_type,
+                        },
+                        values: vec![FilterValue::String(token.clone())],
+                    }),
+                };
+                if !live
+                    .visibility
+                    .list_executions(
+                        live.namespace_id,
+                        &filter,
+                        SortOrder::Default,
+                        &PageBounds {
+                            limit: 100,
+                            after: None,
+                        },
+                    )
+                    .await?
+                    .rows
+                    .iter()
+                    .any(|r| r.run_key == *run_key)
+                {
                     problems.push(format!("{} {token} doesn't match {}", attr.0, run_key.0));
                 }
             }

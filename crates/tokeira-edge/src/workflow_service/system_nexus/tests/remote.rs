@@ -425,6 +425,7 @@ async fn node<R: RunRepository + 'static>(
 
 async fn close_target(receiver: &Node, key: RunKey, now: time::OffsetDateTime) {
     let command = KernelCommand::Terminate(tokeira_kernel::TerminateRequest {
+        first_execution_run_id: None,
         reason: "closed".into(),
         details: None,
         identity: "caller".into(),

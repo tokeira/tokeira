@@ -4608,6 +4608,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn replay_preserves_nul_in_previously_accepted_history() {
+        let mut event = make_started_event(None, None, None, 0, None, None, None);
+        let HistoryEventKind::WorkflowExecutionStarted {
+            search_attributes,
+            workflow_type,
+            ..
+        } = &mut event.kind
+        else {
+            unreachable!()
+        };
+        workflow_type.0 = "old\0type".into();
+        let value = tokeira_types::SearchAttrValue::KeywordList(vec!["a\0b".into()]);
+        search_attributes.0.insert("Tags".into(), value.clone());
+        let run_key = RunKey::new();
+        let stored = tokeira_storage::codec::encode_history_events(&[event]).unwrap();
+        let recorded = tokeira_storage::codec::decode_history_events(run_key, &stored).unwrap();
+        let state = BasicKernel
+            .replay_history_prefix(
+                ReplayContext {
+                    run_key,
+                    namespace_id: NamespaceId::new(),
+                    workflow_id: WorkflowId("workflow".into()),
+                    run_id: RunId::new(),
+                    deployment: None,
+                    build_id: None,
+                    parent_run_key: None,
+                    parent_workflow_id: None,
+                    first_run_started_at: None,
+                },
+                &recorded,
+            )
+            .unwrap();
+        assert_eq!(state.workflow_type.0, "old\0type");
+        assert_eq!(state.search_attributes.0["Tags"], value);
+    }
+
     fn make_started_event(
         parent_workflow_id: Option<WorkflowId>,
         parent_run_id: Option<RunId>,

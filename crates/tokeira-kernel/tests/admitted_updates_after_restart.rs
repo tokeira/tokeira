@@ -612,6 +612,7 @@ proptest! {
                 .apply(
                     LoadedRun::Existing(state),
                     Command::Terminate(TerminateRequest {
+                        first_execution_run_id: None,
                         reason: "done".into(),
                         details: None,
                         identity: "tester".into(),

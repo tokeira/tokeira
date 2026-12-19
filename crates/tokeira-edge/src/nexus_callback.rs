@@ -162,7 +162,13 @@ pub(crate) async fn resolve_callback(
 
     let outcome = match state {
         "succeeded" => NexusCompletionOutcome::Succeeded {
-            result: body_to_payloads(body, content_headers),
+            // Reject the body before resolving anything. The sender sees
+            // BAD_REQUEST, not the decoder's internal error
+            // (service/frontend/nexus_completion_http_handler.go:219-224 @ v1.32.0).
+            result: match body_to_payloads(body, content_headers) {
+                Ok(result) => result,
+                Err(_) => return CallbackResponse::bad_request("invalid result content"),
+            },
         },
         "failed" | "canceled" => {
             // Both states require a decodable JSON failure, even when the
@@ -230,7 +236,6 @@ pub(crate) async fn resolve_callback(
 fn content_type_is_json(content_headers: &NexusContentHeaders) -> bool {
     content_headers
         .get("type")
-        .and_then(|value| std::str::from_utf8(value).ok())
         .and_then(parse_media_type)
         .is_some_and(|(media_type, _)| media_type == "application/json")
 }

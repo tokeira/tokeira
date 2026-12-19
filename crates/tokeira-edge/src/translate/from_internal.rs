@@ -62,7 +62,12 @@ pub async fn poll_response(
         .await?;
     let (history, history_principals) = poll_history(&started, after_event_id, attributed_history);
     Ok(PollWorkflowTaskQueueResponse {
-        task_token: crate::task_token::encode(started.token.clone(), namespace_id)?,
+        task_token: crate::task_token::encode_workflow(
+            started.token.clone(),
+            namespace_id,
+            &started.workflow_id.0,
+            &started.run_id.0.to_string(),
+        )?,
         started_event_id: started.token.started_event_id,
         previous_started_event_id: started.previous_started_event_id,
         attempt: started.token.attempt,

@@ -22,6 +22,34 @@ use super::*;
 use crate::errors::UpdateLifecycleError;
 use tokeira_observability::{QueryDispatchOutcomeLabel, QueryDispatchPathLabel};
 
+/// Resolve a query, history page, activity task by ID or explicitly named
+/// workflow operation (including describe) to a published run. A reservation
+/// asks the caller to retry only resolution, keeping any explicit ID fixed.
+/// An unknown ID returns `None`.
+pub async fn resolve_published_run(
+    repo: &dyn RunRepository,
+    execution: &ExecutionRef,
+) -> Result<Option<RunKey>> {
+    // Fill an empty ID once before taking the lease (service/history/workflow/cache/cache.go:473-485,
+    // service/history/api/queryworkflow/api.go:52-73, service/history/api/get_workflow_util.go:43-67
+    // and service/history/api/activity_util.go:26-40 @ v1.32.0). A committed
+    // close can already name a successor that is still awaiting publication.
+    let Some(run) = repo
+        .lookup_run(
+            execution.namespace_id,
+            &execution.workflow_id,
+            execution.run_id,
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    if run.reserved.is_some() {
+        return Err(crate::CurrentRunChanged.into());
+    }
+    Ok(Some(run.published))
+}
+
 fn query_sticky_deadline(
     enqueued_at: OffsetDateTime,
     schedule_to_start_timeout: Duration,
@@ -50,21 +78,9 @@ where
         query_args: Payloads,
         timeout_after: Duration,
     ) -> Result<QueryResult> {
-        // A query resolves the *current* execution — the open run if one exists, else the
-        // latest closed run — matching v1.31.0, which serves queries against closed
-        // workflows by worker replay (`service/frontend/workflow_handler.go:3123 @ v1.31.0`).
-        // `resolve_execution(run_id=None)` is open-only by repo contract, so fall back to
-        // `find_latest_run`, mirroring the fallback `StoreExecutionResolver` already applies
-        // to describe. An explicit run_id is an exact lookup and never falls back.
-        let run_key = match self.repo.resolve_execution(&execution).await? {
-            Some(rk) => rk,
-            None if execution.run_id.is_none() => self
-                .repo
-                .find_latest_run(execution.namespace_id, &execution.workflow_id)
-                .await?
-                .ok_or_else(|| anyhow!("execution not found"))?,
-            None => return Err(anyhow!("execution not found")),
-        };
+        let run_key = resolve_published_run(self.repo.as_ref(), &execution)
+            .await?
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
 
         let state = match self.repo.load_run(run_key).await? {
             LoadedRun::Existing(state) => state,

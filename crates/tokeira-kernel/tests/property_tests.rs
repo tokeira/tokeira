@@ -296,6 +296,81 @@ fn completion_request(
     }
 }
 
+// History finds a duplicate activity ID only where it adds the event, after
+// the input size and the pending limit, and records a duplicate child start
+// like any other (workflow_task_completed_handler.go:513-558,1243-1262 @
+// v1.32.0).
+#[test]
+fn a_duplicate_id_answers_after_the_pending_limit() {
+    let now = fixed_now();
+    for resource in [0u8, 1] {
+        let state = with_pending_wft(make_open_state(now), 30, Some(13), 1);
+        let repeated = vec![
+            bounded_workflow_command(resource, 0, state.namespace_id),
+            bounded_workflow_command(resource, 0, state.namespace_id),
+        ];
+        let limited = |limit| {
+            let mut limits = WorkflowTaskCompletionLimits {
+                pending_child_workflows: None,
+                pending_activities: None,
+                pending_signals: None,
+                pending_cancel_requests: None,
+                ..WorkflowTaskCompletionLimits::default()
+            };
+            if resource == 0 {
+                limits.pending_child_workflows = limit;
+            } else {
+                limits.pending_activities = limit;
+            }
+            kernel().apply(
+                LoadedRun::Existing(state.clone()),
+                Command::WorkflowTaskCompleted(completion_request(
+                    &state,
+                    repeated.clone(),
+                    limits,
+                    None,
+                    None,
+                    false,
+                    now,
+                )),
+            )
+        };
+        let (cause, resource_name, duplicate) = if resource == 0 {
+            (
+                WorkflowTaskFailedCause::PendingChildWorkflowsLimitExceeded,
+                "child workflow executions",
+                None,
+            )
+        } else {
+            (
+                WorkflowTaskFailedCause::PendingActivitiesLimitExceeded,
+                "activities",
+                Some(Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::Reported(22),
+                    message: Some(
+                        "invalid history builder state for action: \
+                         add-activitytask-scheduled-event, ActivityID: activity-0"
+                            .into(),
+                    ),
+                }),
+            )
+        };
+        assert_eq!(
+            limited(Some(1)),
+            Err(Reject::InvalidCommandAttributes {
+                cause,
+                message: Some(format!(
+                    "the number of pending {resource_name}, 1, has reached the per-workflow limit of 1"
+                )),
+            })
+        );
+        match duplicate {
+            Some(duplicate) => assert_eq!(limited(None), Err(duplicate)),
+            None => assert!(limited(None).is_ok()),
+        }
+    }
+}
+
 fn bounded_workflow_command(
     resource: u8,
     index: usize,
@@ -776,6 +851,7 @@ fn arb_reset_request(
             new_run_id: RunId::new(),
             reapply_exclude_signal: false,
             reapply_exclude_update: false,
+            reapply_exclude_all: false,
             post_reset_versioning_overrides: Vec::new(),
             expected_current_run_key: None,
             reason,
@@ -1395,6 +1471,7 @@ fn arb_cancel_request(now: OffsetDateTime) -> impl Strategy<Value = CancelReques
     )
         .prop_map(
             move |(reason, external_initiator, request_id, links)| CancelRequest {
+                first_execution_run_id: None,
                 reason,
                 external_initiator,
                 external_initiated_event_id: 0,
@@ -1415,6 +1492,7 @@ fn arb_terminate_request(now: OffsetDateTime) -> impl Strategy<Value = Terminate
     )
         .prop_map(
             move |(reason, details, identity, request_id, links)| TerminateRequest {
+                first_execution_run_id: None,
                 reason,
                 details,
                 identity,
@@ -2249,8 +2327,8 @@ proptest! {
         signal.links = links.clone();
         let commands = [
             Command::Signal(signal),
-            Command::Cancel(CancelRequest { reason: "cancel".into(), external_initiator: None, external_initiated_event_id: 0, links: links.clone(), request: request_context("linked-cancel", now), now }),
-            Command::Terminate(TerminateRequest { reason: "terminate".into(), details: None, identity: "client".into(), links: links.clone(), request: request_context("linked-terminate", now), now }),
+            Command::Cancel(CancelRequest { first_execution_run_id: None, reason: "cancel".into(), external_initiator: None, external_initiated_event_id: 0, links: links.clone(), request: request_context("linked-cancel", now), now }),
+            Command::Terminate(TerminateRequest { first_execution_run_id: None, reason: "terminate".into(), details: None, identity: "client".into(), links: links.clone(), request: request_context("linked-terminate", now), now }),
         ];
         for command in commands {
             let transition = kernel().apply(LoadedRun::Existing(make_open_state(now)), command).unwrap();
@@ -4537,6 +4615,7 @@ proptest! {
         let cancel_transition = kernel().apply(
             LoadedRun::Existing(paused.clone()),
             Command::Cancel(CancelRequest {
+                first_execution_run_id: None,
                 reason: "cancel".into(),
                 external_initiator: None,
                 external_initiated_event_id: 0,
@@ -5982,6 +6061,7 @@ fn property_42_parent_close_policy_all_paths() {
 
         let transitions = vec![
             direct_close(Command::Terminate(TerminateRequest {
+                first_execution_run_id: None,
                 reason: "reason".into(),
                 details: None,
                 identity: "tester".into(),
@@ -6367,6 +6447,7 @@ fn property_57_close_clears_pending_updates() {
 
     let transitions = vec![
         direct_close(Command::Terminate(TerminateRequest {
+            first_execution_run_id: None,
             reason: "reason".into(),
             details: None,
             identity: "tester".into(),
@@ -6842,6 +6923,7 @@ fn property_63_close_preserves_execution_options() {
     let transitions = vec![
         (
             direct_close(Command::Terminate(TerminateRequest {
+                first_execution_run_id: None,
                 reason: "reason".into(),
                 details: None,
                 identity: "tester".into(),
@@ -7016,6 +7098,7 @@ fn drive_close(kind: &CloseKind, now: OffsetDateTime) -> Transition {
         }]),
         CloseKind::Canceled => wft(vec![WorkflowCommand::CancelWorkflow { details: None }]),
         CloseKind::Terminated => Command::Terminate(TerminateRequest {
+            first_execution_run_id: None,
             reason: "terminated".into(),
             details: None,
             identity: "operator".into(),
@@ -7757,6 +7840,7 @@ fn property_70_close_clears_pending_nexus_operations_without_dispatch_ops() {
 
     let transitions = vec![
         direct_close(Command::Terminate(TerminateRequest {
+            first_execution_run_id: None,
             reason: "reason".into(),
             details: None,
             identity: "tester".into(),
@@ -8137,6 +8221,7 @@ proptest! {
                 .apply(
                     LoadedRun::Existing(buffered),
                     Command::Terminate(TerminateRequest {
+                        first_execution_run_id: None,
                         reason: "p5".into(),
                         details: None,
                         identity: "tester".into(),
@@ -8223,6 +8308,7 @@ proptest! {
                 .apply(
                     LoadedRun::Existing(failed.next_state),
                     Command::Terminate(TerminateRequest {
+                        first_execution_run_id: None,
                         reason: "p5-after-fail".into(),
                         details: None,
                         identity: "tester".into(),
@@ -10385,6 +10471,7 @@ fn reset_reapplies_the_pending_one_time_override() {
             new_run_id: state.run_id,
             reapply_exclude_signal: false,
             reapply_exclude_update: false,
+            reapply_exclude_all: false,
             post_reset_versioning_overrides: vec![],
             expected_current_run_key: None,
             reason: "reset".into(),
@@ -10392,6 +10479,7 @@ fn reset_reapplies_the_pending_one_time_override() {
             now,
         },
         reapply: vec![(options, None)],
+        refused_child_starts: Default::default(),
         workflow_task_failure: Payload::new("fork"),
         activity_failures: Default::default(),
         history_size_bytes: 0,

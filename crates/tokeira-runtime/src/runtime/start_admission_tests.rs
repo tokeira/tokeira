@@ -407,6 +407,7 @@ async fn terminate(runtime: &TokeiraRuntime<Repo>, run: &StartRequest) {
                 run_id: Some(run.run_id),
             },
             TerminateRequest {
+                first_execution_run_id: None,
                 reason: "closed".into(),
                 details: None,
                 identity: "test".into(),

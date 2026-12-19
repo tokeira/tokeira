@@ -753,6 +753,16 @@ where
         self.runtime.delete_workflow(run_key, request).await
     }
 
+    async fn delete_current_workflow(
+        &self,
+        run_key: RunKey,
+        request: DeleteWorkflowRequest,
+    ) -> Result<WorkflowDeletion> {
+        self.runtime
+            .delete_workflow_target(run_key, request, true)
+            .await
+    }
+
     async fn update_workflow_execution_options(
         &self,
         run_key: tokeira_types::RunKey,

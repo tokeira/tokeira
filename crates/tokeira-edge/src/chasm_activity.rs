@@ -62,6 +62,23 @@ use crate::{
     errors::{EdgeError, EdgeResult},
 };
 
+/// A standalone activity's run ID, as v1.32.0's history reads it before it
+/// loads the execution: every CHASM call reaches the history cache, which
+/// refuses an ID google/uuid's `Validate` does not take, even one the
+/// activity validators' `Parse` let through
+/// (service/history/chasm_engine.go:1179-1230;
+/// service/history/api/consistency_checker.go:175-196,275-290;
+/// service/history/workflow/cache/cache.go:224-235,435-437 @ v1.32.0).
+/// An accepted ID takes the standard form an execution key carries, as
+/// [`crate::workflow_service::validated_run_id`] explains.
+pub(crate) fn standalone_run_id(run_id: &str) -> EdgeResult<String> {
+    crate::workflow_service::validated_run_id(
+        run_id,
+        crate::workflow_service::HISTORY_INVALID_RUN_ID,
+    )
+    .map(|run_id| run_id.0.to_string())
+}
+
 /// Temporal's namespace-scoped standalone-activity admission setting.
 ///
 /// The default is true (chasm/lib/activity/config.go:11-15 @ v1.32.0).
@@ -1145,8 +1162,11 @@ impl ActivityBridge {
         last_heartbeat_details: Vec<u8>,
         identity: String,
     ) -> EdgeResult<()> {
+        self.ensure_enabled()?;
+        // The key names an execution this bridge holds, not a caller's text,
+        // so the run ID check that by-ID calls make does not apply.
         let token = self
-            .by_id_token(&key.namespace_id, &key.business_id, &key.run_id)
+            .run_token(&key.namespace_id, &key.business_id, &key.run_id)
             .await?;
         self.respond_activity_task_failed(
             &token,
@@ -1540,6 +1560,10 @@ impl ActivityBridge {
     // The zero sentinel leaves the live attempt to the fenced mutation.
     // service/frontend/workflow_handler.go:1549,1747,1958,2162 and
     // chasm/lib/activity/activity.go:76,2046-2061 @ v1.32.0.
+    //
+    // The frontend puts the run ID in the token unchecked; history validates
+    // it as it loads the execution (service/history/handler.go:277,404,455,506;
+    // service/history/chasm_engine.go:1179-1230 @ v1.32.0).
     async fn by_id_token(
         &self,
         namespace_id: &str,
@@ -1547,6 +1571,22 @@ impl ActivityBridge {
         run_id: &str,
     ) -> EdgeResult<Vec<u8>> {
         self.ensure_enabled()?;
+        let run_id = if run_id.is_empty() {
+            String::new()
+        } else {
+            standalone_run_id(run_id)?
+        };
+        self.run_token(namespace_id, activity_id, &run_id).await
+    }
+
+    /// The by-ID task token for `run_id` as given, or for the activity's
+    /// current run when it is empty.
+    async fn run_token(
+        &self,
+        namespace_id: &str,
+        activity_id: &str,
+        run_id: &str,
+    ) -> EdgeResult<Vec<u8>> {
         let resolved_run = if run_id.is_empty() {
             self.current_run(namespace_id, activity_id)
                 .await?

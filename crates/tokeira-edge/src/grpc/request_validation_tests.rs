@@ -1304,9 +1304,40 @@ fn assert_execution_table<T: std::fmt::Debug>(
         INVALID_RUN_ID,
         "{call}"
     );
+    for (workflow_id, expected) in [
+        ("", WORKFLOW_ID_NOT_SET),
+        ("workflow", INVALID_RUN_ID),
+        ("w\0", INVALID_RUN_ID),
+    ] {
+        assert_eq!(
+            refusal(translate(Some(execution(workflow_id, "r\0")))),
+            expected,
+            "{call}"
+        );
+    }
     assert!(translate(Some(execution("workflow", ""))).is_ok(), "{call}");
     assert!(
         translate(Some(execution("workflow", RUN_ID))).is_ok(),
+        "{call}"
+    );
+    // The frontend validates with google/uuid, which takes these forms too
+    // (service/frontend/validators.go:22-26 @ v1.32.0).
+    for run_id in [
+        format!("URN:UUID:{}", RUN_ID.to_uppercase()),
+        format!("{{{RUN_ID}}}"),
+        RUN_ID.replace('-', ""),
+    ] {
+        assert!(
+            translate(Some(execution("workflow", &run_id))).is_ok(),
+            "{call} {run_id}"
+        );
+    }
+    assert_eq!(
+        refusal(translate(Some(execution(
+            "workflow",
+            &format!("[{RUN_ID}]")
+        )))),
+        INVALID_RUN_ID,
         "{call}"
     );
     // No length is checked here.
@@ -1363,6 +1394,23 @@ fn calls_that_name_a_run_check_the_execution_first() {
     assert_execution_table("ResetStickyTaskQueue", |execution| {
         execution_to_edge(execution.as_ref())
     });
+}
+
+// A run ID in any form google/uuid validates names the run in the standard
+// form, which is how Tokeira stores it.
+#[test]
+fn an_execution_run_id_reads_back_in_the_standard_form() {
+    for run_id in [
+        format!("URN:UUID:{}", RUN_ID.to_uppercase()),
+        format!("{{{RUN_ID}}}"),
+        RUN_ID.replace('-', ""),
+    ] {
+        assert_eq!(
+            execution_to_edge(Some(&execution("workflow", &run_id))).unwrap(),
+            ("workflow".to_owned(), Some(RUN_ID.to_owned())),
+            "{run_id}"
+        );
+    }
 }
 
 /// SignalWorkflowExecution: the execution, the signal name, the request ID,
@@ -3476,4 +3524,235 @@ proptest! {
         let error = result.err().map(proto_conversion_status);
         prop_assert_eq!(error.as_ref().map(tonic::Status::message), expected);
     }
+}
+
+#[test]
+fn nul_in_start_keys_is_an_argument_error_and_input_bytes_are_opaque() {
+    for field in ["WorkflowId", "WorkflowType", "TaskQueue", "RequestId"] {
+        let mut request = start();
+        let mut signal = signal_with_start();
+        match field {
+            "WorkflowId" => {
+                request.workflow_id.push('\0');
+                signal.workflow_id.push('\0');
+            }
+            "WorkflowType" => {
+                request.workflow_type.as_mut().unwrap().name.push('\0');
+                signal.workflow_type.as_mut().unwrap().name.push('\0');
+            }
+            "TaskQueue" => {
+                request.task_queue = Some(normal_queue("q\0"));
+                signal.task_queue = request.task_queue.clone();
+            }
+            _ => {
+                request.request_id.push('\0');
+                signal.request_id.push('\0');
+            }
+        }
+        for error in [
+            start_request_to_edge(request).unwrap_err(),
+            signal_with_start_request_to_edge(signal).unwrap_err(),
+        ] {
+            let status = proto_conversion_status(error);
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(
+                status.message(),
+                format!("{field} must not contain the NUL character (U+0000).")
+            );
+        }
+    }
+    let mut request = start();
+    request.input = Some(proto_common::Payloads {
+        payloads: vec![proto_common::Payload {
+            data: vec![0, 1, 0],
+            ..Default::default()
+        }],
+    });
+    assert_eq!(
+        start_request_to_edge(request).unwrap().input.0[0].data,
+        [0, 1, 0]
+    );
+}
+
+#[test]
+fn nul_in_worker_routing_and_activity_keys_is_refused() {
+    let mut activity = workflowservice::StartActivityExecutionRequest {
+        activity_id: "id\0".into(),
+        activity_type: Some(proto_common::ActivityType {
+            name: "type".into(),
+        }),
+        start_to_close_timeout: Some(prost_types::Duration {
+            seconds: 1,
+            nanos: 0,
+        }),
+        ..Default::default()
+    };
+    assert!(
+        standalone_activity_options(&activity, 1000)
+            .unwrap_err()
+            .to_string()
+            .contains("ActivityId must not")
+    );
+    activity.activity_id = "id".into();
+    activity.activity_type.as_mut().unwrap().name.push('\0');
+    assert!(
+        standalone_activity_options(&activity, 1000)
+            .unwrap_err()
+            .to_string()
+            .contains("ActivityType must not")
+    );
+    for (name, build, field) in [("v\0", "b", "DeploymentName"), ("v", "b\0", "BuildId")] {
+        let request = workflowservice::CreateWorkerDeploymentVersionRequest {
+            deployment_version: Some(deployment_proto::WorkerDeploymentVersion {
+                deployment_name: name.into(),
+                build_id: build.into(),
+            }),
+            ..Default::default()
+        };
+        let error =
+            create_worker_deployment_version_to_edge(request, NamespaceId::new()).unwrap_err();
+        assert!(error.to_string().starts_with(field));
+    }
+    // A sticky queue is stored text, refused once the task matches.
+    let request = workflowservice::RespondWorkflowTaskCompletedRequest {
+        sticky_attributes: Some(taskqueue_proto::StickyExecutionAttributes {
+            worker_task_queue: Some(normal_queue("sticky\0")),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(
+        receipt_refusal(&request).starts_with("TaskQueue"),
+        "{}",
+        receipt_refusal(&request)
+    );
+}
+
+/// The refusal a completion carries to the kernel, which answers it once the
+/// task matches.
+fn receipt_refusal(request: &workflowservice::RespondWorkflowTaskCompletedRequest) -> String {
+    let translated = respond_completed_request_to_edge(request.clone())
+        .expect("a refusal on receipt is carried, not returned");
+    match translated.commands.as_slice() {
+        [WorkflowCommand::RefusedOnReceipt { message, .. }] => message.clone(),
+        other => panic!("expected only a refusal on receipt, got {other:?}"),
+    }
+}
+
+#[test]
+#[allow(deprecated)]
+fn nul_in_one_time_target_is_refused_and_unread_fields_beside_it_are_not() {
+    let one_time = |name: &str, build: &str| workflow::VersioningOverride {
+        r#override: Some(workflow::versioning_override::Override::OneTime(
+            workflow::versioning_override::OneTimeOverride {
+                target_deployment_version: Some(deployment_proto::WorkerDeploymentVersion {
+                    deployment_name: name.into(),
+                    build_id: build.into(),
+                }),
+            },
+        )),
+        ..Default::default()
+    };
+    for (value, field) in [
+        (one_time("d\0", "b"), "DeploymentName"),
+        (one_time("d", "b\0"), "BuildId"),
+    ] {
+        let mut request = start();
+        request.versioning_override = Some(value);
+        let status = proto_conversion_status(start_request_to_edge(request).unwrap_err());
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            format!("{field} must not contain the NUL character (U+0000).")
+        );
+    }
+    // A missing target is refused by structure before any text is read.
+    let mut missing = one_time("d", "b");
+    missing.r#override = Some(workflow::versioning_override::Override::OneTime(
+        workflow::versioning_override::OneTimeOverride {
+            target_deployment_version: None,
+        },
+    ));
+    missing.deployment = Some(deployment_proto::Deployment {
+        series_name: "legacy\0".into(),
+        build_id: "b".into(),
+    });
+    assert_eq!(
+        refusal(versioning_override_to_edge(Some(missing))),
+        "must provide target deployment version if override is one-time."
+    );
+    // A one-time override never reads the deprecated fields beside it, so
+    // they are never stored and need no check.
+    let mut beside = one_time("d", "b");
+    beside.deployment = Some(deployment_proto::Deployment {
+        series_name: "legacy\0".into(),
+        build_id: "b".into(),
+    });
+    beside.pinned_version = "legacy\0.b".into();
+    let mut request = start();
+    request.versioning_override = Some(beside);
+    start_request_to_edge(request).unwrap();
+    // An unrecognised pin behavior is stored with its version, so the
+    // version is checked as for an ordinary pin.
+    let unrecognised = workflow::VersioningOverride {
+        r#override: Some(workflow::versioning_override::Override::Pinned(
+            workflow::versioning_override::PinnedOverride {
+                behavior: 42,
+                version: Some(deployment_proto::WorkerDeploymentVersion {
+                    deployment_name: "d".into(),
+                    build_id: "b\0".into(),
+                }),
+            },
+        )),
+        ..Default::default()
+    };
+    assert_eq!(
+        refusal(versioning_override_to_edge(Some(unrecognised))),
+        "BuildId must not contain the NUL character (U+0000)."
+    );
+}
+
+#[test]
+fn nul_in_a_pin_follows_structure_and_worker_identity_needs_sticky_dispatch() {
+    let pinned = workflow::VersioningOverride {
+        r#override: Some(workflow::versioning_override::Override::Pinned(
+            workflow::versioning_override::PinnedOverride {
+                behavior: 0,
+                version: Some(deployment_proto::WorkerDeploymentVersion {
+                    deployment_name: "deployment".into(),
+                    build_id: "b\0".into(),
+                }),
+            },
+        )),
+        ..Default::default()
+    };
+    assert_eq!(
+        refusal(versioning_override_to_edge(Some(pinned))),
+        "must specify pinned override behavior if override is pinned."
+    );
+    let mut request = workflowservice::RespondWorkflowTaskCompletedRequest {
+        identity: "worker\0".into(),
+        ..Default::default()
+    };
+    assert!(
+        respond_completed_request_to_edge(request.clone())
+            .unwrap()
+            .commands
+            .is_empty()
+    );
+    request.sticky_attributes = Some(taskqueue_proto::StickyExecutionAttributes {
+        worker_task_queue: Some(normal_queue("sticky")),
+        ..Default::default()
+    });
+    assert_eq!(
+        receipt_refusal(&request),
+        "Identity must not contain the NUL character (U+0000)."
+    );
+    assert_eq!(
+        refusal(validate_user_task_queue(Some(&normal_queue(&format!(
+            "{}\0",
+            "q".repeat(MAX_ID_LENGTH_LIMIT)
+        ))))),
+        "taskQueue length exceeds limit"
+    );
 }

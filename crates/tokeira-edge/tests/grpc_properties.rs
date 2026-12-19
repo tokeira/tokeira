@@ -404,7 +404,10 @@ proptest! {
             | WorkflowCommand::RequestNewWorkflowTask
             | WorkflowCommand::InvalidNexusOperation { .. }
             | WorkflowCommand::InvalidSearchAttributes { .. }
-            | WorkflowCommand::InvalidDuration { .. } => {
+            | WorkflowCommand::InvalidDuration { .. }
+            | WorkflowCommand::UnresolvedTargetNamespace { .. }
+            | WorkflowCommand::MissingAttributes { .. }
+            | WorkflowCommand::RefusedOnReceipt { .. } => {
                 prop_assert!(workflow_command_to_proto(&cmd).is_err());
             }
         }
@@ -1718,6 +1721,7 @@ proptest! {
         links in arb_signal_links(),
     ) {
         let edge = TerminateWorkflowExecutionRequest {
+            first_execution_run_id: None,
             namespace: namespace.clone(),
             workflow_id: workflow_id.clone(),
             run_id: None,
@@ -1755,6 +1759,7 @@ proptest! {
         links in arb_signal_links(),
     ) {
         let edge = RequestCancelWorkflowExecutionRequest {
+            first_execution_run_id: None,
             namespace: namespace.clone(),
             workflow_id: workflow_id.clone(),
             run_id: None,

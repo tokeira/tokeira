@@ -346,6 +346,57 @@ proptest! {
 }
 
 #[tokio::test]
+async fn succeeded_callback_rejects_malformed_wire_before_resolution_and_keeps_raw_types() {
+    let token = encoded_token(RunKey::new(), "op-1", 7);
+    let runtime = FakeRuntime::new(Behavior::Accepted);
+    let rejected = handle_nexus_callback(
+        &runtime,
+        Some(&token),
+        None,
+        Some("succeeded"),
+        &nexus_content_type_header(Some("application/x-temporal-payload")),
+        &[0xff],
+    )
+    .await;
+    assert!(runtime.calls().is_empty());
+    assert_eq!(rejected.status, 400);
+    assert_eq!(
+        rejected.body.as_deref(),
+        Some(b"invalid result content".as_slice())
+    );
+    let http = tokeira_edge::nexus_http::NexusHttpResponse::from(rejected);
+    let failure: serde_json::Value = serde_json::from_slice(&http.body).unwrap();
+    assert_eq!(failure["details"]["type"], "BAD_REQUEST");
+    assert_eq!(failure["message"], "invalid result content");
+
+    for value in [
+        &b"application/x-protobuf; message-type=\"x\xff\""[..],
+        b"application/x-protobuf; message-type*0=x; message-type*1*=%ff",
+    ] {
+        let content = [("type".into(), value.to_vec())].into();
+        let response = handle_nexus_callback(
+            &runtime,
+            Some(&token),
+            None,
+            Some("succeeded"),
+            &content,
+            b"result",
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        let calls = runtime.calls();
+        let NexusResolution::CompletionReceived {
+            outcome: NexusCompletionOutcome::Succeeded { result },
+            ..
+        } = &calls.last().unwrap().3
+        else {
+            panic!("expected a succeeded result")
+        };
+        assert_eq!(result.0[0].metadata["messageType"], b"x\xff");
+    }
+}
+
+#[tokio::test]
 async fn succeeded_completion_resolves_and_returns_200() {
     let runtime = FakeRuntime::new(Behavior::Accepted);
     let run_key = RunKey::new();

@@ -18,8 +18,8 @@ use thiserror::Error;
 use time::{Duration, OffsetDateTime};
 use tokeira_types::{
     BuildId, DeploymentId, EventPrincipal, ExecutionStatus, LogicalTaskSeq, Memo, NamespaceId,
-    Payloads, QueueKey, RunId, RunKey, SearchAttributes, StickyAffinity, TransitionSeq,
-    WorkerIdentity, WorkflowId,
+    Payloads, QueueKey, RunId, RunKey, SearchAttrValue, SearchAttributes, StickyAffinity,
+    TransitionSeq, WorkerIdentity, WorkflowId,
 };
 
 use crate::{
@@ -488,6 +488,29 @@ impl BasicKernel {
         ctx: ReplayContext,
         events: &[HistoryEvent],
     ) -> Result<WorkflowState, Reject> {
+        self.replay_prefix(ctx, events).map(|(state, _)| state)
+    }
+
+    /// [`Self::replay_history_prefix`] for a reset, which also returns the
+    /// child starts the prefix refused and has not yet answered, by initiated
+    /// event. Such a start's failure was buffered beside a task the
+    /// completion started inline, so a reset to that task copies the start
+    /// without its failure. In v1.32.0 the start is a pending child of the
+    /// prefix and keeps an outcome; [`ResetFork::refused_child_starts`] gives
+    /// it one here. The map is transient and never stored.
+    pub fn replay_reset_prefix(
+        &self,
+        ctx: ReplayContext,
+        events: &[HistoryEvent],
+    ) -> Result<(WorkflowState, BTreeMap<i64, ChildWorkflowState>), Reject> {
+        self.replay_prefix(ctx, events)
+    }
+
+    fn replay_prefix(
+        &self,
+        ctx: ReplayContext,
+        events: &[HistoryEvent],
+    ) -> Result<(WorkflowState, BTreeMap<i64, ChildWorkflowState>), Reject> {
         let first = events.first().ok_or(Reject::InvalidReplayHistory)?;
         let (HistoryEventKind::WorkflowExecutionStarted {
             workflow_type,
@@ -661,18 +684,22 @@ impl BasicKernel {
             state.timers.insert(timer.timer_id.clone(), timer);
         }
 
+        // Children initiated while a pending child held their workflow ID,
+        // by initiated event (see `apply_replayed_event`). Replay alone needs
+        // them: the hot state never holds such a child.
+        let mut waiting_children = BTreeMap::new();
         for event in events {
             state.last_event_id = event.event_id;
             let (count, size) = crate::event::external_payload_stats_for_event(event);
             state.external_payload_count += count;
             state.external_payload_size_bytes += size;
-            self.apply_replayed_event(&mut state, event);
+            self.apply_replayed_event(&mut state, &mut waiting_children, event);
         }
         // A later event in the prefix may have accepted, rejected or
         // completed a history-admitted update.
         keep_history_admitted_within_admitted(&mut state);
 
-        Ok(state)
+        Ok((state, waiting_children))
     }
 
     /// Bootstrap a brand-new workflow run from a `StartWorkflowExecution` request.
@@ -1272,14 +1299,21 @@ impl BasicKernel {
             LoadedRun::Absent => return Err(Reject::MissingRun),
             LoadedRun::Existing(state) => state,
         };
-        // A cancel of a closed run or an already-cancel-requested run is a
-        // success NO-OP — no event, no WFT: "the request to cancel this
-        // workflow is a success even if the target workflow has already
-        // finished", and repeat requests short-circuit on `IsCancelRequested`
-        // (requestcancelworkflow/api.go:44-53,74-81 @ v1.31.0). This is also
-        // what turns a cancel-external against a finished target into the
-        // source's ExternalWorkflowExecutionCancelRequested SUCCESS event.
-        if !state.is_open() || state.cancel_requested {
+        // A cancel of a closed run is a success NO-OP — no event, no WFT:
+        // "the request to cancel this workflow is a success even if the
+        // target workflow has already finished". Only an open run checks the
+        // caller's first execution run ID, and only then does a repeat
+        // request short-circuit on `IsCancelRequested`, so a mismatch is
+        // refused even after an earlier cancel
+        // (service/history/api/requestcancelworkflow/api.go:44-81 @ v1.32.0).
+        // The closed no-op is also what turns a cancel-external against a
+        // finished target into the source's
+        // ExternalWorkflowExecutionCancelRequested SUCCESS event.
+        if !state.is_open() {
+            return TransitionBuilder::new(state, req.now, req.request.principal.clone()).finish();
+        }
+        reject_first_execution_run_mismatch(&state, req.first_execution_run_id.as_deref())?;
+        if state.cancel_requested {
             return TransitionBuilder::new(state, req.now, req.request.principal.clone()).finish();
         }
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
@@ -1339,7 +1373,10 @@ impl BasicKernel {
         loaded: LoadedRun,
         req: TerminateRequest,
     ) -> Result<Transition, Reject> {
+        // A closed run answers first, then the caller's first execution run
+        // ID (service/history/api/terminateworkflow/api.go:46-57 @ v1.32.0).
         let state = expect_open(loaded)?;
+        reject_first_execution_run_mismatch(&state, req.first_execution_run_id.as_deref())?;
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
         builder.request_dedupe_ops.push(RequestDedupeOp {
             request_id: req.request.request_id.clone(),
@@ -2196,6 +2233,32 @@ impl BasicKernel {
         if state.status == ExecutionStatus::Paused && req.force_new_workflow_task {
             return Err(Reject::ForcedWorkflowTaskWhilePaused);
         }
+        // Only the original wire request decides progress: translation can drop
+        // messages. Equality is still inside the heartbeat window
+        // (respondworkflowtaskcompleted/api.go:304-343 @ v1.32.0).
+        let heartbeat = req.force_new_workflow_task && req.heartbeat.wire_empty;
+        let expired = heartbeat
+            && pending.original_scheduled_at.is_some_and(|original| {
+                original > OffsetDateTime::UNIX_EPOCH
+                    && original
+                        .checked_add(req.heartbeat.timeout)
+                        .is_some_and(|deadline| req.now > deadline)
+            });
+        // The runtime made the version checks before this transition. A
+        // refusal found on receipt answers now, before a dropped speculative
+        // task or the completed event can record a field the refusal
+        // protects, and before any command
+        // (service/history/api/respondworkflowtaskcompleted/api.go:221-283,
+        // workflow_task_completed_handler.go:168-175 @ v1.32.0). An expired
+        // heartbeat records no completed event, so only its own part of the
+        // refusal can apply, once the timeout below shows what it records.
+        let timeout_refusal = match req.commands.first() {
+            Some(WorkflowCommand::RefusedOnReceipt { message, .. }) if !expired => {
+                return Err(Reject::RefusedOnReceipt(message.clone()));
+            }
+            Some(WorkflowCommand::RefusedOnReceipt { on_timeout, .. }) => on_timeout.clone(),
+            _ => None,
+        };
         let completion_deployment_version = req.deployment_version.clone();
         // Apply affinity only after materialization or timeout has used the old
         // queue. Even a discarded speculative completion can otherwise send
@@ -2234,21 +2297,21 @@ impl BasicKernel {
             }
         };
 
-        // Only the original wire request decides progress: translation can drop
-        // messages. Equality is still inside the heartbeat window
-        // (respondworkflowtaskcompleted/api.go:288-299 @ v1.31.0).
-        let heartbeat = req.force_new_workflow_task && req.heartbeat.wire_empty;
-        let expired = heartbeat
-            && pending.original_scheduled_at.is_some_and(|original| {
-                original > OffsetDateTime::UNIX_EPOCH
-                    && original
-                        .checked_add(req.heartbeat.timeout)
-                        .is_some_and(|deadline| req.now > deadline)
-            });
         if expired {
             let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
             builder.timeout_started_workflow_task(&pending, started_event_id, false);
+            let before = builder.state.sticky.clone();
             apply_sticky(&mut builder.state);
+            // v1.32.0 stores the request's sticky queue even as it times the
+            // task out (api.go:347-365 @ v1.32.0), and Tokeira binds the
+            // worker's identity to it. When that text is refused, nothing is
+            // recorded; when the affinity is not taken, the timeout answers.
+            if let Some(message) = timeout_refusal
+                && builder.state.sticky.is_some()
+                && builder.state.sticky != before
+            {
+                return Err(Reject::RefusedOnReceipt(message));
+            }
             builder.schedule_workflow_task();
             builder.start_completion_workflow_task(
                 req.inline_workflow_task.as_ref(),
@@ -2691,6 +2754,7 @@ impl BasicKernel {
             &inline_identity,
             inline_worker_version.as_ref(),
         )?;
+        builder.record_refused_child_starts();
 
         // M.1: a speculative task that reached the materialize path (rather than
         // the rejection-only drop at the top) committed into history — count a
@@ -3959,17 +4023,30 @@ impl BasicKernel {
             .sticky
             .as_ref()
             .is_some_and(|sticky| !sticky.sticky_queue.0.is_empty());
-        // A started SPECULATIVE task persists Scheduled + Started late,
-        // immediately before the failed event — v1.31.0's
-        // `AddWorkflowTaskFailedEvent` creates "the corresponding
-        // WorkflowTaskScheduled and WorkflowTaskStarted events for
-        // speculative WT" first (workflow_task_state_machine.go:865-891
-        // @ v1.31.0; spec speculative-wft K4/K5 — the bad-update-message
-        // seam fails exactly these tasks). The retry below is then an
-        // ordinary transient attempt-2.
         let (scheduled_event_id, started_event_id) = if pending.task_type
             == WorkflowTaskType::Speculative
         {
+            // Failed needs real event IDs, so Temporal materializes Scheduled
+            // and Started first. Once the attempt increments, the retry is
+            // an ordinary transient task.
+            // service/history/workflow/workflow_task_state_machine.go:903-943,1048-1078 @ v1.32.0.
+            // Only a speculative failure writes its stamp into the start event.
+            // Reset replay assigns a retained versioned build and indexes it in
+            // BuildIds, so refuse NUL after matching the task and filtering the
+            // stamp. An opted-out build stays in encoded history only.
+            // service/history/api/respondworkflowtaskfailed/api.go:58-121 and
+            // service/history/workflow/workflow_task_state_machine.go:224-241,903-928 @ v1.32.0.
+            let worker_version = builder
+                .state
+                .response_start_stamp(req.worker_version.as_ref());
+            if worker_version
+                .as_ref()
+                .is_some_and(|stamp| stamp.use_versioning && stamp.build_id.contains('\0'))
+            {
+                return Err(Reject::RefusedOnReceipt(
+                    "BuildId must not contain the NUL character (U+0000).".into(),
+                ));
+            }
             let scheduled = builder.emit_at(
                 pending.scheduled_at,
                 HistoryEventKind::WorkflowTaskScheduled {
@@ -3982,9 +4059,7 @@ impl BasicKernel {
             let started = builder.emit_at(
                 pending.started_at.unwrap_or(req.now),
                 HistoryEventKind::WorkflowTaskStarted {
-                    worker_version: builder
-                        .state
-                        .response_start_stamp(req.worker_version.as_ref()),
+                    worker_version,
                     build_id_redirect_counter: builder.state.workflow_task_redirect_counter,
                     logical_seq: pending.logical_seq,
                     scheduled_event_id: scheduled,
@@ -4108,12 +4183,10 @@ impl BasicKernel {
                 .workflow_task_attempts_since_last_success
                 .saturating_add(1);
         }
-        // A reset reapplies the base run's eligible post-fork events onto the
-        // successor branch, authored between the WorkflowTaskFailed above and the
-        // fresh WorkflowTaskScheduled below — mirroring v1.31.0's `reapplyEvents`
-        // (workflow_resetter.go): execution-options updates, signals, and
-        // re-admitted updates, in original order, filtered by the reapply
-        // exclude bits at the lane. Empty for a normal (non-reset) failure.
+        // The new task must see the reset's eligible child events, options
+        // changes, signals and re-admitted updates in order, including events
+        // flushed by termination of the last run visited
+        // (service/history/ndc/workflow_resetter.go:179-203,949-1013,1038-1102 @ v1.32.0).
         if let Some(reset) = reset {
             // The fork task has failed. Activity failures and post-reset options
             // must be real events before the fresh task is scheduled, never
@@ -4123,52 +4196,49 @@ impl BasicKernel {
             reset.fail_inflight_activities(&mut builder)?;
         }
         if is_reset {
+            // The prefix's refused starts still without an outcome. Each is
+            // answered at most once, so a failure from a later run of the
+            // chain that happens to share its numbers cannot answer it twice.
+            let mut unanswered = reset
+                .map(|fork| fork.refused_child_starts.clone())
+                .unwrap_or_default();
             for (index, kind) in req.reset_reapply.into_iter().enumerate() {
-                // A child event reapplies only while the successor still holds
-                // the matching pending child — its Initiated event lies inside
-                // the copied prefix. A missing entry means the child was
-                // initiated on the discarded tail or already resolved in the
-                // prefix; v1.31.0 drops those silently (`reapplyChildEvents`'
-                // GetChildExecutionInfo guard, workflow_resetter.go:1044), and
-                // an already-started child skips a duplicate Started
-                // (workflow_resetter.go:1059).
+                // Temporal looks up a pending child by initiated event ID alone,
+                // even for an event from a later run naming a different child
+                // (service/history/ndc/workflow_resetter.go:1252-1346 @ v1.32.0).
+                // Tokeira also requires the workflow ID. Event numbers restart
+                // in each run, so a later run's event must not answer another
+                // child's start here. Both checks also apply to a refused start,
+                // whose failure answers it once without retiring the ID holder.
                 let skip_child_event = match &kind {
                     HistoryEventKind::ChildWorkflowExecutionStarted {
-                        child_workflow_id, ..
-                    } => builder
-                        .state
-                        .children
-                        .get(child_workflow_id)
+                        child_workflow_id,
+                        initiated_event_id,
+                        ..
+                    } => pending_child(&builder.state, child_workflow_id, *initiated_event_id)
                         .is_none_or(|child| child.started_event_id.is_some()),
                     HistoryEventKind::StartChildWorkflowExecutionFailed {
                         child_workflow_id,
+                        initiated_event_id,
                         ..
+                    } => {
+                        if pending_child(&builder.state, child_workflow_id, *initiated_event_id)
+                            .is_some()
+                        {
+                            false
+                        } else if unanswered
+                            .get(initiated_event_id)
+                            .is_some_and(|start| start.child_workflow_id == *child_workflow_id)
+                        {
+                            unanswered.remove(initiated_event_id);
+                            false
+                        } else {
+                            true
+                        }
                     }
-                    | HistoryEventKind::ChildWorkflowExecutionCompleted {
-                        child_workflow_id, ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionFailed {
-                        child_workflow_id, ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionCanceled {
-                        child_workflow_id, ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTerminated {
-                        child_workflow_id,
-                        ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 {
-                        child_workflow_id,
-                        ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTimedOut {
-                        child_workflow_id, ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 {
-                        child_workflow_id,
-                        ..
-                    } => !builder.state.children.contains_key(child_workflow_id),
-                    _ => false,
+                    kind => child_outcome(kind).is_some_and(|(child_workflow_id, initiated)| {
+                        pending_child(&builder.state, child_workflow_id, initiated).is_none()
+                    }),
                 };
                 if skip_child_event {
                     continue;
@@ -4178,38 +4248,14 @@ impl BasicKernel {
                 // update re-enters the successor as ADMITTED (awaiting
                 // re-acceptance), a reapplied options-update re-registers
                 // its attached request id and versioning override, and a
-                // reapplied child resolution retires the pending child.
+                // reapplied child resolution retires the pending child it
+                // names, and a refused start's failure retires none.
+                if let Some((child_workflow_id, initiated)) = child_outcome(&kind)
+                    && pending_child(&builder.state, child_workflow_id, initiated).is_some()
+                {
+                    builder.state.children.remove(child_workflow_id);
+                }
                 match &kind {
-                    HistoryEventKind::StartChildWorkflowExecutionFailed {
-                        child_workflow_id,
-                        ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionCompleted {
-                        child_workflow_id, ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionFailed {
-                        child_workflow_id, ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionCanceled {
-                        child_workflow_id, ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTerminated {
-                        child_workflow_id,
-                        ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 {
-                        child_workflow_id,
-                        ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTimedOut {
-                        child_workflow_id, ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 {
-                        child_workflow_id,
-                        ..
-                    } => {
-                        builder.state.children.remove(child_workflow_id);
-                    }
                     HistoryEventKind::WorkflowExecutionUpdateAdmitted { update_id, .. }
                     | HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
                         request: AdmittedUpdateRequest { update_id, .. },
@@ -4819,7 +4865,12 @@ impl BasicKernel {
         builder.finish()
     }
 
-    fn apply_replayed_event(&self, state: &mut WorkflowState, event: &HistoryEvent) {
+    fn apply_replayed_event(
+        &self,
+        state: &mut WorkflowState,
+        waiting_children: &mut BTreeMap<i64, ChildWorkflowState>,
+        event: &HistoryEvent,
+    ) {
         match &event.kind {
             HistoryEventKind::WorkflowExecutionStarted { .. }
             | HistoryEventKind::WorkflowExecutionStartedV2 { .. } => {}
@@ -5247,56 +5298,107 @@ impl BasicKernel {
                 parent_close_policy,
                 ..
             } => {
-                state.children.insert(
-                    child_workflow_id.clone(),
-                    ChildWorkflowState {
-                        child_workflow_id: child_workflow_id.clone(),
-                        namespace_id: *namespace_id,
-                        namespace: namespace.clone(),
-                        workflow_type: workflow_type.clone(),
-                        header: header.clone(),
-                        child_run_id: None,
-                        initiated_event_id: event.event_id,
-                        started_event_id: None,
-                        parent_close_policy: *parent_close_policy,
-                    },
-                );
+                let child = ChildWorkflowState {
+                    child_workflow_id: child_workflow_id.clone(),
+                    namespace_id: *namespace_id,
+                    namespace: namespace.clone(),
+                    workflow_type: workflow_type.clone(),
+                    header: header.clone(),
+                    child_run_id: None,
+                    initiated_event_id: event.event_id,
+                    started_event_id: None,
+                    parent_close_policy: *parent_close_policy,
+                };
+                // A start whose workflow ID a pending child still holds in
+                // the history waits beside it. It is either a refused start,
+                // whose failure follows, or a start the run accepted because
+                // the holder's outcome had already arrived, buffered while the
+                // task ran, and is written after the commands (see
+                // `record_refused_child_starts` and `flush_buffered`).
+                if state.children.contains_key(child_workflow_id) {
+                    waiting_children.insert(event.event_id, child);
+                } else {
+                    state.children.insert(child_workflow_id.clone(), child);
+                }
             }
             HistoryEventKind::ChildWorkflowExecutionStarted {
                 child_workflow_id,
                 child_run_id,
+                initiated_event_id,
                 ..
             } => {
-                if let Some(child) = state.children.get_mut(child_workflow_id) {
+                if let Some(child) = state
+                    .children
+                    .get_mut(child_workflow_id)
+                    .filter(|child| child.initiated_event_id == *initiated_event_id)
+                {
                     child.child_run_id = Some(*child_run_id);
                     child.started_event_id = Some(event.event_id);
                 }
             }
             HistoryEventKind::StartChildWorkflowExecutionFailed {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionCompleted {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionFailed {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionCanceled {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTerminated {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTimedOut {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             } => {
-                state.children.remove(child_workflow_id);
+                let initiated_event_id = *initiated_event_id;
+                // An outcome retires only the child it names. When that is
+                // the holder, the earliest start still waiting on its ID is
+                // the one the run accepted, so it becomes pending. A start
+                // refused in the accepted start's batch follows it, since the
+                // batch refuses only once that start holds the ID. A start
+                // refused in an earlier batch has already left: its failure
+                // was buffered no later than the holder's outcome, and a
+                // flush writes it first, as it is not a resolution
+                // (`is_buffered_resolution_class`). Any other outcome is a
+                // refused start's failure.
+                if pending_child(state, child_workflow_id, initiated_event_id).is_some() {
+                    state.children.remove(child_workflow_id);
+                    let next = waiting_children
+                        .iter()
+                        .find(|(_, child)| child.child_workflow_id == *child_workflow_id)
+                        .map(|(initiated, _)| *initiated);
+                    if let Some(child) = next.and_then(|next| waiting_children.remove(&next)) {
+                        state.children.insert(child_workflow_id.clone(), child);
+                    }
+                } else {
+                    waiting_children.remove(&initiated_event_id);
+                }
             }
             HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
                 target_workflow_id,
@@ -5776,6 +5878,26 @@ fn expect_open(loaded: LoadedRun) -> Result<WorkflowState, Reject> {
     Ok(state)
 }
 
+/// Refuse a terminate or cancel whose `first_execution_run_id` names another
+/// chain. v1.32.0 compares the text as sent with the stored ID, which is in
+/// the standard form, so another form of the same UUID does not match. An
+/// empty ID is no constraint. A run stored without the ID began its own
+/// chain.
+fn reject_first_execution_run_mismatch(
+    state: &WorkflowState,
+    sent: Option<&str>,
+) -> Result<(), Reject> {
+    let Some(sent) = sent.filter(|sent| !sent.is_empty()) else {
+        return Ok(());
+    };
+    let first = state.first_execution_run_id.unwrap_or(state.run_id);
+    if first.0.to_string() == sent {
+        Ok(())
+    } else {
+        Err(Reject::FirstExecutionRunMismatch)
+    }
+}
+
 /// A workflow task start's effect on legacy build bookkeeping.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct LegacyStartRedirect {
@@ -5898,6 +6020,69 @@ impl ActivityState {
             }
         }
     }
+}
+
+/// The child and initiated event a child's start failure or outcome names.
+fn child_outcome(kind: &HistoryEventKind) -> Option<(&WorkflowId, i64)> {
+    match kind {
+        HistoryEventKind::StartChildWorkflowExecutionFailed {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        }
+        | HistoryEventKind::ChildWorkflowExecutionCompleted {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        }
+        | HistoryEventKind::ChildWorkflowExecutionFailed {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        }
+        | HistoryEventKind::ChildWorkflowExecutionCanceled {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        }
+        | HistoryEventKind::ChildWorkflowExecutionTerminated {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        }
+        | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        }
+        | HistoryEventKind::ChildWorkflowExecutionTimedOut {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        }
+        | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        } => Some((child_workflow_id, *initiated_event_id)),
+        _ => None,
+    }
+}
+
+/// The pending child an event names: the one holding its workflow ID that
+/// was initiated at its initiated event. v1.32.0 finds a pending child by its
+/// initiated event alone (`GetChildExecutionInfo`,
+/// service/history/ndc/workflow_resetter.go:1252-1346 @ v1.32.0); Tokeira
+/// keys pending children by workflow ID, so both must match.
+fn pending_child<'a>(
+    state: &'a WorkflowState,
+    child_workflow_id: &WorkflowId,
+    initiated_event_id: i64,
+) -> Option<&'a ChildWorkflowState> {
+    state
+        .children
+        .get(child_workflow_id)
+        .filter(|child| child.initiated_event_id == initiated_event_id)
 }
 
 /// Resolve an activity-control selector against one deterministic state image.
@@ -6162,10 +6347,11 @@ fn reject_if_search_attributes_too_large(
     Ok(())
 }
 
-/// More search attributes than the key limit fail the workflow task with
-/// `BadSearchAttributes` (`validator.go:60-75 @ v1.31.0`); `wrap` adds the
-/// command's context as its validator does.
-fn reject_if_too_many_search_attributes(
+/// The key count is the first search attribute check v1.32.0's validator
+/// makes (common/searchattribute/validator.go:79-91 @ v1.32.0). Its name and
+/// type checks need the namespace registry, so the edge makes them. The
+/// caller supplies the context after name inheritance.
+fn reject_search_attribute_count(
     sizes: Option<&SearchAttributeSizes>,
     limits: &WorkflowTaskCompletionLimits,
     wrap: impl FnOnce(String) -> String,
@@ -6344,6 +6530,13 @@ fn normalize_activity_command(
     }
 
     Ok(NormalizedActivityCommand {
+        // Decision: an activity built through the Rust API that names no
+        // queue runs on the workflow's queue. A wire activity never reaches
+        // this default, because the edge refuses a missing or empty queue as
+        // v1.32.0 does (`taskQueue is not set`, `missing task queue name`;
+        // chasm/lib/activity/validator.go:64-66,
+        // common/tqid/task_queue_validator.go:73-147 @ v1.32.0). No Temporal
+        // SDK reaches the Rust API, so the default changes no wire answer.
         task_queue: if task_queue.0.is_empty() {
             state.task_queue.clone()
         } else {
@@ -6366,9 +6559,23 @@ fn apply_start_timer(
     fire_at: OffsetDateTime,
     workflow_task_completed_event_id: i64,
 ) -> Result<bool, Reject> {
+    // A running timer's ID fails the task with the mutable state's caller
+    // error. It is the last check v1.32.0 makes on the command
+    // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:778-794;
+    // service/history/workflow/mutable_state_impl.go:85-86,5388-5405 @ v1.32.0).
     if builder.state.timers.contains_key(&timer_id) {
-        return Err(Reject::DuplicateTimerId(timer_id));
+        return Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::Reported(START_TIMER_DUPLICATE_ID),
+            message: Some(invalid_history_action(
+                "add-timer-started-event",
+                &format!("TimerID: {timer_id}"),
+            )),
+        });
     }
+    reject_nul_text(
+        WorkflowTaskFailedCause::BadStartTimerAttributes,
+        [("TimerId", timer_id.as_str())],
+    )?;
     let started_event_id = builder.emit(HistoryEventKind::TimerStarted {
         workflow_task_completed_event_id,
         timer_id: timer_id.clone(),
@@ -6382,6 +6589,65 @@ fn apply_start_timer(
     builder.state.timers.insert(timer_id, timer.clone());
     builder.timer_ops.push(TimerOp::Upsert(timer));
     Ok(false)
+}
+
+/// `WORKFLOW_TASK_FAILED_CAUSE_START_TIMER_DUPLICATE_ID`, which has no named
+/// variant (proto/upstream/temporal/api/enums/v1/failed_cause.proto:30).
+const START_TIMER_DUPLICATE_ID: i32 = 12;
+
+/// `WORKFLOW_TASK_FAILED_CAUSE_SCHEDULE_ACTIVITY_DUPLICATE_ID`, which has no
+/// named variant (proto/upstream/temporal/api/enums/v1/failed_cause.proto:42).
+const SCHEDULE_ACTIVITY_DUPLICATE_ID: i32 = 22;
+
+/// `WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES`,
+/// which has no named variant (proto/upstream/temporal/api/enums/v1/failed_cause.proto:77).
+const BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES: i32 = 34;
+
+/// The mutable state's caller error: the action's log tag, then the detail
+/// naming what it could not act on
+/// (`createCallerError`, service/history/workflow/mutable_state_impl.go:85-86;
+/// common/log/tag/values.go:41,47,52,54 @ v1.32.0).
+fn invalid_history_action(action: &str, detail: &str) -> String {
+    format!("invalid history builder state for action: {action}, {detail}")
+}
+
+/// A cancel request for an activity that is neither pending nor finished in
+/// this task's buffered events, or whose cancel is already requested
+/// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:689-697;
+/// service/history/workflow/mutable_state_impl.go:4623-4656 @ v1.32.0).
+fn reject_activity_cancel_request(scheduled_event_id: i64) -> Reject {
+    Reject::InvalidCommandAttributes {
+        cause: WorkflowTaskFailedCause::BadRequestCancelActivityAttributes,
+        message: Some(invalid_history_action(
+            "add-activitytask-cancel-requested-event",
+            &format!("ScheduledEventID: {scheduled_event_id}"),
+        )),
+    }
+}
+
+/// The causes of the four close commands. Complete and cancel have no named
+/// variant, so they travel as their wire numbers (7 and 9).
+fn is_close_cause(cause: &WorkflowTaskFailedCause) -> bool {
+    matches!(
+        cause,
+        WorkflowTaskFailedCause::BadFailWorkflowExecutionAttributes
+            | WorkflowTaskFailedCause::BadContinueAsNewAttributes
+            | WorkflowTaskFailedCause::Reported(7 | 9)
+    )
+}
+
+/// A close command with buffered events fails the task with
+/// `UnhandledCommand` before its attributes are read, so the workflow sees
+/// those events first. The cause has no error text
+/// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:801-803,856-858,952-954,1047-1049 @ v1.32.0).
+fn reject_close_with_buffered_events(builder: &TransitionBuilder) -> Result<(), Reject> {
+    if builder.state.buffered_events.is_empty() {
+        return Ok(());
+    }
+    Err(Reject::InvalidCommandAttributes {
+        cause: WorkflowTaskFailedCause::UnhandledCommand,
+        message: None,
+    })
 }
 
 fn apply_workflow_command(
@@ -6415,14 +6681,10 @@ fn apply_workflow_command(
             heartbeat_timeout,
             priority,
         } => {
-            // Attribute validation, the queue first, comes before the duplicate-id
-            // check, which `1.32.0` makes only when it adds the scheduled event
+            // Attribute validation checks the queue first
             // (`ValidateActivityScheduleAttributes`,
             // service/history/api/command_attr_validator.go:117-127 @ v1.32.0).
             reject_reserved_activity_task_queue(&builder.state, &task_queue.0)?;
-            if builder.state.activities.contains_key(&activity_id) {
-                return Err(Reject::DuplicateActivityId(activity_id));
-            }
             let normalized = normalize_activity_command(
                 &builder.state,
                 &activity_id,
@@ -6451,6 +6713,29 @@ fn apply_workflow_command(
                 builder.state.activities.len(),
                 WorkflowTaskFailedCause::PendingActivitiesLimitExceeded,
                 "activities",
+            )?;
+            // v1.32.0 finds a duplicate ID only when it adds the scheduled
+            // event, after the input size and the pending limit, and fails
+            // the task with the mutable state's caller error
+            // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:513-559;
+            // service/history/workflow/mutable_state_impl.go:85-86,4195-4211 @ v1.32.0).
+            if builder.state.activities.contains_key(&activity_id) {
+                return Err(Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::Reported(SCHEDULE_ACTIVITY_DUPLICATE_ID),
+                    message: Some(invalid_history_action(
+                        "add-activitytask-scheduled-event",
+                        &format!("ActivityID: {activity_id}"),
+                    )),
+                });
+            }
+            // Adding the event is the last check v1.32.0 makes on the command.
+            reject_nul_text(
+                WorkflowTaskFailedCause::BadScheduleActivityAttributes,
+                [
+                    ("TaskQueue", task_queue.0.as_str()),
+                    ("ActivityId", activity_id.as_str()),
+                    ("ActivityType", activity_type.as_str()),
+                ],
             )?;
 
             let schedule_event_id = builder.emit(HistoryEventKind::ActivityTaskScheduled {
@@ -6594,6 +6879,17 @@ fn apply_workflow_command(
                     WorkflowTaskFailedCause::BadSearchAttributes,
                 )?;
             }
+            // The size checks are the last v1.32.0 makes before the upsert
+            // event. Upsert gives the validator's message without a wrapper
+            // (service/history/api/command_attr_validator.go:355-366 and
+            // workflow_task_completed_handler.go:1354-1376 @ v1.32.0).
+            reject_nul_search_values(
+                patch.0.iter().filter_map(|(name, change)| match change {
+                    FieldChange::Set(value) => Some((name, value)),
+                    FieldChange::Clear | FieldChange::Unchanged => None,
+                }),
+                std::convert::identity,
+            )?;
             builder.emit(HistoryEventKind::UpsertWorkflowSearchAttributes {
                 workflow_task_completed_event_id,
                 patch: patch.clone(),
@@ -6615,6 +6911,7 @@ fn apply_workflow_command(
                 reject_reserved_activity_task_queue(&builder.state, &task_queue)?;
             }
             if cause == WorkflowTaskFailedCause::BadContinueAsNewAttributes {
+                reject_close_with_buffered_events(builder)?;
                 let workflow_type = if workflow_type.is_empty() {
                     &builder.state.workflow_type.0
                 } else {
@@ -6625,11 +6922,14 @@ fn apply_workflow_command(
                 } else {
                     &task_queue
                 };
-                // Validation runs after name inheritance and task-queue normalization
-                // (service/history/api/command_attr_validator.go:397-427 @ v1.31.0).
+                // The wrapper supplies its own punctuation after the fault
+                // (service/history/api/command_attr_validator.go:402-432 @ v1.32.0).
+                if message.ends_with('.') {
+                    message.pop();
+                }
                 message.push_str(&format!(
-                    ". WorkflowType={workflow_type} TaskQueue=name:\"{task_queue}\" \
-                     kind:TASK_QUEUE_KIND_NORMAL"
+                    ". WorkflowType={workflow_type} TaskQueue={}",
+                    task_queue_message_text(task_queue)
                 ));
             }
             Err(Reject::InvalidCommandAttributes {
@@ -6641,6 +6941,24 @@ fn apply_workflow_command(
             cause: WorkflowTaskFailedCause::BadContinueAsNewAttributes,
             message: Some("nested continue-as-new timing envelope".to_owned()),
         }),
+        // Nothing is committed: the edge maps this to the registry's answer,
+        // as history returns the lookup error before persisting anything
+        // (service/history/api/respondworkflowtaskcompleted/api.go:442-451 @ v1.32.0).
+        WorkflowCommand::UnresolvedTargetNamespace { refusal } => {
+            Err(Reject::TargetNamespaceRefused(refusal))
+        }
+        WorkflowCommand::MissingAttributes { cause, message } => {
+            if is_close_cause(&cause) {
+                reject_close_with_buffered_events(builder)?;
+            }
+            Err(Reject::InvalidCommandAttributes {
+                cause,
+                message: Some(message),
+            })
+        }
+        // The transition refuses this before any command; a list that carries
+        // it later is refused at the same point.
+        WorkflowCommand::RefusedOnReceipt { message, .. } => Err(Reject::RefusedOnReceipt(message)),
         WorkflowCommand::InvalidNexusOperation { refusal } => {
             let message = match refusal {
                 crate::NexusCommandRefusal::Disabled(message) => {
@@ -6892,31 +7210,31 @@ fn apply_workflow_command(
                     cause: WorkflowTaskFailedCause::BadContinueAsNewAttributes,
                     message: Some(format!(
                         "error validating ContinueAsNewWorkflowExecutionCommand TaskQueue: {}. \
-                         WorkflowType={} TaskQueue=name:\"{}\" kind:TASK_QUEUE_KIND_NORMAL",
+                         WorkflowType={} TaskQueue={}",
                         internal_per_ns_task_queue_refusal(
                             &task_queue.0,
                             &builder.state.task_queue.0
                         ),
                         workflow_type.0,
-                        task_queue.0
+                        task_queue_message_text(&task_queue.0)
                     )),
                 });
             }
-            // The key count ends attribute validation; then the input, memo
-            // and search attribute sizes (command_attr_validator.go:446-448;
-            // workflow_task_completed_handler.go:983-1006 @ v1.31.0). v1.31.0
-            // prints the task queue as protobuf text.
-            reject_if_too_many_search_attributes(
+            // The wrapper names the normalized queue and inherited type
+            // (service/history/api/command_attr_validator.go:402-452 @ v1.32.0).
+            let search_context = |message: String| {
+                format!(
+                    "invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: \
+                     {}. WorkflowType={} TaskQueue={}",
+                    message.trim_end_matches('.'),
+                    workflow_type.0,
+                    task_queue_message_text(&task_queue.0)
+                )
+            };
+            reject_search_attribute_count(
                 sizes.and_then(|sizes| sizes.search_attributes.as_ref()),
                 limits,
-                |count_message| {
-                    format!(
-                        "invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: \
-                         {count_message}. WorkflowType={} TaskQueue=name:\"{}\" \
-                         kind:TASK_QUEUE_KIND_NORMAL",
-                        workflow_type.0, task_queue.0
-                    )
-                },
+                search_context,
             )?;
             // Validation follows queue defaulting and precedes payload limits,
             // even when an override would suppress the requested inheritance
@@ -6937,6 +7255,16 @@ fn apply_workflow_command(
                 WorkflowTaskFailedCause::BadContinueAsNewAttributes,
                 "ContinueAsNewWorkflowExecutionCommandAttributes. Input exceeds size limit.",
                 "ContinueAsNewWorkflowExecutionCommandAttributes. Memo exceeds size limit.",
+            )?;
+            // The size checks are the last v1.32.0 makes before the
+            // continued-as-new event (workflow_task_completed_handler.go:1091-1114 @ v1.32.0).
+            reject_nul_search_values(&search_attributes.0, search_context)?;
+            reject_nul_text(
+                WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+                [
+                    ("WorkflowType", workflow_type.0.as_str()),
+                    ("TaskQueue", task_queue.0.as_str()),
+                ],
             )?;
             // The close event records the requested delay verbatim. The runtime
             // applies continue_as_new_successor_backoff when it constructs the successor,
@@ -7021,18 +7349,12 @@ fn apply_workflow_command(
                     });
                     return Ok(false);
                 }
-                return Err(Reject::InvalidCommandAttributes {
-                    cause: WorkflowTaskFailedCause::BadRequestCancelActivityAttributes,
-                    message: Some(format!("ScheduledEventID: {scheduled_event_id}")),
-                });
+                return Err(reject_activity_cancel_request(scheduled_event_id));
             };
             // Duplicate cancellation is a caller error too
-            // (mutable_state_impl.go:4379-4388 @ v1.31.0).
+            // (service/history/workflow/mutable_state_impl.go:4646-4655 @ v1.32.0).
             if activity.cancel_requested {
-                return Err(Reject::InvalidCommandAttributes {
-                    cause: WorkflowTaskFailedCause::BadRequestCancelActivityAttributes,
-                    message: Some(format!("ScheduledEventID: {scheduled_event_id}")),
-                });
+                return Err(reject_activity_cancel_request(scheduled_event_id));
             }
             builder.emit(HistoryEventKind::ActivityTaskCancelRequested {
                 workflow_task_completed_event_id,
@@ -7116,13 +7438,18 @@ fn apply_workflow_command(
                 });
                 return Ok(false);
             }
-            // Neither running nor fired-and-buffered: v1.31.0 FAILS THE
-            // WORKFLOW TASK (`failWorkflowTaskOnInvalidArgument(
-            // BAD_CANCEL_TIMER_ATTRIBUTES)`), not the completion call — the
-            // K4 invalid-command seam.
+            // Neither running nor fired-and-buffered: v1.32.0 fails the
+            // workflow task, not the completion call, with the mutable
+            // state's caller error. A timer ID holding NUL always lands here,
+            // as no stored timer can hold one
+            // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:922-946,
+            // service/history/workflow/mutable_state_impl.go:85-86,5477-5501 @ v1.32.0).
             Err(Reject::InvalidCommandAttributes {
                 cause: WorkflowTaskFailedCause::BadCancelTimerAttributes,
-                message: Some(format!("TimerID: {timer_id}")),
+                message: Some(invalid_history_action(
+                    "add-timer-canceled-event",
+                    &format!("TimerID: {timer_id}"),
+                )),
             })
         }
         WorkflowCommand::RequestNewWorkflowTask => {
@@ -7152,8 +7479,33 @@ fn apply_workflow_command(
             priority,
             versioning_override,
         } => {
-            if builder.state.children.contains_key(&child_workflow_id) {
-                return Err(Reject::DuplicateChildWorkflowId(child_workflow_id));
+            // A child's search attributes precede queue normalization
+            // (service/history/api/command_attr_validator.go:529-546 @ v1.32.0).
+            let search_context = |message: String| {
+                format!(
+                    "invalid SearchAttributes on StartChildWorkflowCommand: {}. \
+                     WorkflowId={} WorkflowType={} Namespace={}",
+                    message.trim_end_matches('.'),
+                    child_workflow_id.0,
+                    workflow_type.0,
+                    namespace.as_deref().unwrap_or_default()
+                )
+            };
+            reject_search_attribute_count(
+                sizes.and_then(|sizes| sizes.search_attributes.as_ref()),
+                limits,
+                search_context,
+            )?;
+            // Both failures belong to the task. A priority fault precedes
+            // even an unrepresentable queue (service/history/api/
+            // command_attr_validator.go:529-546 @ v1.32.0).
+            if let Some(priority) = &priority
+                && let Err(message) = priority.validate()
+            {
+                return Err(Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+                    message: Some(message.to_owned()),
+                });
             }
             // Inherit parent's task queue when the child's is empty,
             // matching Temporal's NormalizeAndValidateUserDefined behavior.
@@ -7180,8 +7532,7 @@ fn apply_workflow_command(
                     cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
                     message: Some(format!(
                         "invalid TaskQueue on StartChildWorkflowExecutionCommand: {}. \
-                         WorkflowId={} WorkflowType={} Namespace={} TaskQueue=name:\"{}\" \
-                         kind:TASK_QUEUE_KIND_NORMAL",
+                         WorkflowId={} WorkflowType={} Namespace={} TaskQueue={}",
                         internal_per_ns_task_queue_refusal(
                             &task_queue.0,
                             &builder.state.task_queue.0
@@ -7189,23 +7540,10 @@ fn apply_workflow_command(
                         child_workflow_id.0,
                         workflow_type.0,
                         namespace.as_deref().unwrap_or_default(),
-                        task_queue.0
+                        task_queue_message_text(&task_queue.0)
                     )),
                 });
             }
-            reject_if_too_many_search_attributes(
-                sizes.and_then(|sizes| sizes.search_attributes.as_ref()),
-                limits,
-                |count_message| {
-                    format!(
-                        "invalid SearchAttributes on StartChildWorkflowCommand: {count_message}. \
-                         WorkflowId={} WorkflowType={} Namespace={}",
-                        child_workflow_id.0,
-                        workflow_type.0,
-                        namespace.as_deref().unwrap_or_default()
-                    )
-                },
-            )?;
             // The override follows child attribute validation but precedes
             // payload and pending limits (service/history/api/command_attr_validator.go:458-546
             // and service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1188-1222 @ v1.32.0).
@@ -7235,12 +7573,39 @@ fn apply_workflow_command(
                 "StartChildWorkflowExecutionCommandAttributes. Input exceeds size limit.",
                 "StartChildWorkflowExecutionCommandAttributes.Memo exceeds size limit.",
             )?;
+            // A start refused below still counts until its failure is
+            // recorded, as v1.32.0's pending child does until its start task
+            // fails it (workflow_task_completed_handler.go:1243-1246 @ v1.32.0).
             reject_if_pending_limit_reached(
                 limits.pending_child_workflows,
-                builder.state.children.len(),
+                builder.state.children.len() + builder.refused_child_starts.len(),
                 WorkflowTaskFailedCause::PendingChildWorkflowsLimitExceeded,
                 "child workflow executions",
             )?;
+            reject_nul_search_values(&search_attributes.0, search_context)?;
+            reject_nul_text(
+                WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+                [
+                    ("WorkflowId", child_workflow_id.0.as_str()),
+                    ("WorkflowType", workflow_type.0.as_str()),
+                    ("TaskQueue", task_queue.0.as_str()),
+                ],
+            )?;
+            // The override's shape was checked where v1.32.0 checks it. Its
+            // stored version is text like the rest, so it follows the limits
+            // too (common/worker_versioning/worker_versioning.go:751-803,827-839 @ v1.32.0).
+            if let Some(version) = versioning_override
+                .as_ref()
+                .and_then(VersioningOverride::membership_version)
+            {
+                reject_nul_text(
+                    WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+                    [
+                        ("DeploymentName", version.deployment_name.as_str()),
+                        ("BuildId", version.build_id.as_str()),
+                    ],
+                )?;
+            }
             // Inherit parent's namespace when the child's is nil (empty
             // string from the SDK means "same namespace as parent").
             let namespace_id = if namespace_id.0.is_nil() {
@@ -7280,6 +7645,37 @@ fn apply_workflow_command(
                     reuse_policy,
                     versioning_override,
                 });
+            // v1.32.0 records a start for a workflow ID a pending child holds
+            // like any other (workflow_task_completed_handler.go:1256-1262;
+            // mutable_state_impl.go:6351-6379 @ v1.32.0). Its start task then
+            // starts the ID with the command's reuse policy. Under most
+            // policies that meets the running child and records the failure
+            // with WORKFLOW_ALREADY_EXISTS
+            // (transfer_queue_active_task_executor.go:1113-1141,1408-1431 @
+            // v1.32.0). Under TERMINATE_IF_RUNNING it terminates the pending
+            // child and starts this one
+            // (transfer_queue_active_task_executor.go:1674-1711;
+            // startworkflow/api.go:122-124; workflow_id_dedup.go:260-272 @
+            // v1.32.0). Tokeira's stored state keys a run's pending children
+            // by workflow ID and cannot hold the second one, so its start
+            // never leaves the kernel. Tokeira records the failure with
+            // WORKFLOW_ALREADY_EXISTS whatever the reuse policy, and the
+            // pending child keeps running. It records the same failure when
+            // the pending child has closed and the parent has not yet
+            // recorded its outcome, where v1.32.0 could start the second.
+            if builder.state.children.contains_key(&child_workflow_id) {
+                builder.refused_child_starts.push(
+                    HistoryEventKind::StartChildWorkflowExecutionFailed {
+                        child_workflow_id,
+                        initiated_event_id,
+                        namespace_id,
+                        namespace,
+                        workflow_type,
+                        cause: "WORKFLOW_ALREADY_EXISTS".into(),
+                    },
+                );
+                return Ok(false);
+            }
             builder.state.children.insert(
                 child_workflow_id.clone(),
                 ChildWorkflowState {
@@ -7347,12 +7743,18 @@ fn apply_workflow_command(
                 "signals to external workflows",
             )?;
             // The input after the pending count, unlike the other commands
-            // (workflow_task_completed_handler.go:1182-1194 @ v1.31.0).
+            // (workflow_task_completed_handler.go:1294-1306 @ v1.32.0).
             reject_if_over_limit(
                 sizes.and_then(|sizes| sizes.payload),
                 limits.blob_size_limit,
                 WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
                 "SignalExternalWorkflowExecutionCommandAttributes.Input exceeds size limit.",
+            )?;
+            // The input size is the last check v1.32.0 makes on the command,
+            // so a NUL target at the pending limit answers the limit.
+            reject_nul_text(
+                WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
+                [("WorkflowId", target_workflow_id.0.as_str())],
             )?;
             let dispatch_header = header.clone();
             let initiated_event_id =
@@ -7399,11 +7801,12 @@ fn apply_workflow_command(
             target_run_id,
             control,
         } => {
-            // Attribute validation fails the WORKFLOW TASK with
+            // Attribute validation fails the workflow task with
             // BadRequestCancelExternalWorkflowExecutionAttributes and the
-            // validator's message rendered from the RAW command attributes
-            // (`ValidateCancelExternalWorkflowExecutionAttributes`,
-            // command_attr_validator.go:250-293 @ v1.31.0).
+            // validator's text (command_attr_validator.go:250-298 @ v1.32.0).
+            // The namespace is as sent. The run ID is held parsed, so the text
+            // gives it in the standard form, as the design's decision on a
+            // target run ID in another form states.
             let raw_run_id = target_run_id.map(|r| r.0.to_string()).unwrap_or_default();
             let raw_namespace = target_namespace.clone().unwrap_or_default();
             // Inherit the source namespace when the command's is nil (empty
@@ -7437,11 +7840,20 @@ fn apply_workflow_command(
             // Children from earlier workflow tasks have initiated event ids
             // below this completion's event id, so the id comparison
             // discriminates batch-local children exactly.
+            // A refused start of the same ID was initiated in this batch too.
             if builder
                 .state
                 .children
                 .get(&target_workflow_id)
                 .is_some_and(|child| child.initiated_event_id > workflow_task_completed_event_id)
+                || builder.refused_child_starts.iter().any(|kind| {
+                    matches!(
+                        kind,
+                        HistoryEventKind::StartChildWorkflowExecutionFailed {
+                            child_workflow_id, ..
+                        } if *child_workflow_id == target_workflow_id
+                    )
+                })
             {
                 return Err(Reject::InvalidCommandAttributes {
                     cause:
@@ -7458,6 +7870,12 @@ fn apply_workflow_command(
                 builder.state.pending_external_cancels.len(),
                 WorkflowTaskFailedCause::PendingRequestCancelLimitExceeded,
                 "requests to cancel external workflows",
+            )?;
+            // The pending limit is the last check v1.32.0 makes on the command
+            // (workflow_task_completed_handler.go:1006-1008 @ v1.32.0).
+            reject_nul_text(
+                WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes,
+                [("WorkflowId", target_workflow_id.0.as_str())],
             )?;
             let initiated_event_id = builder.emit(
                 HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
@@ -7631,21 +8049,51 @@ fn apply_workflow_command(
             Ok(false)
         }
         WorkflowCommand::CancelNexusOperation { scheduled_event_id } => {
-            let pending = builder
+            // v1.32.0 fails the task for an operation that is not pending or
+            // whose cancel is already requested. An operation that finished
+            // while this task ran has its terminal event buffered; the cancel
+            // request is still recorded, so the workflow's replay matches, and
+            // nothing else happens. Tokeira drops a finished operation from
+            // the pending set when its terminal event arrives, so an operation
+            // that is not pending is either buffered or unknown
+            // (components/nexusoperations/workflow/commands.go:243-323;
+            // components/nexusoperations/events.go:175,211,242,272 @ v1.32.0).
+            let Some(pending) = builder
                 .state
                 .pending_nexus_operations
                 .values()
                 .find(|pending| pending.scheduled_event_id == scheduled_event_id)
                 .cloned()
-                .ok_or_else(|| {
-                    Reject::UnknownNexusOperation(format!(
-                        "scheduled_event_id={scheduled_event_id}"
-                    ))
-                })?;
+            else {
+                if builder.state.buffered_events.iter().any(|buffered| {
+                    nexus_terminal_scheduled_event_id(&buffered.kind) == Some(scheduled_event_id)
+                }) {
+                    builder.emit(HistoryEventKind::NexusOperationCancelRequested {
+                        scheduled_event_id,
+                        workflow_task_completed_event_id,
+                    });
+                    return Ok(false);
+                }
+                return Err(Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::Reported(
+                        BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES,
+                    ),
+                    message: Some(format!(
+                        "requested cancelation for a non-existing or already completed \
+                         operation with scheduled event ID of {scheduled_event_id}"
+                    )),
+                });
+            };
             if pending.cancellation.is_some() {
-                return Err(Reject::NexusCancellationAlreadyRequested(
-                    pending.operation_id,
-                ));
+                return Err(Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::Reported(
+                        BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES,
+                    ),
+                    message: Some(format!(
+                        "cancelation was already requested for an operation with scheduled \
+                         event ID {scheduled_event_id}"
+                    )),
+                });
             }
             let requested_event_id =
                 builder.emit(HistoryEventKind::NexusOperationCancelRequested {
@@ -8304,6 +8752,87 @@ fn internal_per_ns_task_queue_refusal(target: &str, parent: &str) -> String {
     )
 }
 
+/// History stores and dispatches these names as text that cannot hold NUL.
+/// v1.32.0 accepts NUL there, so this Tokeira check follows every check it
+/// makes on the command and fails the task like them.
+fn reject_nul_text<const N: usize>(
+    cause: WorkflowTaskFailedCause,
+    fields: [(&str, &str); N],
+) -> Result<(), Reject> {
+    match fields.into_iter().find(|(_, value)| value.contains('\0')) {
+        Some((field, _)) => Err(Reject::InvalidCommandAttributes {
+            cause,
+            message: Some(format!(
+                "{field} must not contain the NUL character (U+0000)."
+            )),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Visibility stores Keyword, Text and KeywordList values as text that cannot
+/// hold NUL. v1.32.0's validator checks only that they are UTF-8
+/// (common/searchattribute/validator.go:154-169,
+/// common/searchattribute/sadefs/encode_value.go:61-89 @ v1.32.0), so like
+/// [`reject_nul_text`] this Tokeira check follows every check v1.32.0 makes on
+/// the command. It keeps the cause and the command context v1.32.0 gives a
+/// search attribute it refuses. Only values the command supplies are checked:
+/// checking the merged map would refuse a valid update to a run with older
+/// data.
+fn reject_nul_search_values<'a>(
+    values: impl IntoIterator<Item = (&'a String, &'a SearchAttrValue)>,
+    wrap: impl FnOnce(String) -> String,
+) -> Result<(), Reject> {
+    let fault = values.into_iter().find_map(|(name, value)| {
+        let kind = match value {
+            SearchAttrValue::Keyword(text) if text.contains('\0') => "Keyword",
+            SearchAttrValue::Text(text) if text.contains('\0') => "Text",
+            SearchAttrValue::KeywordList(items) if items.iter().any(|item| item.contains('\0')) => {
+                "KeywordList"
+            }
+            _ => return None,
+        };
+        Some(format!(
+            "invalid value for search attribute {name} of type {kind}: \
+             value must not contain the NUL character (U+0000)."
+        ))
+    });
+    match fault {
+        Some(message) => Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadSearchAttributes,
+            message: Some(wrap(message)),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// A normal task queue as v1.32.0 prints the `TaskQueue` message with `%s`:
+/// protobuf text, which escapes the queue name, so NUL appears as `\x00`
+/// (service/history/api/command_attr_validator.go:405-456,543-546 @ v1.32.0;
+/// `appendString` in google.golang.org/protobuf internal/encoding/text).
+fn task_queue_message_text(name: &str) -> String {
+    let mut text = String::with_capacity(name.len() + 40);
+    text.push_str("name:\"");
+    for c in name.chars() {
+        match c {
+            '"' => text.push_str("\\\""),
+            '\\' => text.push_str("\\\\"),
+            '\n' => text.push_str("\\n"),
+            '\r' => text.push_str("\\r"),
+            '\t' => text.push_str("\\t"),
+            c if u32::from(c) < 0x20 || c == '\u{7f}' => {
+                text.push_str(&format!("\\x{:02x}", u32::from(c)));
+            }
+            c if ('\u{80}'..='\u{9f}').contains(&c) => {
+                text.push_str(&format!("\\u{:04x}", u32::from(c)));
+            }
+            c => text.push(c),
+        }
+    }
+    text.push_str("\" kind:TASK_QUEUE_KIND_NORMAL");
+    text
+}
+
 /// Fail an activity schedule whose `task_queue` is reserved for a per-namespace
 /// system worker while the run's own queue is not, with
 /// `BAD_SCHEDULE_ACTIVITY_ATTRIBUTES` and `1.32.0`'s text, which here is the
@@ -8515,6 +9044,12 @@ struct TransitionBuilder {
     /// Attempts in matching whose offer must stay put if this transition
     /// moves the run's legacy build. Captured before any change.
     offers_in_matching: Option<OffersInMatching>,
+    /// Start failures owed to this completion's child starts whose workflow
+    /// ID a pending child already holds, in command order. Each start's
+    /// initiated event is recorded, but the start itself never leaves the
+    /// kernel; the completion records the failures once its own steps are
+    /// done (see `record_refused_child_starts`).
+    refused_child_starts: Vec<HistoryEventKind>,
 }
 
 /// The legacy build that offered attempts resolved to when a transition
@@ -8650,6 +9185,7 @@ impl TransitionBuilder {
             resurrection: UpdateSlots::default(),
             allocation_error: None,
             offers_in_matching,
+            refused_child_starts: Vec::new(),
         }
     }
 
@@ -8825,6 +9361,29 @@ impl TransitionBuilder {
         }
         self.finishing(Self::materialize_scheduled_speculative);
         self.emit_at(happened_at, kind)
+    }
+
+    /// Record the start failures of this completion's refused child starts.
+    ///
+    /// v1.32.0 records each from the start task that runs once the completion
+    /// has committed, so it follows everything the completion wrote, a task
+    /// the completion scheduled or started included; the failure then takes
+    /// the path of any external event, and schedules a workflow task unless
+    /// one is pending (transfer_queue_active_task_executor.go:1408-1431,
+    /// 1585-1610 @ v1.32.0). A run the completion closed records nothing: its
+    /// start task drops an unstarted child of a closed parent
+    /// (transfer_queue_active_task_executor.go:864-886 @ v1.32.0).
+    fn record_refused_child_starts(&mut self) {
+        let refused = std::mem::take(&mut self.refused_child_starts);
+        if refused.is_empty() || !self.state.is_open() {
+            return;
+        }
+        for kind in refused {
+            self.append_external(kind);
+        }
+        if self.state.pending_workflow_task.is_none() {
+            self.schedule_workflow_task();
+        }
     }
 
     /// Drain `buffered_events` into history in admission order, assigning
@@ -10617,6 +11176,31 @@ fn activity_finish_scheduled_event_id(kind: &HistoryEventKind) -> Option<i64> {
     }
 }
 
+/// The scheduled event a buffered Nexus terminal event resolves, as v1.32.0's
+/// filter matches it: completed, failed, canceled or timed out
+/// (`makeNexusOperationTerminalEventFilter`,
+/// components/nexusoperations/workflow/commands.go:343-358 @ v1.32.0).
+fn nexus_terminal_scheduled_event_id(kind: &HistoryEventKind) -> Option<i64> {
+    match kind {
+        HistoryEventKind::NexusOperationCompleted {
+            scheduled_event_id, ..
+        }
+        | HistoryEventKind::NexusOperationFailed {
+            scheduled_event_id, ..
+        }
+        | HistoryEventKind::NexusOperationCanceled {
+            scheduled_event_id, ..
+        }
+        | HistoryEventKind::NexusOperationCanceledWithFailure {
+            scheduled_event_id, ..
+        }
+        | HistoryEventKind::NexusOperationTimedOut {
+            scheduled_event_id, ..
+        } => Some(*scheduled_event_id),
+        _ => None,
+    }
+}
+
 /// The canonical details payload for an immediately-cancelled unstarted
 /// activity: `payloads.EncodeString("ACTIVITY_ID_NOT_STARTED")` — a single
 /// json/plain payload (`activityCancellationMsgActivityNotStarted`,
@@ -10653,6 +11237,17 @@ pub enum Reject {
     /// A disabled operation refuses the RPC without failing the task.
     #[error("{0}")]
     NexusOperationDisabled(String),
+
+    /// An invalid command sequence or a NUL in a stored request field
+    /// is refused after the task matches. The call answers `InvalidArgument`
+    /// with this text and commits nothing.
+    #[error("{0}")]
+    RefusedOnReceipt(String),
+
+    /// A command's target namespace could not be bound. The call fails
+    /// without failing the task.
+    #[error("{0}")]
+    TargetNamespaceRefused(crate::TargetNamespaceRefusal),
 
     /// A worker acknowledged cancellation without a durable cancellation request.
     #[error("unable to mark activity as canceled without activity being request canceled first")]
@@ -10699,6 +11294,12 @@ pub enum Reject {
     /// The run has already reached a terminal status.
     #[error("run closed: {0:?}")]
     RunClosed(ExecutionStatus),
+    /// A terminate or cancel named a first execution run ID that is not the
+    /// one this open run's chain started with. v1.32.0 answers that the
+    /// execution was not found and records nothing
+    /// (service/history/consts/const.go:55 @ v1.32.0).
+    #[error("first execution run ID does not match")]
+    FirstExecutionRunMismatch,
     /// A workflow task operation was attempted but no WFT is
     /// currently pending.
     #[error("no pending workflow task")]
@@ -10754,14 +11355,6 @@ pub enum Reject {
     /// has not been started yet.
     #[error("workflow task not started: logical_seq={logical_seq}")]
     WorkflowTaskNotStarted { logical_seq: u64 },
-    /// A `ScheduleActivity` command used an activity ID that
-    /// is already in the open set.
-    #[error("duplicate activity id: {0}")]
-    DuplicateActivityId(String),
-    /// A `StartTimer` command used a timer ID that is already
-    /// in the open set.
-    #[error("duplicate timer id: {0}")]
-    DuplicateTimerId(String),
     /// An operation referenced an activity that does not exist
     /// in the open set.
     #[error("unknown activity: {0}")]
@@ -10788,10 +11381,6 @@ pub enum Reject {
     /// the open set.
     #[error("unknown timer: {0}")]
     UnknownTimer(String),
-    /// A `StartChildWorkflow` command used a child workflow ID
-    /// that is already in the open set.
-    #[error("duplicate child workflow id: {0:?}")]
-    DuplicateChildWorkflowId(tokeira_types::WorkflowId),
     /// An operation referenced a child workflow that does not
     /// exist in the open set.
     #[error("unknown child: {0:?}")]
@@ -10880,10 +11469,6 @@ pub enum Reject {
     /// fence that prevents a double re-dispatch.
     #[error("nexus operation not backing off: {0}")]
     NexusOperationNotBackingOff(String),
-    /// A workflow attempted to request cancellation more than once for the same
-    /// pending Nexus operation.
-    #[error("nexus cancellation already requested: {0}")]
-    NexusCancellationAlreadyRequested(String),
     /// An attempt outcome or retry referenced an operation without a cancellation
     /// child.
     #[error("unknown nexus cancellation: {0}")]

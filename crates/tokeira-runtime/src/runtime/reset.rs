@@ -45,10 +45,27 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         if self.runtime_drain.is_draining() {
             return Err(NotShardOwner::local(home, attempt.acquisition.epoch).into());
         }
-        let current_key = self
-            .repo
-            .find_latest_run(execution.namespace_id, &execution.workflow_id)
-            .await?;
+        let current_key = if request.expected_current_run_key.is_some() {
+            // A reserved successor already disqualifies the selected base.
+            // Its state is readable only after the caller resolves afresh.
+            self.repo
+                .lookup_run(execution.namespace_id, &execution.workflow_id, None)
+                .await?
+                .map(|run| run.current())
+        } else {
+            self.repo
+                .find_latest_run(execution.namespace_id, &execution.workflow_id)
+                .await?
+        };
+        // A reset by workflow ID must never fork the old run and terminate
+        // its replacement. An explicit base can legitimately differ from
+        // current (service/history/api/resetworkflow/api.go:56-73,86-116 @ v1.32.0).
+        // Publication fences this same pointer if it moves after this read.
+        if request.expected_current_run_key.is_some()
+            && request.expected_current_run_key != current_key
+        {
+            return Err(crate::CurrentRunChanged.into());
+        }
         let current = match current_key {
             Some(key) if key == base_key => Some(base.clone()),
             Some(key) => Some(self.reset_state(key).await?),
@@ -100,8 +117,21 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 return Err(crate::ResetPublicationConflict.into());
             }
         }
-        let base_history = self.reset_history(&base).await?;
         let fork = request.fork_event_id;
+        // Excluding every type stops the history walk at the base. Read only
+        // through the fork for validation, so no tail event or continue-as-new
+        // link enters reapply. The last visited run is still the base. If it
+        // is current, termination flushes every buffered event. Child and
+        // options events must reach the new run even when both filters
+        // exclude signals and updates
+        // (service/history/ndc/workflow_resetter.go:179-203,730-734,949-1013,1038-1102 @ v1.32.0,
+        // service/history/workflow/util.go:27-51,98-125 @ v1.32.0).
+        let base_end = if request.reapply_exclude_all {
+            fork.min(base.last_event_id)
+        } else {
+            base.last_event_id
+        };
+        let base_history = self.reset_history(base_key, base_end).await?;
         let prefix_len = base_history
             .iter()
             .position(|event| event.event.event_id == fork)
@@ -120,8 +150,8 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             .collect();
         let successor_key =
             RunKey::derive(base.namespace_id, &base.workflow_id, request.new_run_id);
-        let mut state = BasicKernel
-            .replay_history_prefix(
+        let (mut state, refused_child_starts) = BasicKernel
+            .replay_reset_prefix(
                 ReplayContext {
                     run_key: successor_key,
                     namespace_id: base.namespace_id,
@@ -174,8 +204,8 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 let kinds = crate::lane::collect_reset_reapply(
                     std::slice::from_ref(&attributed.event),
                     after,
-                    request.reapply_exclude_signal,
-                    request.reapply_exclude_update,
+                    request.reapply_exclude_signal || request.reapply_exclude_all,
+                    request.reapply_exclude_update || request.reapply_exclude_all,
                 );
                 reapply.extend(
                     kinds
@@ -183,8 +213,14 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                         .map(|kind| (kind, attributed.principal.clone())),
                 );
             }
+            // The history includes the requested fork event for validation.
+            // If the caller picked the continue-as-new event itself, do not
+            // load its successor before prepare_reset_fork rejects the prefix
+            // for having no pending workflow task.
             let next = history.iter().find_map(|entry| match entry.event.kind {
-                HistoryEventKind::WorkflowExecutionContinuedAsNew { new_run_id, .. } => {
+                HistoryEventKind::WorkflowExecutionContinuedAsNew { new_run_id, .. }
+                    if entry.event.event_id > after =>
+                {
                     Some(new_run_id)
                 }
                 _ => None,
@@ -206,7 +242,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     LoadedRun::Absent => break,
                 }
             };
-            history = self.reset_history(&run).await?;
+            history = self.reset_history(run.run_key, run.last_event_id).await?;
             after = 0;
         }
         let activity_failures = state
@@ -227,6 +263,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     base_run_id: base.run_id,
                     request: request.clone(),
                     reapply,
+                    refused_child_starts,
                     workflow_task_failure: reset_failure(&request.reason, None),
                     activity_failures,
                     history_size_bytes: i64::try_from(
@@ -284,14 +321,15 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         }
     }
 
-    async fn reset_history(&self, state: &WorkflowState) -> Result<Vec<AttributedHistoryEvent>> {
+    async fn reset_history(&self, key: RunKey, end: i64) -> Result<Vec<AttributedHistoryEvent>> {
         let mut result = Vec::new();
         let mut cursor = 0;
-        while cursor < state.last_event_id {
+        while cursor < end {
             let before = cursor;
+            let limit = usize::try_from((end - cursor).min(1024))?;
             let page = self
                 .repo
-                .read_attributed_history(state.run_key, cursor, 1024)
+                .read_attributed_history(key, cursor, limit)
                 .await?;
             ensure!(
                 !page.is_empty(),
@@ -299,7 +337,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             );
             for entry in page
                 .into_iter()
-                .take_while(|entry| entry.event.event_id <= state.last_event_id)
+                .take_while(|entry| entry.event.event_id <= end)
             {
                 ensure!(
                     entry.event.event_id == cursor + 1,
@@ -427,6 +465,7 @@ fn reset_participant(
             .apply(
                 prior.clone(),
                 Command::Terminate(TerminateRequest {
+                    first_execution_run_id: None,
                     reason: request.reason.clone(),
                     details: None,
                     identity: "history-resetter".into(),
@@ -503,7 +542,7 @@ mod tests {
             state.reset_run_id = match redirect { 1 => Some(state.run_id), 2 => Some(RunId::new()), _ => None };
             let reset = ResetRequest {
                 fork_event_id: 3, new_run_id: RunId::new(), reapply_exclude_signal: false,
-                reapply_exclude_update: false, post_reset_versioning_overrides: Vec::new(),
+                reapply_exclude_update: false, reapply_exclude_all: false, post_reset_versioning_overrides: Vec::new(),
                 expected_current_run_key: Some(state.run_key), reason: "reset".into(),
                 request: RequestContext::unattributed(start.now), now: start.now,
             };

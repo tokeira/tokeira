@@ -416,6 +416,7 @@ async fn case<R: RunRepository + LeaseRepository + 'static>(
         .submit(
             key,
             Command::Terminate(TerminateRequest {
+                first_execution_run_id: None,
                 reason: "baseline fixture cleanup".into(),
                 details: None,
                 identity: "read-baseline".into(),

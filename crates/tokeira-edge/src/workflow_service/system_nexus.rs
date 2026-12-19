@@ -207,7 +207,7 @@ impl WorkflowService {
         self
     }
 
-    pub(crate) async fn nexus_command_refusal(
+    pub(crate) async fn command_registry_refusal(
         &self,
         reply: &WorkerReply<WorkflowTaskToken>,
         commands: &[Command],
@@ -232,6 +232,13 @@ impl WorkflowService {
                     }
                     translate::priority_to_edge(request.priority.as_ref())
                         .map_err(|e| EdgeError::BadRequest(e.to_string()))?;
+                    // v1.32.0 checks search attributes, priority and links
+                    // here, never the override
+                    // (chasm/lib/workflow/validator.go:210-219 @ v1.32.0).
+                    // Refusing override text that dispatch cannot store is
+                    // Tokeira's storage check, so it follows them.
+                    translate::versioning_override_to_edge(request.versioning_override)
+                        .map_err(|error| EdgeError::BadRequest(error.to_string()))?;
                     Ok(())
                 }
                 .await;
@@ -1000,6 +1007,50 @@ mod tests {
     }
 
     #[cfg(feature = "conformance")]
+    #[tokio::test]
+    async fn system_override_nul_follows_search_attributes_and_priority() {
+        crate::conformance::overrides::install_registry_reads();
+        let key = "history.enableSignalWithStartFromWorkflow";
+        let registry = tokeira_conformance::overrides();
+        registry
+            .set(key, tokeira_conformance::OverrideValue::Bool(true))
+            .unwrap();
+        let mut request = valid();
+        request.versioning_override = Some(tokeira_proto::workflow::VersioningOverride {
+            r#override: Some(tokeira_proto::workflow::versioning_override::Override::Pinned(
+                tokeira_proto::workflow::versioning_override::PinnedOverride {
+                    behavior: tokeira_proto::workflow::versioning_override::PinnedOverrideBehavior::Pinned as i32,
+                    version: Some(tokeira_proto::public::temporal::api::deployment::v1::WorkerDeploymentVersion {
+                        deployment_name: "deployment".into(),
+                        build_id: "build\0".into(),
+                    }),
+                }
+            )),
+            ..Default::default()
+        });
+        request.priority = Some(tokeira_proto::common::Priority {
+            priority_key: -1,
+            ..Default::default()
+        });
+        request.search_attributes = Some(tokeira_proto::common::SearchAttributes {
+            indexed_fields: [("tag\0".into(), Payload::default())].into(),
+        });
+        for expected in [
+            "Namespace default has no mapping defined for search attribute tag\0",
+            "priority key can't be negative",
+            "BuildId must not contain the NUL character",
+        ] {
+            let (status, _) = complete(schedule(&request)).await;
+            assert_eq!(status.code(), Code::InvalidArgument, "{status}");
+            assert!(status.message().contains(expected), "{status}");
+            if request.search_attributes.take().is_none() {
+                request.priority = None;
+            }
+        }
+        registry.clear(key);
+    }
+
+    #[cfg(feature = "conformance")]
     #[test]
     fn execution_rechecks_the_gate_after_admission() {
         crate::conformance::overrides::install_registry_reads();
@@ -1343,9 +1394,9 @@ mod tests {
             method: "POST".into(),
             path: "/namespaces/default/nexus/callback".into(),
             query: None,
+            content_headers: tokeira_runtime::nexus_content_type_header(Some("application/json")),
             headers: vec![
                 ("Temporal-Callback-Token".into(), encoded),
-                ("Content-Type".into(), "application/json".into()),
                 ("Nexus-Operation-State".into(), "canceled".into()),
                 ("Nexus-Operation-Token".into(), "different".into()),
             ],
@@ -1466,10 +1517,10 @@ mod tests {
                 method: "POST".into(),
                 path: "/namespaces/default/nexus/callback".into(),
                 query: None,
-                headers: vec![
-                    ("Temporal-Callback-Token".into(), encoded),
-                    ("Content-Type".into(), "application/json".into()),
-                ],
+                content_headers: tokeira_runtime::nexus_content_type_header(Some(
+                    "application/json",
+                )),
+                headers: vec![("Temporal-Callback-Token".into(), encoded)],
                 body: vec![],
                 body_too_large: false,
                 body_read_failed: false,
@@ -1489,6 +1540,16 @@ mod tests {
                     ("Nexus-Operation-Start-Time".into(), "Thu, 01 Jan 1970 00:00:01 GMT".into()),
                     ("Nexus-Link".into(), r#"<temporal:///namespaces/default/activities/activity/run/details>; type="temporal.api.common.v1.Link.Activity""#.into()),
                 ]);
+                let mut malformed = post.clone();
+                malformed.content_headers = tokeira_runtime::nexus_content_type_header(Some(
+                    "application/x-temporal-payload",
+                ));
+                malformed.body = vec![0xff];
+                let rejected = handler.handle(malformed).await;
+                assert_eq!(rejected.status, 400);
+                let failure: serde_json::Value = serde_json::from_slice(&rejected.body).unwrap();
+                assert_eq!(failure["message"], "invalid result content");
+                assert_eq!(failure["details"]["type"], "BAD_REQUEST");
                 post.body = br#""ok""#.to_vec();
             } else if operation == "cancel" {
                 post.headers
@@ -1668,6 +1729,7 @@ mod tests {
             method: "POST".into(),
             path: format!("/namespaces/{namespace}/nexus/callback"),
             query: None,
+            content_headers: Default::default(),
             headers: vec![
                 ("temporal-callback-token".into(), token.clone()),
                 ("nexus-operation-state".into(), "succeeded".into()),
@@ -2028,7 +2090,7 @@ mod tests {
         #[test]
         fn unregistered_endpoint_at_command_time(
             names in proptest::collection::btree_set("ep[0-5]", 0..7),
-            name in "ep[0-5]"
+            name in prop_oneof!["ep[0-5]", Just("ep\0".to_owned())]
         ) {
             let store = Arc::new(InMemoryNexusEndpointStore::new());
             let registry = NexusEndpointRegistry::new(store.clone());

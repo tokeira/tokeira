@@ -1112,6 +1112,10 @@ pub struct TerminateWorkflowExecutionRequest {
     pub identity: String,
     /// Validated client correlations preserved on the terminated history event.
     pub links: Vec<Link>,
+    /// The caller's first execution run ID, exactly as sent. When present
+    /// the call acts on the current run, whatever `run_id` says, and the
+    /// kernel compares it with that run's chain.
+    pub first_execution_run_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1152,6 +1156,10 @@ pub struct RequestCancelWorkflowExecutionRequest {
     pub identity: String,
     /// Validated client correlations preserved on the cancel-requested history event.
     pub links: Vec<Link>,
+    /// The caller's first execution run ID, exactly as sent. When present
+    /// the call acts on the current run, whatever `run_id` says, and the
+    /// kernel compares it with that run's chain.
+    pub first_execution_run_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1325,9 +1333,14 @@ pub struct ResetWorkflowExecutionRequest {
     pub workflow_task_finish_event_id: i64,
     pub request_id: Option<String>,
     /// Post-fork reapply exclusion, computed from the proto's `reset_reapply_type`
-    /// + `reset_reapply_exclude_types` (resetworkflow/api.go:199-219).
+    /// and `reset_reapply_exclude_types`
+    /// (service/history/api/resetworkflow/api.go:233-259 @ v1.32.0).
     pub reapply_exclude_signal: bool,
     pub reapply_exclude_update: bool,
+    /// Skip the base's tail and later runs. A current base's termination
+    /// batch still participates in reapply
+    /// (service/history/ndc/workflow_resetter.go:179-203,730-734 @ v1.32.0).
+    pub reapply_exclude_all: bool,
     /// Ordered options updates applied to the forked run before its first new WFT.
     pub post_reset_versioning_overrides: Vec<VersioningOverrideChange>,
 }

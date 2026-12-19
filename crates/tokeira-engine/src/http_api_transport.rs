@@ -101,7 +101,6 @@ where
                         200,
                         Some("text/plain; charset=utf-8"),
                         document.to_vec(),
-                        None,
                     ))
                 });
             }
@@ -171,7 +170,6 @@ where
                     403,
                     None,
                     br#"{"code": 7, "message": "Host not allowed"}"#.to_vec(),
-                    None,
                 ))
             });
         }
@@ -421,13 +419,7 @@ async fn render_grpc_response(
     };
     match render_success(dispatch, protobuf) {
         Ok(rendered) => rendered_response(rendered),
-        Err(error) => error_response(render_error(
-            &dispatch.output,
-            dispatch.representation,
-            error.render_code(),
-            &error.to_string(),
-            None,
-        )),
+        Err(error) => internal_response(dispatch, &error.to_string()),
     }
 }
 
@@ -460,12 +452,7 @@ fn header<'a>(trailers: &'a HeaderMap, headers: &'a HeaderMap, name: &str) -> Op
 }
 
 fn rendered_response(rendered: HttpApiRenderedResponse) -> Response<Body> {
-    response(
-        rendered.status,
-        Some(rendered.content_type),
-        rendered.body,
-        rendered.www_authenticate.as_deref(),
-    )
+    response(rendered.status, Some(rendered.content_type), rendered.body)
 }
 
 fn invalid_request_response(request: &Request<Body>, error: HttpApiError) -> Response<Body> {
@@ -496,7 +483,7 @@ fn invalid_request_response_parts(
         serde_json::to_vec(&serde_json::json!({"code": 3, "message": error.to_string()}))
     }
     .expect("static JSON shape");
-    response(400, Some(representation.content_type()), body, None)
+    response(400, Some(representation.content_type()), body)
 }
 
 fn render_edge_error(
@@ -512,7 +499,7 @@ fn render_edge_error(
     }
     .expect("static JSON shape");
     let status = if code == 12 { 501 } else { 500 };
-    response(status, Some(representation.content_type()), body, None)
+    response(status, Some(representation.content_type()), body)
 }
 
 fn internal_response(dispatch: &HttpApiDispatch, message: &str) -> Response<Body> {
@@ -533,23 +520,14 @@ fn error_response(rendered: Result<HttpApiRenderedResponse, HttpApiError>) -> Re
             500,
             Some("application/json"),
             br#"{"code":13,"message":"internal HTTP gateway error"}"#.to_vec(),
-            None,
         ),
     }
 }
 
-fn response(
-    status: u16,
-    content_type: Option<&str>,
-    body: Vec<u8>,
-    authenticate: Option<&str>,
-) -> Response<Body> {
+fn response(status: u16, content_type: Option<&str>, body: Vec<u8>) -> Response<Body> {
     let mut builder = Response::builder().status(status);
     if let Some(content_type) = content_type {
         builder = builder.header("content-type", content_type);
-    }
-    if let Some(authenticate) = authenticate {
-        builder = builder.header("www-authenticate", authenticate);
     }
     builder
         .body(Body::new(Full::new(Bytes::from(body))))
@@ -1000,6 +978,64 @@ mod tests {
             )
             .into_http()))
         }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_status_has_no_http_challenge() {
+        // Temporal replaces grpc-gateway's default handler, which is the
+        // only one that sets WWW-Authenticate (service/frontend/http_api_server.go:127,303-317
+        // @ v1.32.0 and grpc-gateway v2.29.0 runtime/errors.go:136-138).
+        let mut service = HttpApiLayer::new(
+            HttpApiCatalog::pinned().unwrap(),
+            HttpApiPolicy::permissive(),
+        )
+        .layer(StatusInner {
+            code: tonic::Code::Unauthenticated,
+            message: "sign in".into(),
+            details: Bytes::new(),
+        });
+        let response = service
+            .call(request("GET", "/system-info", vec![]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        assert!(!response.headers().contains_key("www-authenticate"));
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            r#"{"code":16,"message":"sign in"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_status_envelope_keeps_the_transport_decoder_error() {
+        let mut service = HttpApiLayer::new(
+            HttpApiCatalog::pinned().unwrap(),
+            HttpApiPolicy::permissive(),
+        )
+        .layer(StatusInner {
+            code: tonic::Code::InvalidArgument,
+            message: "bad".into(),
+            details: Bytes::from_static(&[0xff]),
+        });
+        let response = service
+            .call(request("GET", "/system-info?pretty", vec![]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 500);
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/json+pretty"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["code"], 13);
+        assert_eq!(
+            status["message"],
+            format!(
+                "invalid inner gRPC response: {}",
+                RpcStatus::decode(&[0xff][..]).unwrap_err()
+            )
+        );
     }
 
     /// Answers every call with one successful unary response holding `message`.

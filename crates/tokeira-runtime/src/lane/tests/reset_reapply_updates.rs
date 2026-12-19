@@ -120,3 +120,32 @@ proptest! {
         prop_assert_eq!(collect_reset_reapply(&base, fork, false, exclude_update), expected);
     }
 }
+
+// NONE excludes only signals and updates. Neither flag gates child events
+// (service/history/api/resetworkflow/api.go:233-259 @ v1.32.0,
+// service/history/ndc/workflow_resetter.go:1088-1102 @ v1.32.0).
+#[test]
+fn excluding_signals_and_updates_keeps_child_events() {
+    let failed = HistoryEventKind::StartChildWorkflowExecutionFailed {
+        child_workflow_id: tokeira_types::WorkflowId("child".into()),
+        initiated_event_id: 1,
+        namespace_id: tokeira_types::NamespaceId::new(),
+        namespace: None,
+        workflow_type: tokeira_types::WorkflowType("child-workflow".into()),
+        cause: "WORKFLOW_ALREADY_EXISTS".into(),
+    };
+    let signaled = HistoryEventKind::WorkflowExecutionSignaled {
+        signal_name: "signal".into(),
+        input: Payloads::default(),
+        header: None,
+        links: Vec::new(),
+        request_id: "signal-request".into(),
+        identity: None,
+    };
+    let base = history(vec![signaled.clone(), failed.clone()]);
+    assert_eq!(
+        collect_reset_reapply(&base, 0, false, false),
+        vec![signaled, failed.clone()]
+    );
+    assert_eq!(collect_reset_reapply(&base, 0, true, true), vec![failed]);
+}

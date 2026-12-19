@@ -72,22 +72,9 @@ pub enum HttpApiError {
     /// message for it.
     #[error("{0}")]
     PayloadShorthand(String),
-}
-
-impl HttpApiError {
-    /// The gRPC code a response that failed to render with this error answers
-    /// with. A payload the shorthand can't write answers code 2 (Unknown), as
-    /// v1.32.0's error handler gives the plain error its encoder returns
-    /// (`errorHandler`, service/frontend/http_api_server.go:287-317 @ v1.32.0;
-    /// `serviceerror.ToStatus`); every other failure is Tokeira's own and
-    /// answers code 13 (Internal).
-    #[must_use]
-    pub fn render_code(&self) -> i32 {
-        match self {
-            Self::PayloadShorthand(_) => 2,
-            _ => 13,
-        }
-    }
+    /// Writing the next JSON token or its indentation would exceed this byte limit.
+    #[error("HTTP JSON response exceeds the limit of {0} bytes")]
+    ResponseTooLarge(usize),
 }
 
 #[cfg(test)]

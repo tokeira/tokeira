@@ -413,6 +413,17 @@ impl RunRepository for Repository {
         self.inner.find_latest_run(namespace_id, workflow_id).await
     }
 
+    async fn lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<tokeira_storage::RunLookup>> {
+        self.inner
+            .lookup_run(namespace_id, workflow_id, run_id)
+            .await
+    }
+
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {
         self.inner.list_runs_for_namespace(namespace_id).await
     }

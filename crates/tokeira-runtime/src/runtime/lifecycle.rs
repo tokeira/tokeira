@@ -42,6 +42,7 @@ fn workflow_deletion_termination(request: &DeleteWorkflowRequest) -> TerminateRe
     ));
     terminate_context.caller_identity = Some("history-service".to_owned());
     TerminateRequest {
+        first_execution_run_id: None,
         reason: "Delete workflow execution".to_owned(),
         details: None,
         identity: "history-service".to_owned(),
@@ -60,6 +61,16 @@ pub(super) struct ReplacementSizeFallback;
 struct StartCommitOutcome {
     commit_result: CommitResult,
     eager_workflow_task: Option<StartedWorkflowTask>,
+}
+
+// Only the combined operations first acquire a workflow lease with an
+// empty run ID (service/history/api/signalwithstartworkflow/api.go:35-52,
+// service/history/api/multioperation/api.go:286-300 @ v1.32.0).
+#[derive(Clone, Copy)]
+enum StartLookup {
+    Plain,
+    WithUpdate,
+    WithSignal(RunKey),
 }
 
 fn update_only_closing_abort(error: &anyhow::Error) -> bool {
@@ -284,7 +295,7 @@ where
                     &request.request.request_id.0,
                     request.conflict_policy,
                     request.reuse_policy,
-                    None,
+                    StartLookup::Plain,
                 )
                 .await?;
             match resolution {
@@ -766,6 +777,10 @@ where
             };
             let run_id = state.run_id;
             let execution_status = state.status;
+            if !execution_status.is_open() {
+                self.confirm_start_target(request.namespace_id, &request.workflow_id, run_key)
+                    .await?;
+            }
             // Only an update whose completion the run records is returned as it
             // stands, on a running or a closed run. An update the run accepted
             // and never completed before it closed reads as completed, with
@@ -833,7 +848,7 @@ where
                     &request.request.request_id.0,
                     request.conflict_policy,
                     request.reuse_policy,
-                    None,
+                    StartLookup::WithUpdate,
                 )
                 .await?;
             // Only applying the update to the running workflow, by the start's
@@ -944,18 +959,35 @@ where
                     let update = self
                         .update_workflow(
                             execution,
-                            update,
-                            update_request,
+                            update.clone(),
+                            update_request.clone(),
                             update_timeout,
-                            wait_policy,
+                            wait_policy.clone(),
                             update_request_bytes,
                             callbacks_without_request_id,
                         )
-                        .await
-                        .map_err(|source| MultiOperationError::UpdateFailed {
-                            started: false,
-                            source,
-                        })?;
+                        .await;
+                    let update = match update {
+                        Ok(update) => update,
+                        Err(source) => {
+                            if self
+                                .retry_closed_start(
+                                    request.namespace_id,
+                                    &request.workflow_id,
+                                    run_key,
+                                    &source,
+                                )
+                                .await?
+                            {
+                                continue;
+                            }
+                            return Err(MultiOperationError::UpdateFailed {
+                                started: false,
+                                source,
+                            }
+                            .into());
+                        }
+                    };
                     return Ok(MultiOperationResult {
                         run_key,
                         run_id,
@@ -1194,7 +1226,7 @@ where
                     &request.request.request_id.0,
                     request.conflict_policy,
                     request.reuse_policy,
-                    Some(request.run_key),
+                    StartLookup::WithSignal(request.run_key),
                 )
                 .await?;
             // A retransmission can find this call's own start. Every other
@@ -1259,7 +1291,20 @@ where
                             None,
                             outbound.clone(),
                         )
-                        .await?;
+                        .await;
+                    if let Err(error) = &result
+                        && self
+                            .retry_closed_start(
+                                request.namespace_id,
+                                &request.workflow_id,
+                                run_key,
+                                error,
+                            )
+                            .await?
+                    {
+                        continue;
+                    }
+                    let result = result?;
                     match result {
                         CommitResult::Duplicate if outbound.is_some() => {
                             duplicate_signal = Some(run_key);
@@ -1440,13 +1485,14 @@ where
             }
         };
         let request_id = request.request.request_id.clone();
-        let applied = || {
+        let applied = |closed| {
             crate::signal_limits::run_applied_request(
                 self.repo.as_ref(),
                 run_key,
                 execution.namespace_id,
                 &execution.workflow_id,
                 &request_id,
+                closed,
             )
         };
         // A workflow that already ATTEMPTED to close (a close command bounced
@@ -1474,7 +1520,7 @@ where
                         && state.signal_count
                             < tokeira_kernel::limits::MAXIMUM_SIGNALS_PER_EXECUTION
                     {
-                        if order == DuplicateOrder::BeforeRefusals && applied().await? {
+                        if order == DuplicateOrder::BeforeRefusals && applied(false).await? {
                             return Ok(CommitResult::Duplicate);
                         }
                         return Err(crate::errors::WorkflowClosing.into());
@@ -1496,9 +1542,9 @@ where
         {
             Err(error)
                 if order == DuplicateOrder::BeforeRefusals
-                    && crate::signal_limits::SignalRefusal::of(&error).is_some() =>
+                    && let Some(refusal) = crate::signal_limits::SignalRefusal::of(&error) =>
             {
-                if applied().await? {
+                if applied(refusal == crate::signal_limits::SignalRefusal::RunClosed).await? {
                     Ok(CommitResult::Duplicate)
                 } else {
                     Err(error)
@@ -1555,6 +1601,18 @@ where
         run_key: RunKey,
         request: DeleteWorkflowRequest,
     ) -> Result<WorkflowDeletion> {
+        self.delete_workflow_target(run_key, request, false).await
+    }
+
+    /// Delete the selected run. When the caller resolved an empty run ID,
+    /// confirm a closed target is still current before making it unreachable
+    /// (service/history/api/deleteworkflow/api.go:25-52 @ v1.32.0).
+    pub async fn delete_workflow_target(
+        &self,
+        run_key: RunKey,
+        request: DeleteWorkflowRequest,
+        mut require_current: bool,
+    ) -> Result<WorkflowDeletion> {
         let mut conflicts = 0;
         loop {
             let state = match self.repo.load_run(run_key).await? {
@@ -1570,7 +1628,12 @@ where
                     )
                     .await
                 {
-                    Ok(_) => continue,
+                    Ok(_) => {
+                        // Our termination committed. A subsequent start may
+                        // reuse this ID but must never inherit this deletion.
+                        require_current = false;
+                        continue;
+                    }
                     Err(error)
                         if error
                             .downcast_ref::<crate::lane::KernelRejected>()
@@ -1586,6 +1649,20 @@ where
                 }
             }
 
+            if require_current {
+                let current = self
+                    .repo
+                    .lookup_run(state.namespace_id, &state.workflow_id, None)
+                    .await?
+                    .map(|run| run.current())
+                    .ok_or(WorkflowDeletionNotFound { run_key })?;
+                if current != run_key {
+                    return Err(crate::CurrentRunChanged.into());
+                }
+                // Selection is final. Even if the tombstone conflicts below,
+                // its retry can only remove this already closed execution.
+                require_current = false;
+            }
             let (bundle, fence) = {
                 let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
                 let bundle = execution_home_bundle(
@@ -2113,6 +2190,50 @@ where
             .unwrap_or_default())
     }
 
+    // A closed run may still satisfy deduplication or reject reuse. Both
+    // answers belong to its successor once the lease has moved, even before
+    // the successor can be read (service/history/api/consistency_checker.go:257-272 @ v1.32.0).
+    async fn confirm_start_target(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &tokeira_types::WorkflowId,
+        selected: RunKey,
+    ) -> Result<()> {
+        if self
+            .repo
+            .lookup_run(namespace_id, workflow_id, None)
+            .await?
+            .map(|run| run.current())
+            != Some(selected)
+        {
+            return Err(crate::CurrentRunChanged.into());
+        }
+        Ok(())
+    }
+
+    async fn retry_closed_start(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &tokeira_types::WorkflowId,
+        selected: RunKey,
+        error: &anyhow::Error,
+    ) -> Result<bool> {
+        // Temporal holds the lease through the decision to attach. A close
+        // before our fenced submission means the reuse policy must decide
+        // again, even if the pointer stayed put. Only a refused command can
+        // safely re-enter resolution (service/history/api/signalwithstartworkflow/api.go:35-52,78-85
+        // and service/history/api/multioperation/api.go:189-232 @ v1.32.0).
+        if !matches!(
+            error.downcast_ref::<crate::KernelRejected>(),
+            Some(crate::KernelRejected(tokeira_kernel::Reject::RunClosed(_)))
+        ) {
+            return Ok(false);
+        }
+        self.confirm_start_target(namespace_id, workflow_id, selected)
+            .await?;
+        Ok(true)
+    }
+
     /// Decide how a start/signal-with-start should proceed given the target
     /// WorkflowId's current and historical runs.
     ///
@@ -2139,8 +2260,12 @@ where
         request_id: &str,
         conflict_policy: WorkflowIdConflictPolicy,
         reuse_policy: WorkflowIdReusePolicy,
-        dedupe_run: Option<RunKey>,
+        lookup: StartLookup,
     ) -> Result<ConflictResolution> {
+        let dedupe_run = match lookup {
+            StartLookup::WithSignal(key) => Some(key),
+            _ => None,
+        };
         let current_execution = ExecutionRef {
             namespace_id,
             workflow_id: workflow_id.clone(),
@@ -2228,6 +2353,11 @@ where
                     ConflictResolution::TerminateAndStart { run_key }
                 }
             });
+        }
+
+        if !matches!(lookup, StartLookup::Plain) {
+            self.confirm_start_target(namespace_id, workflow_id, run_key)
+                .await?;
         }
 
         // A start whose request ID THIS (now closed) run records is
@@ -2400,6 +2530,24 @@ where
                 self.submit_start(new_key, command, reserve_poller, outbound)
                     .await
             }
+            Err(error)
+                if matches!(
+                    command,
+                    Command::SignalWithStart(_) | Command::StartAndUpdate(_)
+                ) =>
+            {
+                if self
+                    .retry_closed_start(state.namespace_id, &state.workflow_id, incumbent, &error)
+                    .await?
+                {
+                    // Both replacement callers discard the provisional start
+                    // on a conflict before re-evaluating the ID policies.
+                    return Ok(CommitResult::Conflict {
+                        reason: "replacement incumbent closed".into(),
+                    });
+                }
+                Err(error)
+            }
             result => result,
         }
     }
@@ -2422,6 +2570,7 @@ pub(crate) fn replacement_termination(
         .metadata
         .insert("encoding".into(), "json/plain".into());
     TerminateRequest {
+        first_execution_run_id: None,
         reason: "TerminateIfRunning WorkflowIdReusePolicy".into(),
         details: Some(Payloads(vec![payload])),
         identity: "history-service".into(),
@@ -2774,6 +2923,7 @@ mod tests {
             .terminate_workflow(
                 execution,
                 TerminateRequest {
+                    first_execution_run_id: None,
                     reason: "operator termination".to_string(),
                     details: None,
                     identity: "operator".to_string(),
@@ -2856,6 +3006,7 @@ mod tests {
             .terminate_workflow(
                 execution,
                 TerminateRequest {
+                    first_execution_run_id: None,
                     reason: "closed for deletion".to_string(),
                     details: None,
                     identity: "operator".to_string(),

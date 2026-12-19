@@ -111,15 +111,13 @@ fn replacement_case(signalled: bool, legacy: bool, competition: u8) -> ReplayCas
     let mut scenario = scenario();
     scenario.steps = vec![start("run")];
     let action = replacement(signalled, legacy);
-    scenario.steps.push(match competition {
-        0 => Step::Overlap {
-            actions: vec![action, describe()],
-        },
-        1 => Step::Overlap {
+    match competition {
+        0 => overlap_with_retries(&mut scenario, vec![action, describe()]),
+        1 => scenario.steps.push(Step::Overlap {
             actions: vec![action, contender()],
-        },
-        _ => action,
-    });
+        }),
+        _ => scenario.steps.push(action),
+    }
     ReplayCase::new(scenario, 321)
 }
 
@@ -169,57 +167,69 @@ async fn compare_replacement(
     runs
 }
 
-#[tokio::test(start_paused = true)]
-async fn model_start_replacement_describe() {
-    for (choices, before) in [
-        (&[0, 0, 0, 1, 1][..], true),
-        (&[0, 0, 0, 1, 0, 1][..], false),
-    ] {
-        for run in compare_replacement(false, 0, choices).await {
-            assert!(adjacent_replacement_read(&run, before));
+#[test]
+fn model_start_replacement_describe() {
+    run_paused(async || {
+        for (choices, before) in [
+            (&[0, 0, 0, 1, 1][..], true),
+            (&[0, 0, 0, 1, 0, 1][..], false),
+        ] {
+            for run in compare_replacement(false, 0, choices).await {
+                assert!(adjacent_replacement_read(&run, before));
+            }
         }
-    }
+    });
 }
-#[tokio::test(start_paused = true)]
-async fn model_start_replacement_contender() {
-    for (choices, before) in [
-        (&[0, 0, 0, 1, 1][..], true),
-        (&[0, 0, 0, 1, 0, 1, 0][..], false),
-    ] {
-        for run in compare_replacement(false, 1, choices).await {
-            assert!(adjacent_replacement_read(&run, before));
+#[test]
+fn model_start_replacement_contender() {
+    run_paused(async || {
+        for (choices, before) in [
+            (&[0, 0, 0, 1, 1][..], true),
+            (&[0, 0, 0, 1, 0, 1, 0][..], false),
+        ] {
+            for run in compare_replacement(false, 1, choices).await {
+                assert!(adjacent_replacement_read(&run, before));
+            }
         }
-    }
+    });
 }
-#[tokio::test(start_paused = true)]
-async fn model_start_replacement_refused() {
-    compare_replacement(false, 2, &[]).await;
+#[test]
+fn model_start_replacement_refused() {
+    run_paused(async || {
+        compare_replacement(false, 2, &[]).await;
+    });
 }
-#[tokio::test(start_paused = true)]
-async fn model_signal_with_start_replacement_describe() {
-    for (choices, before) in [
-        (&[0, 0, 0, 1, 1][..], true),
-        (&[0, 0, 0, 1, 0, 1][..], false),
-    ] {
-        for run in compare_replacement(true, 0, choices).await {
-            assert!(adjacent_replacement_read(&run, before));
+#[test]
+fn model_signal_with_start_replacement_describe() {
+    run_paused(async || {
+        for (choices, before) in [
+            (&[0, 0, 0, 1, 1][..], true),
+            (&[0, 0, 0, 1, 0, 1][..], false),
+        ] {
+            for run in compare_replacement(true, 0, choices).await {
+                assert!(adjacent_replacement_read(&run, before));
+            }
         }
-    }
+    });
 }
-#[tokio::test(start_paused = true)]
-async fn model_signal_with_start_replacement_contender() {
-    for (choices, before) in [
-        (&[0, 0, 0, 1, 1][..], true),
-        (&[0, 0, 0, 1, 0, 1, 0, 0][..], false),
-    ] {
-        for run in compare_replacement(true, 1, choices).await {
-            assert!(adjacent_replacement_read(&run, before));
+#[test]
+fn model_signal_with_start_replacement_contender() {
+    run_paused(async || {
+        for (choices, before) in [
+            (&[0, 0, 0, 1, 1][..], true),
+            (&[0, 0, 0, 1, 0, 1, 0, 0][..], false),
+        ] {
+            for run in compare_replacement(true, 1, choices).await {
+                assert!(adjacent_replacement_read(&run, before));
+            }
         }
-    }
+    });
 }
-#[tokio::test(start_paused = true)]
-async fn model_signal_with_start_replacement_refused() {
-    compare_replacement(true, 2, &[]).await;
+#[test]
+fn model_signal_with_start_replacement_refused() {
+    run_paused(async || {
+        compare_replacement(true, 2, &[]).await;
+    });
 }
 
 // Adjacency is checked against actual completed store operations, so a change
@@ -309,95 +319,105 @@ async fn find_replacement_schedules(signalled: bool, competition: u8) {
     assert!(adjacent.iter().all(Option::is_some));
 }
 
-#[tokio::test(start_paused = true)]
+#[test]
 #[ignore = "local bounded checks of start replacement and describe schedules"]
-async fn find_start_replacement_describe_schedules() {
-    find_replacement_schedules(false, 0).await;
+fn find_start_replacement_describe_schedules() {
+    run_paused(async || {
+        find_replacement_schedules(false, 0).await;
+    });
 }
 
-#[tokio::test(start_paused = true)]
+#[test]
 #[ignore = "local bounded checks of start replacement and contender schedules"]
-async fn find_start_replacement_contender_schedules() {
-    find_replacement_schedules(false, 1).await;
+fn find_start_replacement_contender_schedules() {
+    run_paused(async || {
+        find_replacement_schedules(false, 1).await;
+    });
 }
 
-#[tokio::test(start_paused = true)]
+#[test]
 #[ignore = "local bounded checks of signal-with-start replacement and describe schedules"]
-async fn find_signal_with_start_replacement_describe_schedules() {
-    find_replacement_schedules(true, 0).await;
+fn find_signal_with_start_replacement_describe_schedules() {
+    run_paused(async || {
+        find_replacement_schedules(true, 0).await;
+    });
 }
 
-#[tokio::test(start_paused = true)]
+#[test]
 #[ignore = "local bounded checks of signal-with-start replacement and contender schedules"]
-async fn find_signal_with_start_replacement_contender_schedules() {
-    find_replacement_schedules(true, 1).await;
+fn find_signal_with_start_replacement_contender_schedules() {
+    run_paused(async || {
+        find_replacement_schedules(true, 1).await;
+    });
 }
 
-#[tokio::test(start_paused = true)]
-async fn model_reset_overlapping_reads_writes_and_faults() {
-    for lineage in 0..4 {
-        let mut case = reset_case(false);
-        case.scenario.steps.pop();
-        if lineage > 0 {
-            case.scenario.steps[3] = respond("workflow", vec![close()]);
-        }
-        if lineage > 1 {
-            case.scenario.steps.push(contender());
-            if lineage == 3 {
-                case.scenario.steps.extend([
-                    poll("current-task", TaskKind::Workflow),
-                    settled("current-task"),
-                    respond("current-task", vec![close()]),
-                ]);
+#[test]
+fn model_reset_overlapping_reads_writes_and_faults() {
+    run_paused(async || {
+        for lineage in 0..4 {
+            let mut case = reset_case(false);
+            case.scenario.steps.pop();
+            if lineage > 0 {
+                case.scenario.steps[3] = respond("workflow", vec![close()]);
             }
-        }
-        let Step::Call { mut call } = reset() else {
-            unreachable!()
-        };
-        call.references.push(Reference {
-            target: vec!["workflowExecution".into(), "runId".into()],
-            source: ReferenceSource::Result {
-                handle: "start-run".into(),
-                field: ResultField::RunId,
-            },
-        });
-        case.scenario.steps.push(Step::Overlap {
-            actions: vec![Step::Call { call }, describe(), signal("run")],
-        });
-        case.choices = vec![0; if lineage > 1 { 19 } else { 16 }];
-        let baseline = exploration::replay(&case).await.unwrap();
-        assert!(baseline.witness.is_ok(), "{:?}", baseline.witness);
-        for method in [
-            "prepare_run_publication",
-            "publish_prepared_run",
-            "complete_run_preparation",
-        ] {
-            let key = baseline
-                .trace
-                .iter()
-                .find_map(|e| match e {
-                    Event::Enter(call) if call.method == method => Some(call.key.clone()),
-                    _ => None,
-                })
-                .unwrap();
-            for fault in [
-                "serialization-conflict",
-                "timeout-before-apply",
-                "ambiguous-after-apply",
+            if lineage > 1 {
+                case.scenario.steps.push(contender());
+                if lineage == 3 {
+                    case.scenario.steps.extend([
+                        poll("current-task", TaskKind::Workflow),
+                        settled("current-task"),
+                        respond("current-task", vec![close()]),
+                    ]);
+                }
+            }
+            let Step::Call { mut call } = reset() else {
+                unreachable!()
+            };
+            call.references.push(Reference {
+                target: vec!["workflowExecution".into(), "runId".into()],
+                source: ReferenceSource::Result {
+                    handle: "start-run".into(),
+                    field: ResultField::RunId,
+                },
+            });
+            case.scenario.steps.push(Step::Overlap {
+                actions: vec![Step::Call { call }, describe(), signal("run")],
+            });
+            case.choices = vec![0; if lineage > 1 { 19 } else { 16 }];
+            let baseline = exploration::replay(&case).await.unwrap();
+            assert!(baseline.witness.is_ok(), "{:?}", baseline.witness);
+            for method in [
+                "prepare_run_publication",
+                "publish_prepared_run",
+                "complete_run_preparation",
             ] {
-                let mut case = case.clone();
-                case.choices = baseline.case.choices.clone();
-                case.fault_choices = vec![FaultChoice {
-                    operation: scheduler::faults::named("store", &key),
-                    fault: fault.into(),
-                }];
-                let run = exploration::replay(&case).await.unwrap();
-                assert!(run.witness.is_ok(), "{method} {fault}: {:?}", run.witness);
-                assert!(run.result.is_ok(), "{method} {fault}: {:?}", run.result);
-                assert_eq!(run.faults.len(), 1);
+                let key = baseline
+                    .trace
+                    .iter()
+                    .find_map(|e| match e {
+                        Event::Enter(call) if call.method == method => Some(call.key.clone()),
+                        _ => None,
+                    })
+                    .unwrap();
+                for fault in [
+                    "serialization-conflict",
+                    "timeout-before-apply",
+                    "ambiguous-after-apply",
+                ] {
+                    let mut case = case.clone();
+                    case.choices = baseline.case.choices.clone();
+                    case.fault_choices = vec![FaultChoice {
+                        operation: scheduler::faults::named("store", &key),
+                        fault: fault.into(),
+                    }];
+                    let run = exploration::replay(&case).await.unwrap();
+                    assert!(run.witness.is_ok(), "{method} {fault}: {:?}", run.witness);
+                    assert!(run.result.is_ok(), "{method} {fault}: {:?}", run.result);
+                    assert_eq!(run.faults.len(), 1);
+                }
             }
         }
-    }
+    });
 }
 
 fn split_publication(trace: &[Event]) -> (Vec<Event>, usize, usize) {
@@ -448,153 +468,220 @@ fn rejects(trace: &[Event], rule: WitnessRule) {
     assert_eq!(error.witness_rule, Some(rule), "{error}");
 }
 
-#[tokio::test(start_paused = true)]
-async fn contract_accepts_invisible_split_and_rejects_observed_partial_or_unknown_split() {
-    let run = exploration::replay(&reset_case(false)).await.unwrap();
-    run.witness.unwrap();
-    let (split, first, last) = split_publication(&run.trace);
-    let accepted = witness::check(&split).unwrap();
-    assert_eq!(accepted.contracts.len(), 1);
-    assert_eq!(accepted.contracts[0].commits.len(), 2);
-    let mut observed = split.clone();
-    let Event::Complete {
-        call: first_call,
-        completion: first_receipt,
-    } = &split[first]
-    else {
-        unreachable!()
-    };
-    let mut read = first_call.clone();
-    read.key.ordinal += 20000;
-    read.origin = Some(TaskKey::root("observer"));
-    read.repository = "RunRepository".into();
-    read.method = "load_run".into();
-    read.access = StoreAccess::Read;
-    read.declared_runs.clear();
-    let mut receipt = tokeira_runtime::test_hooks::repository::completion(StoreOutcome::Applied);
-    receipt.read_versions = first_receipt
-        .applied_runs
-        .iter()
-        .map(|r| tokeira_runtime::test_hooks::ReadVersion {
-            run: r.run,
-            transition_seq: Some(r.transition_seq),
-        })
-        .collect();
-    let task = read.origin.clone().unwrap();
-    let Step::Call { call: request } = describe() else {
-        unreachable!()
-    };
-    observed.splice(
-        last..last,
-        [
-            Event::Invoke {
-                task: task.clone(),
-                request: Box::new(request.request),
-                metadata: Metadata::default(),
-            },
-            Event::Enter(read.clone()),
-            Event::Complete {
-                call: read,
-                completion: receipt,
-            },
-            Event::CallCancelled(task),
-        ],
-    );
-    rejects(&observed, WitnessRule::Contract);
-    let mut unversioned = observed.clone();
-    let Event::Complete { completion, .. } = &mut unversioned[last + 2] else {
-        unreachable!()
-    };
-    completion.read_versions.clear();
-    rejects(&unversioned, WitnessRule::Contract);
-
-    let mut partial = split.clone();
-    let Event::Complete { completion, .. } = &mut partial[last] else {
-        unreachable!()
-    };
-    completion.applied_runs.clear();
-    completion.run_images.clear();
-    completion.outcome = StoreOutcome::Error;
-    completion.returned_error = Some("timeout before apply".into());
-    completion.fault = Some(StoreFault::TimeoutBeforeApply);
-    let owner = &accepted.contracts[0].owner;
-    let interval = accepted
-        .intervals
-        .iter()
-        .find(|i| &i.owner == owner)
-        .unwrap();
-    let at = interval.returned.unwrap();
-    let Event::Return { task, .. } = &partial[at] else {
-        unreachable!()
-    };
-    let task = task.clone();
-    partial.truncate(last + 1);
-    partial.push(Event::Return {
-        task,
-        result: Ok(Reply::status(tonic::Status::unavailable("store timeout"))),
-    });
-    rejects(&partial, WitnessRule::Contract);
-
-    let mut unknown = split;
-    let Event::Invoke { request, .. } = &mut unknown[interval.invocation] else {
-        unreachable!()
-    };
-    let Step::Call { call } = describe() else {
-        unreachable!()
-    };
-    **request = call.request;
-    rejects(&unknown, WitnessRule::Contract);
-    assert!(
-        accepted
-            .observations
+#[test]
+fn contract_accepts_invisible_split_and_rejects_observed_partial_or_unknown_split() {
+    run_paused(async || {
+        let run = exploration::replay(&reset_case(false)).await.unwrap();
+        run.witness.unwrap();
+        let (split, first, last) = split_publication(&run.trace);
+        let accepted = witness::check(&split).unwrap();
+        assert_eq!(accepted.contracts.len(), 1);
+        assert_eq!(accepted.contracts[0].commits.len(), 2);
+        let mut observed = split.clone();
+        let Event::Complete {
+            call: first_call,
+            completion: first_receipt,
+        } = &split[first]
+        else {
+            unreachable!()
+        };
+        let mut read = first_call.clone();
+        read.key.ordinal += 20000;
+        read.origin = Some(TaskKey::root("observer"));
+        read.repository = "RunRepository".into();
+        read.method = "load_run".into();
+        read.access = StoreAccess::Read;
+        read.declared_runs.clear();
+        let mut receipt =
+            tokeira_runtime::test_hooks::repository::completion(StoreOutcome::Applied);
+        receipt.read_versions = first_receipt
+            .applied_runs
             .iter()
-            .all(|o| !matches!(&o.point, Point::Cuts(c) if c.is_empty()))
-    );
+            .map(|r| tokeira_runtime::test_hooks::ReadVersion {
+                run: r.run,
+                transition_seq: Some(r.transition_seq),
+            })
+            .collect();
+        let task = read.origin.clone().unwrap();
+        let Step::Call { call: request } = describe() else {
+            unreachable!()
+        };
+        observed.splice(
+            last..last,
+            [
+                Event::Invoke {
+                    task: task.clone(),
+                    request: Box::new(request.request),
+                    metadata: Metadata::default(),
+                },
+                Event::Enter(read.clone()),
+                Event::Complete {
+                    call: read,
+                    completion: receipt,
+                },
+                Event::CallCancelled(task),
+            ],
+        );
+        rejects(&observed, WitnessRule::Contract);
+        let mut unversioned = observed.clone();
+        let Event::Complete { completion, .. } = &mut unversioned[last + 2] else {
+            unreachable!()
+        };
+        completion.read_versions.clear();
+        rejects(&unversioned, WitnessRule::Contract);
+
+        let mut partial = split.clone();
+        let Event::Complete { completion, .. } = &mut partial[last] else {
+            unreachable!()
+        };
+        completion.applied_runs.clear();
+        completion.run_images.clear();
+        completion.outcome = StoreOutcome::Error;
+        completion.returned_error = Some("timeout before apply".into());
+        completion.fault = Some(StoreFault::TimeoutBeforeApply);
+        let owner = &accepted.contracts[0].owner;
+        let interval = accepted
+            .intervals
+            .iter()
+            .find(|i| &i.owner == owner)
+            .unwrap();
+        let at = interval.returned.unwrap();
+        let Event::Return { task, .. } = &partial[at] else {
+            unreachable!()
+        };
+        let task = task.clone();
+        partial.truncate(last + 1);
+        partial.push(Event::Return {
+            task,
+            result: Ok(Reply::status(tonic::Status::unavailable("store timeout"))),
+        });
+        rejects(&partial, WitnessRule::Contract);
+
+        let mut unknown = split;
+        let Event::Invoke { request, .. } = &mut unknown[interval.invocation] else {
+            unreachable!()
+        };
+        let Step::Call { call } = describe() else {
+            unreachable!()
+        };
+        **request = call.request;
+        rejects(&unknown, WitnessRule::Contract);
+        assert!(
+            accepted
+                .observations
+                .iter()
+                .all(|o| !matches!(&o.point, Point::Cuts(c) if c.is_empty()))
+        );
+    });
 }
 
-#[tokio::test(start_paused = true)]
-async fn setup_calls_receive_the_same_public_contract() {
-    let run = exploration::replay(&reset_case(false)).await.unwrap();
-    let checked = run.witness.unwrap();
-    let interval = checked
-        .intervals
-        .iter()
-        .find(|i| i.owner == checked.contracts[0].owner)
-        .unwrap();
-    let Event::Invoke { task: original, .. } = &run.trace[interval.invocation] else {
-        unreachable!()
-    };
-    let construction = checked
-        .intervals
-        .iter()
-        .find_map(|i| match &i.owner {
-            witness::Owner::Construction(task, _) => Some(task.clone()),
-            _ => None,
-        })
-        .unwrap();
-    let mut trace = run.trace.clone();
-    for event in &mut trace {
-        match event {
-            Event::Invoke { task, .. } | Event::Return { task, .. } if task == original => {
-                *task = construction.clone()
+#[test]
+fn retried_start_binds_the_last_run_selected_before_replacement() {
+    run_paused(async || {
+        for signalled in [false, true] {
+            let mut case = replacement_case(false, false, 2);
+            let Step::Call { mut call } = replacement(signalled, false) else {
+                unreachable!()
+            };
+            call.handle = "retry".into();
+            match &mut call.request {
+                RpcRequest::StartWorkflowExecution(r) => r.request_id = "retry".into(),
+                RpcRequest::SignalWithStartWorkflowExecution(r) => r.request_id = "retry".into(),
+                _ => unreachable!(),
             }
-            Event::Enter(call) | Event::Complete { call, .. }
-                if call
-                    .origin
-                    .as_ref()
-                    .is_some_and(|origin| origin.0.starts_with(&original.0)) =>
-            {
-                call.origin = Some(construction.clone())
-            }
-            _ => {}
+            case.scenario.steps.push(Step::Call { call });
+            let run = exploration::replay(&case).await.unwrap();
+            let expected = run.witness.unwrap();
+            assert_eq!(expected.contracts.len(), 2);
+            let mut trace = run.trace;
+            let invoke = trace
+                .iter()
+                .rposition(|e| matches!(e, Event::Invoke { .. }))
+                .unwrap();
+            let retry = trace.remove(invoke);
+            let Event::Invoke { task, .. } = &retry else {
+                unreachable!()
+            };
+            // Start the last call early enough to observe the first run before
+            // its replacement. Keep its real second lookup and write together.
+            let (at, mut read, completion) = trace
+                .iter()
+                .enumerate()
+                .find_map(|(at, event)| match event {
+                    Event::Complete { call, completion }
+                        if call.method == "resolve_execution"
+                            && !completion.read_versions.is_empty() =>
+                    {
+                        Some((at, call.clone(), completion.clone()))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            read.key.ordinal += 10000;
+            read.origin = Some(task.clone());
+            trace.splice(
+                at..at,
+                [
+                    retry,
+                    Event::Enter(read.clone()),
+                    Event::Complete {
+                        call: read,
+                        completion,
+                    },
+                ],
+            );
+            let checked = witness::check(&trace).unwrap();
+            assert_eq!(checked.contracts.len(), 2);
+            assert_eq!(checked.contracts[1].roles, expected.contracts[1].roles);
         }
-    }
-    let checked = witness::check(&trace).unwrap();
-    assert_eq!(checked.contracts.len(), 1);
-    assert!(matches!(
-        checked.contracts[0].owner,
-        witness::Owner::Construction(..)
-    ));
+    });
+}
+
+#[test]
+fn setup_calls_receive_the_same_public_contract() {
+    run_paused(async || {
+        let run = exploration::replay(&reset_case(false)).await.unwrap();
+        let checked = run.witness.unwrap();
+        let interval = checked
+            .intervals
+            .iter()
+            .find(|i| i.owner == checked.contracts[0].owner)
+            .unwrap();
+        let Event::Invoke { task: original, .. } = &run.trace[interval.invocation] else {
+            unreachable!()
+        };
+        let construction = checked
+            .intervals
+            .iter()
+            .find_map(|i| match &i.owner {
+                witness::Owner::Construction(task, _) => Some(task.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let mut trace = run.trace.clone();
+        for event in &mut trace {
+            match event {
+                Event::Invoke { task, .. } | Event::Return { task, .. } if task == original => {
+                    *task = construction.clone()
+                }
+                Event::Enter(call) | Event::Complete { call, .. }
+                    if call
+                        .origin
+                        .as_ref()
+                        .is_some_and(|origin| origin.0.starts_with(&original.0)) =>
+                {
+                    call.origin = Some(construction.clone())
+                }
+                _ => {}
+            }
+        }
+        let checked = witness::check(&trace).unwrap();
+        assert_eq!(checked.contracts.len(), 1);
+        assert!(matches!(
+            checked.contracts[0].owner,
+            witness::Owner::Construction(..)
+        ));
+    });
 }
 
 async fn incompatible_policy_comparison(signalled: bool, legacy: bool) {
@@ -636,17 +723,23 @@ async fn incompatible_policy_comparison(signalled: bool, legacy: bool) {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn model_reject_duplicate_with_terminate_existing() {
-    incompatible_policy_comparison(false, false).await;
+#[test]
+fn model_reject_duplicate_with_terminate_existing() {
+    run_paused(async || {
+        incompatible_policy_comparison(false, false).await;
+    });
 }
 
-#[tokio::test(start_paused = true)]
-async fn model_signal_with_start_legacy_reuse_with_explicit_conflict() {
-    incompatible_policy_comparison(true, true).await;
+#[test]
+fn model_signal_with_start_legacy_reuse_with_explicit_conflict() {
+    run_paused(async || {
+        incompatible_policy_comparison(true, true).await;
+    });
 }
 
-#[tokio::test(start_paused = true)]
-async fn model_signal_with_start_reject_duplicate_with_terminate_existing() {
-    incompatible_policy_comparison(true, false).await;
+#[test]
+fn model_signal_with_start_reject_duplicate_with_terminate_existing() {
+    run_paused(async || {
+        incompatible_policy_comparison(true, false).await;
+    });
 }

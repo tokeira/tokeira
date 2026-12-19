@@ -13,8 +13,7 @@ A projection apply on DSQL is one transaction per image (`apply_row` in `crates/
 The attribute index, `execution_visibility_attr_index` (V052), holds:
 - one row for each single-valued attribute;
 - one row for each element of a `KeywordList`;
-- one row for each distinct token of a `Text` value (`attr_cells`; `text_search_tokens` in
-  `crates/tokeira-projection/src/types.rs`).
+- one row per distinct internal Text token, or one sentinel when there are none, plus one ordered word sequence per present value.
 
 Each row also carries the attribute's whole encoded value in `value_data`. The List hydration of component executions
 and the load's used-versions seed read the value from any one of the attribute's rows (`hydrate_component_attributes`;
@@ -81,17 +80,27 @@ that advances the run's row. Index rows SHALL hold only what queries match. The 
 load's used-versions seed (projection-passes criterion 2.4) SHALL read the value from there, at the run's current
 version.
 
-2.6 WHEN a node of this release, listener-backed or embedded, starts on a cluster whose attribute index holds rows
-written by an earlier release THEN it SHALL copy them into the new layout before it builds anything that can apply an
-image:
-- each run's rows at the run's current version, one value per attribute;
-- in transactions of at most 2,500 rows, each recording the copy's position durably, so a copy that stops part-way
-  resumes where it stopped;
-- recording completion durably when nothing is left to copy.
-A copy transaction refused with a write conflict SHALL run again, so concurrent copies take turns and none fails its
-node's start. No image SHALL be applied before completion is recorded, and a copy SHALL stop once it is.
+2.6 WHEN an operator runs `tokeirad storage visibility-upgrade plan`, THE command SHALL
+read the published versions and report counts, estimated reads and writes and a digest
+without writing data or exposing payloads. It SHALL list up to 100 keys with versions
+per case and up to 100 unresolved keys overall, with full counts. Every key SHALL
+contribute to the digest. For example, a change to the 101st key changes the digest.
 
-2.7 The fix SHALL not change what List, Count, the component hydration or the seed returns for any run.
+WHEN the upgrade is complete, THE command SHALL report completion without writing,
+even with live leases. WHEN work remains and the operator supplies the reviewed
+digest and confirms all writers are stopped, THE
+command SHALL refuse live leases, a changed digest or unresolved runs. Otherwise it SHALL
+copy the legacy index, recover missing Text values then build ordered words, in that order.
+For example, a newer activity root supplies a full publication. A root older than
+visibility or a stored token that disagrees with state blocks apply.
+Each step SHALL record its own durable cursor and completion, retry conflicts and resume
+on the same command. Transactions SHALL write at most 2,500 rows and batches of bound
+rows SHALL contain at most 128 rows per statement.
+
+2.7 WHEN either DSQL engine starts, THE engine SHALL check completion before claiming
+ownership. An incomplete nonempty database SHALL fail immediately with the maintenance
+command and operations page. An empty database SHALL establish completion with fixed
+probes. Neither engine SHALL convert stored data at startup. Memory needs no maintenance.
 
 ### Unchanged Behavior (Regression Prevention)
 
@@ -102,7 +111,7 @@ apply SHALL CONTINUE TO read that row by its whole primary key and to commit its
 3.2 A run whose apply fails SHALL CONTINUE TO keep its images while its pass goes on (projection-passes).
 
 3.3 Filters on custom attributes SHALL CONTINUE TO match as they do:
-- equality on a keyword list's elements and on a `Text` value's tokens;
+- whole elements for a keyword list and consecutive phrases for Text as defined in the [projection design](../projection-visibility/design.md);
 - the typed comparisons;
 - `IS NULL` and negation;
 - Count grouped by a custom attribute.
@@ -118,8 +127,7 @@ apply SHALL CONTINUE TO read that row by its whole primary key and to commit its
 - A commit over 3,000 rows, such as a workflow task completion that schedules thousands of activities: it gets a
   design of its own.
 - A worker deployment's record that outgrows a transaction.
-- The plans of `Text` and range predicates, which read a namespace's index rows today. The new index keeps the plans
-  the old one had.
+- The plans for range predicates.
 - Dropping `execution_visibility_attr_index`. That takes a later migration, after a full release with the copy's
   completion recorded and no reads of the old table, as `crates/tokeira-storage/AGENTS.md` has it for CHASM's legacy
   pointers.

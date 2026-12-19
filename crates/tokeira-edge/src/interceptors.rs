@@ -1254,6 +1254,15 @@ pub(crate) fn check_namespace_name_length(name: &str) -> EdgeResult<()> {
     Ok(())
 }
 
+/// No registered name can contain NUL. Keep such lookups out of DSQL
+/// even for requests that bypass the namespace state check.
+pub(crate) fn check_namespace_lookup(name: &str) -> EdgeResult<()> {
+    if name.contains('\0') {
+        return Err(EdgeError::NamespaceNotFound(name.to_owned()));
+    }
+    Ok(())
+}
+
 /// Refuse a namespace whose state is not one of `allowed`, with the state and
 /// the allowed states (`common/rpc/interceptor/namespace_validator.go:359-379
 /// @ v1.31.0`).
@@ -1881,6 +1890,16 @@ impl EdgeInterceptors {
             return Err(EdgeError::BadRequest(
                 "Namespace not set on request.".to_owned(),
             ));
+        }
+
+        // Only registration can create a name. An impossible lookup still
+        // follows authorization and token decoding, including for operations
+        // that read persistence directly (service/frontend/fx.go:294-305,
+        // common/rpc/interceptor/namespace_validator.go:132-137 @ v1.32.0).
+        if action != Action::RegisterNamespace
+            && let Some(name) = namespace_name
+        {
+            check_namespace_lookup(name)?;
         }
 
         // Register and Describe authorize the requested name but stay outside
@@ -2844,7 +2863,11 @@ mod tests {
     #[tokio::test]
     async fn worker_reply_skips_decoder_on_denial_or_excessive_name_length() {
         let long = "x".repeat(crate::namespace_cache::MAX_NAMESPACE_NAME_LENGTH + 1);
-        for (namespace, allowed) in [("private", false), (long.as_str(), true)] {
+        for (namespace, allowed) in [
+            ("private", false),
+            ("private\0", false),
+            (long.as_str(), true),
+        ] {
             let edge = EdgeInterceptors::configured(
                 Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new()),
                 Arc::new(PolicyAuthenticator::new(
@@ -2907,6 +2930,19 @@ mod tests {
             .await
             .expect_err("allowed caller reaches lookup");
         assert!(matches!(error, EdgeError::NamespaceNotFound(namespace) if namespace == "missing"));
+        for action in [
+            Action::DescribeWorkflowExecution,
+            Action::DescribeNamespace,
+            Action::DeleteNamespace,
+        ] {
+            let error = edge
+                .begin(&HeaderMap::new(), Some("ns\0"), action, false)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, EdgeError::NamespaceNotFound(namespace) if namespace == "ns\0")
+            );
+        }
     }
 
     #[tokio::test]

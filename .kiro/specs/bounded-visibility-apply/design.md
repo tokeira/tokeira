@@ -11,8 +11,8 @@ The fix returns the DSQL attribute index to the schema decision's generation pat
   transaction, as now. When they don't, each step takes transactions of at most 2,500 rows.
 - **Values once.** A second new table, `execution_visibility_attr_value`, holds each attribute's encoded value once
   per image. The component List hydration and the load's used-versions seed read it.
-- **The copy.** At its first start, a node of this release copies the old index into the new tables before it serves,
-  and records completion.
+- **Upgrade.** The operator copies the index, restores missing Text and builds ordered words
+  with all writers stopped. Both engines require the final completion marker.
 
 ## Glossary
 
@@ -20,8 +20,8 @@ The fix returns the DSQL attribute index to the schema decision's generation pat
 - **Version**: an image's `(authority_epoch, source_transition_seq)`, compared lexicographically. The version guard
   writes an image's row only when its version is strictly newer than the stored row's (`upsert_execution_row`).
 - **Current version**: the version of the run's row in `execution_visibility_current`.
-- **Cell**: one index row: a single-valued attribute's value, a keyword list's element, or a `Text` value's distinct
-  token, as `stored_attr_cells` produces them today.
+- **Cell**: one index row for a scalar value, list element, distinct internal Text token,
+  tokenless sentinel or ordered sequence of Text words.
 - **Value**: an attribute's whole encoded `SearchAttrValue` (`codec::encode`).
 - **Flip**: the transaction that advances the run's row to an image's version under the guard.
 - **Cleanup**: deleting a run's cells and values below its current version.
@@ -50,12 +50,10 @@ search-attribute limits:
 
 ### Examples
 
-1. **A first apply.** Five `Text` attributes, each a 2 KiB value of distinct one- and two-character tokens: 5 × 694 =
-   3,470 cells. The first apply writes 3,471 rows or more, and DSQL refuses it on every attempt. The run never appears
-   in List.
-2. **An update.** Two images of three such attributes with disjoint tokens, 2,082 cells each. The first applies. The
-   second writes 2,082 deletes and 2,082 inserts and is refused, though each image alone fits. List keeps answering
-   with the first image's tokens.
+1. **A first apply.** Five Text attributes with 694 distinct tokens each need 3,475 cells,
+   including five ordered sequences. They require more than one transaction.
+2. **An update.** Two images of three such attributes each have 2,085 cells. Replacing all
+   those cells in one transaction would exceed the row limit even though each image alone fits.
 3. **Repetition.** A 2 KiB `KeywordList` of 400 elements writes its whole value 400 times, about 800 KiB.
 4. **The pass repeats it.** The refused image stays in the log. Every pass sends its thousands of statements again,
    one per cell, before DSQL refuses the transaction.
@@ -116,8 +114,9 @@ from today's index.
 
 ### Property 5: The copy keeps every answer
 
-_For any_ index written the old way, after the copy every filter, Count, hydration and seed answers as it did on the old
-index. This holds when the copy restarts part-way, and when two nodes copy at once.
+_For any_ legacy index, the copy preserves the encoded values and internal cells at the published
+version, including across interruptions and concurrent copies. Public Text comparisons use
+the ordered cells after the full upgrade.
 
 **Validates: Requirements 2.6, 2.7**
 
@@ -257,7 +256,7 @@ Every predicate on cells matches the run's current version:
   execution_visibility_current.source_transition_seq`.
 - **Uncorrelated forms** become
   `(run_key, authority_epoch, source_transition_seq) IN (SELECT run_key, authority_epoch, source_transition_seq FROM
-  execution_visibility_attr_cell WHERE ...)`. That covers equality on a keyword or keyword list, a `Text` token, and
+  execution_visibility_attr_cell WHERE ...)`. That covers keyword and keyword list equality, internal Text membership and
   the typed comparisons.
 - **Count grouped by a custom attribute** joins cells at the run's version.
 
@@ -276,11 +275,10 @@ The scan metric labels the new table.
 
 ### The copy
 
-`copy_legacy_attributes`, on the DSQL visibility store, runs inside `build_dsql_stack`
-(`crates/tokeira-engine/src/lib.rs`), before it builds the projector supervisor, the CHASM visibility adapter and the
-visibility repair scanner, so before anything can apply an image. The listener-backed engine and the embedded engine
-both build their stack there, after their schema checks. It follows the pattern of `run_current_execution_backfill`,
-the CHASM pointer copy, which already runs inside `build_dsql_stack`.
+`tokeirad storage visibility-upgrade apply` runs `copy_legacy_attributes` first.
+Its `visibility_attr_cell_copy` position and completion belong only to this copy.
+For example, an operator with a complete copy proceeds directly to Text recovery.
+No engine invokes the copy.
 
 Each copy transaction:
 1. Reads the progress row `FOR UPDATE`, and stops if `completed_at` is set.
@@ -298,39 +296,130 @@ Each copy transaction:
    attribute's first row, so a chunk of n rows writes at most 2n.
 6. Writes the new position in the same transaction, with `ON CONFLICT DO NOTHING` on every row it copies.
 
-When a page finds no run after the position, the transaction sets `completed_at`, unless it is already set. A
-transaction refused with a write conflict runs again, backing off. Two nodes copying at once conflict on the progress
-row, so they take turns, and neither fails its start. A copy that stops part-way, as the embedded engine's can under
-its startup deadline, resumes from the stored position at the next start.
-
-**Why the version read in the copy's own transaction is right:**
-- Every node of this release runs the copy to completion before it starts anything that applies an image, so no image
-  is applied before completion is recorded.
-- A copy transaction that reads the progress row unfinished therefore reads each run's row as the earlier release left
-  it. That is the version its old rows belong to.
-- A copy that starts after the completion commits stops at once.
-- A copy transaction whose snapshot predates the completion on another node can still write rows at a run's old
-  version, once that node's projectors have flipped the run. Such rows are bounded by one straggling transaction per
-  node, match nothing, and go at that run's next cleanup or deletion.
-
-**After this release** nothing writes the old table. It can be dropped by a later migration, after a full release with
-the completion recorded and no reads of it, as `crates/tokeira-storage/AGENTS.md` has it for CHASM's legacy pointers.
+An empty page completes the copy. Concurrent copiers serialize on the progress
+row and retry conflicts with backoff. Writers stay stopped and publication by
+the repair step waits for copy completion. Thus an unfinished copy sees exactly
+the version to which each old row belongs. A committed position remains valid
+across restarts. No step clears a marker or writes the legacy table.
 
 ### Budget
 
 `TRANSACTION_ROW_BUDGET = 2_500` leaves room under DSQL's 3,000 rows for the row and its deltas.
 
-Bytes stay far under 10 MiB. A cell holds its token twice (discriminator and typed column) plus fixed columns. So an
-image's cells come to at most about twice its 40 KiB of values plus about 100 bytes a row: under 1.5 MiB for 13,000
-cells, split across transactions anyway. Its values come to at most 40 KiB.
+Internal Text tokens occupy a discriminator and a typed column. An ordered
+cell adds a three-byte discriminator and `1 + words + 2 × folded bytes` bytes
+of text. For example, `A a b` takes ten bytes as `/61/61/62/`. The existing
+2 KiB value and 40 KiB aggregate limits bound the expansion. Restoration and
+rebuilding use at most 128 cells per statement, also limiting variable bytes to
+a storage part per batch and isolating an exceptionally large pair. A transaction
+with 128 ordered cells and their originals writes at most 256 rows. Publication
+uses the normal staged or single-transaction path.
 
 ### Upgrade
 
-- **The release** already upgrades with every node stopped ("Upgrade with every node stopped.", in the unreleased
-  notes). The copy relies on that: a node of an earlier release would write the old layout.
-- **The schema contract** gains the four migrations as part of the release's target, since startup needs them.
-- **Start-up time.** The copy makes the first start take longer, the more attribute rows the cluster holds. It logs its
-  progress, and an interrupted copy resumes from its stored position at the next start.
+Stop all writers, apply the release's forward migrations and complete required
+outbound preparation. Review `tokeirad storage visibility-upgrade plan` and run
+`apply --plan-digest <digest> --confirm-stopped-writers` with the same configuration.
+The [operations page](../../../docs/operations/visibility-upgrade.md) gives the commands.
+The normal DSQL connection director serves maintenance without starting a runtime,
+claiming a node or opening a listener.
+
+The read-only plan counts every case and shows the first 100 keys and versions
+per case, plus the first 100 unresolved keys overall and the full unresolved
+count. It reports row estimates and hashes every key in order, including keys
+outside the samples. For example, changing the version of the 101st activity
+changes the digest without changing the sample. The plan reads publications and
+registry names in pages of 256. For a registry that fills a page, each image
+looks up only its own names.
+
+Apply checks the digest, confirmation, writer leases and unresolved count before
+reserving progress. It saves the approval in the repair marker before the copy
+moves. The target inventory hashes the schema, registry, identities, target
+versions, deletion status and encoded Text values incrementally. This stays
+stable as the command completes its own writes. A changed target blocks resumption.
+
+1. Copy the index as above.
+2. Under `visibility_text_original_repair_v1`, check published live runs in namespaces
+   with registered Text against authoritative state. For example, if state and publication
+   both have sequence seven and state contains `東京`, restore a missing original at
+   seven with the writer's builder, including its sentinel and ordered cell.
+   Compare the discriminator and token of every internal cell with the writer's
+   distinct words or tokenless sentinel. Model the copy by keeping versioned cells
+   on conflict and the first legacy discriminator's original when absent. A stored
+   original requires all its internal cells. A missing original or a publication
+   in progress can have a partial set. Every existing cell must agree.
+
+   For standalone activities verify identity and decode the root's attributes
+   strictly. At equal versions use the same comparison and restoration as for a
+   workflow. If the root is newer, publish its complete image through the repair
+   scanner's adapter. For example, a root at (0, 8) advances visibility at (0, 7).
+   Compare epoch first, then transition count. An older root blocks apply.
+   A component UUID never identifies a workflow for this purpose. Other registered
+   components preserve tokenless values with a sentinel in every supported layout.
+   Rebuild their ordered words from stored originals without loading the library.
+
+   For newer workflow state prefer a matching pending image. Otherwise build the full
+   projection at the state's sequence with its history statistics and seeded deployment
+   accumulator. If the state is absent, only a newer matching pending deletion can
+   retire a live publication. Use the normal guarded sink for these images, including
+   rollups and cleanup, and verify the published identity, version and deletion status.
+   Skip published deletion fences. Missing evidence, older state, inconsistent identities,
+   undecodable bytes and incompatible values block apply. The supported state envelope
+   boundary is v0.2.0. Raw v0.1.x databases require recreation.
+3. Under `visibility_text_unicode61_d2_v1`, read the published originals and insert
+   missing ordered cells. Verify every existing sequence, including those the second
+   step supplies. This completion marker admits both engines.
+
+Each of the last two steps records its own last complete key after a page of at most
+256 publications. Internal tokens precede the atomic original and ordered-cell pair.
+A crash before the checkpoint replays the page with insert-only writes and guarded
+publication, so no rollup repeats. Each batch reads the publication under
+`FOR UPDATE` so a concurrent advance conflicts even when the batch writes only
+attribute rows. The cursor update checks the prior progress row under
+`FOR UPDATE` and retries conflicts. A repeated apply checks completion before
+writer leases can block it. It reports completion without writes even after restart.
+
+A normal engine start reads the final marker before ownership. Without it, fixed
+first-key probes distinguish an empty store from published, pending or unprojected
+work. Only an empty store may establish completion at startup. This keeps startup
+independent of the number of executions. Memory needs no migration.
+
+An embedded host receives a specific refusal when maintenance is required.
+For example, a publication without the final marker gives
+`EmbeddedEngineStartError::VisibilityUpgradeRequired` with instructions to
+complete any required outbound recovery before reviewing and applying the plan
+through `tokeira_engine::visibility_maintenance`. Startup checks visibility first,
+but outbound recovery can advance workflow state beyond the published version.
+An outbound preparation refusal gives `EmbeddedEngineStartError::OutboundRecoveryRequired`
+with the action for the observed state. Both messages use fixed text so a host
+can display them safely. A failed database probe still gives a redacted phase error.
+
+An embedded host can prepare a stopped DSQL store without DynamoDB. Stop every
+engine before planning and run only one maintenance process.
+`tokeira_engine::embedded_maintenance_store(&config)` opens the configured
+cluster with a process-local connection ledger. A managed cluster requires
+its ready descriptor so an inspection cannot create a cluster. The opener
+checks the schema without migrating it and returns the same typed schema
+refusals as embedded startup. It never retires DSQL leases. A live owner
+claim or shard lease gives `OutboundPreparationError::LiveLeases` because
+another engine may still be writing. The opener takes no ownership claim.
+Connection, schema read and lease read failures give the host a phase error
+without a database error chain. The engine logs the redacted outer cause once.
+It shuts down on refusal and preserves the refusal if shutdown also fails.
+
+The host calls `plan_outbound_recovery` and `apply_outbound_recovery` on the
+run repository before `visibility_maintenance` on the store. It checks
+`complete` for outbound recovery and `completed()` for visibility and shuts
+the store down before restart.
+
+An in-memory snapshot records lease owners without expiry times. An owned
+lease therefore never expires in a restored copy and blocks outbound apply.
+Both startup and maintenance use `restore_maintenance_snapshot(&bytes)` to
+retire the previous engine's leases in a private copy. Invalid snapshots
+give the host a `tokeira_engine::SnapshotError`. The host uses the same
+outbound calls on the copy. There is no file lock. Every
+process that writes the snapshot must stay stopped until the host replaces
+the file with the completed snapshot.
 
 ### Specs this changes
 
@@ -382,8 +471,7 @@ Tagged `// Feature: bounded-visibility-apply, Property N: <title>`.
 - Every query shape from the compiler names the version match.
 - The cleanup's predicate is strictly below the version.
 - Cells are written by statements of at most 128 rows.
-- The engine's `build_dsql_stack`, which both engines call, runs the copy before it builds the services that apply
-  images.
+- Both engines check completion before claiming ownership. Neither starts the copy.
 
 ### Live Tests
 
@@ -399,7 +487,9 @@ On an ephemeral cluster:
      the old index.
    - Two copies at once both finish without an error.
    - A copy after completion writes nothing.
-   - The embedded engine, started on the cluster, runs the copy: an old row is a cell at its run's version afterwards.
+   - An incomplete store refuses embedded startup with the maintenance command. The
+     read-only plan and resumed apply restore released layouts, publish newer state
+     and deletion evidence, then admit the engine. A second apply changes nothing.
 5. **The seed**: projection-passes' seed tests, through the value table.
 6. **EXPLAIN**:
    - equality on a keyword uses the lookup index;

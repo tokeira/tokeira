@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus reads media types and extended charset labels with Go's lowercase rules, so a dotted capital I in applİcation/json selects JSON.
+time: 2026-12-16T11:47:54+00:00
+custom:
+    Slice: aa0458d6-4bfd-4bd2-97d8-2d83860f60cb

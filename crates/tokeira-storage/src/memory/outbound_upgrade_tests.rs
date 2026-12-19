@@ -222,7 +222,8 @@ proptest! {
                 history.insert(source.run_key, repo.read_history(source.run_key, 0, 100).await.unwrap());
             }
             prop_assert!(!repo.outbound_ready());
-            prop_assert!(repo.ensure_outbound_prepared().await.is_err());
+            let error = repo.ensure_outbound_prepared().await.unwrap_err();
+            prop_assert!(matches!(error.downcast_ref(), Some(OutboundPreparationError::PlanRequired)));
             let plan = plan_outbound_recovery(&repo, &[]).await.unwrap();
             prop_assert_eq!(plan.legacy, u64::from(count));
             prop_assert_eq!(plan.historical_unknown, u64::from(closed));
@@ -248,7 +249,8 @@ proptest! {
                 repo.commit_outbound_upgrade_page(Some(progress), next.clone(), Some(write)).await.unwrap(); progress = next;
             }
             let restored = InMemoryStore::from_snapshot(&repo.snapshot().await.unwrap()).unwrap();
-            prop_assert!(restored.ensure_outbound_prepared().await.is_err());
+            let error = restored.ensure_outbound_prepared().await.unwrap_err();
+            prop_assert!(matches!(error.downcast_ref(), Some(OutboundPreparationError::Incomplete)));
             let done = apply_outbound_recovery(&restored, &plan.digest, true, &[]).await.unwrap();
             prop_assert!(done.complete); prop_assert_eq!(done.examined, u64::from(count));
             prop_assert_eq!(done.historical_unknown, u64::from(closed));

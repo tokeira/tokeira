@@ -47,7 +47,7 @@ pub(super) const ATTR_VALUE_TABLE: &str = "execution_visibility_attr_value";
 pub(super) const ATTR_COPY_NAME: &str = "visibility_attr_cell_copy";
 
 /// Runs one copy transaction reads from `execution_visibility_current`.
-const COPY_RUN_PAGE: usize = 256;
+pub(super) const COPY_RUN_PAGE: usize = 256;
 
 /// Copy transactions between progress logs.
 const COPY_LOG_EVERY: usize = 100;
@@ -605,15 +605,15 @@ impl Default for CopyLimits {
 
 /// A run of `execution_visibility_current` with its version.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CurrentRun {
-    namespace_id: Uuid,
-    archetype_id: i64,
-    run_key: Uuid,
-    version: Version,
+pub(super) struct CurrentRun {
+    pub(super) namespace_id: Uuid,
+    pub(super) archetype_id: i64,
+    pub(super) run_key: Uuid,
+    pub(super) version: Version,
 }
 
 impl CurrentRun {
-    fn after(&self) -> CopyPosition {
+    pub(super) fn after(&self) -> CopyPosition {
         CopyPosition {
             namespace_id: self.namespace_id,
             archetype_id: self.archetype_id,
@@ -679,7 +679,7 @@ fn current_runs(rows: Vec<CurrentRunRow>) -> Vec<CurrentRun> {
 
 /// The next runs after `after` in `execution_visibility_current`'s key order, up to
 /// `limit`.
-async fn next_runs(
+pub(super) async fn next_runs(
     connection: &mut PgConnection,
     scope: &CopyScope,
     after: Option<&CopyPosition>,

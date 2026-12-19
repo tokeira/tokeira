@@ -42,6 +42,7 @@ use tokeira_types::{NamespaceId, SearchAttrValue};
 use crate::{
     errors::{EdgeError, EdgeResult},
     grpc::payload_limits,
+    text_admission::check_text,
 };
 
 /// Whether a list of several values is accepted for a search attribute of a
@@ -61,6 +62,73 @@ fn standard_attribute(name: &str) -> Option<&'static StandardSearchAttr> {
     STANDARD_SEARCH_ATTRIBUTES
         .iter()
         .find(|attribute| attribute.name == name)
+}
+
+// A NUL alias can never be registered. Give the mapper's normal error
+// without binding the name as TEXT (common/namespace/namespace.go:365-373
+// @ v1.32.0), including when there is no registry to consult.
+pub(crate) fn unmappable_name(attributes: &proto_common::SearchAttributes) -> Option<&str> {
+    attributes
+        .indexed_fields
+        .keys()
+        .find(|key| key.contains('\0'))
+        .map(String::as_str)
+}
+
+pub(crate) fn missing_mapping(namespace: &str, key: &str) -> String {
+    format!("Namespace {namespace} has no mapping defined for search attribute {key}")
+}
+
+// The scheduler checks aliases before decoding the action's search values
+// (service/frontend/workflow_handler.go:3971-3978 @ v1.32.0).
+pub(crate) fn check_text_fields(
+    namespace: &str,
+    attributes: Option<&proto_common::SearchAttributes>,
+) -> Result<(), String> {
+    if let Some(attributes) = attributes {
+        if let Some(name) = unmappable_name(attributes) {
+            return Err(missing_mapping(namespace, name));
+        }
+        for (name, value) in &attributes.indexed_fields {
+            check_strings(name, value, None)?;
+        }
+    }
+    Ok(())
+}
+
+// Extend validateStrings (common/searchattribute/sadefs/encode_value.go:62-89
+// @ v1.32.0) for DSQL. Only a Unicode escape can encode NUL in JSON. Decode
+// candidates before checking so a literal backslash followed by u0000 passes.
+fn check_strings(
+    name: &str,
+    value: &proto_common::Payload,
+    registered: Option<SearchAttrType>,
+) -> Result<(), String> {
+    if !value.data.contains(&b'\\') {
+        return Ok(());
+    }
+    let Some(json) = go_json(&value.data) else {
+        return Ok(());
+    };
+    fn strings(value: &serde_json::Value) -> Result<(), String> {
+        match value {
+            serde_json::Value::String(text) => check_text("value", text),
+            serde_json::Value::Array(items) => items.iter().try_for_each(strings),
+            _ => Ok(()),
+        }
+    }
+    strings(&json).map_err(|reason| {
+        let kind = registered
+            .map(type_name)
+            .or_else(|| tokeira_proto::conversions::common::search_attr_payload_type(value))
+            .unwrap_or(if json.is_array() {
+                "KeywordList"
+            } else {
+                "Keyword"
+            });
+        // common/searchattribute/validator.go:155-169 @ v1.32.0
+        format!("invalid value for search attribute {name} of type {kind}: {reason}")
+    })
 }
 
 /// The keys of `attributes` the namespace's registry must be asked about, in
@@ -92,9 +160,7 @@ pub(crate) fn validate(
     // Un-aliasing comes first, so an unregistered key outranks the key count
     // (`common/namespace/namespace.go:348-356 @ v1.31.0`).
     if let SearchAttributeLookup::Unknown(key) = lookup {
-        return Err(format!(
-            "Namespace {namespace} has no mapping defined for search attribute {key}"
-        ));
+        return Err(missing_mapping(namespace, key));
     }
     let registered = registered_types(attributes, lookup);
     if attributes.indexed_fields.is_empty() {
@@ -123,6 +189,9 @@ pub(crate) fn validate(
                 type_name(attr_type),
                 invalid_value_text(value)
             ));
+        }
+        if attr_type.is_none() || encoding(value) == Some(b"json/plain") {
+            check_strings(name, value, attr_type)?;
         }
     }
     payload_limits::check_search_attribute_sizes(Some(attributes))
@@ -156,7 +225,9 @@ pub(crate) async fn admit(
         return Ok(SearchAttributeLookup::Registered(Vec::new()));
     };
     let keys = registry_keys(attributes);
-    let lookup = if keys.is_empty() {
+    let lookup = if let Some(name) = unmappable_name(attributes) {
+        SearchAttributeLookup::Unknown(name.to_owned())
+    } else if keys.is_empty() {
         SearchAttributeLookup::Registered(Vec::new())
     } else {
         visibility

@@ -234,6 +234,10 @@ async fn negated_comparisons_answer_as_the_in_memory_store_does() -> Result<()> 
         ("Tags != 'a'", 1),
         ("NOT Tags = 'a'", 1),
         ("Tags NOT IN ('a')", 1),
+        ("Tags = ('a','b')", 0),
+        ("Tags != ('a','b')", 2),
+        ("Tags IN ('a',('a','b'))", 1),
+        ("Tags NOT IN (('a','b'))", 2),
         ("Num != 2", 1),
         ("NOT (Num = 1 AND Kw = 'x')", 2),
         ("NOT Kw IS NULL", 2),
@@ -270,7 +274,13 @@ async fn a_workflows_tokenless_text_is_a_value_negation_returns() -> Result<()> 
     for attributes in [
         SearchAttributes::default(),
         SearchAttributes([("Notes".into(), SearchAttrValue::Text(String::new()))].into()),
-        SearchAttributes([("Notes".into(), SearchAttrValue::Text("hello".into()))].into()),
+        SearchAttributes(
+            [(
+                "Notes".into(),
+                SearchAttrValue::Text("hello café crème 東京".into()),
+            )]
+            .into(),
+        ),
     ] {
         let run_key = RunKey(Uuid::new_v4());
         let mut image = sample_context(run_key);
@@ -295,10 +305,40 @@ async fn a_workflows_tokenless_text_is_a_value_negation_returns() -> Result<()> 
             .map(|row| row.run_id.0)
             .collect::<std::collections::BTreeSet<_>>()
     };
+    let words = (0..70_000).map(|i| format!("word{i}")).collect::<Vec<_>>();
+    let large_text = format!("Notes = '{} hello'", words.join(" "));
+    let late_miss = format!("Notes != '{} hello'", words.join(" "));
+    let all_miss = format!("Notes = '{}'", words.join(" "));
+    let no_hit = format!("Notes != '{}'", words.join(" "));
+    let large_in = format!("WorkflowId IN ('{}')", words.join("','"));
     for (query, expected) in [
+        (large_text.as_str(), 1),
+        (late_miss.as_str(), 1),
+        (all_miss.as_str(), 0),
+        (no_hit.as_str(), 2),
+        ("Notes = '東京'", 1),
+        ("Notes = 'cafe-creme'", 1),
+        ("Notes = 'cafe\0creme'", 1),
+        (r"Notes = 'cafe\0creme'", 1),
+        ("Notes != 'hello\0creme'", 2),
+        (r"Notes != 'hello\0creme'", 2),
+        (r"Notes = '\0'", 0),
+        ("Notes != '\0'", 2),
+        ("Notes = 'hello-creme'", 0),
+        ("Notes = 'cafe\"creme'", 1),
+        ("Notes = '!!!'", 0),
+        ("Notes != '!!!'", 2),
+        (large_in.as_str(), 0),
         ("Notes != 'a'", 2),
         ("NOT Notes = 'hello'", 1),
         ("Notes = 'hello'", 1),
+        ("Notes = 'hello goodbye'", 1),
+        ("Notes = 'hello hello'", 1),
+        ("Notes = 'goodbye world'", 0),
+        ("Notes != 'hello goodbye'", 1),
+        ("Notes != 'goodbye world'", 2),
+        ("NOT Notes = 'hello goodbye'", 1),
+        ("NOT Notes != 'hello goodbye'", 1),
         ("Notes IS NULL", 1),
         ("Notes IS NOT NULL", 2),
     ] {
@@ -306,6 +346,8 @@ async fn a_workflows_tokenless_text_is_a_value_negation_returns() -> Result<()> 
             query: Some(query.into()),
             ..Default::default()
         };
+        assert_eq!(dsql.count(Some(query)).await?, expected as i64);
+        assert_eq!(memory.count(Some(query)).await?, expected as i64);
         let from_dsql = run_ids(dsql.list(request()).await?);
         assert_eq!(from_dsql, run_ids(memory.list(request()).await?), "{query}");
         assert_eq!(from_dsql.len(), expected, "{query}");
@@ -808,4 +850,32 @@ fn memo_entries(entries: &[(&str, &str)]) -> Memo {
             .insert((*key).to_owned(), Payload::new(value.as_bytes().to_vec()));
     }
     memo
+}
+
+// Admission protects both authoritative keys and asynchronous visibility writes.
+// Exercise the actual driver path, since SQL string escapes use a different parser.
+#[tokio::test]
+#[ignore = "requires a live DSQL cluster"]
+async fn dsql_text_parameter_refuses_nul() -> Result<()> {
+    let context = TestContext::connect()
+        .await?
+        .expect("set TOKEIRA_DSQL_TEST_DATABASE_URL");
+    let text = "a\0日本語";
+    let error = sqlx::query_scalar::<_, String>("SELECT $1::TEXT")
+        .bind(text)
+        .fetch_one(&context.pool)
+        .await
+        .expect_err("DSQL must refuse a NUL in TEXT");
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("22021"),
+        "{error}"
+    );
+    let valid = text.replace('\0', "");
+    let result: String = sqlx::query_scalar("SELECT $1::TEXT")
+        .bind(&valid)
+        .fetch_one(&context.pool)
+        .await?;
+    assert_eq!(result, valid);
+    Ok(())
 }

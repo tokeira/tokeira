@@ -604,8 +604,16 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
         )
         .await
         .map_err(forwarded_start_error)?;
-        let task_token = crate::task_token::encode(started.token.clone(), namespace_id)
-            .map_err(|_| Status::internal("failed to encode workflow token"))?;
+        // The owner holds the task's queries under this token, encoded with the
+        // run's IDs as a poll response is. Waiters are keyed by the task it
+        // names, so a reply carrying the polling node's encoding finds them.
+        let task_token = crate::task_token::encode_workflow(
+            started.token.clone(),
+            namespace_id,
+            &started.workflow_id.0,
+            &started.run_id.0.to_string(),
+        )
+        .map_err(|_| Status::internal("failed to encode workflow token"))?;
         // Match the immutable poll-history boundary, including a transient or
         // speculative suffix. Later events must not release queries early.
         let barrier = started
@@ -1139,8 +1147,14 @@ mod tests {
             runtime.buffered_queries().has_buffered(key),
             "delivery must retain the query until answered"
         );
-        let token =
-            crate::task_token::encode(started.token.clone(), offer.queue.namespace_id).unwrap();
+        // The bytes the forwarded start delivers, to which it bound the query.
+        let token = crate::task_token::encode_workflow(
+            started.token.clone(),
+            offer.queue.namespace_id,
+            &started.workflow_id.0,
+            &started.run_id.0.to_string(),
+        )
+        .unwrap();
         let committed = store.snapshot().await.unwrap();
         let stale = FORWARDED_POLL
             .scope(
@@ -1194,6 +1208,7 @@ mod tests {
         );
         let queue_service = crate::grpc::workflow_service::WorkflowServiceGrpc::new(queue_service);
         let completion = owner_completion(token, query_id, started.token.started_event_id - 1);
+        let unanswered = completion.clone();
         let error = queue_service
             .respond_workflow_task_completed(Request::new(completion.clone()))
             .await
@@ -1291,9 +1306,11 @@ mod tests {
         queue_service
             .respond_workflow_task_failed(authorized_reply(RespondWorkflowTaskFailedRequest {
                 namespace: "default".into(),
-                task_token: crate::task_token::encode(
+                task_token: crate::task_token::encode_workflow(
                     future_started.token,
                     offer.queue.namespace_id,
+                    &future_started.workflow_id.0,
+                    &future_started.run_id.0.to_string(),
                 )
                 .unwrap(),
                 cause: WorkflowTaskFailedCause::UnhandledCommand as i32,
@@ -1361,15 +1378,42 @@ mod tests {
             runtime.buffered_queries().has_buffered(large_key),
             "a dropped start reply must not consume the query"
         );
+        stop.cancel();
+        server.await.unwrap();
+        accept.await.unwrap();
+        // With the owner gone no node answers the forward, so the forwarding
+        // node counts it once.
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let guard = metrics::set_default_local_recorder(&recorder);
+        let lost = queue_service
+            .respond_workflow_task_completed(authorized_reply(unanswered))
+            .await
+            .unwrap_err();
+        drop(guard);
+        assert!(std::error::Error::source(&lost).is_some(), "{lost:?}");
+        for name in [
+            crate::metrics::GRPC_REQUEST_TOTAL,
+            crate::metrics::GRPC_ERROR_TOTAL,
+        ] {
+            let counted: u64 = snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(key, ..)| key.key().name() == name)
+                .map(|(.., value)| match value {
+                    metrics_util::debugging::DebugValue::Counter(count) => count,
+                    other => panic!("{name} is not a counter: {other:?}"),
+                })
+                .sum();
+            assert_eq!(counted, 1, "{name}");
+        }
         queue_runtime.shutdown_handle().begin_shutdown();
         queue_runtime
             .shutdown_handle()
             .wait(std::time::Instant::now() + Duration::from_secs(10))
             .await
             .unwrap();
-        stop.cancel();
-        server.await.unwrap();
-        accept.await.unwrap();
         runtime.shutdown_handle().begin_shutdown();
         runtime
             .shutdown_handle()

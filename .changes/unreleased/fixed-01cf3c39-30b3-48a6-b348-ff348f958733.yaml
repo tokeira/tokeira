@@ -1,0 +1,5 @@
+kind: fixed
+body: StartBatchOperation reports syntax and nesting errors directly after “invalid visibility query” without adding “malformed SQL query”.
+time: 2026-12-17T10:29:28+00:00
+custom:
+    Slice: 01cf3c39-30b3-48a6-b348-ff348f958733

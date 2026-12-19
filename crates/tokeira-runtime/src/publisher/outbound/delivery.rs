@@ -340,6 +340,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         );
                         let command = match policy {
                             ParentClosePolicy::Terminate => Command::Terminate(TerminateRequest {
+                                first_execution_run_id: None,
                                 reason: "by parent close policy".into(),
                                 details: None,
                                 identity: "history-service".into(),
@@ -348,6 +349,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                                 now,
                             }),
                             ParentClosePolicy::RequestCancel => Command::Cancel(CancelRequest {
+                                first_execution_run_id: None,
                                 reason: String::new(),
                                 external_initiator: Some(ExternalWorkflowExecution {
                                     namespace_id: source.namespace_id,
@@ -486,6 +488,7 @@ pub(super) fn external_command(
             target_workflow_id.clone(),
             *target_run_id,
             Command::Cancel(CancelRequest {
+                first_execution_run_id: None,
                 reason: format!(
                     "cancel requested by external workflow {}",
                     source.workflow_id.0

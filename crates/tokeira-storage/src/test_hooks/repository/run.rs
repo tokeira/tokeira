@@ -752,6 +752,31 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         .await
     }
 
+    async fn lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<RunLookup>> {
+        let call = self.call(
+            "RunRepository",
+            "lookup_run",
+            StoreAccess::Read,
+            resources::execution(&ExecutionRef {
+                namespace_id,
+                workflow_id: workflow_id.clone(),
+                run_id,
+            }),
+        )?;
+        self.invoke(
+            call,
+            self.inner.lookup_run(namespace_id, workflow_id, run_id),
+            outcomes::applied,
+            faults::raw,
+        )
+        .await
+    }
+
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {
         let call = self.call(
             "RunRepository",

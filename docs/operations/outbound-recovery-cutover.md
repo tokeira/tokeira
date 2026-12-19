@@ -13,10 +13,13 @@ development servers. Absence of live leases alone does not establish that condit
 Do not restart writers until preparation completes. These commands create no runtime,
 node claim or listener, and use the normal DSQL connection director.
 
-Use an explicit DSQL configuration and the usual credential provider; do not place
-credentials in a command, report or repair file. Planning is read-only and may be
-used for inspection before stopping writers, but that plan must be regenerated once
-the cluster is stopped because its digest covers the observed maintenance status.
+The commands below use the fleet's DynamoDB connection ledger. For embedded
+storage, use the [embedded calls](#prepare-from-an-embedded-host).
+Use an explicit DSQL configuration and the usual credential provider. Keep
+credentials out of commands, reports and repair files. A fleet can inspect a
+read-only plan before stopping writers. Regenerate it once the cluster is
+stopped because its digest covers the observed maintenance status. An embedded
+host must stop every engine before opening the store, even to inspect a plan.
 
 ```bash
 tokeirad storage outbound-recovery --config file:maintenance.toml plan > outbound-plan.json
@@ -47,6 +50,88 @@ generate and review a new plan; a revised interrupted plan preserves its complet
 prefix. A completed marker permits runtime activation. Startup of a nonempty database
 without that marker fails with a maintenance instruction; an empty database can
 establish the marker without a legacy scan.
+
+## Prepare from an embedded host
+
+Stop every engine **before planning**. Keep all writers stopped and run just
+one maintenance process. Use the same embedded DSQL configuration as startup,
+including a ready descriptor for a managed cluster. The opener uses a local
+connection ledger without DynamoDB. It checks the schema without migrating it
+and reports `SchemaMigrationRequired` or `SchemaIncompatible` as at embedded
+startup. A live writer lease gives `OutboundPreparationError::LiveLeases`.
+Wait for expiry and retry. The opener never retires DSQL leases or takes
+ownership, so it cannot prevent a writer from starting during maintenance.
+
+For `PlanRequired`, call `prepare(&config, None, &[]).await?` and review the
+printed plan as above. Save its digest. After confirming all writers are stopped,
+call `prepare(&config, Some(&digest), &[]).await?`. For `Incomplete`, repeat
+the apply with the saved digest. If repairs are needed, pass the same reviewed
+repairs to both calls. Wait for `true` before proceeding to visibility maintenance
+or startup.
+
+```rust,no_run
+use tokeira_engine::{
+    EmbeddedEngineConfig, OutboundRepair, apply_outbound_recovery,
+    embedded_maintenance_store, plan_outbound_recovery,
+};
+
+async fn prepare(config: &EmbeddedEngineConfig, reviewed: Option<&str>, repairs: &[OutboundRepair])
+    -> Result<bool, Box<dyn std::error::Error>>
+{
+    let store = embedded_maintenance_store(config).await?;
+    let repo = store.run_repository();
+    let result = match reviewed {
+        None => plan_outbound_recovery(repo, repairs).await.map(|plan| {
+            println!("{plan:#?}");
+            false
+        }),
+        Some(digest) => apply_outbound_recovery(repo, digest, true, repairs).await
+            .map(|progress| progress.complete),
+    };
+    let shutdown = store.shutdown().await;
+    let complete = result?;
+    shutdown?;
+    Ok(complete)
+}
+```
+
+### Recover an in-memory snapshot
+
+There is no file lock. Stop **every process that writes the snapshot** and
+back up the file. Keep those processes stopped through replacement. The
+snapshot records lease owners without expiry times. The engine retires those
+leases only in a private copy, just as it does at startup.
+
+Read the configured file and call `prepare_snapshot(&bytes, None, &[])` to
+review the plan. For apply, pass `Some(&digest)` and the same repairs. To
+resume an interrupted apply, use its saved digest and repairs.
+
+```rust,no_run
+use tokeira_engine::{
+    OutboundRepair, apply_outbound_recovery, plan_outbound_recovery, restore_maintenance_snapshot,
+};
+
+async fn prepare_snapshot(bytes: &[u8], reviewed: Option<&str>, repairs: &[OutboundRepair])
+    -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>>
+{
+    let store = restore_maintenance_snapshot(bytes).await?;
+    let Some(digest) = reviewed else {
+        let plan = plan_outbound_recovery(&store, repairs).await?;
+        println!("{plan:#?}");
+        return Ok(None);
+    };
+    let progress = apply_outbound_recovery(&store, digest, true, repairs).await?;
+    if !progress.complete {
+        return Err("outbound recovery is incomplete".into());
+    }
+    Ok(Some(store.snapshot().await?))
+}
+```
+
+Only replace the snapshot when apply returns `Some(bytes)`. Write all the
+bytes to a new temporary file in the same directory, sync and close it, then
+rename it over the configured file. This keeps replacement atomic. Restart
+only after the rename succeeds.
 
 ## Missing legacy child evidence
 

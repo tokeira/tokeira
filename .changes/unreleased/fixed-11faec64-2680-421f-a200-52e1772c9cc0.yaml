@@ -1,0 +1,5 @@
+kind: fixed
+body: DSQL visibility queries accept large Text searches and IN lists without exceeding the database parameter limit.
+time: 2026-12-16T13:34:39+00:00
+custom:
+    Slice: 11faec64-2680-421f-a200-52e1772c9cc0

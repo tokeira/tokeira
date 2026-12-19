@@ -171,6 +171,44 @@ successor's `workflow_start_delay`
 Retry and cron successors go through the same function with the delay selected for
 them.
 
+**Continue-as-new timeouts (Req 28).** Resolve both timeouts when validating
+the worker's command. For example, if a run has a 7-second task timeout,
+omitting the task timeout keeps 7 seconds and explicitly sending 10 seconds
+selects 10, subject to the run timeout. The edge preserves that distinction
+with zero for an omitted task timeout and `None` for an omitted run timeout
+(`proto/upstream/temporal/api/command/v1/message.proto:158-166`).
+
+In `crates/tokeira-runtime/src/runtime/workflow_task.rs`,
+`prepare_continue_as_new` loads the predecessor for versioning. Its
+timeouts are fixed for that run, so a commit retry can reuse the resolved
+command. For either form of the command, `resolve_continue_as_new_timeouts`
+fills missing values from the run, caps the run by the chain's execution
+duration and caps the task by both 120 seconds and the resulting run duration.
+An execution timeout also supplies the run timeout when neither the command
+nor the run has one. With no limit the run timeout stays `None`, so the
+scanner has no run deadline to enforce
+(`service/history/api/command_attr_validator.go:435-445` and
+`service/history/api/create_workflow_util.go:28-29,362-395 @ v1.32.0`).
+
+**An unlimited run.** When all run and execution limits are unset, Tokeira
+keeps the run timeout absent on both events. Temporal writes a zero duration
+(`service/history/api/command_attr_validator.go:443 @ v1.32.0`). Both mean
+no run deadline. Tokeira's scanner treats a stored zero as immediately due
+(`crates/tokeira-runtime/src/timeout.rs`, `evaluate_workflow_timeout`).
+Using `None` keeps that distinction and lets replay and the history serializer
+use the recorded value without guessing which commands produced it.
+
+The kernel records the validated values on the close. The runtime copies
+them to the successor start, which supplies the run deadline and the default
+for later tasks (`service/history/historybuilder/event_factory.go:55-57,489-490`
+and `service/history/workflow/mutable_state_impl.go:2641-2653,2744-2746,3002-3004,3070-3084 @ v1.32.0`).
+Replay is safe because only a new worker command goes through validation.
+`build_continue_as_new_start` reads the close as recorded and
+`replay_history_prefix` reads the successor's own started event. Neither
+fills a missing recorded run timeout. The command and event encodings stay
+unchanged. Retry and cron take their timeouts from the run that started,
+outside this command path (`service/history/workflow/retry.go:180-189,251-253 @ v1.32.0`).
+
 **A3. Update-with-start (Req 3).** Runtime update admission (`crates/tokeira-runtime`
 update registry) gains a per-run counter `admitted + completed` distinct update ids
 and rejects a new id at or above a non-zero `history.maxTotalUpdates` consult value
@@ -1080,6 +1118,17 @@ all earlier accepted times and warnings.
 Duplicate inclusions, duplicate exclusions and gaps leave the outcome unchanged.
 
 **Validates: Requirements 27.1, 27.2, 27.3, 27.5, 27.6**
+
+### Property 30: Continue-as-new timeout selection
+
+*For any* nonnegative command and predecessor timeouts, the runtime SHALL
+choose the first positive run timeout from the command and the predecessor,
+then take the smaller of that and the execution timeout, ignoring absent
+limits. The task timeout SHALL be the least of the first positive value
+from the command, predecessor and 10 seconds, the 120-second maximum and
+any resulting run limit.
+
+**Validates: Requirements 28.1, 28.2, 28.3, 28.4**
 
 ## Error Handling
 

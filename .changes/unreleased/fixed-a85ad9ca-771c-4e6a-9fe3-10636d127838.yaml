@@ -1,0 +1,5 @@
+kind: fixed
+body: Text search attributes match any query term in both visibility stores. Inequality matches present values that contain none of the terms.
+time: 2026-12-16T12:44:03+00:00
+custom:
+    Slice: a85ad9ca-771c-4e6a-9fe3-10636d127838

@@ -1,8 +1,9 @@
 //! Go's `%q` quoting, for the messages and headers Temporal formats with it.
 //!
-//! This is the one copy: the edge quotes names in error messages with it and
-//! both Nexus payload serializers quote message types with it, so every place
-//! renders a value exactly as Go's `strconv.Quote` does.
+//! The edge and both Nexus payload serializers share this implementation.
+//! Visibility diagnostics use the table in
+//! `tokeira-projection/src/filter/query/printable.rs`. A test compares
+//! both tables across the Unicode scalar range.
 
 /// Quote `value` as Go's `%q` verb does, the form v1.31.0 gives a namespace name
 /// in its already-exists message (`service/frontend/namespace_handler.go:116-122
@@ -282,6 +283,17 @@ mod tests {
             (b"a\"b\\c\xfe", r#""a\"b\\c\xfe""#),
         ] {
             assert_eq!(go_quote_bytes(value), quoted, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn visibility_and_runtime_agree_on_go_printability() {
+        for ch in char::MIN..=char::MAX {
+            assert_eq!(
+                is_go_printable(ch),
+                tokeira_projection::is_go_printable(ch),
+                "{ch:?}"
+            );
         }
     }
 

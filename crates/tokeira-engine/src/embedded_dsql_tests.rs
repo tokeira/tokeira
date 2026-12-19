@@ -103,6 +103,98 @@ async fn schema_decisions_preserve_versions_and_incompatibility_through_phase() 
 }
 
 #[tokio::test]
+async fn maintenance_refusals_reach_the_host_without_database_details() {
+    let private = "connection details from the probe";
+    let visibility = phase_error(
+        EmbeddedStartupPhase::Schema,
+        anyhow::Error::new(VisibilityUpgradeRequired).context(private),
+    )
+    .await;
+    assert!(matches!(
+        visibility,
+        EmbeddedEngineStartError::VisibilityUpgradeRequired
+    ));
+    let message = visibility.to_string();
+    assert!(message.contains(
+        "Complete any required outbound recovery before reviewing the visibility upgrade."
+    ));
+    assert!(message.contains("tokeirad storage visibility-upgrade plan"));
+    assert!(message.contains("embedded_maintenance_store(&config)"));
+    assert!(message.contains("visibility_maintenance(&store, None)"));
+    assert!(message.contains("Some((&plan.digest, true))"));
+    assert!(!message.contains(private));
+    assert!(!format!("{visibility:?}").contains(private));
+    assert!(std::error::Error::source(&visibility).is_none());
+
+    for (reason, advice) in [
+        (
+            OutboundPreparationError::PlanRequired,
+            "For a fleet, review tokeirad storage outbound-recovery plan",
+        ),
+        (
+            OutboundPreparationError::Incomplete,
+            "outbound-recovery apply",
+        ),
+        (
+            OutboundPreparationError::LiveLeases,
+            "live writer leases prevent outbound preparation and storage maintenance. Stop every engine and wait for lease expiry",
+        ),
+    ] {
+        let error = embedded_stack_error(anyhow::Error::new(reason).context(private));
+        assert!(matches!(
+            error,
+            EmbeddedEngineStartError::OutboundRecoveryRequired(_)
+        ));
+        assert!(error.to_string().contains(advice));
+        if !matches!(reason, OutboundPreparationError::LiveLeases) {
+            let message = error.to_string();
+            assert!(message.contains("tokeirad storage outbound-recovery"));
+            assert!(message.contains("embedded_maintenance_store(&config)"));
+            assert!(message.contains("restore_maintenance_snapshot(&bytes)"));
+            assert!(message.contains("plan_outbound_recovery"));
+            assert!(message.contains("apply_outbound_recovery"));
+        }
+        assert!(!error.to_string().contains(private));
+        assert!(!format!("{error:?}").contains(private));
+        assert!(std::error::Error::source(&error).is_none());
+    }
+
+    let probe = phase_error(EmbeddedStartupPhase::Schema, anyhow!(message)).await;
+    assert!(matches!(
+        probe,
+        EmbeddedEngineStartError::Phase {
+            phase: EmbeddedStartupPhase::Schema
+        }
+    ));
+}
+
+#[tokio::test]
+async fn maintenance_never_creates_a_missing_managed_cluster() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cluster.json");
+    let config = EmbeddedEngineConfig {
+        storage: EmbeddedStorageConfig::ManagedDsql(ManagedEmbeddedDsqlConfig {
+            intent: ManagedClusterIntent::CreateOrRecover,
+            descriptor_path: path.clone(),
+            region: "eu-west-2".into(),
+            migration_policy: None,
+            limits: EmbeddedDsqlLimits::default(),
+            tags: BTreeMap::new(),
+        }),
+        ..Default::default()
+    };
+    let error = embedded_maintenance_store(&config).await.unwrap_err();
+    assert!(error.to_string().contains("existing cluster descriptor"));
+    assert!(!path.exists());
+    let descriptors = LocalClusterDescriptorStore::new(path);
+    let pending =
+        ClusterDescriptorV1::pending("eu-west-2", FakeTime::new().new_client_token().unwrap());
+    descriptors.compare_and_swap(None, &pending).await.unwrap();
+    let error = embedded_maintenance_store(&config).await.unwrap_err();
+    assert!(error.to_string().contains("ready cluster descriptor"));
+}
+
+#[tokio::test]
 async fn owner_quiescence_distinguishes_remaining_wait_from_elapsed_deadline() {
     let now = Instant::now();
     let wait = StdDuration::from_secs(60);

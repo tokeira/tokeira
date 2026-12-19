@@ -479,6 +479,17 @@ impl StartActivityExecutor {
         key: &ExecutionKey,
         request: &StartActivityTask,
     ) -> Result<(), EdgeError> {
+        for (field, value) in [
+            ("ActivityId", &request.activity_id),
+            ("ActivityType", &request.activity_type),
+            ("TaskQueue", &request.task_queue),
+        ] {
+            crate::text_admission::check_text(field, value).map_err(EdgeError::BadRequest)?;
+        }
+        if let Some(target) = &request.version_target {
+            crate::text_admission::check_version(&target.deployment_name, &target.build_id)
+                .map_err(EdgeError::BadRequest)?;
+        }
         let attributes = if request.search_attributes.is_empty() {
             None
         } else {
@@ -502,6 +513,9 @@ impl StartActivityExecutor {
         };
         let keys = search_attribute_admission::registry_keys(&attributes);
         let lookup = match &self.visibility {
+            _ if let Some(name) = search_attribute_admission::unmappable_name(&attributes) => {
+                SearchAttributeLookup::Unknown(name.to_owned())
+            }
             Some(visibility) if !keys.is_empty() => {
                 // A key's namespace id never changes, so one the registry cannot
                 // read is a permanent rejection rather than a task left pending

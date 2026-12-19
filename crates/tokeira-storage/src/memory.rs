@@ -81,7 +81,7 @@ use crate::{
         DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch, DueTimer,
         GenerationAdvanceResult, LeaseFenceLost, LeaseOutcome, LeaseRepository, ProjectionImageKey,
         ProjectionLog, ProjectionPage, ProjectionRecord, ProvenancePut, RequestRecord,
-        RunBulkWrite, RunHistoryStats, RunRepository, StaleTimer, StoredTaskQueueConfig,
+        RunBulkWrite, RunHistoryStats, RunLookup, RunRepository, StaleTimer, StoredTaskQueueConfig,
         StoredTaskQueueConfigKey, StoredWorkerDeployment, TaskQueueConfigCasResult,
         TaskQueueConfigRepository, TransitionAuditRecord, WorkerDeploymentRepository,
         WorkerDeploymentVersionKey, WorkerTaskProvenance, WorkerTaskProvenanceError,
@@ -268,6 +268,8 @@ struct StoreState {
     activity_dispatch: HashMap<(RunKey, String), ActivityDispatchEntry>,
     /// Ordered backlog for tasks that could not be immediately handed to a worker.
     dispatch_backlog: VecDeque<BacklogEntry>,
+    #[cfg(feature = "test-support")]
+    refuse_next_pair: bool,
     /// Test hook for injecting OCC conflicts.
     conflict_injections: HashMap<RunKey, usize>,
     /// Current workflow-id conflict behavior for start transitions.
@@ -682,6 +684,13 @@ impl InMemoryStore {
         permute_map(&mut state.workflow_dispatch, reverse);
         permute_map(&mut state.activity_dispatch, reverse);
         permute_map(&mut state.history, reverse);
+    }
+
+    /// Exercise the recovery path without constructing a transaction large
+    /// enough to exceed DSQL's limit. The next pair writes neither participant.
+    #[cfg(feature = "test-support")]
+    pub async fn refuse_next_pair_for_size(&self) {
+        self.inner.lock().await.refuse_next_pair = true;
     }
 
     /// Lower the outbound budget for generated crash tests without changing production limits.
@@ -1582,6 +1591,8 @@ where
             workflow_dispatch: _,
             outbound_operations: _,
             outbound_budget: _,
+            #[cfg(feature = "test-support")]
+                refuse_next_pair: _,
             outbound_intents,
             preparations,
             successor_reservations,
@@ -1801,6 +1812,8 @@ where
             #[cfg(test)]
             modeled_outbound_transactions: Vec::new(),
             outbound_budget: None,
+            #[cfg(feature = "test-support")]
+            refuse_next_pair: false,
         };
         // These maps only accelerate reads over the durable-equivalent log;
         // rebuilding them at boot preserves snapshot bytes and makes them
@@ -2019,10 +2032,15 @@ impl RunRepository for InMemoryStore {
         }
     }
     async fn ensure_outbound_prepared(&self) -> Result<()> {
-        anyhow::ensure!(
-            self.record_outbound_ready(&*self.inner.lock().await),
-            "outbound recovery is unprepared; run tokeirad storage outbound-recovery plan/apply with every writer stopped"
-        );
+        let store = self.inner.lock().await;
+        // Diagnose the same revision that failed readiness. Even after the
+        // last legacy run is prepared, an unfinished marker needs a resume.
+        if !self.record_outbound_ready(&store) {
+            if store.outbound_upgrade.as_ref().is_some_and(|p| !p.complete) {
+                anyhow::bail!(crate::outbound_upgrade::OutboundPreparationError::Incomplete);
+            }
+            anyhow::bail!(crate::outbound_upgrade::OutboundPreparationError::PlanRequired);
+        }
         Ok(())
     }
     async fn outbound_upgrade_status(
@@ -2107,6 +2125,52 @@ impl RunRepository for InMemoryStore {
             store.observe_run(run);
         }
         Ok(run)
+    }
+
+    async fn lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<RunLookup>> {
+        let store = self.inner.lock().await;
+        let workflow = || (namespace_id, workflow_id.0.clone());
+        let lookup = if let Some(id) = run_id {
+            // A named predecessor stays readable through its successor's publication.
+            store
+                .execution_index
+                .get(&(namespace_id, workflow_id.0.clone(), id))
+                .map(|&published| RunLookup {
+                    published,
+                    reserved: None,
+                })
+                .or_else(|| {
+                    let reservation = store.successor_reservations.get(&workflow())?;
+                    let requested = RunKey::derive(namespace_id, workflow_id, id);
+                    (reservation.successor == requested).then_some(RunLookup {
+                        published: reservation.intent.source_run,
+                        reserved: Some(requested),
+                    })
+                })
+        } else {
+            let workflow = workflow();
+            store.current_execution.get(&workflow).map(|&published| {
+                let reserved = store
+                    .successor_reservations
+                    .get(&workflow)
+                    .filter(|reservation| reservation.intent.source_run == published)
+                    .map(|reservation| reservation.successor);
+                RunLookup {
+                    published,
+                    reserved,
+                }
+            })
+        };
+        #[cfg(feature = "test-support")]
+        if let Some(run) = lookup {
+            store.observe_run(run.published);
+        }
+        Ok(lookup)
     }
 
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {

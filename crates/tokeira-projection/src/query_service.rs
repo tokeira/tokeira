@@ -18,7 +18,7 @@ use tokeira_types::{ArchetypeId, NamespaceId};
 use uuid::Uuid;
 
 use crate::{
-    filter::{CompiledQuery, QueryRefusal, QuerySurface, compile_query},
+    filter::{CompiledQuery, QueryRefusal, QuerySurface, SqlFailure, compile_query},
     store::VisibilityStore,
     types::{
         CountResult, GroupByField, PageBounds, PageToken, RollupDimension, SortOrder, SystemField,
@@ -35,21 +35,66 @@ use crate::{
 #[error("invalid query: {0}")]
 pub struct InvalidVisibilityQuery(pub String);
 
-/// Compile a public query for `surface`. A refusal becomes [`InvalidVisibilityQuery`];
-/// a registry that cannot be read stays a store error, so it never reaches the
-/// caller as a query refusal.
-async fn compile_public_query<S: VisibilityStore + ?Sized>(
+/// A visibility query accepted by the converter but rejected by SQL.
+/// The edge forwards this message unchanged with UNAVAILABLE, as in
+/// common/persistence/visibility/store/sql/visibility_store.go:97-102 @ v1.32.0.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct VisibilityQueryFailed(pub String);
+
+/// The SQL store chooses a different error prefix for a list and a count.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Operation {
+    List,
+    Count,
+}
+
+/// Conversion and execution can fail independently. List operations must
+/// decode their cursor between the two even when the SQL failure is known
+/// in advance (common/persistence/visibility/store/sql/visibility_store.go:383-423 @ v1.32.0).
+pub(crate) type PreparedQuery = Result<CompiledQuery, VisibilityQueryFailed>;
+
+/// Only conversion and registry errors interrupt preparation. The returned
+/// result carries any SQL failure to the operation's execution step.
+pub(crate) async fn prepare_query<S: VisibilityStore + ?Sized>(
     store: &S,
     query: Option<&str>,
     namespace_id: NamespaceId,
     surface: QuerySurface,
-) -> Result<CompiledQuery> {
-    compile_query(query, namespace_id, store, surface)
-        .await
-        .map_err(|error| match error.downcast::<QueryRefusal>() {
-            Ok(refusal) => InvalidVisibilityQuery(refusal.0).into(),
-            Err(other) => other,
-        })
+    operation: Operation,
+) -> Result<PreparedQuery> {
+    let error = match compile_query(query, namespace_id, store, surface).await {
+        Ok(compiled) => return Ok(Ok(compiled)),
+        Err(error) => error,
+    };
+    let error = match error.downcast::<QueryRefusal>() {
+        Ok(refusal) => return Err(InvalidVisibilityQuery(refusal.0).into()),
+        Err(other) => other.downcast::<SqlFailure>()?,
+    };
+    // Both list endpoints use listExecutionsInternal. Grouped counts
+    // share a third prefix (common/persistence/visibility/store/sql/visibility_store.go:291-299,420-422,644-650,704-707 @ v1.32.0).
+    let prefix = match (operation, surface) {
+        (Operation::List, _) => "ListWorkflowExecutions operation failed.",
+        (Operation::Count, _) if error.grouped => "CountExecutions operation failed.",
+        (Operation::Count, QuerySurface::Activity(_) | QuerySurface::Component) => {
+            "CountChasmExecutions operation failed. Query failed"
+        }
+        (Operation::Count, QuerySurface::Workflow) => "CountWorkflowExecutions operation failed.",
+    };
+    Ok(Err(VisibilityQueryFailed(format!("{prefix}: {error}"))))
+}
+
+fn list_page(size: usize, token: Option<&str>, sort: SortOrder) -> Result<PageBounds> {
+    let after = token.map(PageToken::decode).transpose()?;
+    if let Some(cursor) = &after {
+        cursor.check_order(sort)?;
+    }
+    Ok(PageBounds {
+        // The workflow edge supplies a positive size. Scan, archived lists
+        // and direct callers can still pass zero (service/frontend/workflow_handler.go:2736-2739 @ v1.32.0).
+        limit: size.clamp(1, crate::types::MAX_PAGE_SIZE),
+        after,
+    })
 }
 
 /// Read workflow and activity visibility with a caller-independent archetype scope.
@@ -79,17 +124,31 @@ impl<S: VisibilityStore> VisibilityQueryService<S> {
         // A workflow's implicit IS NULL reaches the store intact so the rollup
         // and the divided runs can be read in the same snapshot.
         filter.archetype = Some(archetype);
-        if filter.expr.is_none()
+        let grouped = group_by.is_some();
+        let result = if filter.expr.is_none()
             && group_by == Some(GroupByField::System(SystemField::ExecutionStatus))
         {
-            return self
-                .store
+            self.store
                 .count_from_rollup(namespace_id, archetype, RollupDimension::ExecutionStatus)
-                .await;
-        }
-        self.store
-            .count_executions(namespace_id, &filter, group_by)
-            .await
+                .await
+        } else {
+            self.store
+                .count_executions(namespace_id, &filter, group_by)
+                .await
+        };
+        // Only the compiled query identifies a grouped count. Both surfaces
+        // and the rollup use the same prefix. Context keeps typed causes
+        // such as persistence exhaustion available to the edge
+        // (common/persistence/visibility/store/sql/visibility_store.go:291-299,644-650,704-707 @ v1.32.0).
+        result.map_err(|error| {
+            if grouped && !error.is::<VisibilityQueryFailed>() {
+                let failure =
+                    VisibilityQueryFailed(format!("CountExecutions operation failed.: {error}"));
+                error.context(failure)
+            } else {
+                error
+            }
+        })
     }
 }
 
@@ -103,26 +162,21 @@ where
         req: ListWorkflowExecutionsRequest,
     ) -> Result<ListWorkflowExecutionsResponse> {
         let namespace_id = parse_namespace(&req.namespace)?;
-        let mut filter = compile_public_query(
+        let prepared = prepare_query(
             &self.store,
             req.query.as_deref(),
             namespace_id,
             QuerySurface::Workflow,
+            Operation::List,
         )
-        .await?
-        .filter;
+        .await?;
+        let page = list_page(
+            req.page_size,
+            req.next_page_token.as_deref(),
+            SortOrder::Workflow,
+        )?;
+        let mut filter = prepared?.filter;
         filter.archetype = Some(ArchetypeId::WORKFLOW);
-        let page = PageBounds {
-            // ListWorkflowExecutions already supplies a positive size at the edge
-            // (service/frontend/workflow_handler.go:2736-2739 @ v1.32.0). Scan,
-            // archived lists and direct callers can still pass zero here.
-            limit: req.page_size.clamp(1, crate::types::MAX_PAGE_SIZE),
-            after: req
-                .next_page_token
-                .as_deref()
-                .map(PageToken::decode)
-                .transpose()?,
-        };
         let result = self
             .store
             .list_executions(namespace_id, &filter, SortOrder::Workflow, &page)
@@ -138,13 +192,14 @@ where
         req: CountWorkflowExecutionsRequest,
     ) -> Result<CountWorkflowExecutionsResponse> {
         let namespace_id = parse_namespace(&req.namespace)?;
-        let compiled = compile_public_query(
+        let compiled = prepare_query(
             &self.store,
             req.query.as_deref(),
             namespace_id,
             QuerySurface::Workflow,
+            Operation::Count,
         )
-        .await?;
+        .await??;
         let result = self
             .count(namespace_id, ArchetypeId::WORKFLOW, compiled)
             .await?;
@@ -167,23 +222,21 @@ where
         req: ListActivityExecutionsRequest,
     ) -> Result<ListActivityExecutionsResponse> {
         let namespace_id = parse_namespace(&req.namespace)?;
-        let mut filter = compile_public_query(
+        let prepared = prepare_query(
             &self.store,
             req.query.as_deref(),
             namespace_id,
             QuerySurface::Activity(archetype_id),
+            Operation::List,
         )
-        .await?
-        .filter;
+        .await?;
+        let page = list_page(
+            req.page_size,
+            req.next_page_token.as_deref(),
+            SortOrder::Default,
+        )?;
+        let mut filter = prepared?.filter;
         filter.archetype = Some(archetype_id);
-        let page = PageBounds {
-            limit: req.page_size.clamp(1, crate::types::MAX_PAGE_SIZE),
-            after: req
-                .next_page_token
-                .as_deref()
-                .map(PageToken::decode)
-                .transpose()?,
-        };
         let result = self
             .store
             .list_executions(namespace_id, &filter, SortOrder::Default, &page)
@@ -200,13 +253,14 @@ where
         req: CountActivityExecutionsRequest,
     ) -> Result<CountActivityExecutionsResponse> {
         let namespace_id = parse_namespace(&req.namespace)?;
-        let compiled = compile_public_query(
+        let compiled = prepare_query(
             &self.store,
             req.query.as_deref(),
             namespace_id,
             QuerySurface::Activity(archetype_id),
+            Operation::Count,
         )
-        .await?;
+        .await??;
         let result = self.count(namespace_id, archetype_id, compiled).await?;
         Ok(CountActivityExecutionsResponse {
             total_count: result.total_count,

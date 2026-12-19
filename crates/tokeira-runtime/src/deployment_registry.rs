@@ -5045,6 +5045,7 @@ mod tests {
     async fn close_workflow(store: &InMemoryStore, run_key: RunKey, request_id: &str) {
         let loaded = store.load_run(run_key).await.unwrap();
         let terminate = TerminateRequest {
+            first_execution_run_id: None,
             reason: "drainage-test".to_string(),
             details: None,
             identity: "operator-a".to_string(),

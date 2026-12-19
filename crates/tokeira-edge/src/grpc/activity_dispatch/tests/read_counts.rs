@@ -447,6 +447,7 @@ async fn case<R: RunRepository + LeaseRepository + 'static>(
         .submit(
             run,
             KernelCommand::Terminate(TerminateRequest {
+                first_execution_run_id: None,
                 reason: "fixture cleanup".into(),
                 details: None,
                 identity: "fixture".into(),

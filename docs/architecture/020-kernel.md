@@ -565,8 +565,8 @@ This command is issued by the runtime when a started workflow task exceeds its s
 
 | Workflow command | Behavior | Closes run? |
 |---|---|---|
-| `ScheduleActivity` | Emit `ActivityTaskScheduled`, create `ActivityState`, push `ActivityOp::Upsert` and `DispatchOp::EnqueueActivityTask`. Carries schedule-to-close, schedule-to-start, start-to-close, and heartbeat timeouts as pass-through fields in the event and dispatch op. Reject with `DuplicateActivityId` if already open. | No |
-| `StartTimer` | Emit `TimerStarted`, create `TimerState`, push `TimerOp::Upsert`. Reject with `DuplicateTimerId` if already open. | No |
+| `ScheduleActivity` | Emit `ActivityTaskScheduled`, create `ActivityState`, push `ActivityOp::Upsert` and `DispatchOp::EnqueueActivityTask`. Carries schedule-to-close, schedule-to-start, start-to-close, and heartbeat timeouts as pass-through fields in the event and dispatch op. An activity ID already open fails the workflow task with `ScheduleActivityDuplicateId`. | No |
+| `StartTimer` | Emit `TimerStarted`, create `TimerState`, push `TimerOp::Upsert`. A timer ID already open fails the workflow task with `StartTimerDuplicateId`. | No |
 | `UpsertMemo` | Update memo on authoritative state; storage snapshots the full image on commit. | No |
 | `UpsertSearchAttributes` | Update search attributes on authoritative state; storage snapshots the full image on commit. | No |
 | `CompleteWorkflow` | Emit `WorkflowExecutionCompleted`, close run with `Completed`. | Yes |
@@ -772,6 +772,8 @@ pub struct ChildWorkflowState {
 
 The runtime then issues `ChildStartConfirmed` (see above) to record the start or failure.
 
+The open children map is keyed by workflow ID, so a start whose workflow ID a pending child already holds takes a different path after step 1. The start stays out of the map and is never dispatched. It counts toward the child limit for the rest of the batch, and a cancel of that workflow ID in the same batch is refused. After the completion's other events, including a workflow task it scheduled or started, the kernel records `StartChildWorkflowExecutionFailed` with `WORKFLOW_ALREADY_EXISTS` through the append rule, whatever the start's reuse policy, and schedules a WFT unless one is pending. A completion that closes the run records no failure. Replay and a reset match child events by initiated event ID, so the failure never retires the pending child. A reset gets the copied prefix's refused starts that still lack a failure from `replay_reset_prefix` and passes them in `ResetFork::refused_child_starts`. Its reapply records a failure only for one of those or for a pending child, and the fork records `WORKFLOW_ALREADY_EXISTS` after the new workflow task for any the reapply left unanswered.
+
 **Resolution (this command):**
 
 When the child run reaches a terminal state, the runtime issues `ChildResolved`.
@@ -894,7 +896,10 @@ Requests cancellation of a pending Nexus operation.
 1. Emit `NexusOperationCancelRequested` event.
 2. Push `DispatchOp::CancelNexusOperation`.
 
-The operation remains pending until it resolves.
+The operation remains pending until it resolves. A cancel for an operation that
+is not pending, or whose cancel is already requested, fails the workflow task
+with `BadRequestCancelNexusOperationAttributes`, unless the operation's terminal
+event is buffered in this task: then only the event is recorded.
 
 ### `ProtocolMessage` (workflow command)
 
@@ -951,6 +956,7 @@ The kernel's `Reject` error type is a precise, enumerated set of rejection reaso
 - `RunAlreadyExists`: `Start` was called but the run already exists.
 - `MissingRun`: a command was issued for a run that does not exist.
 - `RunClosed(status)`: a command was issued for a run that has already reached a terminal state.
+- `FirstExecutionRunMismatch`: a terminate or cancel request named a first execution run ID that is not the one the run's chain started with.
 
 ### Sequence fencing
 
@@ -961,11 +967,6 @@ The kernel's `Reject` error type is a precise, enumerated set of rejection reaso
 ### Token validation
 
 - `WorkflowTaskTokenMismatch`: the completion token's `attempt` or `started_event_id` does not match the pending WFT.
-
-### Uniqueness constraints
-
-- `DuplicateActivityId(id)`: a `ScheduleActivity` command references an activity ID that is already open.
-- `DuplicateTimerId(id)`: a `StartTimer` command references a timer ID that is already open.
 
 ### Entity resolution
 
@@ -978,7 +979,6 @@ The kernel's `Reject` error type is a precise, enumerated set of rejection reaso
 
 ### Implemented additions (Features 2-11)
 
-- `DuplicateChildWorkflowId(WorkflowId)`: a `StartChildWorkflow` command references a child workflow ID already in the open set. (Feature 5)
 - `UnknownChild(WorkflowId)`: child resolution or confirmation for a child not in the open set. (Feature 5)
 - `StaleChildConfirmation { child_workflow_id, expected_initiated_event_id }`: child start confirmation with mismatched initiated_event_id. (Feature 5)
 - `UnknownExternalSignal(i64)`: external signal resolution for a signal not in the pending set. (Feature 6)

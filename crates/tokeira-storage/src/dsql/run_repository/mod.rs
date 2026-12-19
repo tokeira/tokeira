@@ -27,7 +27,7 @@ use crate::{
     ActivityDispatchIdentity, AttributedHistoryEvent, BacklogEntry, BacklogPayload, CommitResult,
     CurrentExecutionConflictPolicy, DbClass, DeleteRunRequest, DeleteRunResult, DeliveryOrder,
     DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch, DueTimer,
-    LeaseFenceLost, ProjectionRecord, RequestRecord, RunHistoryStats, RunRepository,
+    LeaseFenceLost, ProjectionRecord, RequestRecord, RunHistoryStats, RunLookup, RunRepository,
     TransitionAuditRecord, WorkerDeploymentVersionKey, WorkflowRuleCreateResult,
     WorkflowRuleDeleteResult, WriteFence, api::AppliedProjectionSeed,
     deleted_workflow_projection_context, dispatchable_workflow_task, metrics,
@@ -937,6 +937,18 @@ impl RunRepository for DsqlRunRepository {
     ) -> Result<Option<RunKey>> {
         in_operation(tracing::debug_span!("dsql.find_latest_run"), async move {
             self.do_find_latest_run(namespace_id, workflow_id).await
+        })
+        .await
+    }
+
+    async fn lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<RunLookup>> {
+        in_operation(tracing::debug_span!("dsql.lookup_run"), async move {
+            self.do_lookup_run(namespace_id, workflow_id, run_id).await
         })
         .await
     }
@@ -2466,6 +2478,21 @@ mod tests {
         let sql = super::load::READ_HISTORY_BATCHES_SQL;
         assert!(sql.contains("ORDER BY first_event_id ASC"));
         assert!(sql.trim_end().ends_with("LIMIT $3"));
+    }
+
+    #[test]
+    fn run_lookups_bind_primary_keys_and_probe_a_non_null_hot_value() {
+        let named = super::load::LOOKUP_NAMED_RUN;
+        assert!(
+            named.contains(
+                "(SELECT transition_seq FROM workflow_hot WHERE run_key = $1) IS NOT NULL"
+            )
+        );
+        assert!(named.contains("WHERE key = $2 AND successor_run_key = $1"));
+
+        let current = super::load::LOOKUP_CURRENT_RUN;
+        assert!(current.contains("ON r.key = $1"));
+        assert!(current.contains("WHERE c.key = $1"));
     }
 
     #[test]

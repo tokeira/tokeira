@@ -532,3 +532,136 @@ async fn activity_division_is_the_decimal_archetype_keyword() {
         }
     }
 }
+
+#[tokio::test]
+async fn scalar_tuples_fail_at_sql_execution_with_the_operation_name() {
+    let service = service(&[]).await;
+    for (query, comparison) in [
+        ("WorkflowId = ('x','y')", "character varying ="),
+        (
+            r"WorkflowId = ('x','y') AND WorkflowId = 'a\0'",
+            "character varying =",
+        ),
+        ("WorkflowId IN ('x',('y','z'))", "character varying ="),
+        ("HistoryLength > (1,2)", "bigint >"),
+        ("HistoryLength BETWEEN (1,2) AND 3", "bigint >="),
+        ("HistoryLength NOT BETWEEN 1 AND (2,3)", "bigint >"),
+        ("ExecutionStatus = ('Running','Completed')", "integer ="),
+        ("HistoryLength = (1,2) GROUP BY ExecutionStatus", "bigint ="),
+    ] {
+        let message =
+            format!("ERROR: operator does not exist: {comparison} record (SQLSTATE 42883)");
+        let list_error = service.list_workflows(list(query)).await.unwrap_err();
+        assert!(list_error.is::<VisibilityQueryFailed>());
+        assert_eq!(
+            list_error.to_string(),
+            format!("ListWorkflowExecutions operation failed.: {message}")
+        );
+        let count_error = service.count_workflows(count(query)).await.unwrap_err();
+        assert!(count_error.is::<VisibilityQueryFailed>());
+        let op = if query.contains("GROUP BY") {
+            "CountExecutions"
+        } else {
+            "CountWorkflowExecutions"
+        };
+        assert_eq!(
+            count_error.to_string(),
+            format!("{op} operation failed.: {message}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn activity_tuple_failure_names_the_underlying_visibility_operation() {
+    let service = service(&[]).await;
+    let query = "ActivityId = ('x','y')";
+    let err = service
+        .list_activities(
+            ACTIVITY,
+            ListActivityExecutionsRequest {
+                namespace: NS.0.to_string(),
+                query: Some(query.into()),
+                page_size: 10,
+                next_page_token: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "ListWorkflowExecutions operation failed.: ERROR: operator does not exist: character varying = record (SQLSTATE 42883)"
+    );
+    let err = service
+        .count_activities(
+            ACTIVITY,
+            CountActivityExecutionsRequest {
+                namespace: NS.0.to_string(),
+                query: Some(query.into()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "CountChasmExecutions operation failed. Query failed: ERROR: operator does not exist: character varying = record (SQLSTATE 42883)"
+    );
+}
+
+#[tokio::test]
+async fn lists_convert_before_decoding_then_execute() {
+    let service = service(&[]).await;
+    for (query, invalid) in [
+        (r"WorkflowId = 'a\0b'", false),
+        (r"WorkflowId = 'a\0b' AND Bad = 1", true),
+        ("WorkflowId = ('x','y')", false),
+        ("WorkflowId = ('x','y') AND Bad = 1", true),
+    ] {
+        let mut workflow = list(query);
+        workflow.next_page_token = Some("garbage".into());
+        let activity = ListActivityExecutionsRequest {
+            namespace: NS.0.to_string(),
+            page_size: 10,
+            query: Some(query.into()),
+            next_page_token: Some("garbage".into()),
+        };
+        for error in [
+            service.list_workflows(workflow).await.unwrap_err(),
+            service
+                .list_activities(ACTIVITY, activity)
+                .await
+                .unwrap_err(),
+        ] {
+            if invalid {
+                assert!(error.is::<InvalidVisibilityQuery>(), "{error}");
+            } else {
+                assert!(error.is::<crate::InvalidVisibilityPageToken>(), "{error}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn keyword_nul_is_valid_for_lists_and_counts() {
+    let service = service(&[]).await;
+    service
+        .store
+        .register_attr(NS, "Tags".into(), SearchAttrType::KeywordList)
+        .await
+        .unwrap();
+    for query in [
+        "WorkflowId = 'a\0b'",
+        r"WorkflowId STARTS_WITH 'a\0b'",
+        r"WorkflowId BETWEEN 'a' AND 'b\0'",
+        r"WorkflowId NOT IN ('x','y\0z')",
+        r"Tags = 'a\0b'",
+        "Tags IN ('a','b\0')",
+        r"Tags IN (('x','y\0')) GROUP BY ExecutionStatus",
+    ] {
+        service.list_workflows(list(query)).await.unwrap();
+        service.count_workflows(count(query)).await.unwrap();
+    }
+    service
+        .count_workflows(count(r"Tags = 'a\\0b'"))
+        .await
+        .unwrap();
+}

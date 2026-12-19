@@ -163,6 +163,7 @@ async fn manually_terminated_workflow_does_not_timeout() -> Result<()> {
                 run_id: None,
             },
             TerminateRequest {
+                first_execution_run_id: None,
                 reason: "manual".to_string(),
                 details: None,
                 identity: "tester".to_string(),

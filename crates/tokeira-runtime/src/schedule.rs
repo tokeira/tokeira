@@ -1908,6 +1908,7 @@ pub async fn cancel_workflows<R>(
                     run_id: Some(workflow.run_id),
                 },
                 CancelRequest {
+                    first_execution_run_id: None,
                     reason: "schedule overlap policy".to_string(),
                     external_initiator: None,
                     external_initiated_event_id: 0,
@@ -1936,6 +1937,7 @@ pub async fn terminate_workflows<R>(
                     run_id: Some(workflow.run_id),
                 },
                 TerminateRequest {
+                    first_execution_run_id: None,
                     reason: "schedule overlap policy".to_string(),
                     details: Some(Payloads::default()),
                     identity: request.caller_identity.clone().unwrap_or_default(),

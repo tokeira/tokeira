@@ -1,0 +1,307 @@
+//! Acquire the workflow named by a history lease. An empty run ID or an
+//! explicit ID naming a reserved successor allows two attempts at each of
+//! three nested layers (eight history attempts). Explicit IDs stay fixed.
+//! Only an effect-free observation can be discarded.
+//! A committed close cannot reopen. Reading the current pointer and its
+//! reservation in one snapshot after that close detects a replacement even
+//! while its publication is pending. Later ID reuse can linearize after the
+//! check. Successful writes stay pinned to the run their fence admitted.
+//! See [`WorkflowService::retry_moved`] for delays, expiration and deadlines.
+
+use std::time::Duration;
+
+use tokeira_kernel::{LoadedRun, Reject, WorkflowState};
+use tokeira_runtime::{CurrentRunChanged, ResetPublicationConflict, lane::KernelRejected};
+use tokeira_types::{RunKey, WorkflowId};
+use uuid::Uuid;
+
+use super::{EdgeError, EdgeResult, WorkflowService, parse_request_run_id};
+
+/// Keep a closed refusal distinct until the pointer check. Other refusals
+/// can share its public status and text without permitting another attempt.
+pub(super) enum AttemptError {
+    Failed(EdgeError),
+    Closed(EdgeError),
+    Moved,
+}
+
+impl From<EdgeError> for AttemptError {
+    fn from(error: EdgeError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<anyhow::Error> for AttemptError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::runtime(error, EdgeError::from)
+    }
+}
+
+impl AttemptError {
+    /// Classify the typed refusal before applying the operation's wire mapping.
+    pub(super) fn runtime(
+        error: anyhow::Error,
+        map: impl FnOnce(anyhow::Error) -> EdgeError,
+    ) -> Self {
+        if error.is::<CurrentRunChanged>() {
+            Self::Moved
+        } else if matches!(
+            error.downcast_ref::<KernelRejected>(),
+            Some(KernelRejected(Reject::RunClosed(_)))
+        ) {
+            Self::Closed(map(error))
+        } else {
+            Self::Failed(map(error))
+        }
+    }
+}
+
+/// The selected run and whether the request permits following a replacement.
+#[derive(Clone, Copy)]
+pub(super) struct RunTarget<'a> {
+    /// History notifications must use this attempt's key after success.
+    pub(super) key: RunKey,
+    /// A resolved explicit ID stays pinned, even on a closed run.
+    pub(super) current: bool,
+    service: &'a WorkflowService,
+    namespace: &'a str,
+    workflow_id: &'a str,
+}
+
+impl RunTarget<'_> {
+    /// A size refusal commits the close and reservation before publication.
+    /// Even a successful no-op on the predecessor would lose a cancel here
+    /// (service/history/api/consistency_checker.go:257-272 @ v1.32.0).
+    pub(super) async fn confirm_closed(self) -> Result<(), AttemptError> {
+        if !self.current {
+            return Ok(());
+        }
+        let namespace_id = self.service.resolve_namespace_id(self.namespace).await?;
+        let current = self
+            .service
+            .repo
+            .lookup_run(namespace_id, &WorkflowId(self.workflow_id.to_owned()), None)
+            .await?
+            .map(|run| run.current())
+            .ok_or_else(|| EdgeError::WorkflowNotFound {
+                namespace: self.namespace.to_owned(),
+                workflow_id: self.workflow_id.to_owned(),
+            })?;
+        if current != self.key {
+            return Err(AttemptError::Moved);
+        }
+        Ok(())
+    }
+
+    /// Check the publication fence only on a confirmed, effect-free conflict.
+    pub(super) async fn reset_error(self, error: anyhow::Error) -> AttemptError {
+        // A failed publication wrote no participant. Distinguish a replacement
+        // from an unrelated change to the same run before retrying the reset.
+        if self.current
+            && error.is::<ResetPublicationConflict>()
+            && let Err(error) = self.confirm_closed().await
+        {
+            return error;
+        }
+        error.into()
+    }
+}
+
+impl WorkflowService {
+    /// Repeat all run-dependent validation on a replacement. The returned
+    /// key belongs to the successful attempt, even if another start follows.
+    pub(super) async fn with_run<
+        'a,
+        T: Send,
+        F: Future<Output = Result<T, AttemptError>> + Send,
+    >(
+        &'a self,
+        namespace: &'a str,
+        workflow_id: &'a str,
+        run_id: Option<&str>,
+        apply: impl Fn(RunTarget<'a>) -> F + Sync,
+    ) -> EdgeResult<(RunKey, T)> {
+        let run_id = parse_request_run_id(run_id)?;
+        self.retry_moved(|| async {
+            // An explicit ID goes straight to the named lease, even if closed
+            // (service/history/api/consistency_checker.go:187-198,236-272 @ v1.32.0).
+            let key = if run_id.is_some() {
+                self.resolve_parsed_execution_run_key(namespace, workflow_id, run_id)
+                    .await?
+            } else {
+                // A lease checks for a move only after observing closure.
+                // An open run can still admit a fenced transition directly.
+                self.repo
+                    .find_latest_run(
+                        self.resolve_namespace_id(namespace).await?,
+                        &WorkflowId(workflow_id.to_owned()),
+                    )
+                    .await?
+                    .ok_or_else(|| EdgeError::WorkflowNotFound {
+                        namespace: namespace.to_owned(),
+                        workflow_id: workflow_id.to_owned(),
+                    })?
+            };
+            let target = RunTarget {
+                key,
+                current: run_id.is_none(),
+                service: self,
+                namespace,
+                workflow_id,
+            };
+            match apply(target).await {
+                Err(AttemptError::Closed(error)) => {
+                    target.confirm_closed().await?;
+                    Err(AttemptError::Failed(error))
+                }
+                result => result.map(|value| (key, value)),
+            }
+        })
+        .await
+    }
+
+    /// Poll releases the lease before waiting. Pin the waiter to the run
+    /// whose state passed the check, just as for the admin read
+    /// (service/history/api/pollupdate/api.go:29-47,64-77 and
+    /// service/history/api/describemutablestate/api.go:33-65 @ v1.32.0).
+    pub(super) async fn read_selected_run(
+        &self,
+        namespace: &str,
+        workflow_id: &str,
+        run_id: Option<&str>,
+    ) -> EdgeResult<WorkflowState> {
+        let (_, state) = self
+            .with_run(namespace, workflow_id, run_id, |target| async move {
+                let LoadedRun::Existing(state) = self.repo.load_run(target.key).await? else {
+                    return Err(EdgeError::WorkflowNotFound {
+                        namespace: namespace.to_owned(),
+                        workflow_id: workflow_id.to_owned(),
+                    }
+                    .into());
+                };
+                if !state.is_open() {
+                    target.confirm_closed().await?;
+                }
+                Ok(state)
+            })
+            .await?;
+        Ok(state)
+    }
+
+    /// Each outer retry starts a fresh inner policy. Each layer must have
+    /// room before its one-minute expiration for its full 50, 50 or 200 ms
+    /// interval before jitter. A draw in [40, 50) or [160, 200) ms past the
+    /// RPC deadline stops just that layer. Only an effect-free refusal retries.
+    pub(super) async fn retry_moved<T, F: Future<Output = Result<T, AttemptError>> + Send>(
+        &self,
+        attempt: impl Fn() -> F + Sync,
+    ) -> EdgeResult<T> {
+        // service/history/fx.go:264-268, service/fx.go:44,159-180,
+        // common/resource/fx.go:328-334,
+        // service/frontend/fx.go:320,386-391,931,962-972 and
+        // common/util.go:45-56,179-181,192-202,217-227,338-369 @ v1.32.0.
+        let history = || self.retry_layer(Duration::from_millis(50), jittered, &attempt);
+        let client = || self.retry_layer(Duration::from_millis(50), jittered, history);
+        self.retry_layer(Duration::from_millis(200), jittered, client)
+            .await
+            .map_err(|error| match error {
+                AttemptError::Moved => unavailable(),
+                AttemptError::Failed(error) | AttemptError::Closed(error) => error,
+            })
+    }
+
+    async fn retry_layer<T, F: Future<Output = Result<T, AttemptError>> + Send>(
+        &self,
+        initial: Duration,
+        draw: impl FnOnce(Duration) -> Duration + Send,
+        attempt: impl Fn() -> F + Sync,
+    ) -> Result<T, AttemptError> {
+        let started = self.clock().now();
+        match attempt().await {
+            Err(AttemptError::Moved) => {}
+            result => return result,
+        }
+        // With just one delay the exponent is zero and neither maximum
+        // interval binds. Expiration must fit the full interval BEFORE jitter
+        // (common/backoff/retrypolicy.go:19-22,141-184 @ v1.32.0).
+        if self.clock().now() - started > time::Duration::MINUTE - initial {
+            return Err(AttemptError::Moved);
+        }
+        let delay = draw(initial);
+        // Only wall time is injected. The RPC deadline and its timer both
+        // run on Tokio's monotonic clock (common/backoff/retry.go:85-99 @ v1.32.0).
+        let wake = tokio::time::Instant::now() + delay;
+        if crate::grpc::deadline::call_deadline().is_some_and(|deadline| wake > deadline) {
+            // Return the last error so the caller can draw a shorter delay
+            // (common/backoff/retry.go:85-87,96-100 @ v1.32.0).
+            return Err(AttemptError::Moved);
+        }
+        tokio::time::sleep_until(wake).await;
+        attempt().await
+    }
+}
+
+fn unavailable() -> EdgeError {
+    // service/history/consts/const.go:29-30 @ v1.32.0
+    EdgeError::ServiceUnavailable(CurrentRunChanged.to_string())
+}
+
+fn jittered(initial: Duration) -> Duration {
+    // Draw uniformly from the first 32 random bits, outside the UUID version
+    // and variant fields. Transport retries must not advance workflow IDs.
+    let spread = (initial / 5).subsec_nanos();
+    let threshold = spread.wrapping_neg() % spread;
+    loop {
+        let sample = Uuid::new_v4().as_fields().0;
+        if sample >= threshold {
+            return initial - initial / 5 + Duration::from_nanos(u64::from(sample % spread));
+        }
+    }
+}
+
+/// Terminate and cancel discard the supplied run ID before taking the lease
+/// when the caller restricts the chain. The kernel compares that restriction
+/// against the same image it acts on, on every attempt
+/// (service/history/api/terminateworkflow/api.go:31-57 @ v1.32.0,
+/// service/history/api/requestcancelworkflow/api.go:29-61 @ v1.32.0).
+pub(super) fn target_id<'a>(run_id: Option<&'a str>, first: Option<&str>) -> Option<&'a str> {
+    run_id.filter(|_| first.is_none_or(str::is_empty))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::{grpc::deadline::within_deadline, workflow_service::tests::update_test_service};
+
+    #[tokio::test(start_paused = true)]
+    async fn client_delay_can_fit_when_history_delay_would_cross_the_deadline() {
+        let (service, _runtime, ..) = update_test_service().await.unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert("grpc-timeout", "45m".parse().unwrap());
+        let first = AtomicBool::new(true);
+        let initial = Duration::from_millis(50);
+        let history = || {
+            service.retry_layer(
+                initial,
+                |_| Duration::from_millis(48),
+                || async {
+                    if first.swap(false, Ordering::SeqCst) {
+                        Err(AttemptError::Moved)
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+        };
+        let start = tokio::time::Instant::now();
+        let result = within_deadline(
+            &headers,
+            service.retry_layer(initial, |_| Duration::from_millis(42), history),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(start.elapsed(), Duration::from_millis(42));
+    }
+}

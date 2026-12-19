@@ -903,9 +903,12 @@ fn parse_callback_rules(json: &str) -> Option<Vec<CallbackAddressRule>> {
         .collect()
 }
 
-fn wildcard_host_matches(pattern: &str, host: &str) -> bool {
+#[path = "callback_url.rs"]
+mod callback_url;
+
+fn wildcard_host_matches(pattern: &str, host: impl AsRef<[u8]>) -> bool {
     let pattern = pattern.as_bytes();
-    let host = host.as_bytes();
+    let host = host.as_ref();
     let mut pattern_index = 0;
     let mut host_index = 0;
     let mut last_star = None;
@@ -951,41 +954,30 @@ fn validate_callback_url(
     // Parsing precedes the scheme and host checks. In particular, a broken
     // authority on an unknown scheme still reports a parse error
     // (chasm/lib/callback/config.go:100-125,137-150 @ v1.32.0).
-    let uri = parse_callback_uri(raw_url).map_err(|err| {
+    let url = callback_url::parse(raw_url).map_err(|err| {
         ProtoConversionError::InvalidArgument(format!("invalid callback url: {err}"))
     })?;
-    // Refusals display the parsed URL. net/url lowercases the scheme while
-    // retaining host case and an explicit port (net/url/url.go:452-455,816-837
-    // in Go 1.26.8). The reserved URLs above require exact input bytes.
-    let display_url = || {
-        let mut url = raw_url.to_owned();
-        if let Some(scheme) = &uri.scheme {
-            url[..scheme.as_str().len()].make_ascii_lowercase();
-        }
-        url
-    };
-    let insecure = match uri.scheme.as_ref().map(http::uri::Scheme::as_str) {
-        Some("https") => false,
-        Some("http") => true,
+    let insecure = match url.scheme.as_str() {
+        "https" => false,
+        "http" => true,
         _ => {
             return Err(ProtoConversionError::InvalidArgument(format!(
                 "invalid url: unknown scheme: {}",
-                display_url()
+                url.display
             )));
         }
     };
-    let host = callback_host(&uri);
-    if host.is_empty() {
+    if url.host.is_empty() {
         return Err(ProtoConversionError::InvalidArgument(
             "invalid url: missing host".to_string(),
         ));
     }
     for rule in address_rules.iter().filter(|rule| !rule.pattern.is_empty()) {
-        if wildcard_host_matches(&rule.pattern, host) {
+        if wildcard_host_matches(&rule.pattern, &url.host) {
             if insecure && !rule.allow_insecure {
                 return Err(ProtoConversionError::InvalidArgument(format!(
                     "invalid url: callback address does not allow insecure connections: {}",
-                    display_url()
+                    url.display
                 )));
             }
             return Ok(());
@@ -993,82 +985,8 @@ fn validate_callback_url(
     }
     Err(ProtoConversionError::InvalidArgument(format!(
         "invalid url: url does not match any configured callback address: {}",
-        display_url()
+        url.display
     )))
-}
-
-fn callback_host(uri: &http::uri::Parts) -> &str {
-    // net/url keeps user information separate from URL.Host. Address rules
-    // must never match a username (net/url/url.go:512-547 in Go 1.26.8).
-    uri.authority.as_ref().map_or("", |authority| {
-        let value = authority.as_str();
-        value.rsplit_once('@').map_or(value, |(_, host)| host)
-    })
-}
-
-fn parse_callback_uri(raw: &str) -> Result<http::uri::Parts, String> {
-    // net/url accepts an absent authority ("https://" or "http:/path")
-    // and relative references. An HTTP request URI requires an authority
-    // with a scheme, so keep those components separate until validation
-    // (net/url/url.go:432-508 in Go 1.26.8).
-    let (path, fragment) = raw.split_once('#').unwrap_or((raw, ""));
-    let path = path.split_once('?').map_or(path, |(path, _)| path);
-    if raw.bytes().any(|b| b.is_ascii_control()) {
-        return Err("invalid control character in URL".into());
-    }
-    for part in [path, fragment] {
-        for (i, _) in part.match_indices('%') {
-            if !part
-                .as_bytes()
-                .get(i + 1..i + 3)
-                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-            {
-                return Err("invalid URL escape".into());
-            }
-        }
-    }
-    if let Some((scheme, rest)) = path.split_once(':')
-        && !scheme.contains('/')
-        && rest
-            .strip_prefix("//")
-            .is_none_or(|tail| tail.is_empty() || tail.starts_with('/'))
-    {
-        let mut parts = http::uri::Parts::default();
-        parts.scheme = Some(
-            scheme
-                .parse::<http::uri::Scheme>()
-                .map_err(|e| e.to_string())?,
-        );
-        return Ok(parts);
-    }
-    if !path.contains(':') && !path.starts_with("//") {
-        return Ok(http::uri::Parts::default());
-    }
-    let uri = raw
-        .parse::<http::Uri>()
-        .map_err(|e| e.to_string())?
-        .into_parts();
-    // http::Uri accepts a textual port and arbitrary bracketed literals.
-    // net/url checks both before matching rules (net/url/url.go:549-637
-    // in Go 1.26.8). An IPv6 zone, if present, starts at the escaped percent.
-    let host = callback_host(&uri);
-    let suffix = if let Some(literal) = host.strip_prefix('[') {
-        let (address, suffix) = literal.split_once(']').ok_or("missing ']' in host")?;
-        let ip = address.split_once("%25").map_or(address, |(ip, _)| ip);
-        ip.parse::<std::net::Ipv6Addr>()
-            .map_err(|e| e.to_string())?;
-        suffix
-    } else {
-        host.find(':').map_or("", |i| &host[i..])
-    };
-    if !suffix.is_empty()
-        && !suffix
-            .strip_prefix(':')
-            .is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Err("invalid port after host".into());
-    }
-    Ok(uri)
 }
 
 fn callbacks_to_edge(
@@ -12632,23 +12550,153 @@ mod tests {
     }
 
     #[test]
-    fn callback_url_checks_parsing_before_scheme_and_host() {
-        for url in [
-            "ftp://[",
-            "http://bad:port",
-            "http://[not-an-ip]/cb",
-            "https://host:80:90/cb",
-            "ftp://example.com/%zz",
-            "http://bad host",
+    fn callback_url_parse_errors_include_the_go_input_and_diagnostic() {
+        for (url, expected) in [
+            (
+                "://host",
+                r#"invalid callback url: parse "://host": missing protocol scheme"#,
+            ),
+            (
+                "1http://host",
+                r#"invalid callback url: parse "1http://host": first path segment in URL cannot contain colon"#,
+            ),
+            (
+                "ftp://[",
+                r#"invalid callback url: parse "ftp://[": missing ']' in host"#,
+            ),
+            (
+                "http://bad:port#ignored",
+                r#"invalid callback url: parse "http://bad:port": invalid port ":port" after host"#,
+            ),
+            (
+                "https://host:80:90/cb",
+                r#"invalid callback url: parse "https://host:80:90/cb": invalid port ":80:90" after host"#,
+            ),
+            (
+                "https://[::1]bad",
+                r#"invalid callback url: parse "https://[::1]bad": invalid port "bad" after host"#,
+            ),
+            (
+                "http://a[b]",
+                r#"invalid callback url: parse "http://a[b]": invalid IP-literal"#,
+            ),
+            (
+                "http://[127.0.0.1]",
+                r#"invalid callback url: parse "http://[127.0.0.1]": invalid IP-literal"#,
+            ),
+            (
+                "http://[not-an-ip]/cb",
+                r#"invalid callback url: parse "http://[not-an-ip]/cb": invalid host: ParseAddr("not-an-ip"): unable to parse IP"#,
+            ),
+            (
+                "http://[::1::2]",
+                r#"invalid callback url: parse "http://[::1::2]": invalid host: ParseAddr("::1::2"): multiple :: in address (at ":2")"#,
+            ),
+            (
+                "http://[::1%25]",
+                r#"invalid callback url: parse "http://[::1%25]": invalid host: ParseAddr("::1%"): zone must be a non-empty string"#,
+            ),
+            (
+                "http://[::ffff:010.1.2.3]",
+                r#"invalid callback url: parse "http://[::ffff:010.1.2.3]": invalid host: ParseAddr("::ffff:010.1.2.3"): IPv4 field has octet with leading zero"#,
+            ),
+            (
+                "http://[::1%25z%0a]",
+                r#"invalid callback url: parse "http://[::1%25z%0a]": invalid URL escape "%0a""#,
+            ),
+            (
+                "ftp://example.com/%zzmore?q#frag",
+                r#"invalid callback url: parse "ftp://example.com/%zzmore?q": invalid URL escape "%zz""#,
+            ),
+            (
+                "http://host/%a",
+                r#"invalid callback url: parse "http://host/%a": invalid URL escape "%a""#,
+            ),
+            (
+                "http://host/%🙃",
+                r#"invalid callback url: parse "http://host/%🙃": invalid URL escape "%\xf0\x9f""#,
+            ),
+            (
+                "http://host#bad%",
+                r#"invalid callback url: parse "http://host#bad%": invalid URL escape "%""#,
+            ),
+            (
+                "http://%41.com",
+                r#"invalid callback url: parse "http://%41.com": invalid URL escape "%41""#,
+            ),
+            (
+                "http://bad host",
+                r#"invalid callback url: parse "http://bad host": invalid character " " in host name"#,
+            ),
+            (
+                "http://bad\\host",
+                r#"invalid callback url: parse "http://bad\\host": invalid character "\\" in host name"#,
+            ),
+            (
+                "http://a b@host",
+                r#"invalid callback url: parse "http://a b@host": net/url: invalid userinfo"#,
+            ),
+            (
+                "http://a%:pass@host",
+                r#"invalid callback url: parse "http://a%:pass@host": invalid URL escape "%""#,
+            ),
+            (
+                "http://a b@host:bad/%",
+                r#"invalid callback url: parse "http://a b@host:bad/%": invalid port ":bad" after host"#,
+            ),
+            (
+                "http://a\n\"?q=\0\u{7f}#x",
+                r#"invalid callback url: parse "http://a\n\"?q=\x00\x7f": net/url: invalid control character in URL"#,
+            ),
         ] {
-            let error = validate_callback_url(url, 1000, &[]).unwrap_err();
-            let status = proto_conversion_status(error);
+            let status =
+                proto_conversion_status(validate_callback_url(url, 1000, &[]).unwrap_err());
             assert_eq!(status.code(), Code::InvalidArgument);
-            assert!(
-                status.message().starts_with("invalid callback url: "),
-                "{url}: {status}"
-            );
+            assert_eq!(status.message(), expected, "{url:?}");
         }
+    }
+
+    #[test]
+    fn callback_url_uses_go_host_and_rendering_for_policy() {
+        for (url, host) in [
+            ("http://host/a b?q=%xx#x\n", "host"),
+            ("https://example.com:99999/cb", "example.com:99999"),
+            ("https://a:b@c@host:/", "host:"),
+            ("https://caf%C3%A9.example/", "café.example"),
+            ("https://[fe80::1%25en%200]:443/x", "[fe80::1%en 0]:443"),
+        ] {
+            let rules = [CallbackAddressRule {
+                pattern: host.into(),
+                allow_insecure: true,
+            }];
+            validate_callback_url(url, 1000, &rules).unwrap();
+        }
+        for (url, expected) in [
+            ("http:opaque%xx", "invalid url: missing host"),
+            ("https://user@/cb", "invalid url: missing host"),
+            ("a b", "invalid url: unknown scheme: a%20b"),
+            (
+                "ftp://host:80:90",
+                "invalid url: unknown scheme: ftp://host:80:90",
+            ),
+            (
+                "FTP://a:b@c@host/a b?q= #x y",
+                "invalid url: unknown scheme: ftp://a:b%40c@host/a%20b?q= #x%20y",
+            ),
+            (
+                "HTTPS://café/%2f x?%#\n",
+                "invalid url: url does not match any configured callback address: https://caf%C3%A9//%20x?%#%0A",
+            ),
+        ] {
+            let status =
+                proto_conversion_status(validate_callback_url(url, 1000, &[]).unwrap_err());
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(status.message(), expected, "{url:?}");
+        }
+    }
+
+    #[test]
+    fn callback_url_checks_parsing_before_scheme_and_host() {
         for url in [
             "invalid",
             "temporal://system/x",
@@ -12722,6 +12770,19 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(200))]
 
+        // Feature: temporal-v1.32-compatibility, Property 19
+        // Only a fragment error includes the fragment in the quoted URL.
+        #[test]
+        fn callback_url_escape_error_quotes_the_failing_component(
+            label in "[a-z]{1,12}", bad in "[g-z][0-9]", fragment in any::<bool>(),
+        ) {
+            let base = format!("https://{label}/");
+            let input = if fragment { format!("{base}#%{bad}") } else { format!("{base}%{bad}#ignored") };
+            let quoted = if fragment { input.clone() } else { format!("{base}%{bad}") };
+            let status = proto_conversion_status(validate_callback_url(&input, 1000, &[]).unwrap_err());
+            prop_assert_eq!(status.message(), format!("invalid callback url: parse \"{quoted}\": invalid URL escape \"%{bad}\""));
+        }
+
         // Feature: v132-nexus, Property 1: address policy decision
         // Only an exact reserved URL bypasses the first matching host and port rule.
         #[test]
@@ -12750,14 +12811,11 @@ mod tests {
             if let Err(status) = &result {
                 prop_assert_eq!(status.code(), Code::InvalidArgument);
             }
-            if kind == 4 {
-                prop_assert!(result.unwrap_err().message().starts_with("invalid callback url: "));
-                return Ok(());
-            }
             let expected = match kind {
                 0 | 1 => None,
                 2 => Some(format!("invalid url: unknown scheme: {url}")),
                 3 => Some("invalid url: missing host".into()),
+                4 => Some(format!("invalid callback url: parse \"{url}\": missing ']' in host")),
                 _ => match rules.iter().find(|rule| wildcard_host_matches_reference(&rule.pattern, &host)) {
                     None => Some(format!("invalid url: url does not match any configured callback address: {url}")),
                     Some(rule) if insecure && !rule.allow_insecure =>

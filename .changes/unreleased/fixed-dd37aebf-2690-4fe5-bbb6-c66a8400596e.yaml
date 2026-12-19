@@ -1,0 +1,5 @@
+kind: fixed
+body: Callback URL validation matches Temporal’s handling of spaces, escapes, hosts and ports and returns the full Go parse error for malformed URLs.
+time: 2026-12-19T16:14:23+00:00
+custom:
+    Slice: dd37aebf-2690-4fe5-bbb6-c66a8400596e

@@ -349,6 +349,18 @@ reviews each PR against Target_Release before the integration seat merges. Delta
     priorities and the scheduled event.
     - _Requirements: 15.17, 15.26_
 
+- [x] 14. Report workflow task problems and validate callback URLs
+  - [x] 14.1 Project reported problems for List and Count.
+    DONE. The memory and DSQL service tests compare Describe, List and
+    Count through failure and recovery. Property 18 checks both causes,
+    termination, deletion and fresh runs. The compatibility entry cites
+    the service test.
+    - _Requirements: 15.28, 15.29, 15.30_
+  - [x] 14.2 Match the Go callback parser and its diagnostics.
+    DONE. Full-message tests check parse order, host matching and URL
+    rendering. Property 19 checks the scope of the quoted URL.
+    - _Requirements: 15.31, 15.32_
+
 ## Task Dependency Graph
 
 ```json
@@ -369,7 +381,8 @@ reviews each PR against Target_Release before the integration seat merges. Delta
   "10.1": ["9.3"], "10.2": ["9.2"], "10.3": ["9.2"], "10.4": ["10.2"],
   "11.1": ["10.2"], "11.2": ["10.4"],
   "12.1": ["9.2"], "12.2": ["12.1", "10.1"], "12.3": ["11.2"],
-  "13.1": ["10.2"], "13.2": ["12.3"], "13.3": ["13.2"]
+  "13.1": ["10.2"], "13.2": ["12.3"], "13.3": ["13.2"],
+  "14.1": ["12.1"], "14.2": ["1.14"]
 }
 ```
 

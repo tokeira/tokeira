@@ -35,7 +35,7 @@ An empty TOML document is valid. It selects Tokeira's documented safe defaults: 
 | `nexus-operation-executions` — Nexus operation executions | unsupported | out-of-surface | absent | not-applicable | unavailable | unavailable | not-applicable / not-applicable |
 | `nexus-task-transport` — Nexus task transport | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `remote-cluster` — Remote cluster administration | partial | in-surface | general-availability | enabled | conditional | none | not-applicable / immutable |
-| `reported-problems-search-attribute` — Workflow task reported problems | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
+| `reported-problems-search-attribute` — Workflow task reported problems | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `schedules` — Schedules | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `scoped-worker-authorization` — Scoped Worker authorization | implemented | not-applicable | not-applicable | not-applicable | disabled | toml: `policy.authorization.jwt.issuers[].worker_scopes or policy.authorization.aws_iam.worker_scopes` | worker, namespace, task-queue / startup-static |
 | `search-attributes` — Search attributes | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
@@ -210,11 +210,11 @@ ListClusters returns the configured local cluster. Adding, updating and removing
 
 ### Workflow task reported problems (`reported-problems-search-attribute`)
 
-Describe derives the v1.31.0 TemporalReportedProblems KeywordList from kernel-state consecutive-problem accounting (failures and start-to-close timeouts, sticky-suppressed and cleared on WFT success, per failWorkflowTask @ v1.31.0) at the pinned default threshold of five; the last non-transient problem supplies the Failed or TimedOut category pair. The accumulator is durable with the run's hot state. Visibility-index projection of the attribute (v1.31.0 upserts it for ListWorkflowExecutions) remains open — the attribute currently surfaces on Describe only.
+Describe, List and Count share the TemporalReportedProblems KeywordList. Five consecutive counted workflow task failures or start-to-close timeouts expose the last non-transient category and cause. A successful task clears the pair (service/history/workflow/workflow_task_state_machine.go:873-878,1048-1093 @ v1.32.0).
 
 - Guidance: Enabled with an empty production configuration.
 - Prerequisites: none
-- Evidence: test `crates/tokeira-runtime/src/runtime/mod.rs::reported_problem_appears_at_default_threshold_and_carries_latest_cause`; test `apps/tokeirad/src/lib.rs::reported_problem_search_attribute_has_exact_v131_keyword_list`
+- Evidence: test `crates/tokeira-runtime/src/runtime/mod.rs::reported_problem_appears_at_default_threshold_and_carries_latest_cause`; test `crates/tokeira-engine/src/manual/tests/attributes.rs::reported_problems_match_describe_list_and_count_until_success`
 
 ### Schedules (`schedules`)
 

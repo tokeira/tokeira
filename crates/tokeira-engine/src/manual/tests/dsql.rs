@@ -21,6 +21,11 @@ use crate::{
 };
 
 #[tokio::test]
+async fn dsql_reported_problems_match_describe_list_and_count_until_success() -> Result<()> {
+    check_dsql(attributes::check_reported_problems).await
+}
+
+#[tokio::test]
 async fn dsql_untyped_text_upsert_is_queryable_and_returned() -> Result<()> {
     check_dsql(async |stack| check_untyped_upsert(stack, IndexedValueType::Text).await).await
 }

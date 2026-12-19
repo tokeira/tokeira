@@ -629,6 +629,77 @@ returns the error without another failure event
 `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:173-185,490-501,1555-1586,1614-1620`
 and `service/history/api/respondworkflowtaskcompleted/api.go:486-520,776-780,1123-1141 @ v1.32.0`).
 
+#### Reported workflow task problems
+
+Describe and visibility use the same two keywords. For example, five
+start-to-close timeouts give `category=WorkflowTaskTimedOut` and
+`cause=WorkflowTaskTimedOutCauseStartToClose`. A failed task gives
+`category=WorkflowTaskFailed` and `cause=WorkflowTaskFailedCause` followed
+by the API cause name or the decimal value of an unknown cause
+(`service/history/workflow/mutable_state_impl.go:7002-7046 @ v1.32.0`,
+`enums/v1/failed_cause.pb.go:205-298` and `enums/v1/workflow.pb.go:731`
+in go.temporal.io/api v1.63.5).
+
+The namespace threshold defaults to five. A positive value enables
+reporting and clearing. The conformance harness supplies the same threshold
+to both readers. A sticky failure and a schedule-to-start timeout do not
+increment the counter. Transient failures count but preserve the most
+recent non-transient cause. Signals leave the report intact. The next
+successful workflow task clears it
+(`common/dynamicconfig/constants.go:368-373`,
+`service/history/workflow/workflow_task_state_machine.go:256-264,873-878,930-952,1003-1019,1048-1093`
+and `service/history/workflow/mutable_state_impl.go:7049-7066 @ v1.32.0`).
+
+Production uses the default threshold. The conformance harness reads its
+override on Describe and when building each visibility image so a test
+can change the threshold mid-run without storing test policy in run state
+(`.kiro/specs/conformance-config-override/`). For example, a zero override
+hides the pair on Describe and in the next image. In Temporal, zero
+prevents adding or clearing a pair, so a previously published pair stays
+in place (`service/history/workflow/workflow_task_state_machine.go:873-878,1088-1093 @ v1.32.0`).
+
+The projection reads the committed counter even when a retry adds no
+history event. Each visibility image contains the current pair only while
+the run reports a problem. A termination can fail a started task and keeps
+any resulting report. A reset uses the rebuilt run's task state and its
+reset failure. Continue-as-new follows a successful task and starts a
+separate run with the command's attributes. No derived pair enters the
+attributes inherited by another run
+(`service/history/workflow/util.go:98-124`,
+`service/history/ndc/workflow_resetter.go:301-317,341-350,587-630,698-710` and
+`service/history/workflow/mutable_state_impl.go:2738-2752 @ v1.32.0`).
+
+Both stores index the predefined KeywordList. For example, a single run
+matching both entries of an `IN` list counts once. A missing pair matches
+`IS NULL`, and a present pair matches `IS NOT NULL`. Count rejects
+`GROUP BY TemporalReportedProblems`
+(`common/searchattribute/sadefs/constants.go:165`,
+`common/persistence/visibility/store/query/converter.go:84-91,117-122,292-304,420-424,467-481`
+and `common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-81,212-232 @ v1.32.0`).
+
+#### Callback URL validation
+
+The edge parses a callback URL before checking the scheme or address.
+For example, `ftp://[` gives
+`invalid callback url: parse "ftp://[": missing ']' in host`.
+The length check comes first. Only the exact reserved URLs bypass parsing.
+An unsupported scheme gives `invalid url: unknown scheme: <url>`, and
+HTTP or HTTPS without a host gives `invalid url: missing host`. Rules see
+the decoded host with its port and without user information. Delivery
+keeps the input URL
+(`chasm/lib/callback/validator.go:49-63` and
+`chasm/lib/callback/config.go:100-149 @ v1.32.0`).
+
+Go quotes the URL up to the fragment delimiter on a base parse failure and
+the entire input on a fragment failure. A space in a host is invalid.
+A path space displays as `%20`. A control byte before the fragment is
+invalid, while the fragment escapes it. The raw query and opaque part
+allow literal percent signs. Invalid escapes elsewhere quote up to three
+input bytes. A bracketed host requires IPv6 and reports the address
+parser's reason. HTTP and HTTPS ports accept any number of decimal digits,
+including zero digits (`net/url/url.go:40,67-76,106-151,369-412,432-639,687-723,750-775,816-864`
+and `net/netip/netip.go:114-190,205-341` in Go 1.26.8).
+
 ## Data Models
 
 ### Pins
@@ -984,6 +1055,22 @@ and finite nonnegative float32 weight, a valid decimal hint SHALL replace
 both fairness fields, preserve the priority key and leave the ID intact.
 
 **Validates: Requirements 15.17, 15.26**
+
+### Property 18: Reported problems belong to one run
+
+For any consecutive count at or above five and a recorded failure or
+timeout, the open image and a termination without a further task SHALL
+contain the same pair. A fresh run and the deletion image SHALL omit it.
+
+**Validates: Requirements 15.28, 15.29**
+
+### Property 19: Callback URL error scope
+
+For any malformed percent escape in a path or fragment, the error SHALL
+quote the offending bytes and include the fragment in the quoted URL
+exactly when the fragment fails.
+
+**Validates: Requirements 15.31**
 
 ### Cross-spec invariant (owned by each delta spec)
 

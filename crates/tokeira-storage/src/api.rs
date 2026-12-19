@@ -3017,6 +3017,10 @@ fn projection_context(
         SearchAttributes::default()
     } else {
         let mut search_attributes = state.search_attributes.clone();
+        crate::reported_problems::apply_reported_problem_search_attribute(
+            &mut search_attributes,
+            crate::reported_problems::reported_problem_from_state(state),
+        );
         if let Some(info) = state.versioning_info.as_ref() {
             let mut build_ids = info.build_id_search_attributes.clone();
             build_ids.retain(|value| !value.starts_with("pinned:"));

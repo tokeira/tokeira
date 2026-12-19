@@ -78,6 +78,7 @@ static READS: OnceLock<OverrideReads> = OnceLock::new();
 /// registry.
 pub fn install(reads: OverrideReads) {
     let _ = READS.set(reads);
+    tokeira_storage::reported_problems::install_threshold_reader(reads.read_i64);
 }
 
 /// The installed reads, or the inert default when no harness installed any.

@@ -83,7 +83,101 @@ async fn describe(stack: &ManualStack, id: &str) -> common::SearchAttributes {
         .workflow_execution_info
         .unwrap()
         .search_attributes
-        .unwrap()
+        .unwrap_or_default()
+}
+
+#[tokio::test(start_paused = true)]
+async fn reported_problems_match_describe_list_and_count_until_success() {
+    check_reported_problems(&mut stack(26).await).await;
+}
+
+pub(super) async fn check_reported_problems(stack: &mut ManualStack) {
+    let id = "reported";
+    start(stack, id, 1000).await;
+    for attempt in 1..=5 {
+        let task = poll(stack, id).await;
+        let cause = if attempt == 1 {
+            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
+        } else {
+            WorkflowTaskFailedCause::NonDeterministicError
+        };
+        stack
+            .workflow
+            .respond_workflow_task_failed(Request::new(api::RespondWorkflowTaskFailedRequest {
+                namespace: "default".into(),
+                identity: "worker".into(),
+                task_token: task.task_token,
+                cause: cause as i32,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        if attempt >= 4 {
+            assert_reported_problems(stack, id, attempt == 5).await;
+        }
+    }
+    let task = poll(stack, id).await;
+    complete(stack, task, Vec::new()).await;
+    assert_reported_problems(stack, id, false).await;
+    let error = stack
+        .workflow
+        .count_workflow_executions(Request::new(api::CountWorkflowExecutionsRequest {
+            namespace: "default".into(),
+            query: "GROUP BY TemporalReportedProblems".into(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    stack.tasks.cancel_and_join().await;
+}
+
+async fn assert_reported_problems(stack: &mut ManualStack, id: &str, present: bool) {
+    let name = "TemporalReportedProblems";
+    stack.passes.projection.run_once().await;
+    let attrs = describe(stack, id).await;
+    let problem = attrs.indexed_fields.get(name);
+    assert_eq!(problem.is_some(), present);
+    if let Some(payload) = problem {
+        assert_eq!(payload.metadata["type"], b"KeywordList");
+        assert_eq!(payload.data, br#"["category=WorkflowTaskFailed","cause=WorkflowTaskFailedCauseWorkflowWorkerUnhandledFailure"]"#);
+    }
+    for (predicate, expected) in [
+        ("= 'category=WorkflowTaskFailed'", present),
+        (
+            "IN ('other', 'cause=WorkflowTaskFailedCauseWorkflowWorkerUnhandledFailure', 'category=WorkflowTaskFailed')",
+            present,
+        ),
+        (
+            "= 'cause=WorkflowTaskFailedCauseNonDeterministicError'",
+            false,
+        ),
+        ("IS NOT NULL", present),
+        ("IS NULL", !present),
+    ] {
+        let query = format!("{name} {predicate}");
+        let rows = list(stack, &query).await;
+        assert_eq!(rows.len(), usize::from(expected), "{query}");
+        if let Some(row) = rows.first() {
+            assert_eq!(row.execution.as_ref().unwrap().workflow_id, id);
+            assert_eq!(
+                row.search_attributes
+                    .as_ref()
+                    .and_then(|attrs| attrs.indexed_fields.get(name)),
+                problem
+            );
+        }
+        let count = stack
+            .workflow
+            .count_workflow_executions(Request::new(api::CountWorkflowExecutionsRequest {
+                namespace: "default".into(),
+                query: query.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .count;
+        assert_eq!(count, i64::from(expected), "{query}");
+    }
 }
 
 async fn check_workflow(stack: &ManualStack, id: &str) {

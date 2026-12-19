@@ -309,10 +309,9 @@ use tokeira_runtime::{
     OBSERVATION_CHANNEL_CAPACITY, RECONCILE_CHANNEL_CAPACITY, RepositoryBackedTaskQueueConfigStore,
     RuntimeConfig, RuntimeShutdownHandle, ScheduleEngineConfig, ScheduleStore, SweepResult,
     TEMPORAL_CALLBACK_TOKEN_HEADER, TokeiraRuntime, WorkerComputeControllerService,
-    WorkerComputeOutbox, WorkerComputeReconciler, WorkflowTaskReportedProblem,
-    nexus_completion_headers, nexus_content_headers, nexus_content_type_header,
-    nexus_payload_to_body, reported_problem_from_state, run_schedule_engine,
-    system_callback_post_url,
+    WorkerComputeOutbox, WorkerComputeReconciler, nexus_completion_headers, nexus_content_headers,
+    nexus_content_type_header, nexus_payload_to_body, reported_problem_from_state,
+    run_schedule_engine, system_callback_post_url,
 };
 use tokeira_storage::{
     ConnectionDirector, DbClass, InMemoryWorkerComputeRepository, LeaseOutcome, LeaseRepository,
@@ -327,10 +326,11 @@ use tokeira_storage::{
         SchemaCompatibilityContract, SchemaCompatibilityError, SchemaDecision,
         SchemaMigrationPolicy, WarmupDeadline,
     },
+    reported_problems::apply_reported_problem_search_attribute,
 };
 use tokeira_types::{
-    ExecutionRef, IncarnationId, NamespaceId, NodeEndpoint, PlacementConfig, SearchAttrValue,
-    ShardEpoch, ShardId, WorkflowId,
+    ExecutionRef, IncarnationId, NamespaceId, NodeEndpoint, PlacementConfig, ShardEpoch, ShardId,
+    WorkflowId,
 };
 
 /// Nexus-endpoint bootstrap target used by the dev startup path. Kept in the
@@ -6028,36 +6028,6 @@ impl<R> StoreExecutionResolver<R> {
     }
 }
 
-fn apply_reported_problem_search_attribute(
-    search_attributes: &mut tokeira_types::SearchAttributes,
-    problem: Option<WorkflowTaskReportedProblem>,
-) {
-    let Some(problem) = problem else {
-        return;
-    };
-    // v1.31.0 exposes exactly these two KeywordList elements, derived from the
-    // last NON-TRANSIENT WFT problem once AttemptsSinceLastSuccess reaches the
-    // configured threshold — a `Failed`-flavored pair or a `TimedOut` pair,
-    // per the persisted `LastWorkflowTaskFailure` oneof
-    // (`mutable_state_impl.go:6478-6491 @ v1.31.0`; the timed-out cause
-    // renders `TimeoutType.String()`, which is "StartToClose" for the only
-    // type v1.31.0 ever stores).
-    let entries = match &problem.problem {
-        tokeira_kernel::WorkflowTaskProblem::Failed(cause) => vec![
-            "category=WorkflowTaskFailed".to_string(),
-            format!("cause=WorkflowTaskFailedCause{}", cause.as_str()),
-        ],
-        tokeira_kernel::WorkflowTaskProblem::TimedOutStartToClose => vec![
-            "category=WorkflowTaskTimedOut".to_string(),
-            "cause=WorkflowTaskTimedOutCauseStartToClose".to_string(),
-        ],
-    };
-    search_attributes.0.insert(
-        "TemporalReportedProblems".to_string(),
-        SearchAttrValue::KeywordList(entries),
-    );
-}
-
 #[async_trait]
 impl<R> ExecutionResolver for StoreExecutionResolver<R>
 where
@@ -6126,9 +6096,6 @@ where
                 let history_size_bytes = stats.history_size_bytes;
                 let external_payload_count = state.external_payload_count;
                 let external_payload_size_bytes = state.external_payload_size_bytes;
-                // Derived straight from committed kernel state: the counter
-                // and problem identity live on the run, the threshold is read
-                // live at derive time (Tier 3.22 `DynamicConfigChanges`).
                 let reported_problem = reported_problem_from_state(&state);
                 let versioning_info = state.versioning_info.clone();
                 let most_recent_worker_version_stamp = versioning_info
@@ -6388,7 +6355,8 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt as _;
     // Endpoint target/config types are referenced only by the Nexus endpoint store
     // tests below; importing them here (not at crate scope) keeps the lib build clean.
-    use tokeira_runtime::{EndpointTarget, NexusEndpointConfig};
+    use tokeira_runtime::{EndpointTarget, NexusEndpointConfig, WorkflowTaskReportedProblem};
+    use tokeira_types::SearchAttrValue;
 
     #[test]
     fn loopback_callback_accepts_http_dates_and_rejects_invalid_start_time() {
@@ -7696,7 +7664,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_problem_search_attribute_has_exact_v131_keyword_list() {
+    fn reported_problem_search_attribute_has_exact_keyword_list() {
         let mut search_attributes = tokeira_types::SearchAttributes::default();
         apply_reported_problem_search_attribute(
             &mut search_attributes,
@@ -7719,9 +7687,6 @@ mod tests {
 
     #[test]
     fn reported_problem_search_attribute_renders_timeout_category() {
-        // A timeout-first sequence reports the TimedOut pair — v1.31.0 renders
-        // `TimeoutType.String()` for the only stored type
-        // (`mutable_state_impl.go:6486-6491 @ v1.31.0`).
         let mut search_attributes = tokeira_types::SearchAttributes::default();
         apply_reported_problem_search_attribute(
             &mut search_attributes,

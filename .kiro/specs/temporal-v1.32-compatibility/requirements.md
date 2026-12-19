@@ -766,6 +766,26 @@ For example, if I register a Double called `Score` again as Int, a run with
     and workflow ID byte lengths in order, then validate the run ID.
     For example, an empty workflow ID and a run ID of `bad` give
     `WorkflowId is not set` and include `RunId=bad` in the error.
+28. WHEN five consecutive workflow task problems count toward reporting,
+    THE WorkflowService SHALL expose the same `TemporalReportedProblems`
+    KeywordList on Describe and in the corresponding visibility image.
+    For example, a worker failure followed by four transient failures matches
+    `TemporalReportedProblems = 'category=WorkflowTaskFailed'`.
+29. WHEN a workflow task succeeds, THE WorkflowService SHALL clear the
+    reported problem. For example, List and Count then match the run for
+    `TemporalReportedProblems IS NULL`. Closing a run without a successful
+    task preserves its report. Each successor uses its own task state.
+30. WHEN a query names `TemporalReportedProblems`, THE WorkflowService SHALL
+    support membership with `=` and `IN`, presence with `IS NOT NULL` and
+    absence with `IS NULL`, and reject grouping by this attribute.
+31. WHEN a callback URL fails to parse, THE WorkflowService SHALL return
+    `INVALID_ARGUMENT` with the complete Go parse error. For example,
+    `http://host:bad` gives
+    `invalid callback url: parse "http://host:bad": invalid port ":bad" after host`.
+32. WHEN a callback URL parses, THE WorkflowService SHALL check the scheme,
+    host and address policy in that order and render the parsed URL in
+    refusals that include it. For example, `https://host/a b` reaches the
+    address rules and displays as `https://host/a%20b`.
 
 ## Iteration and Feedback Notes
 

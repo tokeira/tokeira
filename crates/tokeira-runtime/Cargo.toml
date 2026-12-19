@@ -63,7 +63,7 @@ dsql-integration = ["tokeira-storage/dsql-integration"]
 # admission sites. The override registry itself is test-harness machinery this
 # crate never links; the serving application installs read functions at boot.
 # Absent from production builds.
-conformance = []
+conformance = ["tokeira-storage/conformance"]
 
 [dev-dependencies]
 tokeira-behaviour-model = { path = "../tokeira-behaviour-model" }

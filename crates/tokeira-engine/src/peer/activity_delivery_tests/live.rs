@@ -99,6 +99,7 @@ async fn cleanup<R: RunRepository + LeaseRepository + 'static>(c: Cluster<R>) {
                 .submit(
                     c.request.run_key,
                     Command::Terminate(TerminateRequest {
+                        first_execution_run_id: None,
                         reason: "fixture cleanup".into(),
                         details: None,
                         identity: "fixture".into(),

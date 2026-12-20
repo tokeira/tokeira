@@ -1608,7 +1608,8 @@ pub struct WorkflowService {
     router: Arc<dyn EdgeRouter>,
     history_waiters: HistoryWaitRegistry,
     worker_registry: WorkerRegistry,
-    heartbeat_store: Arc<dyn HeartbeatStore>,
+    /// Worker reads and observations must use the same namespace route.
+    pub(crate) inventory: crate::grpc::worker_registry::Registry,
     schedule_store: Arc<ScheduleStore>,
     task_queue_config_store: Arc<dyn TaskQueueConfigStore>,
     worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore>,
@@ -1989,19 +1990,24 @@ impl WorkflowService {
     pub(crate) async fn authorize_scoped_worker_shutdown(
         &self,
         context: &EdgeContext,
-        request_namespace: &str,
-        worker_instance_key: &str,
-        worker_identity: &str,
-        normal_task_queue: &str,
-        sticky_task_queue: Option<&str>,
+        req: &tokeira_proto::workflowservice::ShutdownWorkerRequest,
+        observation_only: bool,
     ) -> EdgeResult<()> {
         self.interceptors
             .authorize_worker_target(
                 context,
                 Action::ShutdownWorker,
-                tokeira_auth::WorkerTarget::TaskQueue { normal_task_queue },
+                tokeira_auth::WorkerTarget::TaskQueue {
+                    normal_task_queue: &req.task_queue,
+                },
             )
             .await?;
+        // Only the entry node owns the poll session. The owner of the
+        // registry can record an authorized heartbeat but cannot cancel a
+        // poll or unload a queue on the strength of a forwarding marker.
+        if observation_only {
+            return Ok(());
+        }
         let Some(claims) = context.claims.as_ref() else {
             return Ok(());
         };
@@ -2009,19 +2015,18 @@ impl WorkflowService {
             return Ok(());
         };
         let key = ScopedWorkerSessionKey {
-            namespace_id: resolved_namespace_id(context, request_namespace)?,
+            namespace_id: resolved_namespace_id(context, &req.namespace)?,
             subject: claims.subject.clone(),
-            worker_instance_key: WorkerInstanceKey(worker_instance_key.to_owned()),
+            worker_instance_key: WorkerInstanceKey(req.worker_instance_key.clone()),
         };
         self.scoped_worker_sessions
             .authorize_shutdown(
                 &key,
                 scope,
-                &WorkerIdentity(worker_identity.to_owned()),
-                &TaskQueueName(normal_task_queue.to_owned()),
-                sticky_task_queue
-                    .filter(|queue| !queue.is_empty())
-                    .map(|queue| TaskQueueName(queue.to_owned()))
+                &WorkerIdentity(req.identity.clone()),
+                &TaskQueueName(req.task_queue.clone()),
+                (!req.sticky_task_queue.is_empty())
+                    .then(|| TaskQueueName(req.sticky_task_queue.clone()))
                     .as_ref(),
                 None,
                 context.received_at,
@@ -2234,10 +2239,10 @@ impl WorkflowService {
             nexus_registry: Default::default(),
             nexus_http_waiters: NexusHttpWaiterRegistry::default(),
             long_polls,
+            inventory: crate::grpc::worker_registry::Registry::new(router.clone(), heartbeat_store),
             router,
             history_waiters,
             worker_registry,
-            heartbeat_store,
             schedule_store,
             task_queue_config_store,
             worker_task_provenance: Arc::new(tokeira_storage::InMemoryStore::default()),
@@ -2405,11 +2410,12 @@ impl WorkflowService {
     }
 
     pub fn heartbeat_store(&self) -> Arc<dyn HeartbeatStore> {
-        self.heartbeat_store.clone()
+        self.inventory.store()
     }
 
     pub fn with_heartbeat_store(mut self, heartbeat_store: Arc<dyn HeartbeatStore>) -> Self {
-        self.heartbeat_store = heartbeat_store;
+        self.inventory =
+            crate::grpc::worker_registry::Registry::new(self.router.clone(), heartbeat_store);
         self
     }
 
@@ -3041,7 +3047,7 @@ impl WorkflowService {
     pub async fn poll_nexus_task_queue(
         &self,
         headers: &HeaderMap,
-        req: crate::translate::nexus::PollNexusTaskQueueRequest,
+        mut req: crate::translate::nexus::PollNexusTaskQueueRequest,
     ) -> EdgeResult<Option<crate::translate::nexus::PollNexusTaskQueueResponse>> {
         let namespace_label = req.namespace.clone();
         let client_name = nexus_client_name(headers);
@@ -3086,15 +3092,20 @@ impl WorkflowService {
                         ),
                     )
                     .await?;
-                // Count the poll where v1.31.0 does: straight after authorization, before any
-                // check of the poll's own (see `LongPollGate`). The permit lives as long as this
-                // future, so every end of the poll, the caller's disconnect included, releases
-                // its place.
-                let _permit = self.long_polls.try_acquire()?;
-                crate::long_poll::validate_task_poll_timeout(
-                    req.caller_deadline,
-                    tokio::time::Instant::now(),
-                )?;
+                // Treat any marked request as observation-only even though
+                // outbound observations use RecordWorkerHeartbeat. A marked
+                // request must never claim a task or consume a poll permit.
+                let forwarded = crate::grpc::worker_registry::observation_only(headers);
+                let _permit = if forwarded {
+                    None
+                } else {
+                    let permit = self.long_polls.try_acquire()?;
+                    crate::long_poll::validate_task_poll_timeout(
+                        req.caller_deadline,
+                        tokio::time::Instant::now(),
+                    )?;
+                    Some(permit)
+                };
                 // Nexus admits heartbeat observations after identity validation
                 // even if versioning later fails (service/frontend/workflow_handler.go:6287-6335 @ v1.32.0).
                 validate_poll_task_queue(
@@ -3103,77 +3114,47 @@ impl WorkflowService {
                     req.normal_task_queue.as_deref(),
                 )?;
                 check_worker_identity(&req.worker_identity)?;
-                let heartbeat_count = req.worker_heartbeats.len();
-                let heartbeats = req
-                    .worker_heartbeats
-                    .into_iter()
-                    .map(|proto| {
-                        worker_heartbeat::worker_heartbeat_from_proto(
-                            namespace_id,
-                            proto,
-                            context.received_at,
-                            context.auth_principal.as_ref(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let scoped_worker = context
-                    .claims
-                    .as_ref()
-                    .is_some_and(|claims| claims.worker_scope.is_some());
-                if scoped_worker {
-                    for heartbeat in &heartbeats {
-                        self.authorize_worker_heartbeat(
-                            &context,
-                            Action::PollNexusTaskQueue,
-                            heartbeat,
-                        )
-                        .await?;
-                    }
-                }
-                match self.heartbeat_store.insert_batch(heartbeats.clone()) {
-                    Ok(()) => {
-                        for heartbeat in heartbeats {
-                            let key = heartbeat.worker_instance_key;
-                            let active = heartbeat.status.0 != 3;
-                            tokeira_runtime::metrics::record_worker_heartbeat_accepted(
+                let scoped_worker = is_scoped_worker(&context);
+                if !req.worker_heartbeats.is_empty() {
+                    let heartbeats = req
+                        .worker_heartbeats
+                        .iter()
+                        .cloned()
+                        .map(|proto| {
+                            worker_heartbeat::worker_heartbeat_from_proto(
                                 namespace_id,
-                                &key,
-                            );
-                            tokeira_runtime::metrics::record_worker_heartbeat_active(
-                                namespace_id,
-                                &key,
-                                active,
-                            );
+                                proto,
+                                context.received_at,
+                                context.auth_principal.as_ref(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if scoped_worker {
+                        for heartbeat in &heartbeats {
+                            self.authorize_worker_heartbeat(
+                                &context,
+                                Action::PollNexusTaskQueue,
+                                heartbeat,
+                            )
+                            .await?;
                         }
                     }
-                    Err(error) if scoped_worker => {
-                        tokeira_runtime::metrics::record_worker_heartbeat_rejected(
-                            &req.namespace,
-                            "store_error",
-                        );
-                        return Err(EdgeError::Internal(error.to_string()));
+                    if forwarded {
+                        self.inventory
+                            .accept_forwarded(
+                                namespace_id,
+                                &req.namespace,
+                                req.worker_heartbeats,
+                                heartbeats,
+                            )
+                            .await?;
+                        return Ok(None);
                     }
-                    Err(error) => {
-                        // Temporal dispatches this observation batch
-                        // asynchronously and does not fail the Nexus poll when
-                        // matching cannot record it (`workflow_handler.go:
-                        // 5957-5978 @ v1.31.0`).
-                        tokeira_runtime::metrics::record_worker_heartbeat_rejected(
-                            &req.namespace,
-                            "store_error",
-                        );
-                        tracing::warn!(
-                            ?error,
-                            namespace = %req.namespace,
-                            "failed to record Nexus-piggybacked worker heartbeat batch"
-                        );
-                    }
+                    self.inventory
+                        .observe_nexus(headers, namespace_id, &mut req, heartbeats);
+                } else if forwarded {
+                    return Ok(None);
                 }
-                tracing::debug!(
-                    namespace = %req.namespace,
-                    heartbeat_count,
-                    "recorded Nexus-piggybacked worker heartbeats"
-                );
                 validate_poll_versioning(
                     req.versioning,
                     req.is_sticky,
@@ -5025,6 +5006,11 @@ impl WorkflowService {
         );
         let run_id = RunId(self.identities().next_uuid());
         let run_key = RunKey::derive(namespace_id, &workflow_id, run_id);
+        let (workflow_execution_timeout, workflow_run_timeout) =
+            tokeira_runtime::resolve_workflow_start_timeouts(
+                entry.action.start_workflow.workflow_execution_timeout,
+                entry.action.start_workflow.workflow_run_timeout,
+            );
         let request = StartRequest {
             run_key,
             advice_policy: tokeira_runtime::continue_as_new_advice_policy(),
@@ -5041,8 +5027,8 @@ impl WorkflowService {
                 schedule_id,
                 nominal_time,
             ),
-            workflow_execution_timeout: entry.action.start_workflow.workflow_execution_timeout,
-            workflow_run_timeout: entry.action.start_workflow.workflow_run_timeout,
+            workflow_execution_timeout,
+            workflow_run_timeout,
             workflow_task_timeout: entry
                 .action
                 .start_workflow

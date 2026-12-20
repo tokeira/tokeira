@@ -444,6 +444,20 @@ fn workflow_timeout_to_time(value: Option<&prost_types::Duration>) -> Option<tim
     proto_duration_to_time(value).filter(|duration| !duration.is_zero())
 }
 
+// Signal-with-start and child commands share fresh start admission.
+// Continue-as-new must first inherit its predecessor's run limit
+// (service/history/api/signalwithstartworkflow/api.go:65 and
+// service/history/api/command_attr_validator.go:435-445,551-553 @ v1.32.0).
+fn start_timeouts(
+    execution: Option<&prost_types::Duration>,
+    run: Option<&prost_types::Duration>,
+) -> (Option<time::Duration>, Option<time::Duration>) {
+    tokeira_runtime::resolve_workflow_start_timeouts(
+        proto_duration_to_time(execution),
+        proto_duration_to_time(run),
+    )
+}
+
 /// Translate an **activity** timeout with the same "zero means unset"
 /// convention: the Go SDK always serializes all four activity timeouts, zero
 /// when the user left them unset (`internal_event_handlers.go:616 @ sdk
@@ -2121,6 +2135,10 @@ fn stage_start_request(
     let own = own.err();
     let (priority, completion_callback_limit, completion_callbacks, links) = frontend_fields;
 
+    let (workflow_execution_timeout, workflow_run_timeout) = start_timeouts(
+        req.workflow_execution_timeout.as_ref(),
+        req.workflow_run_timeout.as_ref(),
+    );
     let request = StartWorkflowExecutionRequest {
         namespace: req.namespace,
         workflow_id: req.workflow_id,
@@ -2147,10 +2165,8 @@ fn stage_start_request(
         completion_callback_limit,
         user_metadata: user_metadata_to_edge(req.user_metadata.as_ref()),
         links,
-        workflow_execution_timeout: workflow_timeout_to_time(
-            req.workflow_execution_timeout.as_ref(),
-        ),
-        workflow_run_timeout: workflow_timeout_to_time(req.workflow_run_timeout.as_ref()),
+        workflow_execution_timeout,
+        workflow_run_timeout,
         workflow_task_timeout: workflow_task_timeout_to_time(req.workflow_task_timeout.as_ref()),
         retry_policy,
         conflict_policy,
@@ -6942,6 +6958,10 @@ pub(crate) fn signal_with_start_history_request(
     let ((priority, links, versioning_override), search_attributes) =
         defer_past_search_attributes(req.search_attributes.take(), after_search_attributes)?;
 
+    let (workflow_execution_timeout, workflow_run_timeout) = start_timeouts(
+        req.workflow_execution_timeout.as_ref(),
+        req.workflow_run_timeout.as_ref(),
+    );
     Ok(EdgeSignalWithStartWorkflowExecutionRequest {
         namespace: req.namespace,
         workflow_id: req.workflow_id,
@@ -6957,10 +6977,8 @@ pub(crate) fn signal_with_start_history_request(
         search_attributes: Default::default(),
         search_attribute_admission: search_attributes,
         identity: non_empty(req.identity),
-        workflow_execution_timeout: workflow_timeout_to_time(
-            req.workflow_execution_timeout.as_ref(),
-        ),
-        workflow_run_timeout: workflow_timeout_to_time(req.workflow_run_timeout.as_ref()),
+        workflow_execution_timeout,
+        workflow_run_timeout,
         workflow_task_timeout: workflow_task_timeout_to_time(req.workflow_task_timeout.as_ref()),
         retry_policy,
         conflict_policy,
@@ -7915,6 +7933,10 @@ fn proto_command_to_workflow_command_with_identities(
                 .map_err(|error| error.to_string())
                 .transpose();
             admission.search_attributes = attrs.search_attributes;
+            let (workflow_execution_timeout, workflow_run_timeout) = start_timeouts(
+                attrs.workflow_execution_timeout.as_ref(),
+                attrs.workflow_run_timeout.as_ref(),
+            );
             Ok(WorkflowCommand::StartChildWorkflow {
                 inherit_build_id: attrs.inherit_build_id,
                 versioning_override,
@@ -7937,10 +7959,8 @@ fn proto_command_to_workflow_command_with_identities(
                 header: attrs.header.as_ref().map(headers_to_domain),
                 memo: attrs.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
                 search_attributes: Default::default(),
-                workflow_execution_timeout: workflow_timeout_to_time(
-                    attrs.workflow_execution_timeout.as_ref(),
-                ),
-                workflow_run_timeout: workflow_timeout_to_time(attrs.workflow_run_timeout.as_ref()),
+                workflow_execution_timeout,
+                workflow_run_timeout,
                 workflow_task_timeout: workflow_task_timeout_to_time(
                     attrs.workflow_task_timeout.as_ref(),
                 )

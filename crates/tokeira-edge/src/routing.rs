@@ -22,6 +22,10 @@ use crate::{
     routing_cache::RoutingCache,
 };
 
+// The matching client routes this partition by namespace alone
+// (client/matching/client_gen.go:139,256,450,470 @ v1.32.0).
+const REGISTRY_QUEUE: &str = "not-applicable";
+
 /// Transport-level routing decision made at the edge.
 ///
 /// This is intentionally *not* a correctness decision. If a request is remote,
@@ -46,6 +50,14 @@ pub trait EdgeRouter: Send + Sync + 'static {
         namespace_id: NamespaceId,
         workflow_id: &str,
     ) -> EdgeResult<RouteTarget>;
+
+    /// Resolve the same namespace partition for every worker read and write.
+    /// A worker's own queue cannot select it because a list can span queues
+    /// (client/matching/client_gen.go:139,256,450,470 @ v1.32.0).
+    async fn route_worker_registry(&self, namespace_id: NamespaceId) -> EdgeResult<RouteTarget> {
+        self.route_task_queue(namespace_id, REGISTRY_QUEUE, TaskKind::Workflow)
+            .await
+    }
 
     /// Choose a queue owner using the same resolved ID as its durable queue key.
     async fn route_task_queue(
@@ -133,6 +145,28 @@ impl EdgeRouter for CacheBackedRouter {
             return Ok(RouteTarget::Local);
         };
         Ok(self.target_for(route.node_id, route.endpoint))
+    }
+
+    async fn route_worker_registry(&self, namespace_id: NamespaceId) -> EdgeResult<RouteTarget> {
+        // A queue poll can fall back to a local broker during placement gaps.
+        // Doing that for the registry would acknowledge writes to an isolated map.
+        let snapshot = self.cache.snapshot();
+        let partition = tokeira_types::workflow_queue_partition(
+            namespace_id,
+            REGISTRY_QUEUE,
+            snapshot.placement_config.partition_count,
+        );
+        let bundle =
+            tokeira_types::bundle_for_partition(partition, snapshot.placement_config.bundle_count);
+        let unavailable =
+            || EdgeError::ServiceUnavailable("worker registry owner unavailable".into());
+        let owner = snapshot
+            .lookup_bundle_owner(bundle)
+            .ok_or_else(unavailable)?;
+        let endpoint = snapshot
+            .lookup_node_endpoint(owner.node_id)
+            .ok_or_else(unavailable)?;
+        Ok(self.target_for(owner.node_id, endpoint.clone()))
     }
 
     async fn route_task_queue(

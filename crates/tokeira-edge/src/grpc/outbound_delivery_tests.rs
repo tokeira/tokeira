@@ -277,50 +277,13 @@ fn system_nexus_rejects_bad_known_references_distinctly() {
 #[cfg(feature = "test-support")]
 pub(crate) mod channel {
     use super::*;
-    use std::{
-        io,
-        pin::Pin,
-        task::{Context, Poll, ready},
-    };
+    use crate::grpc::peer_transport::test_io::ClientIo;
+    use std::io;
     use tokeira_types::{
         BundleOwner, IncarnationId, NodeEndpoint, PlacementConfig, RoutingSnapshot,
     };
-    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
     use tokio_stream::wrappers::UnboundedReceiverStream;
     use tonic::transport::Server;
-
-    struct ClientIo(DuplexStream);
-
-    impl hyper::rt::Read for ClientIo {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            mut buf: hyper::rt::ReadBufCursor<'_>,
-        ) -> Poll<io::Result<()>> {
-            let mut bytes = [0; MAX_REFERENCE_BYTES];
-            let len = bytes.len().min(buf.remaining());
-            let mut read = ReadBuf::new(&mut bytes[..len]);
-            ready!(Pin::new(&mut self.0).poll_read(cx, &mut read))?;
-            buf.put_slice(read.filled());
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    impl hyper::rt::Write for ClientIo {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.0).poll_write(cx, buf)
-        }
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.0).poll_flush(cx)
-        }
-        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.0).poll_shutdown(cx)
-        }
-    }
 
     #[derive(Clone, Copy, Debug)]
     pub(crate) enum Refusal {

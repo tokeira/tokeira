@@ -190,13 +190,48 @@ scanner has no run deadline to enforce
 (`service/history/api/command_attr_validator.go:435-445` and
 `service/history/api/create_workflow_util.go:28-29,362-395 @ v1.32.0`).
 
-**An unlimited run.** When all run and execution limits are unset, Tokeira
-keeps the run timeout absent on both events. Temporal writes a zero duration
-(`service/history/api/command_attr_validator.go:443 @ v1.32.0`). Both mean
-no run deadline. Tokeira's scanner treats a stored zero as immediately due
+**Timeout presence in history.** An unlimited run has no stored deadline.
+For example, a fresh start without either limit omits both fields, while an
+unlimited continue-as-new close and its successor show `"workflowRunTimeout":"0s"`.
+Only the history serializer supplies the zero. A stored zero makes the
+scanner consider the run immediately due
 (`crates/tokeira-runtime/src/timeout.rs`, `evaluate_workflow_timeout`).
-Using `None` keeps that distinction and lets replay and the history serializer
-use the recorded value without guessing which commands produced it.
+
+| Event with no execution or run limit | Execution timeout | Run timeout |
+|---|---|---|
+| Fresh start and its retry or cron start | Absent | Absent |
+| Continue-as-new close | No such field | Zero |
+| Continue-as-new successor start | Absent | Zero |
+| Child initiation and child start | Absent | Zero |
+
+The execution timeout bounds each run. For example, a 90-second run with
+a 30-second execution limit records a 30-second run timeout. Admission
+uses the smaller positive duration for fresh starts, signal-with-start,
+scheduled starts and child commands. Continue-as-new first inherits an omitted run limit,
+then applies the same bound. An execution limit alone supplies the run
+limit. Both commands always create a duration. Child and continue-as-new
+starts copy the validated command. The serializer uses the parent and
+the start initiator to distinguish these cases
+(`service/history/api/create_workflow_util.go:328-354,363-395`,
+`service/history/api/signalwithstartworkflow/api.go:65`,
+`service/history/api/command_attr_validator.go:435-445,551-553`,
+`service/history/transfer_queue_active_task_executor.go:1704-1706` and
+`service/history/historybuilder/event_factory.go:55-57,489-490,862-864 @ v1.32.0`).
+The task timeout is present on all these events. An ordinary first task
+uses the resolved default, ten seconds without other limits
+(`common/primitives/constants.go:16`, `common/dynamicconfig/constants.go:2733-2736`,
+`service/history/workflow/workflow_task_state_machine.go:353-369,1476-1482` and
+`service/history/historybuilder/event_factory.go:116 @ v1.32.0`).
+
+**Scheduled starts.** Both the edge and the schedule engine resolve the
+limits when the action fires. For example, an action with a 30-second
+execution limit and a 90-second run limit still shows 90 seconds on
+`DescribeSchedule`, while each run records 30 seconds. Zero execution
+and run limits on an action create no workflow deadline. The action
+retains the supplied durations so it can be described unchanged
+(`service/worker/scheduler/workflow.go:1152-1162,1513-1521`,
+`service/worker/scheduler/activities.go:67-74` and
+`service/history/api/create_workflow_util.go:333-344,363-374 @ v1.32.0`).
 
 The kernel records the validated values on the close. The runtime copies
 them to the successor start, which supplies the run deadline and the default

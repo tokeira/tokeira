@@ -341,3 +341,16 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
   - [x] 4.2 Append the batch and stats tiers to `docs/readiness/functional-test-order.md`
     - _Requirements: 15.5_
     - DONE. Row 11.71 covers task queue statistics and rows 13.61 and 13.62 cover all six workflow batch suites. None enables standalone activity batches.
+
+- [x] 5. Route worker inventory by namespace
+  - [x] 5.1 Send direct, shutdown and Nexus heartbeats and all three reads to one queue owner.
+    - DONE. The edge uses the existing placement snapshot and peer channels.
+      Shutdown joins its three operations. Nexus polls send a bounded
+      background `RecordWorkerHeartbeat` so an older owner cannot poll.
+    - _Requirements: 6.6–6.13_
+  - [x] 5.2 Exercise two nodes with independent stores.
+    - DONE. In-memory gRPC tests cover reads in both directions, removal,
+      expiry, a change of owner, missing placement, a silent peer, scoped
+      polling, admission, rejection metrics and background capacity.
+      A peer that ignores the marker leaves a queued task for a worker.
+    - _Requirements: 6.6–6.13_

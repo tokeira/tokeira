@@ -848,7 +848,19 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                     .unwrap_or_default(),
                 attempt: *attempt as i32,
                 workflow_execution_timeout: to_opt_proto_duration(*workflow_execution_timeout),
-                workflow_run_timeout: to_opt_proto_duration(*workflow_run_timeout),
+                // Fresh starts retain an omitted run limit unless bounded by execution.
+                // Retry and cron copy their start. Child and continue-as-new commands
+                // materialize zero even without a limit. Keep that zero off the timer path
+                // (service/history/api/create_workflow_util.go:328-338,363-373,
+                // service/history/workflow/retry.go:180-189,251-253,
+                // service/history/transfer_queue_active_task_executor.go:1704-1706 and
+                // service/history/workflow/mutable_state_impl.go:2653,2744-2746 @ v1.32.0).
+                workflow_run_timeout: to_opt_proto_duration(
+                    workflow_run_timeout.or(*workflow_execution_timeout).or_else(|| {
+                        (parent_workflow_id.is_some() || matches!(initiator, Some(ContinueAsNewInitiator::Workflow)))
+                            .then_some(time::Duration::ZERO)
+                    }),
+                ),
                 workflow_task_timeout: Some(to_proto_duration(*workflow_task_timeout)),
                 identity: identity.clone(),
                 header: header.as_ref().map(headers_from_domain),
@@ -997,7 +1009,10 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 input: Some(payloads_from_domain(input)),
                 memo: tokeira_proto::conversions::common::filtered_memo_from_domain(memo),
                 search_attributes: tokeira_proto::conversions::common::filtered_search_attributes_from_domain(search_attributes),
-                workflow_run_timeout: to_opt_proto_duration(*workflow_run_timeout),
+                // The validated command always supplies a duration, including zero
+                // (service/history/api/command_attr_validator.go:435-445 and
+                // service/history/historybuilder/event_factory.go:489-490 @ v1.32.0).
+                workflow_run_timeout: Some(to_proto_duration(workflow_run_timeout.unwrap_or_default())),
                 workflow_task_timeout: Some(to_proto_duration(*workflow_task_timeout)),
                 initiator: continue_as_new_initiator_i32(initiator),
                 failure: failure.as_ref().map(payload_to_failure),
@@ -1453,7 +1468,13 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 memo: tokeira_proto::conversions::common::filtered_memo_from_domain(memo),
                 search_attributes: tokeira_proto::conversions::common::filtered_search_attributes_from_domain(search_attributes),
                 workflow_execution_timeout: to_opt_proto_duration(*workflow_execution_timeout),
-                workflow_run_timeout: to_opt_proto_duration(*workflow_run_timeout),
+                // A child inherits the execution bound when its run limit is omitted.
+                // Validation also materializes zero when both are absent
+                // (service/history/api/command_attr_validator.go:551-553 and
+                // service/history/historybuilder/event_factory.go:862-864 @ v1.32.0).
+                workflow_run_timeout: Some(to_proto_duration(
+                    workflow_run_timeout.or(*workflow_execution_timeout).unwrap_or_default(),
+                )),
                 workflow_task_timeout: Some(to_proto_duration(*workflow_task_timeout)),
                 retry_policy: retry_policy.as_ref().map(retry_policy_to_proto),
                 cron_schedule: cron_schedule.clone().unwrap_or_default(),
@@ -4793,6 +4814,39 @@ mod tests {
         }
     }
 
+    fn continued_event(failure: Option<Payload>, last_result: Option<Payloads>) -> HistoryEvent {
+        HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
+            event_id: 1,
+            happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
+            kind: HistoryEventKind::WorkflowExecutionContinuedAsNew {
+                inherit_build_id: false,
+                workflow_task_completed_event_id: 4,
+                new_run_id: RunId(Uuid::from_u128(42)),
+                workflow_type: WorkflowType("W".to_string()),
+                task_queue: TaskQueueName("q".to_string()),
+                input: Payloads::default(),
+                memo: Memo::default(),
+                search_attributes: SearchAttributes::default(),
+                workflow_execution_timeout: None,
+                workflow_run_timeout: None,
+                workflow_task_timeout: time::Duration::seconds(10),
+                retry_policy: None,
+                initiator: ContinueAsNewInitiator::Workflow,
+                failure,
+                last_completion_result: last_result,
+                backoff_start_interval: None,
+                cron_schedule: None,
+                header: None,
+                initial_versioning_behavior: ContinueAsNewVersioningBehavior::Unspecified,
+                successor_versioning_info: None,
+            },
+        }
+    }
+
+    mod workflow_timeouts;
+
     // ── 7.3: WorkflowExecutionContinuedAsNew enriched fields serialization (Property 6) ──
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
@@ -4802,35 +4856,7 @@ mod tests {
             failure in arb_opt_failure_payload(),
             last_result in arb_opt_payloads(),
         ) {
-            let event = HistoryEvent {
-                event_group_markers: Vec::new(),
-                user_metadata: None,
-                event_id: 1,
-                happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
-                kind: HistoryEventKind::WorkflowExecutionContinuedAsNew {
-                    inherit_build_id: false,
-                    workflow_task_completed_event_id: 4,
-                    new_run_id: RunId(Uuid::from_u128(42)),
-                    workflow_type: WorkflowType("W".to_string()),
-                    task_queue: TaskQueueName("q".to_string()),
-                    input: Payloads::default(),
-                    memo: Memo::default(),
-                    search_attributes: SearchAttributes::default(),
-                    workflow_execution_timeout: None,
-                    workflow_run_timeout: None,
-                    workflow_task_timeout: time::Duration::seconds(10),
-                    retry_policy: None,
-                    initiator: ContinueAsNewInitiator::Workflow,
-                    failure: failure.clone(),
-                    last_completion_result: last_result.clone(),
-                    backoff_start_interval: None,
-                    cron_schedule: None,
-                    header: None,
-                    initial_versioning_behavior:
-                        ContinueAsNewVersioningBehavior::Unspecified,
-                    successor_versioning_info: None,
-                },
-            };
+            let event = continued_event(failure.clone(), last_result.clone());
             let proto = history_event_to_proto(&event);
             match proto.attributes.unwrap() {
                 Attributes::WorkflowExecutionContinuedAsNewEventAttributes(attrs) => {

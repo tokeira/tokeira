@@ -1,0 +1,5 @@
+kind: fixed
+body: Worker heartbeat metrics count store errors only when the registry fails to save an observation.
+time: 2026-12-20T17:12:56+00:00
+custom:
+    Slice: 4024d950-1c04-41a9-84f4-8f41fff67d8c

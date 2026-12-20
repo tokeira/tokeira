@@ -101,6 +101,83 @@ fn start_and_signal_with_start_validate_and_record_each_duration() {
 }
 
 #[test]
+fn fresh_run_is_bounded_by_execution_at_admission() {
+    for (run, expected) in [(90, 30), (10, 10), (0, 30)] {
+        let mut request = start();
+        request.workflow_execution_timeout = Some(wire(30, 0));
+        request.workflow_run_timeout = Some(wire(run, 0));
+        let signal = workflowservice::SignalWithStartWorkflowExecutionRequest {
+            namespace: request.namespace.clone(),
+            workflow_id: request.workflow_id.clone(),
+            workflow_type: request.workflow_type.clone(),
+            task_queue: request.task_queue.clone(),
+            workflow_execution_timeout: request.workflow_execution_timeout,
+            workflow_run_timeout: request.workflow_run_timeout,
+            signal_name: "signal".into(),
+            ..Default::default()
+        };
+        let expected = Some(time::Duration::seconds(expected));
+        assert_eq!(
+            start_request_to_edge(request).unwrap().workflow_run_timeout,
+            expected
+        );
+        assert_eq!(
+            signal_with_start_request_to_edge(signal)
+                .unwrap()
+                .workflow_run_timeout,
+            expected
+        );
+    }
+}
+
+#[test]
+fn child_run_is_bounded_by_execution_at_admission() {
+    for (run, expected) in [(90, 30), (10, 10), (0, 30)] {
+        let attrs = command::StartChildWorkflowExecutionCommandAttributes {
+            namespace: "default".into(),
+            workflow_id: "child".into(),
+            workflow_type: Some(proto_common::WorkflowType { name: "wf".into() }),
+            workflow_execution_timeout: Some(wire(30, 0)),
+            workflow_run_timeout: Some(wire(run, 0)),
+            ..Default::default()
+        };
+        let command = proto_command_to_workflow_command(
+            command::Command {
+                attributes: Some(Attributes::StartChildWorkflowExecutionCommandAttributes(
+                    attrs,
+                )),
+                ..Default::default()
+            },
+            "default",
+        )
+        .unwrap();
+        let (state, request) = completion(command);
+        let transition = BasicKernel
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap();
+        let child = transition
+            .history_events
+            .iter()
+            .find_map(|event| {
+                match crate::translate::history_serializer::history_event_to_proto(event)
+                    .attributes?
+                {
+                    HistoryAttributes::StartChildWorkflowExecutionInitiatedEventAttributes(
+                        child,
+                    ) => Some(child),
+                    _ => None,
+                }
+            })
+            .unwrap();
+        assert_eq!(child.workflow_execution_timeout, Some(wire(30, 0)));
+        assert_eq!(child.workflow_run_timeout, Some(wire(expected, 0)));
+    }
+}
+
+#[test]
 fn capped_start_durations_are_recorded_in_history() {
     let mut request = start();
     request.workflow_execution_timeout = Some(wire(i64::MAX, i32::MAX));

@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow history shows a zero run timeout for unlimited continue-as-new and child workflows while preserving omitted timeouts on fresh starts.
+time: 2026-12-20T16:33:13+00:00
+custom:
+    Slice: ed62c7d0-beb1-4142-80d2-7f1a2bc82746

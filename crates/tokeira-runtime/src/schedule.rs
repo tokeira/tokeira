@@ -1748,6 +1748,11 @@ where
     );
     let run_id = RunId(runtime.identities().next_uuid());
     let run_key = RunKey::derive(namespace_id, &workflow_id, run_id);
+    let (workflow_execution_timeout, workflow_run_timeout) =
+        crate::timeout::resolve_workflow_start_timeouts(
+            entry.action.start_workflow.workflow_execution_timeout,
+            entry.action.start_workflow.workflow_run_timeout,
+        );
     let request = StartRequest {
         advice_policy: crate::runtime::continue_as_new_advice_policy(),
         run_key,
@@ -1764,8 +1769,8 @@ where
             schedule_id,
             nominal_time,
         ),
-        workflow_execution_timeout: entry.action.start_workflow.workflow_execution_timeout,
-        workflow_run_timeout: entry.action.start_workflow.workflow_run_timeout,
+        workflow_execution_timeout,
+        workflow_run_timeout,
         workflow_task_timeout: entry
             .action
             .start_workflow

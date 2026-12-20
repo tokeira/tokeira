@@ -1,0 +1,5 @@
+kind: fixed
+body: Direct starts, signal-with-start, scheduled starts and child workflows cap the run timeout at the execution timeout.
+time: 2026-12-20T17:09:26+00:00
+custom:
+    Slice: 8cd1ba79-b790-42ad-83e6-289d54968ee8

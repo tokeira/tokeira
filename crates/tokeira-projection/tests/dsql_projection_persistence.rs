@@ -540,9 +540,10 @@ async fn memo_merge_persists_across_visibility_updates() -> Result<()> {
     Ok(())
 }
 
-// Feature: projection-passes, criterion 2.4: the storage load seeds a workflow's
-// used-versions list from any one of the attribute's index rows, so each apply must leave
-// every row of the list carrying the whole list of the image it applied.
+// Storage seeds the run from the whole list at the applied version. Each distinct
+// version's cell must join to that list, including duplicates in their original order.
+// A present empty list needs one cell with a NULL keyword so presence matches
+// without making the empty string searchable.
 #[tokio::test]
 async fn used_versions_index_rows_each_carry_the_applied_list() -> Result<()> {
     let Some(context) = TestContext::connect().await? else {
@@ -555,17 +556,16 @@ async fn used_versions_index_rows_each_carry_the_applied_list() -> Result<()> {
     base.namespace_id = NamespaceId(Uuid::new_v4());
     seed_predefined_search_attributes(&store, base.namespace_id).await?;
 
-    let lists: [&[&str]; 3] = [&["a", "b", "a"], &["c"], &[]];
-    for (seq, versions) in (1..).zip(lists) {
-        let list: Vec<String> = versions
-            .iter()
-            .map(|version| (*version).to_owned())
-            .collect();
+    let cases = [
+        (vec!["a", "b", "a"], vec![Some("a"), Some("b")]),
+        (vec!["c"], vec![Some("c")]),
+        (vec![], vec![None]),
+    ];
+    for (seq, (versions, expected)) in (1..).zip(cases) {
+        let list = SearchAttrValue::KeywordList(versions.into_iter().map(str::to_owned).collect());
         let mut image = base.clone();
-        image.search_attributes = SearchAttributes(BTreeMap::from([(
-            USED_VERSIONS.to_owned(),
-            SearchAttrValue::KeywordList(list.clone()),
-        )]));
+        image.search_attributes =
+            SearchAttributes(BTreeMap::from([(USED_VERSIONS.to_owned(), list.clone())]));
         let outcome = store
             .apply(
                 &ProjectionRecord {
@@ -583,23 +583,27 @@ async fn used_versions_index_rows_each_carry_the_applied_list() -> Result<()> {
         let rows = context
             .read_used_versions_rows(base.namespace_id, run_key)
             .await?;
-        let mut keywords: Vec<&str> = rows.iter().map(|(keyword, _)| keyword.as_str()).collect();
+        let mut keywords: Vec<_> = rows.iter().map(|(keyword, _)| keyword.as_deref()).collect();
         keywords.sort_unstable();
-        let mut expected = versions.to_vec();
-        expected.sort_unstable();
-        expected.dedup();
-        assert_eq!(
-            keywords, expected,
-            "one row per distinct version at seq {seq}"
-        );
+        assert_eq!(keywords, expected, "used-versions cells at seq {seq}");
         for (keyword, value) in &rows {
             assert_eq!(
-                value,
-                &SearchAttrValue::KeywordList(list.clone()),
-                "row {keyword} at seq {seq} carries the whole applied list"
+                value, &list,
+                "row {keyword:?} at seq {seq} carries the whole applied list"
             );
         }
     }
+
+    let visibility =
+        ComponentVisibility::new(Arc::new(store), base.namespace_id, base.archetype_id);
+    let page = visibility.list(Default::default()).await?;
+    assert_eq!(page.executions.len(), 1);
+    let run = &page.executions[0];
+    assert_eq!(run.run_id, base.run_id);
+    assert_eq!(
+        run.search_attributes.0.get(USED_VERSIONS),
+        Some(&SearchAttrValue::KeywordList(vec![]))
+    );
 
     context.forget_namespace(base.namespace_id).await?;
     Ok(())
@@ -709,7 +713,7 @@ impl TestContext {
         &self,
         namespace_id: NamespaceId,
         run_key: RunKey,
-    ) -> Result<Vec<(String, SearchAttrValue)>> {
+    ) -> Result<Vec<(Option<String>, SearchAttrValue)>> {
         let rows = sqlx::query(
             "SELECT c.keyword_value, value.value_data FROM execution_visibility_current v \
              JOIN sa_registry r ON r.namespace_id = v.namespace_id AND r.attr_name = $3 \
@@ -731,10 +735,7 @@ impl TestContext {
             .map(|row| {
                 let keyword: Option<String> = row.try_get("keyword_value")?;
                 let data: Vec<u8> = row.try_get("value_data")?;
-                Ok((
-                    keyword.unwrap_or_default(),
-                    codec::decode::<SearchAttrValue>(&data)?,
-                ))
+                Ok((keyword, codec::decode::<SearchAttrValue>(&data)?))
             })
             .collect()
     }

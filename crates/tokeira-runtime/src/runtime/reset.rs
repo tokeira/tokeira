@@ -93,29 +93,10 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             current_key.map(|key| key.0),
             request_digest.0
         );
-        if let Some(previous) = self.repo.find_run_preparation(&request_key).await? {
+        let previous = self.repo.find_run_preparation(&request_key).await?;
+        if let Some(previous) = &previous {
             request.new_run_id = previous.run_id;
             request.now = previous.started_at;
-            // Interrupted pages may no longer be reconstructible from a base
-            // that advanced. Retire the exact generation before rebuilding;
-            // an old uploader/purger can never touch this new generation.
-            if !self
-                .repo
-                .abandon_prepared_run(previous.clone(), attempt.fence.clone())
-                .await?
-            {
-                if let LoadedRun::Existing(published) =
-                    self.repo.load_run(previous.target_run).await?
-                    && published
-                        .outbound
-                        .as_ref()
-                        .and_then(|metadata| metadata.reset_request_id.as_ref())
-                        == Some(&request.request.request_id)
-                {
-                    return Ok(reset_result(&published));
-                }
-                return Err(crate::ResetPublicationConflict.into());
-            }
         }
         let fork = request.fork_event_id;
         // Excluding every type stops the history walk at the base. Read only
@@ -296,6 +277,28 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             .cloned()
             .map(tokeira_kernel::TimerOp::Upsert)
             .collect();
+        if let Some(previous) = previous {
+            // A refused reapply must leave even an interrupted preparation
+            // untouched. Only after validating the whole fork may we retire
+            // its exact generation and stage a replacement.
+            if !self
+                .repo
+                .abandon_prepared_run(previous.clone(), attempt.fence.clone())
+                .await?
+            {
+                if let LoadedRun::Existing(published) =
+                    self.repo.load_run(previous.target_run).await?
+                    && published
+                        .outbound
+                        .as_ref()
+                        .and_then(|metadata| metadata.reset_request_id.as_ref())
+                        == Some(&request.request.request_id)
+                {
+                    return Ok(reset_result(&published));
+                }
+                return Err(crate::ResetPublicationConflict.into());
+            }
+        }
         let preparation = RunPreparation {
             request_key,
             expected_current: current_key,

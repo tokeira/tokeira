@@ -2,10 +2,7 @@
 //! committed operation or immutable intent, then guarded in its effect transaction.
 //! No receiver writes source outcomes, chooses child seeds, or forwards recursively.
 
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, RwLock},
-};
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Result, ensure};
 use time::OffsetDateTime;
@@ -83,18 +80,13 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     /// attributes. The caller must leave the same attempt available for retry.
     pub(super) async fn delivery_event(&self, run: RunKey, id: i64) -> Result<HistoryEvent> {
         ensure!(id > 0, RecoveryError::Obsolete);
-        self.repo
-            .read_history(run, id - 1, 1)
-            .await?
-            .into_iter()
-            .find(|event| event.event_id == id)
-            .ok_or_else(|| {
-                RecoveryError::InvalidIdentity {
-                    run,
-                    detail: "outbound recipe history missing",
-                }
-                .into()
-            })
+        self.repo.read_history_event(run, id).await?.ok_or_else(|| {
+            RecoveryError::InvalidIdentity {
+                run,
+                detail: "outbound recipe history missing",
+            }
+            .into()
+        })
     }
 
     async fn hydrate_delivery(
@@ -217,21 +209,8 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                             RecoveryError::Obsolete
                         );
                         let child = self.delivery_state(target).await?;
-                        let started = release
-                            .parent_started_event_id
-                            .ok_or(RecoveryError::Obsolete)?;
-                        let confirmation = self.delivery_event(source.run_key, started).await?;
                         ensure!(
-                            matches!(&confirmation.kind,
-                            HistoryEventKind::ChildWorkflowExecutionStarted { child_workflow_id, child_run_id, initiated_event_id, .. }
-                            if child_workflow_id == &release.workflow_id && *child_run_id == release.child_run_id && *initiated_event_id == initiation),
-                            RecoveryError::Obsolete
-                        );
-                        ensure!(
-                            child.parent_run_key == Some(source.run_key)
-                                || self
-                                    .reset_child_relationship(&source, &child, initiation)
-                                    .await?,
+                            self.child_release_matches(&source, &child, release).await?,
                             RecoveryError::Obsolete
                         );
                         let parent_run_key = child.parent_run_key.ok_or(RecoveryError::Obsolete)?;
@@ -323,8 +302,12 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         );
                         let child = self.delivery_state(target).await?;
                         ensure!(
-                            child.parent_run_key == Some(source.run_key)
-                                && child.parent_initiated_event_id == *initiating_event
+                            !source.is_open()
+                                && child.namespace_id == *namespace_id
+                                && child.workflow_id == *workflow_id
+                                && self
+                                    .child_belongs_to(&source, &child, *initiating_event)
+                                    .await?
                                 && first_child_run.is_some()
                                 && Some(child.first_execution_run_id.unwrap_or(child.run_id))
                                     == *first_child_run,
@@ -375,43 +358,11 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         },
                         DeliveryPhase::ChildResult,
                     ) => {
-                        ensure!(
-                            !source.is_open()
-                                && source.parent_run_key == Some(*parent_run)
-                                && source.parent_initiated_event_id
-                                    == identity.parent_initiated_event
-                                && source.first_execution_run_id.unwrap_or(source.run_id)
-                                    == identity.child_first_run
-                                && source.run_id == identity.child_final_run,
-                            RecoveryError::Obsolete
-                        );
-                        let mut next = *parent_run;
-                        let mut visited = BTreeSet::new();
-                        let parent = loop {
-                            ensure!(
-                                visited.insert(next) && visited.len() <= 100,
-                                RecoveryError::Obsolete
-                            );
-                            let parent = self.delivery_state(next).await?;
-                            if parent.is_open() {
-                                break parent;
-                            }
-                            let reset = parent.reset_run_id.ok_or(RecoveryError::Obsolete)?;
-                            next = RunKey::derive(parent.namespace_id, &parent.workflow_id, reset);
-                        };
-                        ensure!(parent.run_key == target, RecoveryError::Obsolete);
-                        let pending = parent
-                            .children
-                            .get(&identity.parent_initiated_event)
+                        let parent = self
+                            .result_parent(&source, *parent_run, *identity)
+                            .await?
+                            .filter(|parent| parent.run_key == target)
                             .ok_or(RecoveryError::Obsolete)?;
-                        ensure!(
-                            pending.namespace_id == source.namespace_id
-                                && pending.child_workflow_id == source.workflow_id
-                                && pending
-                                    .child_run_id
-                                    .is_none_or(|first| first == identity.child_first_run),
-                            RecoveryError::Obsolete
-                        );
                         let event = self.delivery_event(source.run_key, *terminal_event).await?;
                         (
                             child_result_command(&source, *identity, &event, now)?,

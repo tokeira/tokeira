@@ -40,6 +40,8 @@ pub(super) struct Repository {
     pub(super) lose_child_seed_reply: AtomicBool,
     pub(super) lose_retirement: AtomicU8,
     pub(super) lose_expansion: AtomicU8,
+    pub(super) missed_probe: Mutex<Option<RunKey>>,
+    pub(super) hold_discovery: AtomicBool,
     pub(super) hold_child_releases: AtomicBool,
     pub(super) reconcile_calls: AtomicUsize,
     pub(super) source_transition_before_outcome: Mutex<Option<Transition>>,
@@ -139,6 +141,9 @@ impl RunRepository for Repository {
     ) -> anyhow::Result<
         tokeira_storage::OutboundPage<tokeira_kernel::OperationKey, tokeira_storage::OperationRow>,
     > {
+        if self.hold_discovery.load(Ordering::SeqCst) {
+            bail!("discovery held by test");
+        }
         self.inner
             .read_operation_page(home, kind, bound, after, limit)
             .await
@@ -155,6 +160,9 @@ impl RunRepository for Repository {
             tokeira_storage::IntentDescriptor,
         >,
     > {
+        if self.hold_discovery.load(Ordering::SeqCst) {
+            bail!("discovery held by test");
+        }
         self.inner.read_intent_page(home, bound, after, limit).await
     }
     async fn load_intent(
@@ -204,6 +212,15 @@ impl RunRepository for Repository {
         &self,
         run: tokeira_types::RunKey,
     ) -> anyhow::Result<tokeira_kernel::LoadedRun> {
+        if self
+            .missed_probe
+            .lock()
+            .unwrap()
+            .take_if(|key| *key == run)
+            .is_some()
+        {
+            return Ok(LoadedRun::Absent);
+        }
         self.inner.load_outbound_source(run).await
     }
 
@@ -450,11 +467,20 @@ impl RunRepository for Repository {
             .await
     }
 
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<tokeira_types::TransitionSeq>> {
+        self.inner.history_event_sequence(run_key, event_id).await
+    }
+
     async fn read_history_event(
         &self,
         run_key: RunKey,
         event_id: i64,
     ) -> Result<Option<HistoryEvent>> {
+        self.single_event_reads.fetch_add(1, Ordering::SeqCst);
         self.inner.read_history_event(run_key, event_id).await
     }
 

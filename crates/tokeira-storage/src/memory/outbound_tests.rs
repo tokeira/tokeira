@@ -588,3 +588,55 @@ proptest! {
         })?;
     }
 }
+
+#[tokio::test]
+async fn history_event_sequence_survives_empty_transitions_and_restore() {
+    let repo = InMemoryStore::default();
+    let key = RunKey::new();
+    let mut start = fresh_transition(key);
+    let events = crate::memory::projection_accumulator_tests::reset_history(&start.next_state);
+    start.history_events.extend(events[..5].iter().cloned());
+    start.event_principals.resize(5, None);
+    start.next_state.last_event_id = 5;
+    let first = applied(
+        repo.commit_transition(key, start, WriteFence::Unfenced)
+            .await
+            .unwrap(),
+    );
+    let middle = applied(
+        repo.commit_transition(key, following(&first), WriteFence::Unfenced)
+            .await
+            .unwrap(),
+    );
+    let mut last = following(&middle);
+    last.history_events.extend(events[5..].iter().cloned());
+    last.event_principals.resize(events.len() - 5, None);
+    last.next_state.last_event_id = events.last().unwrap().event_id;
+    let last = applied(
+        repo.commit_transition(key, last, WriteFence::Unfenced)
+            .await
+            .unwrap(),
+    );
+    let restored = InMemoryStore::from_snapshot(&repo.snapshot().await.unwrap()).unwrap();
+    for store in [&repo, &restored] {
+        assert_eq!(store.history_event_sequence(key, 0).await.unwrap(), None);
+        for id in 1..=last.last_event_id {
+            let seq = if id <= 5 {
+                first.transition_seq
+            } else {
+                last.transition_seq
+            };
+            assert_eq!(
+                store.history_event_sequence(key, id).await.unwrap(),
+                Some(seq)
+            );
+        }
+        assert_eq!(
+            store
+                .history_event_sequence(key, last.last_event_id + 1)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+}

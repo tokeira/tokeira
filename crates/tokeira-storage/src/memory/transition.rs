@@ -215,6 +215,16 @@ pub(super) fn write(
         .or_default()
         .extend(transition.event_principals.iter().cloned());
 
+    if let (Some(first), Some(last)) = (
+        transition.history_events.first(),
+        transition.history_events.last(),
+    ) {
+        store
+            .history_sequences
+            .entry(run_key)
+            .or_default()
+            .insert(first.event_id, (last.event_id, state.transition_seq));
+    }
     store
         .transition_audit
         .entry(run_key)

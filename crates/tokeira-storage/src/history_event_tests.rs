@@ -1,4 +1,4 @@
-//! Shared contracts for reading one history event (`activity-inputs-from-history`),
+//! Shared contracts for reading one history event or its writing transition,
 //! run against the in-memory store in the default suite and against an ephemeral
 //! Aurora DSQL cluster in the live suite.
 //!
@@ -6,14 +6,17 @@
 //! [`RunRepository::read_history_event`], one lookup that returns the batch holding
 //! the event. Each case reads every event of a history, and the ids around it, one
 //! at a time, so an event that opens a batch, one in its middle and one that closes
-//! it are all read.
+//! it are all read. Reset uses the transition sequence to distinguish an
+//! initiation in the copied prefix from one committed after the fork.
 
 use proptest::prelude::*;
-use tokeira_types::{RunId, RunKey};
+use tokeira_kernel::LoadedRun;
+use tokeira_types::{RunId, RunKey, TransitionSeq};
 
 use crate::{
     InMemoryStore, RunRepository,
     bulk_write_tests::{Backend, commit_base, materialize, signal, timer},
+    write_budget::{MAX_BYTES_PER_TRANSACTION, MAX_RESET_BATCH_BYTES},
 };
 
 /// Read each event of `run_key`'s history by its id, and the ids just outside it:
@@ -75,6 +78,60 @@ pub(crate) async fn read_from_a_reset_successors_copied_batches(backend: &impl B
     assert_each_event_reads(backend, successor).await;
 }
 
+async fn assert_sequences(backend: &impl Backend, run: RunKey, expected: &[TransitionSeq]) {
+    for (id, sequence) in std::iter::once(None)
+        .chain(expected.iter().copied().map(Some))
+        .chain(std::iter::once(None))
+        .enumerate()
+    {
+        assert_eq!(
+            backend
+                .repo()
+                .history_event_sequence(run, id as i64)
+                .await
+                .unwrap(),
+            sequence,
+            "event {id} of {run:?}"
+        );
+    }
+}
+
+/// An empty commit advances the base sequence without owning an event.
+/// Copying that history across several staging pages gives it one new owner.
+pub(crate) async fn history_event_sequence_across_reset(backend: &impl Backend) {
+    let size = MAX_RESET_BATCH_BYTES / 2;
+    let mut chunks = vec![Vec::new(), vec![signal(0, 16), signal(1, 16)], Vec::new()];
+    chunks.extend((0..=2 * MAX_BYTES_PER_TRANSACTION / size).map(|i| vec![signal(i + 2, size)]));
+    let mut expected = vec![TransitionSeq(1); 4];
+    let mut seq = TransitionSeq(1);
+    for chunk in &chunks {
+        seq = seq.next();
+        expected.extend(std::iter::repeat_n(seq, chunk.len()));
+    }
+    let (base, fork) = commit_base(backend, chunks).await;
+    expected.extend([seq.next(); 3]);
+    assert_sequences(backend, base.run_key, &expected).await;
+
+    let run_id = RunId::new();
+    materialize(backend, &base, fork, run_id, Some(base.run_key))
+        .await
+        .unwrap();
+    let key = RunKey::derive(base.namespace_id, &base.workflow_id, run_id);
+    let batches = backend.history_batches(key).await.unwrap();
+    assert!(batches.len() > 2);
+    assert!(batches.iter().map(|batch| batch.bytes).sum::<usize>() > 2 * MAX_BYTES_PER_TRANSACTION);
+    let LoadedRun::Existing(successor) = backend.repo().load_run(key).await.unwrap() else {
+        panic!("reset successor missing");
+    };
+    assert_eq!(successor.last_event_id, fork - 1);
+    assert_sequences(
+        backend,
+        key,
+        &vec![successor.transition_seq; (fork - 1) as usize],
+    )
+    .await;
+}
+
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -91,6 +148,14 @@ async fn memory_read_from_batches_of_any_size() {
 #[tokio::test]
 async fn memory_read_from_a_reset_successors_copied_batches() {
     Box::pin(read_from_a_reset_successors_copied_batches(
+        &InMemoryStore::default(),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn memory_history_event_sequence_across_reset() {
+    Box::pin(history_event_sequence_across_reset(
         &InMemoryStore::default(),
     ))
     .await;

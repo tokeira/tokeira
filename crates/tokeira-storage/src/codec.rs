@@ -685,8 +685,9 @@ pub struct StateExtensionError {
 /// The persisted blob kind of `workflow_hot.state_data`, as errors name it.
 const WORKFLOW_STATE_KIND: &str = "workflow_hot.state_data";
 
-/// Preserve the TKW4 or TKW5 layout unless repeated workflow IDs or a
-/// close projection require TKW6. Its mandatory option precedes the extension
+/// Every new close uses TKW6 because it keeps the Describe fields, even
+/// for an empty list. Repeated active workflow IDs also require TKW6.
+/// Otherwise preserve TKW4 or TKW5. The option precedes the extension
 /// so dropping an unknown extension section cannot lose Describe rows.
 pub fn encode_workflow_state(state: &WorkflowState) -> Result<Vec<u8>> {
     validate_outbound_state(state)?;

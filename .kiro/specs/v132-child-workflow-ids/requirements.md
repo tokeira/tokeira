@@ -146,6 +146,8 @@ pending start so that a reset can reconnect or retry each one.
 5. IF no related execution exists or the initiation is after the fork, THEN THE runtime SHALL use the ordinary start decision.
 6. WHEN a reset reconnects several initiations to one chain, THE runtime SHALL retain the actual child relationship for release and result delivery.
 7. IF a redirected result names an initiation that the reset run did not copy from the original parent, THEN THE runtime SHALL refuse the result without recording Started or an outcome, even when the event number and workflow ID match.
+8. IF reapply encounters a terminal answer for a matching pending initiation without Started or a start failure for a matching initiation with Started, THEN THE server SHALL return `Internal` with the [masked operation error](design.md#reapply) and leave the store unchanged.
+9. WHEN reapply encounters Started for an unknown initiation or one that already has Started, THE server SHALL skip it and continue checking the other answers.
 
 ### Requirement 6: Protect stored state across releases
 

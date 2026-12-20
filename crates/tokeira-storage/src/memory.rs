@@ -233,6 +233,10 @@ struct StoreState {
     request_dedupe: HashMap<(NamespaceId, String, String), RequestRecord>,
     /// Test/admin transition audit records.
     transition_audit: HashMap<RunKey, Vec<TransitionAuditRecord>>,
+    /// First event to (last event, sequence), derived from the audit. Empty
+    /// metadata transitions can occur between any two event batches, so the
+    /// complete audit cannot be binary searched directly by event number.
+    history_sequences: HashMap<RunKey, BTreeMap<i64, (i64, TransitionSeq)>>,
     /// Projection images awaiting projectors, in the DSQL log's key order.
     projection_log: BTreeMap<ProjectionLogKey, ProjectionRecord>,
     /// Disposable pointer to the latest projection image of each run.
@@ -414,6 +418,13 @@ impl StoreState {
                     false
                 })
                 .unwrap_or(records.len());
+            if let Some(index) = self.history_sequences.get_mut(&run_key) {
+                for record in &records[..cut] {
+                    if let Some(first) = record.history_events.first() {
+                        index.remove(&first.event_id);
+                    }
+                }
+            }
             records.drain(..cut);
         }
         if let Some(history) = self.history.get_mut(&run_key) {
@@ -839,7 +850,9 @@ impl InMemoryStore {
     /// extension frame is mandatory so losing the entire trailer cannot
     /// make a stopped Nexus delivery eligible for dispatch.
     /// Version 10 includes the close projection slot for each run and
-    /// protects repeated child IDs, including in retained sources.
+    /// protects repeated child IDs, including in retained sources. Every
+    /// new close keeps the Describe fields, even for an empty list, so
+    /// retaining any such run selects version 10.
     /// Test-only conflict injection and policy are omitted.
     pub async fn snapshot(&self) -> Result<Vec<u8>, SnapshotError> {
         let store = self.inner.lock().await;
@@ -1663,6 +1676,7 @@ where
             history_principals,
             request_dedupe,
             transition_audit,
+            history_sequences: _,
             projection_log,
             latest_projection_keys: _,
             #[cfg(test)]
@@ -1825,6 +1839,7 @@ where
                 .collect(),
             history_principals: self.history_principals.into_iter().collect(),
             request_dedupe: self.request_dedupe.into_iter().collect(),
+            history_sequences: HashMap::new(),
             transition_audit: self
                 .transition_audit
                 .into_iter()
@@ -1875,6 +1890,19 @@ where
         // rebuilding them at boot preserves snapshot bytes and makes them
         // impossible to become a second source of truth.
         state.rebuild_projection_indexes();
+        for (&key, records) in &state.transition_audit {
+            for record in records {
+                if let (Some(first), Some(last)) =
+                    (record.history_events.first(), record.history_events.last())
+                {
+                    state
+                        .history_sequences
+                        .entry(key)
+                        .or_default()
+                        .insert(first.event_id, (last.event_id, record.transition_seq));
+                }
+            }
+        }
         state
     }
 }
@@ -2342,6 +2370,21 @@ impl RunRepository for InMemoryStore {
         storage_metrics::record_read_history_duration(started.elapsed());
         storage_metrics::record_storage_operation("read_history", "success");
         result
+    }
+
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<TransitionSeq>> {
+        let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(run_key);
+        Ok(store
+            .history_sequences
+            .get(&run_key)
+            .and_then(|index| index.range(..=event_id).next_back())
+            .and_then(|(_, &(last, seq))| (event_id <= last).then_some(seq)))
     }
 
     #[tracing::instrument(name = "storage.read_history_event", skip(self), fields(run_key = %run_key.0, event_id))]
@@ -2926,6 +2969,17 @@ impl RunRepository for InMemoryStore {
                         .entry(successor_run_key)
                         .or_default()
                         .extend(copied_principals[batch.clone()].iter().cloned());
+                    let events = &copied_history[batch.clone()];
+                    if let (Some(first), Some(last)) = (events.first(), events.last()) {
+                        store
+                            .history_sequences
+                            .entry(successor_run_key)
+                            .or_default()
+                            .insert(
+                                first.event_id,
+                                (last.event_id, successor_state.transition_seq),
+                            );
+                    }
                     store
                         .transition_audit
                         .entry(successor_run_key)
@@ -3224,6 +3278,7 @@ impl RunRepository for InMemoryStore {
             store.purge_history_batches(run_key, page);
             if last {
                 store.transition_audit.remove(&run_key);
+                store.history_sequences.remove(&run_key);
                 store.history.remove(&run_key);
                 store.history_principals.remove(&run_key);
                 store.bulk_writes.remove(&run_key);

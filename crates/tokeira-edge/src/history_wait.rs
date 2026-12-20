@@ -489,6 +489,14 @@ where
             .await
     }
 
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<tokeira_types::TransitionSeq>> {
+        self.inner.history_event_sequence(run_key, event_id).await
+    }
+
     async fn read_history_event(
         &self,
         run_key: RunKey,

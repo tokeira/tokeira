@@ -128,6 +128,15 @@ pub(super) const READ_HISTORY_EVENT_BATCH_SQL: &str = "
     ORDER BY first_event_id DESC
     LIMIT 1";
 
+/// A reset only needs to identify the writing transition. Keep the seek and
+/// publication fence of [`READ_HISTORY_EVENT_BATCH_SQL`] without fetching payloads.
+pub(super) const READ_HISTORY_EVENT_SEQUENCE_SQL: &str = "
+    SELECT last_event_id, transition_seq
+    FROM history_batch
+    WHERE run_key = $1 AND NOT EXISTS (SELECT 1 FROM run_preparation WHERE target_run_key = $1 AND phase < 4) AND first_event_id <= $2
+    ORDER BY first_event_id DESC
+    LIMIT 1";
+
 /// Every history batch of a run, in order, each a [`StoredBatchRow`]. Its
 /// preparation check names the bound run key, as the bounded reads' must.
 pub(super) const READ_ALL_HISTORY_BATCHES_SQL: &str = "
@@ -545,6 +554,38 @@ impl DsqlRunRepository {
             .into_iter()
             .map(|attributed| attributed.event)
             .collect())
+    }
+
+    /// A seek beyond the end still finds the last batch. Its upper bound
+    /// distinguishes a missing event from one written by that transition.
+    pub(super) async fn do_history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<TransitionSeq>> {
+        record_dsql_operation!(
+            self,
+            "history_event_sequence",
+            Some(self.shard_for_run_key(run_key)),
+            {
+                let mut permit = self.director.acquire(DbClass::Read).await?;
+                let row = sqlx::query_as::<_, (i64, i64)>(READ_HISTORY_EVENT_SEQUENCE_SQL)
+                    .bind(run_key.0)
+                    .bind(event_id)
+                    .fetch_optional(permit.connection()?)
+                    .await?;
+                metrics::record_dsql_rows_read(
+                    "history_event_sequence",
+                    usize::from(row.is_some()),
+                );
+                match row {
+                    Some((last, seq)) if event_id <= last => Ok(Some(TransitionSeq(
+                        convert::u64_from_i64(seq, "history transition_seq")?,
+                    ))),
+                    _ => Ok(None),
+                }
+            }
+        )
     }
 
     #[instrument(name = "dsql.read_history_event", skip(self), fields(run_key = %run_key.0, event_id))]

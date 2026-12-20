@@ -160,24 +160,27 @@ fn read_intervals_and_current_versions_are_checked_but_snapshots_keep_their_vers
         current.0.key.ordinal += 10000;
         current.1.read_versions[0].transition_seq =
             Some(commits[0].1.applied_runs[0].transition_seq);
-        let mut trace = concurrent_entries(&commits);
-        trace.extend([
-            Event::Enter(current.0.clone()),
-            Event::Complete {
-                call: current.0.clone(),
-                completion: current.1.clone(),
-            },
-        ]);
-        reject_as(&trace, WitnessRule::ReadVersion);
-        for event in &mut trace {
-            match event {
-                Event::Enter(call) | Event::Complete { call, .. } if call.key == current.0.key => {
-                    call.repository = "ProjectionLog".into();
-                    call.method = "read_page".into();
-                }
-                _ => {}
-            }
+        let read_trace = |repository: &str, method: &str| {
+            let mut call = current.0.clone();
+            call.repository = repository.into();
+            call.method = method.into();
+            let mut trace = concurrent_entries(&commits);
+            trace.extend([
+                Event::Enter(call.clone()),
+                Event::Complete {
+                    call,
+                    completion: current.1.clone(),
+                },
+            ]);
+            trace
+        };
+        for method in ["load_run", "history_event_sequence"] {
+            reject_as(
+                &read_trace("RunRepository", method),
+                WitnessRule::ReadVersion,
+            );
         }
+        let trace = read_trace("ProjectionLog", "read_page");
         let witness = check(&trace).unwrap();
         assert!(witness.observations.iter().any(|read| matches!(
             read.point,

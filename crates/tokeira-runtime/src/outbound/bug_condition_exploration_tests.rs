@@ -165,6 +165,7 @@ fn request(label: &str, seed: u64) -> StartRequest {
     request.run_id = RunId(uuid::Uuid::from_u128(
         u128::from(seed) * 8 + if label == "source" { 1 } else { 2 },
     ));
+    request.original_execution_run_id = Some(request.run_id);
     request.run_key = RunKey::derive(request.namespace_id, &request.workflow_id, request.run_id);
     request.task_queue = TaskQueueName(format!("outbound-{label}"));
     request.request.request_id.0 = format!("start-{label}-{seed}");
@@ -2442,7 +2443,8 @@ proptest! {
             prop_assert!(child.is_some(), "committed child initiation was lost after restart");
             let LoadedRun::Existing(child) = fixture.repo.load_run(child.unwrap()).await.unwrap() else { panic!("created child missing"); };
             let LoadedRun::Existing(parent) = fixture.repo.load_run(fixture.source.run_key).await.unwrap() else { panic!("parent missing"); };
-            let initiation = *pending.children.keys().next().unwrap();
+            let (&initiation, entry) = pending.children.first_key_value().unwrap();
+            prop_assert_eq!(&entry.child_workflow_id, &fixture.target.workflow_id);
             let selected = &parent.outbound.as_ref().unwrap().child_seeds[&initiation];
             prop_assert_eq!(selected.child_run_id, child.run_id);
             prop_assert!(child.outbound.as_ref().unwrap().child_gate.as_ref().unwrap().released);
@@ -2561,7 +2563,9 @@ proptest! {
             fixture.target.parent_run_id = Some(fixture.source.run_id);
             fixture.target.parent_workflow_id = Some(fixture.source.workflow_id.clone());
             fixture.target.parent_namespace_id = Some(fixture.source.namespace_id);
-            fixture.target.parent_initiated_event_id = *parent.children.keys().next().unwrap();
+            let (&id, entry) = parent.children.first_key_value().unwrap();
+            prop_assert_eq!(&entry.child_workflow_id, &fixture.target.workflow_id);
+            fixture.target.parent_initiated_event_id = id;
             applied(fixture.lane.submit(fixture.target.run_key, Command::Start(fixture.target.clone())).await.unwrap());
             let tasks = fixture.repo.list_dispatchable_workflow_tasks(&tokeira_types::QueueKey {
                 namespace_id: fixture.target.namespace_id,

@@ -2997,19 +2997,24 @@ impl BasicKernel {
             // an unanswered initiation can record a start or failure
             // (service/history/transfer_queue_active_task_executor.go:1374-1431 @ v1.32.0).
             return match req.result {
-                ChildStartResult::Started { child_run_id, .. } if child_run_id == confirmed_run => {
+                ChildStartResult::Started { child_run_id, .. }
+                | ChildStartResult::Reconnected { child_run_id, .. }
+                    if child_run_id == confirmed_run =>
+                {
                     Ok(builder.finish_noop())
                 }
                 _ => Err(Reject::ChildStartAlreadyConfirmed(child.child_workflow_id)),
             };
         }
 
+        let reconnected = matches!(req.result, ChildStartResult::Reconnected { .. });
+        let release = !matches!(
+            req.result,
+            ChildStartResult::Reconnected { release: false, .. }
+        );
         match req.result {
-            ChildStartResult::Started {
-                child_run_id,
-                workflow_type: _,
-            } => {
-                let child_run_id_for_state = child_run_id;
+            ChildStartResult::Started { child_run_id, .. }
+            | ChildStartResult::Reconnected { child_run_id, .. } => {
                 let started_event_id =
                     builder.append_external(HistoryEventKind::ChildWorkflowExecutionStarted {
                         child_workflow_id: child.child_workflow_id.clone(),
@@ -3021,10 +3026,19 @@ impl BasicKernel {
                         header: child.header.clone(),
                     });
                 if let Some(current) = builder.state.children.get_mut(&child.initiated_event_id) {
-                    current.child_run_id = Some(child_run_id_for_state);
+                    current.child_run_id = Some(child_run_id);
                     current.started_event_id = Some(started_event_id);
                 }
-                if let Some(outbound) = &mut builder.state.outbound {
+                // A different first run supersedes an unused reservation. Remove
+                // it with Started so a later result cannot see conflicting proof.
+                if let Some(outbound) = &mut builder.state.outbound
+                    && reconnected
+                {
+                    outbound.child_seeds.remove(&child.initiated_event_id);
+                }
+                if let Some(outbound) = &mut builder.state.outbound
+                    && release
+                {
                     outbound.child_releases.insert(
                         child.initiated_event_id,
                         crate::ChildReleaseState {
@@ -4182,7 +4196,7 @@ impl BasicKernel {
                 // Event numbers restart in each run. Also require the workflow
                 // ID so a later run cannot answer an unrelated copied start
                 // (service/history/ndc/workflow_resetter.go:1252-1346 @ v1.32.0).
-                if !reapply_child_event(&mut builder.state, &mut kind) {
+                if !reapply_child_event(&mut builder.state, &mut kind)? {
                     continue;
                 }
                 match &kind {
@@ -4989,9 +5003,15 @@ impl BasicKernel {
                 logical_seq,
                 scheduled_event_id,
                 failure_cause,
+                fork_event_version,
                 ..
             } => {
-                if *failure_cause == WorkflowTaskFailedCause::ResetWorkflow {
+                // A reset successor fails its fork task and stays open. The
+                // marker may be copied again by a later reset. Only the
+                // legacy base close lacks a fork version (service/history/workflow/mutable_state_rebuilder.go:289-300 @ v1.32.0).
+                if *failure_cause == WorkflowTaskFailedCause::ResetWorkflow
+                    && fork_event_version.is_none()
+                {
                     close_replayed_run(state, ExecutionStatus::Terminated, event.happened_at);
                 } else {
                     // A persisted failure is non-transient by construction:
@@ -5940,25 +5960,31 @@ impl ActivityState {
 // Reapply renumbers Started. A terminal event must link to the ID in the
 // new parent, and only an unanswered initiation can fail to start
 // (service/history/workflow/mutable_state_impl.go:6488-6507,6533-6549 @ v1.32.0).
-fn reapply_child_event(state: &mut WorkflowState, kind: &mut HistoryEventKind) -> bool {
+fn reapply_child_event(
+    state: &mut WorkflowState,
+    kind: &mut HistoryEventKind,
+) -> Result<bool, Reject> {
     let initiated = match kind {
         HistoryEventKind::ChildWorkflowExecutionStarted {
             child_workflow_id,
             initiated_event_id,
             ..
         } => {
-            return pending_child(state, *initiated_event_id, child_workflow_id)
-                .is_some_and(|child| child.started_event_id.is_none());
+            // The resetter filters missing and repeated starts before mutable
+            // state sees them (service/history/ndc/workflow_resetter.go:1269-1283 @ v1.32.0).
+            return Ok(pending_child(state, *initiated_event_id, child_workflow_id)
+                .is_some_and(|child| child.started_event_id.is_none()));
         }
         HistoryEventKind::StartChildWorkflowExecutionFailed {
             child_workflow_id,
             initiated_event_id,
             ..
         } => {
-            if pending_child(state, *initiated_event_id, child_workflow_id)
-                .is_none_or(|child| child.started_event_id.is_some())
-            {
-                return false;
+            let Some(child) = pending_child(state, *initiated_event_id, child_workflow_id) else {
+                return Ok(false);
+            };
+            if child.started_event_id.is_some() {
+                return Err(Reject::InconsistentResetChild("initiation-failed"));
             }
             *initiated_event_id
         }
@@ -6004,18 +6030,30 @@ fn reapply_child_event(state: &mut WorkflowState, kind: &mut HistoryEventKind) -
             started_event_id,
             ..
         } => {
-            let Some(started) = pending_child(state, *initiated_event_id, child_workflow_id)
-                .and_then(|child| child.started_event_id)
-            else {
-                return false;
+            let Some(child) = pending_child(state, *initiated_event_id, child_workflow_id) else {
+                return Ok(false);
+            };
+            let Some(started) = child.started_event_id else {
+                // Excluding the committed tail can leave just a buffered outcome.
+                // Refuse before publishing any participant, using the action
+                // that failed (service/history/workflow/mutable_state_impl.go:6533-6541,6581-6589,6630-6638,6677-6685,6724-6732,9046-9050
+                // and common/log/tag/values.go:60-65 @ v1.32.0).
+                return Err(Reject::InconsistentResetChild(match kind {
+                    HistoryEventKind::ChildWorkflowExecutionCompleted { .. } => "completed",
+                    HistoryEventKind::ChildWorkflowExecutionFailed { .. } => "failed",
+                    HistoryEventKind::ChildWorkflowExecutionCanceled { .. } => "canceled",
+                    HistoryEventKind::ChildWorkflowExecutionTerminated { .. }
+                    | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 { .. } => "terminated",
+                    _ => "timedout",
+                }));
             };
             *started_event_id = started;
             *initiated_event_id
         }
-        _ => return true,
+        _ => return Ok(true),
     };
     state.children.remove(&initiated);
-    true
+    Ok(true)
 }
 
 fn pending_child<'a>(
@@ -11409,6 +11447,10 @@ pub enum Reject {
     /// invalid fork event ID).
     #[error("reset constraint violation: {reason}")]
     ResetConstraintViolation { reason: String },
+    /// A matching answer contradicts the copied start. The reset cannot
+    /// publish a partial fork or retry the answer as a fresh start.
+    #[error("add-childworkflow-{0}-event operation failed")]
+    InconsistentResetChild(&'static str),
     /// Workflow commands were issued after a close command
     /// within the same task completion.
     #[error("commands after close at index {index}")]

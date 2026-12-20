@@ -266,10 +266,9 @@ history alone cannot reconstruct undelivered seeds or unflushed events
 
 Copy the prefix under the new parent run. Visit the eligible tail and
 successor runs in order under the [reset exclusion rules](../v132-visibility-query-converter/design.md).
-Keep `lane.rs::collect_reset_reapply` as the event filter. Pass the
-replayed state directly from `runtime/reset.rs` to the kernel. Remove
-the separate collection from `ResetFork` and the failure loop in
-`crates/tokeira-kernel/src/reset.rs:12-24,166-219`.
+`lane.rs::collect_reset_reapply` filters the events. The kernel takes
+the replayed state directly from `runtime/reset.rs` so each pending
+initiation survives until its own answer.
 Reapply a start failure to an unanswered initiation, Started to an
 unstarted one and a terminal event to its started entry. Use the reset
 run's own Started event ID, including when reapply has renumbered it.
@@ -282,6 +281,44 @@ workflow task without waiting for delivery
 `service/history/ndc/workflow_resetter.go:179-203,801-824,867-875,1088-1102,1252-1346 @ v1.32.0`,
 `service/history/workflow/mutable_state_impl.go:6488-6507,6533-6549 @ v1.32.0`).
 
+A contradictory answer for a pending child fails the whole reset. For
+example, the prefix contains initiation 7, the caller excludes the tail
+that contains Started for 7, and termination flushes a buffered completion
+for 7. The completion is eligible even though Started is absent. Reapply
+also fails if 7 already has Started and a start failure arrives for 7.
+An unknown initiation has no pending entry. Skip its answers, including
+Started. Skip a repeated Started for an already started entry as well
+(`service/history/ndc/workflow_resetter.go:179-203,730-734,1088-1102,1252-1346 @ v1.32.0`).
+
+The internal message is `add-childworkflow-<action>-event operation failed`.
+The action is `initiation-failed` for the start failure or `completed`,
+`failed`, `canceled`, `terminated` or `timedout` for the terminal event
+(`service/history/workflow/mutable_state_impl.go:6483-6496,6528-6541,6576-6589,6625-6638,6672-6685,6719-6732,9046-9050 @ v1.32.0`,
+`common/log/tag/values.go:60-65 @ v1.32.0`). The client receives gRPC
+`Internal` and `something went wrong, please retry (<hash>)`. The hash
+is the eight lowercase hexadecimal digits of FarmHash Fingerprint32 of
+`rpc error: code = Internal desc = ` followed by the internal message
+(`service/frontend/fx.go:285-291 @ v1.32.0`,
+`common/dynamicconfig/constants.go:864-868 @ v1.32.0`,
+`common/rpc/interceptor/service_error_interceptor.go:54-63 @ v1.32.0`,
+`common/rpc/interceptor/mask_internal_error.go:21,51-86 @ v1.32.0`,
+`common/util.go:409-414 @ v1.32.0`).
+
+A refusal changes no run, history, work or preparation. Temporal checks
+reapply before persisting the workflow participants
+(`service/history/ndc/workflow_resetter.go:233-268 @ v1.32.0`). Temporal
+can allocate history branch metadata before reapply
+(`service/history/ndc/workflow_resetter.go:513-523,673-696 @ v1.32.0`,
+`common/persistence/history_manager.go:97-125 @ v1.32.0`,
+`common/persistence/sql/history_store.go:310-319 @ v1.32.0`). Tokeira
+builds the fork in memory, so it needs no such write. Validate it before
+retiring even an interrupted preparation for the same request.
+
+A second reset can copy the first reset's failed workflow task. This
+event fails the task and leaves the new run open. The legacy base close
+has no fork version. The reset successor records a fork version, even
+when it is zero (`service/history/workflow/mutable_state_rebuilder.go:289-300 @ v1.32.0`).
+
 **Decision on cross-run reapply.** Temporal selects by initiated ID in
 `service/history/ndc/workflow_resetter.go:1252-1346 @ v1.32.0`. Tokeira
 also requires the workflow ID to match. Event numbers restart in each
@@ -293,7 +330,7 @@ only the event number selects between them.
 
 `can_reconnect(parent, latest_child)` is separate from
 `child_release_matches(parent, child, release)` in
-`crates/tokeira-runtime/src/publisher/outbound/child.rs:123-151,540-683`.
+`crates/tokeira-runtime/src/publisher/outbound/child.rs`.
 
 - Only unanswered initiations **in the copied prefix** try reconnection.
   Use the fork boundary of this reset, including a reset of a reset.
@@ -474,7 +511,7 @@ has no copy. At Current a closing run records even an empty list so
 Describe can distinguish a known empty result from a missing copy.
 This saves a history scan when no children are pending. The list adds
 a few bytes to every run closed at Current, plus the rows themselves.
-Almost every run that closes after the floor rises uses the TKW6 envelope.
+Every run closed at Current uses TKW6 because every close keeps its Describe fields.
 
 For a closed run encoded without a copy, Describe alone folds the
 selected run's committed child events through close by initiation. Read
@@ -639,7 +676,9 @@ orders, coalesced tasks and at most one verified release per initiation.
 
 *For any* fork and eligible tail, including later runs reusing event
 numbers, reset SHALL equal an independent fold by initiation with the
-workflow-ID check. Vary exclusions, buffered answers, lineage, missing
+workflow-ID check. A contradictory answer for a pending entry SHALL
+refuse the entire fork. Unknown and repeated Started events SHALL have
+no effect. Vary exclusions, buffered answers, lineage, missing
 targets, target status, every reuse policy and unequal parent initiation
 numbers. Every remaining unanswered start gets work. Two reconnections
 to one chain never give the wrong initiation its release or outcome.
@@ -647,7 +686,7 @@ Redirect an unseeded result through one or more resets. Only a copy
 of the original initiation at every hop can take the result. Reuse
 both the event number and workflow ID after a fork to test refusal.
 
-**Validates: Requirements 3.4, 3.8–3.9, 5.1–5.7**
+**Validates: Requirements 3.4, 3.8–3.9, 5.1–5.9**
 
 ### Property 4: Select the least required format
 
@@ -709,6 +748,7 @@ on a cache miss or restart.
 | Definitive conflict or reuse refusal | `ChildStartResult::Failed` | Start failure on this initiation. The completion that issued the start succeeds. |
 | Missing or mismatched confirmation | `StaleChildConfirmation` for exactly one other candidate with that workflow ID, otherwise `UnknownChild` | No new history. Use a sole candidate only to report the expected ID. |
 | Conflicting confirmation or outcome | `ChildStartAlreadyConfirmed` or `StaleChildResult` | No new history. Never guess between several entries on an outcome without identity. |
+| Inconsistent child answer during reapply | `Reject::InconsistentResetChild` | Masked `Internal`. The reset makes no writes. |
 | Redirect to a different initiation at the same event number | Obsolete child result | No Started or terminal event. The new initiation stays pending. |
 | Child-only mismatch | Target NotFound | Failed cancel or signal for the external initiation. |
 | Timeout, transient refusal or lost ownership | Retry or rediscover under a fresh fence | No synthetic child answer. Other work continues. |

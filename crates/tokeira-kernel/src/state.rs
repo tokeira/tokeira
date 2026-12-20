@@ -236,7 +236,7 @@ pub struct WorkflowState {
     /// (service/history/workflow/mutable_state_impl.go:6386-6407 @ v1.32.0).
     #[serde(with = "child_pairs")]
     pub children: BTreeMap<i64, ChildWorkflowState>,
-    /// Describe alone reads this projection. An empty list means the closed
+    /// Only Describe may read this projection. An empty list means the closed
     /// run had no pending children. Older closed runs can lack the copy.
     #[serde(skip)]
     pub closed_children_for_describe: Option<Vec<ChildAtClose>>,

@@ -40,15 +40,21 @@ The [design](design.md) names the test cases and the
   - Compile all affected crates, lint all targets with warnings denied and run their tests under nextest. Require the frozen byte fixtures and altered kernel cases to pass.
   - _Requirements: 1.1–1.6, 3.1–3.9, 4.5–4.9, 5.1–5.3, 6.1–6.10_
 
-- [ ] 6. Connect independent delivery and close work (6 h)
-  - [ ] 6.1 Carry the initiating event and its policy through operation derivation, seed selection, local and remote delivery, replacement, verification, confirmation and first-task release. Keep bounded retries off the parent lane (3 h). _Requirements: 2.1–2.7, 3.1–3.2, 3.8–3.9_
-  - [ ] 6.2 Fold close events and intents by initiation, verify the first and final runs, follow reset redirects and retire only the applied key. Cover recovery, deletion and the size fallback (3 h). _Requirements: 3.3–3.5, 4.5–4.6, 6.8_
+- [x] 6. Connect independent delivery and close work (6 h)
+  - DONE. Delivery and close work use the initiating event even when two starts name one workflow.
+  - [x] 6.1 Carry the initiating event and its policy through operation derivation, seed selection, local and remote delivery, replacement, verification, confirmation and first-task release. Keep bounded retries off the parent lane (3 h). _Requirements: 2.1–2.7, 3.1–3.2, 3.8–3.9_
+    - DONE. Retries verify a committed creation before applying reuse. Confirmation and first-task release check the chosen child and initiation.
+  - [x] 6.2 Fold close events and intents by initiation, verify the first and final runs, follow reset redirects and retire only the applied key. Cover recovery, deletion and the size fallback (3 h). _Requirements: 3.3–3.5, 4.5–4.6, 6.8_
+    - DONE. Close delivery verifies the actual initiation and chain at both ends. Tests cover recovery, deletion and replacement after a size refusal.
   - _Requirements: 2.1–2.7, 3.1–3.5, 3.8–3.9, 4.5–4.6, 6.8_
 
-- [ ] 7. Regenerate reset work (5 h)
-  - [ ] 7.1 Distinguish copied unanswered starts from fresh commands. Reconnect by parent workflow and original lineage before applying ordinary reuse (2 h). _Requirements: 5.1–5.5_
-  - [ ] 7.2 Separate reconnection from release and result authorization. Check the original initiation at every redirect in the publisher and destination, including without a seed. Cover two matching initiations, repeated resets, closed chains and delayed replies (3 h). _Requirements: 3.4, 3.8–3.9, 5.4–5.7_
-  - _Requirements: 3.4, 3.8–3.9, 5.1–5.7_
+- [x] 7. Regenerate reset work (5 h)
+  - DONE. Reset regenerates unanswered starts and rejects contradictory answers before making any writes.
+  - [x] 7.1 Distinguish copied unanswered starts from fresh commands. Reconnect by parent workflow and original lineage before applying ordinary reuse (2 h). _Requirements: 5.1–5.5_
+    - DONE. A bounded history lookup distinguishes copied starts. A related chain reconnects under every reuse policy, including when closed.
+  - [x] 7.2 Separate reconnection from release and result authorization. Check the original initiation at every redirect in the publisher and destination, including without a seed. Cover two matching initiations, repeated resets, closed chains and delayed replies (3 h). _Requirements: 3.4, 3.8–3.9, 5.4–5.9_
+    - DONE. Reconnection retires an unused seed. Only a continuous copy of the actual initiation can release the gate or receive the outcome.
+  - _Requirements: 3.4, 3.8–3.9, 5.1–5.9_
 
 - [ ] 8. Preserve external targeting and Describe fields (9 h)
   - [ ] 8.1 Carry the child-only flag through both commands, two TKH3 initiation variants, sizing, `requires_v3`, frozen fixtures, wire output, replay, repair and both delivery paths. Verify the parent at the destination and preserve closed-target precedence (5 h). _Requirements: 1.5–1.6, 4.1–4.3, 6.4, 6.6–6.7_
@@ -61,10 +67,11 @@ The [design](design.md) names the test cases and the
   - Tag `// Feature: v132-child-workflow-ids, Property 1`.
   - _Requirements: 1.1–1.6, 2.1–2.4, 3.1–3.2_
 
-- [ ] 10. Implement Property 3 in kernel and runtime reset tests (3 h)
+- [x] 10. Implement Property 3 in kernel and runtime reset tests (3 h)
+  - DONE. Generated cases compare reapply with an independent fold and exercise real reset redirects, fresh starts, closed chains and gate ownership.
   - Use `proptest` for at least 100 cases against an independent prefix and reapply model. Vary fork position, exclusions, status, lineage, missing answers and gate ownership. Redirect an unseeded result to both a copied initiation and a new start with the same event number and ID.
   - Tag `// Feature: v132-child-workflow-ids, Property 3`.
-  - _Requirements: 3.4, 3.8–3.9, 5.1–5.7_
+  - _Requirements: 3.4, 3.8–3.9, 5.1–5.9_
 
 - [ ] 11. Implement Property 5 in storage, runtime, engine and edge tests (4 h)
   - Use `proptest` for at least 100 cases covering all close policies, target selection, child-only history round-trips, closed targets, mixed types, pending lists and repeated intent delivery.
@@ -85,12 +92,12 @@ The [design](design.md) names the test cases and the
 
 - [ ] 14. Checkpoint for delivery, compatibility and integration (1 h)
   - Compile, lint all targets and run nextest for kernel, storage, runtime, engine and edge. Verify the mandatory properties and local and remote delivery tests, including DSQL coverage in its supported environment.
-  - _Requirements: 1.1–1.6, 2.1–2.7, 3.1–3.9, 4.1–4.9, 5.1–5.7, 6.1–6.10_
+  - _Requirements: 1.1–1.6, 2.1–2.7, 3.1–3.9, 4.1–4.9, 5.1–5.9, 6.1–6.10_
 
 - [ ] 15. Sweep deferrals and comments (1 h)
   - Correct “No history read happens here” in `crates/tokeira-engine/src/lib.rs:6020-6027`. Describe reads history only for pending children on a closed run without a copy. Statistics always come from state and the stats read.
   - Search for `v132-child-workflow-ids`, these task numbers, `pending_child`, `refused_child_starts`, `waiting_children`, `reset_child_relationship`, `TKW6`, snapshot versions, `TODO`, “lands with”, “deferred to”, “until”, “once … lands” and “later change”. Explain actual selection and fencing, remove obsolete deferrals, name dependencies for any remaining ones and list uncovered gaps under Notes.
-  - _Requirements: 1.1–1.6, 2.1–2.7, 3.1–3.9, 4.1–4.9, 5.1–5.7, 6.1–6.10_
+  - _Requirements: 1.1–1.6, 2.1–2.7, 3.1–3.9, 4.1–4.9, 5.1–5.9, 6.1–6.10_
 
 ## Task Dependency Graph
 

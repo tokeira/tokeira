@@ -2,7 +2,10 @@
 //! selects identity/inheritance once; only actual target creation chooses a clock.
 //! Every ambiguous reply is checked against the exact relationship before advancing.
 
-use std::sync::{Arc, RwLock};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, RwLock},
+};
 
 use anyhow::{Result, ensure};
 use time::OffsetDateTime;
@@ -28,17 +31,9 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     ) -> Result<()> {
         let mut source = self.operation_source(&row, &attempt, owner).await?;
         let initiating_event = row.incarnation.key.initiating_event;
-        let history = self
-            .repo
-            .read_history(source.run_key, initiating_event - 1, 1)
+        let event = self
+            .delivery_event(source.run_key, initiating_event)
             .await?;
-        let event = history
-            .first()
-            .filter(|event| event.event_id == initiating_event)
-            .ok_or(RecoveryError::InvalidIdentity {
-                run: source.run_key,
-                detail: "child initiation history missing",
-            })?;
         let reuse_policy = event.kind.child_reuse_policy().or_else(|| {
             source.outbound.as_ref().and_then(|outbound| {
                 outbound
@@ -47,108 +42,40 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     .copied()
             })
         });
-        let (
-            child_workflow_id,
-            namespace_id,
-            workflow_type,
-            task_queue,
-            _input,
-            _header,
-            _memo,
-            _search_attributes,
-            _workflow_execution_timeout,
-            _workflow_run_timeout,
-            _workflow_task_timeout,
-            _retry_policy,
-            _cron_schedule,
-            priority,
-        ) = match &event.kind {
-            HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 {
-                child_workflow_id,
-                namespace_id,
-                workflow_type,
-                task_queue,
-                input,
-                header,
-                memo,
-                search_attributes,
-                workflow_execution_timeout,
-                workflow_run_timeout,
-                workflow_task_timeout,
-                retry_policy,
-                cron_schedule,
-                priority,
-                ..
-            }
-            | HistoryEventKind::StartChildWorkflowExecutionInitiated {
-                child_workflow_id,
-                namespace_id,
-                workflow_type,
-                task_queue,
-                input,
-                header,
-                memo,
-                search_attributes,
-                workflow_execution_timeout,
-                workflow_run_timeout,
-                workflow_task_timeout,
-                retry_policy,
-                cron_schedule,
-                priority,
-                ..
-            } => (
-                child_workflow_id,
-                *namespace_id,
-                workflow_type,
-                task_queue,
-                input,
-                header,
-                memo,
-                search_attributes,
-                *workflow_execution_timeout,
-                *workflow_run_timeout,
-                *workflow_task_timeout,
-                retry_policy,
-                cron_schedule,
-                priority,
-            ),
-            _ => {
-                return Err(RecoveryError::InvalidIdentity {
-                    run: source.run_key,
-                    detail: "child initiation event kind mismatch",
+        let (child_workflow_id, namespace_id, workflow_type, task_queue, priority) =
+            match &event.kind {
+                HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 {
+                    child_workflow_id,
+                    namespace_id,
+                    workflow_type,
+                    task_queue,
+                    priority,
+                    ..
                 }
-                .into());
-            }
-        };
-        if source
-            .outbound
-            .as_ref()
-            .is_some_and(|outbound| outbound.reset_request_id.is_some())
-            && let Some(target) = self
-                .repo
-                .find_latest_run(namespace_id, child_workflow_id)
-                .await?
-            && let LoadedRun::Existing(child) = self.repo.load_outbound_source(target).await?
-            && self
-                .reset_child_relationship(&source, &child, initiating_event)
-                .await?
-        {
-            // A reset reuses a verified pre-fork child, including a child whose
-            // original start reply was lost (verifyChildWorkflow in
-            // service/history/transfer_queue_active_task_executor.go @ v1.31.0).
-            return self
-                .confirm_child(
-                    &row,
-                    &attempt,
-                    owner,
-                    child_workflow_id.clone(),
-                    ChildStartResult::Started {
-                        child_run_id: child.first_execution_run_id.unwrap_or(child.run_id),
-                        workflow_type: workflow_type.clone(),
-                    },
-                )
-                .await;
-        }
+                | HistoryEventKind::StartChildWorkflowExecutionInitiated {
+                    child_workflow_id,
+                    namespace_id,
+                    workflow_type,
+                    task_queue,
+                    priority,
+                    ..
+                } => (
+                    child_workflow_id,
+                    *namespace_id,
+                    workflow_type,
+                    task_queue,
+                    priority,
+                ),
+                _ => {
+                    return Err(RecoveryError::InvalidIdentity {
+                        run: source.run_key,
+                        detail: "child initiation event kind mismatch",
+                    }
+                    .into());
+                }
+            };
+        check_initiation(&source, initiating_event, namespace_id, child_workflow_id)?;
+        let copied = self.copied_initiation(&source, initiating_event).await?;
         if let Some(first) = source
             .outbound
             .as_ref()
@@ -184,33 +111,11 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 )
                 .await;
         }
-        let reuse_policy = reuse_policy.ok_or(RecoveryError::InvalidIdentity {
-            run: source.run_key,
-            detail: "child initiation reuse policy requires verified repair",
-        })?;
-        // A missing namespace wins over a membership refusal
-        // (service/history/transfer_queue_active_task_executor.go:933-956 @ v1.32.0).
-        attempt.validate(owner)?;
-        if let Some(resolver) = &self.namespace_resolver
-            && resolver.name_for_id(namespace_id).await?.is_none()
-        {
-            return self
-                .confirm_child(
-                    &row,
-                    &attempt,
-                    owner,
-                    child_workflow_id.clone(),
-                    ChildStartResult::Failed {
-                        cause: "NAMESPACE_NOT_FOUND".into(),
-                    },
-                )
-                .await;
-        }
         let lane = self.pick_lane(source.run_key);
         let mut retries = 0;
         let explicit = event.kind.child_versioning_override();
         let registry = self.deployment_registry();
-        let (seed, reactivation) = loop {
+        let (seed, reactivation, reuse_policy, observed) = loop {
             attempt.validate(owner)?;
             let committed = source
                 .outbound
@@ -239,6 +144,63 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         )
                         .await;
                 }
+            }
+            // A committed creation wins over reconnection after a lost
+            // reply. Otherwise a sibling could replace it before this retry
+            // and leave the original child waiting at its first task.
+            let observed = if copied {
+                self.repo
+                    .find_latest_run(namespace_id, child_workflow_id)
+                    .await?
+            } else {
+                None
+            };
+            if let Some(target) = observed {
+                let LoadedRun::Existing(child) = self.repo.load_outbound_source(target).await?
+                else {
+                    anyhow::bail!("current reset child is temporarily unavailable");
+                };
+                if self.can_reconnect(&source, &child).await? {
+                    let first = child.first_execution_run_id.unwrap_or(child.run_id);
+                    let release = owes_release(&child, initiating_event, first)
+                        && self
+                            .child_belongs_to(&source, &child, initiating_event)
+                            .await?;
+                    return self
+                        .confirm_child(
+                            &row,
+                            &attempt,
+                            owner,
+                            child_workflow_id.clone(),
+                            ChildStartResult::Reconnected {
+                                child_run_id: first,
+                                release,
+                            },
+                        )
+                        .await;
+                }
+            }
+            let reuse_policy = reuse_policy.ok_or(RecoveryError::InvalidIdentity {
+                run: source.run_key,
+                detail: "child initiation reuse policy requires verified repair",
+            })?;
+            // A missing namespace wins over a membership refusal
+            // (service/history/transfer_queue_active_task_executor.go:933-956 @ v1.32.0).
+            attempt.validate(owner)?;
+            if let Some(resolver) = &self.namespace_resolver
+                && resolver.name_for_id(namespace_id).await?.is_none()
+            {
+                return self
+                    .confirm_child(
+                        &row,
+                        &attempt,
+                        owner,
+                        child_workflow_id.clone(),
+                        ChildStartResult::Failed {
+                            cause: "NAMESPACE_NOT_FOUND".into(),
+                        },
+                    )
+                    .await;
             }
             // The initiated event already uses v0.32 pins, even for deprecated
             // input. An unknown pin behavior needs membership but has no target
@@ -279,7 +241,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     crate::VersionReactivation::Unchecked
                 };
             if let Some(seed) = committed {
-                break (seed.clone(), reactivation);
+                break (seed.clone(), reactivation, reuse_policy, observed);
             }
             // Registry observations are selected against this exact source
             // sequence. An OCC loser never sends its uncommitted candidate.
@@ -342,7 +304,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 }
                 result => {
                     source = require_applied(result)?;
-                    break (candidate, reactivation);
+                    break (candidate, reactivation, reuse_policy, observed);
                 }
             }
         };
@@ -379,11 +341,26 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             .repo
             .find_latest_run(namespace_id, child_workflow_id)
             .await?;
+        // The ordinary decision must concern the same chain that failed
+        // reconnection. A sibling may have created a related child while
+        // this attempt was committing its seed. Rediscover in that case.
+        ensure!(
+            !copied || observed == expected_current,
+            "reset child current execution changed"
+        );
         if let Some(current) = expected_current {
             let LoadedRun::Existing(existing) = self.repo.load_outbound_source(current).await?
             else {
                 anyhow::bail!("current child execution is temporarily unavailable");
             };
+            // Concurrent retries share a seed. A commit between our first
+            // probe and this pointer read is our own success, even under
+            // REJECT_DUPLICATE or TERMINATE_IF_RUNNING.
+            if current == target {
+                self.verify_child_start(&source, initiating_event, &seed, &existing, &row)
+                    .await?;
+                return confirm_started.await;
+            }
             if existing.is_open() && reuse_policy == WorkflowIdReusePolicy::TerminateIfRunning {
                 // Temporal's start-child task retains the parent's lock while
                 // start tries to acquire the incumbent lock. Its BUSY_WORKFLOW
@@ -500,6 +477,12 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     ) -> Result<()> {
         ensure!(
             child.run_id == seed.child_run_id
+                && child.first_execution_run_id.unwrap_or(child.run_id) == seed.child_run_id
+                && source
+                    .children
+                    .get(&initiation)
+                    .is_some_and(|pending| pending.namespace_id == child.namespace_id
+                        && pending.child_workflow_id == child.workflow_id)
                 && child.parent_run_key == Some(source.run_key)
                 && child.parent_initiated_event_id == initiation
                 && child.parent_namespace_id == Some(source.namespace_id)
@@ -534,30 +517,50 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         Ok(())
     }
 
-    /// Verify the reset family before reusing an existing child. Initiation and
-    /// namespace checks additionally prevent unrelated workflow-ID reuse from
-    /// borrowing a child first-task gate.
-    pub(super) async fn reset_child_relationship(
-        &self,
-        source: &WorkflowState,
-        child: &WorkflowState,
-        initiation: i64,
-    ) -> Result<bool> {
-        if !source
+    // A reset creates its copied prefix and suffix in one transition.
+    // Reapply adds no initiations, so event 1 identifies every batch of
+    // the prefix even when the fork has no WorkflowTaskFailed marker.
+    async fn copied_initiation(&self, parent: &WorkflowState, id: i64) -> Result<bool> {
+        if !parent
             .outbound
             .as_ref()
-            .is_some_and(|outbound| outbound.reset_request_id.is_some())
-            || child.parent_namespace_id != Some(source.namespace_id)
-            || child.parent_workflow_id.as_ref() != Some(&source.workflow_id)
-            || child.parent_initiated_event_id != initiation
+            .is_some_and(|o| o.reset_request_id.is_some())
+            || id > parent.last_event_id
         {
             return Ok(false);
         }
-        let Some(parent_key) = child.parent_run_key else {
+        let (creation, initiation) = tokio::try_join!(
+            self.repo.history_event_sequence(parent.run_key, 1),
+            self.repo.history_event_sequence(parent.run_key, id)
+        )?;
+        match (creation, initiation) {
+            (Some(first), Some(seq)) => Ok(first == seq),
+            _ => Err(RecoveryError::InvalidIdentity {
+                run: parent.run_key,
+                detail: "reset child origin history missing",
+            }
+            .into()),
+        }
+    }
+
+    // Reconnection compares the parent workflow and reset family, even
+    // for a closed chain or a different initiation. It grants no gate
+    // or result authority (service/history/transfer_queue_active_task_executor.go:1045-1063,1179-1245 @ v1.32.0).
+    async fn can_reconnect(&self, source: &WorkflowState, child: &WorkflowState) -> Result<bool> {
+        if child.parent_namespace_id != Some(source.namespace_id)
+            || child.parent_workflow_id.as_ref() != Some(&source.workflow_id)
+        {
+            return Ok(false);
+        }
+        let (Some(parent_key), Some(parent_id)) = (child.parent_run_key, child.parent_run_id)
+        else {
             return Ok(false);
         };
+        if parent_key != RunKey::derive(source.namespace_id, &source.workflow_id, parent_id) {
+            return Ok(false);
+        }
         let original = source.original_execution_run_id.unwrap_or(source.run_id);
-        if child.parent_run_id == Some(original) {
+        if parent_id == original || parent_id == source.run_id {
             return Ok(true);
         }
         let LoadedRun::Existing(parent) = self.repo.load_outbound_source(parent_key).await? else {
@@ -565,7 +568,82 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         };
         Ok(parent.namespace_id == source.namespace_id
             && parent.workflow_id == source.workflow_id
+            && parent.run_id == parent_id
             && parent.original_execution_run_id.unwrap_or(parent.run_id) == original)
+    }
+
+    /// Event numbers can be reused after any fork, including an intermediate
+    /// reset whose new initiation is then copied again. Follow only committed
+    /// links from the child's actual parent. Stop at the named parent for
+    /// close/release work, or at the first open parent for a result.
+    pub(super) async fn child_parent(
+        &self,
+        child: &WorkflowState,
+        stop: Option<RunKey>,
+    ) -> Result<Option<WorkflowState>> {
+        let Some(mut key) = child.parent_run_key else {
+            return Ok(None);
+        };
+        let mut seen = BTreeSet::new();
+        // Keep the existing result redirect bound, also used by reset's
+        // history walk, so a damaged lineage cannot monopolize discovery.
+        for _ in 0..100 {
+            ensure!(seen.insert(key), "child parent reset redirect cycle");
+            let LoadedRun::Existing(parent) = self.repo.load_outbound_source(key).await? else {
+                return Ok(None);
+            };
+            if seen.len() == 1 {
+                if child.parent_namespace_id != Some(parent.namespace_id)
+                    || child.parent_workflow_id.as_ref() != Some(&parent.workflow_id)
+                    || child.parent_run_id != Some(parent.run_id)
+                {
+                    return Ok(None);
+                }
+            } else if !self
+                .copied_initiation(&parent, child.parent_initiated_event_id)
+                .await?
+            {
+                return Ok(None);
+            }
+            if stop == Some(key) || parent.is_open() {
+                return Ok(Some(parent));
+            }
+            let Some(reset) = parent.reset_run_id else {
+                return Ok(None);
+            };
+            key = RunKey::derive(parent.namespace_id, &parent.workflow_id, reset);
+        }
+        anyhow::bail!("child parent reset redirect limit exceeded")
+    }
+
+    /// A confirmed sibling may have reconnected to the same first run.
+    /// Only the original initiation or its uninterrupted copy can act on it.
+    pub(super) async fn child_belongs_to(
+        &self,
+        source: &WorkflowState,
+        child: &WorkflowState,
+        initiation: i64,
+    ) -> Result<bool> {
+        if child.parent_initiated_event_id != initiation
+            || child.parent_namespace_id != Some(source.namespace_id)
+            || child.parent_workflow_id.as_ref() != Some(&source.workflow_id)
+        {
+            return Ok(false);
+        }
+        if child.parent_run_key == Some(source.run_key) {
+            return Ok(child.parent_run_id == Some(source.run_id));
+        }
+        if !source
+            .outbound
+            .as_ref()
+            .is_some_and(|o| o.reset_request_id.is_some())
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .child_parent(child, Some(source.run_key))
+            .await?
+            .is_some_and(|parent| parent.run_key == source.run_key))
     }
 
     /// Restore release obligations omitted by history replay only after checking
@@ -583,19 +661,11 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             let LoadedRun::Existing(target) = self.repo.load_outbound_source(key).await? else {
                 anyhow::bail!("reset confirmed child is temporarily unavailable");
             };
-            ensure!(
-                self.reset_child_relationship(state, &target, child.initiated_event_id)
-                    .await?,
-                RecoveryError::InvalidIdentity {
-                    run: state.run_key,
-                    detail: "reset confirmed child lineage mismatch"
-                }
-            );
-            if target
-                .outbound
-                .as_ref()
-                .and_then(|metadata| metadata.child_gate.as_ref())
-                .is_some_and(|gate| !gate.released)
+            // The fork is still unpublished. Only the actual gate can
+            // require work. Delivery verifies every committed redirect
+            // before opening it, off the reset request path.
+            if owes_release(&target, child.initiated_event_id, first)
+                && self.can_reconnect(state, &target).await?
             {
                 state
                     .outbound
@@ -632,20 +702,14 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 detail: "child release has no committed Started event",
             },
         )?;
-        let history = self
-            .repo
-            .read_history(source.run_key, started - 1, 1)
-            .await?;
+        let event = self.delivery_event(source.run_key, started).await?;
         ensure!(
-            history.first().is_some_and(|event| {
-                event.event_id == started
-                    && matches!(&event.kind,
-                        HistoryEventKind::ChildWorkflowExecutionStarted {
-                            child_workflow_id, child_run_id, initiated_event_id, ..
-                        } if child_workflow_id == &release.workflow_id
-                            && *child_run_id == release.child_run_id
-                            && *initiated_event_id == release.initiating_event)
-            }),
+            matches!(&event.kind,
+                HistoryEventKind::ChildWorkflowExecutionStarted {
+                    child_workflow_id, child_run_id, initiated_event_id, ..
+                } if child_workflow_id == &release.workflow_id
+                    && *child_run_id == release.child_run_id
+                    && *initiated_event_id == release.initiating_event),
             RecoveryError::InvalidIdentity {
                 run: source.run_key,
                 detail: "child release confirmation history mismatch",
@@ -661,11 +725,9 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             || child.workflow_id != release.workflow_id
             || child.run_id != release.child_run_id
             || child.first_execution_run_id.unwrap_or(child.run_id) != release.child_run_id
-            || child.parent_initiated_event_id != release.initiating_event
-            || !(child.parent_run_key == Some(source.run_key)
-                || self
-                    .reset_child_relationship(source, child, release.initiating_event)
-                    .await?)
+            || !self
+                .child_belongs_to(source, child, release.initiating_event)
+                .await?
         {
             return Ok(false);
         }
@@ -694,17 +756,6 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             .and_then(|outbound| outbound.child_releases.get(&initiation))
             .ok_or(RecoveryError::Obsolete)?
             .clone();
-        let started = release
-            .parent_started_event_id
-            .ok_or(RecoveryError::Obsolete)?;
-        let history = self
-            .repo
-            .read_history(source.run_key, started - 1, 1)
-            .await?;
-        ensure!(history.first().is_some_and(|event| event.event_id == started && matches!(&event.kind,
-            HistoryEventKind::ChildWorkflowExecutionStarted { child_workflow_id, child_run_id, initiated_event_id, .. }
-                if child_workflow_id == &release.workflow_id && *child_run_id == release.child_run_id && *initiated_event_id == initiation)),
-            RecoveryError::InvalidIdentity { run: source.run_key, detail: "child release confirmation history mismatch" });
         let target = RunKey::derive(
             release.namespace_id,
             &release.workflow_id,
@@ -713,24 +764,12 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         let LoadedRun::Existing(before) = self.repo.load_outbound_source(target).await? else {
             anyhow::bail!("confirmed child is temporarily unavailable");
         };
-        let parent_run_key = if before.parent_run_key == Some(source.run_key) {
-            source.run_key
-        } else {
-            ensure!(
-                self.reset_child_relationship(&source, &before, initiation)
-                    .await?,
-                RecoveryError::InvalidIdentity {
-                    run: source.run_key,
-                    detail: "reset child release lineage mismatch"
-                }
-            );
-            before
-                .parent_run_key
-                .ok_or(RecoveryError::InvalidIdentity {
-                    run: source.run_key,
-                    detail: "reset child has no parent",
-                })?
-        };
+        ensure!(
+            self.child_release_matches(&source, &before, &release)
+                .await?,
+            RecoveryError::Obsolete
+        );
+        let parent_run_key = before.parent_run_key.ok_or(RecoveryError::Obsolete)?;
         attempt.validate(owner)?;
         if before.is_open() {
             self.destination(
@@ -790,6 +829,46 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         }
         Ok(())
     }
+}
+
+fn owes_release(child: &WorkflowState, initiation: i64, first: RunId) -> bool {
+    child.is_open()
+        && child.run_id == first
+        && child.first_execution_run_id.unwrap_or(child.run_id) == first
+        && child.parent_initiated_event_id == initiation
+        && child
+            .outbound
+            .as_ref()
+            .and_then(|o| o.child_gate.as_ref())
+            .is_some_and(|gate| {
+                !gate.released
+                    && Some(gate.parent_run_key) == child.parent_run_key
+                    && gate.initiating_event == initiation
+                    && gate.first_child_run_id == first
+            })
+}
+
+// A history recipe for a different target cannot spend this initiation's
+// committed seed, even if a remote caller supplied a valid operation key.
+fn check_initiation(
+    source: &WorkflowState,
+    id: i64,
+    namespace: tokeira_types::NamespaceId,
+    workflow: &tokeira_types::WorkflowId,
+) -> Result<()> {
+    ensure!(
+        source
+            .children
+            .get(&id)
+            .is_some_and(|c| c.namespace_id == namespace
+                && &c.child_workflow_id == workflow
+                && c.child_run_id.is_none()),
+        RecoveryError::InvalidIdentity {
+            run: source.run_key,
+            detail: "child initiation target mismatch"
+        }
+    );
+    Ok(())
 }
 
 // Freeze the transfer-time decision in the existing seed. As on a
@@ -910,6 +989,7 @@ pub(super) fn child_start_request(
             .into());
         }
     };
+    check_initiation(source, initiating_event, namespace_id, child_workflow_id)?;
     let seed = source
         .outbound
         .as_ref()

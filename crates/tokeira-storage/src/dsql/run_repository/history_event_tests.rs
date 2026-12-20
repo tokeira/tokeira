@@ -10,7 +10,9 @@ use tokeira_types::{Payload, Payloads};
 
 use super::{
     bulk_write_tests::Fixture,
-    load::{READ_HISTORY_BATCHES_SQL, READ_HISTORY_EVENT_BATCH_SQL},
+    load::{
+        READ_HISTORY_BATCHES_SQL, READ_HISTORY_EVENT_BATCH_SQL, READ_HISTORY_EVENT_SEQUENCE_SQL,
+    },
     *,
 };
 use crate::{
@@ -18,7 +20,8 @@ use crate::{
     bulk_write_tests::{commit, noise, timer, with_events},
     codec::{PreviousBacklogPayload, encode_backlog_payload_as_previous_release},
     history_event_tests::{
-        read_from_a_reset_successors_copied_batches, read_from_batches_of_any_size,
+        history_event_sequence_across_reset, read_from_a_reset_successors_copied_batches,
+        read_from_batches_of_any_size,
     },
     memory::projection_accumulator_tests::{
         activity_fixture, applied, following, fresh_transition,
@@ -41,13 +44,21 @@ async fn dsql_history_event_read_from_a_reset_successors_copied_batches() -> Res
     Ok(())
 }
 
+#[tokio::test]
+async fn dsql_history_event_sequence_across_reset() -> Result<()> {
+    if let Some(fixture) = Fixture::connect().await? {
+        history_event_sequence_across_reset(&fixture).await;
+    }
+    Ok(())
+}
+
 /// Batches the plan's run holds, and events in each.
 const PLAN_BATCHES: i64 = 5_000;
 const PLAN_EVENTS_PER_BATCH: i64 = 3;
 /// Batches in a page of the plan's paged read.
 const PLAN_PAGE: i64 = 4;
 
-/// On a run of 5,000 batches, the lookup reads the batch that holds an event near
+/// On a run of 5,000 batches, both lookups read the batch that holds an event near
 /// the end, and one near the start, with a backward scan of the primary key that
 /// starts at the event's id: both key columns in its index condition, no sort,
 /// and the limit pushed down to storage, which returns one row. The paged read's
@@ -101,47 +112,58 @@ async fn dsql_history_event_lookup_plan() -> Result<()> {
             .expect("the run holds the event");
         assert_eq!(event.event_id, event_id);
 
-        let mut explain = QueryBuilder::<sqlx::Postgres>::new("EXPLAIN ANALYZE ");
-        explain.push(READ_HISTORY_EVENT_BATCH_SQL);
-        let plan = explain
-            .build_query_as::<(String,)>()
-            .bind(run_key.0)
-            .bind(event_id)
-            .fetch_all(&fixture.pool)
-            .await?;
-        let lines = plan.iter().map(|(line,)| line.as_str()).collect::<Vec<_>>();
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("Scan Backward using history_batch_pkey")),
-            "a backward scan of the primary key: {lines:#?}"
+        let first = event_id - (event_id - 1) % PLAN_EVENTS_PER_BATCH;
+        assert_eq!(
+            repo.history_event_sequence(run_key, event_id).await?,
+            Some(TransitionSeq(u64::try_from(first)?))
         );
-        assert!(
-            lines.iter().any(|line| line.contains("Index Cond:")
-                && line.contains("run_key =")
-                && line.contains("first_event_id <=")),
-            "both key columns in the index condition: {lines:#?}"
-        );
-        assert!(
-            !lines.iter().any(|line| line.contains("Sort")),
-            "no sort: {lines:#?}"
-        );
-        assert!(
-            lines.iter().any(|line| line.trim() == "Limit: 1"),
-            "the limit pushed down to storage: {lines:#?}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("Storage Scan") && line.contains("actual rows=1 ")),
-            "storage returns one row: {lines:#?}"
-        );
-        report.push_str(&format!(
-            "Event {event_id} of a run of {PLAN_BATCHES} batches:\n"
-        ));
-        for line in lines {
-            report.push_str(line);
-            report.push('\n');
+
+        for (lookup, sql) in [
+            ("batch", READ_HISTORY_EVENT_BATCH_SQL),
+            ("sequence", READ_HISTORY_EVENT_SEQUENCE_SQL),
+        ] {
+            let mut explain = QueryBuilder::<sqlx::Postgres>::new("EXPLAIN ANALYZE ");
+            explain.push(sql);
+            let plan = explain
+                .build_query_as::<(String,)>()
+                .bind(run_key.0)
+                .bind(event_id)
+                .fetch_all(&fixture.pool)
+                .await?;
+            let lines = plan.iter().map(|(line,)| line.as_str()).collect::<Vec<_>>();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("Scan Backward using history_batch_pkey")),
+                "a backward scan of the primary key: {lines:#?}"
+            );
+            assert!(
+                lines.iter().any(|line| line.contains("Index Cond:")
+                    && line.contains("run_key =")
+                    && line.contains("first_event_id <=")),
+                "both key columns in the index condition: {lines:#?}"
+            );
+            assert!(
+                !lines.iter().any(|line| line.contains("Sort")),
+                "no sort: {lines:#?}"
+            );
+            assert!(
+                lines.iter().any(|line| line.trim() == "Limit: 1"),
+                "the limit pushed down to storage: {lines:#?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("Storage Scan") && line.contains("actual rows=1 ")),
+                "storage returns one row: {lines:#?}"
+            );
+            report.push_str(&format!(
+                "Event {event_id} {lookup} of a run of {PLAN_BATCHES} batches:\n"
+            ));
+            for line in lines {
+                report.push_str(line);
+                report.push('\n');
+            }
         }
     }
     // A page from the run's first batch. The table holds this run alone, so a

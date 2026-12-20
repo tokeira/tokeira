@@ -2139,6 +2139,14 @@ pub enum ChildStartResult {
     },
     /// The child could not be started (e.g. already exists).
     Failed { cause: String },
+    /// A copied initiation found an existing chain. Matching the parent
+    /// family alone does not authorize opening the first task gate.
+    Reconnected {
+        /// First run of the verified chain, even when its latest run closed.
+        child_run_id: RunId,
+        /// True only for the original initiation with an outstanding gate.
+        release: bool,
+    },
 }
 
 /// Additional proof and attributes required by durable child-result delivery.

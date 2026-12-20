@@ -425,3 +425,510 @@ async fn child_replacement_retains_incumbents_parent_and_child_close_obligations
     assert!(kinds.contains(&IntentKind::ChildResult));
     assert!(kinds.contains(&IntentKind::ParentClose));
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(100))]
+    // Feature: v132-child-workflow-ids, Property 3
+    // A fork may reconnect both requests, but only the actual initiation owns the gate.
+    #[test]
+    fn reset_reconnects_copied_starts_only(
+        seed in any::<u64>(),
+        reverse in any::<bool>(),
+        policy in 0u8..4,
+        closed in any::<bool>()
+    ) {
+        executor().block_on(Box::pin(reconnect_case(seed, reverse, policy, closed)));
+    }
+}
+
+async fn reconnect_case(seed: u64, reverse: bool, policy: u8, closed: bool) {
+    let f = Fixture::new(seed).await;
+    let mut other = f.child_command(vec![1]);
+    if let WorkflowCommand::StartChildWorkflow { reuse_policy, .. } = &mut other {
+        *reuse_policy = [
+            WorkflowIdReusePolicy::AllowDuplicate,
+            WorkflowIdReusePolicy::AllowDuplicateFailedOnly,
+            WorkflowIdReusePolicy::RejectDuplicate,
+            WorkflowIdReusePolicy::TerminateIfRunning,
+        ][usize::from(policy)];
+    }
+    let mut commands = vec![f.child_command(vec![0]), other];
+    if reverse {
+        commands.reverse();
+    }
+    let parent = f.complete(&f.source, commands).await;
+    let mut starts = tokeira_storage::derive_operations(&parent, ShardId(0)).unwrap();
+    if reverse {
+        starts.reverse();
+    }
+    let actual = starts[0].incarnation.key.initiating_event;
+    let sibling = starts[1].incarnation.key.initiating_event;
+    drive(&f, starts[0].clone()).await.unwrap();
+    let child = state(&f.repo, chosen(&f, &starts[0]).await).await;
+    let fork_event_id = f.complete(&f.source, Vec::new()).await.last_event_id;
+    if closed {
+        terminal(&f, child.run_key).await;
+    }
+    let runtime = TokeiraRuntime::new_with_config(f.repo.clone(), RuntimeConfig::default());
+    let next = reset_at(&f, &runtime, &f.source, fork_event_id).await;
+    let _runtime = Fixture::advance_after_restart(runtime).await;
+    let reset = state(&f.repo, next.run_key).await;
+    assert_eq!(
+        reset.children.get(&sibling).and_then(|c| c.child_run_id),
+        Some(child.run_id)
+    );
+    assert!(
+        !reset
+            .outbound
+            .as_ref()
+            .unwrap()
+            .child_releases
+            .contains_key(&sibling)
+    );
+    if !closed {
+        assert_eq!(reset.children[&actual].child_run_id, Some(child.run_id));
+        let gate = state(&f.repo, child.run_key)
+            .await
+            .outbound
+            .unwrap()
+            .child_gate
+            .unwrap();
+        assert!(gate.released);
+        assert_eq!(gate.initiating_event, actual);
+    }
+}
+
+async fn reset_at(
+    f: &Fixture,
+    runtime: &TokeiraRuntime<Repository>,
+    base: &StartRequest,
+    fork: i64,
+) -> StartRequest {
+    let mut context = RequestContext::unattributed(base.now);
+    context.request_id.0 = format!("reset-{}", base.run_id.0);
+    let result = runtime
+        .reset_workflow(
+            ExecutionRef {
+                namespace_id: base.namespace_id,
+                workflow_id: base.workflow_id.clone(),
+                run_id: Some(base.run_id),
+            },
+            tokeira_kernel::ResetRequest {
+                fork_event_id: fork,
+                new_run_id: RunId::new(),
+                reapply_exclude_signal: false,
+                reapply_exclude_update: false,
+                reapply_exclude_all: true,
+                post_reset_versioning_overrides: Vec::new(),
+                expected_current_run_key: None,
+                reason: "child redirect".into(),
+                request: context,
+                now: base.now,
+            },
+        )
+        .await
+        .unwrap();
+    let mut next = base.clone();
+    next.run_id = result.successor_run_id;
+    next.run_key = result.successor_run_key;
+    assert_eq!(
+        state(&f.repo, next.run_key).await.original_execution_run_id,
+        Some(f.source.run_id)
+    );
+    next
+}
+
+async fn signal_and_finish(f: &Fixture, run: &StartRequest) -> i64 {
+    applied(
+        f.lane
+            .submit(
+                run.run_key,
+                Command::Signal(tokeira_kernel::SignalRequest {
+                    signal_name: "fork".into(),
+                    input: Payloads::default(),
+                    header: None,
+                    links: Vec::new(),
+                    request: RequestContext::unattributed(run.now),
+                    now: run.now,
+                }),
+            )
+            .await
+            .unwrap(),
+    );
+    f.complete(run, Vec::new()).await.last_event_id
+}
+
+async fn terminal(f: &Fixture, run: RunKey) {
+    applied(
+        f.lane
+            .submit(
+                run,
+                Command::Terminate(tokeira_kernel::TerminateRequest {
+                    first_execution_run_id: None,
+                    reason: "closed".into(),
+                    details: None,
+                    identity: "test".into(),
+                    links: Vec::new(),
+                    request: RequestContext::unattributed(f.source.now),
+                    now: f.source.now,
+                }),
+            )
+            .await
+            .unwrap(),
+    );
+}
+
+async fn redirected_case(seed: u64, copied: bool, hops: usize, direct: bool) {
+    let mut f = Fixture::new(seed).await;
+    f.repo.hold_discovery.store(true, Ordering::SeqCst);
+    let runtime = TokeiraRuntime::new_with_config(f.repo.clone(), RuntimeConfig::default());
+    let parent = f
+        .complete(
+            &f.source,
+            (0..4).map(|i| f.child_command(vec![i])).collect(),
+        )
+        .await;
+    let (&id, entry) = parent.children.last_key_value().unwrap();
+    assert_eq!(entry.child_workflow_id, f.target.workflow_id);
+    f.target.parent_run_key = Some(f.source.run_key);
+    f.target.parent_run_id = Some(f.source.run_id);
+    f.target.parent_workflow_id = Some(f.source.workflow_id.clone());
+    f.target.parent_namespace_id = Some(f.source.namespace_id);
+    f.target.parent_initiated_event_id = id;
+    applied(
+        f.lane
+            .submit(f.target.run_key, Command::Start(f.target.clone()))
+            .await
+            .unwrap(),
+    );
+    let fork = if copied {
+        signal_and_finish(&f, &f.source).await
+    } else {
+        4
+    };
+    let mut next = reset_at(&f, &runtime, &f.source, fork).await;
+    if !copied {
+        let fresh = f.complete(&next, vec![f.child_command(vec![3])]).await;
+        assert_eq!(fresh.children[&id].child_workflow_id, f.target.workflow_id);
+    }
+    for _ in 1..hops {
+        let fork = signal_and_finish(&f, &next).await;
+        next = reset_at(&f, &runtime, &next, fork).await;
+    }
+    let before = state(&f.repo, next.run_key).await;
+    assert!(before.children[&id].child_run_id.is_none());
+    assert!(
+        !before
+            .outbound
+            .as_ref()
+            .unwrap()
+            .child_seeds
+            .contains_key(&id)
+    );
+    assert_eq!(
+        tokeira_storage::derive_operations(&before, ShardId(0))
+            .unwrap()
+            .len(),
+        before.children.len()
+    );
+    terminal(&f, f.target.run_key).await;
+    let intent = f
+        .repo
+        .inner
+        .read_intent_page(ShardId(0), tokeira_storage::ScanBound::Capture, None, 100)
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|r| r.key.kind == IntentKind::ChildResult)
+        .unwrap();
+    let attempt = Attempt::capture(&f.owner, ShardId(0)).unwrap();
+    if direct {
+        let reference = OutboundDeliveryReference {
+            authority: DeliveryGuard::Intent(intent.key),
+            source_fence: WriteFence::Unfenced,
+            phase: DeliveryPhase::ChildResult,
+            destination: next.run_key,
+            destination_home: ShardId(0),
+        };
+        assert_eq!(
+            f.publisher()
+                .receive_outbound(&reference, attempt.clone(), &f.owner)
+                .await
+                .is_ok(),
+            copied
+        );
+    }
+    f.publisher()
+        .drive_outbound_intent(intent, attempt, &f.owner)
+        .await
+        .unwrap();
+    assert!(f.repo.load_intent(intent.key).await.unwrap().is_none());
+    let after = state(&f.repo, next.run_key).await;
+    if copied {
+        let mut expected = before.children;
+        expected.remove(&id);
+        assert_eq!(after.children, expected);
+        let events = f
+            .repo
+            .read_history(next.run_key, before.last_event_id, 10)
+            .await
+            .unwrap();
+        assert!(matches!(events[0].kind,
+            HistoryEventKind::ChildWorkflowExecutionStarted {
+                initiated_event_id, child_run_id, ..
+            } if initiated_event_id == id && child_run_id == f.target.run_id
+        ));
+        assert!(matches!(events[1].kind,
+            HistoryEventKind::ChildWorkflowExecutionTerminatedV2 {
+                initiated_event_id, started_event_id, ..
+            } if initiated_event_id == id && started_event_id == events[0].event_id
+        ));
+    } else {
+        assert_eq!(after, before);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(100))]
+    // Feature: v132-child-workflow-ids, Property 3
+    // A result with no seed may fill in Started only across an unbroken sequence of copies.
+    #[test]
+    fn reset_checks_unseeded_results_at_every_hop(
+        seed in any::<u64>(),
+        copied in any::<bool>(),
+        hops in 1usize..4,
+        direct in any::<bool>()
+    ) {
+        executor().block_on(Box::pin(redirected_case(seed, copied, hops, direct)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reset_parent_close_honours_only_the_actual_initiation_after_deletion() {
+    Box::pin(async {
+        for abandon in [false, true] {
+            let f = Fixture::new(8756).await;
+            f.repo.hold_discovery.store(true, Ordering::SeqCst);
+            let mut commands = vec![f.child_command(vec![1]), f.child_command(vec![2])];
+            if let WorkflowCommand::StartChildWorkflow {
+                parent_close_policy,
+                ..
+            } = &mut commands[usize::from(!abandon)]
+            {
+                *parent_close_policy = ParentClosePolicy::Abandon;
+            }
+            let parent = f.complete(&f.source, commands).await;
+            let starts = tokeira_storage::derive_operations(&parent, ShardId(0)).unwrap();
+            drive(&f, starts[0].clone()).await.unwrap();
+            let target = chosen(&f, &starts[0]).await;
+            let fork = f.complete(&f.source, Vec::new()).await.last_event_id;
+            let runtime = TokeiraRuntime::new_with_config(f.repo.clone(), RuntimeConfig::default());
+            let next = reset_at(&f, &runtime, &f.source, fork).await;
+            let reset = state(&f.repo, next.run_key).await;
+            for op in tokeira_storage::derive_operations(&reset, ShardId(0)).unwrap() {
+                drive(&f, op).await.unwrap();
+            }
+            terminal(&f, next.run_key).await;
+            let closed = state(&f.repo, next.run_key).await;
+            f.repo
+                .delete_run_for_bundle(
+                    next.run_key,
+                    ShardId(0),
+                    tokeira_storage::DeleteRunRequest {
+                        expected_seq: closed.transition_seq,
+                        deleted_at: next.now,
+                    },
+                    WriteFence::Unfenced,
+                )
+                .await
+                .unwrap();
+            f.repo.purge_run(next.run_key).await.unwrap();
+            let work = f
+                .repo
+                .inner
+                .read_intent_page(ShardId(0), tokeira_storage::ScanBound::Capture, None, 100)
+                .await
+                .unwrap()
+                .rows;
+            let intent = work
+                .into_iter()
+                .find(|d| d.key.kind == IntentKind::ParentClose && d.key.source_run == next.run_key)
+                .unwrap();
+            f.publisher()
+                .drive_outbound_intent(
+                    intent,
+                    Attempt::capture(&f.owner, ShardId(0)).unwrap(),
+                    &f.owner,
+                )
+                .await
+                .unwrap();
+            assert!(f.repo.load_intent(intent.key).await.unwrap().is_none());
+            assert_eq!(state(&f.repo, target).await.is_open(), abandon);
+        }
+    })
+    .await;
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(100))]
+    // Feature: v132-child-workflow-ids, Property 3
+    // An unused reservation yields to a related chain only for a copied initiation.
+    #[test]
+    fn reset_distinguishes_fresh_starts_and_unused_seeds(
+        seed in any::<u64>(),
+        copied in any::<bool>(),
+        target in 0u8..3,
+        own_gate in any::<bool>()
+    ) {
+        executor().block_on(Box::pin(reservation_case(seed, copied, target, own_gate)));
+    }
+}
+
+async fn reservation_case(seed: u64, copied: bool, target: u8, own_gate: bool) {
+    let mut f = Fixture::new(seed).await;
+    f.repo.hold_discovery.store(true, Ordering::SeqCst);
+    f.complete(&f.source, vec![f.child_command(vec![0])]).await;
+    let fork = if copied {
+        signal_and_finish(&f, &f.source).await
+    } else {
+        4
+    };
+    let runtime = TokeiraRuntime::new_with_config(f.repo.clone(), RuntimeConfig::default());
+    let next = reset_at(&f, &runtime, &f.source, fork).await;
+    if !copied {
+        f.complete(&next, vec![f.child_command(vec![1])]).await;
+    }
+    let before = state(&f.repo, next.run_key).await;
+    let mut rows = tokeira_storage::derive_operations(&before, ShardId(0)).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = rows.pop().unwrap();
+    let id = row.incarnation.key.initiating_event;
+    f.repo.fail_outbound_before.store(1, Ordering::SeqCst);
+    assert!(drive(&f, row.clone()).await.is_err());
+    let reserved = state(&f.repo, next.run_key)
+        .await
+        .outbound
+        .unwrap()
+        .child_seeds[&id]
+        .child_run_id;
+    if target != 0 {
+        let parent = if target == 1 {
+            f.source.clone()
+        } else {
+            request("other", seed)
+        };
+        f.target.parent_run_key = Some(parent.run_key);
+        f.target.parent_namespace_id = Some(parent.namespace_id);
+        f.target.parent_workflow_id = Some(parent.workflow_id);
+        f.target.parent_run_id = Some(parent.run_id);
+        f.target.parent_initiated_event_id = if own_gate { id } else { id + 1 };
+        applied(
+            f.lane
+                .submit(f.target.run_key, Command::Start(f.target.clone()))
+                .await
+                .unwrap(),
+        );
+    }
+    drive(&f, row).await.unwrap();
+    let after = state(&f.repo, next.run_key).await;
+    let outbound = after.outbound.as_ref().unwrap();
+    if target == 0 {
+        assert_eq!(after.children[&id].child_run_id, Some(reserved));
+        assert_eq!(outbound.child_releases[&id].child_run_id, reserved);
+    } else if copied && target == 1 {
+        assert_eq!(after.children[&id].child_run_id, Some(f.target.run_id));
+        assert!(!outbound.child_seeds.contains_key(&id));
+        assert_eq!(outbound.child_releases.contains_key(&id), own_gate);
+    } else {
+        assert!(after.children.is_empty());
+        assert!(outbound.child_releases.is_empty());
+        let answers = f
+            .repo
+            .read_history(next.run_key, before.last_event_id, 10)
+            .await
+            .unwrap();
+        assert!(answers.iter().any(|event| matches!(
+            &event.kind,
+            HistoryEventKind::StartChildWorkflowExecutionFailed { initiated_event_id, cause, .. }
+                if *initiated_event_id == id && cause == "WORKFLOW_ALREADY_EXISTS"
+        )));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn child_retry_sees_own_creation_before_sibling_size_fallback() {
+    Box::pin(async {
+        let f = Fixture::new(8760).await;
+        let parent = f
+            .complete(
+                &f.source,
+                vec![f.child_command(vec![1]), replacing_command(&f)],
+            )
+            .await;
+        let starts = tokeira_storage::derive_operations(&parent, ShardId(0)).unwrap();
+        let first = starts[0].incarnation.key.initiating_event;
+        let second = starts[1].incarnation.key.initiating_event;
+        f.repo.fail_outbound_before.store(2, Ordering::SeqCst);
+        f.repo.lose_outbound_reply.store(1, Ordering::SeqCst);
+        assert!(drive(&f, starts[0].clone()).await.is_err());
+        let incumbent = chosen(&f, &starts[0]).await;
+        *f.repo.missed_probe.lock().unwrap() = Some(incumbent);
+        drive(&f, starts[0].clone()).await.unwrap();
+        let parent = state(&f.repo, f.source.run_key).await;
+        assert_eq!(
+            parent
+                .children
+                .get(&first)
+                .and_then(|entry| entry.child_run_id),
+            Some(state(&f.repo, incumbent).await.run_id)
+        );
+        assert!(parent.children[&second].child_run_id.is_none());
+        f.repo.refuse_pair.store(true, Ordering::SeqCst);
+        drive(&f, starts[1].clone()).await.unwrap();
+        let replacement = chosen(&f, &starts[1]).await;
+        assert_eq!(
+            f.repo.load_run(replacement).await.unwrap(),
+            LoadedRun::Absent
+        );
+        let intent = f
+            .repo
+            .read_intent_page(ShardId(0), tokeira_storage::ScanBound::Capture, None, 100)
+            .await
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|d| d.key.source_run == incumbent && d.key.kind == IntentKind::ChildResult)
+            .unwrap();
+        f.publisher()
+            .drive_outbound_intent(
+                intent,
+                Attempt::capture(&f.owner, ShardId(0)).unwrap(),
+                &f.owner,
+            )
+            .await
+            .unwrap();
+        assert!(f.repo.load_intent(intent.key).await.unwrap().is_none());
+        drive(&f, starts[1].clone()).await.unwrap();
+        let parent = state(&f.repo, f.source.run_key).await;
+        assert!(!parent.children.contains_key(&first));
+        let child = state(&f.repo, replacement).await;
+        assert_eq!(parent.children[&second].child_run_id, Some(child.run_id));
+        assert_eq!(child.parent_initiated_event_id, second);
+        assert_terminate(
+            &f.repo.read_history(incumbent, 0, 100).await.unwrap(),
+            child.run_id,
+        );
+        let releases = tokeira_storage::derive_operations(&parent, ShardId(0)).unwrap();
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].incarnation.key.initiating_event, second);
+        drive(&f, releases[0].clone()).await.unwrap();
+        assert!(
+            state(&f.repo, replacement)
+                .await
+                .pending_workflow_task
+                .is_some()
+        );
+    })
+    .await;
+}

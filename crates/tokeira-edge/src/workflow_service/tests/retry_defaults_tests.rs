@@ -1,5 +1,5 @@
 //! Workflow retry admission through command history and persisted successors.
-//! Both schedule drivers resolve defaults and timeouts only when the action fires.
+//! Manual and automatic schedule starts share retry defaults and timeout bounds at firing.
 
 use super::*;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -640,7 +640,7 @@ pub(super) fn schedule(policy: Option<RetryPolicy>) -> schedule::Schedule {
 
 async fn fire_schedule(
     service: &WorkflowService,
-    runtime: &TokeiraRuntime<InMemoryStore>,
+    runtime: &Arc<TokeiraRuntime<InMemoryStore>>,
     id: &tokeira_runtime::ScheduleId,
     now: OffsetDateTime,
     engine: bool,
@@ -659,9 +659,20 @@ async fn fire_schedule(
         .unwrap();
     } else {
         service
-            .trigger_scheduled_workflow(tokeira_types::DEFAULT_NAMESPACE_ID, id, now, now)
+            .apply_schedule_patch(
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                id,
+                SchedulePatch {
+                    trigger_immediately: Some(TriggerImmediately {
+                        overlap_policy: None,
+                        scheduled_time: None,
+                    }),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
+        tokeira_runtime::reconcile_running_workflows(&service.schedule_store, runtime).await;
     }
 }
 
@@ -846,7 +857,7 @@ async fn schedule_engine_retry_defaults_apply_when_fired() {
 // one with the token read before a pause does not.
 #[tokio::test(start_paused = true)]
 async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
-    let (service, _runtime, clock) = fixture().await;
+    let (service, runtime, clock) = fixture().await;
     let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let (_, id, entry, _) = schedule_translate::create_schedule_request_to_edge(
         workflowservice::CreateScheduleRequest {
@@ -862,7 +873,8 @@ async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
     let token = service.schedule_store.create(entry).unwrap();
     let patch = |pause: Option<&str>| SchedulePatch {
         trigger_immediately: pause.is_none().then_some(TriggerImmediately {
-            overlap_policy: OverlapPolicy::AllowAll,
+            overlap_policy: Some(OverlapPolicy::AllowAll),
+            scheduled_time: None,
         }),
         backfill_request: Vec::new(),
         pause: pause.map(str::to_owned),
@@ -873,6 +885,7 @@ async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
         .apply_schedule_patch(namespace_id, &id, patch(None))
         .await
         .unwrap();
+    tokeira_runtime::reconcile_running_workflows(&service.schedule_store, &runtime).await;
     let triggered = service.schedule_store.describe(namespace_id, &id).unwrap();
     assert_eq!(triggered.info.action_count, 1);
     assert_eq!(triggered.conflict_token, token);
@@ -881,6 +894,7 @@ async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
         .apply_schedule_patch(namespace_id, &id, patch(Some("held")))
         .await
         .unwrap();
+    tokeira_runtime::reconcile_running_workflows(&service.schedule_store, &runtime).await;
     assert!(
         service
             .schedule_store
@@ -901,6 +915,7 @@ async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
         .apply_schedule_patch(namespace_id, &id, both)
         .await
         .unwrap();
+    tokeira_runtime::reconcile_running_workflows(&service.schedule_store, &runtime).await;
     let released = service.schedule_store.describe(namespace_id, &id).unwrap();
     let number = |token: &[u8]| u64::from_be_bytes(token.try_into().unwrap());
     assert_eq!(

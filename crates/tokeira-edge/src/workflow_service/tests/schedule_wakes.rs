@@ -35,7 +35,6 @@ const EPOCH: i64 = 1_700_000_000;
 
 struct Scheduler {
     grpc: WorkflowServiceGrpc,
-    patch_actions_finished: Arc<tokio::sync::Notify>,
     runtime: Arc<TokeiraRuntime<InMemoryStore>>,
     store: Arc<ScheduleStore>,
     clock: Arc<TestClock>,
@@ -64,7 +63,6 @@ impl Scheduler {
         clock.advance(EPOCH * 1000);
         let last_tick = clock.now();
         let store = service.schedule_store();
-        let patch_actions_finished = Arc::clone(&service.patch_actions_finished);
         let grpc = WorkflowServiceGrpc::new(service);
         grpc.create_schedule(Request::new(CreateScheduleRequest {
             namespace: "default".into(),
@@ -77,7 +75,6 @@ impl Scheduler {
         .unwrap();
         Self {
             grpc,
-            patch_actions_finished,
             runtime,
             store,
             clock,
@@ -92,6 +89,7 @@ impl Scheduler {
                 .advance((next - self.clock.now()).whole_milliseconds() as i64);
             evaluate_all_schedules(&self.store, &self.runtime, self.last_tick, next).await;
             self.last_tick = next;
+            self.settle_starts().await;
         }
     }
 
@@ -153,9 +151,11 @@ async fn finished_run(buffer: bool) -> Scheduler {
         ..Default::default()
     };
     scheduler.patch(trigger()).await;
+    scheduler.settle_starts().await;
     if buffer {
         scheduler.through(1).await;
         scheduler.patch(trigger()).await;
+        scheduler.settle_starts().await;
         assert_eq!(scheduler.entry().info.buffer_size, 1);
     }
     scheduler.through(19).await;
@@ -177,7 +177,6 @@ async fn skip_refreshes_a_run_that_finished_between_the_tick_and_the_patch() {
     scheduler.clock.advance(300);
     scheduler
         .patch(SchedulePatch {
-            pause: "hold".into(),
             ..Default::default()
         })
         .await;
@@ -211,7 +210,7 @@ async fn a_patch_passes_a_held_buffered_start_and_skip_sees_its_outcome() {
         () = scheduler.patch(SchedulePatch { pause: "hold".into(), ..Default::default() }) => {}
         () = std::future::ready(()) => panic!("patch waited for the buffered start"),
     }
-    assert!(scheduler.entry().state.paused);
+    assert!(!scheduler.entry().state.paused);
     release.notify_one();
     scheduler.settle_starts().await;
     let entry = scheduler.entry();
@@ -224,12 +223,14 @@ async fn a_patch_passes_a_held_buffered_start_and_skip_sees_its_outcome() {
     );
 }
 
+// Waiting for the replacement calendar cannot reorder an accepted patch
+// ahead of the automatic times or give it a superseded action.
+// service/worker/scheduler/workflow.go:312-335,363-368,1390-1434 @ v1.32.0
 #[cfg(feature = "test-support")]
 #[tokio::test(start_paused = true)]
-async fn cancelling_an_update_after_charging_keeps_the_run_tracked() {
-    let mut scheduler = Scheduler::new(true).await;
-    scheduler.through(19).await;
-    scheduler.clock.advance(500);
+async fn a_trigger_during_a_jitter_permit_wait_uses_the_new_action() {
+    let scheduler = Scheduler::new(false).await;
+    scheduler.clock.advance(19_500);
     let mut permits = Vec::new();
     loop {
         tokio::select! {
@@ -238,58 +239,65 @@ async fn cancelling_an_update_after_charging_keeps_the_run_tracked() {
             () = std::future::ready(()) => break,
         }
     }
-    let (started, release) = scheduler.store.hold_next_start();
-    {
-        let mut update = std::pin::pin!(scheduler.grpc.update_schedule(Request::new(
-            UpdateScheduleRequest {
-                namespace: "default".into(),
-                schedule_id: ID.into(),
-                request_id: "update".into(),
-                schedule: Some(definition(true)),
-                ..Default::default()
-            }
-        )));
-        tokio::select! {
-            biased;
-            _ = &mut update => panic!("jitter search passed the held permits"),
-            () = std::future::ready(()) => {}
-        }
-        let charged = scheduler.entry();
-        assert_eq!(charged.state.remaining_actions, 0);
-        assert!(charged.info.recent_actions.is_empty());
-        assert!(charged.info.update_time.is_none());
-        tokio::select! {
-            biased;
-            () = scheduler.patch(SchedulePatch { pause: "hold".into(), ..Default::default() }) => {}
-            () = std::future::ready(()) => panic!("pause waited for another change's search permit"),
-        }
-        assert!(scheduler.entry().state.paused);
-    }
-    started.notified().await;
-    release.notify_one();
-    drop(permits);
+    let mut replacement = definition(false);
+    let Some(schedule_action::Action::StartWorkflow(action)) =
+        replacement.action.as_mut().unwrap().action.as_mut()
+    else {
+        panic!("missing workflow")
+    };
+    action.workflow_id = "new".into();
     scheduler
-        .patch(SchedulePatch {
-            pause: "hold".into(),
+        .grpc
+        .update_schedule(Request::new(UpdateScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: ID.into(),
+            request_id: "update".into(),
+            schedule: Some(replacement),
             ..Default::default()
-        })
-        .await;
-    scheduler.settle_starts().await;
-    scheduler.assert_scheduled_start();
-    let entry = scheduler.entry();
-    assert!(entry.state.paused);
-    let run = entry.info.recent_actions[0]
-        .start_workflow_result
-        .as_ref()
+        }))
+        .await
         .unwrap();
+    scheduler.store.wait_for_executor_search().await;
+    scheduler.clock.advance(1_000);
+    tokio::select! {
+        biased;
+        () = scheduler.patch(SchedulePatch {
+            trigger_immediately:Some(TriggerImmediatelyRequest {
+                overlap_policy: ScheduleOverlapPolicy::AllowAll as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }) => {}
+        () = std::future::ready(()) => panic!("patch waited for a calendar permit"),
+    }
+    assert!(scheduler.entry().info.update_time.is_none());
+    assert_eq!(scheduler.entry().info.action_count, 0);
+    drop(permits);
+    scheduler.settle_starts().await;
+    let info = scheduler.entry().info;
     assert_eq!(
-        entry.info.running_workflows.as_slice(),
-        std::slice::from_ref(run)
+        info.update_time,
+        Some(info.create_time + Duration::milliseconds(19_500))
     );
+    assert_eq!(info.action_count, 2);
+    assert_eq!(
+        info.recent_actions[0].schedule_time,
+        info.create_time + Duration::milliseconds(19_389)
+    );
+    assert_eq!(info.recent_actions[1].schedule_time, scheduler.clock.now());
+    assert!(info.recent_actions.iter().all(|a| {
+        a.start_workflow_result
+            .as_ref()
+            .unwrap()
+            .workflow_id
+            .0
+            .starts_with("new")
+    }));
 }
 
+// service/worker/scheduler/workflow.go:312-325,508-517,1413-1419 @ v1.32.0
 #[tokio::test(start_paused = true)]
-async fn a_pause_after_the_due_time_preserves_the_earlier_start() {
+async fn a_pause_suppresses_an_automatic_start_admitted_in_the_same_wake() {
     let mut scheduler = Scheduler::new(false).await;
     scheduler.through(19).await;
     scheduler.clock.advance(500);
@@ -299,11 +307,11 @@ async fn a_pause_after_the_due_time_preserves_the_earlier_start() {
             ..Default::default()
         })
         .await;
-    assert!(scheduler.entry().state.paused);
     scheduler.settle_starts().await;
-    scheduler.assert_scheduled_start();
+    assert!(scheduler.entry().state.paused);
+    assert_eq!(scheduler.entry().info.action_count, 0);
     scheduler.through(20).await;
-    scheduler.assert_scheduled_start();
+    assert_eq!(scheduler.entry().info.action_count, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -317,7 +325,7 @@ async fn skip_gives_the_due_start_priority_over_a_later_trigger() {
             ..Default::default()
         })
         .await;
-    scheduler.patch_actions_finished.notified().await;
+    scheduler.settle_starts().await;
     scheduler.assert_scheduled_start();
     assert_eq!(scheduler.entry().info.overlap_skipped, 1);
     scheduler.through(20).await;
@@ -326,17 +334,59 @@ async fn skip_gives_the_due_start_priority_over_a_later_trigger() {
 
 #[cfg(feature = "test-support")]
 #[tokio::test(start_paused = true)]
+async fn a_held_start_and_waiting_trigger_record_their_success_time() {
+    let scheduler = Scheduler::new(false).await;
+    let mut entry = scheduler.entry();
+    entry.policies.catchup_window = Duration::seconds(10);
+    scheduler
+        .store
+        .replace(entry, false, scheduler.clock.now())
+        .unwrap();
+    let (started, release) = scheduler.store.hold_next_start();
+    scheduler.clock.advance(20_500);
+    let triggered = scheduler.clock.now();
+    scheduler
+        .patch(SchedulePatch {
+            trigger_immediately: Some(TriggerImmediatelyRequest {
+                overlap_policy: ScheduleOverlapPolicy::AllowAll as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await;
+    started.notified().await;
+    scheduler.clock.advance(11_000);
+    assert!(scheduler.entry().info.recent_actions.is_empty());
+    release.notify_one();
+    scheduler.settle_starts().await;
+    let info = scheduler.entry().info;
+    assert_eq!(info.missed_catchup_window, 0);
+    assert_eq!(info.recent_actions.len(), 2);
+    // The AllowAll trigger starts before the one non-overlapping
+    // selection (service/worker/scheduler/workflow.go:1408-1419 @ v1.32.0).
+    assert_eq!(info.recent_actions[0].schedule_time, triggered);
+    assert_eq!(
+        info.recent_actions[1].schedule_time,
+        info.create_time + Duration::milliseconds(19_389)
+    );
+    assert_eq!(info.recent_actions[0].actual_time, scheduler.clock.now());
+    assert_eq!(info.recent_actions[1].actual_time, scheduler.clock.now());
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(start_paused = true)]
 async fn engine_shutdown_abandons_a_trigger_waiting_for_a_held_start() {
     let scheduler = Scheduler::new(false).await;
     let (started, _release) = scheduler.store.hold_next_start();
     scheduler.clock.advance(19_500);
+    scheduler.patch(SchedulePatch::default()).await;
+    started.notified().await;
     scheduler
         .patch(SchedulePatch {
             trigger_immediately: Some(Default::default()),
             ..Default::default()
         })
         .await;
-    started.notified().await;
     let cancel = tokio_util::sync::CancellationToken::new();
     let engine = run_schedule_engine(
         scheduler.store.clone(),
@@ -346,17 +396,16 @@ async fn engine_shutdown_abandons_a_trigger_waiting_for_a_held_start() {
     );
     cancel.cancel();
     engine.await.unwrap();
-    scheduler.patch_actions_finished.notified().await;
     assert_eq!(scheduler.entry().info.action_count, 0);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_due_start_spends_the_last_action_before_an_update_checks_its_token() {
+async fn an_update_checks_the_token_before_spending_a_due_action() {
     let mut scheduler = Scheduler::new(true).await;
     scheduler.through(19).await;
     let token = scheduler.describe().await.conflict_token;
     scheduler.clock.advance(500);
-    let error = scheduler
+    scheduler
         .grpc
         .update_schedule(Request::new(UpdateScheduleRequest {
             namespace: "default".into(),
@@ -367,14 +416,26 @@ async fn a_due_start_spends_the_last_action_before_an_update_checks_its_token() 
             ..Default::default()
         }))
         .await
-        .unwrap_err();
-    assert_eq!(error.code(), Code::FailedPrecondition);
+        .unwrap();
     scheduler.settle_starts().await;
     scheduler.assert_scheduled_start();
     let entry = scheduler.entry();
     assert_ne!(entry.conflict_token, token);
-    assert_eq!(entry.state.remaining_actions, 0);
-    assert!(entry.info.update_time.is_none());
+    assert!(!entry.state.limited_actions);
+    assert_eq!(entry.info.update_time, Some(scheduler.clock.now()));
+    let error = scheduler
+        .grpc
+        .update_schedule(Request::new(UpdateScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: ID.into(),
+            request_id: "conflict".into(),
+            conflict_token: token,
+            schedule: Some(schedule(None)),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
 }
 
 impl Scheduler {
@@ -427,6 +488,7 @@ async fn paused_previews_stay_put_until_unpause_skips_the_elapsed_range() {
             ..Default::default()
         })
         .await;
+    scheduler.settle_starts().await;
     let paused = scheduler.preview().await;
     scheduler.through(45).await;
     assert_eq!(scheduler.preview().await, paused);
@@ -436,6 +498,7 @@ async fn paused_previews_stay_put_until_unpause_skips_the_elapsed_range() {
             ..Default::default()
         })
         .await;
+    scheduler.settle_starts().await;
     assert_eq!(scheduler.preview().await[0], at(71_546));
     assert_eq!(scheduler.entry().info.action_count, 0);
 }
@@ -462,6 +525,7 @@ async fn an_update_rebuilds_the_preview_and_keeps_only_times_at_or_after_it() {
         }))
         .await
         .unwrap();
+    scheduler.settle_starts().await;
     let times = scheduler.preview().await;
     assert_eq!(times[0], at(19_389));
     assert_eq!(times[1].seconds / 10, (EPOCH + 20) / 10);
@@ -469,36 +533,21 @@ async fn an_update_rebuilds_the_preview_and_keeps_only_times_at_or_after_it() {
 
 #[cfg(feature = "test-support")]
 #[tokio::test(start_paused = true)]
-async fn a_pause_returns_with_its_due_start_claimed_before_the_permit() {
-    let mut scheduler = Scheduler::new(true).await;
-    scheduler.through(19).await;
-    scheduler.clock.advance(500);
-    let (started, release) = scheduler.store.hold_next_start();
-    tokio::select! {
-        biased;
-        () = scheduler.patch(SchedulePatch { pause: "hold".into(), ..Default::default() }) => {}
-        () = started.notified() => panic!("pause waited for its own start"),
-    }
-    started.notified().await;
-    let claimed = scheduler.entry();
-    assert!(claimed.state.paused);
-    assert_eq!(claimed.state.remaining_actions, 0);
-    assert!(claimed.info.recent_actions.is_empty());
-    release.notify_one();
-    scheduler
-        .patch(SchedulePatch {
-            unpause: "resume".into(),
-            ..Default::default()
-        })
-        .await;
+async fn a_pause_does_not_charge_a_suppressed_start() {
+    let scheduler = Scheduler::new(true).await;
+    scheduler.clock.advance(19_500);
+    scheduler.patch(pause()).await;
     scheduler.settle_starts().await;
-    scheduler.assert_scheduled_start();
-    assert_eq!(scheduler.entry().info.running_workflows.len(), 1);
+    let entry = scheduler.entry();
+    assert!(entry.state.paused);
+    assert_eq!(entry.state.remaining_actions, 1);
+    assert!(entry.info.recent_actions.is_empty());
 }
 
+// service/worker/scheduler/workflow.go:312-335,1003-1007,1390-1434 @ v1.32.0
 #[cfg(feature = "test-support")]
 #[tokio::test(start_paused = true)]
-async fn an_update_returns_before_its_due_starts_and_preserves_their_definition() {
+async fn an_update_returns_before_its_due_starts_and_supplies_their_definition() {
     let scheduler = Scheduler::new(false).await;
     let mut old = scheduler.entry();
     old.policies.overlap_policy = tokeira_runtime::OverlapPolicy::AllowAll;
@@ -511,6 +560,8 @@ async fn an_update_returns_before_its_due_starts_and_preserves_their_definition(
     scheduler.clock.advance(75_000);
     let mut replacement = definition(true);
     replacement.state.as_mut().unwrap().remaining_actions = 7;
+    replacement.policies.get_or_insert_default().overlap_policy =
+        ScheduleOverlapPolicy::AllowAll as i32;
     let Some(schedule_action::Action::StartWorkflow(action)) =
         replacement.action.as_mut().unwrap().action.as_mut()
     else {
@@ -532,7 +583,7 @@ async fn an_update_returns_before_its_due_starts_and_preserves_their_definition(
     started.notified().await;
     let changed = scheduler.entry();
     assert_eq!(changed.action.start_workflow.workflow_id.0, "replacement");
-    assert_eq!(changed.state.remaining_actions, 7);
+    assert_eq!(changed.state.remaining_actions, 4);
     assert_eq!(changed.info.action_count, 0);
     release.notify_one();
     scheduler
@@ -543,16 +594,9 @@ async fn an_update_returns_before_its_due_starts_and_preserves_their_definition(
         .await;
     scheduler.settle_starts().await;
     let entry = scheduler.entry();
-    assert_eq!(entry.state.remaining_actions, 7);
-    assert_eq!(entry.info.action_count, 2);
-    assert_eq!(entry.info.running_workflows.len(), 2);
-    assert!(
-        entry
-            .info
-            .running_workflows
-            .iter()
-            .all(|run| run.workflow_id.0.starts_with("scheduled"))
-    );
+    assert_eq!(entry.state.remaining_actions, 4);
+    assert!(entry.state.paused);
+    assert_replaced_actions(&entry, "replacement");
 }
 
 #[cfg(feature = "test-support")]
@@ -585,55 +629,36 @@ async fn a_pause_claims_the_buffered_release_before_deciding_skip() {
 
 #[cfg(feature = "test-support")]
 #[tokio::test(start_paused = true)]
-async fn a_later_pause_returns_while_the_first_patch_start_is_held_and_starts_stay_in_order() {
+async fn a_buffer_one_trigger_follows_the_due_times_in_the_same_buffer() {
     let scheduler = Scheduler::new(false).await;
     let mut old = scheduler.entry();
-    old.policies.overlap_policy = tokeira_runtime::OverlapPolicy::AllowAll;
+    old.policies.overlap_policy = tokeira_runtime::OverlapPolicy::BufferOne;
     scheduler
         .store
         .replace(old, false, scheduler.clock.now())
         .unwrap();
-    let (started, release) = scheduler.store.hold_next_start();
-    scheduler.clock.advance(19_500);
-    scheduler.patch(SchedulePatch::default()).await;
-    started.notified().await;
-    scheduler.clock.advance(55_500);
-    tokio::select! {
-        biased;
-        () = scheduler.patch(SchedulePatch { pause: "hold".into(), ..Default::default() }) => {}
-        () = std::future::ready(()) => panic!("pause waited for the earlier patch's start"),
-    }
-    assert!(scheduler.entry().state.paused);
-    assert_eq!(scheduler.entry().info.action_count, 0);
-    let mut replacement = definition(true);
-    replacement.spec.as_mut().unwrap().jitter = None;
-    tokio::select! {
-        biased;
-        result = scheduler.grpc.update_schedule(Request::new(UpdateScheduleRequest {
-            namespace: "default".into(),
-            schedule_id: ID.into(),
-            request_id: "update".into(),
-            schedule: Some(replacement),
+    scheduler.clock.advance(43_000);
+    // Automatic times precede the manual trigger. BufferOne retains the
+    // first waiting time (service/worker/scheduler/workflow.go:312-325,468-477
+    // and service/worker/scheduler/buffer.go:70-77 @ v1.32.0).
+    scheduler
+        .patch(SchedulePatch {
+            trigger_immediately: Some(Default::default()),
             ..Default::default()
-        })) => { result.unwrap(); }
-        () = std::future::ready(()) => panic!("update waited for the earlier patch's start"),
-    }
-    assert!(!scheduler.entry().state.paused);
-    release.notify_one();
+        })
+        .await;
     scheduler.settle_starts().await;
     let info = scheduler.entry().info;
-    assert_eq!(scheduler.entry().state.remaining_actions, 1);
-    assert_eq!(info.action_count, 3);
-    assert_eq!(info.running_workflows.len(), 3);
+    assert_eq!(info.buffer_size, 1);
     assert_eq!(
-        info.recent_actions
-            .iter()
-            .map(|a| (a.schedule_time - info.create_time).whole_milliseconds())
-            .collect::<Vec<_>>(),
-        [19_389, 42_530, 71_546]
+        info.buffered_actions[0].nominal_time,
+        info.create_time + Duration::milliseconds(42_530)
     );
+    assert!(!info.buffered_actions[0].manual);
+    assert_eq!(info.overlap_skipped, 1);
 }
 
+// service/worker/scheduler/workflow.go:363-368,1408-1434 @ v1.32.0
 #[cfg(feature = "test-support")]
 #[tokio::test(start_paused = true)]
 async fn a_tick_with_a_hundred_due_starts_returns_and_lets_a_pause_through() {
@@ -659,13 +684,14 @@ async fn a_tick_with_a_hundred_due_starts_returns_and_lets_a_pause_through() {
         () = scheduler.patch(SchedulePatch { pause: "hold".into(), ..Default::default() }) => {}
         () = std::future::ready(()) => panic!("pause waited for the tick's starts"),
     }
-    assert!(scheduler.entry().state.paused);
+    assert!(!scheduler.entry().state.paused);
     assert_eq!(scheduler.entry().info.action_count, 0);
     release.notify_one();
     scheduler.settle_starts().await;
+    assert!(scheduler.entry().state.paused);
     let info = scheduler.entry().info;
     assert_eq!(info.action_count, 100);
-    assert_eq!(info.running_workflows.len(), 100);
+    assert!(info.running_workflows.is_empty());
     assert_eq!(
         info.recent_actions
             .iter()
@@ -697,21 +723,21 @@ async fn overlap_targets_the_run_that_was_still_starting_at_receipt() {
         scheduler.clock.advance(24_000);
         tokio::select! {
             biased;
-            () = scheduler.patch(SchedulePatch { pause: "hold".into(), ..Default::default() }) => {}
-            () = std::future::ready(()) => panic!("pause waited for the overlap target"),
+            () = scheduler.patch(SchedulePatch::default()) => {}
+            () = std::future::ready(()) => panic!("patch waited for the overlap target"),
         }
-        assert_eq!(scheduler.entry().state.remaining_actions, 2 - starts);
+        assert_eq!(scheduler.entry().state.remaining_actions, 1);
         release.notify_one();
         scheduler.settle_starts().await;
         let entry = scheduler.entry();
         assert_eq!(entry.state.remaining_actions, 2 - starts);
         assert_eq!(entry.info.action_count, starts);
-        assert_eq!(entry.info.running_workflows.len(), (starts - 1) as usize);
+        assert_eq!(entry.info.running_workflows.len(), 1);
         let first = entry.info.recent_actions[0]
             .start_workflow_result
             .as_ref()
             .unwrap();
-        assert!(!entry.info.running_workflows.contains(first));
+        assert_eq!(entry.info.running_workflows.contains(first), starts == 1);
     }
 }
 
@@ -731,9 +757,11 @@ async fn missed_while_running(buffer: bool) -> Scheduler {
         ..Default::default()
     };
     scheduler.patch(trigger()).await;
+    scheduler.settle_starts().await;
     if buffer {
         scheduler.through(1).await;
         scheduler.patch(trigger()).await;
+        scheduler.settle_starts().await;
         assert_eq!(scheduler.entry().info.buffer_size, 1);
     }
     scheduler
@@ -746,6 +774,7 @@ async fn missed_while_running(buffer: bool) -> Scheduler {
         scheduler.clock.now(),
     )
     .await;
+    scheduler.settle_starts().await;
     scheduler.last_tick = scheduler.clock.now();
     let running = scheduler.entry().info;
     assert_eq!(running.running_workflows.len(), 1);
@@ -813,4 +842,225 @@ async fn a_watcher_and_refresh_share_one_wake_even_at_the_last_tick() {
     .await;
     scheduler.settle_starts().await;
     assert_eq!(scheduler.entry().info.missed_catchup_window, 2);
+}
+
+#[cfg(feature = "test-support")]
+impl Scheduler {
+    async fn held() -> (Self, Arc<tokio::sync::Notify>) {
+        let scheduler = Self::new(false).await;
+        let mut old = scheduler.entry();
+        old.policies.overlap_policy = tokeira_runtime::OverlapPolicy::AllowAll;
+        scheduler
+            .store
+            .replace(old, false, scheduler.clock.now())
+            .unwrap();
+        let (started, release) = scheduler.store.hold_next_start();
+        scheduler.clock.advance(19_500);
+        scheduler.patch(SchedulePatch::default()).await;
+        started.notified().await;
+        scheduler.clock.advance(55_500);
+        (scheduler, release)
+    }
+
+    async fn update(
+        &self,
+        id: &str,
+        token: Vec<u8>,
+        policy: ScheduleOverlapPolicy,
+    ) -> Result<(), tonic::Status> {
+        let mut replacement = definition(false);
+        replacement.spec.as_mut().unwrap().jitter = None;
+        replacement.policies.get_or_insert_default().overlap_policy = policy as i32;
+        let Some(schedule_action::Action::StartWorkflow(action)) =
+            replacement.action.as_mut().unwrap().action.as_mut()
+        else {
+            panic!("missing workflow")
+        };
+        action.workflow_id = id.into();
+        self.grpc
+            .update_schedule(Request::new(UpdateScheduleRequest {
+                namespace: "default".into(),
+                schedule_id: ID.into(),
+                request_id: id.into(),
+                conflict_token: token,
+                schedule: Some(replacement),
+                ..Default::default()
+            }))
+            .await
+            .map(|_| ())
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn pause() -> SchedulePatch {
+    SchedulePatch {
+        pause: "hold".into(),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn assert_replaced(entry: &ScheduleEntry, id: &str) {
+    assert_eq!(entry.action.start_workflow.workflow_id.0, id);
+    assert!(!entry.state.paused);
+    assert_replaced_actions(entry, id);
+}
+
+#[cfg(feature = "test-support")]
+fn assert_replaced_actions(entry: &ScheduleEntry, id: &str) {
+    assert_eq!(entry.info.action_count, 3);
+    let recent = &entry.info.recent_actions;
+    assert_eq!(
+        recent
+            .iter()
+            .map(|a| (a.schedule_time - entry.info.create_time).whole_milliseconds())
+            .collect::<Vec<_>>(),
+        [19_389, 42_530, 71_546]
+    );
+    assert!(recent[1..].iter().all(|a| {
+        a.start_workflow_result
+            .as_ref()
+            .unwrap()
+            .workflow_id
+            .0
+            .starts_with(id)
+    }));
+}
+
+// Both channels drain before processSignals. An accepted update survives
+// the pause's token advance even when it arrived first.
+// service/worker/scheduler/workflow.go:779-787,841-844,995-1006,1088-1099 @ v1.32.0
+#[cfg(feature = "test-support")]
+#[tokio::test(start_paused = true)]
+async fn a_ready_pause_precedes_the_replacement_in_either_receipt_order() {
+    for checked in [false, true] {
+        for pause_first in [false, true] {
+            let (s, release) = Scheduler::held().await;
+            let published = s.entry().conflict_token;
+            let token = if checked {
+                published.clone()
+            } else {
+                vec![0; 8]
+            };
+            if pause_first {
+                s.patch(pause()).await;
+            }
+            s.update("updated", token, ScheduleOverlapPolicy::AllowAll)
+                .await
+                .unwrap();
+            if !pause_first {
+                s.patch(pause()).await;
+            }
+            assert_eq!(s.entry().conflict_token, published);
+            assert!(!s.entry().state.paused);
+            release.notify_one();
+            s.settle_starts().await;
+            assert_replaced(&s.entry(), "updated");
+        }
+    }
+}
+
+// The workflow has one full-update slot. Tokeira rejects conflicts at
+// receipt against the published token, before either replacement runs.
+// service/worker/scheduler/workflow.go:779-782,841-844,995-1012,1311-1316 @ v1.32.0
+#[cfg(feature = "test-support")]
+#[tokio::test(start_paused = true)]
+async fn two_replacements_share_the_published_token_and_only_the_last_applies() {
+    let (s, release) = Scheduler::held().await;
+    let token = s.entry().conflict_token;
+    s.update("first", token.clone(), ScheduleOverlapPolicy::Skip)
+        .await
+        .unwrap();
+    s.update("last", token.clone(), ScheduleOverlapPolicy::AllowAll)
+        .await
+        .unwrap();
+    let number = u64::from_be_bytes(token.clone().try_into().unwrap());
+    let next = (number + 1).to_be_bytes().to_vec();
+    let error = s
+        .update("wrong", next.clone(), ScheduleOverlapPolicy::Skip)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert_eq!(s.entry().conflict_token, token);
+    release.notify_one();
+    s.settle_starts().await;
+    assert_replaced(&s.entry(), "last");
+    assert_eq!(s.entry().conflict_token, next);
+}
+
+// Each pause and unpause moves the token. Neither can split the elapsed range.
+// service/worker/scheduler/workflow.go:312-325,508-517,1088-1099 @ v1.32.0
+#[cfg(feature = "test-support")]
+#[tokio::test(start_paused = true)]
+async fn a_pause_then_unpause_share_one_elapsed_range() {
+    let (s, release) = Scheduler::held().await;
+    let token = s.entry().conflict_token;
+    s.patch(pause()).await;
+    s.patch(SchedulePatch {
+        unpause: "go".into(),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(s.entry().conflict_token, token);
+    release.notify_one();
+    s.settle_starts().await;
+    let entry = s.entry();
+    assert!(!entry.state.paused);
+    assert_eq!(entry.state.notes, "go");
+    assert_eq!(entry.info.action_count, 3);
+    assert_eq!(
+        u64::from_be_bytes(entry.conflict_token.try_into().unwrap()),
+        u64::from_be_bytes(token.try_into().unwrap()) + 2
+    );
+}
+
+// Unspecified policies resolve at the buffer decision. AllowAll starts
+// leave the non-overlapping slot free for the next wake.
+// service/worker/scheduler/buffer.go:47-76 and service/worker/scheduler/workflow.go:1462-1468 @ v1.32.0
+#[cfg(feature = "test-support")]
+#[tokio::test(start_paused = true)]
+async fn a_held_start_leaves_elapsed_times_for_the_new_overlap_policy() {
+    let (s, release) = Scheduler::held().await;
+    s.update("one", vec![], ScheduleOverlapPolicy::BufferOne)
+        .await
+        .unwrap();
+    release.notify_one();
+    s.settle_starts().await;
+    let entry = s.entry();
+    assert_eq!(entry.info.action_count, 2);
+    assert_eq!(entry.info.running_workflows.len(), 1);
+    assert!(
+        entry.info.running_workflows[0]
+            .workflow_id
+            .0
+            .starts_with("one")
+    );
+    assert_eq!(entry.info.buffer_size, 1);
+    assert_eq!(
+        entry.info.buffered_actions[0].nominal_time,
+        entry.info.create_time + Duration::milliseconds(71_546)
+    );
+}
+
+// Retaining every accepted patch preserves the manual trigger across a
+// second patch in the same wake. The pause suppresses automatic starts.
+// service/worker/scheduler/workflow.go:465-477,751-758,784-787,841-844,1413-1419 @ v1.32.0
+#[cfg(feature = "test-support")]
+#[tokio::test(start_paused = true)]
+async fn a_trigger_survives_a_later_pause_in_the_same_wake() {
+    let (s, release) = Scheduler::held().await;
+    let trigger = s.clock.now();
+    s.patch(SchedulePatch {
+        trigger_immediately: Some(Default::default()),
+        ..Default::default()
+    })
+    .await;
+    s.clock.advance(250);
+    s.patch(pause()).await;
+    release.notify_one();
+    s.settle_starts().await;
+    let entry = s.entry();
+    assert!(entry.state.paused);
+    assert_eq!(entry.info.action_count, 2);
+    assert_eq!(entry.info.recent_actions[1].schedule_time, trigger);
 }

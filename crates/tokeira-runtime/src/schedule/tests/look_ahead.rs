@@ -273,9 +273,7 @@ fn paused_window_keeps_only_the_preview_but_walks_as_far_as_an_active_window() {
 async fn each_jittered_start_fires_once_on_the_first_tick_that_reaches_it() {
     for (exclusions, stay_paused) in [(false, false), (true, false), (false, true)] {
         let clock = Arc::new(TestClock::new());
-        let mut runtime = Arc::new(make_runtime(Arc::new(
-            InMemoryStore::default().with_clock(clock.clone()),
-        )));
+        let mut runtime = Arc::new(clocked_runtime(clock.clone()));
         let store = Arc::new(ScheduleStore::new());
         let mut entry = excluding("jittered", 30, (2, 2));
         if !exclusions {
@@ -495,9 +493,7 @@ async fn a_start_due_during_dispatch_uses_the_state_of_the_shared_wake() {
     for paused in [true, false] {
         let clock = Arc::new(TestClock::new());
         let start = clock.now();
-        let mut runtime = Arc::new(make_runtime(Arc::new(
-            InMemoryStore::default().with_clock(clock.clone()),
-        )));
+        let mut runtime = Arc::new(clocked_runtime(clock.clone()));
         let store = Arc::new(ScheduleStore::new());
         let entry = jittered_entry(start);
         let (namespace, id) = keys(&entry);
@@ -1009,9 +1005,7 @@ async fn a_cached_wakeup_after_unpause_is_visible_only_to_the_list_cache() {
 async fn a_limited_start_charges_the_old_budget_before_awaiting_a_permit() {
     let clock = Arc::new(TestClock::new());
     let start = clock.now();
-    let mut runtime = Arc::new(make_runtime(Arc::new(
-        InMemoryStore::default().with_clock(clock.clone()),
-    )));
+    let mut runtime = Arc::new(clocked_runtime(clock.clone()));
     let store = Arc::new(ScheduleStore::new());
     let mut entry = jittered_entry(start);
     entry.state.limited_actions = true;
@@ -1024,8 +1018,13 @@ async fn a_limited_start_charges_the_old_budget_before_awaiting_a_permit() {
     let (started, release) = store.hold_next_start();
     {
         let dispatch = store
-            .dispatch_elapsed(&runtime, namespace, &id, clock.now())
-            .await
+            .submit_change(
+                &runtime,
+                namespace,
+                &id,
+                ScheduleChange::Patch(SchedulePatch::default()),
+                clock.now(),
+            )
             .unwrap();
         let mut finish = std::pin::pin!(dispatch.finish());
         tokio::select! {
@@ -1037,7 +1036,20 @@ async fn a_limited_start_charges_the_old_budget_before_awaiting_a_permit() {
         assert_eq!(replacement.state.remaining_actions, 0);
         assert_ne!(replacement.conflict_token, token);
         replacement.state.remaining_actions = 3;
-        store.replace(replacement, false, clock.now()).unwrap();
+        drop(
+            store
+                .submit_change(
+                    &runtime,
+                    namespace,
+                    &id,
+                    ScheduleChange::Update {
+                        replacement: Box::new(replacement),
+                        replace_attributes: false,
+                    },
+                    clock.now(),
+                )
+                .unwrap(),
+        );
         release.notify_one();
         finish.await;
     }
@@ -1047,12 +1059,10 @@ async fn a_limited_start_charges_the_old_budget_before_awaiting_a_permit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_patch_counts_a_miss_at_receipt_once_without_advancing_the_preview() {
+async fn a_patch_counts_a_miss_once_without_advancing_the_preview() {
     let clock = Arc::new(TestClock::new());
     let start = clock.now();
-    let mut runtime = Arc::new(make_runtime(Arc::new(
-        InMemoryStore::default().with_clock(clock.clone()),
-    )));
+    let mut runtime = Arc::new(clocked_runtime(clock.clone()));
     let store = Arc::new(ScheduleStore::new());
     let mut entry = jittered_entry(start);
     entry.policies.catchup_window = Duration::seconds(10);
@@ -1060,14 +1070,17 @@ async fn a_patch_counts_a_miss_at_receipt_once_without_advancing_the_preview() {
     store.create(entry).unwrap();
     tokio::time::advance(StdDuration::from_secs(31)).await;
     store
-        .dispatch_elapsed(&runtime, namespace, &id, clock.now())
-        .await
+        .submit_change(
+            &runtime,
+            namespace,
+            &id,
+            ScheduleChange::Patch(SchedulePatch::default()),
+            clock.now(),
+        )
         .unwrap()
         .finish()
         .await;
-    let patched = store
-        .pause_and_unpause(namespace, &id, None, None, clock.now())
-        .unwrap();
+    let patched = store.describe(namespace, &id).unwrap();
     assert_eq!(patched.info.missed_catchup_window, 1);
     assert!(patched.info.due_before_change.is_empty());
     assert_eq!(patched.info.last_processed, start);
@@ -1076,12 +1089,20 @@ async fn a_patch_counts_a_miss_at_receipt_once_without_advancing_the_preview() {
         [start + Duration::milliseconds(19_389)]
     );
     store
-        .dispatch_elapsed(&runtime, namespace, &id, clock.now())
-        .await
+        .submit_change(
+            &runtime,
+            namespace,
+            &id,
+            ScheduleChange::Update {
+                replacement: Box::new(patched),
+                replace_attributes: false,
+            },
+            clock.now(),
+        )
         .unwrap()
         .finish()
         .await;
-    let updated = store.replace(patched, false, clock.now()).unwrap();
+    let updated = store.describe(namespace, &id).unwrap();
     assert_eq!(updated.info.missed_catchup_window, 2);
     let patched = store
         .pause_and_unpause(namespace, &id, None, None, clock.now())
@@ -1183,9 +1204,7 @@ async fn a_busy_schedule_yields_to_the_next_schedule_and_gets_one_retry() {
     for release_in_pass in [true, false] {
         let clock = Arc::new(TestClock::new());
         let start = clock.now();
-        let mut runtime = Arc::new(make_runtime(Arc::new(
-            InMemoryStore::default().with_clock(clock.clone()),
-        )));
+        let mut runtime = Arc::new(clocked_runtime(clock.clone()));
         let store = Arc::new(ScheduleStore::new());
         let mut busy = sample_entry("busy");
         busy.info = ScheduleInfo::new(start);
@@ -1197,7 +1216,8 @@ async fn a_busy_schedule_yields_to_the_next_schedule_and_gets_one_retry() {
         let ready_id = ready.schedule_id.clone();
         store.create(busy).unwrap();
         store.create(ready).unwrap();
-        let mut held = Some(store.lock_dispatch(&key).await.unwrap());
+        let executor = store.describe(key.0, &key.1).unwrap().info.search.executor;
+        let held = executor.begin();
         tokio::time::advance(StdDuration::from_secs(10)).await;
         let now = clock.now();
         {
@@ -1217,12 +1237,14 @@ async fn a_busy_schedule_yields_to_the_next_schedule_and_gets_one_retry() {
             );
             tokio::time::advance(StdDuration::from_secs(1)).await;
             if release_in_pass {
-                held.take();
+                executor.idle();
             }
             pass.await;
         }
         for entry in store.all_schedules() {
-            entry.info.search.executor.settle().await;
+            if entry.schedule_id != key.1 || release_in_pass {
+                entry.info.search.executor.settle().await;
+            }
         }
         assert_eq!(
             store.describe(key.0, &ready_id).unwrap().info.action_count,
@@ -1230,27 +1252,23 @@ async fn a_busy_schedule_yields_to_the_next_schedule_and_gets_one_retry() {
         );
         let read = || store.describe(key.0, &key.1).unwrap();
         assert_eq!(read().info.action_count, i64::from(release_in_pass));
+        executor.idle();
         drop(held);
         let next = clock.now();
         tick_and_settle(&store, &runtime, now, next).await;
         let info = read().info;
         assert_eq!(info.action_count, 1);
         assert_eq!(info.recent_actions[0].schedule_time, now);
-        assert_eq!(
-            info.recent_actions[0].actual_time,
-            if release_in_pass { now } else { next }
-        );
+        assert!((next..=clock.now()).contains(&info.recent_actions[0].actual_time));
         shutdown(Arc::get_mut(&mut runtime).unwrap()).await;
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn skip_uses_the_result_of_a_refused_start_and_the_old_limit() {
+async fn skip_decides_before_a_refusal_and_spends_the_replacement_limit() {
     let clock = Arc::new(TestClock::new());
     let start = clock.now();
-    let mut runtime = Arc::new(make_runtime(Arc::new(
-        InMemoryStore::default().with_clock(clock.clone()),
-    )));
+    let mut runtime = Arc::new(clocked_runtime(clock.clone()));
     let store = Arc::new(ScheduleStore::new());
     let mut entry = sample_entry("limited");
     entry.info = ScheduleInfo::new(start);
@@ -1275,22 +1293,28 @@ async fn skip_uses_the_result_of_a_refused_start_and_the_old_limit() {
     .await
     .unwrap();
     tokio::time::advance(StdDuration::from_secs(3)).await;
-    let dispatch = store
-        .dispatch_elapsed(&runtime, namespace, &id, clock.now())
-        .await
-        .unwrap();
+    // The refusal cannot resurrect an already skipped time
+    // (service/worker/scheduler/buffer.go:58-69 and service/worker/scheduler/workflow.go:1396-1430 @ v1.32.0).
     let mut replacement = store.describe(namespace, &id).unwrap();
     replacement.state.remaining_actions = 7;
-    store.replace(replacement, false, clock.now()).unwrap();
-    dispatch.finish().await;
+    store
+        .submit_change(
+            &runtime,
+            namespace,
+            &id,
+            ScheduleChange::Update {
+                replacement: Box::new(replacement),
+                replace_attributes: false,
+            },
+            clock.now(),
+        )
+        .unwrap()
+        .finish()
+        .await;
     let current = store.describe(namespace, &id).unwrap();
-    assert_eq!(current.state.remaining_actions, 7);
-    assert_eq!(current.info.action_count, 1);
-    assert_eq!(
-        current.info.recent_actions[0].schedule_time,
-        start + Duration::seconds(2)
-    );
-    assert_eq!(current.info.overlap_skipped, 0);
+    assert_eq!(current.state.remaining_actions, 6);
+    assert_eq!(current.info.action_count, 0);
+    assert_eq!(current.info.overlap_skipped, 2);
     shutdown(Arc::get_mut(&mut runtime).unwrap()).await;
 }
 

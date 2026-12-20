@@ -11,7 +11,7 @@ mod local_time;
 mod search;
 mod workflow_cron;
 
-pub use dispatch::ScheduleDispatch;
+pub use dispatch::{ScheduleChange, ScheduleDispatch};
 use search::{Limits, SearchState, search};
 pub use search::{list_schedule_matching_times, schedule_backfill_times};
 use tokeira_kernel::deadline_after;
@@ -415,13 +415,17 @@ enum Wakeup {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Wake {
     Timer,
-    Receipt,
     Signal,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScheduleInfo {
     search: SearchState,
+    // The executor freezes one wake while searches run. A new receipt
+    // always enters pending, even when the published token hasn't moved.
+    pending: Option<Box<dispatch::Pending>>,
+    applying: Option<Arc<dispatch::Pending>>,
+    backfills: VecDeque<BackfillRequest>,
     // Persist last_processed, due_before_change, search.update_nominal
     // and search.list_wakeup with the schedule. Clearing the cache cannot
     // recover an update's nominal match or the list's cached wakeup.
@@ -466,6 +470,9 @@ impl ScheduleInfo {
     pub fn new(now: OffsetDateTime) -> Self {
         Self {
             search: SearchState::default(),
+            pending: None,
+            applying: None,
+            backfills: VecDeque::new(),
             last_processed: now,
             refresh_requested: false,
             due_before_change: VecDeque::new(),
@@ -512,8 +519,8 @@ impl BufferedAction {
 pub enum ActionOrigin {
     /// The spec produced it on this evaluation: every gate applies.
     Spec,
-    /// The buffer released a spec action produced earlier: the pause and the
-    /// limit apply, the catchup window does not.
+    /// A tick or signal already admitted this time. Pause and action limits
+    /// still apply when the executor takes it, even after an overlap wait.
     Buffer,
     /// A trigger or a backfill: no gate applies.
     Manual,
@@ -529,14 +536,18 @@ pub struct SchedulePatch {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TriggerImmediately {
-    pub overlap_policy: OverlapPolicy,
+    /// Resolve an unspecified override against the policy at the buffer decision.
+    pub overlap_policy: Option<OverlapPolicy>,
+    /// Absent timestamps use the RPC clock even if execution must wait.
+    pub scheduled_time: Option<OffsetDateTime>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackfillRequest {
     pub start_time: OffsetDateTime,
     pub end_time: OffsetDateTime,
-    pub overlap_policy: OverlapPolicy,
+    /// An absent override follows later changes to the schedule policy.
+    pub overlap_policy: Option<OverlapPolicy>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -583,14 +594,12 @@ pub enum ScheduleError {
 /// `(namespace, schedule_id)`.
 ///
 /// Concurrent edits are mediated by an optimistic conflict token (see
-/// [`Self::replace`]). A caller presents the token it last read. An update
+/// [`Self::submit_change`]). A caller presents the token it last read. An update
 /// fails if the stored token has since moved on. The token moves where
 /// v1.32.0's scheduler moves it and nowhere else (`incSeqNo`,
 /// `service/worker/scheduler/workflow.go:511, 516, 768, 938,
 /// 1028 @ v1.32.0`): on an update, a pause or unpause, a pause on failure and
-/// a charge against the schedule's remaining actions. A refund cannot
-/// restore a token that a concurrent caller may have seen superseded.
-/// The engine's own
+/// a charge against the schedule's remaining actions. The engine's
 /// bookkeeping, [`Self::record`], leaves it alone otherwise, so a client that
 /// describes a schedule and then updates it with the token it read succeeds
 /// while the schedule's workflows run.
@@ -615,6 +624,8 @@ pub struct ScheduleStore {
     search_permits: Arc<tokio::sync::Semaphore>,
     #[cfg(any(test, feature = "test-support"))]
     start_gate: std::sync::Mutex<Option<StartGate>>,
+    #[cfg(feature = "test-support")]
+    search_started: tokio::sync::Notify,
     #[cfg(test)]
     search_gate: Arc<tests::SearchGate>,
 }
@@ -623,13 +634,6 @@ pub struct ScheduleStore {
 type StartGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 type ScheduleKey = (NamespaceId, ScheduleId);
-
-#[derive(Debug)]
-struct ClaimedAction {
-    nominal_time: OffsetDateTime,
-    actual_time: OffsetDateTime,
-    policy: OverlapPolicy,
-}
 
 /// Why the tick runs a schedule's search on the blocking pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -665,6 +669,8 @@ impl Default for ScheduleStore {
             search_permits: Arc::new(tokio::sync::Semaphore::new(default_search_bound())),
             #[cfg(any(test, feature = "test-support"))]
             start_gate: Default::default(),
+            #[cfg(feature = "test-support")]
+            search_started: Default::default(),
             #[cfg(test)]
             search_gate: Arc::default(),
         }
@@ -690,7 +696,7 @@ impl ScheduleStore {
     /// Calls queue in FIFO order, with one permit covering an entire list
     /// page. Dropping a waiting call cancels its place in line. The tick
     /// only tries a free permit for look-ahead or idle removal, so queued
-    /// calls can delay those searches without delaying a due action.
+    /// calls can delay those searches without holding up the driver.
     pub async fn search_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
         Arc::clone(&self.search_permits)
             .acquire_owned()
@@ -698,7 +704,14 @@ impl ScheduleStore {
             .expect("the store never closes its search permits")
     }
 
-    /// Hold the next automatic or buffered start after charging its action.
+    /// With all search permits held, wait until the executor has frozen
+    /// its inputs and requested a permit for a replacement or backfill.
+    #[cfg(feature = "test-support")]
+    pub async fn wait_for_executor_search(&self) {
+        self.search_started.notified().await;
+    }
+
+    /// Hold the next selected start after the buffer decision.
     /// Wait on the first notification and release it with the second
     /// to let the start request its namespace permit.
     #[cfg(any(test, feature = "test-support"))]
@@ -748,33 +761,8 @@ impl ScheduleStore {
         }
     }
 
-    // Never queue for a turn under the map lock. A waiter for a deleted
-    // schedule cannot dispatch under a recreated one's mutex.
-    async fn lock_dispatch(
-        &self,
-        key: &ScheduleKey,
-    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, ScheduleEntry), ScheduleError> {
-        let dispatch = self
-            .schedules
-            .get(key)
-            .map(|entry| Arc::clone(&entry.info.search.dispatch))
-            .ok_or(ScheduleError::NotFound)?;
-        let guard = dispatch.lock_owned().await;
-        let entry = self.describe(key.0, &key.1)?;
-        if !Arc::ptr_eq(
-            tokio::sync::OwnedMutexGuard::mutex(&guard),
-            &entry.info.search.dispatch,
-        ) {
-            return Err(ScheduleError::NotFound);
-        }
-        Ok((guard, entry))
-    }
-
-    /// After [`Self::dispatch_elapsed`], resolve the rest of the elapsed
-    /// tick window and replace the schedule. Inline work visits at most
-    /// one candidate per elapsed second, with one retry on contention.
-    /// Only positive replacement jitter also bisects the jitter span and
-    /// needs a search permit on the blocking pool.
+    /// Evaluate a standalone replacement without an engine. RPCs use
+    /// [`Self::submit_change`] so that no change can split a running pass.
     pub fn replace(
         &self,
         replacement: ScheduleEntry,
@@ -789,31 +777,7 @@ impl ScheduleStore {
             now,
             Wake::Signal,
             |entry| {
-                // A full update clears even an unchanged spec's cache. A
-                // skipped wake moved the boundary to now, so no earlier
-                // nominal time can be recovered by the refill
-                // (service/worker/scheduler/workflow.go:426-430,702-705,
-                // 715-719,995-1028 @ v1.32.0).
-                // Queued starts from this definition can still spend its
-                // remaining actions. Freeze their shared balance before
-                // detaching the old compilation from the live schedule.
-                entry.info.search.retire(entry.state.remaining_actions);
-                entry.info.search.recompile();
-                if let Some((nominal, time)) = pending
-                    && nominal > entry.info.last_processed.max(entry.info.create_time)
-                {
-                    entry.info.search.update_nominal = Some(nominal);
-                    entry.info.search.wakeup = Wakeup::At(time);
-                }
-                entry.spec = replacement.spec;
-                entry.action = replacement.action;
-                entry.policies = replacement.policies;
-                entry.state = replacement.state;
-                if replace_attributes {
-                    entry.search_attributes = replacement.search_attributes;
-                }
-                entry.info.update_time = Some(now);
-                entry.conflict_token = increment_token(&entry.conflict_token);
+                entry.install(&replacement, replace_attributes, now, pending);
                 entry.clone()
             },
         )
@@ -850,7 +814,13 @@ impl ScheduleStore {
         let (wakeup, mut matches) = elapsed;
         entry.info.search.wakeup = wakeup;
         entry.advance_processed(now, &mut matches.times, wake);
-        entry.info.due_before_change.extend(matches.times.drain(..));
+        let room = dispatch::BUFFER_LIMIT
+            .saturating_sub(entry.info.buffered_actions.len() + entry.info.due_before_change.len());
+        entry.info.buffer_dropped += matches.times.len().saturating_sub(room) as i64;
+        entry
+            .info
+            .due_before_change
+            .extend(matches.times.drain(..).take(room));
         let updated = apply(&mut entry);
         drop(entry);
         matches.record(&before);
@@ -944,8 +914,8 @@ impl ScheduleStore {
         Ok(entry.clone())
     }
 
-    /// Treat `now` as a wake under the state before the patch. Every patch
-    /// calls this, including a trigger or backfill without a pause change.
+    /// Apply a standalone state patch to a schedule without an engine.
+    /// RPCs submit the whole patch through [`Self::submit_change`].
     /// A patch keeps the compiled spec, consumes a cached wakeup already
     /// due and keeps only future ones. Only pause and unpause move the
     /// token, once each and in that order, so a patch
@@ -997,9 +967,7 @@ impl ScheduleStore {
     /// time, never expire (`getRetentionExpiration`,
     /// `service/worker/scheduler/workflow.go:1679-1691 @ v1.32.0`); v1.32.0's
     /// scheduler exits once the expiration has passed (`:371-374, 806-809`).
-    /// Its third hold, an allow-all backfill still being worked through, has
-    /// no counterpart here: a backfill's actions are all processed before the
-    /// patch that requests it returns. Buffered actions and running workflows
+    /// A pending AllowAll backfill keeps its next wake. Buffered actions and running workflows
     /// hold nothing open, as in v1.32.0, and a running workflow keeps running.
     ///
     /// Removal is the same map removal [`Self::delete`] makes, so describe
@@ -1282,6 +1250,7 @@ fn retention_expired(entry: &ScheduleEntry, now: OffsetDateTime) -> bool {
 /// without one, even when the final nominal time has already passed.
 fn retention_without_search(entry: &ScheduleEntry, now: OffsetDateTime) -> Option<bool> {
     if entry.state.paused
+        || entry.allow_all_backfill()
         || deadline_after(schedule_last_event(&entry.info), SCHEDULE_RETENTION) > now
     {
         return Some(false);
@@ -1315,11 +1284,10 @@ fn remove_unchanged(
         .remove_if(
             &(judged.namespace_id, judged.schedule_id.clone()),
             |_, current| {
-                // A queued or executing start can still move the last
-                // event after its turn has ended. Check both under the
-                // map lock so admission cannot race removal.
-                current.info.search.dispatch.try_lock().is_ok()
-                    && !current.info.search.executor.busy()
+                // Receipt and expiry serialize here, even before a signal
+                // changes the token or a start moves the last event.
+                !current.info.search.executor.busy()
+                    && !current.allow_all_backfill()
                     && current.conflict_token == judged.conflict_token
                     && current.info.create_time == judged.info.create_time
                     && schedule_last_event(&current.info) == schedule_last_event(&judged.info)
@@ -1766,13 +1734,7 @@ impl ScheduleEntry {
         }
         let missed = times.partition_point(|time| now - *time > self.policies.catchup_window);
         self.info.search.missed_since_processed += missed as i64;
-        // Receipt and application split one signal wake. If no time was
-        // admitted, the prefix survives for the signal to count. Otherwise
-        // count it here before advancing the cursor erases it
-        // (service/worker/scheduler/workflow.go:305-335,727-740,1088-1099 @ v1.32.0).
-        if wake != Wake::Receipt || missed < times.len() {
-            self.info.missed_catchup_window += self.info.search.missed_since_processed;
-        }
+        self.info.missed_catchup_window += self.info.search.missed_since_processed;
         // Only admitted times may reach dispatch. A miss leaves the
         // preview in place but the driver's walk must still pass it.
         if missed > 0 {
@@ -2094,33 +2056,23 @@ pub async fn evaluate_all_schedules<R>(
     for retry in [false, true] {
         for key in std::mem::take(&mut pending) {
             // A busy schedule gets one retry at the end of this pass.
-            // Never join its FIFO queue and stall unrelated schedules.
-            let (_turn, entry) = {
+            // Waiting for its owner would stall unrelated schedules.
+            let (entry, executor, done) = {
                 let Some(mut current) = store.schedules.get_mut(&key) else {
                     continue;
                 };
-                // Keep the backlog at the cursor until the preceding batch
-                // finishes. The next wake trims it against its own time
-                // (service/worker/scheduler/workflow.go:312-368,727-737 @ v1.32.0).
-                let Some(turn) = Arc::clone(&current.info.search.dispatch)
-                    .try_lock_owned()
-                    .ok()
-                    .filter(|_| !current.info.search.executor.busy())
-                else {
+                let executor = Arc::clone(&current.info.search.executor);
+                if executor.busy() {
                     if !retry {
                         pending.push(key);
                     } else if current.info.update_time.is_none() {
-                        // Even a schedule busy on its very first tick needs
-                        // a lower bound when the driver's clock moves on.
                         current.info.search.last_tick.get_or_insert(last_tick);
                     }
                     continue;
-                };
-                (turn, current.clone())
+                }
+                let done = executor.begin();
+                (current.clone(), executor, done)
             };
-            let buffered = refresh_schedule(store, runtime, &entry).await;
-            // The global clock can pass a busy schedule. Resume its own
-            // walk, including equality at a replacement that cleared it.
             let since = entry
                 .info
                 .search
@@ -2132,13 +2084,30 @@ pub async fn evaluate_all_schedules<R>(
                         .map(|update| update.saturating_sub(Duration::NANOSECOND))
                 })
                 .unwrap_or(last_tick);
-            let due = store.due_times(&entry, since, now);
-            if (buffered.is_some() || !due.is_empty())
-                && let Some(mut current) = store.schedules.get_mut(&key)
-                && current.same_schedule(&entry)
-            {
-                drop(current.enqueue(store, runtime, buffered, due, now));
-            }
+            let work = if entry.info.running_workflows.is_empty() {
+                // Most ticks see no work. Walk the elapsed window once
+                // without spawning a task or waiting for a search permit.
+                let due = store.due_times(&entry, since, now);
+                let Some(mut current) = store.schedules.get_mut(&key) else {
+                    continue;
+                };
+                if !current.same_schedule(&entry) {
+                    continue;
+                }
+                current.admit(due);
+                if current.info.buffered_actions.is_empty() && !current.allow_all_backfill() {
+                    if current.info.pending.is_none() {
+                        executor.idle();
+                        continue;
+                    }
+                    dispatch::Work::Signal
+                } else {
+                    dispatch::Work::Admitted
+                }
+            } else {
+                dispatch::Work::Tick(since)
+            };
+            drop(store.launch(runtime, key, executor, done, work, now));
         }
         if !pending.is_empty() {
             // Give the owner a chance to publish before our single retry,
@@ -2181,175 +2150,38 @@ pub async fn handle_due_action<R>(
 ) where
     R: RunRepository + 'static,
 {
-    let (entry, claim) = {
+    let (definition, decision) = {
         let Some(mut entry) = store
             .schedules
             .get_mut(&(namespace_id, schedule_id.clone()))
         else {
             return;
         };
-        let definition = entry.clone();
-        let Some(claim) = entry.claim_action(
-            &definition,
-            nominal_time,
-            overlap_override,
-            origin,
-            now,
-            false,
-        ) else {
+        if origin != ActionOrigin::Manual && entry.skips_actions() {
             return;
-        };
-        (definition, claim)
+        }
+        if origin == ActionOrigin::Spec && now - nominal_time > entry.policies.catchup_window {
+            entry.info.missed_catchup_window += 1;
+            return;
+        }
+        entry.buffer(BufferedAction {
+            nominal_time,
+            overlap_policy_override: overlap_override,
+            manual: origin == ActionOrigin::Manual,
+        });
+        let decision = entry.decide();
+        (entry.clone(), decision)
     };
-    claim.execute(store, runtime, &entry).await;
+    decision.execute(store, runtime, &definition, now).await;
 }
 
 impl ScheduleEntry {
     fn same_schedule(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.info.search.dispatch, &other.info.search.dispatch)
-    }
-
-    // Pause, policy and budget belong to admission. Occupancy belongs to
-    // execution, after the preceding result is visible, including a failed
-    // start that left the slot free (service/worker/scheduler/workflow.go:
-    // 1396-1434 and service/worker/scheduler/buffer.go:47-80 @ v1.32.0).
-    fn claim_action(
-        &mut self,
-        definition: &ScheduleEntry,
-        nominal_time: OffsetDateTime,
-        overlap_override: Option<OverlapPolicy>,
-        origin: ActionOrigin,
-        now: OffsetDateTime,
-        charged: bool,
-    ) -> Option<ClaimedAction> {
-        let manual = origin == ActionOrigin::Manual;
-        let limited = !manual && !charged && definition.state.limited_actions;
-        let live = self.info.search.same_compilation(&definition.info.search);
-        if !manual && definition.state.paused {
-            return None;
-        }
-        if limited {
-            let remaining = if live {
-                self.state.remaining_actions
-            } else {
-                definition.info.search.retired_remaining()
-            };
-            if remaining <= 0 {
-                return None;
-            }
-        }
-        let missed =
-            origin == ActionOrigin::Spec && now - nominal_time > definition.policies.catchup_window;
-        let policy = effective_overlap(
-            overlap_override.unwrap_or(definition.policies.overlap_policy),
-            !self.info.running_workflows.is_empty(),
-            self.info.buffered_actions.len(),
-        );
-        // Only an attempted start costs an action. A manual start can
-        // take the slot after admission. Refund the original balance
-        // under the map lock, keeping any token already seen by a caller
-        // (service/worker/scheduler/workflow.go:727-737,1396-1419 @ v1.32.0).
-        if charged
-            && (missed
-                || !matches!(
-                    policy,
-                    OverlapPolicy::AllowAll | OverlapPolicy::TerminateOther
-                ))
-        {
-            if live {
-                self.state.remaining_actions += 1;
-            } else {
-                definition.info.search.refund_retired_action();
-            }
-        }
-        if missed {
-            self.info.missed_catchup_window += 1;
-            return None;
-        }
-        match policy {
-            OverlapPolicy::Skip => {
-                self.info.overlap_skipped += 1;
-                return None;
-            }
-            OverlapPolicy::BufferOne | OverlapPolicy::BufferAll => {
-                self.info.buffered_actions.push_back(BufferedAction {
-                    nominal_time,
-                    overlap_policy_override: overlap_override,
-                    manual,
-                });
-                self.info.buffer_size = self.info.buffered_actions.len() as i64;
-                return None;
-            }
-            OverlapPolicy::CancelOther => {}
-            OverlapPolicy::AllowAll | OverlapPolicy::TerminateOther => {
-                if limited {
-                    if live {
-                        self.charge_actions(1);
-                    } else {
-                        definition.info.search.spend_retired_action();
-                    }
-                }
-            }
-        }
-        Some(ClaimedAction {
-            nominal_time,
-            actual_time: now,
-            policy,
-        })
+        Arc::ptr_eq(&self.info.search.executor, &other.info.search.executor)
     }
 }
 
-impl ClaimedAction {
-    async fn execute<R: RunRepository + 'static>(
-        self,
-        store: &ScheduleStore,
-        runtime: &TokeiraRuntime<R>,
-        definition: &ScheduleEntry,
-    ) {
-        let namespace = definition.namespace_id;
-        let id = &definition.schedule_id;
-        // Resolve targets after the preceding entry has published its
-        // run ID. A concurrent manual start is outside this decision, so
-        // remove only the workflows that received the request.
-        let cancel = self.policy == OverlapPolicy::CancelOther;
-        if cancel || self.policy == OverlapPolicy::TerminateOther {
-            let Ok(current) = store.describe(namespace, id) else {
-                return;
-            };
-            if !current.same_schedule(definition) {
-                return;
-            }
-            let workflows = &current.info.running_workflows;
-            let request = schedule_request_context(self.actual_time, runtime.identities().as_ref());
-            if cancel {
-                cancel_workflows(runtime, workflows, request).await;
-            } else {
-                terminate_workflows(runtime, workflows, request).await;
-            }
-            let _ = store.record(namespace, id, |current| {
-                if current.same_schedule(definition) {
-                    current
-                        .info
-                        .running_workflows
-                        .retain(|run| !workflows.contains(run));
-                }
-            });
-            if cancel {
-                return;
-            }
-        }
-        let _ = start_claimed(
-            store,
-            runtime,
-            definition,
-            self.nominal_time,
-            self.actual_time,
-        )
-        .await;
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct CompletedWorkflowObservation {
     workflow_id: WorkflowId,
     /// The run the schedule started, which its recent action names, even when
@@ -2388,7 +2220,7 @@ fn apply_completed_workflows(
 
 /// Refresh each running set and wait for any resulting buffered release.
 /// This explicit reconciliation can be used to observe settled outcomes.
-/// The periodic driver uses the same queue without waiting for it.
+/// The periodic driver uses the same executor without waiting for it.
 pub async fn reconcile_running_workflows<R>(
     store: &Arc<ScheduleStore>,
     runtime: &Arc<TokeiraRuntime<R>>,
@@ -2396,24 +2228,34 @@ pub async fn reconcile_running_workflows<R>(
     R: RunRepository + 'static,
 {
     for key in store.schedule_keys() {
-        if let Ok((turn, entry)) = store.lock_dispatch(&key).await {
-            let buffered = refresh_schedule(store, runtime, &entry).await;
-            let dispatch = {
-                let Some(mut current) = store.schedules.get_mut(&key) else {
-                    continue;
-                };
-                if !current.same_schedule(&entry) {
-                    continue;
-                }
-                let now = runtime.clock().now();
-                if current.info.refresh_requested {
-                    current.advance_processed(now, &mut Vec::new(), Wake::Timer);
-                }
-                current.enqueue(store, runtime, buffered, Vec::new(), now)
+        let Some(executor) = store
+            .schedules
+            .get(&key)
+            .map(|entry| Arc::clone(&entry.info.search.executor))
+        else {
+            continue;
+        };
+        executor.settle().await;
+        let done = {
+            let Some(current) = store.schedules.get_mut(&key) else {
+                continue;
             };
-            drop(turn);
-            dispatch.finish().await;
-        }
+            if !Arc::ptr_eq(&current.info.search.executor, &executor) || executor.busy() {
+                continue;
+            }
+            executor.begin()
+        };
+        store
+            .launch(
+                runtime,
+                key,
+                executor,
+                done,
+                dispatch::Work::Refresh,
+                runtime.clock().now(),
+            )
+            .finish()
+            .await;
     }
 }
 
@@ -2423,7 +2265,7 @@ async fn refresh_schedule<R: RunRepository + 'static>(
     store: &ScheduleStore,
     runtime: &TokeiraRuntime<R>,
     entry: &ScheduleEntry,
-) -> Option<BufferedAction> {
+) {
     let mut finished = Vec::new();
     let mut completed = Vec::new();
     for workflow in &entry.info.running_workflows {
@@ -2443,9 +2285,8 @@ async fn refresh_schedule<R: RunRepository + 'static>(
     if finished.is_empty() {
         // Nothing finished, so there is nothing to record, and the
         // schedule is left exactly as a client last read it.
-        return None;
+        return;
     }
-    let mut buffered_to_run = None;
     let _ = store.record(entry.namespace_id, &entry.schedule_id, |current| {
         if !current.same_schedule(entry) {
             return;
@@ -2478,15 +2319,7 @@ async fn refresh_schedule<R: RunRepository + 'static>(
             current.state.paused = true;
             current.state.notes = note;
         }
-        // Only release a buffered action once the schedule is fully idle, so
-        // buffering never lets two runs overlap. On a paused schedule a
-        // released manual action still runs and any other is dropped
-        // (`handle_due_action`).
-        if current.info.running_workflows.is_empty() {
-            buffered_to_run = current.info.buffered_actions.pop_front();
-        }
     });
-    buffered_to_run
 }
 
 /// Load the latest run of the execution chain a scheduled start began, or
@@ -2591,8 +2424,9 @@ fn workflow_execution_status(status: ExecutionStatus) -> WorkflowExecutionStatus
 /// Uses `conflict_policy = Fail` so a stale duplicate id does not silently
 /// attach to an existing run. A started workflow is recorded as a `Running`
 /// recent action and tracked, so `reconcile_running_workflows` and the
-/// overlap policy see it. `nominal_time` is the scheduled instant;
-/// `actual_time` is when the engine actually fired it (they differ on catchup).
+/// overlap policy see it. `nominal_time` is the scheduled instant and
+/// `requested_at` stamps the start request. The result records the clock
+/// after the start succeeds, including any wait for a permit.
 ///
 /// A start that fails records nothing: no recent action, no action count,
 /// no running workflow. v1.32.0's scheduler logs the error and moves to the
@@ -2609,15 +2443,13 @@ pub async fn trigger_schedule_action<R>(
     namespace_id: NamespaceId,
     schedule_id: &ScheduleId,
     nominal_time: OffsetDateTime,
-    actual_time: OffsetDateTime,
+    requested_at: OffsetDateTime,
     manual: bool,
 ) -> Result<(), ScheduleError>
 where
     R: RunRepository + 'static,
 {
-    // A later update can arrive while the start permit or storage is
-    // pending. Charge the budget that admitted this start before either
-    // await and never debit a replacement's budget on completion
+    // Debit before awaiting a start. A refusal still uses an action
     // (service/worker/scheduler/workflow.go:765-769,1413-1419 @ v1.32.0).
     let entry = if manual {
         store.describe(namespace_id, schedule_id)?
@@ -2634,16 +2466,27 @@ where
         }
         entry
     };
-    start_claimed(store, runtime, &entry, nominal_time, actual_time).await
+    let action = BufferedAction {
+        nominal_time,
+        manual,
+        overlap_policy_override: None,
+    };
+    start_claimed(store, runtime, &entry, &action, requested_at, true).await;
+    Ok(())
 }
 
 async fn start_claimed<R: RunRepository + 'static>(
     store: &ScheduleStore,
     runtime: &TokeiraRuntime<R>,
     entry: &ScheduleEntry,
-    nominal_time: OffsetDateTime,
-    actual_time: OffsetDateTime,
-) -> Result<(), ScheduleError> {
+    action: &BufferedAction,
+    requested_at: OffsetDateTime,
+    tracked: bool,
+) -> bool {
+    let nominal_time = action.nominal_time;
+    // Only explicitly overlapping requests discard the chain result
+    // (service/worker/scheduler/workflow.go:1499-1511 @ v1.32.0).
+    let carry = action.overlap_policy_override != Some(OverlapPolicy::AllowAll);
     let namespace_id = entry.namespace_id;
     let schedule_id = &entry.schedule_id;
     let workflow_id = schedule_workflow_id(
@@ -2688,7 +2531,11 @@ async fn start_claimed<R: RunRepository + 'static>(
             .clone()
             .map(crate::retry::workflow_retry_policy_with_defaults),
         conflict_policy: WorkflowIdConflictPolicy::Fail,
-        reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+        reuse_policy: if action.manual {
+            WorkflowIdReusePolicy::AllowDuplicate
+        } else {
+            WorkflowIdReusePolicy::RejectDuplicate
+        },
         // A Schedule action starts a fresh execution (Initiator UNSPECIFIED).
         initiator: None,
         deployment: None,
@@ -2712,21 +2559,19 @@ async fn start_claimed<R: RunRepository + 'static>(
         root_workflow_id: None,
         root_run_id: None,
         original_execution_run_id: Some(run_id),
-        continued_failure: entry.continued_failure.clone(),
-        last_completion_result: entry.last_completion_result.clone(),
+        continued_failure: entry.continued_failure.clone().filter(|_| carry),
+        last_completion_result: entry.last_completion_result.clone().filter(|_| carry),
         first_run_started_at: None,
         request: RequestContext {
             request_id: RequestId(runtime.identities().next_uuid().to_string()),
             caller_identity: Some("schedule-engine".to_string()),
             principal: None,
-            received_at: actual_time,
+            received_at: requested_at,
         },
-        now: actual_time,
+        now: requested_at,
         client_cron_schedule: None,
-        // A Schedule firing is not a Workflow Cron execution. v1.31.0's
-        // scheduler starts an ordinary workflow and records schedule linkage in
-        // search attributes/action bookkeeping, never in `cron_schedule`
-        // (`service/worker/scheduler/workflow.go @ v1.31.0`).
+        // The scheduler owns recurrence. A workflow cron here would
+        // start a second chain (service/worker/scheduler/workflow.go:1513-1534 @ v1.32.0).
         cron_schedule: None,
         eager_execution_accepted: false,
         reserved_poller_identity: None,
@@ -2765,13 +2610,23 @@ async fn start_claimed<R: RunRepository + 'static>(
         | Err(_) => None,
     };
     let Some(workflow) = started else {
-        return Ok(());
+        return false;
     };
+    // A slow start must not shorten idle retention. RealStartTime is
+    // sampled after the start response, before recording the result
+    // (service/worker/scheduler/activities.go:67-86 and
+    // service/worker/scheduler/workflow.go:1558-1565,1689-1704 @ v1.32.0).
+    let actual_time = runtime.clock().now();
     let _ = store.record(namespace_id, schedule_id, |current| {
         if !current.same_schedule(entry) {
             return;
         }
-        current.info.running_workflows.push(workflow.clone());
+        // AllowAll starts have results but never occupy the slot a
+        // later Skip or BufferOne wake examines
+        // (service/worker/scheduler/workflow.go:1432-1433,1462-1468 @ v1.32.0).
+        if tracked {
+            current.info.running_workflows.push(workflow.clone());
+        }
         current.info.action_count += 1;
         current.info.recent_actions.push(ScheduleActionResult {
             schedule_time: nominal_time,
@@ -2783,7 +2638,7 @@ async fn start_claimed<R: RunRepository + 'static>(
             current.info.recent_actions.remove(0);
         }
     });
-    Ok(())
+    true
 }
 
 pub async fn cancel_workflows<R>(
@@ -3014,6 +2869,36 @@ mod tests {
             crate::LaneConfig::default(),
             crate::TimerScannerConfig::default(),
             crate::WorkflowTimeoutScannerConfig::default(),
+        )
+    }
+
+    #[derive(Debug)]
+    struct FixedClock(OffsetDateTime);
+
+    impl tokeira_clock::Clock for FixedClock {
+        fn now(&self) -> OffsetDateTime {
+            self.0
+        }
+    }
+
+    fn clocked_runtime(clock: Arc<dyn tokeira_clock::Clock>) -> TokeiraRuntime<InMemoryStore> {
+        TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
+            Arc::new(InMemoryStore::default().with_clock(clock.clone())),
+            1,
+            crate::LaneConfig::default(),
+            crate::TimerScannerConfig::default(),
+            crate::WorkflowTimeoutScannerConfig::default(),
+            crate::ActivityTimeoutScannerConfig::default(),
+            crate::NexusTimeoutScannerConfig::default(),
+            crate::NexusEndpointRegistry::default(),
+            Arc::new(crate::NoopNexusHttpClient),
+            crate::NexusCompletionDeps::default(),
+            1,
+            "owner".into(),
+            "node".into(),
+            true,
+            None,
+            clock,
         )
     }
 
@@ -3949,7 +3834,8 @@ mod tests {
         let entry = exhausted_entry("backfilled");
         let (namespace_id, schedule_id) = keys(&entry);
         store.create(entry).expect("create");
-        let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+        let started_at = day(7);
+        let mut runtime = clocked_runtime(Arc::new(FixedClock(started_at)));
 
         handle_due_action(
             &store,
@@ -3963,13 +3849,14 @@ mod tests {
         )
         .await;
 
+        let expiration = started_at + Duration::days(7);
         assert!(
             store
-                .remove_expired(day(13) - Duration::seconds(1))
+                .remove_expired(expiration - Duration::SECOND)
                 .is_empty()
         );
         assert_eq!(
-            store.remove_expired(day(13)),
+            store.remove_expired(expiration),
             vec![(namespace_id, schedule_id)]
         );
         shutdown(&mut runtime).await;
@@ -4367,7 +4254,7 @@ mod tests {
                 .expect("describe");
             assert!(stored.info.buffered_actions.is_empty());
             assert_eq!(stored.info.action_count, i64::from(manual));
-            assert_eq!(stored.info.running_workflows.len(), usize::from(manual));
+            assert!(stored.info.running_workflows.is_empty());
             assert_eq!(stored.state.remaining_actions, 0);
             assert!(stored.state.paused);
             shutdown(Arc::get_mut(&mut runtime).unwrap()).await;
@@ -4461,7 +4348,7 @@ mod tests {
                     .describe(namespace_id, &schedule_id)
                     .expect("describe");
                 assert_eq!(stored.info.action_count, actions as i64);
-                assert_eq!(stored.info.running_workflows.len(), actions);
+                assert!(stored.info.running_workflows.is_empty());
                 assert_eq!(stored.info.missed_catchup_window, 0);
                 assert_eq!(stored.state.remaining_actions, remaining);
 

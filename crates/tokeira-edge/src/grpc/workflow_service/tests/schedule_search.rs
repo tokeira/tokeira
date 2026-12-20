@@ -21,7 +21,9 @@ use tokeira_proto::{
 use tokeira_runtime::conformance::{OverrideReads, install};
 use tonic::{Code, Request};
 
-use super::{WorkflowServiceGrpcApi, worker_heartbeat_test_service};
+use super::{WorkflowServiceGrpc, WorkflowServiceGrpcApi};
+use crate::workflow_service::schedule_test_service;
+use tokeira_runtime::reconcile_running_workflows;
 
 fn calendar_schedule(mirrored: bool) -> Schedule {
     let calendar = CalendarSpec {
@@ -67,7 +69,8 @@ async fn mirrored_calendars_fail_matching_times_after_create_and_update() {
     });
     let key = "scheduler.specMaxIterations";
     overrides().set(key, OverrideValue::Int(1000)).unwrap();
-    let (grpc, _) = worker_heartbeat_test_service().await;
+    let (service, runtime) = schedule_test_service().await;
+    let grpc = WorkflowServiceGrpc::new(service);
     for (id, update) in [("created", false), ("updated", true)] {
         grpc.create_schedule(Request::new(CreateScheduleRequest {
             namespace: "default".into(),
@@ -107,6 +110,7 @@ async fn mirrored_calendars_fail_matching_times_after_create_and_update() {
             }))
             .await
             .unwrap();
+            reconcile_running_workflows(&grpc.inner.schedule_store(), &runtime).await;
         }
         let error = grpc
             .list_schedule_matching_times(Request::new(request))
@@ -140,8 +144,9 @@ async fn ready_at_once<F: Future>(future: F) -> Poll<F::Output> {
 }
 
 #[tokio::test]
-async fn only_a_replacement_with_jitter_waits_for_a_search_permit() {
-    let (grpc, _) = worker_heartbeat_test_service().await;
+async fn replacement_receipts_do_not_wait_for_a_jitter_search_permit() {
+    let (service, runtime) = schedule_test_service().await;
+    let grpc = WorkflowServiceGrpc::new(service);
     let mut jittered = calendar_schedule(false);
     jittered.spec.as_mut().unwrap().jitter = Some(prost_types::Duration {
         seconds: 1,
@@ -173,40 +178,35 @@ async fn only_a_replacement_with_jitter_waits_for_a_search_permit() {
             ..Default::default()
         }))
     };
-    let mut waiting = pin!(update(jittered));
-    assert!(ready_at_once(waiting.as_mut()).await.is_pending());
-    // Zero remaining actions lets describe return the replacement
-    // immediately even though a cold preview would wait for a permit.
+    // The wake owns the search. Another replacement can be accepted but
+    // cannot publish out of order (service/worker/scheduler/workflow.go:305-335,363-388 @ v1.32.0).
+    assert!(matches!(
+        ready_at_once(update(jittered)).await,
+        Poll::Ready(Ok(_))
+    ));
+    #[cfg(feature = "test-support")]
+    store.wait_for_executor_search().await;
     let mut replacement = calendar_schedule(false);
     replacement.state = Some(ScheduleState {
         limited_actions: true,
         ..Default::default()
     });
-    let inline = ready_at_once(update(replacement)).await;
-    assert!(matches!(inline, Poll::Ready(Ok(_))), "{inline:?}");
-    let Poll::Ready(Ok(response)) = ready_at_once(grpc.describe_schedule(Request::new(
-        DescribeScheduleRequest {
-            namespace: "default".into(),
-            schedule_id: "inline".into(),
-        },
-    )))
-    .await
-    else {
-        panic!("describe must see the inline replacement without waiting for a search");
-    };
-    let spec = response.into_inner().schedule.unwrap().spec.unwrap();
-    assert_eq!(spec.jitter, None);
-    assert_eq!(spec.structured_calendar.len(), 1);
+    assert!(matches!(
+        ready_at_once(update(replacement)).await,
+        Poll::Ready(Ok(_))
+    ));
+    assert!(store.all_schedules()[0].info.update_time.is_none());
     drop(held);
-    waiting.await.unwrap();
+    reconcile_running_workflows(&store, &runtime).await;
+    let current = &store.all_schedules()[0];
+    assert!(current.state.limited_actions);
+    assert!(current.spec.jitter.is_none());
 }
 
-// ListScheduleMatchingTimes and a backfill search only while they hold one
-// of the store's search permits, so with every permit taken each call waits,
-// without holding the worker, and finishes once a permit is free.
 #[tokio::test]
 async fn matching_times_and_backfills_search_under_a_permit() {
-    let (grpc, _) = worker_heartbeat_test_service().await;
+    let (service, runtime) = schedule_test_service().await;
+    let grpc = WorkflowServiceGrpc::new(service);
     grpc.create_schedule(Request::new(CreateScheduleRequest {
         namespace: "default".into(),
         schedule_id: "permits".into(),
@@ -258,7 +258,12 @@ async fn matching_times_and_backfills_search_under_a_permit() {
         ..Default::default()
     })));
     assert!(ready_at_once(matching.as_mut()).await.is_pending());
-    assert!(ready_at_once(backfill.as_mut()).await.is_pending());
+    assert!(matches!(
+        ready_at_once(backfill.as_mut()).await,
+        Poll::Ready(Ok(_))
+    ));
+    let mut completion = pin!(reconcile_running_workflows(&store, &runtime));
+    assert!(ready_at_once(completion.as_mut()).await.is_pending());
 
     drop(held);
     let times = matching.await.unwrap().into_inner().start_time;
@@ -266,12 +271,13 @@ async fn matching_times_and_backfills_search_under_a_permit() {
         times.iter().map(|time| time.seconds).collect::<Vec<_>>(),
         [101, 102]
     );
-    backfill.await.unwrap();
+    completion.await;
 }
 
 #[tokio::test]
 async fn create_counts_the_division_once_and_update_checks_only_the_supplied_keys() {
-    let (grpc, _) = worker_heartbeat_test_service().await;
+    let (service, runtime) = schedule_test_service().await;
+    let grpc = WorkflowServiceGrpc::new(service);
     let mut attributes = SearchAttributes {
         indexed_fields: (0..100)
             .map(|i| {
@@ -335,6 +341,7 @@ async fn create_counts_the_division_once_and_update_checks_only_the_supplied_key
     grpc.update_schedule(update(attributes.clone()))
         .await
         .unwrap();
+    reconcile_running_workflows(&grpc.inner.schedule_store(), &runtime).await;
     attributes
         .indexed_fields
         .insert("Key100".into(), Payload::default());
@@ -345,7 +352,8 @@ async fn create_counts_the_division_once_and_update_checks_only_the_supplied_key
 
 #[tokio::test]
 async fn a_negative_action_limit_prevents_create_but_an_update_can_be_corrected() {
-    let (grpc, _) = worker_heartbeat_test_service().await;
+    let (service, runtime) = schedule_test_service().await;
+    let grpc = WorkflowServiceGrpc::new(service);
     let schedule = |limited_actions, remaining_actions| Schedule {
         state: Some(ScheduleState {
             limited_actions,
@@ -379,6 +387,7 @@ async fn a_negative_action_limit_prevents_create_but_an_update_can_be_corrected(
         }))
         .await
         .unwrap();
+        reconcile_running_workflows(&grpc.inner.schedule_store(), &runtime).await;
         let description = grpc
             .describe_schedule(Request::new(DescribeScheduleRequest {
                 namespace: "default".into(),

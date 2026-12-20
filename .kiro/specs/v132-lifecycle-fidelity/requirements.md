@@ -685,7 +685,7 @@ like `1.32.0`.
    `tests/schedule_test.go:4449-4507, 5070-5122`).
 2. WHEN a Manual_Action starts a workflow, THE `remaining_actions` counter SHALL NOT
    be decremented.
-3. WHEN a scheduled workflow completes, THE schedule SHALL update `recent_actions`
+3. WHEN a tracked workflow completes, THE schedule SHALL update `recent_actions`
    and clear `running_workflows` whether or not the schedule is paused
    (`workflow.go:900-921`; `tests/schedule_test.go:4510-4512`).
 4. WHEN a backfill range is given, THE first matching time SHALL be inclusive of the
@@ -1019,7 +1019,8 @@ state size described as `1.32.0` describes them.
    `TZ=UTC @hourly` and `@daily` conflict
    (`service/worker/scheduler/spec.go:167-197 @ v1.32.0`).
 8. WHEN a schedule has been idle for 7 days since its last event, THE schedule SHALL be
-   removed: describe answers `NOT_FOUND` `schedule not found`, list and count leave it
+   removed unless an AllowAll backfill is still pending. Describe answers
+   `NOT_FOUND` `schedule not found`, list and count leave it
    out, and its ID is free for a new schedule. A schedule is idle unless it is paused,
    or it may still take a scheduled action (it is not out of remaining actions) and its
    spec has a time still to come before the end of 2100 (Requirement 27.7). Its last
@@ -1630,70 +1631,72 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    without exclusions. For example, a start at second 10 with 9.389 seconds
    of jitter falls due on the tick at second 20, even after a notes update
    at second 15.5.
-   WHEN a patch or update arrives, THE scheduler SHALL record starts
-   already due with the previous action, policies, pause state and limit.
-   For example, a pause at 19.5 preserves the start due at 19.389. Under
-   Skip it takes precedence over a trigger at 19.5. IF the start spends
-   a limited action at admission, THE scheduler SHALL reject an update
-   with the earlier token. For example, a positive-jitter update can
-   wait for a search permit while a start due at receipt spends the
-   last action before the update checks its token
-   (`service/worker/scheduler/workflow.go:305-335,468-477,765-769,995-999,1396-1419 @ v1.32.0`).
-   WHEN admitting automatic times, THE scheduler SHALL charge only
-   times within the catchup window at admission. A time exactly one
-   window old qualifies. IF a charged time is missed, skipped or
-   buffered, THE executor SHALL return its action to the same definition
-   without rolling back the token. For example, a time admitted by a
-   signal at second 20 and taken at 31 with a ten-second window counts
-   as one miss and leaves all five remaining actions available
-   (`service/worker/scheduler/workflow.go:727-740,1396-1419 @ v1.32.0`).
-   WHEN a tick or change takes a schedule's turn, THE scheduler SHALL
-   refresh each tracked chain once and record up to one buffered release
-   followed by the due times in order. THE turn SHALL contain only this
-   refresh and in-memory work. Each chain costs at most two run loads and
-   one lookup of the current run. THE caller SHALL wait only for its turn
-   to record and apply the change. A replacement that needs a search
-   permit SHALL leave the turn free while waiting for that permit.
-   Neither a change nor a tick SHALL wait for the executor's permits,
-   workflow writes, cancellation requests or termination requests
-   (`service/frontend/workflow_handler.go:4760-4775,4863-4878 @ v1.32.0`).
-   WHILE a schedule has recorded work, THE scheduler SHALL run one
-   executor for it. WHEN the executor reaches an entry, THE executor
-   SHALL decide overlap and select cancellation or termination targets
-   from the current running set. THE executor SHALL record each outcome
-   before deciding the next entry. For example, a run that closed at
-   19.2 frees its place under Skip. A successful buffered release takes
-   that place before 19.389. A refused release leaves it free
-   (`service/worker/scheduler/workflow.go:1376-1457` and
-   `service/worker/scheduler/buffer.go:30-113 @ v1.32.0`).
-   IF a schedule's turn or executor is busy, THE tick SHALL leave its
-   window untouched, proceed to other schedules and retry once at the
-   end of the pass with the same time. THE next available tick SHALL
-   resume from that schedule's cursor and apply the catchup window at
-   that tick. THE queue, including work being executed, SHALL hold at
-   most one tick batch plus one batch per change RPC with work in flight.
-   A change SHALL still record due times at receipt
-   (`service/worker/scheduler/workflow.go:312-368,727-737 @ v1.32.0`).
-   IF paused or out of actions at admission, THE scheduler SHALL omit the
-   batch unless a manual action is due. A released manual action SHALL
-   still pass the pause and limit checks
-   (`service/worker/scheduler/workflow.go:698-705,751-774,1413-1419 @ v1.32.0`).
-   IF the caller stops waiting, THE executor SHALL process each recorded
-   entry exactly once and track each successful start. IF engine shutdown
-   cancels the executor, THE waiter SHALL log at debug level and return.
-   IF the executor stops unexpectedly, THE waiter SHALL log an error.
-   IF the executor panics, THE waiter SHALL resume the panic.
+   WHEN a schedule wakes, THE scheduler SHALL admit elapsed times under
+   the published definition, apply every ready patch in receipt order,
+   apply the last accepted full update, recalculate the next wake after
+   that update, process backfills and decide the buffer in that order.
+   For example, a pause at 19.5 prevents a start due at 19.389. An
+   unpaused replacement ready in the same wake lets it start with the
+   replacement action, whichever request arrived first
+   (`service/worker/scheduler/workflow.go:305-335,363-368,841-844,1088-1099 @ v1.32.0`).
+   WHEN an update arrives with a nonzero token, THE scheduler SHALL
+   compare it once with the last published token and immediately return
+   `FAILED_PRECONDITION` on mismatch. A zero token skips this check.
+   Pending changes SHALL leave that token unchanged. An accepted update
+   SHALL survive a token advance at application. For example, two updates
+   with the same published token can be accepted during a held start.
+   The second supplies the entire replacement and moves the token once.
+   WHEN multiple patches are ready together, THE scheduler SHALL keep
+   the effects of each. For example, a trigger followed by a pause
+   still starts the manual action and leaves the schedule paused.
+   WHEN a timer or signal admits an automatic time, THE scheduler SHALL
+   check the catchup window once, including a time exactly one window
+   old. A delay or a shorter window after admission SHALL NOT turn that
+   time into a miss. For example, a signal admits second 40 with a
+   ten-second window. At 51 the time can still enter the overlap buffer
+   and run when the preceding workflow closes
+   (`service/worker/scheduler/workflow.go:727-740,1396-1419,1485-1496 @ v1.32.0`).
+   WHEN a workflow start succeeds, THE scheduler SHALL record the time
+   it receives that success in `actual_time` and keep the admitted time
+   in `schedule_time`. For example, a trigger at second 20.5 that starts
+   successfully at 31.5 reports 20.5 and 31.5 for its scheduled and
+   actual times respectively
+   (`service/worker/scheduler/activities.go:67-86` and
+   `service/worker/scheduler/workflow.go:1535-1565 @ v1.32.0`).
+   WHEN a wake admits a time, THE scheduler SHALL keep at most 1,000
+   buffered starts and count each overflow in `buffer_dropped`. THE
+   scheduler SHALL keep up to 1,000 ongoing backfills, begin a range
+   only below half the start capacity and admit at most ten backfill
+   starts per wake. Backfills use the calendar after replacement
+   (`service/worker/scheduler/workflow.go:212-213,481-495,847-870,1354-1367 @ v1.32.0`).
+   WHEN deciding overlap, THE scheduler SHALL resolve unspecified
+   policies from the current definition and select the entire buffer
+   before any start. THE executor SHALL start the AllowAll selections
+   in order and then at most one non-overlapping selection. Only the
+   latter occupies the running slot. For example, Skip gives a due
+   time priority over an unspecified trigger. An explicit AllowAll
+   trigger starts before a due Skip selection
+   (`service/worker/scheduler/buffer.go:47-112` and
+   `service/worker/scheduler/workflow.go:1344-1352,1390-1468 @ v1.32.0`).
+   WHEN an automatic selection starts, THE scheduler SHALL request
+   duplicate rejection. A manual selection SHALL allow reuse of a
+   closed workflow ID. An explicit AllowAll override SHALL omit
+   the previous completion result and continued failure
+   (`service/worker/scheduler/workflow.go:1499-1511,1524-1530 @ v1.32.0`).
+   WHILE the executor waits for a permit or runs the selected starts,
+   THE schedule SHALL retain new changes for the next wake. THE driver
+   and change RPCs SHALL proceed without waiting for the executor.
+   For example, a pause during the first of a hundred selected starts
+   takes effect after all one hundred attempts. A start refusal SHALL
+   leave skipped times skipped. A retry of the remaining buffer SHALL
+   precede the next wake
+   (`service/frontend/workflow_handler.go:4760-4775,4863-4878` and
+   `service/worker/scheduler/workflow.go:363-388,1413-1459 @ v1.32.0`).
+   IF an executor is busy, THE driver SHALL visit other schedules and
+   retry once at the same tick time. THE next available wake SHALL
+   resume at the schedule's cursor and apply its own catchup cutoff.
    WHEN the engine stops, THE scheduler SHALL cancel and join its
-   executors. Queued entries are lost with the in-memory schedules.
-   IF the engine has stopped when a patch finishes waiting for a batch,
-   THE scheduler SHALL discard the patch's trigger and backfills.
-   WHEN a signal admits a time after receipt, THE scheduler SHALL keep
-   it for the tick to consider once under the changed state. An available
-   tick SHALL take all such times through its end even if the signal has already
-   counted a miss beyond the previous tick. For example, a one-second
-   schedule with a ten-second catchup window at 14.5 misses seconds 1–4.
-   A delayed tick ending at 13.5 takes seconds 5–13 and leaves 14 for
-   the next tick.
+   executors. Schedules and unapplied changes live only in memory.
    WHEN a schedule is created, THE scheduler SHALL set the last processed
    time to creation. WHEN it processes an active range, THE scheduler SHALL
    advance that time to the last automatic action admitted to the buffer,
@@ -1712,7 +1715,7 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    (`service/frontend/workflow_handler.go:4516-4550` and
    `service/worker/scheduler/workflow.go:383-388,789-790,836-844,1031-1037,1447-1458 @ v1.32.0`).
    WHEN the change itself finds a miss, THE scheduler SHALL
-   count it once across receipt and application. An idle maintenance tick
+   count it once for the whole wake. An idle maintenance tick
    SHALL leave the count unchanged. For example, a patch that first finds
    19.389 missed at 31 brings the count to one. A separate patch before
    the next start raises it to two

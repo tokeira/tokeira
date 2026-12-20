@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedules keep starts admitted within the catchup window even if the window closes or gets shorter while they wait.
+time: 2026-12-19T15:37:41+00:00
+custom:
+    Slice: 198662c5-286a-464c-8a5e-fef588af52d5

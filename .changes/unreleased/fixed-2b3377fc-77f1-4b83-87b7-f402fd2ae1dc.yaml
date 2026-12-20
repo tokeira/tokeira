@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule updates check the published conflict token immediately and remain accepted if a pending pause advances it.
+time: 2026-12-19T16:58:41+00:00
+custom:
+    Slice: 2b3377fc-77f1-4b83-87b7-f402fd2ae1dc

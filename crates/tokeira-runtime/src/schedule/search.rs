@@ -6,10 +6,7 @@
 
 use std::{
     collections::BTreeSet,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicI64, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
@@ -74,13 +71,7 @@ impl Limits {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct SearchState {
-    // Snapshots of a schedule must share a turn even across recompilation.
-    // A fresh create gets its own mutex, including a create from a clone.
-    pub(super) dispatch: Arc<tokio::sync::Mutex<()>>,
     pub(super) executor: Arc<super::dispatch::Executor>,
-    // Only queued entries sharing this compilation can spend this
-    // balance once a replacement owns the live remaining-actions field.
-    retired: Arc<AtomicI64>,
     pub(super) wakeup: Wakeup,
     // A fresh walk from last_processed to last_tick would find this many
     // misses before the next new time. Discard with the walk on replacement.
@@ -157,27 +148,8 @@ impl SearchState {
         Arc::ptr_eq(&self.warned, &other.warned)
     }
 
-    // The schedule map serializes replacement and all budget decisions.
-    // The atomic only shares the old balance between detached snapshots.
-    pub(super) fn retire(&self, remaining: i64) {
-        self.retired.store(remaining, Ordering::Relaxed);
-    }
-
-    pub(super) fn retired_remaining(&self) -> i64 {
-        self.retired.load(Ordering::Relaxed)
-    }
-
-    pub(super) fn spend_retired_action(&self) {
-        self.retired.fetch_sub(1, Ordering::Relaxed);
-    }
-
-    pub(super) fn refund_retired_action(&self) {
-        self.retired.fetch_add(1, Ordering::Relaxed);
-    }
-
     pub(super) fn recompile(&mut self) {
         *self = Self {
-            dispatch: Arc::clone(&self.dispatch),
             executor: Arc::clone(&self.executor),
             ..Self::default()
         };
@@ -187,9 +159,7 @@ impl SearchState {
         // A caller may create a schedule from a clone of another entry.
         // Its snapshots must not suppress each other's warnings, and an
         // answer held for the other entry must not speak for it.
-        self.dispatch = Arc::default();
         self.executor = Arc::default();
-        self.retired = Arc::default();
         self.warned = Arc::default();
         self.held = Arc::default();
     }

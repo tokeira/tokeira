@@ -15,9 +15,7 @@ struct Fixture {
 impl Fixture {
     fn new(interval: i64, policy: OverlapPolicy) -> Self {
         let clock = Arc::new(TestClock::new());
-        let runtime = Arc::new(make_runtime(Arc::new(
-            InMemoryStore::default().with_clock(clock.clone()),
-        )));
+        let runtime = Arc::new(clocked_runtime(clock.clone()));
         let store = Arc::new(ScheduleStore::new());
         let mut entry = sample_entry("executor");
         entry.info = ScheduleInfo::new(clock.now());
@@ -46,10 +44,15 @@ impl Fixture {
         evaluate_all_schedules(&self.store, &self.runtime, last, self.clock.now()).await;
     }
 
-    async fn receipt(&self) -> ScheduleDispatch {
+    fn signal(&self, patch: SchedulePatch) -> ScheduleDispatch {
         self.store
-            .dispatch_elapsed(&self.runtime, self.key.0, &self.key.1, self.clock.now())
-            .await
+            .submit_change(
+                &self.runtime,
+                self.key.0,
+                &self.key.1,
+                ScheduleChange::Patch(patch),
+                self.clock.now(),
+            )
             .unwrap()
     }
 
@@ -69,7 +72,7 @@ async fn busy_ticks_keep_one_batch_and_trim_the_overdue_range_on_resumption() {
     for _ in 0..14 {
         f.tick(1).await;
         assert!(executor.busy());
-        assert_eq!(executor.waiting_batches(), 0);
+        assert!(f.read().info.pending.is_none());
         assert_eq!(
             f.read().info.search.last_tick,
             Some(start + Duration::SECOND)
@@ -88,114 +91,188 @@ async fn busy_ticks_keep_one_batch_and_trim_the_overdue_range_on_resumption() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_expired_signal_time_costs_no_action_on_the_next_tick() {
-    let f = Fixture::new(20, OverlapPolicy::AllowAll);
+async fn a_signal_time_survives_the_window_while_another_action_runs() {
+    let f = Fixture::new(20, OverlapPolicy::BufferOne);
+    let executor = f.read().info.search.executor;
+    f.tick(20).await;
+    executor.settle().await;
     tokio::time::advance(StdDuration::from_secs(20)).await;
+    let due = f.clock.now();
     let signal = f
         .store
-        .pause_and_unpause(f.key.0, &f.key.1, None, None, f.clock.now())
+        .pause_and_unpause(f.key.0, &f.key.1, None, None, due)
         .unwrap();
-    assert_eq!(signal.info.due_before_change.len(), 1);
+    assert_eq!(signal.info.due_before_change, [due]);
     f.tick(11).await;
-    signal.info.search.executor.settle().await;
+    executor.settle().await;
+    let waiting = f.read();
+    assert_eq!(waiting.info.missed_catchup_window, 0);
+    assert_eq!(waiting.info.buffer_size, 1);
+    assert_eq!(waiting.info.buffered_actions[0].nominal_time, due);
+    assert_eq!(waiting.state.remaining_actions, 19);
+    assert_eq!(waiting.conflict_token, signal.conflict_token);
+
+    terminate_workflows(
+        &f.runtime,
+        &waiting.info.running_workflows,
+        RequestContext::unattributed(f.clock.now()),
+    )
+    .await;
+    f.tick(1).await;
+    executor.settle().await;
     let entry = f.read();
-    assert_eq!(entry.info.missed_catchup_window, 1);
-    assert_eq!(entry.info.action_count, 0);
-    assert_eq!(entry.state.remaining_actions, 20);
-    assert_eq!(entry.conflict_token, signal.conflict_token);
+    assert_eq!(entry.info.missed_catchup_window, 0);
+    assert_eq!(entry.info.buffer_size, 0);
+    assert_eq!(entry.info.action_count, 2);
+    assert_eq!(entry.info.recent_actions[1].schedule_time, due);
+    assert_eq!(entry.state.remaining_actions, 18);
     f.stop().await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_miss_at_claim_returns_an_advance_charge() {
-    let f = Fixture::new(1, OverlapPolicy::AllowAll);
+async fn a_shorter_window_does_not_expire_a_time_admitted_at_the_boundary() {
+    let f = Fixture::new(20, OverlapPolicy::AllowAll);
     let mut entry = f.read();
-    entry.charge_actions(1);
-    let charged = entry.clone();
-    let due = f.clock.now();
-    tokio::time::advance(StdDuration::from_secs(11)).await;
+    entry.policies.catchup_window = Duration::seconds(15);
+    f.store.replace(entry, false, f.clock.now()).unwrap();
+    let due = f.clock.now() + Duration::seconds(20);
+    tokio::time::advance(StdDuration::from_secs(35)).await;
+    let mut replacement = f.read();
+    replacement.policies.catchup_window = Duration::seconds(10);
+    let updated = f.store.replace(replacement, false, f.clock.now()).unwrap();
+    assert_eq!(updated.info.due_before_change, [due]);
+    f.tick(1).await;
+    updated.info.search.executor.settle().await;
+    let entry = f.read();
+    assert_eq!(entry.info.missed_catchup_window, 0);
+    assert_eq!(entry.info.action_count, 1);
+    assert_eq!(entry.info.recent_actions[0].schedule_time, due);
+    assert_eq!(entry.state.remaining_actions, 19);
+    f.stop().await;
+}
+
+// The existing buffer and newly elapsed times share the same bound.
+// service/worker/scheduler/workflow.go:212,1354-1367 @ v1.32.0
+#[tokio::test(start_paused = true)]
+async fn elapsed_times_and_triggers_share_the_buffer_limit() {
+    let f = Fixture::new(1, OverlapPolicy::BufferAll);
+    f.tick(1).await;
+    f.read().info.search.executor.settle().await;
+    let mut replacement = f.read();
+    replacement.policies.catchup_window = Duration::hours(1);
+    f.store.replace(replacement, false, f.clock.now()).unwrap();
+    tokio::time::advance(StdDuration::from_secs(1001)).await;
+    f.signal(SchedulePatch {
+        trigger_immediately: Some(TriggerImmediately {
+            overlap_policy: None,
+            scheduled_time: None,
+        }),
+        ..Default::default()
+    })
+    .finish()
+    .await;
+    let entry = f.read();
+    assert_eq!(entry.info.buffer_size, 1000);
+    assert_eq!(entry.info.buffer_dropped, 2);
+    assert_eq!(entry.state.remaining_actions, 19);
     assert!(
         entry
-            .claim_action(&charged, due, None, ActionOrigin::Spec, f.clock.now(), true,)
-            .is_none()
+            .info
+            .buffered_actions
+            .iter()
+            .all(|action| !action.manual)
     );
-    assert_eq!(entry.info.missed_catchup_window, 1);
-    assert_eq!(entry.state.remaining_actions, 20);
-    assert_eq!(entry.conflict_token, charged.conflict_token);
     f.stop().await;
 }
 
+// A change during the first selected start cannot move the instant used
+// for the second and third. The trigger also waits for the next wake.
+// service/worker/scheduler/workflow.go:305-335,363-368,1408-1434 @ v1.32.0
 #[tokio::test(start_paused = true)]
-async fn an_intervening_manual_start_returns_the_charge_to_the_admitting_limit() {
-    for policy in [
-        OverlapPolicy::Skip,
-        OverlapPolicy::BufferOne,
-        OverlapPolicy::BufferAll,
-    ] {
-        for replace in [false, true] {
-            let f = Fixture::new(1, policy);
-            let manual = f.clock.now();
-            tokio::time::advance(StdDuration::from_secs(1)).await;
-            let dispatch = f.receipt().await;
-            let admitted = f.read();
-            assert_eq!(admitted.state.remaining_actions, 19);
-            trigger_schedule_action(
-                &f.store,
+async fn a_pause_during_the_first_catchup_start_waits_for_the_whole_pass() {
+    let f = Fixture::new(1, OverlapPolicy::AllowAll);
+    let (started, release) = f.store.hold_next_start();
+    f.tick(1).await;
+    started.notified().await;
+    tokio::time::advance(StdDuration::from_secs(3)).await;
+    let pending = f.signal(SchedulePatch::default());
+    let (again, resume) = f.store.hold_next_start();
+    release.notify_one();
+    again.notified().await;
+    tokio::time::advance(StdDuration::from_secs(1)).await;
+    drop(f.signal(SchedulePatch {
+        pause: Some("hold".into()),
+        ..Default::default()
+    }));
+    assert!(!f.read().state.paused);
+    assert_eq!(f.read().state.remaining_actions, 16);
+    resume.notify_one();
+    pending.finish().await;
+    let entry = f.read();
+    assert!(entry.state.paused);
+    assert_eq!(entry.info.action_count, 4);
+    assert_eq!(entry.state.remaining_actions, 16);
+    f.stop().await;
+}
+
+// Backfills run against the replacement after the patch and update.
+// service/worker/scheduler/workflow.go:325-335,363-368,847-870,1088-1099 @ v1.32.0
+#[tokio::test(start_paused = true)]
+async fn a_backfill_uses_the_replacement_in_bounded_passes() {
+    let f = Fixture::new(30, OverlapPolicy::AllowAll);
+    let start = f.clock.now() - Duration::seconds(12);
+    let (started, release) = f.store.hold_next_start();
+    f.tick(10).await;
+    started.notified().await;
+    let pending = f.signal(SchedulePatch {
+        backfill_request: vec![BackfillRequest {
+            start_time: start + Duration::SECOND,
+            end_time: start + Duration::seconds(11),
+            overlap_policy: None,
+        }],
+        ..Default::default()
+    });
+    let mut replacement = f.read();
+    replacement.spec.intervals[0].interval = Duration::SECOND;
+    replacement.state.paused = true;
+    drop(
+        f.store
+            .submit_change(
                 &f.runtime,
                 f.key.0,
                 &f.key.1,
-                manual,
+                ScheduleChange::Update {
+                    replacement: Box::new(replacement),
+                    replace_attributes: false,
+                },
                 f.clock.now(),
-                true,
             )
-            .await
-            .unwrap();
-            if replace {
-                let mut replacement = f.read();
-                replacement.state.remaining_actions = 7;
-                f.store.replace(replacement, false, f.clock.now()).unwrap();
-            }
-            dispatch.finish().await;
-            let entry = f.read();
-            assert_eq!(entry.info.action_count, 1);
-            assert_eq!(
-                entry.info.overlap_skipped,
-                i64::from(policy == OverlapPolicy::Skip)
-            );
-            assert_eq!(
-                entry.info.buffer_size,
-                i64::from(policy != OverlapPolicy::Skip)
-            );
-            if replace {
-                assert_eq!(entry.state.remaining_actions, 7);
-                assert_eq!(admitted.info.search.retired_remaining(), 20);
-            } else {
-                assert_eq!(entry.state.remaining_actions, 20);
-                assert_eq!(entry.conflict_token, admitted.conflict_token);
-            }
-            f.stop().await;
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_paused_signal_time_needs_no_executor() {
-    let f = Fixture::new(1, OverlapPolicy::AllowAll);
-    tokio::time::advance(StdDuration::from_secs(1)).await;
-    let paused = f
-        .store
-        .pause_and_unpause(f.key.0, &f.key.1, Some("hold".into()), None, f.clock.now())
-        .unwrap();
-    assert_eq!(paused.info.due_before_change.len(), 1);
+            .unwrap(),
+    );
+    release.notify_one();
+    pending.finish().await;
+    let entry = f.read();
+    assert_eq!(entry.info.action_count, 11);
+    assert_eq!(
+        entry.info.recent_actions[0].schedule_time,
+        start + Duration::SECOND
+    );
+    assert_eq!(entry.info.backfills.len(), 1);
     f.tick(1).await;
-    assert!(!paused.info.search.executor.busy());
-    assert!(f.read().info.due_before_change.is_empty());
-    assert_eq!(f.read().state.remaining_actions, 20);
+    entry.info.search.executor.settle().await;
+    let entry = f.read();
+    assert_eq!(entry.info.action_count, 12);
+    assert_eq!(
+        entry.info.recent_actions.last().unwrap().schedule_time,
+        start + Duration::seconds(11)
+    );
+    assert!(entry.info.backfills.is_empty());
+    assert_eq!(entry.state.remaining_actions, 19);
     f.stop().await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn engine_shutdown_abandons_the_held_start_and_discards_queued_work() {
+async fn engine_shutdown_abandons_the_held_start_and_wakes_observers() {
     let f = Fixture::new(1, OverlapPolicy::AllowAll);
     let executor = f.read().info.search.executor;
     let (started, _release) = f.store.hold_next_start();
@@ -211,12 +288,12 @@ async fn engine_shutdown_abandons_the_held_start_and_discards_queued_work() {
         cancel.clone(),
     );
     tokio::time::advance(StdDuration::from_secs(1)).await;
-    let queued = f.receipt().await;
-    assert_eq!(executor.waiting_batches(), 1);
+    let queued = f.signal(SchedulePatch::default());
+    assert!(f.read().info.pending.is_some());
     cancel.cancel();
     engine.await.unwrap();
     assert!(!executor.busy());
-    assert_eq!(executor.waiting_batches(), 0);
+    assert!(f.read().info.pending.is_some());
     queued.assert_finish_logs(tracing::Level::DEBUG).await;
     assert_eq!(f.read().info.action_count, 0);
     f.stop().await;

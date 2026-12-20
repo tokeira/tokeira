@@ -113,16 +113,17 @@ impl<R> WorkflowRuntimeApi for RuntimeAdapter<R>
 where
     R: RunRepository + 'static,
 {
-    async fn dispatch_elapsed_schedule_actions(
+    fn submit_schedule_change(
         &self,
         store: &Arc<tokeira_runtime::ScheduleStore>,
         namespace_id: NamespaceId,
         schedule_id: &tokeira_runtime::ScheduleId,
+        change: tokeira_runtime::ScheduleChange,
         now: time::OffsetDateTime,
-    ) -> Result<tokeira_runtime::ScheduleDispatch, tokeira_runtime::ScheduleError> {
+    ) -> Result<(), tokeira_runtime::ScheduleError> {
         store
-            .dispatch_elapsed(&self.runtime, namespace_id, schedule_id, now)
-            .await
+            .submit_change(&self.runtime, namespace_id, schedule_id, change, now)
+            .map(drop)
     }
 
     async fn start_workflow(&self, req: StartRequest) -> Result<WorkflowMutationOutcome> {

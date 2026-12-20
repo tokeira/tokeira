@@ -52,19 +52,16 @@ use tokeira_runtime::{
     BufferedQueryRegistry, CreateDeployment, CreateVersion, DeleteDeployment, DeleteVersion,
     DeleteWorkflowRequest, DeploymentPage, DeploymentView, DescribeVersion, InMemoryBroker,
     ListDeployments, MultiOperationError, MultiOperationResult, NexusQueueKey, NexusTask,
-    NexusTaskBroker, NexusTaskCorrelation, NexusTaskToken, NexusWorkflowTaskKind, OverlapDecision,
-    OverlapPolicy, QueryResult, RegisterPolledDeployment, ResetWorkflowResult,
-    ScheduleActionResult, SchedulePatch, ScheduleStore, SetCurrent, SetCurrentOutcome, SetManager,
-    SetManagerOutcome, SetRamping, SetRampingOutcome, SignalWithStartResult, StartWorkflowResult,
-    StartedActivityTask, StartedWorkflowTask, TaskQueueConfigEntry, TaskQueueConfigKey,
-    TaskQueueConfigKind, TaskQueueConfigStore, TaskQueueConfigStoreError, TaskQueueVersioningView,
-    UpdateActivitiesOptionsRequest, UpdateComputeConfig, UpdateLifecycleError,
-    UpdateLifecycleSnapshot, UpdateMetadata, UpdateTransportResolution, UpdateWaitPolicy,
-    ValidateComputeConfig, VersionMetadataView, VersionReactivation, VersionView,
-    WorkerRegistrationKey, WorkerRegistry, WorkerVersionMetadata, WorkflowActivation,
-    WorkflowDeletion, WorkflowDeletionNotFound, WorkflowExecution, WorkflowExecutionStatus,
-    decide_overlap, schedule_backfill_times, schedule_workflow_id,
-    scheduled_workflow_search_attributes,
+    NexusTaskBroker, NexusTaskCorrelation, NexusTaskToken, NexusWorkflowTaskKind, QueryResult,
+    RegisterPolledDeployment, ResetWorkflowResult, SchedulePatch, ScheduleStore, SetCurrent,
+    SetCurrentOutcome, SetManager, SetManagerOutcome, SetRamping, SetRampingOutcome,
+    SignalWithStartResult, StartWorkflowResult, StartedActivityTask, StartedWorkflowTask,
+    TaskQueueConfigEntry, TaskQueueConfigKey, TaskQueueConfigKind, TaskQueueConfigStore,
+    TaskQueueConfigStoreError, TaskQueueVersioningView, UpdateActivitiesOptionsRequest,
+    UpdateComputeConfig, UpdateLifecycleError, UpdateLifecycleSnapshot, UpdateMetadata,
+    UpdateTransportResolution, UpdateWaitPolicy, ValidateComputeConfig, VersionMetadataView,
+    VersionReactivation, VersionView, WorkerRegistrationKey, WorkerRegistry, WorkerVersionMetadata,
+    WorkflowActivation, WorkflowDeletion, WorkflowDeletionNotFound, WorkflowExecution,
 };
 use tokeira_storage::{
     AttributedHistoryEvent, ConflictToken, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
@@ -237,18 +234,6 @@ pub struct WorkflowCompletionDetails {
 pub struct DeploymentMutationOutcome<T> {
     pub conflict_token: ConflictToken,
     pub view: T,
-}
-
-fn schedule_request_context(
-    now: OffsetDateTime,
-    identities: &dyn tokeira_types::IdentitySource,
-) -> RequestContext {
-    RequestContext {
-        request_id: RequestId(identities.next_uuid().to_string()),
-        caller_identity: Some("schedule-engine".to_string()),
-        principal: None,
-        received_at: now,
-    }
 }
 
 fn worker_identity_from_request(identity: String) -> Option<WorkerIdentity> {
@@ -600,18 +585,16 @@ pub(crate) enum ActivityPollResult {
 
 #[async_trait]
 pub trait WorkflowRuntimeApi: Send + Sync + 'static {
-    /// Hold the returned turn until the change is applied so automatic
-    /// starts already due use the preceding definition. A runtime
-    /// without a scheduler cannot safely apply a change over a due start.
-    /// Test doubles that keep this default fail schedule patches and
-    /// updates with `INVALID_ARGUMENT`.
-    async fn dispatch_elapsed_schedule_actions(
+    /// Hand the signal to the schedule's executor. A runtime without
+    /// a scheduler cannot acknowledge changes it will never process.
+    fn submit_schedule_change(
         &self,
         _store: &Arc<ScheduleStore>,
         _namespace_id: tokeira_types::NamespaceId,
         _schedule_id: &tokeira_runtime::ScheduleId,
+        _change: tokeira_runtime::ScheduleChange,
         _now: OffsetDateTime,
-    ) -> Result<tokeira_runtime::ScheduleDispatch, tokeira_runtime::ScheduleError> {
+    ) -> Result<(), tokeira_runtime::ScheduleError> {
         Err(tokeira_runtime::ScheduleError::InvalidArgument(
             "schedule runtime unavailable".into(),
         ))
@@ -1628,8 +1611,6 @@ pub struct WorkflowService {
     /// Worker reads and observations must use the same namespace route.
     pub(crate) inventory: crate::grpc::worker_registry::Registry,
     schedule_store: Arc<ScheduleStore>,
-    #[cfg(test)]
-    patch_actions_finished: Arc<tokio::sync::Notify>,
     task_queue_config_store: Arc<dyn TaskQueueConfigStore>,
     worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore>,
     batch_store: Arc<BatchOperationStore>,
@@ -2263,8 +2244,6 @@ impl WorkflowService {
             history_waiters,
             worker_registry,
             schedule_store,
-            #[cfg(test)]
-            patch_actions_finished: Arc::default(),
             task_queue_config_store,
             worker_task_provenance: Arc::new(tokeira_storage::InMemoryStore::default()),
             batch_store,
@@ -4743,121 +4722,35 @@ impl WorkflowService {
         resolve_reset_target_from_history(&history, target)
     }
 
-    pub(crate) async fn dispatch_elapsed_schedule_actions(
+    pub(crate) fn submit_schedule_change(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         schedule_id: &tokeira_runtime::ScheduleId,
-    ) -> Result<tokeira_runtime::ScheduleDispatch, tokeira_runtime::ScheduleError> {
-        self.runtime
-            .dispatch_elapsed_schedule_actions(
-                &self.schedule_store,
-                namespace_id,
-                schedule_id,
-                self.clock().now(),
-            )
-            .await
+        change: tokeira_runtime::ScheduleChange,
+    ) -> Result<(), tokeira_runtime::ScheduleError> {
+        self.runtime.submit_schedule_change(
+            &self.schedule_store,
+            namespace_id,
+            schedule_id,
+            change,
+            self.clock().now(),
+        )
     }
 
-    /// Record automatic times under the preceding state. A manual action
-    /// that depends on their outcomes continues after the RPC returns
-    /// unless the engine has stopped when the wait ends.
+    /// Acknowledge the accepted patch independently of any workflow starts
+    /// (service/frontend/workflow_handler.go:4863-4878 @ v1.32.0).
     pub async fn apply_schedule_patch(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         schedule_id: &tokeira_runtime::ScheduleId,
-        mut patch: SchedulePatch,
-    ) -> EdgeResult<()> {
-        let dispatch = self
-            .dispatch_elapsed_schedule_actions(namespace_id, schedule_id)
-            .await
-            .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-        let now = self.clock().now();
-        // Every patch wakes the scheduler, including a trigger or backfill
-        // that leaves the conflict token unchanged
-        // (service/worker/scheduler/workflow.go:305-325,465-518,784-787 @ v1.32.0).
-        self.schedule_store
-            .pause_and_unpause(
-                namespace_id,
-                schedule_id,
-                patch.pause.take(),
-                patch.unpause.take(),
-                now,
-            )
-            .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-
-        if patch.trigger_immediately.is_none() && patch.backfill_request.is_empty() {
-            return Ok(());
-        }
-        // A later trigger needs the outcome of the due start to decide
-        // overlap. Keep that ordering without making the signal wait for
-        // the start permit (service/frontend/workflow_handler.go:4863-4878
-        // and service/worker/scheduler/workflow.go:305-325,364-368 @ v1.32.0).
-        if dispatch.has_pending() {
-            let service = self.clone();
-            let id = schedule_id.clone();
-            tokio::spawn(async move {
-                dispatch.finish().await;
-                // Shutdown also wakes the waiter, without completing the
-                // batch whose outcome the manual action depends on.
-                if !service.schedule_store.is_stopped()
-                    && let Err(error) = service
-                        .run_patch_actions(namespace_id, &id, patch, now)
-                        .await
-                {
-                    tracing::warn!(%error, schedule_id = %id.0, "schedule patch action failed");
-                }
-                #[cfg(test)]
-                service.patch_actions_finished.notify_one();
-            });
-            return Ok(());
-        }
-        drop(dispatch);
-        self.run_patch_actions(namespace_id, schedule_id, patch, now)
-            .await
-    }
-
-    async fn run_patch_actions(
-        &self,
-        namespace_id: tokeira_types::NamespaceId,
-        schedule_id: &tokeira_runtime::ScheduleId,
         patch: SchedulePatch,
-        now: OffsetDateTime,
     ) -> EdgeResult<()> {
-        if let Some(trigger) = patch.trigger_immediately {
-            self.handle_schedule_due_action(
-                namespace_id,
-                schedule_id,
-                now,
-                Some(trigger.overlap_policy),
-                now,
-            )
-            .await?;
-        }
-        for backfill in patch.backfill_request {
-            let entry = self
-                .schedule_store
-                .describe(namespace_id, schedule_id)
-                .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-            // A backfill's search can walk toward 2100 when the spec has
-            // exclusions, so it runs off the async worker.
-            let times =
-                crate::translate::schedule::search_off_worker(&self.schedule_store, move || {
-                    schedule_backfill_times(&entry, backfill.start_time, backfill.end_time)
-                })
-                .await
-                .map_err(|status| EdgeError::ForwardedStatus(Box::new(status)))?;
-            for nominal_time in times {
-                self.handle_schedule_due_action(
-                    namespace_id,
-                    schedule_id,
-                    nominal_time,
-                    Some(backfill.overlap_policy),
-                    now,
-                )
-                .await?;
-            }
-        }
-        Ok(())
+        self.submit_schedule_change(
+            namespace_id,
+            schedule_id,
+            tokeira_runtime::ScheduleChange::Patch(patch),
+        )
+        .map_err(|err| EdgeError::BadRequest(err.to_string()))
     }
 
     /// Refuse a non-empty schedule query as v1.32.0 does before it lists or
@@ -4971,267 +4864,6 @@ impl WorkflowService {
             }
         }
         running
-    }
-
-    /// One manual action, from a trigger or a backfill. It runs whether or not
-    /// the schedule is paused or has actions left, is never measured against
-    /// the catchup window, and leaves `remaining_actions` alone
-    /// (`service/worker/scheduler/workflow.go:727, 750-753 @ v1.32.0`); only
-    /// the overlap policy applies.
-    async fn handle_schedule_due_action(
-        &self,
-        namespace_id: tokeira_types::NamespaceId,
-        schedule_id: &tokeira_runtime::ScheduleId,
-        nominal_time: OffsetDateTime,
-        overlap_override: Option<OverlapPolicy>,
-        actual_time: OffsetDateTime,
-    ) -> EdgeResult<()> {
-        let entry = self
-            .schedule_store
-            .describe(namespace_id, schedule_id)
-            .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-        let policy = overlap_override.unwrap_or(entry.policies.overlap_policy);
-        match decide_overlap(
-            policy,
-            &entry.info.running_workflows,
-            entry.info.buffered_actions.len(),
-        ) {
-            OverlapDecision::Allow => {
-                self.trigger_scheduled_workflow(
-                    namespace_id,
-                    schedule_id,
-                    nominal_time,
-                    actual_time,
-                )
-                .await
-            }
-            OverlapDecision::Skip => {
-                self.schedule_store
-                    .record(namespace_id, schedule_id, |entry| {
-                        entry.info.overlap_skipped += 1;
-                    })
-                    .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-                Ok(())
-            }
-            OverlapDecision::Buffer => {
-                self.schedule_store
-                    .record(namespace_id, schedule_id, |entry| {
-                        if policy == OverlapPolicy::BufferOne
-                            && !entry.info.buffered_actions.is_empty()
-                        {
-                            entry.info.buffered_actions.pop_front();
-                            entry.info.buffer_dropped += 1;
-                        }
-                        entry
-                            .info
-                            .buffered_actions
-                            .push_back(tokeira_runtime::BufferedAction {
-                                nominal_time,
-                                overlap_policy_override: overlap_override,
-                                // Only triggers and backfills reach this
-                                // path; the buffer keeps their bypass.
-                                manual: true,
-                            });
-                    })
-                    .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-                Ok(())
-            }
-            OverlapDecision::CancelOther(workflows) => {
-                for workflow in workflows {
-                    self.runtime
-                        .cancel_workflow(
-                            workflow.run_key,
-                            CancelRequest {
-                                first_execution_run_id: None,
-                                reason: "schedule overlap policy".to_string(),
-                                external_initiator: None,
-                                external_initiated_event_id: 0,
-                                links: Vec::new(),
-                                request: schedule_request_context(
-                                    actual_time,
-                                    self.identities().as_ref(),
-                                ),
-                                now: actual_time,
-                            },
-                        )
-                        .await
-                        .map_err(EdgeError::from)?;
-                }
-                Ok(())
-            }
-            OverlapDecision::TerminateOther(workflows) => {
-                for workflow in workflows {
-                    self.runtime
-                        .terminate_workflow(
-                            workflow.run_key,
-                            TerminateRequest {
-                                first_execution_run_id: None,
-                                reason: "schedule overlap policy".to_string(),
-                                details: Some(Payloads::default()),
-                                identity: "schedule-engine".to_string(),
-                                links: Vec::new(),
-                                request: schedule_request_context(
-                                    actual_time,
-                                    self.identities().as_ref(),
-                                ),
-                                now: actual_time,
-                            },
-                        )
-                        .await
-                        .map_err(EdgeError::from)?;
-                }
-                self.schedule_store
-                    .record(namespace_id, schedule_id, |entry| {
-                        entry.info.running_workflows.clear();
-                    })
-                    .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-                self.trigger_scheduled_workflow(
-                    namespace_id,
-                    schedule_id,
-                    nominal_time,
-                    actual_time,
-                )
-                .await
-            }
-        }
-    }
-
-    async fn trigger_scheduled_workflow(
-        &self,
-        namespace_id: tokeira_types::NamespaceId,
-        schedule_id: &tokeira_runtime::ScheduleId,
-        nominal_time: OffsetDateTime,
-        actual_time: OffsetDateTime,
-    ) -> EdgeResult<()> {
-        let entry = self
-            .schedule_store
-            .describe(namespace_id, schedule_id)
-            .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-        let workflow_id = schedule_workflow_id(
-            &entry.action.start_workflow.workflow_id,
-            nominal_time,
-            entry.policies.keep_original_workflow_id,
-        );
-        let run_id = RunId(self.identities().next_uuid());
-        let run_key = RunKey::derive(namespace_id, &workflow_id, run_id);
-        let (workflow_execution_timeout, workflow_run_timeout) =
-            tokeira_runtime::resolve_workflow_start_timeouts(
-                entry.action.start_workflow.workflow_execution_timeout,
-                entry.action.start_workflow.workflow_run_timeout,
-            );
-        let request = StartRequest {
-            run_key,
-            advice_policy: tokeira_runtime::continue_as_new_advice_policy(),
-            namespace_id,
-            workflow_id: workflow_id.clone(),
-            run_id,
-            workflow_type: entry.action.start_workflow.workflow_type.clone(),
-            task_queue: entry.action.start_workflow.task_queue.clone(),
-            input: entry.action.start_workflow.input.clone(),
-            header: entry.action.start_workflow.header.clone(),
-            memo: entry.action.start_workflow.memo.clone(),
-            search_attributes: scheduled_workflow_search_attributes(
-                &entry.action.start_workflow.search_attributes,
-                schedule_id,
-                nominal_time,
-            ),
-            workflow_execution_timeout,
-            workflow_run_timeout,
-            workflow_task_timeout: entry
-                .action
-                .start_workflow
-                .workflow_task_timeout
-                .unwrap_or(time::Duration::seconds(10)),
-            retry_policy: entry
-                .action
-                .start_workflow
-                .retry_policy
-                .clone()
-                .map(tokeira_runtime::workflow_retry_policy_with_defaults),
-            conflict_policy: tokeira_kernel::WorkflowIdConflictPolicy::Fail,
-            reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
-            // A Schedule action starts a fresh execution (Initiator UNSPECIFIED).
-            initiator: None,
-            deployment: None,
-            build_id: None,
-            versioning_override: None,
-            workflow_start_delay: None,
-            completion_callbacks: Vec::new(),
-            user_metadata: entry.action.start_workflow.user_metadata.clone(),
-            links: Vec::new(),
-            on_conflict_options: None,
-            priority: None,
-            attempt: 1,
-            continued_execution_run_id: None,
-            first_execution_run_id: Some(run_id),
-            parent_run_key: None,
-            parent_workflow_id: None,
-            parent_run_id: None,
-            parent_namespace_id: None,
-            parent_namespace_name: None,
-            parent_initiated_event_id: 0,
-            root_workflow_id: None,
-            root_run_id: None,
-            original_execution_run_id: Some(run_id),
-            continued_failure: entry.continued_failure.clone(),
-            last_completion_result: entry.last_completion_result.clone(),
-            first_run_started_at: None,
-            request: schedule_request_context(actual_time, self.identities().as_ref()),
-            now: actual_time,
-            client_cron_schedule: None,
-            // Schedule actions are ordinary starts, not Workflow Cron starts
-            // (`service/worker/scheduler/workflow.go @ v1.31.0`).
-            cron_schedule: None,
-            reserved_poller_identity: None,
-            eager_execution_accepted: false,
-            inherited_versioning_info: None,
-        };
-        self.schedule_store.acquire_start_permit(namespace_id).await;
-        let outcome = self
-            .runtime
-            .start_workflow_with_policy(request)
-            .await
-            .map_err(EdgeError::from)?;
-        let workflow = match outcome {
-            // A retried start deduped to the running incumbent is an
-            // idempotent success.
-            StartWorkflowResult::Started {
-                run_key, run_id, ..
-            }
-            | StartWorkflowResult::Deduped {
-                run_key, run_id, ..
-            } => WorkflowExecution {
-                namespace_id,
-                workflow_id,
-                run_id,
-                run_key,
-            },
-            // An existing run under the ID refuses the start, and a start
-            // that fails records nothing: v1.32.0's scheduler logs the error
-            // and moves on (`processBuffer`,
-            // `service/worker/scheduler/workflow.go:1419-1430 @ v1.32.0`).
-            // These starts are manual, so they use none of the schedule's
-            // remaining actions either.
-            StartWorkflowResult::UsedExisting { .. } | StartWorkflowResult::Rejected { .. } => {
-                return Ok(());
-            }
-        };
-        self.schedule_store
-            .record(namespace_id, schedule_id, |entry| {
-                entry.info.running_workflows.push(workflow.clone());
-                entry.info.action_count += 1;
-                entry.info.recent_actions.push(ScheduleActionResult {
-                    schedule_time: nominal_time,
-                    actual_time,
-                    start_workflow_result: Some(workflow),
-                    start_workflow_status: WorkflowExecutionStatus::Running,
-                });
-                if entry.info.recent_actions.len() > 10 {
-                    entry.info.recent_actions.remove(0);
-                }
-            })
-            .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-        Ok(())
     }
 
     pub fn broker(&self) -> InMemoryBroker {
@@ -12679,7 +12311,9 @@ pub fn not_wired_runtime() -> anyhow::Error {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{started_heartbeat_activity, started_workflow_activities};
+pub(crate) use tests::{
+    schedule_test_service, started_heartbeat_activity, started_workflow_activities,
+};
 
 #[cfg(test)]
 mod tests {
@@ -12808,6 +12442,14 @@ mod tests {
 
     mod retry_defaults_tests;
     mod schedule_wakes;
+
+    pub(crate) async fn schedule_test_service() -> (
+        super::WorkflowService,
+        Arc<tokeira_runtime::TokeiraRuntime<tokeira_storage::InMemoryStore>>,
+    ) {
+        let (service, runtime, _) = retry_defaults_tests::fixture().await;
+        (service, runtime)
+    }
     use std::{collections::BTreeMap, sync::Arc};
 
     use super::{

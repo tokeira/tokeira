@@ -1320,7 +1320,9 @@ pub fn schedule_patch_to_domain(
         trigger_immediately: patch
             .trigger_immediately
             .map(|trigger| domain::TriggerImmediately {
-                overlap_policy: overlap_policy_to_domain(trigger.overlap_policy),
+                overlap_policy: (trigger.overlap_policy != 0)
+                    .then(|| overlap_policy_to_domain(trigger.overlap_policy)),
+                scheduled_time: proto_timestamp_to_time(trigger.scheduled_time.as_ref()),
             }),
         backfill_request: patch
             .backfill_request
@@ -1331,7 +1333,8 @@ pub fn schedule_patch_to_domain(
                         .ok_or_else(|| Status::invalid_argument("backfill start_time required"))?,
                     end_time: proto_timestamp_to_time(backfill.end_time.as_ref())
                         .ok_or_else(|| Status::invalid_argument("backfill end_time required"))?,
-                    overlap_policy: overlap_policy_to_domain(backfill.overlap_policy),
+                    overlap_policy: (backfill.overlap_policy != 0)
+                        .then(|| overlap_policy_to_domain(backfill.overlap_policy)),
                 })
             })
             .collect::<Result<_, Status>>()?,

@@ -394,7 +394,7 @@ async fn a_running_workflow_leaves_the_token_and_the_held_times_alone() {
     let entry = calendar_entry("leap-day-monday-running", leap_day_monday());
     let (namespace_id, schedule_id) = keys(&entry);
     store.create(entry).expect("create");
-    let mut runtime = Arc::new(make_runtime(Arc::new(InMemoryStore::default())));
+    let mut runtime = Arc::new(clocked_runtime(Arc::new(FixedClock(NOW))));
     let described = store
         .describe(namespace_id, &schedule_id)
         .expect("describe");

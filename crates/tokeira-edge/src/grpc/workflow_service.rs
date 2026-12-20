@@ -2989,44 +2989,17 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             self.inner.clock().now(),
             Some(attributes),
         )?;
-        let mut dispatch = self
-            .inner
-            .dispatch_elapsed_schedule_actions(namespace_id, &replacement.schedule_id)
-            .await
-            .map_err(schedule_error_status)?;
-        let store = self.inner.schedule_store();
-        let clock = Arc::clone(self.inner.clock());
-        // The old spec walks only the elapsed tick window, at most one
-        // candidate per second. Only positive replacement jitter needs
-        // the bisection over the jitter span. Keep other updates inline
-        // so they never queue behind calendar searches through 2100.
-        let jitter = replacement
-            .spec
-            .jitter
-            .is_some_and(|amount| amount.is_positive());
-        let permit = if jitter {
-            Some(
-                store
-                    .replacement_permit(&mut dispatch, namespace_id, &replacement.schedule_id)
-                    .await
-                    .map_err(schedule_error_status)?,
+        let id = replacement.schedule_id.clone();
+        self.inner
+            .submit_schedule_change(
+                namespace_id,
+                &id,
+                tokeira_runtime::ScheduleChange::Update {
+                    replacement: Box::new(replacement),
+                    replace_attributes: replace_search_attributes,
+                },
             )
-        } else {
-            None
-        };
-        let writer = Arc::clone(&store);
-        // A blocking search can outlive a dropped RPC. Keep the turn
-        // with the writer until the change or conflict is visible.
-        let apply = move || {
-            let _turn = dispatch;
-            writer.replace(replacement, replace_search_attributes, clock.now())
-        };
-        if let Some(permit) = permit {
-            schedule::search_with_permit(permit, apply).await?
-        } else {
-            apply()
-        }
-        .map_err(schedule_error_status)?;
+            .map_err(schedule_error_status)?;
         Ok(Response::new(workflowservice::UpdateScheduleResponse {}))
     }
 
@@ -5283,16 +5256,6 @@ mod tests {
 
     #[async_trait]
     impl WorkflowRuntimeApi for PollNoneRuntime {
-        async fn dispatch_elapsed_schedule_actions(
-            &self,
-            _store: &Arc<tokeira_runtime::ScheduleStore>,
-            _namespace_id: tokeira_types::NamespaceId,
-            _schedule_id: &tokeira_runtime::ScheduleId,
-            _now: time::OffsetDateTime,
-        ) -> Result<tokeira_runtime::ScheduleDispatch, tokeira_runtime::ScheduleError> {
-            Ok(Default::default())
-        }
-
         async fn start_workflow(
             &self,
             _req: tokeira_kernel::StartRequest,

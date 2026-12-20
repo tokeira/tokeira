@@ -1,0 +1,105 @@
+# Implementation plan for pending child workflow IDs
+
+**Estimate: 69 hours.** Parent totals include the indented work.
+The [design](design.md) names the test cases and the
+[requirements](requirements.md) define their expected results.
+
+- [ ] 1. Prepare the stored representation and upgrade boundary (10 h)
+  - [ ] 1.1 Add the checked child pair adapter and the separate five-field Describe copy. Select TKW6 for repeated active IDs or a copy, measure the exact bytes, validate rows and preserve legacy reads (4 h). _Requirements: 4.7–4.9, 6.1–6.3, 6.5–6.7_
+  - [ ] 1.2 Include the copy in the same snapshot 10 change as the map. Check retained sources, version selection and trailer handling. Keep explicit 8 and 9 readers and writers (4 h). _Requirements: 4.7–4.9, 6.4–6.5_
+  - [ ] 1.3 Pass the cached admission choice to the pure kernel for all three live completion forms. Keep replay independent. Lower events and state, including the Describe copy, before derivation and cache publication for ordinary and reset commits. Compare the released operation keys (2 h). _Requirements: 6.6–6.10_
+  - _Requirements: 4.7–4.9, 6.1–6.10_
+
+- [ ] 2. Change the in-memory key and all consumers together (12 h)
+  - [ ] 2.1 Key entries by initiation. Update construction sites, fixtures, start dispatch, limits, batch-local cancel checks, confirmation, result and close selection. Adapt storage, runtime, engine and edge lookups and fixtures in the same compiling change (6 h). _Requirements: 1.1–1.6, 2.1, 3.1–3.5, 3.8, 4.5–4.6_
+  - [ ] 2.2 Rewire buffered and inline delivery, replay and reset reapply. Remove refusal bookkeeping and promotion. Update the [kernel cases](design.md#testing-strategy) and generated tests (4 h). _Requirements: 3.3–3.9, 5.1–5.3_
+    - Rename and rewrite `a_start_for_a_pending_childs_workflow_id_fails_after_the_completion` and `terminate_if_running_still_fails_a_start_for_a_pending_childs_workflow_id` to check separate dispatches and apply the corresponding confirmations. Keep the limit and same-completion cancel checks.
+  - [ ] 2.3 Capture the pending rows on every live close and reconstruct them on replay of a close. Clear the active map, preserve the copy on later writes and keep it out of successor state, recovery, reset, delivery and close work (2 h). _Requirements: 4.5–4.9, 5.1, 6.8_
+  - _Requirements: 1.1–1.6, 2.1, 3.1–3.9, 4.5–4.9, 5.1–5.3, 6.8_
+
+- [ ] 3. Implement Property 4 in storage codec and memory snapshot tests (3 h)
+  - Use `proptest` for at least 100 cases. Compare frozen bytes, measured lengths, retained-only selection, malformed pairs and copies, downgraded headers, previous-reader refusal and derived rows. Include absent, empty, single and repeated-ID Describe rows.
+  - Tag `// Feature: v132-child-workflow-ids, Property 4`.
+  - _Requirements: 6.1–6.5, 6.8_
+
+- [ ] 4. Implement Property 2 in the kernel replay and buffering tests (3 h)
+  - Use `proptest` for at least 100 cases. Compare each live prefix with replay, including pending and flushed answers. Check restored work in storage with the same private metadata.
+  - Tag `// Feature: v132-child-workflow-ids, Property 2`.
+  - _Requirements: 2.5, 3.1–3.9, 5.1, 6.8_
+
+- [ ] 5. Checkpoint for the state and kernel changes (1 h)
+  - Compile all affected crates, lint all targets with warnings denied and run their tests under nextest. Require the frozen byte fixtures and altered kernel cases to pass.
+  - _Requirements: 1.1–1.6, 3.1–3.9, 4.5–4.9, 5.1–5.3, 6.1–6.10_
+
+- [ ] 6. Connect independent delivery and close work (6 h)
+  - [ ] 6.1 Carry the initiating event and its policy through operation derivation, seed selection, local and remote delivery, replacement, verification, confirmation and first-task release. Keep bounded retries off the parent lane (3 h). _Requirements: 2.1–2.7, 3.1–3.2, 3.8–3.9_
+  - [ ] 6.2 Fold close events and intents by initiation, verify the first and final runs, follow reset redirects and retire only the applied key. Cover recovery, deletion and the size fallback (3 h). _Requirements: 3.3–3.5, 4.5–4.6, 6.8_
+  - _Requirements: 2.1–2.7, 3.1–3.5, 3.8–3.9, 4.5–4.6, 6.8_
+
+- [ ] 7. Regenerate reset work (5 h)
+  - [ ] 7.1 Distinguish copied unanswered starts from fresh commands. Reconnect by parent workflow and original lineage before applying ordinary reuse (2 h). _Requirements: 5.1–5.5_
+  - [ ] 7.2 Separate reconnection from release and result authorization. Check the original initiation at every redirect in the publisher and destination, including without a seed. Cover two matching initiations, repeated resets, closed chains and delayed replies (3 h). _Requirements: 3.4, 3.8–3.9, 5.4–5.7_
+  - _Requirements: 3.4, 3.8–3.9, 5.1–5.7_
+
+- [ ] 8. Preserve external targeting and Describe fields (9 h)
+  - [ ] 8.1 Carry the child-only flag through both commands, two TKH3 initiation variants, sizing, `requires_v3`, frozen fixtures, wire output, replay, repair and both delivery paths. Verify the parent at the destination and preserve closed-target precedence (5 h). _Requirements: 1.5–1.6, 4.1–4.3, 6.4, 6.6–6.7_
+  - [ ] 8.2 Return all five fields from active entries or the closed parent's copy through the engine and edge. Update the Describe and history fixtures (2 h). _Requirements: 4.4, 4.7–4.9_
+  - [ ] 8.3 For a closed parent without a copy, fold paged history through close in Describe only. Test page boundaries, missing events and the absence of writes (2 h). _Requirements: 4.8–4.9, 6.1, 6.6_
+  - _Requirements: 1.5–1.6, 4.1–4.4, 4.7–4.9, 6.1, 6.4, 6.6–6.7_
+
+- [ ] 9. Implement Property 1 in kernel and runtime outbound tests (3 h)
+  - Use `proptest` for at least 100 cases crossing the full policy table, command order, namespace, controlled time, independent closures, termination attributes and limit boundaries.
+  - Tag `// Feature: v132-child-workflow-ids, Property 1`.
+  - _Requirements: 1.1–1.6, 2.1–2.4, 3.1–3.2_
+
+- [ ] 10. Implement Property 3 in kernel and runtime reset tests (3 h)
+  - Use `proptest` for at least 100 cases against an independent prefix and reapply model. Vary fork position, exclusions, status, lineage, missing answers and gate ownership. Redirect an unseeded result to both a copied initiation and a new start with the same event number and ID.
+  - Tag `// Feature: v132-child-workflow-ids, Property 3`.
+  - _Requirements: 3.4, 3.8–3.9, 5.1–5.7_
+
+- [ ] 11. Implement Property 5 in storage, runtime, engine and edge tests (4 h)
+  - Use `proptest` for at least 100 cases covering all close policies, target selection, child-only history round-trips, closed targets, mixed types, pending lists and repeated intent delivery.
+  - Compare all five Describe fields by initiation with an independent fold through each close path. Retire intents, restore the store and prove the same rows remain without recreating work. Vary the copy alone and compare recovery and reset results.
+  - Tag `// Feature: v132-child-workflow-ids, Property 5`.
+  - _Requirements: 2.7, 4.1–4.9, 6.8_
+
+- [ ] 12. Implement Property 6 in runtime and storage upgrade tests (3 h)
+  - Use `proptest` for at least 100 cases with a controlled clock and delivery barriers. Check failed completions and unrelated progress below the floor, a successful retry after refresh, replay under both settings, takeover, ambiguous commits and parent closure.
+  - Tag `// Feature: v132-child-workflow-ids, Property 6`.
+  - _Requirements: 2.5–2.7, 3.8, 6.6–6.10_
+
+- [ ] 13. Add workflow service integration cases (5 h)
+  - [ ] 13.1 Add `two_pending_starts_for_one_child_id` with a held delivery and both Describe rows. Exercise a real conflict and finish the winning child (2 h). _Requirements: 1.1–1.3, 2.1–2.2, 3.1–3.5, 4.4_
+  - [ ] 13.2 Add `replace_pending_child_within_one_second` with both orders, exact termination fields, lost replies and parent close during retry. Retain the independent-incumbent regressions (2 h). _Requirements: 2.2–2.7, 3.1–3.9_
+  - [ ] 13.3 Add `describe_closed_parent_keeps_pending_children` for one started and one unconfirmed entry with the same ID. Verify the exact closed response, the abandoned child and no revived work after restore (1 h). _Requirements: 4.4–4.9, 6.8_
+  - _Requirements: 1.1–1.3, 2.1–2.7, 3.1–3.9, 4.4–4.9, 6.8_
+
+- [ ] 14. Checkpoint for delivery, compatibility and integration (1 h)
+  - Compile, lint all targets and run nextest for kernel, storage, runtime, engine and edge. Verify the mandatory properties and local and remote delivery tests, including DSQL coverage in its supported environment.
+  - _Requirements: 1.1–1.6, 2.1–2.7, 3.1–3.9, 4.1–4.9, 5.1–5.7, 6.1–6.10_
+
+- [ ] 15. Sweep deferrals and comments (1 h)
+  - Correct “No history read happens here” in `crates/tokeira-engine/src/lib.rs:6020-6027`. Describe reads history only for pending children on a closed run without a copy. Statistics always come from state and the stats read.
+  - Search for `v132-child-workflow-ids`, these task numbers, `pending_child`, `refused_child_starts`, `waiting_children`, `reset_child_relationship`, `TKW6`, snapshot versions, `TODO`, “lands with”, “deferred to”, “until”, “once … lands” and “later change”. Explain actual selection and fencing, remove obsolete deferrals, name dependencies for any remaining ones and list uncovered gaps under Notes.
+  - _Requirements: 1.1–1.6, 2.1–2.7, 3.1–3.9, 4.1–4.9, 5.1–5.7, 6.1–6.10_
+
+## Task Dependency Graph
+
+Each number maps to its direct prerequisites. Complete indented work in order.
+
+```json
+{
+  "1": [], "2": [1], "3": [2], "4": [2], "5": [3, 4],
+  "6": [5], "7": [6], "8": [7], "9": [8], "10": [7],
+  "11": [8], "12": [8], "13": [9, 10, 11, 12],
+  "14": [13], "15": [14]
+}
+```
+
+## Notes
+
+The estimate assumes the shared floor and cache from
+`.kiro/specs/online-upgrades/`. This plan covers their use for child
+commands and storage. The first checkpoint keeps the format and key
+changes together. Integration tests use the existing workflow service
+and deterministic delivery controls. No change to the upstream corpus.

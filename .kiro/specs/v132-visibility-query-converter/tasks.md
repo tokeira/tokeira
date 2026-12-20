@@ -419,29 +419,11 @@ has a required property-based test task. Corpus checkpoints run the named suites
       text as the other calls, and a wire test covers both.
     - _Requirements: 13.27_
 
-  - [x] 3.18 Record a child start whose workflow ID a pending child holds.
-    - DONE. The kernel records the initiated event, keeps the start out of
-      the pending children, counts it toward the child limit and refuses a
-      cancel of the ID for the rest of the batch, and records the
-      `WORKFLOW_ALREADY_EXISTS` failure after the completion's other events,
-      whatever the start's reuse policy. Replay and a reset's reapply match
-      a child's events by initiated event ID and workflow ID. Replay waits
-      for the holder's outcome before promoting another start for the ID.
-      A reset reapplies a failure only to a pending child or an unanswered
-      refusal in the prefix. It records `WORKFLOW_ALREADY_EXISTS` after
-      scheduling the new task for each refusal still unanswered.
-      `NONE` still reapplies child events. Excluding every type
-      skips the tail and later runs but keeps eligible child events and
-      options updates flushed when the reset terminates the base.
-      Kernel tests cover two starts in one completion, the limit, the
-      same-batch cancel, a completion that closes the run, a
-      `TERMINATE_IF_RUNNING` start, a failure buffered beside an
-      inline task with resets to that task and to the one before, replay of
-      a child started again beside its holder's buffered outcome, a reset's
-      reapply of each child event kind by initiated event, a failure from a
-      later run of the chain, and two refused starts for one ID through
-      the fork. Runtime tests cover `NONE`, buffered events with every type
-      excluded, and stopping before the next run when the base is older.
+  - [x] 3.18 Define how child ID reuse interacts with command validation and reset.
+    - DONE. The [child workflow ID contract](../v132-child-workflow-ids/design.md)
+      covers admission, delivery and reapply. `NONE` permits child events.
+      Excluding every type skips the tail and later runs but keeps eligible
+      child events and options updates flushed on termination of a current base.
     - _Requirements: 13.24, 13.26_
 
   - [x] 3.19 Follow a change of current run while acquiring the workflow.
@@ -463,3 +445,5 @@ has a required property-based test task. Corpus checkpoints run the named suites
     - DONE. Wire tests finish the run before submission and verify the
       new run alone receives the signal or update.
     - _Requirements: 13.30_
+
+- [ ] 4. Admit starts for a pending child ID under 13.26 as specified in [tasks 2 and 6 of `v132-child-workflow-ids`](../v132-child-workflow-ids/tasks.md).

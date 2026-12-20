@@ -17,11 +17,10 @@ From the parent's perspective, the entire chain of Continue-As-New runs for a ch
 
 Key design points:
 - `ChildStartConfirmed` and `ChildResolved` are top-level kernel commands issued by the runtime, not by worker code. They are internal runtime machinery and do NOT carry `RequestContext` or emit `RequestDedupeOp`.
-- A valid start records its initiation. Only a free workflow ID gets a pending entry and a start dispatch. [`.kiro/specs/v132-visibility-query-converter/`](../v132-visibility-query-converter/design.md) defines validation order, ID reuse, replay and reset.
+- Each start has its own initiation. The [child workflow ID contract](../v132-child-workflow-ids/requirements.md) defines admission, delivery, replay and reset.
 - The runtime identifies a confirmation by child workflow ID and initiated event ID. The success and failure paths describe the first matching confirmation. A resolution carrying outbound identity must also match the initiating event and child run.
 - Parent Close Policy is applied on ALL close paths: Terminate, TimedOut, Completed, Failed, Cancelled, and ContinuedAsNew.
 - Termination and workflow timeout apply parent close policy to pending children.
-- A start that reuses a pending workflow ID has no extra entry for parent close policy.
 
 ## Glossary
 
@@ -78,7 +77,7 @@ Key design points:
 
 #### Acceptance Criteria
 
-1. THE `WorkflowState` struct SHALL include a `children` field of type `BTreeMap<WorkflowId, ChildWorkflowState>`.
+1. THE `WorkflowState.children` map SHALL key each `ChildWorkflowState` by its initiated event ID (`i64`).
 2. WHEN a new WorkflowState is initialized (via Start command), THE `children` map SHALL be empty.
 
 ### Requirement 1.4: StartChildWorkflow Workflow Command Variant
@@ -168,9 +167,9 @@ Key design points:
 
 #### Acceptance Criteria
 
-1. WHEN a valid start names an ID held by a pending child, THE Kernel SHALL keep the existing entry and associate the start failure with the new initiated event ID.
+1. WHEN a valid start names an ID held by a pending child, THE Kernel SHALL track each initiation independently.
 2. THE Reject enum SHALL include an `UnknownChild(WorkflowId)` variant for when ChildResolved or ChildStartConfirmed references a child not in the open children map.
-3. THE Reject enum SHALL include a `StaleChildConfirmation` variant with fields `child_workflow_id` (WorkflowId) and `expected_initiated_event_id` (i64) for when ChildStartConfirmed carries an initiated_event_id that does not match the child entry.
+3. IF a confirmation names a missing initiation and there is exactly one pending entry for that workflow ID, THEN THE Kernel SHALL report `StaleChildConfirmation` with the expected initiation.
 4. WHEN a matching initiation already has a confirmed run, THE Kernel SHALL accept a repeated success for that run without effects and reject any other confirmation with `ChildStartAlreadyConfirmed`.
 
 ---
@@ -184,20 +183,18 @@ Key design points:
 #### Acceptance Criteria
 
 1. WHEN a child start passes validation and the completion commits, THE Kernel SHALL record `StartChildWorkflowExecutionInitiated` with the requested child identity and effective start attributes.
-2. WHEN the child workflow ID is free, THE Kernel SHALL add a child entry with the initiation's event ID, the parent close policy and no run or started event ID.
+2. WHEN a child start is admitted, THE Kernel SHALL add an entry under its initiation's event ID with the parent close policy and no run or started event ID.
 3. WHEN the Kernel adds that entry, THE Kernel SHALL issue `DispatchOp::StartChildWorkflow` for the runtime to create the child.
 4. WHEN a valid start is processed, THE command SHALL leave the parent open even if a pending child holds the ID.
 
 ### Requirement 2.2: StartChildWorkflow with a pending child ID
 
-**User Story:** As a workflow author, I want the outcome of a second start to identify that initiation so the original child can still finish.
+**User Story:** As a workflow author, I want both starts to reach the target so that each receives its own answer.
 
 #### Acceptance Criteria
 
-1. WHEN a valid start reuses a pending ID, THE Kernel SHALL record the initiation without dispatching a second start or failing the workflow task.
-2. IF the completion leaves the parent open, THEN THE Kernel SHALL record `StartChildWorkflowExecutionFailed` with `WORKFLOW_ALREADY_EXISTS` after the other completion events, buffering it if a task has started.
-3. IF the parent remains runnable without a pending task, THEN THE Kernel SHALL schedule one to deliver the failure.
-4. IF the same completion closes the parent, THEN THE Kernel SHALL omit the start failure.
+1. WHEN a valid start reuses a pending ID, THE Kernel SHALL dispatch it under its own initiation according to the [child workflow ID contract](../v132-child-workflow-ids/design.md).
+2. IF the completion closes the parent, THEN THE runtime SHALL suppress delivery of the unstarted child.
 
 ---
 
@@ -231,8 +228,8 @@ Key design points:
 
 #### Acceptance Criteria
 
-1. WHEN a ChildStartConfirmed command is received for a child_workflow_id not in the open children map, THE Kernel SHALL reject with UnknownChild.
-2. WHEN a ChildStartConfirmed command is received with an initiated_event_id that does not match the child entry's initiated_event_id, THE Kernel SHALL reject with StaleChildConfirmation carrying the child_workflow_id and the expected initiated_event_id.
+1. IF no matching workflow ID exists or several entries make a missing initiation ambiguous, THEN THE Kernel SHALL reject the confirmation with `UnknownChild`.
+2. IF a confirmation misses the sole pending initiation for that workflow ID, THEN THE Kernel SHALL reject it with `StaleChildConfirmation`.
 
 ---
 
@@ -260,8 +257,9 @@ Key design points:
 
 #### Acceptance Criteria
 
-1. WHEN a ChildResolved command is received for a child_workflow_id not in the open children map, THE Kernel SHALL reject with UnknownChild.
+1. IF a resolution without an initiation has no matching entry, THEN THE Kernel SHALL reject it with `UnknownChild`.
 2. IF a resolution carries an identity inconsistent with the initiation or the recorded or prepared first child run, THEN THE Kernel SHALL reject it with `StaleChildResult`.
+3. IF a resolution without an initiation matches several entries, THEN THE Kernel SHALL reject it with `StaleChildResult`.
 
 ---
 
@@ -358,7 +356,7 @@ Key design points:
 
 #### Acceptance Criteria
 
-1. WHEN processing `StartChildWorkflow`, THE Kernel SHALL validate the command before checking ID reuse and SHALL create a child entry and dispatch only for a free ID.
+1. WHEN processing `StartChildWorkflow`, THE Kernel SHALL validate and dispatch each admitted start under its initiation.
 
 ### Requirement 6.3: Parent Close Policy Helper
 
@@ -416,14 +414,14 @@ Key design points:
 
 #### Acceptance Criteria
 
-1. FOR ALL successful completions leaving the parent open, THE children map SHALL retain the initiating event ID and policy of the first pending start for each workflow ID.
+1. WHILE the parent remains open, THE children map SHALL retain each pending start under its own initiated event ID with its own policy.
 2. FOR ALL ChildStartConfirmed(Started) transitions, THE next_state.children map SHALL contain the child entry with started_event_id set to Some and child_run_id set to Some.
 3. FOR ALL ChildStartConfirmed(Failed) transitions, THE next_state.children map SHALL NOT contain the child entry.
 4. FOR ALL ChildResolved transitions, THE next_state.children map SHALL NOT contain the resolved child entry.
 
 ### Requirement 7.5: Terminal State Invariants for Close with Children
 
-**User Story:** As a Tokeira developer, I want all close paths to clear the children map, so that no orphaned child entries remain in terminal state.
+**User Story:** As a Tokeira developer, I want all close paths to clear the active children map so that the [rows retained for Describe](../v132-child-workflow-ids/requirements.md) cannot recreate work.
 
 #### Acceptance Criteria
 
@@ -464,7 +462,7 @@ Key design points:
 
 #### Acceptance Criteria
 
-1. FOR ALL valid open WorkflowState and FOR ALL valid StartChildWorkflow commands with unique child_workflow_id, WHEN the command is applied within a WorkflowTaskCompleted that leaves the parent open, THE next_state.children SHALL contain an entry for the child_workflow_id with child_run_id None, started_event_id None, and the specified parent_close_policy.
+1. WHEN a valid start commits on a parent that stays open, THE kernel SHALL store an entry under the initiated event ID with no run or Started event and with the effective close policy.
 
 ### Requirement 8.2: StartChildWorkflow Emits DispatchOp Property
 
@@ -472,7 +470,7 @@ Key design points:
 
 #### Acceptance Criteria
 
-1. FOR ALL valid WorkflowTaskCompleted transitions containing a StartChildWorkflow command with a unique child_workflow_id, THE dispatch_ops SHALL contain a DispatchOp::StartChildWorkflow with the matching child_workflow_id.
+1. WHEN a start is admitted, THE kernel SHALL emit a `DispatchOp::StartChildWorkflow` naming the workflow and initiation.
 
 ### Requirement 8.3: ChildStartConfirmed WFT Coalescing Property
 
@@ -489,7 +487,7 @@ Key design points:
 
 #### Acceptance Criteria
 
-1. FOR ALL valid open WorkflowState with a known unconfirmed child, WHEN ChildStartConfirmed(Failed) is applied, THE next_state.children SHALL NOT contain the child_workflow_id.
+1. WHEN a start failure is accepted, THE kernel SHALL remove only the failed initiation.
 
 ### Requirement 8.5: ChildResolved Removes Child Property
 
@@ -497,7 +495,7 @@ Key design points:
 
 #### Acceptance Criteria
 
-1. FOR ALL valid open WorkflowState with a known child and FOR ALL ChildResolution variants, WHEN ChildResolved is applied, THE next_state.children SHALL NOT contain the child_workflow_id.
+1. WHEN a child resolution is accepted, THE kernel SHALL remove only the resolved initiation.
 
 ### Requirement 8.6: ChildResolved WFT Coalescing Property
 
@@ -531,7 +529,7 @@ Key design points:
 
 #### Acceptance Criteria
 
-1. FOR ALL valid open WorkflowState with a known child, WHEN ChildStartConfirmed is applied with an initiated_event_id that does not match the child entry's initiated_event_id, THE Kernel SHALL reject with StaleChildConfirmation.
+1. WHEN a confirmation misses the sole pending initiation for its workflow ID, THE kernel SHALL reject it with `StaleChildConfirmation`.
 
 ### Requirement 8.10: No RequestDedupeOp for Child Commands Property
 
@@ -544,11 +542,11 @@ Key design points:
 
 ### Requirement 8.11: Duplicate child workflow ID property
 
-**User Story:** As a developer, I want to verify that an ID collision cannot replace the pending child.
+**User Story:** As a developer, I want to verify that an answer affects only its own initiation.
 
 #### Acceptance Criteria
 
-1. FOR ALL valid completions that leave the parent open, WHEN a start reuses a pending ID, THE original entry SHALL survive, THE second initiation SHALL have no dispatch, and its failure SHALL refer to that initiation even if buffered.
+1. WHEN two admitted starts share a workflow ID and the parent stays open, THE kernel SHALL retain both initiations until their respective answers as specified in the [child workflow ID contract](../v132-child-workflow-ids/design.md).
 
 ---
 

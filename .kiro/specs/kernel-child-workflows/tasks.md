@@ -12,6 +12,7 @@ This feature is both additive (new types, commands, methods) and invasive (modif
     - Add `ChildWorkflowState` struct with `child_workflow_id` (WorkflowId), `child_run_id` (Option\<RunId\>), `initiated_event_id` (i64), `started_event_id` (Option\<i64\>), `parent_close_policy` (ParentClosePolicy), deriving `Clone, Debug, PartialEq`
     - Add `children: BTreeMap<WorkflowId, ChildWorkflowState>` field to `WorkflowState`
     - _Requirements: 1.1, 1.2, 1.3_
+    - Keying by initiation for 1.3.1 remains open in [`v132-child-workflow-ids`](../v132-child-workflow-ids/tasks.md).
 
   - [x] 1.2 Add ChildStartConfirmedRequest, ChildStartResult, ChildResolvedRequest, ChildResolution structs and enums to command.rs
     - Add `ChildStartConfirmedRequest` struct with `child_workflow_id`, `initiated_event_id`, `result` (ChildStartResult), `now`
@@ -65,6 +66,7 @@ This feature is both additive (new types, commands, methods) and invasive (modif
     - DONE. Validate the start and record its initiation. For a free ID insert the child and dispatch its start. For a pending ID count the initiation in this completion and record or buffer `WORKFLOW_ALREADY_EXISTS` after the other events unless the parent closes.
     - Commit subject — Act on the run a terminate or cancel names
     - _Requirements: 2.1, 2.2, 6.2_
+    - Keying by initiation for 2.2.1 and 6.2.1 remains open in [`v132-child-workflow-ids`](../v132-child-workflow-ids/tasks.md).
 
   - [x] 2.3 Implement apply_child_start_confirmed method on BasicKernel
     - DONE. Check the open run, child ID and initiated event in order. An identical success is a no-op. Reject a conflicting confirmation with `ChildStartAlreadyConfirmed`.
@@ -97,11 +99,11 @@ This feature is both additive (new types, commands, methods) and invasive (modif
     - _Requirements: 5.7, 6.3_
 
   - [x] 3.2 Extend apply_terminate to call apply_parent_close_policy
-    - After existing `std::mem::take` for activities/timers, add `builder.apply_parent_close_policy()`
+    - DONE. `apply_terminate` delegates to `terminate_run`, which calls `apply_parent_close_policy()` after closing the run.
     - _Requirements: 5.1_
 
   - [x] 3.3 Extend apply_workflow_execution_timed_out to call apply_parent_close_policy
-    - After existing `std::mem::take` for activities/timers, add `builder.apply_parent_close_policy()`
+    - DONE. The timeout path calls `builder.apply_parent_close_policy()` after `builder.close(ExecutionStatus::TimedOut)`.
     - _Requirements: 5.2_
 
   - [x] 3.4 Extend CompleteWorkflow, FailWorkflow, CancelWorkflow, ContinueAsNew in apply_workflow_command to call apply_parent_close_policy
@@ -141,11 +143,13 @@ This feature is both additive (new types, commands, methods) and invasive (modif
     - DONE. `property_33_start_child_workflow_happy_path` (`property_tests.rs:5635`) checks the entry, initiation and dispatch.
     - **Design Property 1**
     - _Requirements: 2.1, 7.4.1, 8.1, 8.2_
+    - Keying by initiation for 7.4.1 remains open in [`v132-child-workflow-ids`](../v132-child-workflow-ids/tasks.md).
 
   - [x] 5.4 Check the second initiation for a pending ID
     - DONE. `pending_child_ids_survive_duplicate_starts_and_reset` (`golden_tests.rs:8631`) checks generated command sequences, dispatch identity, immediate and buffered failures, replay, reset and parent close.
     - **Design Property 2**
     - _Requirements: 2.2, 8.11_
+    - Keying by initiation for 2.2.1 and 8.11.1 remains open in [`v132-child-workflow-ids`](../v132-child-workflow-ids/tasks.md).
 
   - [x] 5.5 Check successful confirmation
     - DONE. `child_confirmation_records_the_outcome_and_coalesces_tasks` (`property_tests.rs:5722`) checks the child run and the link to its started event.
@@ -198,6 +202,7 @@ This feature is both additive (new types, commands, methods) and invasive (modif
     - DONE. `a_start_for_a_pending_childs_workflow_id_fails_after_the_completion` (`golden_tests.rs:8148`) checks that the completion succeeds and only the new start fails.
     - DONE. `a_refused_start_beside_an_inline_task_fails_when_the_task_closes` (`golden_tests.rs:8782`) checks buffering. `reset_fails_a_refused_start_the_reapply_leaves_unanswered` (`golden_tests.rs:8445`) checks the missing outcome on reset.
     - _Requirements: 2.1, 2.2_
+    - Keying by initiation for 2.2.1 remains open in [`v132-child-workflow-ids`](../v132-child-workflow-ids/tasks.md).
 
   - [x] 6.2 Check start confirmations
     - DONE. `child_start_confirmed_started_no_wft` (`golden_tests.rs:9029`) checks a successful start on an idle parent. `child_start_confirmed_unknown_child` (`golden_tests.rs:8925`) checks `UnknownChild` with no transition. The generated cases in 5.5–5.8 cover pending tasks, failed starts and mismatched initiations.
@@ -221,6 +226,10 @@ This feature is both additive (new types, commands, methods) and invasive (modif
 
 - [x] 7. Final checkpoint — Ensure all tests pass
   - Run `cargo test -p tokeira-kernel` and `cargo check --workspace`. Ensure all tests pass, ask the user if questions arise.
+
+- [ ] 8. Key pending children by initiated event ID and verify independent answers to two starts with one workflow ID.
+  - Follow tasks 2 and 9 in the [child workflow ID plan](../v132-child-workflow-ids/tasks.md) for the map, dispatch, replay and tests of Design Property 2.
+  - _Requirements: 1.3, 2.2, 6.2, 7.4.1, 8.11_
 
 ## Notes
 

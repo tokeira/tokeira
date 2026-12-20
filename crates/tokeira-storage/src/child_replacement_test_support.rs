@@ -23,7 +23,7 @@ pub(crate) async fn seed(
     let mut source = crate::atomic_successors_test_support::start();
     let target_id = WorkflowId(format!("child-{}", source.next_state.run_key.0));
     source.next_state.children.insert(
-        target_id.clone(),
+        1,
         ChildWorkflowState {
             child_workflow_id: target_id.clone(),
             namespace_id: source.next_state.namespace_id,

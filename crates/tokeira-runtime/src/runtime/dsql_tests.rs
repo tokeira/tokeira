@@ -1480,7 +1480,12 @@ async fn child_release_live_case(case: ChildReleaseCase) -> Result<()> {
             }],
         )
         .await?;
-        child.parent_initiated_event_id = state.children[&child.workflow_id].initiated_event_id;
+        let (&initiation, pending) = state
+            .children
+            .first_key_value()
+            .expect("single child start");
+        assert_eq!(pending.child_workflow_id, child.workflow_id);
+        child.parent_initiated_event_id = initiation;
         let state = child_release_fixture_apply(
             repo.as_ref(),
             child.run_key,

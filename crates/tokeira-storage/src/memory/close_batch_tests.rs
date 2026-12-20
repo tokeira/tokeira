@@ -37,7 +37,7 @@ fn parent(count: usize, id_len: usize, mixed: bool) -> Transition {
         };
         let run = RunId::new();
         state.children.insert(
-            workflow_id.clone(),
+            event,
             ChildWorkflowState {
                 child_workflow_id: workflow_id.clone(),
                 namespace_id: state.namespace_id,
@@ -533,6 +533,8 @@ proptest! {
             let mut ending = close(&open);
             if keep_open {
                 ending.next_state.status = open.status;
+                ending.next_state.closed_at = None;
+                ending.next_state.closed_children_for_describe = None;
                 ending.history_events.clear();
                 ending.event_principals.clear();
             }

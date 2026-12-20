@@ -402,11 +402,11 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         ensure!(parent.run_key == target, RecoveryError::Obsolete);
                         let pending = parent
                             .children
-                            .get(&source.workflow_id)
+                            .get(&identity.parent_initiated_event)
                             .ok_or(RecoveryError::Obsolete)?;
                         ensure!(
                             pending.namespace_id == source.namespace_id
-                                && pending.initiated_event_id == identity.parent_initiated_event
+                                && pending.child_workflow_id == source.workflow_id
                                 && pending
                                     .child_run_id
                                     .is_none_or(|first| first == identity.child_first_run),

@@ -456,7 +456,11 @@ impl Fixture {
             *parent_close_policy = policy;
         }
         let parent = self.complete(&self.source, vec![command]).await;
-        let child = parent.children.get(&self.target.workflow_id).unwrap();
+        let child = parent
+            .children
+            .values()
+            .find(|entry| entry.child_workflow_id == self.target.workflow_id)
+            .unwrap();
         self.target.parent_run_key = Some(self.source.run_key);
         self.target.parent_run_id = Some(self.source.run_id);
         self.target.parent_workflow_id = Some(self.source.workflow_id.clone());
@@ -934,7 +938,7 @@ fn child_metadata_retries_sibling_commits_within_the_attempt() {
             if release {
                 assert!(after.outbound.as_ref().unwrap().child_releases.is_empty());
             } else {
-                let child = &after.children[&fixture.target.workflow_id];
+                let child = &after.children[&row.incarnation.key.initiating_event];
                 let seed = &after.outbound.as_ref().unwrap().child_seeds[&child.initiated_event_id];
                 assert_eq!(seed.root_workflow_id, Some(WorkflowId("fresh-root".into())));
                 assert!(child.started_event_id.is_some());
@@ -1114,7 +1118,7 @@ fn child_metadata_retry_adopts_the_committed_seed() {
             winning
         );
         assert_eq!(
-            after.children[&fixture.target.workflow_id].child_run_id,
+            after.children[&initiation].child_run_id,
             Some(winning.child_run_id)
         );
     }));
@@ -2438,7 +2442,7 @@ proptest! {
             prop_assert!(child.is_some(), "committed child initiation was lost after restart");
             let LoadedRun::Existing(child) = fixture.repo.load_run(child.unwrap()).await.unwrap() else { panic!("created child missing"); };
             let LoadedRun::Existing(parent) = fixture.repo.load_run(fixture.source.run_key).await.unwrap() else { panic!("parent missing"); };
-            let initiation = pending.children[&fixture.target.workflow_id].initiated_event_id;
+            let initiation = *pending.children.keys().next().unwrap();
             let selected = &parent.outbound.as_ref().unwrap().child_seeds[&initiation];
             prop_assert_eq!(selected.child_run_id, child.run_id);
             prop_assert!(child.outbound.as_ref().unwrap().child_gate.as_ref().unwrap().released);
@@ -2471,7 +2475,7 @@ proptest! {
         executor().block_on(Box::pin(async {
             let fixture = Fixture::new(seed).await;
             let pending = fixture.complete(&fixture.source, vec![fixture.child_command(Vec::new())]).await;
-            let child = pending.children.get(&fixture.target.workflow_id).unwrap();
+            let child = pending.children.values().find(|entry| entry.child_workflow_id == fixture.target.workflow_id).unwrap();
             let confirmed = ChildStartConfirmedRequest {
                 child_workflow_id: fixture.target.workflow_id.clone(),
                 initiated_event_id: child.initiated_event_id,
@@ -2557,7 +2561,7 @@ proptest! {
             fixture.target.parent_run_id = Some(fixture.source.run_id);
             fixture.target.parent_workflow_id = Some(fixture.source.workflow_id.clone());
             fixture.target.parent_namespace_id = Some(fixture.source.namespace_id);
-            fixture.target.parent_initiated_event_id = parent.children[&fixture.target.workflow_id].initiated_event_id;
+            fixture.target.parent_initiated_event_id = *parent.children.keys().next().unwrap();
             applied(fixture.lane.submit(fixture.target.run_key, Command::Start(fixture.target.clone())).await.unwrap());
             let tasks = fixture.repo.list_dispatchable_workflow_tasks(&tokeira_types::QueueKey {
                 namespace_id: fixture.target.namespace_id,
@@ -2644,7 +2648,7 @@ proptest! {
             let published = runtime.reset_workflow(execution, reset.clone()).await.unwrap();
             prop_assert_eq!(published.successor_run_id, reset.new_run_id);
             let parent = state(&fixture.repo, published.successor_run_key).await;
-            prop_assert_eq!(parent.children[&fixture.target.workflow_id].child_run_id, Some(fixture.target.run_id));
+            prop_assert_eq!(parent.children[&fixture.target.parent_initiated_event_id].child_run_id, Some(fixture.target.run_id));
             prop_assert!(state(&fixture.repo, fixture.target.run_key).await.is_open());
             if delete_base {
                 let base = state(&fixture.repo, fixture.source.run_key).await;

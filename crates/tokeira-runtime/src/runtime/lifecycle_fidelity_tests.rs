@@ -1079,7 +1079,12 @@ async fn reset_excluding_all_keeps_buffered_child_completion_and_options_when_ba
         priority: None,
     };
     let state = complete_commands(&repo, state, vec![initiate], false).await;
-    let initiated = state.children[&child].initiated_event_id;
+    let initiated = state
+        .children
+        .values()
+        .find(|entry| entry.child_workflow_id == child)
+        .unwrap()
+        .initiated_event_id;
     let confirmed = Command::ChildStartConfirmed(ChildStartConfirmedRequest {
         child_workflow_id: child.clone(),
         initiated_event_id: initiated,

@@ -1080,7 +1080,7 @@ async fn pending_child_limit_parent(repo: &dyn RunRepository) -> Result<Workflow
     for i in 0..2_000 {
         let workflow_id = WorkflowId(format!("pending-{}-{i}", initial.next_state.run_key.0));
         initial.next_state.children.insert(
-            workflow_id.clone(),
+            i + 10,
             tokeira_kernel::ChildWorkflowState {
                 child_workflow_id: workflow_id,
                 namespace_id: initial.next_state.namespace_id,
@@ -1244,7 +1244,7 @@ async fn child_start_after_parent_commit(closed: bool) -> Result<()> {
     let child_id = child.next_state.workflow_id.clone();
     let child_key = child.next_state.run_key;
     initial.next_state.children.insert(
-        child_id.clone(),
+        10,
         tokeira_kernel::ChildWorkflowState {
             child_workflow_id: child_id.clone(),
             namespace_id: initial.next_state.namespace_id,

@@ -128,7 +128,7 @@ proptest! {
             request: ResetRequest { fork_event_id: state.last_event_id + 1, new_run_id: state.run_id,
                 reapply_exclude_signal: false, reapply_exclude_update: false, reapply_exclude_all: false, post_reset_versioning_overrides: Vec::new(),
                 expected_current_run_key: None, reason: "fork".into(), request: request_context("reset", now), now },
-            reapply: Vec::new(), refused_child_starts: Default::default(), workflow_task_failure: Payload::new("fork"),
+            reapply: Vec::new(), workflow_task_failure: Payload::new("fork"),
             activity_failures: [("activity".into(), Payload::new("activity"))].into(),
             history_size_bytes: 2048, advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
         };

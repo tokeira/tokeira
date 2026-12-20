@@ -134,7 +134,7 @@ async fn replace_child() {
     );
     let parent = state(&f.repo, f.source.run_key).await;
     assert_eq!(
-        parent.children[&f.target.workflow_id].child_run_id,
+        parent.children[&created.parent_initiated_event_id].child_run_id,
         Some(created.run_id)
     );
     let release = tokeira_storage::derive_operations(&parent, ShardId(0))
@@ -164,6 +164,7 @@ async fn refuse_and_retry_replacement() {
     let history = f.repo.read_history(child, 0, 100).await.unwrap();
     let old_history = f.repo.read_history(f.target.run_key, 0, 100).await.unwrap();
     let pair_calls = f.repo.child_pair_calls.load(Ordering::SeqCst);
+    let initiation = row.incarnation.key.initiating_event;
     drive(&f, row).await.unwrap();
     assert_eq!(f.repo.child_pair_calls.load(Ordering::SeqCst), pair_calls);
     assert_eq!(f.repo.read_history(child, 0, 100).await.unwrap(), history);
@@ -172,7 +173,7 @@ async fn refuse_and_retry_replacement() {
         old_history
     );
     assert_eq!(
-        state(&f.repo, f.source.run_key).await.children[&f.target.workflow_id].child_run_id,
+        state(&f.repo, f.source.run_key).await.children[&initiation].child_run_id,
         Some(state(&f.repo, child).await.run_id)
     );
 }

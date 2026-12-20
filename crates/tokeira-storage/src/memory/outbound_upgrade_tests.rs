@@ -27,7 +27,7 @@ async fn legacy_source(repo: &InMemoryStore, index: u8, child: bool) -> Workflow
     let event = state.last_event_id + 1;
     let kind = if child {
         state.children.insert(
-            WorkflowId("child".into()),
+            event,
             ChildWorkflowState {
                 child_workflow_id: WorkflowId("child".into()),
                 namespace_id: state.namespace_id,

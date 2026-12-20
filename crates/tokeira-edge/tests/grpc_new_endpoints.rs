@@ -215,16 +215,18 @@ impl StoreExecutionResolver {
                         .collect(),
                     pending_children: state
                         .children
-                        .values()
-                        .map(|child| tokeira_edge::translate::PendingChildDescription {
-                            workflow_id: child.child_workflow_id.0.clone(),
-                            run_id: child
-                                .child_run_id
-                                .as_ref()
-                                .map(|run_id| run_id.0.to_string()),
-                            workflow_type: String::new(),
-                            initiated_event_id: child.initiated_event_id,
-                            parent_close_policy: child.parent_close_policy,
+                        .iter()
+                        .map(|(&initiated_event_id, child)| {
+                            tokeira_edge::translate::PendingChildDescription {
+                                workflow_id: child.child_workflow_id.0.clone(),
+                                run_id: child
+                                    .child_run_id
+                                    .as_ref()
+                                    .map(|run_id| run_id.0.to_string()),
+                                workflow_type: String::new(),
+                                initiated_event_id,
+                                parent_close_policy: child.parent_close_policy,
+                            }
                         })
                         .collect(),
                     pending_workflow_task: state.pending_workflow_task.as_ref().map(|task| {

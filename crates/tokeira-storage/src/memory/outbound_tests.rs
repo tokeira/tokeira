@@ -58,7 +58,7 @@ fn source(seed: u32, count: u8, kind: u8) -> Transition {
             }
             _ => {
                 state.children.insert(
-                    target.clone(),
+                    event,
                     ChildWorkflowState {
                         child_workflow_id: target,
                         namespace_id: state.namespace_id,

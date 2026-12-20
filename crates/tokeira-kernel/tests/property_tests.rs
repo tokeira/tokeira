@@ -200,6 +200,7 @@ fn make_open_state(now: OffsetDateTime) -> WorkflowState {
         activities: BTreeMap::new(),
         timers: BTreeMap::new(),
         children: BTreeMap::new(),
+        closed_children_for_describe: None,
         pending_external_signals: BTreeMap::new(),
         pending_external_cancels: BTreeMap::new(),
         pending_updates: BTreeMap::new(),
@@ -669,7 +670,7 @@ fn with_child(
     started: bool,
 ) -> WorkflowState {
     state.children.insert(
-        WorkflowId(child_workflow_id.into()),
+        initiated_event_id,
         ChildWorkflowState {
             child_workflow_id: WorkflowId(child_workflow_id.into()),
             namespace_id: state.namespace_id,
@@ -5697,8 +5698,8 @@ proptest! {
         ).unwrap();
 
         let id = WorkflowId(child_workflow_id);
-        let child = &transition.next_state.children[&id];
         let initiated = &transition.history_events[1];
+        let child = &transition.next_state.children[&initiated.event_id];
         prop_assert_eq!(child.initiated_event_id, initiated.event_id);
         prop_assert_eq!(child.child_run_id, None);
         prop_assert_eq!(child.started_event_id, None);
@@ -5742,9 +5743,9 @@ proptest! {
             }) => {
                 prop_assert_eq!(child_workflow_id, &id);
                 prop_assert_eq!(*initiated_event_id, 10);
-                prop_assert_eq!(workflow_type, &state.children[&id].workflow_type);
+                prop_assert_eq!(workflow_type, &state.children[&10].workflow_type);
                 prop_assert_eq!(*recorded, child_run_id);
-                let child = &transition.next_state.children[&id];
+                let child = &transition.next_state.children[&10];
                 prop_assert_eq!(child.child_run_id, Some(child_run_id));
                 prop_assert_eq!(child.started_event_id, Some(event.event_id));
             }
@@ -5754,7 +5755,7 @@ proptest! {
                 prop_assert_eq!(child_workflow_id, &id);
                 prop_assert_eq!(*initiated_event_id, 10);
                 prop_assert_eq!(recorded, &cause);
-                prop_assert!(!transition.next_state.children.contains_key(&id));
+                prop_assert!(!transition.next_state.children.contains_key(&10));
             }
             (outcome, kind) => prop_assert!(false, "unexpected event {kind:?} for {outcome:?}"),
         }
@@ -5817,7 +5818,7 @@ proptest! {
             | (ChildResolution::TimedOut, HistoryEventKind::ChildWorkflowExecutionTimedOut { .. }) => {}
             (outcome, kind) => prop_assert!(false, "unexpected event {kind:?} for {outcome:?}"),
         }
-        prop_assert!(!transition.next_state.children.contains_key(&WorkflowId(child_workflow_id)));
+        prop_assert!(!transition.next_state.children.contains_key(&10));
         assert_child_task_coalescing(&state, &transition);
     }
 
@@ -6217,9 +6218,21 @@ fn property_42_parent_close_policy_all_paths() {
         ];
 
         let id = WorkflowId("child-1".into());
-        let run = state.children[&id].child_run_id.unwrap();
+        let run = state.children[&10].child_run_id.unwrap();
         for transition in transitions {
             assert!(transition.next_state.children.is_empty());
+            let rows = transition
+                .next_state
+                .closed_children_for_describe
+                .as_ref()
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                (rows[0].initiated_event_id, rows[0].run_id),
+                (10, Some(run))
+            );
+            assert_eq!((rows[1].initiated_event_id, rows[1].run_id), (12, None));
+            assert!(rows.iter().all(|row| row.parent_close_policy == policy));
             let actions: Vec<_> = transition
                 .dispatch_ops
                 .iter()
@@ -10600,7 +10613,6 @@ fn reset_reapplies_the_pending_one_time_override() {
             now,
         },
         reapply: vec![(options, None)],
-        refused_child_starts: Default::default(),
         workflow_task_failure: Payload::new("fork"),
         activity_failures: Default::default(),
         history_size_bytes: 0,

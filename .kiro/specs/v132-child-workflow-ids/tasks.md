@@ -5,29 +5,38 @@ The [design](design.md) names the test cases and the
 [requirements](requirements.md) define their expected results.
 
 - [ ] 1. Prepare the stored representation and upgrade boundary (10 h)
-  - [ ] 1.1 Add the checked child pair adapter and the separate five-field Describe copy. Select TKW6 for repeated active IDs or a copy, measure the exact bytes, validate rows and preserve legacy reads (4 h). _Requirements: 4.7–4.9, 6.1–6.3, 6.5–6.7_
-  - [ ] 1.2 Include the copy in the same snapshot 10 change as the map. Check retained sources, version selection and trailer handling. Keep explicit 8 and 9 readers and writers (4 h). _Requirements: 4.7–4.9, 6.4–6.5_
+  - [x] 1.1 Add the checked child pair adapter and the separate five-field Describe copy. Select TKW6 for repeated active IDs or a copy, measure the exact bytes, validate rows and preserve legacy reads (4 h). _Requirements: 4.7–4.9, 6.1–6.3, 6.5–6.7_
+    - DONE. The checked pair adapter preserves sorted legacy bytes. TKW6 protects repeated active IDs and the separate five Describe fields. Measurement uses the writer’s layout.
+  - [x] 1.2 Include the copy in the same snapshot 10 change as the map. Check retained sources, version selection and trailer handling. Keep explicit 8 and 9 readers and writers (4 h). _Requirements: 4.7–4.9, 6.4–6.5_
+    - DONE. Snapshot 10 carries the close projection and checks live and retained sources. Versions 8 and 9 keep their own layouts.
   - [ ] 1.3 Pass the cached admission choice to the pure kernel for all three live completion forms. Keep replay independent. Lower events and state, including the Describe copy, before derivation and cache publication for ordinary and reset commits. Compare the released operation keys (2 h). _Requirements: 6.6–6.10_
   - _Requirements: 4.7–4.9, 6.1–6.10_
 
-- [ ] 2. Change the in-memory key and all consumers together (12 h)
-  - [ ] 2.1 Key entries by initiation. Update construction sites, fixtures, start dispatch, limits, batch-local cancel checks, confirmation, result and close selection. Adapt storage, runtime, engine and edge lookups and fixtures in the same compiling change (6 h). _Requirements: 1.1–1.6, 2.1, 3.1–3.5, 3.8, 4.5–4.6_
-  - [ ] 2.2 Rewire buffered and inline delivery, replay and reset reapply. Remove refusal bookkeeping and promotion. Update the [kernel cases](design.md#testing-strategy) and generated tests (4 h). _Requirements: 3.3–3.9, 5.1–5.3_
+- [x] 2. Change the in-memory key and all consumers together (12 h)
+  - DONE. The kernel, storage, runtime, engine and edge use the initiation key.
+  - [x] 2.1 Key entries by initiation. Update construction sites, fixtures, start dispatch, limits, batch-local cancel checks, confirmation, result and close selection. Adapt storage, runtime, engine and edge lookups and fixtures in the same compiling change (6 h). _Requirements: 1.1–1.6, 2.1, 3.1–3.5, 3.8, 4.5–4.6_
+    - DONE. Every start counts and dispatches independently. Only cancellation checks the IDs initiated in the same completion.
+  - [x] 2.2 Rewire buffered and inline delivery, replay and reset reapply. Remove refusal bookkeeping and promotion. Update the [kernel cases](design.md#testing-strategy) and generated tests (4 h). _Requirements: 3.3–3.9, 5.1–5.3_
+    - DONE. Buffered answers, replay and reset use each initiation’s own Started event. Reset leaves unanswered starts pending.
     - Rename and rewrite `a_start_for_a_pending_childs_workflow_id_fails_after_the_completion` and `terminate_if_running_still_fails_a_start_for_a_pending_childs_workflow_id` to check separate dispatches and apply the corresponding confirmations. Keep the limit and same-completion cancel checks.
-  - [ ] 2.3 Capture the pending rows on every live close and reconstruct them on replay of a close. Clear the active map, preserve the copy on later writes and keep it out of successor state, recovery, reset, delivery and close work (2 h). _Requirements: 4.5–4.9, 5.1, 6.8_
+  - [x] 2.3 Capture the pending rows on every live close and reconstruct them on replay of a close. Clear the active map, preserve the copy on later writes and keep it out of successor state, recovery, reset, delivery and close work (2 h). _Requirements: 4.5–4.9, 5.1, 6.8_
+    - DONE. Live close and replay freeze pending rows in initiation order and clear active children. Reset termination also captures the rows.
   - _Requirements: 1.1–1.6, 2.1, 3.1–3.9, 4.5–4.9, 5.1–5.3, 6.8_
 
-- [ ] 3. Implement Property 4 in storage codec and memory snapshot tests (3 h)
+- [x] 3. Implement Property 4 in storage codec and memory snapshot tests (3 h)
+  - DONE. Generated codec and snapshot cases cover format selection, malformed input, retained sources, frozen bytes and restored operations.
   - Use `proptest` for at least 100 cases. Compare frozen bytes, measured lengths, retained-only selection, malformed pairs and copies, downgraded headers, previous-reader refusal and derived rows. Include absent, empty, single and repeated-ID Describe rows.
   - Tag `// Feature: v132-child-workflow-ids, Property 4`.
   - _Requirements: 6.1–6.5, 6.8_
 
-- [ ] 4. Implement Property 2 in the kernel replay and buffering tests (3 h)
+- [x] 4. Implement Property 2 in the kernel replay and buffering tests (3 h)
+  - DONE. Generated ordinary and inline deliveries check replay with the durable buffer, retries, terminal links, release proofs and restored work.
   - Use `proptest` for at least 100 cases. Compare each live prefix with replay, including pending and flushed answers. Check restored work in storage with the same private metadata.
   - Tag `// Feature: v132-child-workflow-ids, Property 2`.
   - _Requirements: 2.5, 3.1–3.9, 5.1, 6.8_
 
-- [ ] 5. Checkpoint for the state and kernel changes (1 h)
+- [x] 5. Checkpoint for the state and kernel changes (1 h)
+  - DONE. All targets compile and lint. The frozen layouts and child workflow cases pass.
   - Compile all affected crates, lint all targets with warnings denied and run their tests under nextest. Require the frozen byte fixtures and altered kernel cases to pass.
   - _Requirements: 1.1–1.6, 3.1–3.9, 4.5–4.9, 5.1–5.3, 6.1–6.10_
 

@@ -46,6 +46,8 @@ use tokeira_types::ExecutionStatus;
 
 mod activity_repair;
 #[cfg(test)]
+mod child_snapshot_tests;
+#[cfg(test)]
 mod close_batch_tests;
 mod outbound;
 #[cfg(test)]
@@ -836,6 +838,8 @@ impl InMemoryStore {
     /// Nexus attempt data. Its
     /// extension frame is mandatory so losing the entire trailer cannot
     /// make a stopped Nexus delivery eligible for dispatch.
+    /// Version 10 includes the close projection slot for each run and
+    /// protects repeated child IDs, including in retained sources.
     /// Test-only conflict injection and policy are omitted.
     pub async fn snapshot(&self) -> Result<Vec<u8>, SnapshotError> {
         let store = self.inner.lock().await;
@@ -856,8 +860,12 @@ impl InMemoryStore {
             let doc = SnapshotDocV8Write::capture(&store);
             drop(store);
             postcard::to_allocvec(&(version, doc))
+        } else if version == SNAPSHOT_V9 {
+            let doc = SnapshotDocV9::capture(&store);
+            drop(store);
+            postcard::to_allocvec(&(version, doc))
         } else {
-            let doc = SnapshotDoc::capture(&store);
+            let doc = SnapshotDocV10::capture(&store);
             drop(store);
             postcard::to_allocvec(&(version, doc))
         }
@@ -887,7 +895,7 @@ impl InMemoryStore {
     ///
     /// # Errors
     ///
-    /// [`SnapshotError::VersionMismatch`] for stamps other than 8 and 9
+    /// [`SnapshotError::VersionMismatch`] for stamps other than 8, 9 and 10
     /// (checked before any payload decoding). Version 8 supplies zero
     /// revisions and the default notification policy for successors.
     /// [`SnapshotError::Decode`] for truncated or corrupt input;
@@ -907,8 +915,14 @@ impl InMemoryStore {
                 let legacy_runs = doc.legacy_runs.clone();
                 (doc.into_state(), legacy_runs, trailing)
             }
+            SNAPSHOT_V9 => {
+                let (doc, trailing) = postcard::take_from_bytes::<SnapshotDocV9>(rest)
+                    .map_err(SnapshotError::Decode)?;
+                let legacy_runs = doc.legacy_runs.clone();
+                (doc.into_state(), legacy_runs, trailing)
+            }
             SNAPSHOT_FORMAT_VERSION => {
-                let (doc, trailing) = postcard::take_from_bytes::<SnapshotDoc>(rest)
+                let (doc, trailing) = postcard::take_from_bytes::<SnapshotDocV10>(rest)
                     .map_err(SnapshotError::Decode)?;
                 let legacy_runs = doc.legacy_runs.clone();
                 (doc.into_state(), legacy_runs, trailing)
@@ -940,13 +954,16 @@ impl InMemoryStore {
         // A released version 8 successor upgrades in memory, so comparing
         // its re-encoded version with the input stamp would reject valid
         // snapshots. Check only run data a version 8 writer cannot emit.
-        if (found == SNAPSHOT_V8 && requires_v9_runs(&state))
-            || (found == SNAPSHOT_FORMAT_VERSION
-                && (trailing.is_empty() || snapshot_version(&state) != found))
+        if (found == SNAPSHOT_V8 && (requires_v9_runs(&state) || requires_v10_runs(&state)))
+            || (found != SNAPSHOT_V8 && (trailing.is_empty() || snapshot_version(&state) != found))
         {
             return Err(SnapshotError::Extension(
                 "snapshot contents and version disagree".into(),
             ));
+        }
+        for run in state.runs.values() {
+            crate::codec::validate_children(run)
+                .map_err(|err| SnapshotError::Extension(err.into()))?;
         }
         for (key, bytes) in &state.retained_runs {
             let retained = crate::codec::decode_workflow_state(*key, bytes)
@@ -1027,6 +1044,15 @@ impl InMemoryStore {
 }
 
 const SNAPSHOT_V8: u32 = 8;
+const SNAPSHOT_V9: u32 = 9;
+
+fn requires_v10_runs(store: &StoreState) -> bool {
+    store.runs.values().any(crate::codec::needs_tkw6)
+        || store
+            .retained_runs
+            .values()
+            .any(|bytes| crate::codec::is_tkw6(bytes))
+}
 
 fn requires_v9_state(run: &WorkflowState) -> bool {
     run.inherited_build_id.is_some()
@@ -1054,6 +1080,9 @@ fn requires_v9_runs(store: &StoreState) -> bool {
 // TKH3 changes the positional layout of both collections. The same applies
 // to an embedded successor, whose recipe has no independent version tag.
 fn snapshot_version(store: &StoreState) -> u32 {
+    if requires_v10_runs(store) {
+        return SNAPSHOT_FORMAT_VERSION;
+    }
     if requires_v9_runs(store)
         || store
             .history
@@ -1070,7 +1099,7 @@ fn snapshot_version(store: &StoreState) -> u32 {
             .values()
             .any(|row| crate::outbound::intent_codec::payload_version(&row.payload) != 1)
     {
-        SNAPSHOT_FORMAT_VERSION
+        SNAPSHOT_V9
     } else {
         SNAPSHOT_V8
     }
@@ -1103,7 +1132,8 @@ fn snapshot_version(store: &StoreState) -> u32 {
 // v9: inherited and activity builds, TKH3 events, buffered stamped starts, successor
 // recipes, routing revisions and Nexus attempt times or stops share one
 // layout with a required trailer.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 9;
+// v10: repeated child IDs and a mandatory option for pending children at close.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 10;
 
 /// Magic that opens the snapshot extension after a snapshot's document (`"TKSX"`).
 pub const SNAPSHOT_EXTENSION_MAGIC: u32 = 0x544B_5358;
@@ -1225,6 +1255,25 @@ impl From<SnapshotRunV9> for WorkflowState {
     }
 }
 
+// Nesting the frozen v9 tuple adds no framing in postcard. All runs
+// have the option slot even if only a retained source selected v10.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SnapshotRunV10(SnapshotRunV9, Option<Vec<tokeira_kernel::ChildAtClose>>);
+
+impl From<WorkflowState> for SnapshotRunV10 {
+    fn from(mut run: WorkflowState) -> Self {
+        let rows = run.closed_children_for_describe.take();
+        Self(SnapshotRunV9(run), rows)
+    }
+}
+
+impl From<SnapshotRunV10> for WorkflowState {
+    fn from(SnapshotRunV10(SnapshotRunV9(mut run), rows): SnapshotRunV10) -> Self {
+        run.closed_children_for_describe = rows;
+        run
+    }
+}
+
 /// The bytes after a well-formed snapshot's versioned document.
 ///
 /// Decoding the document finds the trailer structurally, because the
@@ -1232,7 +1281,7 @@ impl From<SnapshotRunV9> for WorkflowState {
 ///
 /// # Panics
 ///
-/// Panics if `snapshot` is not a version 8 or 9 snapshot this release wrote.
+/// Panics if `snapshot` is not a version 8, 9 or 10 snapshot this release wrote.
 #[cfg(any(test, feature = "test-support"))]
 pub fn snapshot_trailer(snapshot: &[u8]) -> &[u8] {
     let (version, rest) = postcard::take_from_bytes::<u32>(snapshot).expect("snapshot version");
@@ -1243,7 +1292,12 @@ pub fn snapshot_trailer(snapshot: &[u8]) -> &[u8] {
                 .1
         }
         SNAPSHOT_FORMAT_VERSION => {
-            postcard::take_from_bytes::<SnapshotDoc>(rest)
+            postcard::take_from_bytes::<SnapshotDocV10>(rest)
+                .expect("version 10 document")
+                .1
+        }
+        SNAPSHOT_V9 => {
+            postcard::take_from_bytes::<SnapshotDocV9>(rest)
                 .expect("version 9 document")
                 .1
         }
@@ -1251,7 +1305,9 @@ pub fn snapshot_trailer(snapshot: &[u8]) -> &[u8] {
     }
 }
 
-type SnapshotDoc =
+type SnapshotDocV10 =
+    SnapshotLayout<tokeira_kernel::HistoryEvent, TransitionAuditRecord, SnapshotRunV10>;
+type SnapshotDocV9 =
     SnapshotLayout<tokeira_kernel::HistoryEvent, TransitionAuditRecord, SnapshotRunV9>;
 
 // History appears twice in a snapshot. Both copies must consume the same
@@ -1417,7 +1473,7 @@ fn snapshot_extension(state: &StoreState, version: u32) -> Result<Vec<u8>, Snaps
             payload: postcard::to_allocvec(&tokens).map_err(SnapshotError::Encode)?,
         });
     }
-    if version == SNAPSHOT_FORMAT_VERSION {
+    if matches!(version, SNAPSHOT_V9 | SNAPSHOT_FORMAT_VERSION) {
         postcard::to_allocvec(&(SNAPSHOT_EXTENSION_MAGIC, sections)).map_err(SnapshotError::Encode)
     } else {
         encode_extension(SNAPSHOT_EXTENSION_MAGIC, &sections).map_err(SnapshotError::Encode)
@@ -4890,6 +4946,7 @@ mod tests {
             activities: Default::default(),
             timers: Default::default(),
             children: Default::default(),
+            closed_children_for_describe: None,
             pending_external_signals: Default::default(),
             pending_external_cancels: Default::default(),
             pending_updates: Default::default(),
@@ -5241,7 +5298,7 @@ mod tests {
             commit_second_transition(&store, run_key).await;
         }
         let state = store.inner.lock().await;
-        let mut doc = SnapshotDoc::capture(&state);
+        let mut doc = SnapshotDocV9::capture(&state);
         doc.projection_log.reverse();
         let restored = doc.into_state();
 
@@ -9480,7 +9537,7 @@ mod tests {
             trailing in prop::collection::vec(any::<u8>(), 1..16),
             cut in any::<prop::sample::Index>(),
         ) {
-            prop_assume!(!matches!(other_version, SNAPSHOT_FORMAT_VERSION | SNAPSHOT_V8));
+            prop_assume!(!matches!(other_version, SNAPSHOT_FORMAT_VERSION | SNAPSHOT_V9 | SNAPSHOT_V8));
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -9594,7 +9651,7 @@ mod tests {
     async fn assert_snapshot_version_disagreement(store: &InMemoryStore, mut bytes: Vec<u8>) {
         let state = store.inner.lock().await;
         let mut mismatch = if u32::from(bytes[0]) == SNAPSHOT_V8 {
-            postcard::to_allocvec(&(SNAPSHOT_FORMAT_VERSION, SnapshotDoc::capture(&state))).unwrap()
+            postcard::to_allocvec(&(SNAPSHOT_V9, SnapshotDocV9::capture(&state))).unwrap()
         } else {
             postcard::to_allocvec(&(SNAPSHOT_V8, SnapshotDocV8Write::capture(&state))).unwrap()
         };
@@ -9732,7 +9789,7 @@ mod tests {
     // Version 8 on the release branch embeds the three-field TKH2 event
     // twice. The second event starts immediately after the first one's
     // target option. No annotation bytes or revision precede its ID.
-    fn released_snapshot_8(key: RunKey, successor: bool) -> Vec<u8> {
+    pub(super) fn released_snapshot_8(key: RunKey, successor: bool) -> Vec<u8> {
         let mut bytes = vec![8, 0, 0, 0, 0, u8::from(successor)];
         if successor {
             let intent = crate::IntentKey {
@@ -9834,7 +9891,7 @@ mod tests {
             .insert(activity.activity_id.clone(), activity);
         store.inner.lock().await.runs.insert(key, run.clone());
         let bytes = store.snapshot().await.unwrap();
-        assert_eq!(u32::from(bytes[0]), SNAPSHOT_FORMAT_VERSION);
+        assert_eq!(u32::from(bytes[0]), SNAPSHOT_V9);
         let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
         assert_eq!(restored.inner.lock().await.runs[&key], run);
     }
@@ -9928,8 +9985,8 @@ mod tests {
         store.inner.lock().await.runs.insert(key, run.clone());
         let bytes = store.snapshot().await.unwrap();
         assert_eq!(bytes[0], 9);
-        let (doc, _) = postcard::take_from_bytes::<SnapshotDoc>(&bytes[1..]).unwrap();
-        let mut broken = postcard::to_allocvec(&(SNAPSHOT_FORMAT_VERSION, doc)).unwrap();
+        let (doc, _) = postcard::take_from_bytes::<SnapshotDocV9>(&bytes[1..]).unwrap();
+        let mut broken = postcard::to_allocvec(&(SNAPSHOT_V9, doc)).unwrap();
         let bad = encode_extension(
             crate::codec::WORKFLOW_STATE_EXTENSION_MAGIC,
             &[ExtensionSection {
@@ -9961,9 +10018,10 @@ mod tests {
         run.inherited_build_id = Some(BuildId("b".into()));
         store.inner.lock().await.runs.insert(key, run);
         let original = store.snapshot().await.unwrap();
-        let (mut doc, trailer) = postcard::take_from_bytes::<SnapshotDoc>(&original[1..]).unwrap();
+        let (mut doc, trailer) =
+            postcard::take_from_bytes::<SnapshotDocV9>(&original[1..]).unwrap();
         doc.runs[0].1.0.inherited_build_id = Some(BuildId(String::new()));
-        let mut bytes = postcard::to_allocvec(&(SNAPSHOT_FORMAT_VERSION, doc)).unwrap();
+        let mut bytes = postcard::to_allocvec(&(SNAPSHOT_V9, doc)).unwrap();
         bytes.extend_from_slice(trailer);
         assert!(matches!(InMemoryStore::from_snapshot(&bytes),
             Err(SnapshotError::Extension(reason)) if reason == "empty inherited build in run state"));
@@ -9991,7 +10049,7 @@ mod tests {
             );
         }
         let bytes = store.snapshot().await.unwrap();
-        assert_eq!(u32::from(bytes[0]), SNAPSHOT_FORMAT_VERSION);
+        assert_eq!(u32::from(bytes[0]), SNAPSHOT_V9);
         let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
         assert_eq!(restored.snapshot().await.unwrap(), bytes);
         assert_snapshot_version_disagreement(&store, bytes).await;

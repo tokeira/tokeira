@@ -1148,7 +1148,7 @@ mod tests {
         let mut source = pinned_start_transition(namespace, &version);
         source.next_state.workflow_id = WorkflowId("parent".into());
         source.next_state.children.insert(
-            old.workflow_id.clone(),
+            1,
             tokeira_kernel::ChildWorkflowState {
                 child_workflow_id: old.workflow_id.clone(),
                 namespace_id: namespace,

@@ -3,7 +3,6 @@
 //! this module orders the new events before storage publishes any participant.
 
 use super::*;
-use std::collections::BTreeSet;
 
 /// Frozen inputs for a reset fork, verified against the captured base history.
 /// No field is recomputed during storage retries. Failure payloads are built by
@@ -16,12 +15,6 @@ pub struct ResetFork {
     pub request: ResetRequest,
     /// Eligible events in lineage order, retaining original attribution.
     pub reapply: Vec<(HistoryEventKind, Option<EventPrincipal>)>,
-    /// The prefix's refused child starts that have no outcome in it, by
-    /// initiated event, from [`BasicKernel::replay_reset_prefix`]. The reapply
-    /// records a failure only for one of these or for a pending child, and the
-    /// fork records a failure for each one the reapply left unanswered.
-    /// Transient: never stored.
-    pub refused_child_starts: BTreeMap<i64, ChildWorkflowState>,
     /// ResetWorkflow failure used for the fork task.
     pub workflow_task_failure: tokeira_types::Payload,
     /// ResetWorkflow failures with the corresponding last heartbeat details.
@@ -170,53 +163,6 @@ impl BasicKernel {
         );
         final_task.state.workflow_task_attempt = 1;
         final_task.schedule_workflow_task();
-        // Temporal rebuilds each unanswered initiation as a pending child and
-        // regenerates its start task (service/history/ndc/state_rebuilder.go:141
-        // @ v1.32.0, service/history/workflow/task_refresher.go:501-538 @ v1.32.0).
-        // For a start in the prefix, the task first checks the ID's latest run.
-        // If this parent's lineage started it, the task records Started with
-        // the child's first run ID, open or closed, under any reuse policy.
-        // Otherwise it attempts a start under the usual conflict and reuse rules
-        // (service/history/ndc/workflow_resetter.go:562-566 @ v1.32.0,
-        // service/history/transfer_queue_active_task_executor.go:1041-1112,1179-1245,1374-1405 @ v1.32.0,
-        // service/history/api/workflow_id_dedup.go:48-236 @ v1.32.0).
-        // Tokeira keys pending children by workflow ID, so a refused start has
-        // no task to regenerate. Record WORKFLOW_ALREADY_EXISTS in the reset
-        // batch just after scheduling the new task unless reapply answered it.
-        let answered = transition
-            .history_events
-            .iter()
-            .filter_map(|event| match &event.kind {
-                HistoryEventKind::StartChildWorkflowExecutionFailed {
-                    child_workflow_id,
-                    initiated_event_id,
-                    ..
-                } if fork
-                    .refused_child_starts
-                    .get(initiated_event_id)
-                    .is_some_and(|start| start.child_workflow_id == *child_workflow_id) =>
-                {
-                    Some(*initiated_event_id)
-                }
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>();
-        for (initiated_event_id, start) in &fork.refused_child_starts {
-            if answered.contains(initiated_event_id) {
-                continue;
-            }
-            final_task.refused_child_starts.push(
-                HistoryEventKind::StartChildWorkflowExecutionFailed {
-                    child_workflow_id: start.child_workflow_id.clone(),
-                    initiated_event_id: *initiated_event_id,
-                    namespace_id: start.namespace_id,
-                    namespace: start.namespace.clone(),
-                    workflow_type: start.workflow_type.clone(),
-                    cause: "WORKFLOW_ALREADY_EXISTS".into(),
-                },
-            );
-        }
-        final_task.record_refused_child_starts();
         append_transition(&mut transition, final_task.finish()?);
         transition.next_state.transition_seq = transition.expected_seq.next();
         Ok(transition)

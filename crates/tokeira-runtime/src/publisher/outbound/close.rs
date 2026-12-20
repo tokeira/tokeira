@@ -266,10 +266,10 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 }
                 return Ok(DefinitiveOutcome::Absent);
             }
-            let Some(child) = parent.children.get(&source.workflow_id) else {
+            let Some(child) = parent.children.get(&identity.parent_initiated_event) else {
                 return Ok(DefinitiveOutcome::Obsolete);
             };
-            if child.initiated_event_id != identity.parent_initiated_event
+            if child.child_workflow_id != source.workflow_id
                 || child.namespace_id != source.namespace_id
                 || child
                     .child_run_id
@@ -290,7 +290,9 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 .await?;
             return match result {
                 CommitResult::Applied { new_state }
-                    if !new_state.children.contains_key(&source.workflow_id) =>
+                    if !new_state
+                        .children
+                        .contains_key(&identity.parent_initiated_event) =>
                 {
                     Ok(applied(&new_state))
                 }

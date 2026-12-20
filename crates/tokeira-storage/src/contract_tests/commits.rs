@@ -119,7 +119,7 @@ fn effects(mut transition: Transition, marker: u8) -> Transition {
 fn child(state: &mut WorkflowState) {
     let id = WorkflowId("contract-child".into());
     state.children.insert(
-        id.clone(),
+        1,
         ChildWorkflowState {
             child_workflow_id: id,
             namespace_id: state.namespace_id,

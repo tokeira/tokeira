@@ -150,8 +150,8 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             .collect();
         let successor_key =
             RunKey::derive(base.namespace_id, &base.workflow_id, request.new_run_id);
-        let (mut state, refused_child_starts) = BasicKernel
-            .replay_reset_prefix(
+        let mut state = BasicKernel
+            .replay_history_prefix(
                 ReplayContext {
                     run_key: successor_key,
                     namespace_id: base.namespace_id,
@@ -263,7 +263,6 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     base_run_id: base.run_id,
                     request: request.clone(),
                     reapply,
-                    refused_child_starts,
                     workflow_task_failure: reset_failure(&request.reason, None),
                     activity_failures,
                     history_size_bytes: i64::try_from(

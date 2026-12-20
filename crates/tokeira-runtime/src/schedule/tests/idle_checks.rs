@@ -62,7 +62,9 @@ async fn a_slow_idle_check_holds_up_no_other_schedule() {
     due.info = ScheduleInfo::new(day(8) - Duration::minutes(1));
     let due_id = due.schedule_id.clone();
     store.create(due).expect("create due");
-    let mut runtime = Arc::new(make_runtime(Arc::new(InMemoryStore::default())));
+    let mut runtime = Arc::new(clocked_runtime(Arc::new(FixedClock(
+        day(8) + Duration::minutes(1),
+    ))));
 
     let first = day(8) + Duration::seconds(1);
     tick_and_settle(&store, &runtime, first - Duration::seconds(1), first).await;

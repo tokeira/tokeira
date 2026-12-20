@@ -10,7 +10,7 @@
 //! The schedule list filter ([`compile_schedule_filter`]) is a separate parser with
 //! its own contract.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashSet};
 
 use anyhow::{Result, anyhow};
 use time::OffsetDateTime;
@@ -164,6 +164,7 @@ enum ScheduleFilterExpr {
     In {
         field: ScheduleField,
         values: Vec<ScheduleFilterValue>,
+        keywords: Option<HashSet<String>>,
         negated: bool,
     },
     StartsWith {
@@ -189,17 +190,39 @@ impl ScheduleFilterExpr {
             Self::And(left, right) => sql_and(left.truth(target), right.truth(target)),
             Self::Or(left, right) => sql_or(left.truth(target), right.truth(target)),
             Self::Not(inner) => inner.truth(target).map(|truth| !truth),
-            Self::Compare { field, op, value } => {
-                let actual = field.value(target)?;
-                compare_schedule_values(&actual, value).map(|ordering| op.holds(ordering))
-            }
+            Self::Compare { field, op, value } => match field.value(target)? {
+                ScheduleValue::Scalar(actual) => {
+                    compare_schedule_values(&actual, value).map(|ordering| op.holds(ordering))
+                }
+                ScheduleValue::Keywords(items) => {
+                    let ScheduleFilterValue::String(key) = value else {
+                        return None;
+                    };
+                    match op {
+                        ScheduleCompareOp::Eq => Some(items.contains(key)),
+                        ScheduleCompareOp::Ne => Some(!items.contains(key)),
+                        _ => None,
+                    }
+                }
+            },
             Self::In {
                 field,
                 values,
+                keywords,
                 negated,
             } => {
-                // `x IN (a, b)` is `x = a OR x = b`, and `NOT IN` its negation.
-                let actual = field.value(target)?;
+                // PostgreSQL negates the entire disjunction of containment tests.
+                // A present empty array contains nothing. A missing column has
+                // already returned unknown, even under negation
+                // (common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-81,212-246 @ v1.32.0).
+                let actual = match field.value(target)? {
+                    ScheduleValue::Keywords(items) => {
+                        let keywords = keywords.as_ref()?;
+                        let found = items.iter().any(|item| keywords.contains(item));
+                        return Some(found != *negated);
+                    }
+                    ScheduleValue::Scalar(value) => value,
+                };
                 values
                     .iter()
                     .map(|value| {
@@ -214,7 +237,7 @@ impl ScheduleFilterExpr {
                 prefix,
                 negated,
             } => match field.value(target)? {
-                ScheduleFilterValue::String(actual) => {
+                ScheduleValue::Scalar(ScheduleFilterValue::String(actual)) => {
                     Some(actual.starts_with(prefix.as_str()) != *negated)
                 }
                 _ => None,
@@ -318,7 +341,7 @@ impl ScheduleField {
         }
     }
 
-    fn value(&self, target: &ScheduleFilterTarget<'_>) -> Option<ScheduleFilterValue> {
+    fn value<'a>(&self, target: &ScheduleFilterTarget<'a>) -> Option<ScheduleValue<'a>> {
         match self {
             Self::ScheduleId => {
                 // ScheduleId is a synthetic field until the namespace defines a
@@ -331,20 +354,24 @@ impl ScheduleField {
                     .search_attributes
                     .0
                     .get("ScheduleId")
-                    .and_then(search_attr_value)
-                    .or_else(|| Some(ScheduleFilterValue::String(target.schedule_id.to_string())))
+                    .map(search_attr_value)
+                    .or_else(|| {
+                        Some(ScheduleValue::Scalar(ScheduleFilterValue::String(
+                            target.schedule_id.to_string(),
+                        )))
+                    })
             }
-            Self::Paused => Some(ScheduleFilterValue::Bool(target.paused)),
+            Self::Paused => Some(ScheduleValue::Scalar(ScheduleFilterValue::Bool(
+                target.paused,
+            ))),
             // NULL for every schedule: see `ScheduleFilterTarget`.
             Self::NextActionTime
             | Self::IdleCloseTime
             | Self::RunningWorkflowCount
             | Self::BufferedStartsCount => None,
-            Self::SearchAttribute(name) => target
-                .search_attributes
-                .0
-                .get(name)
-                .and_then(search_attr_value),
+            Self::SearchAttribute(name) => {
+                target.search_attributes.0.get(name).map(search_attr_value)
+            }
         }
     }
 
@@ -420,17 +447,22 @@ fn datetime_literal(value: &ScheduleFilterValue) -> Option<OffsetDateTime> {
     }
 }
 
-fn search_attr_value(value: &SearchAttrValue) -> Option<ScheduleFilterValue> {
-    match value {
+enum ScheduleValue<'a> {
+    Scalar(ScheduleFilterValue),
+    Keywords(&'a [String]),
+}
+
+fn search_attr_value(value: &SearchAttrValue) -> ScheduleValue<'_> {
+    ScheduleValue::Scalar(match value {
         SearchAttrValue::Keyword(value) | SearchAttrValue::Text(value) => {
-            Some(ScheduleFilterValue::String(value.clone()))
+            ScheduleFilterValue::String(value.clone())
         }
-        SearchAttrValue::Int(value) => Some(ScheduleFilterValue::Int(*value)),
-        SearchAttrValue::Double(value) => Some(ScheduleFilterValue::Double(*value)),
-        SearchAttrValue::Bool(value) => Some(ScheduleFilterValue::Bool(*value)),
-        SearchAttrValue::Datetime(value) => Some(ScheduleFilterValue::Datetime(*value)),
-        SearchAttrValue::KeywordList(_) => None,
-    }
+        SearchAttrValue::Int(value) => ScheduleFilterValue::Int(*value),
+        SearchAttrValue::Double(value) => ScheduleFilterValue::Double(*value),
+        SearchAttrValue::Bool(value) => ScheduleFilterValue::Bool(*value),
+        SearchAttrValue::Datetime(value) => ScheduleFilterValue::Datetime(*value),
+        SearchAttrValue::KeywordList(items) => return ScheduleValue::Keywords(items),
+    })
 }
 
 pub fn compile_schedule_filter(query: &str) -> Result<ScheduleFilter> {
@@ -621,8 +653,18 @@ fn compile_schedule_predicate(input: &str) -> Result<ScheduleFilterExpr> {
             if values.is_empty() {
                 return Err(unsupported());
             }
+            // Index the literals once so a long list takes one pass per
+            // schedule even when the query has many alternatives.
+            let keywords = values
+                .iter()
+                .map(|value| match value {
+                    ScheduleFilterValue::String(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
             return Ok(ScheduleFilterExpr::In {
                 field,
+                keywords,
                 values,
                 negated,
             });

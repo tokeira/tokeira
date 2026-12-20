@@ -1,0 +1,5 @@
+kind: fixed
+body: Each scheduled workflow starts with its own request time after waiting for earlier starts and its namespace permit.
+time: 2026-12-20T16:06:39+00:00
+custom:
+    Slice: bef4bc6f-3eac-4c12-bb20-238641d09d98

@@ -617,8 +617,13 @@ and backfills share the automatic start buffer. A manual action bypasses
 the pause, action limit and catchup checks even when it waits for a
 running workflow. For example, a paused schedule with no remaining
 actions still starts a buffered trigger when that workflow closes.
-The executor refreshes running workflows on paused schedules too and
-leaves the pause note intact. `BufferedAction::manual` preserves the
+The executor refreshes tracked runs when it admits a start or handles
+a refresh request. It checks after the search permit wait and before
+deciding overlap, including while paused. A completion leaves an
+existing pause note intact. A waiting action watches the first tracked
+workflow so it can run on completion even without another timer.
+An empty patch with no waiter and no elapsed action reads no runs
+(`service/worker/scheduler/workflow.go:879-938,1031-1037,1354-1399,1447-1458 @ v1.32.0`). `BufferedAction::manual` preserves the
 distinction during overlap waits. Automatic times enter the buffer
 only after passing the catchup check. A time admitted within the default
 365-day window can start after a longer wait
@@ -841,6 +846,30 @@ jitter add nothing.
 precedence (`OR` binds looser) and parentheses. `ScheduleId` compares the schedule's ID, which is never null, as v1.32.0's rewrite to a `WorkflowId`
 comparison implies; a custom search attribute named `ScheduleId` takes precedence
 (`service/worker/scheduler/schedule_id_query_rewriter.go:29-74, 98-150 @ v1.32.0`).
+
+A schedule's custom keyword list matches an exact element. For example,
+`Tags IN ('a', 'c')` matches a list containing `b` and `c`. Both list
+and count use the visibility query converter, which joins containment
+tests with OR and negates the whole answer for `NOT IN`. Equality uses
+one containment test and inequality negates it. An empty list contains
+nothing. SQL NULL leaves even the negative tests unknown
+(`service/frontend/workflow_handler.go:5116-5132,5204-5209,5314-5330,5340-5343`,
+`common/persistence/visibility/store/query/converter.go:420-424` and
+`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-81,212-246 @ v1.32.0`).
+
+A new schedule treats the exact payload `[]` as a deletion marker.
+For example, `[ ]` survives the byte check and decodes as a present
+empty list. The edge makes that distinction in the existing typed
+decode, under the same attribute size limits. It adds no payload parse
+or registry read. The filter indexes the quoted alternatives once
+during parsing, using at most the query's literal bytes plus one entry
+per distinct string. Each comparison borrows the stored list and scans
+it at most once, with one equality check or hash lookup per element.
+No schedule query reparses stored JSON or searches a calendar
+(`common/payload/payload.go:90-110`, `service/history/historybuilder/event_factory.go:74`,
+`common/searchattribute/sadefs/encode_value.go:65-66,110-122` and
+`common/persistence/visibility/store/sql/visibility_store.go:800-824 @ v1.32.0`).
+
 `NOT` negates any condition; it binds tighter than `AND` and looser than a
 comparison. `ScheduleNextActionTime` (RFC 3339 text or integer nanoseconds),
 `ScheduleRunningWorkflowCount` and `ScheduleBufferedStartsCount` (integers) have
@@ -1062,8 +1091,8 @@ the query, before the refresh. Both events set one pending flag on the
 schedule. The executor consumes it together with any due timer,
 so a completion and refresh observed together recount the prefix once.
 A late describe cannot wake a new schedule under the same ID because
-it must match the original executor. Polling a run
-without a watcher or refresh leaves the count alone
+it must match the original executor. Without a watcher, new start or
+refresh request the executor leaves tracked workflows alone
 (`service/frontend/workflow_handler.go:4516-4550` and
 `service/worker/scheduler/workflow.go:383-388,789-790,836-844,1031-1037,1447-1458 @ v1.32.0`).
 
@@ -1118,8 +1147,8 @@ the update itself is the inclusive lower bound. This costs a comparison
 and a subtraction per preview, with no extra parse or calendar search
 (`service/worker/scheduler/workflow.go:305-335,426-430,702-719,995-1028,1142-1147 @ v1.32.0`).
 
-**One wake per schedule.** The executor uses one instant for the whole
-pass. For example, when a start at second 10 holds it until 14, the next
+**One wake per schedule.** The executor uses one cutoff for admission
+and selection. For example, when a start at second 10 holds it until 14, the next
 wake admits all elapsed times through 14 with the published calendar and
 catchup window. A pause received during that start applies after admission
 and suppresses the selected automatic actions. If an unpaused replacement
@@ -1185,6 +1214,31 @@ Temporal uses the window again to set the start activity's timeout.
 The five-second minimum lets it attempt a start even after the window
 closes (`service/worker/scheduler/workflow.go:182-188,727-740,1376-1419,1485-1496 @ v1.32.0`).
 
+**Workflow identity.** The ID uses the nominal second. For example,
+a match at midnight delayed by nine seconds gives
+`sync-1970-01-01T00:00:00Z` and a schedule time nine seconds past midnight.
+The calendar walk keeps both instants together through cached wakeups,
+replacement, buffering and backfill. This adds one timestamp per match
+and no second search. `keep_original_workflow_id` round trips through
+describe. The default scheduler always appends the timestamp. It converts
+to UTC and drops the fractional part for both the suffix and
+`TemporalScheduledStartTime`. A trigger uses its own timestamp for both
+instants. PatchSchedule fills a missing timestamp at receipt. The first
+wake supplies an omitted initial timestamp and any wake supplies an
+explicit Go zero time
+(`service/frontend/workflow_handler.go:3669,4806-4808` and
+`service/worker/scheduler/workflow.go:205,285-286,468-477,739,857-863,1354-1367,1475-1480,1527,1558-1565,1586-1597 @ v1.32.0`).
+
+An automatic start rejects an ID used by a closed run. Triggers and
+backfills can reuse it. A running ID refuses all three. A refused
+attempt adds no action to the count or recent history. An automatic
+attempt still spends its limited action
+(`service/worker/scheduler/workflow.go:751-774,1413-1433,1462-1469,1506-1525 @ v1.32.0`).
+
+Each start reads the clock after obtaining its own permit. The request
+uses that instant for both `now` and `received_at`. A slow first start
+can delay the second without moving the admission cutoff
+(`service/worker/scheduler/workflow.go:1413-1419,1535-1556 @ v1.32.0`).
 The scheduler reads its clock immediately after a successful start.
 The result keeps the scheduled instant, including jitter, in
 `schedule_time`. Its `actual_time` includes the wait for a permit and
@@ -1207,9 +1261,22 @@ schedule state, including accepted changes, is in memory.
 
 A busy schedule gets one retry at the end of the driver's pass at the
 original tick time. The next available wake uses the schedule's own
-cursor. For example, after a start at second 1 blocks through 15, a
-tick at 16 with a ten-second window counts seconds 2–5 as missed and
-admits 6–16. The tick and change requests never wait for an executor's
+cursor. After admitting work the executor checks the clock again.
+For example, if a start at second 1 blocks through 15, a ten-second
+window counts seconds 2–4 as missed and admits 5–15 immediately.
+Temporal's sleep uses the next deadline and accepts zero delay
+(`service/worker/scheduler/workflow.go:214,383-388,798-844 @ v1.32.0`).
+
+A cached wakeup answers the deadline check in constant time. With no
+known deadline, only a new whole second can contain another nominal
+match. The executor searches just the elapsed interval, at most one
+candidate per second plus the pending jittered time, using the same
+exclusion limit and jitter lookup as a tick. It stops on a pause,
+exhaustion, a future deadline or a pass admitting nothing. Each immediate
+pass advances the searched interval strictly beyond the previous cutoff.
+For any fixed clock reading only finitely many seconds can be visited,
+and a waiting buffer or a missed prefix alone cannot repeat the pass.
+The tick and change requests never wait for an executor's
 calendar searches, namespace permits, starts or overlap requests
 (`service/worker/scheduler/workflow.go:312-368,727-737` and
 `service/frontend/workflow_handler.go:4760-4775,4863-4878 @ v1.32.0`).
@@ -1234,8 +1301,12 @@ The executor walks the elapsed window outside the store lock. Only
 one executor can advance a schedule's cursor. A timer checks the
 compilation and search progress before publishing. If a look-ahead
 changed that progress, the timer can repeat the walk once under the
-guard. A signal uses a frozen copy and keeps the replacement search
-outside the lock. A later timer resumes after the published window,
+guard. The executor prepares its decision on a frozen copy outside
+the lock. If a look-ahead finishes while a backfill waits for a permit,
+publication keeps the live result whenever the compilation and the
+start of the search still match. A replacement changes the compilation
+and a new match starts another search. This comparison costs constant
+time and needs no further search. A later timer resumes after the published window,
 so it cannot count an excluded second twice. The executor identity
 protects a new schedule from late results after deletion and recreation.
 

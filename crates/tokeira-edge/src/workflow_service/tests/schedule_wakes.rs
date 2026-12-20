@@ -651,8 +651,12 @@ async fn a_buffer_one_trigger_follows_the_due_times_in_the_same_buffer() {
     let info = scheduler.entry().info;
     assert_eq!(info.buffer_size, 1);
     assert_eq!(
-        info.buffered_actions[0].nominal_time,
+        info.buffered_actions[0].schedule_time,
         info.create_time + Duration::milliseconds(42_530)
+    );
+    assert_eq!(
+        info.buffered_actions[0].nominal_time,
+        info.create_time + Duration::seconds(40)
     );
     assert!(!info.buffered_actions[0].manual);
     assert_eq!(info.overlap_skipped, 1);
@@ -1037,8 +1041,12 @@ async fn a_held_start_leaves_elapsed_times_for_the_new_overlap_policy() {
     );
     assert_eq!(entry.info.buffer_size, 1);
     assert_eq!(
-        entry.info.buffered_actions[0].nominal_time,
+        entry.info.buffered_actions[0].schedule_time,
         entry.info.create_time + Duration::milliseconds(71_546)
+    );
+    assert_eq!(
+        entry.info.buffered_actions[0].nominal_time,
+        entry.info.create_time + Duration::seconds(70)
     );
 }
 

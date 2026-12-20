@@ -200,7 +200,7 @@ impl SearchState {
             token: token.to_vec(),
             since,
             until: matches.first_nominal,
-            times: matches.times.clone(),
+            times: matches.times.iter().map(|time| time.scheduled).collect(),
             all: matches.times.len() < count,
         });
     }
@@ -215,12 +215,22 @@ impl SearchState {
     }
 }
 
+// Jitter can cross a second or a calendar boundary. Keep the pair through
+// look-ahead, updates and overlap waits so dispatch never has to invert
+// jitter or search a calendar that may have been replaced
+// (service/worker/scheduler/workflow.go:578-591,739,1354-1367 @ v1.32.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Occurrence {
+    pub(super) nominal: OffsetDateTime,
+    pub(super) scheduled: OffsetDateTime,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Matches {
-    pub(super) times: Vec<OffsetDateTime>,
+    pub(super) times: Vec<Occurrence>,
     /// The first match before jitter, even if a full preview kept no times.
     pub(super) first_nominal: Option<OffsetDateTime>,
-    pub(super) next: Option<OffsetDateTime>,
+    pub(super) next: Option<Occurrence>,
     // A search that exhausts the calendar can still warn, even though it
     // resolves to no time.
     pub(super) warnings: Vec<Option<OffsetDateTime>>,
@@ -268,6 +278,10 @@ impl Run {
 }
 
 impl Matches {
+    pub(super) fn scheduled_times(self) -> Vec<OffsetDateTime> {
+        self.times.into_iter().map(|time| time.scheduled).collect()
+    }
+
     // The default workflow scheduler reports each search while filling its
     // cache. A hard stop replaces only its own warning. Defer reporting until
     // the caller accepts the search so stale ticks and reads stay silent
@@ -337,7 +351,7 @@ pub fn list_schedule_matching_times(
             "the schedule calendar specification has too many exclusions. Please modify the specification.".into(),
         ));
     }
-    Ok(matches.times)
+    Ok(matches.scheduled_times())
 }
 
 /// Backfill keeps the successfully resolved prefix even if no further start
@@ -356,7 +370,7 @@ pub fn schedule_backfill_times(
         Limits::current(),
     );
     matches.record(entry);
-    matches.times
+    matches.scheduled_times()
 }
 
 pub(super) fn search(
@@ -439,7 +453,7 @@ pub(super) fn look_ahead(
 pub(super) fn pending_at_update(
     entry: &ScheduleEntry,
     update: OffsetDateTime,
-) -> Option<(OffsetDateTime, OffsetDateTime)> {
+) -> Option<Occurrence> {
     let spec = &entry.spec;
     let jitter = spec.jitter?.min(MAX_JITTER);
     if jitter <= Duration::ZERO {
@@ -473,8 +487,8 @@ pub(super) fn pending_at_update(
         0,
         None,
     );
-    let actual = result.next.or_else(|| result.times.first().copied())?;
-    (actual >= update).then_some((nominal, actual))
+    let time = result.next.or_else(|| result.times.first().copied())?;
+    (time.scheduled >= update).then_some(time)
 }
 
 fn walk(
@@ -539,8 +553,12 @@ fn walk(
                 result.warnings.push(Some(actual));
             }
             excluded = 0;
+            let time = Occurrence {
+                nominal,
+                scheduled: actual,
+            };
             if actual > end {
-                result.next = Some(actual);
+                result.next = Some(time);
                 break;
             }
             result.first_nominal.get_or_insert(nominal);
@@ -548,7 +566,7 @@ fn walk(
                 .preview
                 .is_none_or(|preview| actual > preview.after && result.times.len() < preview.room)
             {
-                result.times.push(actual);
+                result.times.push(time);
             }
         }
         let Some(next) = nominal.checked_add(Duration::seconds(1)) else {
@@ -759,6 +777,8 @@ pub(super) mod probe {
         pub(in super::super) static STEPS: Cell<u64> = const { Cell::new(0) };
         /// Searches for a schedule's next times that no held answer spared.
         pub(in super::super) static NEXT_TIME_SEARCHES: Cell<u64> = const { Cell::new(0) };
+        /// Chain reads by the schedule executor.
+        pub(in super::super) static RUN_READS: Cell<u64> = const { Cell::new(0) };
         /// Bookkeeping writes through `ScheduleStore::record`.
         pub(in super::super) static RECORDS: Cell<u64> = const { Cell::new(0) };
     }

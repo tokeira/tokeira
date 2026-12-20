@@ -80,12 +80,16 @@ async fn busy_ticks_keep_one_batch_and_trim_the_overdue_range_on_resumption() {
     }
     release.notify_one();
     executor.settle().await;
+    let resumed = f.read();
+    assert_eq!(resumed.info.missed_catchup_window, 3);
+    assert_eq!(resumed.info.action_count, 12);
+    assert_eq!(resumed.info.last_processed, start + Duration::seconds(15));
     f.tick(1).await;
     executor.settle().await;
     let entry = f.read();
-    assert_eq!(entry.info.missed_catchup_window, 4);
-    assert_eq!(entry.info.action_count, 12);
-    assert_eq!(entry.state.remaining_actions, 8);
+    assert_eq!(entry.info.missed_catchup_window, 3);
+    assert_eq!(entry.info.action_count, 13);
+    assert_eq!(entry.state.remaining_actions, 7);
     assert_eq!(entry.info.last_processed, start + Duration::seconds(16));
     f.stop().await;
 }
@@ -102,7 +106,7 @@ async fn a_signal_time_survives_the_window_while_another_action_runs() {
         .store
         .pause_and_unpause(f.key.0, &f.key.1, None, None, due)
         .unwrap();
-    assert_eq!(signal.info.due_before_change, [due]);
+    assert_eq!(signal.info.due_before_change, [unjittered(due)]);
     f.tick(11).await;
     executor.settle().await;
     let waiting = f.read();
@@ -140,7 +144,7 @@ async fn a_shorter_window_does_not_expire_a_time_admitted_at_the_boundary() {
     let mut replacement = f.read();
     replacement.policies.catchup_window = Duration::seconds(10);
     let updated = f.store.replace(replacement, false, f.clock.now()).unwrap();
-    assert_eq!(updated.info.due_before_change, [due]);
+    assert_eq!(updated.info.due_before_change, [unjittered(due)]);
     f.tick(1).await;
     updated.info.search.executor.settle().await;
     let entry = f.read();
@@ -185,8 +189,8 @@ async fn elapsed_times_and_triggers_share_the_buffer_limit() {
     f.stop().await;
 }
 
-// A change during the first selected start cannot move the instant used
-// for the second and third. The trigger also waits for the next wake.
+// A pause during the first selected start cannot undo the other
+// selections made at the same catchup cutoff.
 // service/worker/scheduler/workflow.go:305-335,363-368,1408-1434 @ v1.32.0
 #[tokio::test(start_paused = true)]
 async fn a_pause_during_the_first_catchup_start_waits_for_the_whole_pass() {
@@ -296,5 +300,166 @@ async fn engine_shutdown_abandons_the_held_start_and_wakes_observers() {
     assert!(f.read().info.pending.is_some());
     queued.assert_finish_logs(tracing::Level::DEBUG).await;
     assert_eq!(f.read().info.action_count, 0);
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_selected_start_reads_the_clock_after_its_own_permit() {
+    let f = Fixture::new(10, OverlapPolicy::AllowAll);
+    let (started, release) = f.store.hold_next_start();
+    f.tick(20).await;
+    started.notified().await;
+    let (again, resume) = f.store.hold_next_start();
+    tokio::time::advance(StdDuration::from_secs(2)).await;
+    let first = f.clock.now();
+    release.notify_one();
+    again.notified().await;
+    tokio::time::advance(StdDuration::from_secs(3)).await;
+    let second = f.clock.now();
+    resume.notify_one();
+    f.read().info.search.executor.settle().await;
+    let info = f.read().info;
+    assert_eq!(info.action_count, 2);
+    for (action, expected) in info.recent_actions.iter().zip([first, second]) {
+        let workflow = action.start_workflow_result.as_ref().unwrap();
+        let LoadedRun::Existing(run) = f.runtime.repo().load_run(workflow.run_key).await.unwrap()
+        else {
+            panic!("scheduled run")
+        };
+        assert_eq!(run.started_at, expected);
+        assert_eq!(action.actual_time, expected);
+    }
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backfill_reuses_a_closed_nominal_id_but_never_an_open_one() {
+    let f = Fixture::new(10, OverlapPolicy::Skip);
+    let mut entry = f.read();
+    entry.policies.keep_original_workflow_id = true;
+    entry.spec.jitter = Some(Duration::seconds(8));
+    f.store.replace(entry, false, f.clock.now()).unwrap();
+    f.tick(18).await;
+    f.read().info.search.executor.settle().await;
+    let first = f.read();
+    let due = first.info.recent_actions[0].schedule_time;
+    let backfill = || {
+        f.signal(SchedulePatch {
+            backfill_request: vec![BackfillRequest {
+                start_time: first.info.create_time + Duration::seconds(10),
+                end_time: due + Duration::SECOND,
+                overlap_policy: Some(OverlapPolicy::AllowAll),
+            }],
+            ..Default::default()
+        })
+    };
+    backfill().finish().await;
+    assert_eq!(f.read().info.recent_actions, first.info.recent_actions);
+    assert_eq!(f.read().info.action_count, 1);
+    terminate_workflows(
+        &f.runtime,
+        &first.info.running_workflows,
+        RequestContext::unattributed(f.clock.now()),
+    )
+    .await;
+    backfill().finish().await;
+    let second = f.read();
+    assert_eq!(second.info.action_count, 2);
+    assert_eq!(second.info.recent_actions[1].schedule_time, due);
+    assert_eq!(second.state.remaining_actions, 19);
+    let original = &first.info.running_workflows[0];
+    let replay = second.info.recent_actions[1]
+        .start_workflow_result
+        .as_ref()
+        .unwrap();
+    assert_ne!(original.run_id, replay.run_id);
+    assert_eq!(original.workflow_id, replay.workflow_id);
+    assert_eq!(replay.workflow_id.0, "wf-2023-11-14T22:13:30Z");
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_trigger_uses_its_requested_second_and_an_automatic_duplicate_is_refused() {
+    let f = Fixture::new(10, OverlapPolicy::Skip);
+    let due = f.clock.now() + Duration::seconds(10);
+    f.signal(SchedulePatch {
+        trigger_immediately: Some(TriggerImmediately {
+            scheduled_time: Some(due + Duration::milliseconds(999)),
+            overlap_policy: None,
+        }),
+        ..Default::default()
+    })
+    .finish()
+    .await;
+    let first = f.read();
+    assert_eq!(
+        first.info.running_workflows[0].workflow_id.0,
+        "wf-2023-11-14T22:13:30Z"
+    );
+    terminate_workflows(
+        &f.runtime,
+        &first.info.running_workflows,
+        RequestContext::unattributed(f.clock.now()),
+    )
+    .await;
+    f.tick(10).await;
+    first.info.search.executor.settle().await;
+    let entry = f.read();
+    assert_eq!(entry.info.action_count, 1);
+    assert_eq!(entry.info.recent_actions.len(), 1);
+    assert_eq!(
+        entry.info.recent_actions[0].schedule_time,
+        due + Duration::milliseconds(999)
+    );
+    assert_eq!(entry.state.remaining_actions, 19);
+    assert!(entry.info.running_workflows.is_empty());
+    f.signal(SchedulePatch {
+        trigger_immediately: Some(TriggerImmediately {
+            scheduled_time: Some(time::macros::datetime!(0001-01-01 0:00 UTC)),
+            overlap_policy: None,
+        }),
+        ..Default::default()
+    })
+    .finish()
+    .await;
+    let replay = f.read();
+    assert_eq!(replay.info.action_count, 2);
+    assert_eq!(replay.info.recent_actions[1].schedule_time, due);
+    assert_eq!(
+        replay.info.running_workflows[0].workflow_id,
+        first.info.running_workflows[0].workflow_id
+    );
+    assert_ne!(
+        replay.info.running_workflows[0].run_id,
+        first.info.running_workflows[0].run_id
+    );
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_wake_skips_refresh_and_the_next_start_sees_a_finished_run() {
+    let f = Fixture::new(10, OverlapPolicy::Skip);
+    f.tick(10).await;
+    let executor = f.read().info.search.executor;
+    executor.settle().await;
+    let running = f.read().info.running_workflows;
+    let before = search::probe::RUN_READS.get();
+    f.tick(1).await;
+    executor.settle().await;
+    f.signal(SchedulePatch::default()).finish().await;
+    assert_eq!(search::probe::RUN_READS.get(), before);
+    terminate_workflows(
+        &f.runtime,
+        &running,
+        RequestContext::unattributed(f.clock.now()),
+    )
+    .await;
+    f.tick(9).await;
+    executor.settle().await;
+    let info = f.read().info;
+    assert_eq!(search::probe::RUN_READS.get(), before + 1);
+    assert_eq!(info.action_count, 2);
+    assert_eq!(info.overlap_skipped, 0);
+    assert_ne!(info.running_workflows, running);
     f.stop().await;
 }

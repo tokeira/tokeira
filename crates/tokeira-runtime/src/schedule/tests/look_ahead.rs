@@ -84,7 +84,7 @@ fn windows_and_the_look_ahead_answer_as_one_search() {
             limits,
         );
 
-        let mut times: Vec<OffsetDateTime> = Vec::new();
+        let mut times: Vec<Occurrence> = Vec::new();
         let mut warnings: Vec<Option<OffsetDateTime>> = Vec::new();
         let mut from = START;
         let mut carried = 0;
@@ -144,7 +144,9 @@ async fn a_look_ahead_to_2100_holds_up_no_due_action() {
     due.info = ScheduleInfo::new(day(8) - Duration::minutes(1));
     let due_id = due.schedule_id.clone();
     store.create(due).expect("create due");
-    let mut runtime = Arc::new(make_runtime(Arc::new(InMemoryStore::default())));
+    let mut runtime = Arc::new(clocked_runtime(Arc::new(FixedClock(
+        day(8) + Duration::minutes(1),
+    ))));
 
     let steps = probe::STEPS.get();
     tick_and_settle(&store, &runtime, first - Duration::seconds(1), first).await;
@@ -212,7 +214,13 @@ async fn a_delayed_paused_tick_keeps_the_jittered_time_after_its_window() {
     let times = store.due_times(&pause(false), delayed, due);
     gate.open();
     store.background_searches_settled().await;
-    assert_eq!(wakeup, Wakeup::At(due));
+    assert_eq!(
+        wakeup,
+        Wakeup::At(Occurrence {
+            nominal: delayed,
+            scheduled: due
+        })
+    );
     assert_eq!(times, [due]);
 }
 
@@ -229,7 +237,10 @@ fn paused_window_keeps_only_the_preview_but_walks_as_far_as_an_active_window() {
             let action = |second| apply_jitter(at(second), jitter, &seed);
             let last = at(held as i64) + Duration::milliseconds(999);
             entry.info.search.preview_prefix = (1..=held as i64).map(action).collect();
-            entry.info.search.wakeup = Wakeup::At(action(held as i64 + 1));
+            entry.info.search.wakeup = Wakeup::At(Occurrence {
+                nominal: at(held as i64 + 1),
+                scheduled: action(held as i64 + 1),
+            });
             let now = if jitter.is_some() { at(60) } else { at(43) };
             let (_, full) = entry.window(last, now, Wake::Timer);
             assert!(full.times.len() > SCHEDULE_DESCRIBE_ACTION_COUNT);
@@ -289,10 +300,15 @@ async fn each_jittered_start_fires_once_on_the_first_tick_that_reaches_it() {
         // Go's UTC MarshalBinary and farm.Fingerprint32 for this seed
         // (service/worker/scheduler/spec.go:388-406 and
         // service/worker/scheduler/workflow.go:1579-1584 @ v1.32.0).
-        let expected: Vec<_> = [19_389, 42_530, 71_546, 109_300]
+        let expected: Vec<_> = [(10, 19_389), (40, 42_530), (70, 71_546), (100, 109_300)]
             .into_iter()
-            .filter(|&ms| !stay_paused || ms != 42_530)
-            .map(|ms| start + Duration::milliseconds(ms))
+            .filter(|&(_, ms)| !stay_paused || ms != 42_530)
+            .map(|(raw, ms)| {
+                (
+                    start + Duration::seconds(raw),
+                    start + Duration::milliseconds(ms),
+                )
+            })
             .collect();
         for second in 0..120 {
             let last = clock.now();
@@ -321,14 +337,34 @@ async fn each_jittered_start_fires_once_on_the_first_tick_that_reaches_it() {
             let now = clock.now();
             tick_and_settle(&store, &runtime, last, now).await;
             let info = store.describe(namespace, &id).unwrap().info;
-            let count = expected.partition_point(|time| *time <= now);
+            let count = expected.partition_point(|(_, time)| *time <= now);
             assert_eq!(
                 info.action_count, count as i64,
                 "{now}, exclusions={exclusions}"
             );
             if let Some(action) = info.recent_actions.last() {
-                assert_eq!(action.schedule_time, expected[count - 1]);
+                let (nominal, scheduled) = expected[count - 1];
+                assert_eq!(action.schedule_time, scheduled);
                 if action.schedule_time > last {
+                    let workflow = action.start_workflow_result.as_ref().unwrap();
+                    assert_eq!(
+                        workflow.workflow_id.0,
+                        format!(
+                            "wf-{}",
+                            nominal
+                                .format(&time::format_description::well_known::Rfc3339)
+                                .unwrap()
+                        )
+                    );
+                    let LoadedRun::Existing(run) =
+                        runtime.repo().load_run(workflow.run_key).await.unwrap()
+                    else {
+                        panic!("scheduled run")
+                    };
+                    assert_eq!(
+                        run.search_attributes.0["TemporalScheduledStartTime"],
+                        SearchAttrValue::Datetime(nominal)
+                    );
                     assert_eq!(action.actual_time, now);
                 }
             }
@@ -752,7 +788,13 @@ fn a_patch_between_the_snapshot_and_publish_keeps_the_pending_start() {
             .due_times(&snapshot, nominal - Duration::SECOND, nominal)
             .is_empty()
     );
-    assert_eq!(read().info.search.wakeup, Wakeup::At(due));
+    assert_eq!(
+        read().info.search.wakeup,
+        Wakeup::At(Occurrence {
+            nominal,
+            scheduled: due
+        })
+    );
     store
         .update(namespace, &id, &[], |e| e.state.paused = false)
         .unwrap();
@@ -814,7 +856,7 @@ async fn a_paused_tick_passing_a_cached_start_keeps_the_next_jittered_start() {
     let due = delayed + Duration::milliseconds(84);
     assert!(store.due_times(&read(), START, first).is_empty());
     store.background_searches_settled().await;
-    assert!(matches!(read().info.search.wakeup, Wakeup::At(time) if time < delayed));
+    assert!(matches!(read().info.search.wakeup, Wakeup::At(time) if time.scheduled < delayed));
     store
         .update(namespace, &id, &[], |e| e.state.paused = true)
         .unwrap();
@@ -851,7 +893,7 @@ async fn a_due_time_fires_on_its_tick_before_the_look_ahead_answers() {
     ));
     assert!(store.due_times(&read(), at(60), at(61)).is_empty());
     store.background_searches_settled().await;
-    assert_eq!(read().info.search.wakeup, Wakeup::At(at(120)));
+    assert_eq!(read().info.search.wakeup, Wakeup::At(unjittered(at(120))));
 }
 
 // The look-ahead may answer between the tick's read and its write. Its
@@ -872,14 +914,14 @@ async fn a_tick_fires_the_time_a_look_ahead_answered_meanwhile() {
     assert!(matches!(before.info.search.wakeup, Wakeup::Ahead { .. }));
     gate.open();
     store.background_searches_settled().await;
-    assert_eq!(read().info.search.wakeup, Wakeup::At(at(60)));
+    assert_eq!(read().info.search.wakeup, Wakeup::At(unjittered(at(60))));
 
     assert_eq!(store.due_times(&before, at(1), at(60)), [at(60)]);
     store.background_searches_settled().await;
-    assert_eq!(read().info.search.wakeup, Wakeup::At(at(120)));
+    assert_eq!(read().info.search.wakeup, Wakeup::At(unjittered(at(120))));
     assert!(store.due_times(&read(), at(60), at(61)).is_empty());
     store.background_searches_settled().await;
-    assert_eq!(read().info.search.wakeup, Wakeup::At(at(120)));
+    assert_eq!(read().info.search.wakeup, Wakeup::At(unjittered(at(120))));
 }
 
 // The hard stop falls where one search puts it when the run of excluded
@@ -1114,9 +1156,7 @@ async fn a_patch_counts_a_miss_once_without_advancing_the_preview() {
 #[tokio::test(start_paused = true)]
 async fn only_the_next_timer_wake_recounts_a_miss_and_admission_clears_it() {
     let clock = Arc::new(TestClock::new());
-    let mut runtime = Arc::new(make_runtime(Arc::new(
-        InMemoryStore::default().with_clock(clock.clone()),
-    )));
+    let mut runtime = Arc::new(clocked_runtime(clock.clone()));
     let store = Arc::new(ScheduleStore::new());
     let mut entry = jittered_entry(clock.now());
     entry.policies.catchup_window = Duration::seconds(10);
@@ -1141,9 +1181,7 @@ async fn only_the_next_timer_wake_recounts_a_miss_and_admission_clears_it() {
 async fn a_delayed_tick_dispatches_each_start_admitted_beside_a_patch_miss_once() {
     let clock = Arc::new(TestClock::new());
     let start = clock.now();
-    let mut runtime = Arc::new(make_runtime(Arc::new(
-        InMemoryStore::default().with_clock(clock.clone()),
-    )));
+    let mut runtime = Arc::new(clocked_runtime(clock.clone()));
     let store = Arc::new(ScheduleStore::new());
     let mut entry = sample_entry("delayed");
     entry.info = ScheduleInfo::new(start);
@@ -1359,4 +1397,42 @@ async fn stopped_previews_keep_misses_without_searching_again() {
         assert_eq!(resumed.future_action_times(10).is_empty(), paused);
         assert_eq!(probe::NEXT_TIME_SEARCHES.get(), searches);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_look_ahead_completed_during_a_backfill_permit_wait_survives_publication() {
+    let gate = Arc::new(SearchGate::closed());
+    let store = Arc::new(ScheduleStore::with_search_gate_and_bound(gate.clone(), 1));
+    let now = START + Duration::SECOND;
+    let mut runtime = Arc::new(clocked_runtime(Arc::new(FixedClock(now))));
+    let entry = excluding("waiting", 60, (2, 2));
+    let (namespace, id) = keys(&entry);
+    store.create(entry).unwrap();
+    let read = || store.describe(namespace, &id).unwrap();
+    assert!(store.due_times(&read(), START, now).is_empty());
+    let signal = store
+        .submit_change(
+            &runtime,
+            namespace,
+            &id,
+            ScheduleChange::Patch(SchedulePatch {
+                backfill_request: vec![BackfillRequest {
+                    start_time: now,
+                    end_time: now + Duration::SECOND,
+                    overlap_policy: None,
+                }],
+                ..Default::default()
+            }),
+            now,
+        )
+        .unwrap();
+    store.wait_for_executor_search().await;
+    gate.open();
+    store.background_searches_settled().await;
+    signal.finish().await;
+    assert_eq!(
+        read().info.search.wakeup,
+        Wakeup::At(unjittered(START + Duration::minutes(1)))
+    );
+    shutdown(Arc::get_mut(&mut runtime).unwrap()).await;
 }

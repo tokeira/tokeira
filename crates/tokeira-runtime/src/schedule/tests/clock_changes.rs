@@ -332,7 +332,10 @@ async fn exclusions_match_the_displayed_time_before_jitter() {
     let expected = apply_jitter(first, Some(second - first), &jittered.jitter_seed());
     assert_eq!(
         search::pending_at_update(&jittered, expected),
-        Some((first, expected))
+        Some(Occurrence {
+            nominal: first,
+            scheduled: expected
+        })
     );
     check(jittered, &[expected]).await;
 }
@@ -430,7 +433,7 @@ impl Case {
         self.entry(exclude)
             .window(self.start(), self.end(), Wake::Timer)
             .1
-            .times
+            .scheduled_times()
     }
 
     fn tick_runs(&self, exclude: bool, cuts: &[OffsetDateTime]) -> Vec<OffsetDateTime> {

@@ -685,9 +685,14 @@ like `1.32.0`.
    `tests/schedule_test.go:4449-4507, 5070-5122`).
 2. WHEN a Manual_Action starts a workflow, THE `remaining_actions` counter SHALL NOT
    be decremented.
-3. WHEN a tracked workflow completes, THE schedule SHALL update `recent_actions`
-   and clear `running_workflows` whether or not the schedule is paused
-   (`workflow.go:900-921`; `tests/schedule_test.go:4510-4512`).
+3. WHEN a watcher or refresh observes a completed workflow, THE schedule SHALL
+   update its recent action and remove it from the running set even while paused.
+   WHEN a start enters the buffer or a refresh signal arrives, THE scheduler SHALL
+   refresh tracked workflows before deciding overlap. WHILE a start waits, THE
+   scheduler SHALL watch the first tracked workflow for completion. An idle tick
+   or an empty patch alone SHALL NOT refresh the running set. For example, Skip
+   starts the next action if the prior workflow has finished
+   (`service/worker/scheduler/workflow.go:879-921,1031-1037,1354-1399,1447-1458 @ v1.32.0`).
 4. WHEN a backfill range is given, THE first matching time SHALL be inclusive of the
    range start (`workflow.go:481-484`).
 5. WHEN buffered Manual_Actions are released, THE same bypass rules SHALL apply. A
@@ -931,6 +936,13 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    `CustomKeywordField = 'x'` is accepted once the namespace registers
    `CustomKeywordField`. A deployment without a search-attribute registry refuses no
    name as unknown.
+6. WHEN list or count compares a custom `KeywordList`, THE filter SHALL match
+   `=` on exact membership and `IN` on any common element. THE filter SHALL
+   negate those results for `!=` and `NOT IN`. A present empty list matches both
+   negative tests. A missing value makes all four tests unknown. For example,
+   `Tags NOT IN ('red', 'blue')` includes an empty list and excludes both a
+   missing field and a list containing `blue`
+   (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-81,212-246 @ v1.32.0`).
 
 ### Requirement 15: Schedule describe fidelity
 
@@ -1656,6 +1668,24 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    ten-second window. At 51 the time can still enter the overlap buffer
    and run when the preceding workflow closes
    (`service/worker/scheduler/workflow.go:727-740,1396-1419,1485-1496 @ v1.32.0`).
+   WHEN starting a workflow, THE scheduler SHALL append a dash and the
+   nominal UTC second in RFC 3339 form to the action's workflow ID for
+   either value of `keep_original_workflow_id`. THE scheduler SHALL set
+   `TemporalScheduledStartTime` to that same second. Automatic starts
+   and backfills use the match before jitter. For example, a nominal
+   second ten delayed to second nineteen still gives
+   `sync-1970-01-01T00:00:10Z`
+   (`service/worker/scheduler/workflow.go:205,739,857-863,1475-1480,1527,1586-1597 @ v1.32.0`).
+   WHEN a trigger specifies a time, THE scheduler SHALL use that time
+   without jitter. An omitted patch time uses receipt time. An omitted
+   initial trigger time or Go zero time uses the wake time
+   (`service/frontend/workflow_handler.go:3669,4806-4808` and
+   `service/worker/scheduler/workflow.go:285-286,468-477 @ v1.32.0`).
+   WHEN each selected start obtains its permit, THE scheduler SHALL
+   stamp that start request with the current clock. For example, two
+   actions selected at second twenty can begin at seconds twenty-two
+   and twenty-five
+   (`service/worker/scheduler/workflow.go:1413-1419,1535-1556 @ v1.32.0`).
    WHEN a workflow start succeeds, THE scheduler SHALL record the time
    it receives that success in `actual_time` and keep the admitted time
    in `schedule_time`. For example, a trigger at second 20.5 that starts
@@ -1679,10 +1709,12 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    (`service/worker/scheduler/buffer.go:47-112` and
    `service/worker/scheduler/workflow.go:1344-1352,1390-1468 @ v1.32.0`).
    WHEN an automatic selection starts, THE scheduler SHALL request
-   duplicate rejection. A manual selection SHALL allow reuse of a
-   closed workflow ID. An explicit AllowAll override SHALL omit
+   duplicate rejection. A trigger or backfill SHALL allow reuse of a
+   closed workflow ID. No start may reuse a running ID. IF a start is
+   refused, THEN THE scheduler SHALL leave the action count and recent
+   actions unchanged by the attempt. An explicit AllowAll override SHALL omit
    the previous completion result and continued failure
-   (`service/worker/scheduler/workflow.go:1499-1511,1524-1530 @ v1.32.0`).
+   (`service/worker/scheduler/workflow.go:1413-1433,1462-1469,1499-1511,1524-1530 @ v1.32.0`).
    WHILE the executor waits for a permit or runs the selected starts,
    THE schedule SHALL retain new changes for the next wake. THE driver
    and change RPCs SHALL proceed without waiting for the executor.
@@ -1695,6 +1727,14 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    IF an executor is busy, THE driver SHALL visit other schedules and
    retry once at the same tick time. THE next available wake SHALL
    resume at the schedule's cursor and apply its own catchup cutoff.
+   IF a wake admits new starts and the next timer falls due during
+   that wake, THEN THE executor SHALL process the elapsed time immediately.
+   A pass admitting nothing SHALL NOT repeat on its own. For example,
+   a wake ending at second fifteen admits second five at the ten-second
+   catchup boundary
+   (`service/worker/scheduler/workflow.go:214,383-388,727-739,798-844 @ v1.32.0`).
+   WHEN a look-ahead finishes during a permit wait, THE executor SHALL
+   retain that answer if it still covers the same search.
    WHEN the engine stops, THE scheduler SHALL cancel and join its
    executors. Schedules and unapplied changes live only in memory.
    WHEN a schedule is created, THE scheduler SHALL set the last processed

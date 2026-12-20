@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule previews keep the next firing time found while a backfill waits for a search permit.
+time: 2026-12-20T16:06:39+00:00
+custom:
+    Slice: bbb8fbe8-edb2-44bf-ad38-81bc9509c82b

@@ -13,10 +13,11 @@ use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    BackfillRequest, BufferedAction, Limits, OverlapPolicy, ScheduleEntry, ScheduleError,
-    ScheduleId, ScheduleInfo, ScheduleKey, SchedulePatch, ScheduleStore, Wake, Wakeup,
-    cancel_workflows, encode_token, increment_token, refresh_schedule, schedule_request_context,
-    search, start_claimed, terminate_workflows, token_number,
+    BackfillRequest, BufferedAction, Limits, Occurrence, OverlapPolicy, ScheduleEntry,
+    ScheduleError, ScheduleId, ScheduleInfo, ScheduleKey, SchedulePatch, ScheduleStore,
+    TriggerImmediately, Wake, Wakeup, cancel_workflows, encode_token, increment_token,
+    refresh_schedule, schedule_request_context, search, start_claimed, terminate_workflows,
+    token_number,
 };
 use crate::TokeiraRuntime;
 
@@ -42,7 +43,7 @@ pub enum ScheduleChange {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Pending {
-    triggers: Vec<BufferedAction>,
+    triggers: Vec<TriggerImmediately>,
     backfills: Vec<BackfillRequest>,
     dropped: i64,
     pause: Option<(bool, String)>,
@@ -60,11 +61,7 @@ impl Pending {
                 // (service/worker/scheduler/workflow.go:465-518,784-787,841-844 @ v1.32.0).
                 if let Some(trigger) = patch.trigger_immediately {
                     if self.triggers.len() < BUFFER_LIMIT {
-                        self.triggers.push(BufferedAction {
-                            nominal_time: trigger.scheduled_time.unwrap_or(now),
-                            overlap_policy_override: trigger.overlap_policy,
-                            manual: true,
-                        });
+                        self.triggers.push(trigger);
                     } else {
                         self.dropped += 1;
                     }
@@ -182,15 +179,16 @@ impl ScheduleEntry {
         }
     }
 
-    pub(super) fn admit(&mut self, due: Vec<OffsetDateTime>) {
+    pub(super) fn admit(&mut self, due: Vec<Occurrence>) {
         // The cursor already covers the whole range. Even a long outage
         // costs only the remaining buffer capacity under the entry guard.
         let due = due.into_iter();
         let room = BUFFER_LIMIT.saturating_sub(self.info.buffered_actions.len());
         self.info.buffer_dropped += due.len().saturating_sub(room) as i64;
-        for nominal_time in due.take(room) {
+        for time in due.take(room) {
             self.buffer(BufferedAction {
-                nominal_time,
+                nominal_time: time.nominal,
+                schedule_time: time.scheduled,
                 overlap_policy_override: None,
                 manual: false,
             });
@@ -202,13 +200,13 @@ impl ScheduleEntry {
         replacement: &Self,
         attributes: bool,
         now: OffsetDateTime,
-        pending: Option<(OffsetDateTime, OffsetDateTime)>,
+        pending: Option<Occurrence>,
     ) {
         self.info.search.recompile();
-        if let Some((nominal, time)) = pending
-            && nominal > self.info.last_processed.max(self.info.create_time)
+        if let Some(time) = pending
+            && time.nominal > self.info.last_processed.max(self.info.create_time)
         {
-            self.info.search.update_nominal = Some(nominal);
+            self.info.search.update_nominal = Some(time.nominal);
             self.info.search.wakeup = Wakeup::At(time);
         }
         self.spec.clone_from(&replacement.spec);
@@ -228,7 +226,19 @@ impl ScheduleEntry {
             return;
         };
         for trigger in &changes.triggers {
-            self.buffer(trigger.clone());
+            // A missing initial timestamp and an explicit Go zero time
+            // both use the wake clock. A trigger never applies jitter
+            // (service/worker/scheduler/workflow.go:285-286,468-477 @ v1.32.0).
+            let time = trigger
+                .scheduled_time
+                .filter(|time| *time != time::macros::datetime!(0001-01-01 0:00 UTC))
+                .unwrap_or(now);
+            self.buffer(BufferedAction {
+                nominal_time: time,
+                schedule_time: time,
+                overlap_policy_override: trigger.overlap_policy,
+                manual: true,
+            });
         }
         let room = BUFFER_LIMIT - self.info.backfills.len();
         self.info.buffer_dropped +=
@@ -262,6 +272,53 @@ impl ScheduleEntry {
         }
     }
 
+    // Only timer and signal wakes own an elapsed interval. A delayed
+    // timer can drain previously admitted starts even if another wake
+    // already searched through its cutoff
+    // (service/worker/scheduler/workflow.go:305-335,836-844 @ v1.32.0).
+    fn elapsed(&mut self, work: Work, now: OffsetDateTime) -> Vec<Occurrence> {
+        let (last, wake) = match work {
+            Work::Tick(last) => (last, Wake::Timer),
+            Work::Signal => (self.info.create_time, Wake::Signal),
+            Work::Refresh | Work::Admitted { .. } => {
+                if self.info.refresh_requested {
+                    self.advance_processed(now, &mut Vec::new(), Wake::Timer);
+                }
+                return Vec::new();
+            }
+        };
+        let mut due = self.info.take_due(now);
+        if wake == Wake::Timer && self.info.search.last_tick.is_some_and(|last| last >= now) {
+            if self.info.refresh_requested {
+                self.advance_processed(now, &mut Vec::new(), wake);
+            }
+            return due;
+        }
+        let (wakeup, mut matches) = self.window(last, now, wake);
+        self.info.search.wakeup = wakeup;
+        self.advance_processed(now, &mut matches.times, wake);
+        self.info.search.last_tick = Some(now);
+        matches.record(self);
+        due.extend(matches.times);
+        due
+    }
+
+    fn timer_may_be_due(&self, cutoff: OffsetDateTime, finished: OffsetDateTime) -> bool {
+        let through = self.info.search.last_tick.unwrap_or(cutoff).max(cutoff);
+        if self.skips_actions() || finished <= through {
+            return false;
+        }
+        match self.info.search.wakeup {
+            Wakeup::At(time) => time.scheduled <= finished,
+            // The elapsed walk visits whole nominal seconds. Only a
+            // cached jittered start can fall between two of them.
+            Wakeup::Unsearched | Wakeup::Ahead { .. } => {
+                finished.unix_timestamp() > through.unix_timestamp()
+            }
+            Wakeup::Exhausted | Wakeup::LimitExceeded => false,
+        }
+    }
+
     pub(super) fn allow_all_backfill(&self) -> bool {
         self.info.backfills.front().is_some_and(|request| {
             request
@@ -291,9 +348,10 @@ impl ScheduleEntry {
             matches.record(self);
             left -= matches.times.len();
             for time in matches.times {
-                request.start_time = time.saturating_add(Duration::NANOSECOND);
+                request.start_time = time.scheduled.saturating_add(Duration::NANOSECOND);
                 self.buffer(BufferedAction {
-                    nominal_time: time,
+                    nominal_time: time.nominal,
+                    schedule_time: time.scheduled,
                     overlap_policy_override: request.overlap_policy,
                     manual: true,
                 });
@@ -391,7 +449,7 @@ impl Decision {
                 {
                     return;
                 }
-                if !start_claimed(store, runtime, definition, &action, now, tracked).await {
+                if !start_claimed(store, runtime, definition, &action, tracked).await {
                     self.retry = true;
                 }
             }
@@ -417,7 +475,7 @@ pub(super) enum Work {
     Tick(OffsetDateTime),
     Signal,
     Refresh,
-    Admitted,
+    Admitted { newly_buffered: bool },
 }
 
 impl ScheduleStore {
@@ -510,7 +568,7 @@ impl ScheduleStore {
         mut now: OffsetDateTime,
     ) {
         loop {
-            let snapshot = {
+            let mut entry = {
                 let Some(mut current) = self.schedules.get_mut(key) else {
                     break;
                 };
@@ -524,62 +582,30 @@ impl ScheduleStore {
                     now = now.max(runtime.clock().now());
                     current.info.applying = current.info.pending.take().map(Arc::from);
                 }
-                current.clone()
-            };
-            refresh_schedule(self, runtime, &snapshot).await;
-            let mut entry = {
-                let Some(mut current) = self.schedules.get_mut(key) else {
-                    break;
-                };
-                if !current.same_schedule(&snapshot) {
-                    break;
-                }
                 let entry = current.clone();
-                if !matches!(work, Work::Tick(_)) {
-                    current.info.refresh_requested = false;
-                }
+                current.info.refresh_requested = false;
                 entry
             };
-            // A frozen set of signals stays on the entry across permit
-            // waits. Preparation uses a private copy, so readers still see
-            // the published token and new signals go to the next wake.
+            let copied_wakeup = entry.info.search.wakeup;
+            let before = entry.info.buffered_actions.len();
             let refresh = entry.info.refresh_requested;
-            let due = match work {
-                Work::Tick(last) => self.due_times(&entry, last, now),
-                Work::Signal => {
-                    let (wakeup, mut matches) =
-                        entry.window(entry.info.create_time, now, Wake::Signal);
-                    entry.info.search.wakeup = wakeup;
-                    entry.advance_processed(now, &mut matches.times, Wake::Signal);
-                    entry.info.search.last_tick = Some(now);
-                    matches.record(&entry);
-                    let mut due = entry.info.take_due(now);
-                    due.extend(matches.times);
-                    due
-                }
-                Work::Refresh | Work::Admitted => {
-                    if entry.info.refresh_requested {
-                        entry.advance_processed(now, &mut Vec::new(), Wake::Timer);
-                    }
-                    Vec::new()
-                }
-            };
-            if matches!(work, Work::Tick(_)) {
-                let Ok(current) = self.describe(key.0, &key.1) else {
-                    break;
-                };
-                if !current.same_schedule(&entry) {
-                    break;
-                }
-                entry = current;
+            // A waiting action arms the completion watcher. Its result
+            // wakes the scheduler even when no timer fired. An explicit
+            // reconciliation also checks incumbents without a waiter
+            // (service/worker/scheduler/workflow.go:836-844,879-884,1447-1458 @ v1.32.0).
+            let reconcile = matches!(work, Work::Refresh);
+            if before > 0 || reconcile {
+                let finished = refresh_schedule(runtime, &mut entry, !reconcile).await;
+                entry.info.refresh_requested |= before > 0 && finished;
             }
+            let woke = entry.info.refresh_requested;
+            let due = entry.elapsed(work, now);
             entry.info.pending = None;
-            let backfill = matches!(work, Work::Signal | Work::Admitted)
-                || refresh
+            let backfill = matches!(work, Work::Signal | Work::Admitted { .. })
+                || woke
                 || !due.is_empty()
                 || matches!(work, Work::Tick(_)) && entry.allow_all_backfill()
-                || !entry.info.buffered_actions.is_empty()
-                    && entry.info.running_workflows.is_empty();
+                || before > 0 && entry.info.running_workflows.is_empty();
             entry.admit(due);
             let search = (backfill && !entry.info.backfills.is_empty())
                 || entry.info.applying.as_ref().is_some_and(|changes| {
@@ -592,7 +618,7 @@ impl ScheduleStore {
                         })
                 });
             if search {
-                #[cfg(feature = "test-support")]
+                #[cfg(any(test, feature = "test-support"))]
                 self.search_started.notify_one();
                 let permit = self.search_permit().await;
                 entry = tokio::task::spawn_blocking(move || {
@@ -605,6 +631,20 @@ impl ScheduleStore {
                 .expect("schedule search completed");
             } else {
                 entry.apply_changes(now);
+            }
+            // Only a successful buffer insertion or a refresh signal sets
+            // NeedRefresh. In particular an empty patch alone needs no
+            // repository read. Check after any permit wait and before Skip
+            // can discard a start behind an already finished workflow
+            // (service/worker/scheduler/workflow.go:1031-1037,1354-1387 @ v1.32.0).
+            let admitted = matches!(
+                work,
+                Work::Admitted {
+                    newly_buffered: true
+                }
+            ) || entry.info.buffered_actions.len() > before;
+            if admitted || (refresh && !reconcile) {
+                refresh_schedule(runtime, &mut entry, false).await;
             }
             let decision = entry.decide();
             let mut published = entry.clone();
@@ -620,7 +660,37 @@ impl ScheduleStore {
                 // patch nor a concurrent describe refresh may be erased.
                 published.info.pending = current.info.pending.take();
                 published.info.refresh_requested |= current.info.refresh_requested;
+                // A look-ahead may have completed while we waited. Its
+                // answer still belongs to this walk only if neither a
+                // replacement nor another match began a new search.
+                if let (Wakeup::Ahead { from, .. }, Wakeup::Ahead { from: run, .. }) =
+                    (copied_wakeup, published.info.search.wakeup)
+                    && from == run
+                    && current.info.search.same_compilation(&published.info.search)
+                    && current.info.search.wakeup != copied_wakeup
+                {
+                    published.info.search.wakeup = current.info.search.wakeup;
+                }
+                if current.info.search.same_compilation(&published.info.search) {
+                    // A busy driver's retry may be the only record of
+                    // where the first tick should resume after a refresh.
+                    published.info.search.last_tick = published
+                        .info
+                        .search
+                        .last_tick
+                        .or(current.info.search.last_tick);
+                }
+                entry.info.search.wakeup = published.info.search.wakeup;
                 *current = published;
+            }
+            if matches!(work, Work::Tick(_))
+                && let Wakeup::Ahead {
+                    from,
+                    through,
+                    excluded,
+                } = entry.info.search.wakeup
+            {
+                self.spawn_look_ahead(&entry, from, through, excluded);
             }
             decision.execute(self, runtime, &entry, now).await;
             // Finish and admission share the map guard. A receipt either
@@ -631,11 +701,20 @@ impl ScheduleStore {
             if !current.same_schedule(&entry) {
                 break;
             }
-            if current.info.pending.is_none() {
+            let finished = runtime.clock().now();
+            if current.info.pending.is_some() {
+                work = Work::Signal;
+            } else if admitted && current.timer_may_be_due(now, finished) {
+                // The next pass owns only the newly elapsed interval. A
+                // miss, an empty interval or an unchanged waiting buffer
+                // cannot create a chain of empty passes
+                // (service/worker/scheduler/workflow.go:214,383-388,811-844 @ v1.32.0).
+                work = Work::Tick(now);
+                now = finished;
+            } else {
                 executor.idle();
                 return;
             }
-            work = Work::Signal;
         }
         executor.idle();
     }

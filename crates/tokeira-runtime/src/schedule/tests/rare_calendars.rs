@@ -563,6 +563,6 @@ proptest! {
             usize::MAX,
             Limits::current(),
         );
-        prop_assert_eq!(found.times, expected);
+        prop_assert_eq!(found.scheduled_times(), expected);
     }
 }

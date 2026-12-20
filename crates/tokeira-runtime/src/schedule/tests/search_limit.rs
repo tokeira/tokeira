@@ -83,8 +83,8 @@ fn the_limit_minus_one_allows_a_match_and_the_limit_discards_it() {
         )
     };
     let resolved = check(4);
-    assert_eq!(resolved.times, [START + Duration::seconds(3)]);
-    assert_eq!(resolved.warnings, [Some(resolved.times[0])]);
+    assert_eq!(resolved.times, [unjittered(START + Duration::seconds(3))]);
+    assert_eq!(resolved.warnings, [Some(resolved.times[0].scheduled)]);
     let stopped = check(3);
     assert!(stopped.times.is_empty());
     assert!(stopped.warnings.is_empty());
@@ -121,8 +121,8 @@ fn interval_and_calendar_ties_count_once_before_jitter() {
         1,
         Limits { warn: 2, max: 3 },
     );
-    assert_eq!(matches.warnings, [Some(matches.times[0])]);
-    assert_eq!(matches.times[0].unix_timestamp(), 2);
+    assert_eq!(matches.warnings, [Some(matches.times[0].scheduled)]);
+    assert_eq!(matches.times[0].scheduled.unix_timestamp(), 2);
 }
 
 #[test]
@@ -236,13 +236,13 @@ async fn each_resolved_time_warns_once_across_ticks_and_backfill() {
         assert_eq!(due.last(), Some(&(day(3) - Duration::seconds(1))));
         assert!(store.due_times(&initial, START, day(2)).is_empty());
         store.background_searches_settled().await;
-        assert_eq!(read().info.search.wakeup, Wakeup::At(day(4)));
+        assert_eq!(read().info.search.wakeup, Wakeup::At(unjittered(day(4))));
 
         store
             .update(namespace, &id, &[], |current| current.state.paused = true)
             .unwrap();
         let paused = read();
-        assert_eq!(paused.info.search.wakeup, Wakeup::At(day(4)));
+        assert_eq!(paused.info.search.wakeup, Wakeup::At(unjittered(day(4))));
         assert!(
             store
                 .due_times(&paused, day(3), day(3) + Duration::hours(1))
@@ -277,7 +277,7 @@ async fn changing_the_spec_clears_warnings_shared_by_overlapping_backfills() {
         assert_eq!(schedule_backfill_times(&read(), day(1), day(2)), [day(2)]);
         assert!(store.due_times(&read(), START, day(1)).is_empty());
         store.background_searches_settled().await;
-        assert_eq!(read().info.search.wakeup, Wakeup::At(day(2)));
+        assert_eq!(read().info.search.wakeup, Wakeup::At(unjittered(day(2))));
         store
             .update(namespace, &id, &[], |entry| {
                 entry.spec.end_time = Some(day(2));
@@ -305,7 +305,7 @@ async fn a_full_update_can_warn_again_for_the_same_wakeup() {
         let update = START + Duration::seconds(1);
         assert!(store.due_times(&read(), START, update).is_empty());
         store.background_searches_settled().await;
-        assert_eq!(read().info.search.wakeup, Wakeup::At(day(2)));
+        assert_eq!(read().info.search.wakeup, Wakeup::At(unjittered(day(2))));
         let changed = store
             .update(namespace, &id, &token, |current| {
                 current.policies.pause_on_failure = true;
@@ -314,7 +314,7 @@ async fn a_full_update_can_warn_again_for_the_same_wakeup() {
             .unwrap();
         assert!(store.due_times(&changed, update, day(1)).is_empty());
         store.background_searches_settled().await;
-        assert_eq!(read().info.search.wakeup, Wakeup::At(day(2)));
+        assert_eq!(read().info.search.wakeup, Wakeup::At(unjittered(day(2))));
 
         let later = store
             .update(namespace, &id, &changed.conflict_token, |current| {
@@ -460,7 +460,9 @@ async fn a_hard_stop_survives_ticks_until_update_and_obeys_idle_retention() {
     }];
     let (namespace, id) = keys(&entry);
     let token = store.create(entry).unwrap();
-    let mut runtime = Arc::new(make_runtime(Arc::new(InMemoryStore::default())));
+    let mut runtime = Arc::new(clocked_runtime(Arc::new(FixedClock(
+        day(5) + Duration::SECOND,
+    ))));
     // Only the ticks record on this thread: the runtime's own tasks run
     // while the test waits for the look-ahead.
     for now in [START, day(5)] {
@@ -624,7 +626,7 @@ proptest! {
             warnings.push(None);
         }
         prop_assert_eq!(result.exceeded, run == max);
-        prop_assert_eq!(result.warnings, warnings);
-        prop_assert_eq!(result.times, expected);
+        prop_assert_eq!(&result.warnings, &warnings);
+        prop_assert_eq!(result.scheduled_times(), expected);
     }
 }

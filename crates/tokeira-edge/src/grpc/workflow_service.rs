@@ -3012,9 +3012,17 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = self
             .admit_namespace_call(&headers, &request.namespace, Action::PatchSchedule)
             .await?;
-        schedule::validate_patch_schedule_request(&request, self.inner.clock().now())?;
-        let (namespace_id, schedule_id, patch) =
+        let now = self.inner.clock().now();
+        schedule::validate_patch_schedule_request(&request, now)?;
+        let (namespace_id, schedule_id, mut patch) =
             schedule::patch_schedule_request_to_edge(request, namespace_id)?;
+        // PatchSchedule stamps an omitted trigger at receipt. CreateSchedule
+        // forwards its initial patch unchanged, so an omitted timestamp
+        // there belongs to the first wake
+        // (service/frontend/workflow_handler.go:3669,4806-4808 @ v1.32.0).
+        if let Some(trigger) = &mut patch.trigger_immediately {
+            trigger.scheduled_time.get_or_insert(now);
+        }
         self.inner
             .apply_schedule_patch(namespace_id, &schedule_id, patch)
             .await?;

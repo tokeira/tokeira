@@ -1024,6 +1024,28 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       check the next wake and the selected order.
     - _Requirements: 27.7, 27.8_
 
+- [x] 22. Keep schedule identities, wake timing and keyword filters consistent
+  - [x] 22.1 Carry each match through dispatch with its nominal and scheduled times
+    - DONE. `prop_schedule_workflow_id_is_deterministic` covers the UTC suffix.
+      `each_jittered_start_fires_once_on_the_first_tick_that_reaches_it` checks
+      linkage. Trigger and backfill tests check reuse and refused starts.
+    - _Requirements: 12.1, 12.2, 27.7_
+  - [x] 22.2 Stamp each start after its permit and resume overdue schedules
+    - DONE. `each_selected_start_reads_the_clock_after_its_own_permit` and
+      `busy_ticks_keep_one_batch_and_trim_the_overdue_range_on_resumption`
+      check the request times and the inclusive catchup boundary.
+    - _Requirements: 27.7_
+  - [x] 22.3 Refresh tracked workflows on demand and retain completed searches
+    - DONE. `an_idle_wake_skips_refresh_and_the_next_start_sees_a_finished_run`
+      checks the reads before Skip. A held backfill permit test checks that
+      publication preserves a concurrent look-ahead.
+    - _Requirements: 12.3, 27.7_
+  - [x] 22.4 Filter custom keyword lists by membership
+    - DONE. `schedule_list_and_count_distinguish_empty_keywords_from_null`
+      checks the four operators. `keyword_list_membership_agrees_for_workflows_and_schedules`
+      checks the workflow answer and the schedule answer together.
+    - _Requirements: 14.2, 14.6_
+
 ## Task Dependency Graph
 
 ```json
@@ -1071,7 +1093,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "18.1": ["17.11"], "18.2": ["17.4"], "18.3": ["14.3"],
   "19.1": ["16.1"], "19.2": ["19.1", "16.4", "18.2"], "19.3": ["19.2"],
   "20.1": ["17.13", "18.1"], "20.2": ["20.1"],
-  "21.1": ["20.2"], "21.2": ["21.1"], "21.3": ["21.2"]
+  "21.1": ["20.2"], "21.2": ["21.1"], "21.3": ["21.2"],
+  "22.1": ["21.3"], "22.2": ["22.1"], "22.3": ["22.2"], "22.4": ["13.1"]
 }
 ```
 

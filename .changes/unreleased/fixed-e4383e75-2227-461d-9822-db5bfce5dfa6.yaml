@@ -1,0 +1,5 @@
+kind: fixed
+body: A schedule that finishes a slow start checks overdue actions immediately so an action at the catchup boundary can still run.
+time: 2026-12-20T16:06:39+00:00
+custom:
+    Slice: e4383e75-2227-461d-9822-db5bfce5dfa6

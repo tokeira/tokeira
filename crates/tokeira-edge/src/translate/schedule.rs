@@ -3929,6 +3929,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn schedule_keyword_lists_distinguish_a_present_array_from_a_deletion_marker() {
+        let namespace = tokeira_types::DEFAULT_NAMESPACE_ID;
+        let store = InMemoryVisibilityStore::default();
+        store
+            .register_attr(namespace, "Tags".into(), SearchAttrType::KeywordList)
+            .await
+            .unwrap();
+        let visibility = VisibilityQueryService::new(store);
+        for (data, present) in [("[ ]", true), ("[]", false), ("null", false)] {
+            let mut create = create_request("tags");
+            create.search_attributes = Some(attribute("Tags", data.as_bytes()));
+            let admitted = admit_create_schedule_request(&visibility, namespace, &mut create)
+                .await
+                .unwrap();
+            assert_eq!(
+                admitted.schedule.0.get("Tags"),
+                present.then_some(&tokeira_types::SearchAttrValue::KeywordList(Vec::new())),
+                "{data}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn action_and_schedule_attributes_use_the_namespace_types_in_frontend_order() {
         let namespace = tokeira_types::DEFAULT_NAMESPACE_ID;
         let store = InMemoryVisibilityStore::default();

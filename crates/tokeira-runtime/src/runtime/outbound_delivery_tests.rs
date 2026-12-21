@@ -54,26 +54,41 @@ proptest! {
     #[test]
     fn peer_and_local_hydration_agree_under_owner_and_reference_changes(
         child_only in any::<bool>(),
-        matching_parent in any::<bool>(),
+        parent in prop_oneof![Just(Parent::Missing), Just(Parent::Source), Just(Parent::OtherRun)],
         reason in prop_oneof![Just(String::new()), "cancel [a-z]{1,8} ✓"],
         bytes in proptest::collection::vec(any::<u8>(), 0..128),
         mutation in prop_oneof![3 => Just(0u8), 1 => 2u8..5],
     ) {
         tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap()
-            .block_on(deliver_both(child_only, matching_parent, reason, bytes, mutation))?;
+            .block_on(deliver_both(child_only, parent, reason, bytes, mutation))?;
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn matching_parent_can_signal_and_cancel_over_a_peer() {
-    deliver_both(true, true, "invoice paid ✓".into(), vec![7], 0)
+    deliver_both(true, Parent::Source, "invoice paid ✓".into(), vec![7], 0)
         .await
         .unwrap();
 }
 
+// A workflow ID alone cannot authorize either child-only command on the peer.
+#[tokio::test(start_paused = true)]
+async fn peer_refuses_signal_and_cancel_from_another_run_of_the_parent() {
+    deliver_both(true, Parent::OtherRun, "invoice paid ✓".into(), vec![7], 0)
+        .await
+        .unwrap();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Parent {
+    Missing,
+    Source,
+    OtherRun,
+}
+
 async fn deliver_both(
     child_only: bool,
-    matching_parent: bool,
+    parent: Parent,
     reason: String,
     bytes: Vec<u8>,
     mutation: u8,
@@ -96,11 +111,22 @@ async fn deliver_both(
     assert_ne!(source_home, destination_home);
     target.run_key = RunKey::derive(target.namespace_id, &target.workflow_id, target.run_id);
     target.request.request_id = tokeira_types::RequestId("target-start".into());
-    if matching_parent {
+    if parent != Parent::Missing {
+        let run = if parent == Parent::Source {
+            source.run_id
+        } else {
+            let other = tokeira_types::RunId::new();
+            assert_ne!(other, source.run_id);
+            other
+        };
         target.parent_namespace_id = Some(source.namespace_id);
         target.parent_workflow_id = Some(source.workflow_id.clone());
-        target.parent_run_id = Some(source.run_id);
-        target.parent_run_key = Some(source.run_key);
+        target.parent_run_id = Some(run);
+        target.parent_run_key = Some(RunKey::derive(
+            source.namespace_id,
+            &source.workflow_id,
+            run,
+        ));
         target.parent_initiated_event_id = 42;
     }
     let payload = Payloads(vec![Payload::new(bytes)]);
@@ -258,7 +284,7 @@ async fn deliver_both(
         .unwrap();
     let local = receiver(local_store.clone(), destination_home);
     let remote = receiver(remote_store.clone(), destination_home);
-    let accepted = mutation == 0 && (!child_only || matching_parent);
+    let accepted = mutation == 0 && (!child_only || parent == Parent::Source);
     // Both submissions carry the same acquisition. The first refusal can
     // revoke it, so the second must still be fenced with that generation.
     let attempt = Attempt::capture(&local.shard_owner, destination_home).unwrap();
@@ -286,11 +312,11 @@ async fn deliver_both(
             .await;
         let remote_result = remote.deliver_outbound_reference(reference.clone()).await;
         prop_assert_eq!(
-            matches!(local_result, Ok(CommitResult::Applied { .. })),
+            matches!(remote_result, OutboundDeliveryOutcome::Applied { .. }),
             accepted
         );
         prop_assert_eq!(
-            matches!(remote_result, OutboundDeliveryOutcome::Applied { .. }),
+            matches!(local_result, Ok(CommitResult::Applied { .. })),
             accepted
         );
         if mutation == 0 && !accepted {

@@ -1358,3 +1358,224 @@ async fn outbound_live_child_start_refused_after_parent_close() -> Result<()> {
 async fn outbound_live_child_start_survives_unrelated_parent_commit() -> Result<()> {
     child_start_after_parent_commit(false).await
 }
+
+// TKW6 keeps two distinct initiations of one ID both while open and at close.
+#[tokio::test]
+async fn outbound_live_repeated_children_and_close_copy_use_tkw6() -> Result<()> {
+    let Some(fixture) = Fixture::connect().await? else {
+        return Ok(());
+    };
+    let repo = fixture.store.run_repository();
+    let key = RunKey::new();
+    let mut initial = fresh_transition(key);
+    for id in [5, 7] {
+        let mut child = crate::codec::child_tests::child(id, "invoice");
+        child.namespace_id = initial.next_state.namespace_id;
+        child.workflow_type = tokeira_types::WorkflowType(format!("bill-{id}"));
+        if id == 5 {
+            child.child_run_id = Some(RunId::new());
+            child.started_event_id = Some(6);
+        }
+        initial.next_state.children.insert(id, child);
+    }
+    let live = applied(
+        repo.commit_transition(key, initial, WriteFence::Unfenced)
+            .await?,
+    );
+    assert_eq!(live.children.len(), 2);
+    for closed in [false, true] {
+        if closed {
+            applied(
+                repo.commit_transition(key, close(&live), WriteFence::Unfenced)
+                    .await?,
+            );
+        }
+        let bytes: Vec<u8> =
+            sqlx::query_scalar("SELECT state_data FROM workflow_hot WHERE run_key=$1")
+                .bind(key.0)
+                .fetch_one(&fixture.pool)
+                .await?;
+        assert_eq!(postcard::take_from_bytes::<u32>(&bytes)?.0, 0x544B_5736);
+        let LoadedRun::Existing(state) = repo.load_run(key).await? else {
+            panic!("parent missing");
+        };
+        assert_eq!(state.is_open(), !closed);
+        if closed {
+            let rows = state.closed_children_for_describe.expect("close copy");
+            assert_eq!(rows.len(), 2);
+            for (row, child) in rows.iter().zip(live.children.values()) {
+                assert_eq!(row.initiated_event_id, child.initiated_event_id);
+                assert_eq!(row.workflow_id, child.child_workflow_id);
+                assert_eq!(row.run_id, child.child_run_id);
+                assert_eq!(row.workflow_type, child.workflow_type);
+                assert_eq!(row.parent_close_policy, child.parent_close_policy);
+            }
+        } else {
+            assert_eq!(state.children, live.children);
+            assert!(state.closed_children_for_describe.is_none());
+        }
+    }
+    fixture.store.shutdown().await
+}
+
+// A pointer change alone must invalidate a staged unpinned signal or cancel at commit.
+#[tokio::test]
+async fn outbound_live_current_operation_serializes_external_delivery() -> Result<()> {
+    let Some(fixture) = Fixture::connect().await? else {
+        return Ok(());
+    };
+    let repo = fixture.store.run_repository();
+    for signal in [true, false] {
+        let mut initial = crate::atomic_successors_test_support::start();
+        let mut target = crate::atomic_successors_test_support::start();
+        target.next_state.namespace_id = initial.next_state.namespace_id;
+        target.next_state.workflow_id =
+            WorkflowId(format!("invoice-{}", target.next_state.run_id.0));
+        let target = applied(
+            repo.commit_transition(target.next_state.run_key, target, WriteFence::Unfenced)
+                .await?,
+        );
+        let id = initial.next_state.last_event_id + 1;
+        let request = RequestContext {
+            request_id: RequestId(format!("external-{}", initial.next_state.run_id.0)),
+            ..RequestContext::unattributed(target.started_at)
+        };
+        let request_id = request.request_id.clone();
+        let command = if signal {
+            initial.next_state.pending_external_signals.insert(
+                id,
+                PendingExternalSignal {
+                    initiated_event_id: id,
+                    target_namespace_id: target.namespace_id,
+                    target_namespace: None,
+                    target_workflow_id: target.workflow_id.clone(),
+                    target_run_id: None,
+                    signal_name: "invoice".into(),
+                },
+            );
+            Command::Signal(tokeira_kernel::SignalRequest {
+                signal_name: "invoice".into(),
+                input: Payloads::default(),
+                header: None,
+                links: vec![],
+                request,
+                now: target.started_at,
+            })
+        } else {
+            initial.next_state.pending_external_cancels.insert(
+                id,
+                tokeira_kernel::PendingExternalCancel {
+                    initiated_event_id: id,
+                    target_namespace_id: target.namespace_id,
+                    target_namespace: None,
+                    target_workflow_id: target.workflow_id.clone(),
+                    target_run_id: None,
+                },
+            );
+            Command::Cancel(tokeira_kernel::CancelRequest {
+                first_execution_run_id: None,
+                reason: "paid".into(),
+                external_initiator: Some(tokeira_kernel::ExternalWorkflowExecution {
+                    namespace_id: initial.next_state.namespace_id,
+                    workflow_id: initial.next_state.workflow_id.clone(),
+                    run_id: initial.next_state.run_id,
+                }),
+                external_initiated_event_id: id,
+                links: vec![],
+                request,
+                now: target.started_at,
+            })
+        };
+        let source = applied(
+            repo.commit_transition(initial.next_state.run_key, initial, WriteFence::Unfenced)
+                .await?,
+        );
+        let rows = crate::derive_operations(&source, ShardId(0))?;
+        assert_eq!(rows.len(), 1);
+        let guard = DeliveryGuard::CurrentOperation {
+            incarnation: rows[0].incarnation,
+            expected_current: Some(target.run_key),
+        };
+        let delivery = BasicKernel.apply(LoadedRun::Existing(target.clone()), command)?;
+        assert!(!delivery.history_events.is_empty());
+        assert_eq!(delivery.request_dedupe_ops[0].request_id, request_id);
+        let before = repo.read_history(target.run_key, 0, 100).await?;
+        assert!(!before.is_empty());
+        let mut tx = fixture.pool.begin().await?;
+        outbound::validate_guard(&mut tx, guard, &WriteFence::Unfenced, 1, &target).await?;
+        let (seq, size, parts, kinds, stamp) =
+            sqlx::query_as::<_, commit::LockedHot>(commit::LOCK_HOT_SQL)
+                .bind(target.run_key.0)
+                .fetch_one(&mut *tx)
+                .await?;
+        commit::write_transition(
+            &mut tx,
+            target.run_key,
+            ShardId(0),
+            repo.projection_partition_count,
+            &delivery,
+            &mut delivery.next_state.clone(),
+            size.unwrap_or(0),
+            parts,
+            derived_record::read_record(seq, kinds, stamp),
+        )
+        .await?;
+
+        // Hold the transaction after its writes. A real close would also
+        // change workflow_hot and mask a missing FOR UPDATE on current_execution.
+        let pointer =
+            DsqlRunRepository::current_execution_key(target.namespace_id, &target.workflow_id);
+        let contender = RunKey::new();
+        let moved =
+            sqlx::query("UPDATE current_execution SET run_key=$3 WHERE key=$1 AND run_key=$2")
+                .bind(pointer)
+                .bind(target.run_key.0)
+                .bind(contender.0)
+                .execute(&fixture.pool)
+                .await?;
+        assert_eq!(moved.rows_affected(), 1);
+        let error = tx.commit().await.expect_err("current execution moved");
+        assert!(
+            DsqlRunRepository::is_serialization_failure(&error),
+            "{error}"
+        );
+        let error = repo
+            .commit_outbound_transition(
+                target.run_key,
+                delivery,
+                guard,
+                WriteFence::Unfenced,
+                WriteFence::Unfenced,
+            )
+            .await
+            .expect_err("obsolete selection");
+        assert!(matches!(
+            error.downcast_ref::<RecoveryError>(),
+            Some(RecoveryError::Obsolete)
+        ));
+        assert_eq!(
+            repo.load_run(target.run_key).await?,
+            LoadedRun::Existing(target.clone())
+        );
+        assert_eq!(repo.read_history(target.run_key, 0, 100).await?, before);
+        let execution = ExecutionRef {
+            namespace_id: target.namespace_id,
+            workflow_id: target.workflow_id.clone(),
+            run_id: None,
+        };
+        assert!(
+            repo.lookup_request_dedupe(&execution, &request_id)
+                .await?
+                .is_none()
+        );
+        let restored =
+            sqlx::query("UPDATE current_execution SET run_key=$3 WHERE key=$1 AND run_key=$2")
+                .bind(pointer)
+                .bind(contender.0)
+                .bind(target.run_key.0)
+                .execute(&fixture.pool)
+                .await?;
+        assert_eq!(restored.rows_affected(), 1);
+    }
+    fixture.store.shutdown().await
+}

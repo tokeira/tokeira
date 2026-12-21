@@ -103,7 +103,10 @@ The [design](design.md) names the test cases and the
   - _Requirements: 1.1–1.3, 2.1–2.7, 3.1–3.9, 4.4–4.9, 6.8_
 
 - [ ] 14. Checkpoint for delivery, compatibility and integration (1 h)
-  - In the sandbox, all five crates compiled and passed all-target lint, and the child properties, delivery cases and workflow service tests passed. The live DSQL run and 94 socket tests remain for lane A's checkpoint.
+  - The live DSQL run and 94 socket tests remain. Live coverage includes
+    - `external_live_local_retries_after_current_run_moves`, `external_live_peer_retries_after_current_run_moves` and `outbound_live_current_operation_serializes_external_delivery` for delivery and retry.
+    - `dsql_history_event_external_tags_survive_reset`, `outbound_live_repeated_children_and_close_copy_use_tkw6` and `child_describe_live_folds_across_closing_batch_pages` for stored history, child state and Describe.
+    - `child_replacement_live_race_reselects_independent_incumbent`, `child_replacement_live_retry_after_deletion_and_child_close` and `child_replacement_live_takeover_fences_both_writes` for replacement.
   - Compile, lint all targets and run nextest for kernel, storage, runtime, engine and edge. Verify the mandatory properties and local and remote delivery tests, including DSQL coverage in its supported environment.
   - _Requirements: 1.1–1.6, 2.1–2.7, 3.1–3.9, 4.1–4.11, 5.1–5.9, 6.1–6.10_
 

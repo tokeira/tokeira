@@ -106,7 +106,7 @@ DispatchOp::RequestCancelExternalWorkflow {
 }
 ```
 
-The `reason` field is added so the cancel command can carry a descriptive reason (e.g., "cancel requested by external workflow {workflow_id}"). The `originator_namespace_id`, `originator_workflow_id`, and `originator_run_id` fields are needed to populate the `external_initiator` on the `CancelRequest`.
+The source initiation records the workflow command's `reason`, which is empty when omitted. Both local and peer receivers read that initiation and pass its reason to the target. For example, a reason of `invoice paid` becomes the `cause` of the target's `WorkflowExecutionCancelRequested` event (`service/history/historybuilder/event_factory.go:586-597,623-637 @ v1.32.0` and `service/history/transfer_queue_active_task_executor.go:1620-1638 @ v1.32.0`). The `originator_namespace_id`, `originator_workflow_id`, and `originator_run_id` fields are needed to populate the `external_initiator` on the `CancelRequest`.
 
 ### Kernel changes: WorkflowCommand extension
 
@@ -122,6 +122,7 @@ WorkflowCommand::SignalExternalWorkflowExecution {
 }
 
 WorkflowCommand::RequestCancelExternalWorkflowExecution {
+    reason: String,
     target_namespace_id: NamespaceId,
     target_workflow_id: WorkflowId,
     target_run_id: Option<RunId>,
@@ -167,10 +168,7 @@ builder.dispatch_ops.push(DispatchOp::RequestCancelExternalWorkflow {
     originator_run_id: builder.state.run_id,
     namespace_id: target_namespace_id,
     initiated_event_id,
-    reason: format!(
-        "cancel requested by external workflow {}",
-        builder.state.workflow_id.0
-    ),
+    reason,
 });
 ```
 

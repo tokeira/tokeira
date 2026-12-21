@@ -154,6 +154,6 @@ survive restart under [outbound recovery](../outbound-dispatch-recovery/bugfix.m
 
 #### Acceptance Criteria
 
-1. THE `Command::Cancel` submitted to the target run SHALL carry a `reason` describing that the cancel was initiated by an external workflow.
+1. THE Runtime SHALL pass the workflow command's `reason` unchanged to `Command::Cancel` on both local and peer routes, using the empty string when omitted. WHEN the target records `WorkflowExecutionCancelRequested`, THE event SHALL carry that text as its `cause`. For example, a command with reason `invoice paid` gives the target cause `invoice paid` (`service/history/historybuilder/event_factory.go:586-597,623-637 @ v1.32.0` and `service/history/transfer_queue_active_task_executor.go:1620-1638 @ v1.32.0`).
 2. THE `Command::Cancel` submitted to the target run SHALL carry a `RequestContext` with a unique `request_id` and a `caller_identity` identifying the runtime's external cancel orchestrator.
 3. THE `Command::Cancel` submitted to the target run SHALL carry an `external_initiator` field populated with the originating workflow's namespace, workflow ID, and run ID, so the target's history records the source of the cancel request.

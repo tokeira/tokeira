@@ -1,4 +1,4 @@
-//! Exercise the resolver and public projection on real memory commits. The
+//! Exercise the resolver and public projection on committed history. The
 //! oracle follows the child events, independent of the kernel's stored copy.
 
 use super::{ExecutionResolver, StoreExecutionResolver, tests::boot_start_request};
@@ -22,6 +22,8 @@ use tokeira_kernel::{
     WorkflowExecutionTimedOutRequest, WorkflowState, WorkflowTaskCompletedRequest,
     WorkflowTimeoutType,
 };
+#[cfg(feature = "dsql-integration")]
+use tokeira_storage::dsql::{DsqlPoolConfig, DsqlStore, MigrationConfig, ReservoirConfig};
 use tokeira_storage::{
     CommitResult, HISTORY_READ_PAGE, InMemoryStore, RunRepository, WriteFence,
     test_hooks::{
@@ -66,7 +68,7 @@ async fn fixture() -> (
     (InMemoryStore::default(), cache, start, initial)
 }
 
-async fn commit(repo: &InMemoryStore, t: Transition) -> WorkflowState {
+async fn commit(repo: &impl RunRepository, t: Transition) -> WorkflowState {
     let CommitResult::Applied { new_state } = repo
         .commit_transition(t.next_state.run_key, t, WriteFence::Unfenced)
         .await
@@ -205,18 +207,25 @@ async fn describe(
     cache: Arc<InMemoryNamespaceCache>,
     start: &StartRequest,
 ) -> anyhow::Result<(Rows, usize)> {
-    let reads = Arc::new(Reads::default());
-    let resolver = StoreExecutionResolver::new(
-        Arc::new(HookedRepository::new(repo.clone(), reads.clone())),
-        cache,
-    );
     let before = repo.snapshot().await?;
+    let result = describe_with_reads(repo.clone(), cache, start).await;
+    assert_eq!(before, repo.snapshot().await?);
+    result
+}
+
+async fn describe_with_reads(
+    repo: impl RunRepository + 'static,
+    cache: Arc<InMemoryNamespaceCache>,
+    start: &StartRequest,
+) -> anyhow::Result<(Rows, usize)> {
+    let reads = Arc::new(Reads::default());
+    let resolver =
+        StoreExecutionResolver::new(Arc::new(HookedRepository::new(repo, reads.clone())), cache);
     let result = in_task(
         TaskKey::root("Describe"),
         resolver.describe_execution("parent", &start.workflow_id.0, Some(start.run_id)),
     )
     .await;
-    assert_eq!(before, repo.snapshot().await?);
     let response = describe_response_to_proto(result?.unwrap());
     let mut rows = Rows::new();
     for row in response.pending_children {
@@ -537,4 +546,74 @@ proptest! {
             }
         });
     }
+}
+
+// Describe must follow a child start across pages within the closing batch when no copy exists.
+#[cfg(feature = "dsql-integration")]
+#[tokio::test]
+async fn child_describe_live_folds_across_closing_batch_pages() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let store = DsqlStore::from_database_url_for_tests(
+        url,
+        DsqlPoolConfig {
+            migration: MigrationConfig {
+                migrations_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../tokeira-storage/migrations"),
+            },
+            reservoir: ReservoirConfig::default(),
+            shard_count: 8,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let (director, repo, _, _, _) = store.into_parts();
+    let (_, cache, start, mut t) = fixture().await;
+    let failed = child(&mut t, ParentClosePolicy::Abandon, "failed", None);
+    while t.history_events.len() < HISTORY_READ_PAGE - 1 {
+        push(
+            &mut t,
+            Event::TimerFired {
+                timer_id: "timer".into(),
+                started_event_id: 1,
+            },
+        );
+    }
+    let mut close = terminate(commit(&repo, t).await);
+    assert_eq!(close.history_events.len(), 1);
+    let end = close.history_events.pop().unwrap();
+    assert!(matches!(
+        end.kind,
+        Event::WorkflowExecutionTerminated { .. }
+    ));
+    close.event_principals.pop();
+    close.next_state.last_event_id -= 1;
+    // Leave only the initiation on the first page. Stopping there would keep
+    // the failed child and lose the second child's run ID.
+    let run = RunId::new();
+    let id = child(&mut close, ParentClosePolicy::Abandon, "bill", Some(run));
+    assert_eq!(id, HISTORY_READ_PAGE as i64);
+    push(
+        &mut close,
+        Event::StartChildWorkflowExecutionFailed {
+            child_workflow_id: WorkflowId("invoice".into()),
+            initiated_event_id: failed,
+            namespace_id: start.namespace_id,
+            namespace: None,
+            workflow_type: WorkflowType("failed".into()),
+            cause: "WORKFLOW_ALREADY_EXISTS".into(),
+        },
+    );
+    push(&mut close, end.kind);
+    close.next_state.children.clear();
+    close.next_state.closed_children_for_describe = None;
+    commit(&repo, close).await;
+    let LoadedRun::Existing(state) = repo.load_run(start.run_key).await? else {
+        panic!("closed parent missing");
+    };
+    assert!(!state.is_open() && state.closed_children_for_describe.is_none());
+    let rows = Rows::from([(id, ("invoice".into(), run.0.to_string(), "bill".into(), 2))]);
+    assert_eq!(describe_with_reads(repo, cache, &start).await?, (rows, 2));
+    director.shutdown().await
 }

@@ -37,7 +37,7 @@ Wire the runtime's `DispatchPublisher` to handle `DispatchOp::SignalExternalWork
     - Populate `originator_run_id` from `builder.state.run_id`
     - Populate `namespace_id` from the workflow command's `target_namespace_id`
     - Populate `initiated_event_id` from the emitted event ID
-    - Populate `reason` with a descriptive string including the originator workflow ID
+    - Copy the command's `reason` into the initiation and dispatch op, using the empty string when omitted. Verify that the target's cancellation cause matches on both local and peer routes (`service/history/historybuilder/event_factory.go:586-597,623-637 @ v1.32.0` and `service/history/transfer_queue_active_task_executor.go:1620-1638 @ v1.32.0`).
     - _Requirements: 3.3, 4.8_
 
   - [x] 2.3 Write property test for kernel signal dispatch op field population

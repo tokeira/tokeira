@@ -17,8 +17,12 @@ use super::{
 };
 use crate::{
     BacklogEntry, BacklogPayload, DeliveryOrder,
-    bulk_write_tests::{commit, noise, timer, with_events},
-    codec::{PreviousBacklogPayload, encode_backlog_payload_as_previous_release},
+    bulk_write_tests::{commit, commit_base, materialize, noise, timer, with_events},
+    codec::{
+        PreviousBacklogPayload,
+        child_tests::{external_event, reason_event},
+        encode_backlog_payload_as_previous_release,
+    },
     history_event_tests::{
         history_event_sequence_across_reset, read_from_a_reset_successors_copied_batches,
         read_from_batches_of_any_size,
@@ -370,4 +374,61 @@ async fn dsql_previous_release_dispatch_rows_and_backlog_entries() -> Result<()>
         input
     );
     Ok(())
+}
+
+// Reset may repack the prefix, but every external initiation keeps its tag and fields.
+#[tokio::test]
+async fn dsql_history_event_external_tags_survive_reset() -> Result<()> {
+    let Some(fixture) = Fixture::connect().await? else {
+        return Ok(());
+    };
+    let repo = fixture.store.run_repository();
+    let kinds = vec![
+        external_event(true, true).kind,
+        external_event(false, true).kind,
+        reason_event(false).kind,
+        reason_event(true).kind,
+    ];
+    let (base, fork) = commit_base(&fixture, vec![kinds.clone()]).await;
+    let run = RunId::new();
+    materialize(&fixture, &base, fork, run, Some(base.run_key)).await?;
+    let copy = RunKey::derive(base.namespace_id, &base.workflow_id, run);
+    let prefix = repo
+        .read_history(base.run_key, 0, usize::try_from(fork - 1)?)
+        .await?;
+    assert_eq!(prefix.len() as i64, fork - 1);
+    assert_eq!(
+        repo.read_history(copy, 0, usize::try_from(fork)?).await?,
+        prefix
+    );
+    for key in [base.run_key, copy] {
+        // The first task ends at event four. Inspect the actual stored discriminant
+        // as well as the point read so a coordinated encoder/decoder change fails.
+        for (offset, (kind, tag)) in kinds.iter().zip([0x47, 0x48, 0x49, 0x49]).enumerate() {
+            let id = 5 + offset as i64;
+            let event = repo
+                .read_history_event(key, id)
+                .await?
+                .expect("copied initiation");
+            assert_eq!(event.event_id, id);
+            assert_eq!(&event.kind, kind);
+            let bytes: Vec<u8> = sqlx::query_scalar(
+                "SELECT events_data FROM history_batch WHERE run_key=$1 AND first_event_id <= $2 AND last_event_id >= $2",
+            ).bind(key.0).bind(id).fetch_one(&fixture.pool).await?;
+            let ((version, count), mut rest) = postcard::take_from_bytes::<(u32, usize)>(&bytes)?;
+            assert_eq!(version, crate::codec::HISTORY_BATCH_V3);
+            let mut stored_tag = None;
+            for _ in 0..count {
+                let ((event_id, _, discriminant), _) =
+                    postcard::take_from_bytes::<(i64, OffsetDateTime, u32)>(rest)?;
+                if event_id == id {
+                    stored_tag = Some(discriminant);
+                    break;
+                }
+                rest = postcard::take_from_bytes::<HistoryEvent>(rest)?.1;
+            }
+            assert_eq!(stored_tag, Some(tag));
+        }
+    }
+    fixture.store.shutdown().await
 }

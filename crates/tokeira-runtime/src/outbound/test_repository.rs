@@ -1,4 +1,4 @@
-//! Fault seams for crash exploration; every ordinary operation reaches the memory store.
+//! Fault seams for crash exploration; every ordinary operation reaches the supplied store.
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -23,9 +23,15 @@ use tokeira_types::{
     ExecutionRef, NamespaceId, QueueKey, RequestId, RunId, RunKey, ShardId, WorkflowId,
 };
 
+pub(super) type Repository = TestRepository<InMemoryStore>;
+
 #[derive(Debug, Default)]
-pub(super) struct Repository {
-    pub(super) inner: InMemoryStore,
+pub(crate) struct TestRepository<R> {
+    pub(crate) inner: R,
+    #[cfg(feature = "dsql-integration")]
+    pub(crate) destination_gate: Mutex<Option<DestinationGate>>,
+    #[cfg(feature = "dsql-integration")]
+    pub(crate) point_reads: Mutex<Vec<(RunKey, i64)>>,
     pub(super) refuse_pair: AtomicBool,
     pub(super) single_event_reads: AtomicUsize,
     pub(super) child_pair_calls: AtomicUsize,
@@ -36,7 +42,7 @@ pub(super) struct Repository {
     pub(super) fail_reset: AtomicBool,
     pub(super) lose_publication_reply: AtomicBool,
     pub(super) lose_outbound_reply: AtomicU8,
-    pub(super) fail_outbound_before: AtomicU8,
+    pub(crate) fail_outbound_before: AtomicU8,
     pub(super) lose_child_seed_reply: AtomicBool,
     pub(super) lose_retirement: AtomicU8,
     pub(super) lose_expansion: AtomicU8,
@@ -51,15 +57,56 @@ pub(super) struct Repository {
     pub(super) transition_before_destination: Mutex<Option<Transition>>,
 }
 
-impl Deref for Repository {
-    type Target = InMemoryStore;
+#[cfg(feature = "dsql-integration")]
+#[derive(Debug)]
+pub(crate) struct DestinationGate {
+    pub(crate) entered: tokio::sync::oneshot::Sender<tokeira_storage::DeliveryGuard>,
+    pub(crate) resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(feature = "dsql-integration")]
+impl<R> TestRepository<R> {
+    pub(crate) fn held(inner: R) -> Self {
+        Self {
+            inner,
+            hold_discovery: AtomicBool::new(true),
+            destination_gate: Default::default(),
+            point_reads: Default::default(),
+            refuse_pair: Default::default(),
+            single_event_reads: Default::default(),
+            child_pair_calls: Default::default(),
+            hold_child_pair: Default::default(),
+            child_pair_entered: Default::default(),
+            child_pair_release: Default::default(),
+            contender_pair: Default::default(),
+            fail_reset: Default::default(),
+            lose_publication_reply: Default::default(),
+            lose_outbound_reply: Default::default(),
+            fail_outbound_before: Default::default(),
+            lose_child_seed_reply: Default::default(),
+            lose_retirement: Default::default(),
+            lose_expansion: Default::default(),
+            missed_probe: Default::default(),
+            hold_child_releases: Default::default(),
+            reconcile_calls: Default::default(),
+            source_transition_before_outcome: Default::default(),
+            outbound_committed: Default::default(),
+            metadata_before_commit: Default::default(),
+            metadata_commit_calls: Default::default(),
+            transition_before_destination: Default::default(),
+        }
+    }
+}
+
+impl<R> Deref for TestRepository<R> {
+    type Target = R;
     fn deref(&self) -> &Self::Target {
         &self.inner
     }
 }
 
 #[async_trait]
-impl RunRepository for Repository {
+impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
     async fn read_published_preparations(
         &self,
         home: tokeira_types::ShardId,
@@ -275,6 +322,14 @@ impl RunRepository for Repository {
             }
         }
         if guard.operation().is_some_and(|op| op.key.source_run != run) {
+            #[cfg(feature = "dsql-integration")]
+            {
+                let gate = self.destination_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.entered.send(guard).unwrap();
+                    gate.resume.await?;
+                }
+            }
             let concurrent = self.transition_before_destination.lock().unwrap().take();
             if let Some(concurrent) = concurrent {
                 assert!(matches!(
@@ -481,6 +536,8 @@ impl RunRepository for Repository {
         event_id: i64,
     ) -> Result<Option<HistoryEvent>> {
         self.single_event_reads.fetch_add(1, Ordering::SeqCst);
+        #[cfg(feature = "dsql-integration")]
+        self.point_reads.lock().unwrap().push((run_key, event_id));
         self.inner.read_history_event(run_key, event_id).await
     }
 

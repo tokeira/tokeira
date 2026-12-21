@@ -11,9 +11,53 @@ use crate::{
         OUTBOUND_UPGRADE, OutboundPreparationError, OutboundUpgradeProgress, OutboundUpgradeStatus,
         OutboundUpgradeWrite, validate_page, validate_write,
     },
+    placement_upgrade::{PLACEMENT_BACKOFF_STEPS, placement_backoff},
 };
 use anyhow::ensure;
 use std::sync::atomic::Ordering;
+
+#[derive(Debug, thiserror::Error)]
+#[error("another starter inserted the outbound preparation marker")]
+struct MarkerAlreadyInserted;
+
+// Only a duplicate on this singleton insert means another starter won.
+// Keep the driver error in the chain for diagnostics if retries run out.
+fn marker_insert_error(error: anyhow::Error) -> anyhow::Error {
+    if extract_sqlstate(&error).as_deref() == Some("23505") {
+        error.context(MarkerAlreadyInserted)
+    } else {
+        error
+    }
+}
+
+async fn retry_outbound_preparation<F: Future<Output = Result<()>>>(
+    mut attempt: impl FnMut() -> F,
+) -> Result<()> {
+    // Empty databases need one insert. Give concurrent starters a full
+    // placement backoff cycle to observe its commit. Unlike placement pages,
+    // no further writes are needed once this marker exists.
+    for retry in 1..=PLACEMENT_BACKOFF_STEPS {
+        match attempt().await {
+            Err(error)
+                if error.is::<MarkerAlreadyInserted>()
+                    || is_serialization_failure_error(&error) =>
+            {
+                tracing::warn!(retry, %error, "retrying outbound preparation from a fresh snapshot");
+                placement_backoff(retry).await;
+            }
+            result => return result,
+        }
+    }
+    attempt().await
+}
+
+fn needs_marker(existing: Option<OutboundUpgradeProgress>) -> Result<bool> {
+    if let Some(progress) = existing {
+        ensure!(progress.complete, OutboundPreparationError::Incomplete);
+        return Ok(false);
+    }
+    Ok(true)
+}
 
 async fn marker(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -264,12 +308,18 @@ impl DsqlRunRepository {
     }
 
     pub(super) async fn do_ensure_outbound_prepared(&self) -> Result<()> {
+        // A concurrent starter can win before our insert or at commit. In
+        // either case release the permit before backoff and read the winner's
+        // marker in a fresh snapshot before inspecting any live rows.
+        retry_outbound_preparation(|| self.prepare_outbound_once()).await?;
+        self.outbound_ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    async fn prepare_outbound_once(&self) -> Result<()> {
         let mut permit = self.director.acquire(DbClass::Maintenance).await?;
         let mut tx = permit.begin().await?;
-        let existing = marker(&mut tx, true).await?;
-        if let Some(progress) = existing {
-            ensure!(progress.complete, OutboundPreparationError::Incomplete);
-        } else {
+        if needs_marker(marker(&mut tx, true).await?)? {
             ensure!(
                 next_key(&mut tx, None).await?.is_none(),
                 OutboundPreparationError::PlanRequired
@@ -285,10 +335,15 @@ impl DsqlRunRepository {
                 repairs_digest: crate::schema_contract::sha256_hex(b"no-repairs"),
                 ..Default::default()
             };
-            write_marker(&mut tx, &progress, false).await?;
+            #[cfg(all(test, feature = "dsql-integration"))]
+            pause_point::reached(pause_point::PauseKey::BeforeOutboundMarkerInsert).await;
+            write_marker(&mut tx, &progress, false)
+                .await
+                .map_err(marker_insert_error)?;
+            #[cfg(all(test, feature = "dsql-integration"))]
+            pause_point::reached(pause_point::PauseKey::AfterOutboundMarkerInsert).await;
         }
         tx.commit().await?;
-        self.outbound_ready.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -387,5 +442,116 @@ impl DsqlRunRepository {
         tx.commit().await?;
         self.outbound_ready.store(next.complete, Ordering::Release);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsql::run_repository::tests::TestDatabaseError;
+    use std::future::ready;
+
+    fn database_error(code: &'static str) -> anyhow::Error {
+        sqlx::Error::Database(Box::new(TestDatabaseError {
+            message: "outbound preparation failed",
+            code: Some(code),
+        }))
+        .into()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outbound_preparation_retries_a_conflict() -> Result<()> {
+        let mut attempts = 0;
+        retry_outbound_preparation(|| {
+            attempts += 1;
+            if attempts == 1 {
+                return ready(Err(database_error("40001").context("commit")));
+            }
+            ready(Ok(()))
+        })
+        .await?;
+        assert_eq!(attempts, 2);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outbound_preparation_stops_after_one_backoff_cycle() {
+        let mut attempts = 0;
+        let error = retry_outbound_preparation(|| {
+            attempts += 1;
+            assert!(attempts <= PLACEMENT_BACKOFF_STEPS + 1);
+            ready(Err(database_error("40001")))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, PLACEMENT_BACKOFF_STEPS + 1);
+        assert!(is_serialization_failure_error(&error));
+    }
+
+    async fn accept_winners_marker(first_error: anyhow::Error) -> Result<()> {
+        let mut snapshots = [
+            None,
+            Some(OutboundUpgradeProgress {
+                revision: 1,
+                complete: true,
+                ..Default::default()
+            }),
+        ]
+        .into_iter();
+        let mut failure = Some(first_error);
+        retry_outbound_preparation(|| {
+            if needs_marker(snapshots.next().unwrap()).unwrap() {
+                return ready(Err(failure
+                    .take()
+                    .expect("only the first snapshot needs an insert")));
+            }
+            ready(Ok(()))
+        })
+        .await?;
+        assert_eq!(snapshots.len(), 0);
+        assert!(failure.is_none());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outbound_preparation_accepts_the_winners_marker_on_retry() -> Result<()> {
+        accept_winners_marker(database_error("40001")).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outbound_preparation_retries_a_duplicate_marker_insert() -> Result<()> {
+        accept_winners_marker(marker_insert_error(database_error("23505"))).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outbound_preparation_rejects_other_integrity_errors() {
+        for (code, error) in [
+            ("23505", database_error("23505")),
+            ("23502", marker_insert_error(database_error("23502"))),
+        ] {
+            let mut failure = Some(error);
+            let error = retry_outbound_preparation(|| {
+                ready(Err(failure.take().expect("must fail on the first attempt")))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(extract_sqlstate(&error).as_deref(), Some(code));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outbound_preparation_preserves_non_conflict_errors() {
+        let mut attempts = 0;
+        let error = retry_outbound_preparation(|| {
+            attempts += 1;
+            ready(needs_marker(Some(OutboundUpgradeProgress::default())).map(|_| ()))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            error.to_string(),
+            OutboundPreparationError::Incomplete.to_string()
+        );
     }
 }

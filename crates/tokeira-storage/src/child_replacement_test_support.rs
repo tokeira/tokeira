@@ -23,7 +23,7 @@ pub(crate) async fn seed(
     let mut source = crate::atomic_successors_test_support::start();
     let target_id = WorkflowId(format!("child-{}", source.next_state.run_key.0));
     source.next_state.children.insert(
-        target_id.clone(),
+        1,
         ChildWorkflowState {
             child_workflow_id: target_id.clone(),
             namespace_id: source.next_state.namespace_id,
@@ -67,7 +67,7 @@ pub(crate) async fn seed(
         });
     let closing = close(&incumbent);
     let row = crate::derive_operations(&source, tokeira_types::ShardId(0))?.remove(0);
-    let guard = DeliveryGuard::ChildStart {
+    let guard = DeliveryGuard::CurrentOperation {
         incarnation: row.incarnation,
         expected_current: Some(incumbent.run_key),
     };

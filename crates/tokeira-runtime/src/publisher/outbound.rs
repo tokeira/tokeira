@@ -179,6 +179,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 state.run_key,
                 command,
                 OutboundSubmission {
+                    required_parent: None,
                     attempt: attempt.clone(),
                     source_fence: attempt.fence.clone(),
                     authority: DeliveryGuard::Operation {

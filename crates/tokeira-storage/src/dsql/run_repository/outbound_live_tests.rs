@@ -20,6 +20,70 @@ use tokeira_kernel::{
 };
 use tokeira_types::{Payload, Payloads, RequestContext};
 
+#[tokio::test]
+#[ignore = "requires an empty disposable Aurora DSQL database before any other preparations"]
+async fn outbound_live_concurrent_empty_database_preparation() -> Result<()> {
+    race_empty_database_preparation(pause_point::PauseKey::AfterOutboundMarkerInsert).await
+}
+
+#[tokio::test]
+#[ignore = "requires an empty disposable Aurora DSQL database before any other preparations"]
+async fn outbound_live_marker_committed_before_insert() -> Result<()> {
+    race_empty_database_preparation(pause_point::PauseKey::BeforeOutboundMarkerInsert).await
+}
+
+async fn race_empty_database_preparation(pause: pause_point::PauseKey) -> Result<()> {
+    let fixture = Fixture::connect()
+        .await?
+        .context("requires a disposable database")?;
+    let first = fixture.store.run_repository();
+    let second = DsqlRunRepository::new(
+        fixture.store.connection_director_arc(),
+        first.shard_count,
+        first.projection_partition_count,
+        CurrentExecutionConflictPolicy::Reject,
+        first.lease_duration,
+    )?;
+    assert!(first.outbound_upgrade_status().await?.progress.is_none());
+    let (reached, resume) = pause_point::arm(pause);
+    let preparation = first.ensure_outbound_prepared();
+    tokio::pin!(preparation);
+    tokio::select! {
+        result = &mut preparation => bail!("expected to pause at {pause:?}, got {result:?}"),
+        signal = reached => signal?,
+    }
+    second.ensure_outbound_prepared().await?;
+    assert!(second.outbound_ready());
+    assert!(!first.outbound_ready());
+    drop(resume);
+    preparation.await?;
+    assert!(first.outbound_ready());
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM outbound_recovery_upgrade")
+        .fetch_one(&fixture.pool)
+        .await?;
+    assert_eq!(count, 1);
+    let marker = first
+        .outbound_upgrade_status()
+        .await?
+        .progress
+        .context("both starters became ready without the outbound marker")?;
+    assert!(marker.complete);
+    assert_eq!(marker.revision, 1);
+    // Both schedules need an absent marker on the same disposable database.
+    // Remove only the completed marker this test observed after the race.
+    let deleted = sqlx::query(
+        "DELETE FROM outbound_recovery_upgrade WHERE name = $1 AND revision = 1 AND phase = 1 AND progress_data = $2",
+    )
+    .bind(OUTBOUND_UPGRADE)
+    .bind(postcard::to_allocvec(&marker)?)
+    .execute(&fixture.pool)
+    .await?;
+    assert_eq!(deleted.rows_affected(), 1);
+    fixture.store.shutdown().await?;
+    fixture.pool.close().await;
+    Ok(())
+}
+
 fn close(state: &WorkflowState) -> Transition {
     BasicKernel
         .apply(
@@ -373,16 +437,20 @@ async fn outbound_live_owed_release_survives_parent_deletion() -> Result<()> {
     Ok(())
 }
 
-fn assert_lookup_seek<'a>(plan: &'a [String], table: &str, condition: &str) -> &'a str {
+/// Returns the seek node so callers can also check whether it ran.
+pub(super) fn assert_lookup_seek<'a>(plan: &'a [String], table: &str, condition: &str) -> &'a str {
     let index = format!("{table}_pkey");
-    let Some(probe) = plan.iter().find(|line| line.contains(&index)) else {
-        panic!("expected {index}: {plan:#?}");
+    // A filter on a scan can mention the same key as a seek. Require the
+    // condition on the primary index node itself, before its next child.
+    let Some((_, probe)) = plan.iter().enumerate().find(|(i, line)| {
+        line.contains(&index)
+            && plan[i + 1..]
+                .iter()
+                .take_while(|detail| !detail.contains("->"))
+                .any(|detail| detail.contains("Index Cond:") && detail.contains(condition))
+    }) else {
+        panic!("expected {index} seek on {condition}: {plan:#?}");
     };
-    assert!(
-        plan.iter()
-            .any(|line| line.contains("Index Cond:") && line.contains(condition)),
-        "expected a seek on {condition}: {plan:#?}"
-    );
     assert!(
         !plan.iter().any(|line| line.contains(table)
             && (line.contains("Full Scan") || line.contains("Seq Scan"))),
@@ -1012,7 +1080,7 @@ async fn pending_child_limit_parent(repo: &dyn RunRepository) -> Result<Workflow
     for i in 0..2_000 {
         let workflow_id = WorkflowId(format!("pending-{}-{i}", initial.next_state.run_key.0));
         initial.next_state.children.insert(
-            workflow_id.clone(),
+            i + 10,
             tokeira_kernel::ChildWorkflowState {
                 child_workflow_id: workflow_id,
                 namespace_id: initial.next_state.namespace_id,
@@ -1176,7 +1244,7 @@ async fn child_start_after_parent_commit(closed: bool) -> Result<()> {
     let child_id = child.next_state.workflow_id.clone();
     let child_key = child.next_state.run_key;
     initial.next_state.children.insert(
-        child_id.clone(),
+        10,
         tokeira_kernel::ChildWorkflowState {
             child_workflow_id: child_id.clone(),
             namespace_id: initial.next_state.namespace_id,
@@ -1196,7 +1264,7 @@ async fn child_start_after_parent_commit(closed: bool) -> Result<()> {
     let incarnation = crate::derive_operations(&source, ShardId(0))?
         .remove(0)
         .incarnation;
-    let guard = DeliveryGuard::ChildStart {
+    let guard = DeliveryGuard::CurrentOperation {
         incarnation,
         expected_current: None,
     };
@@ -1289,4 +1357,225 @@ async fn outbound_live_child_start_refused_after_parent_close() -> Result<()> {
 #[tokio::test]
 async fn outbound_live_child_start_survives_unrelated_parent_commit() -> Result<()> {
     child_start_after_parent_commit(false).await
+}
+
+// TKW6 keeps two distinct initiations of one ID both while open and at close.
+#[tokio::test]
+async fn outbound_live_repeated_children_and_close_copy_use_tkw6() -> Result<()> {
+    let Some(fixture) = Fixture::connect().await? else {
+        return Ok(());
+    };
+    let repo = fixture.store.run_repository();
+    let key = RunKey::new();
+    let mut initial = fresh_transition(key);
+    for id in [5, 7] {
+        let mut child = crate::codec::child_tests::child(id, "invoice");
+        child.namespace_id = initial.next_state.namespace_id;
+        child.workflow_type = tokeira_types::WorkflowType(format!("bill-{id}"));
+        if id == 5 {
+            child.child_run_id = Some(RunId::new());
+            child.started_event_id = Some(6);
+        }
+        initial.next_state.children.insert(id, child);
+    }
+    let live = applied(
+        repo.commit_transition(key, initial, WriteFence::Unfenced)
+            .await?,
+    );
+    assert_eq!(live.children.len(), 2);
+    for closed in [false, true] {
+        if closed {
+            applied(
+                repo.commit_transition(key, close(&live), WriteFence::Unfenced)
+                    .await?,
+            );
+        }
+        let bytes: Vec<u8> =
+            sqlx::query_scalar("SELECT state_data FROM workflow_hot WHERE run_key=$1")
+                .bind(key.0)
+                .fetch_one(&fixture.pool)
+                .await?;
+        assert_eq!(postcard::take_from_bytes::<u32>(&bytes)?.0, 0x544B_5736);
+        let LoadedRun::Existing(state) = repo.load_run(key).await? else {
+            panic!("parent missing");
+        };
+        assert_eq!(state.is_open(), !closed);
+        if closed {
+            let rows = state.closed_children_for_describe.expect("close copy");
+            assert_eq!(rows.len(), 2);
+            for (row, child) in rows.iter().zip(live.children.values()) {
+                assert_eq!(row.initiated_event_id, child.initiated_event_id);
+                assert_eq!(row.workflow_id, child.child_workflow_id);
+                assert_eq!(row.run_id, child.child_run_id);
+                assert_eq!(row.workflow_type, child.workflow_type);
+                assert_eq!(row.parent_close_policy, child.parent_close_policy);
+            }
+        } else {
+            assert_eq!(state.children, live.children);
+            assert!(state.closed_children_for_describe.is_none());
+        }
+    }
+    fixture.store.shutdown().await
+}
+
+// A pointer change alone must invalidate a staged unpinned signal or cancel at commit.
+#[tokio::test]
+async fn outbound_live_current_operation_serializes_external_delivery() -> Result<()> {
+    let Some(fixture) = Fixture::connect().await? else {
+        return Ok(());
+    };
+    let repo = fixture.store.run_repository();
+    for signal in [true, false] {
+        let mut initial = crate::atomic_successors_test_support::start();
+        let mut target = crate::atomic_successors_test_support::start();
+        target.next_state.namespace_id = initial.next_state.namespace_id;
+        target.next_state.workflow_id =
+            WorkflowId(format!("invoice-{}", target.next_state.run_id.0));
+        let target = applied(
+            repo.commit_transition(target.next_state.run_key, target, WriteFence::Unfenced)
+                .await?,
+        );
+        let id = initial.next_state.last_event_id + 1;
+        let request = RequestContext {
+            request_id: RequestId(format!("external-{}", initial.next_state.run_id.0)),
+            ..RequestContext::unattributed(target.started_at)
+        };
+        let request_id = request.request_id.clone();
+        let command = if signal {
+            initial.next_state.pending_external_signals.insert(
+                id,
+                PendingExternalSignal {
+                    initiated_event_id: id,
+                    target_namespace_id: target.namespace_id,
+                    target_namespace: None,
+                    target_workflow_id: target.workflow_id.clone(),
+                    target_run_id: None,
+                    signal_name: "invoice".into(),
+                },
+            );
+            Command::Signal(tokeira_kernel::SignalRequest {
+                signal_name: "invoice".into(),
+                input: Payloads::default(),
+                header: None,
+                links: vec![],
+                request,
+                now: target.started_at,
+            })
+        } else {
+            initial.next_state.pending_external_cancels.insert(
+                id,
+                tokeira_kernel::PendingExternalCancel {
+                    initiated_event_id: id,
+                    target_namespace_id: target.namespace_id,
+                    target_namespace: None,
+                    target_workflow_id: target.workflow_id.clone(),
+                    target_run_id: None,
+                },
+            );
+            Command::Cancel(tokeira_kernel::CancelRequest {
+                first_execution_run_id: None,
+                reason: "paid".into(),
+                external_initiator: Some(tokeira_kernel::ExternalWorkflowExecution {
+                    namespace_id: initial.next_state.namespace_id,
+                    workflow_id: initial.next_state.workflow_id.clone(),
+                    run_id: initial.next_state.run_id,
+                }),
+                external_initiated_event_id: id,
+                links: vec![],
+                request,
+                now: target.started_at,
+            })
+        };
+        let source = applied(
+            repo.commit_transition(initial.next_state.run_key, initial, WriteFence::Unfenced)
+                .await?,
+        );
+        let rows = crate::derive_operations(&source, ShardId(0))?;
+        assert_eq!(rows.len(), 1);
+        let guard = DeliveryGuard::CurrentOperation {
+            incarnation: rows[0].incarnation,
+            expected_current: Some(target.run_key),
+        };
+        let delivery = BasicKernel.apply(LoadedRun::Existing(target.clone()), command)?;
+        assert!(!delivery.history_events.is_empty());
+        assert_eq!(delivery.request_dedupe_ops[0].request_id, request_id);
+        let before = repo.read_history(target.run_key, 0, 100).await?;
+        assert!(!before.is_empty());
+        let mut tx = fixture.pool.begin().await?;
+        outbound::validate_guard(&mut tx, guard, &WriteFence::Unfenced, 1, &target).await?;
+        let (seq, size, parts, kinds, stamp) =
+            sqlx::query_as::<_, commit::LockedHot>(commit::LOCK_HOT_SQL)
+                .bind(target.run_key.0)
+                .fetch_one(&mut *tx)
+                .await?;
+        commit::write_transition(
+            &mut tx,
+            target.run_key,
+            ShardId(0),
+            repo.projection_partition_count,
+            &delivery,
+            &mut delivery.next_state.clone(),
+            size.unwrap_or(0),
+            parts,
+            derived_record::read_record(seq, kinds, stamp),
+        )
+        .await?;
+
+        // Hold the transaction after its writes. A real close would also
+        // change workflow_hot and mask a missing FOR UPDATE on current_execution.
+        let pointer =
+            DsqlRunRepository::current_execution_key(target.namespace_id, &target.workflow_id);
+        let contender = RunKey::new();
+        let moved =
+            sqlx::query("UPDATE current_execution SET run_key=$3 WHERE key=$1 AND run_key=$2")
+                .bind(pointer)
+                .bind(target.run_key.0)
+                .bind(contender.0)
+                .execute(&fixture.pool)
+                .await?;
+        assert_eq!(moved.rows_affected(), 1);
+        let error = tx.commit().await.expect_err("current execution moved");
+        assert!(
+            DsqlRunRepository::is_serialization_failure(&error),
+            "{error}"
+        );
+        let error = repo
+            .commit_outbound_transition(
+                target.run_key,
+                delivery,
+                guard,
+                WriteFence::Unfenced,
+                WriteFence::Unfenced,
+            )
+            .await
+            .expect_err("obsolete selection");
+        assert!(matches!(
+            error.downcast_ref::<RecoveryError>(),
+            Some(RecoveryError::Obsolete)
+        ));
+        assert_eq!(
+            repo.load_run(target.run_key).await?,
+            LoadedRun::Existing(target.clone())
+        );
+        assert_eq!(repo.read_history(target.run_key, 0, 100).await?, before);
+        let execution = ExecutionRef {
+            namespace_id: target.namespace_id,
+            workflow_id: target.workflow_id.clone(),
+            run_id: None,
+        };
+        assert!(
+            repo.lookup_request_dedupe(&execution, &request_id)
+                .await?
+                .is_none()
+        );
+        let restored =
+            sqlx::query("UPDATE current_execution SET run_key=$3 WHERE key=$1 AND run_key=$2")
+                .bind(pointer)
+                .bind(contender.0)
+                .bind(target.run_key.0)
+                .execute(&fixture.pool)
+                .await?;
+        assert_eq!(restored.rows_affected(), 1);
+    }
+    fixture.store.shutdown().await
 }

@@ -1134,6 +1134,42 @@ pub enum HistoryEventKind {
         worker_version: crate::WorkerVersionStamp,
         build_id_redirect_counter: i64,
     },
+    /// A distinct tag preserves the original layout for unrestricted requests
+    /// (service/history/historybuilder/event_factory.go:706-718 @ v1.32.0).
+    SignalExternalWorkflowExecutionInitiatedChildOnly {
+        workflow_task_completed_event_id: i64,
+        namespace_id: NamespaceId,
+        namespace: Option<String>,
+        target_workflow_id: WorkflowId,
+        target_run_id: Option<RunId>,
+        signal_name: String,
+        input: Payloads,
+        header: Option<Headers>,
+        control: String,
+    },
+    /// A distinct tag preserves the original layout for unrestricted requests
+    /// (service/history/historybuilder/event_factory.go:623-635 @ v1.32.0).
+    RequestCancelExternalWorkflowExecutionInitiatedChildOnly {
+        workflow_task_completed_event_id: i64,
+        namespace_id: NamespaceId,
+        namespace: Option<String>,
+        target_workflow_id: WorkflowId,
+        target_run_id: Option<RunId>,
+        control: String,
+    },
+    /// Postcard cannot extend either existing cancel layout. A nonempty
+    /// reason needs its own tag for both values of the child restriction
+    /// (service/history/historybuilder/event_factory.go:623-635 @ v1.32.0).
+    RequestCancelExternalWorkflowExecutionInitiatedWithReason {
+        workflow_task_completed_event_id: i64,
+        namespace_id: NamespaceId,
+        namespace: Option<String>,
+        target_workflow_id: WorkflowId,
+        target_run_id: Option<RunId>,
+        control: String,
+        child_workflow_only: bool,
+        reason: String,
+    },
 }
 
 /// One caller's contribution to an update, separate from the original request
@@ -1150,6 +1186,33 @@ pub struct WorkflowUpdateOptionsUpdate {
 }
 
 impl HistoryEventKind {
+    /// Only the initiating event can authorize the destination's parent check.
+    /// Legacy initiations are unrestricted even if the target is a pending child.
+    #[must_use]
+    pub fn child_workflow_only(&self) -> bool {
+        matches!(
+            self,
+            Self::SignalExternalWorkflowExecutionInitiatedChildOnly { .. }
+                | Self::RequestCancelExternalWorkflowExecutionInitiatedChildOnly { .. }
+                | Self::RequestCancelExternalWorkflowExecutionInitiatedWithReason {
+                    child_workflow_only: true,
+                    ..
+                }
+        )
+    }
+
+    /// The sender and receiver expose the same reason. Neither of the
+    /// layouts without a reason carries an implicit description of the sender.
+    #[must_use]
+    pub fn external_cancel_reason(&self) -> &str {
+        match self {
+            Self::RequestCancelExternalWorkflowExecutionInitiatedWithReason { reason, .. } => {
+                reason
+            }
+            _ => "",
+        }
+    }
+
     /// Older starts predate both legacy inheritance fields.
     pub fn inherited_build_id(&self) -> Option<&tokeira_types::BuildId> {
         match self {

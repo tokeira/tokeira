@@ -105,6 +105,17 @@ pub enum PlacementPage {
     },
 }
 
+/// After seven doublings the base delay reaches the one-second ceiling.
+pub(crate) const PLACEMENT_BACKOFF_STEPS: u64 = 7;
+
+/// Both startup markers are singletons. Jitter on each retry (numbered
+/// from one) keeps starters that lost the same race from retrying in lockstep.
+pub(crate) async fn placement_backoff(attempt: u64) {
+    let ceiling = (10u64 << attempt.min(PLACEMENT_BACKOFF_STEPS)).min(1_000);
+    let jitter = (Uuid::new_v4().as_u128() % u128::from(ceiling)) as u64;
+    tokio::time::sleep(Duration::from_millis(ceiling / 2 + jitter)).await;
+}
+
 /// Complete physical preparation before constructing any runtime tasks.
 ///
 /// Dropping this future cancels retries and backoff. An interrupted or uncertain
@@ -138,11 +149,7 @@ pub async fn prepare_execution_placement<R: RunRepository + ?Sized>(
                     cause,
                     "execution-home placement preparation retrying from durable progress"
                 );
-                let ceiling = (10u64 << attempt.min(7)).min(1_000);
-                // Per-attempt randomness prevents simultaneous starters from
-                // falling into the same retry cadence on the singleton.
-                let jitter = (Uuid::new_v4().as_u128() % u128::from(ceiling)) as u64;
-                tokio::time::sleep(Duration::from_millis(ceiling / 2 + jitter)).await;
+                placement_backoff(attempt).await;
             }
         }
     }

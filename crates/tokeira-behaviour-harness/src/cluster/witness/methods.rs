@@ -56,6 +56,7 @@ pub(super) fn historical(call: &StoreCall) -> Option<bool> {
         ("RunRepository", "read_attributed_history_to_end") => Some(false),
         ("RunRepository", "read_history") => Some(false),
         ("RunRepository", "read_history_event") => Some(false),
+        ("RunRepository", "history_event_sequence") => Some(false),
         ("RunRepository", "read_history_to_end") => Some(false),
         ("RunRepository", "read_intent_page") => Some(false),
         ("RunRepository", "read_operation_page") => Some(false),

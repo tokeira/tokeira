@@ -91,12 +91,13 @@ impl Backend for Fixture {
 
     async fn owned_rows(&self, run_key: RunKey) -> Result<OwnedRows> {
         Ok(OwnedRows {
-            hot: self
-                .count(
-                    "SELECT count(*) FROM workflow_hot WHERE run_key = $1",
-                    run_key,
-                )
-                .await?,
+            hot: usize::from(
+                sqlx::query(load::PROBE_HOT_RUN)
+                    .bind(run_key.0)
+                    .fetch_optional(&self.pool)
+                    .await?
+                    .is_some(),
+            ),
             history: self
                 .count(
                     "SELECT count(*) FROM history_batch WHERE run_key = $1",

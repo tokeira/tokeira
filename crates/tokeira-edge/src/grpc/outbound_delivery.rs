@@ -272,7 +272,7 @@ fn decode_fields(
                 attempt: operation.attempt,
             };
             if phase == DeliveryPhase::ChildStart {
-                DeliveryGuard::ChildStart {
+                DeliveryGuard::CurrentOperation {
                     incarnation,
                     expected_current: current,
                 }
@@ -335,9 +335,9 @@ fn encode_reference(
     };
     let (source, wire_reference, current) = match reference.authority {
         DeliveryGuard::Operation { incarnation }
-        | DeliveryGuard::ChildStart { incarnation, .. } => {
+        | DeliveryGuard::CurrentOperation { incarnation, .. } => {
             let current = match reference.authority {
-                DeliveryGuard::ChildStart {
+                DeliveryGuard::CurrentOperation {
                     expected_current, ..
                 } => expected_current,
                 _ => None,

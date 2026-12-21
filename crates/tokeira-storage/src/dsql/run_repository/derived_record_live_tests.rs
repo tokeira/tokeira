@@ -105,11 +105,10 @@ async fn record(fixture: &Fixture, run: RunKey) -> Result<(Option<DerivedKinds>,
 }
 
 async fn home(fixture: &Fixture, run: RunKey) -> Result<ShardId> {
-    let (uuid,) =
-        sqlx::query_as::<_, (Uuid,)>("SELECT shard_id FROM workflow_hot WHERE run_key=$1")
-            .bind(run.0)
-            .fetch_one(&fixture.pool)
-            .await?;
+    let uuid = sqlx::query_scalar(load::READ_HOT_SHARD)
+        .bind(run.0)
+        .fetch_one(&fixture.pool)
+        .await?;
     DsqlRunRepository::shard_id_from_uuid(uuid)
 }
 

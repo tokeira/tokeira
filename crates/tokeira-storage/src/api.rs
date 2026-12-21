@@ -1541,6 +1541,17 @@ pub trait RunRepository: Send + Sync {
             .filter(|event| event.event_id == event_id))
     }
 
+    /// Find the committed transition containing an event in one batch lookup.
+    /// A reset copies its entire prefix in its creation transition. A store
+    /// without this lookup must fail closed instead of guessing the fork.
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<TransitionSeq>> {
+        anyhow::bail!("history sequence unavailable for event {event_id} of {run_key:?}")
+    }
+
     /// Read authoritative history with durable event attribution.
     ///
     /// Implementations predating attribution may rely on this default, which
@@ -3703,6 +3714,14 @@ where
         limit: usize,
     ) -> Result<Vec<HistoryEvent>> {
         (**self).read_history(run_key, after_event_id, limit).await
+    }
+
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<tokeira_types::TransitionSeq>> {
+        (**self).history_event_sequence(run_key, event_id).await
     }
 
     async fn read_history_event(

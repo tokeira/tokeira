@@ -876,6 +876,26 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         .await
     }
 
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<tokeira_types::TransitionSeq>> {
+        let call = self.call(
+            "RunRepository",
+            "history_event_sequence",
+            StoreAccess::Read,
+            vec![ResourceKey::Run(run_key)],
+        )?;
+        self.invoke(
+            call,
+            self.inner.history_event_sequence(run_key, event_id),
+            outcomes::applied,
+            faults::raw,
+        )
+        .await
+    }
+
     async fn read_history_event(
         &self,
         run_key: RunKey,

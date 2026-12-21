@@ -1,5 +1,0 @@
-kind: fixed
-body: A child start that reuses a pending child workflow ID records a failed start instead of stalling the workflow task.
-time: 2026-12-17T21:57:02+00:00
-custom:
-    Slice: e39ea5fa-b0a6-4670-aac0-6f9d90510099

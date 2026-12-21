@@ -64,7 +64,7 @@ fn reference(seed: u128, phase: u8) -> OutboundDeliveryReference {
     };
     let source_seq = TransitionSeq(8);
     let authority = match phase {
-        0 => DeliveryGuard::ChildStart {
+        0 => DeliveryGuard::CurrentOperation {
             incarnation,
             expected_current: Some(destination),
         },

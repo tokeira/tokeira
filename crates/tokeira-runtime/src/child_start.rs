@@ -1,11 +1,8 @@
-//! Retries for a child workflow's start and for its confirmation to the parent.
+//! Test-only model of retry and confirmation with scripted lane replies.
 //!
-//! v1.31.0's transfer queue retries `processStartChildExecution` until it reaches a
-//! definitive outcome, and records a failed child start only for an existing workflow or a
-//! missing namespace (`service/history/transfer_queue_active_task_executor.go:1032-1074 @
-//! v1.31.0`). The publisher drives a child start through [`start_child`] and its
-//! confirmation through [`confirm_child_start`], reaching lanes and storage through
-//! [`ChildStartIo`] (`runtime-child-workflows` Requirements 1.5, 1.7 and 7).
+//! Production retries belong to the outbound driver. Its child publisher
+//! rechecks the committed initiation and seed on each attempt, so this
+//! model's in-process backoff cannot hold a parent or authorize a start.
 
 use std::time::Duration;
 

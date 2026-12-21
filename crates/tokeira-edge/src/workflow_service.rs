@@ -12947,6 +12947,7 @@ mod tests {
     fn cross_namespace_targets_skip_local_and_deduplicate_by_api() {
         let target_namespace_id = NamespaceId::new();
         let external_signal = WorkflowCommand::SignalExternalWorkflowExecution {
+            child_workflow_only: false,
             target_namespace_id,
             target_namespace: Some("target".into()),
             target_workflow_id: WorkflowId("external".into()),
@@ -12978,6 +12979,8 @@ mod tests {
             priority: None,
         };
         let local_cancel = WorkflowCommand::RequestCancelExternalWorkflowExecution {
+            reason: String::new(),
+            child_workflow_only: false,
             target_namespace_id: NamespaceId::new(),
             target_namespace: Some("source".into()),
             target_workflow_id: WorkflowId("local".into()),
@@ -15923,6 +15926,8 @@ mod tests {
         let mut request = scoped_workflow_completion(
             crate::task_token::encode(first.token, namespace_id)?,
             vec![WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                reason: String::new(),
+                child_workflow_only: false,
                 target_namespace_id: namespace_id,
                 target_namespace: Some("missing\0".into()),
                 target_workflow_id: WorkflowId("id".into()),

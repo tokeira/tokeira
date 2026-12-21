@@ -232,8 +232,14 @@ pub struct WorkflowState {
     pub activities: BTreeMap<String, ActivityState>,
     /// Open timers keyed by timer ID.
     pub timers: BTreeMap<String, TimerState>,
-    /// Open child workflows keyed by child workflow ID.
-    pub children: BTreeMap<WorkflowId, ChildWorkflowState>,
+    /// Each initiation remains independent until its own failure or terminal event
+    /// (service/history/workflow/mutable_state_impl.go:6386-6407 @ v1.32.0).
+    #[serde(with = "child_pairs")]
+    pub children: BTreeMap<i64, ChildWorkflowState>,
+    /// Only Describe may read this projection. An empty list means the closed
+    /// run had no pending children. Older closed runs can lack the copy.
+    #[serde(skip)]
+    pub closed_children_for_describe: Option<Vec<ChildAtClose>>,
     /// Pending external signal deliveries keyed by initiated
     /// event ID.
     pub pending_external_signals: BTreeMap<i64, PendingExternalSignal>,
@@ -1559,6 +1565,93 @@ pub struct TimerState {
     pub fire_at: OffsetDateTime,
 }
 
+/// Immutable Describe fields in wire order. No delivery identity or work
+/// survives in this copy (service/history/api/describeworkflow/api.go:191-224 @ v1.32.0).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildAtClose {
+    /// Target named at initiation, which other rows can share.
+    pub workflow_id: WorkflowId,
+    /// First execution from Started. An undelivered start has no run yet.
+    pub run_id: Option<RunId>,
+    /// Type requested by this initiation.
+    pub workflow_type: WorkflowType,
+    /// Positive parent event number, unique within the list.
+    pub initiated_event_id: i64,
+    /// Policy effective when the parent initiated the child.
+    pub parent_close_policy: ParentClosePolicy,
+}
+
+mod child_pairs {
+    //! Postcard maps and sequences of pairs have the same framing. Retain
+    //! the old sort order without ever collecting by workflow ID on read,
+    //! which would silently discard independent starts before validation.
+
+    use serde::{
+        Deserializer, Serializer,
+        de::{SeqAccess, Visitor},
+        ser::SerializeSeq,
+    };
+    use std::{collections::BTreeMap, fmt};
+
+    use super::{ChildWorkflowState, WorkflowId};
+
+    type Children = BTreeMap<i64, ChildWorkflowState>;
+
+    pub(super) fn serialize<S: Serializer>(
+        children: &Children,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut pairs = Vec::with_capacity(children.len());
+        for (&id, child) in children {
+            if id <= 0 || id != child.initiated_event_id {
+                return Err(serde::ser::Error::custom("invalid child initiation key"));
+            }
+            pairs.push((&child.child_workflow_id, child));
+        }
+        pairs.sort_unstable_by_key(|(workflow, child)| (*workflow, child.initiated_event_id));
+        let mut seq = serializer.serialize_seq(Some(pairs.len()))?;
+        for pair in pairs {
+            seq.serialize_element(&pair)?;
+        }
+        seq.end()
+    }
+
+    struct Pairs;
+
+    impl<'de> Visitor<'de> for Pairs {
+        type Value = Children;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("ordered workflow ID and child pairs")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Children, A::Error> {
+            let mut children = Children::new();
+            let mut previous = None;
+            while let Some((key, child)) = seq.next_element::<(WorkflowId, ChildWorkflowState)>()? {
+                let id = child.initiated_event_id;
+                if id <= 0
+                    || key != child.child_workflow_id
+                    || previous
+                        .as_ref()
+                        .is_some_and(|(workflow, prior)| (workflow, *prior) >= (&key, id))
+                    || children.insert(id, child).is_some()
+                {
+                    return Err(serde::de::Error::custom("invalid or unordered child pair"));
+                }
+                previous = Some((key, id));
+            }
+            Ok(children)
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Children, D::Error> {
+        deserializer.deserialize_seq(Pairs)
+    }
+}
+
 /// Durable state for a single open child workflow.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChildWorkflowState {
@@ -2341,6 +2434,7 @@ pub(crate) mod tests {
             activities: BTreeMap::new(),
             timers: BTreeMap::new(),
             children: BTreeMap::new(),
+            closed_children_for_describe: None,
             pending_external_signals: BTreeMap::new(),
             pending_external_cancels: BTreeMap::new(),
             pending_updates: BTreeMap::new(),

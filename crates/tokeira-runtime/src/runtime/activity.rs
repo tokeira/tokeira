@@ -1799,6 +1799,7 @@ where
                 state.run_key,
                 command,
                 crate::lane::OutboundSubmission {
+                    required_parent: None,
                     source_fence: authority.attempt.fence.clone(),
                     attempt: authority.attempt,
                     authority: tokeira_storage::DeliveryGuard::Operation {
@@ -3355,6 +3356,7 @@ pub(crate) mod tests {
             activities: BTreeMap::new(),
             timers: BTreeMap::new(),
             children: BTreeMap::new(),
+            closed_children_for_describe: None,
             pending_external_signals: BTreeMap::new(),
             pending_external_cancels: BTreeMap::new(),
             pending_updates: BTreeMap::new(),

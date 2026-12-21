@@ -545,6 +545,7 @@ fn sample_state(run_key: RunKey) -> WorkflowState {
         activities: Default::default(),
         timers: Default::default(),
         children: Default::default(),
+        closed_children_for_describe: None,
         pending_external_signals: Default::default(),
         pending_external_cancels: Default::default(),
         pending_updates: Default::default(),

@@ -2,10 +2,7 @@
 //! committed operation or immutable intent, then guarded in its effect transaction.
 //! No receiver writes source outcomes, chooses child seeds, or forwards recursively.
 
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, RwLock},
-};
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Result, ensure};
 use time::OffsetDateTime;
@@ -36,7 +33,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             attempt.acquisition.shard_id == reference.destination_home,
             RecoveryError::Obsolete
         );
-        let (command, replacement, guard, namespace, workflow) =
+        let (command, replacement, guard, namespace, workflow, required_parent) =
             self.hydrate_delivery(reference).await.map_err(|error| {
                 // A missing recipe dependency is not a definitive external target
                 // refusal. Only the admitted destination command can produce one.
@@ -61,6 +58,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 reference.destination,
                 command,
                 OutboundSubmission {
+                    required_parent,
                     attempt,
                     authority: guard,
                     source_fence: reference.source_fence.clone(),
@@ -83,18 +81,13 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     /// attributes. The caller must leave the same attempt available for retry.
     pub(super) async fn delivery_event(&self, run: RunKey, id: i64) -> Result<HistoryEvent> {
         ensure!(id > 0, RecoveryError::Obsolete);
-        self.repo
-            .read_history(run, id - 1, 1)
-            .await?
-            .into_iter()
-            .find(|event| event.event_id == id)
-            .ok_or_else(|| {
-                RecoveryError::InvalidIdentity {
-                    run,
-                    detail: "outbound recipe history missing",
-                }
-                .into()
-            })
+        self.repo.read_history_event(run, id).await?.ok_or_else(|| {
+            RecoveryError::InvalidIdentity {
+                run,
+                detail: "outbound recipe history missing",
+            }
+            .into()
+        })
     }
 
     async fn hydrate_delivery(
@@ -106,14 +99,16 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         DeliveryGuard,
         tokeira_types::NamespaceId,
         tokeira_types::WorkflowId,
+        Option<(tokeira_types::WorkflowId, tokeira_types::RunId)>,
     )> {
         let now = self.clock.now();
         let target = reference.destination;
         let mut guard = reference.authority;
         let mut replacement = None;
+        let mut required_parent = None;
         let (command, namespace, workflow) = match guard {
             DeliveryGuard::Operation { incarnation }
-            | DeliveryGuard::ChildStart { incarnation, .. } => {
+            | DeliveryGuard::CurrentOperation { incarnation, .. } => {
                 let LoadedRun::Existing(source) =
                     self.repo.load_run(incarnation.key.source_run).await?
                 else {
@@ -135,10 +130,9 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         DeliveryPhase::ChildStart | DeliveryPhase::ChildReplace,
                         OperationKind::ChildStart,
                     ) => {
-                        // The transfer task holds the parent's workflow lock in
-                        // v1.31.0; replacing that same parent stays retryable until
-                        // it closes (service/history/transfer_queue_active_task_executor.go:774-778,
-                        // 1032-1054; service/history/workflow/cache/cache.go:318-348 @ v1.31.0).
+                        // Enforce the same self-replacement refusal on a peer.
+                        // Only a later discovery can decide whether the parent
+                        // still owes the start (service/history/transfer_queue_active_task_executor.go:824-842,866-886 @ v1.32.0).
                         ensure!(
                             reference.phase != DeliveryPhase::ChildReplace
                                 || target != source.run_key,
@@ -151,7 +145,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                             .find_latest_run(start.namespace_id, &start.workflow_id)
                             .await?;
                         let expected = match guard {
-                            DeliveryGuard::ChildStart {
+                            DeliveryGuard::CurrentOperation {
                                 expected_current, ..
                             } => expected_current,
                             _ => Some(target),
@@ -195,7 +189,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         };
                         // The accepted reuse decision and current pointer must
                         // survive until the same transaction creates/replaces it.
-                        guard = DeliveryGuard::ChildStart {
+                        guard = DeliveryGuard::CurrentOperation {
                             incarnation,
                             expected_current: current,
                         };
@@ -217,21 +211,8 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                             RecoveryError::Obsolete
                         );
                         let child = self.delivery_state(target).await?;
-                        let started = release
-                            .parent_started_event_id
-                            .ok_or(RecoveryError::Obsolete)?;
-                        let confirmation = self.delivery_event(source.run_key, started).await?;
                         ensure!(
-                            matches!(&confirmation.kind,
-                            HistoryEventKind::ChildWorkflowExecutionStarted { child_workflow_id, child_run_id, initiated_event_id, .. }
-                            if child_workflow_id == &release.workflow_id && *child_run_id == release.child_run_id && *initiated_event_id == initiation),
-                            RecoveryError::Obsolete
-                        );
-                        ensure!(
-                            child.parent_run_key == Some(source.run_key)
-                                || self
-                                    .reset_child_relationship(&source, &child, initiation)
-                                    .await?,
+                            self.child_release_matches(&source, &child, release).await?,
                             RecoveryError::Obsolete
                         );
                         let parent_run_key = child.parent_run_key.ok_or(RecoveryError::Obsolete)?;
@@ -266,6 +247,19 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                             None => self.repo.find_latest_run(namespace, &workflow).await?,
                         };
                         ensure!(selected == Some(target), RecoveryError::Obsolete);
+                        // The issuer chooses the destination, but the receiver
+                        // re-reads both the flag and the sender from storage
+                        // (service/history/transfer_queue_active_task_executor.go:1620-1670 @ v1.32.0).
+                        if event.kind.child_workflow_only() {
+                            required_parent = Some((source.workflow_id.clone(), source.run_id));
+                        }
+                        if run_id.is_none() {
+                            // Selection can change again while queued at the lane.
+                            guard = DeliveryGuard::CurrentOperation {
+                                incarnation,
+                                expected_current: selected,
+                            };
+                        }
                         (command, namespace, workflow)
                     }
                     _ => return Err(RecoveryError::Obsolete.into()),
@@ -323,8 +317,12 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         );
                         let child = self.delivery_state(target).await?;
                         ensure!(
-                            child.parent_run_key == Some(source.run_key)
-                                && child.parent_initiated_event_id == *initiating_event
+                            !source.is_open()
+                                && child.namespace_id == *namespace_id
+                                && child.workflow_id == *workflow_id
+                                && self
+                                    .child_belongs_to(&source, &child, *initiating_event)
+                                    .await?
                                 && first_child_run.is_some()
                                 && Some(child.first_execution_run_id.unwrap_or(child.run_id))
                                     == *first_child_run,
@@ -375,43 +373,11 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         },
                         DeliveryPhase::ChildResult,
                     ) => {
-                        ensure!(
-                            !source.is_open()
-                                && source.parent_run_key == Some(*parent_run)
-                                && source.parent_initiated_event_id
-                                    == identity.parent_initiated_event
-                                && source.first_execution_run_id.unwrap_or(source.run_id)
-                                    == identity.child_first_run
-                                && source.run_id == identity.child_final_run,
-                            RecoveryError::Obsolete
-                        );
-                        let mut next = *parent_run;
-                        let mut visited = BTreeSet::new();
-                        let parent = loop {
-                            ensure!(
-                                visited.insert(next) && visited.len() <= 100,
-                                RecoveryError::Obsolete
-                            );
-                            let parent = self.delivery_state(next).await?;
-                            if parent.is_open() {
-                                break parent;
-                            }
-                            let reset = parent.reset_run_id.ok_or(RecoveryError::Obsolete)?;
-                            next = RunKey::derive(parent.namespace_id, &parent.workflow_id, reset);
-                        };
-                        ensure!(parent.run_key == target, RecoveryError::Obsolete);
-                        let pending = parent
-                            .children
-                            .get(&source.workflow_id)
+                        let parent = self
+                            .result_parent(&source, *parent_run, *identity)
+                            .await?
+                            .filter(|parent| parent.run_key == target)
                             .ok_or(RecoveryError::Obsolete)?;
-                        ensure!(
-                            pending.namespace_id == source.namespace_id
-                                && pending.initiated_event_id == identity.parent_initiated_event
-                                && pending
-                                    .child_run_id
-                                    .is_none_or(|first| first == identity.child_first_run),
-                            RecoveryError::Obsolete
-                        );
                         let event = self.delivery_event(source.run_key, *terminal_event).await?;
                         (
                             child_result_command(&source, *identity, &event, now)?,
@@ -423,7 +389,14 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 }
             }
         };
-        Ok((command, replacement, guard, namespace, workflow))
+        Ok((
+            command,
+            replacement,
+            guard,
+            namespace,
+            workflow,
+            required_parent,
+        ))
     }
 }
 
@@ -465,6 +438,15 @@ pub(super) fn external_command(
             input,
             header,
             ..
+        }
+        | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly {
+            namespace_id,
+            target_workflow_id,
+            target_run_id,
+            signal_name,
+            input,
+            header,
+            ..
         } if signal => Ok((
             *namespace_id,
             target_workflow_id.clone(),
@@ -483,16 +465,29 @@ pub(super) fn external_command(
             target_workflow_id,
             target_run_id,
             ..
+        }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly {
+            namespace_id,
+            target_workflow_id,
+            target_run_id,
+            ..
+        }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason {
+            namespace_id,
+            target_workflow_id,
+            target_run_id,
+            ..
         } if !signal => Ok((
             *namespace_id,
             target_workflow_id.clone(),
             *target_run_id,
             Command::Cancel(CancelRequest {
                 first_execution_run_id: None,
-                reason: format!(
-                    "cancel requested by external workflow {}",
-                    source.workflow_id.0
-                ),
+                // Both routes hydrate this exact initiation. Even an empty
+                // reason becomes the target's cause, independently of who sent it
+                // (service/history/transfer_queue_active_task_executor.go:1620-1635
+                // and service/history/historybuilder/event_factory.go:588-594 @ v1.32.0).
+                reason: event.kind.external_cancel_reason().to_owned(),
                 external_initiator: Some(ExternalWorkflowExecution {
                     namespace_id: source.namespace_id,
                     workflow_id: source.workflow_id.clone(),

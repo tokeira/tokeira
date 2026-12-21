@@ -661,11 +661,10 @@ async fn reset_uses_execution_home(fixture: &Fixture) -> Result<()> {
         )
         .await?;
     // Observe materialization before another commit can mask wrong placement.
-    let hot_shard =
-        sqlx::query_scalar::<_, Uuid>("SELECT shard_id FROM workflow_hot WHERE run_key=$1")
-            .bind(successor_key.0)
-            .fetch_one(&fixture.pool)
-            .await?;
+    let hot_shard: Uuid = sqlx::query_scalar(load::READ_HOT_SHARD)
+        .bind(successor_key.0)
+        .fetch_one(&fixture.pool)
+        .await?;
     let timer_shards = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT shard_id, timer_id FROM timer_bucket WHERE run_key=$1",
     )

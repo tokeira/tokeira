@@ -64,7 +64,7 @@ async fn seed(
 }
 
 async fn semantic_snapshot(store: &InMemoryStore) -> Vec<u8> {
-    let mut doc = SnapshotDoc::capture(&*store.inner.lock().await);
+    let mut doc = SnapshotDocV10::capture(&*store.inner.lock().await);
     doc.run_shard_map.clear();
     postcard::to_allocvec(&doc).unwrap()
 }

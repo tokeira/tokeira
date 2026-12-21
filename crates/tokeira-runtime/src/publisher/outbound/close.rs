@@ -2,10 +2,7 @@
 //! lineage and current-pointer guards prevent an old parent from affecting a
 //! reused workflow ID; only a definitive relationship outcome retires an intent.
 
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, RwLock},
-};
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Result, ensure};
 use tokeira_kernel::{LoadedRun, WorkflowState};
@@ -170,7 +167,8 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             return Ok(DefinitiveOutcome::Absent);
         };
         if child.first_execution_run_id.unwrap_or(child.run_id) != *first
-            || child.parent_run_key != Some(intent.key.source_run)
+            || child.namespace_id != *namespace_id
+            || child.workflow_id != *workflow_id
             || child.parent_initiated_event_id != *initiating_event
         {
             return Ok(DefinitiveOutcome::Obsolete);
@@ -178,7 +176,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         if !child.is_open() {
             return Ok(DefinitiveOutcome::Absent);
         }
-        let LoadedRun::Existing(_source) = self
+        let LoadedRun::Existing(source) = self
             .repo
             .load_outbound_source(intent.key.source_run)
             .await?
@@ -189,6 +187,15 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             }
             .into());
         };
+        // A sibling with the same workflow ID (or even a reset
+        // reconnection to this chain) cannot override its owner's policy.
+        if source.is_open()
+            || !self
+                .child_belongs_to(&source, &child, *initiating_event)
+                .await?
+        {
+            return Ok(DefinitiveOutcome::Obsolete);
+        }
         attempt.validate(owner)?;
         let result = self
             .destination(
@@ -238,9 +245,45 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             }
             .into());
         };
+        let Some(parent) = self.result_parent(&source, *parent_run, *identity).await? else {
+            return Ok(DefinitiveOutcome::Obsolete);
+        };
+        let target = parent.run_key;
+        attempt.validate(owner)?;
+        let result = self
+            .destination(
+                target,
+                (parent.namespace_id, &parent.workflow_id),
+                crate::DeliveryPhase::ChildResult,
+                DeliveryGuard::Intent(intent.key),
+                attempt,
+                owner,
+            )
+            .await?;
+        match result {
+            CommitResult::Applied { new_state }
+                if !new_state
+                    .children
+                    .contains_key(&identity.parent_initiated_event) =>
+            {
+                Ok(applied(&new_state))
+            }
+            _ => anyhow::bail!("child result target outcome requires rediscovery"),
+        }
+    }
+
+    /// Both ends independently resolve the original relationship. A delayed
+    /// reference may reach a different owner after another reset. Only the
+    /// actual child can supply a missing Started (service/history/api/recordchildworkflowcompleted/api.go:108-135 @ v1.32.0).
+    pub(super) async fn result_parent(
+        &self,
+        source: &WorkflowState,
+        parent_run: RunKey,
+        identity: tokeira_kernel::ChildOutcomeIdentity,
+    ) -> Result<Option<WorkflowState>> {
         ensure!(
             !source.is_open()
-                && source.parent_run_key == Some(*parent_run)
+                && source.parent_run_key == Some(parent_run)
                 && source.parent_initiated_event_id == identity.parent_initiated_event
                 && source.first_execution_run_id.unwrap_or(source.run_id)
                     == identity.child_first_run
@@ -250,54 +293,27 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 detail: "child terminal lineage mismatch"
             }
         );
-        let mut target = *parent_run;
-        let mut visited = BTreeSet::new();
-        // A reset redirect is a relationship in committed state, never a URL or
-        // transport instruction (recordchildworkflowcompleted/api.go @ v1.31.0).
-        for _ in 0..100 {
-            ensure!(visited.insert(target), "child result reset redirect cycle");
-            let LoadedRun::Existing(parent) = self.repo.load_outbound_source(target).await? else {
-                return Ok(DefinitiveOutcome::Absent);
-            };
-            if !parent.is_open() {
-                if let Some(reset) = parent.reset_run_id {
-                    target = RunKey::derive(parent.namespace_id, &parent.workflow_id, reset);
-                    continue;
-                }
-                return Ok(DefinitiveOutcome::Absent);
-            }
-            let Some(child) = parent.children.get(&source.workflow_id) else {
-                return Ok(DefinitiveOutcome::Obsolete);
-            };
-            if child.initiated_event_id != identity.parent_initiated_event
-                || child.namespace_id != source.namespace_id
-                || child
-                    .child_run_id
-                    .is_some_and(|first| first != identity.child_first_run)
-            {
-                return Ok(DefinitiveOutcome::Obsolete);
-            }
-            attempt.validate(owner)?;
-            let result = self
-                .destination(
-                    target,
-                    (parent.namespace_id, &parent.workflow_id),
-                    crate::DeliveryPhase::ChildResult,
-                    DeliveryGuard::Intent(intent.key),
-                    attempt,
-                    owner,
-                )
-                .await?;
-            return match result {
-                CommitResult::Applied { new_state }
-                    if !new_state.children.contains_key(&source.workflow_id) =>
-                {
-                    Ok(applied(&new_state))
-                }
-                _ => anyhow::bail!("child result target outcome requires rediscovery"),
-            };
+        let Some(parent) = self.child_parent(source, None).await? else {
+            return Ok(None);
+        };
+        let id = identity.parent_initiated_event;
+        let Some(child) = parent.children.get(&id) else {
+            return Ok(None);
+        };
+        if child.child_workflow_id != source.workflow_id
+            || child.namespace_id != source.namespace_id
+            || child
+                .child_run_id
+                .is_some_and(|first| first != identity.child_first_run)
+            || parent
+                .outbound
+                .as_ref()
+                .and_then(|o| o.child_seeds.get(&id))
+                .is_some_and(|seed| seed.child_run_id != identity.child_first_run)
+        {
+            return Ok(None);
         }
-        anyhow::bail!("child result reset redirect limit exceeded")
+        Ok(Some(parent))
     }
 }
 

@@ -15,10 +15,10 @@
 //! TKHB and TKH2 use the frozen three-field event in `history_v2`. TKH3
 //! carries a true activity `use_workflow_build_id`, a worker stamp or nonzero
 //! redirect counter on either task start, nonzero routing revisions, command
-//! annotations, Nexus cancellation failures, child overrides, true build
-//! inheritance flags and execution start builds or source stamps. One such
-//! event selects TKH3 for the whole batch. Other batches keep their TKH2
-//! bytes and History Size.
+//! annotations, child-only requests, external cancel reasons, Nexus cancellation
+//! failures, child overrides, true build inheritance flags and execution start
+//! builds or source stamps. One such event selects TKH3 for the whole batch.
+//! Other batches keep their TKH2 bytes and History Size.
 //!
 //! Expect TKH3 on most runs. The Go SDK defaults the flag on for same-queue
 //! activities and reports a build even when versioning is off
@@ -41,7 +41,8 @@
 //! ```text
 //! varint WORKFLOW_STATE_ENVELOPE_VERSION    the envelope
 //! WorkflowState (postcard)                  shared run fields
-//! [ bool, Option<BuildId>, ActivityBuilds ] TKW5 only: Nexus flag, inherited build, activity builds
+//! [ bool, Option<BuildId>, ActivityBuilds ] TKW5/6: Nexus flag, inherited build, activity builds
+//! [ Option<Vec<ChildAtClose>> ]             TKW6 only, including None for repeated live IDs
 //! [ varint WORKFLOW_STATE_EXTENSION_MAGIC   absent when no section has data
 //!   Vec<ExtensionSection { tag, payload }> ] each tag once, in ascending order
 //! ```
@@ -64,13 +65,14 @@
 //! # The envelope versions
 //!
 //! TKW5 protects an inherited build, activity builds and Nexus attempt
-//! data. A run with none of them uses TKW4. The flag requires section 11
+//! data. TKW6 also protects repeated child IDs and the Describe copy.
+//! A run with none of these uses TKW4. The flag requires section 11
 //! exactly when Nexus start completion times or stopped deliveries are
 //! present. Activity builds hold, for each activity that has any of them,
 //! its assignment arm, whether a deployment worker started it and the build
 //! its current attempt was offered on before the run's build moved, in
 //! activity ID order and keyed by schedule event. An unversioned run has
-//! none and keeps TKW4. Both envelopes protect
+//! none. All three envelopes protect
 //! required activity-start receipts from older writers that would drop them. It also reads TKW3, TKWS and TKW2;
 //! each released envelope version freezes its positional layout. TKW3 and TKW4 both interpret
 //! an absent outbound section as empty prepared metadata. TKWS/TKW2 still mean
@@ -169,6 +171,8 @@ use crate::{BacklogPayload, ProjectionContext};
 mod activity_receipts;
 #[cfg(test)]
 mod activity_start_tests;
+#[cfg(test)]
+pub(crate) mod child_tests;
 mod history_v2;
 pub(crate) use history_v2::Event as SnapshotEventV8;
 #[cfg(test)]
@@ -182,6 +186,9 @@ use activity_receipts::validate_activity_receipts;
 /// Nexus delivery, lose which assignment was inherited, and lose the builds
 /// that transient history stamps and redelivered offers depend on.
 const WORKFLOW_STATE_V5: u32 = 0x544B_5735;
+// An older reader must refuse this before decoding the workflow-ID pairs
+// into a map or discarding a closed parent's Describe rows on rewrite.
+const WORKFLOW_STATE_V6: u32 = 0x544B_5736;
 
 /// Default envelope (`"TKW4"`). Older writers must not drop required activity-start receipts.
 pub const WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5734;
@@ -195,8 +202,8 @@ pub const PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5753;
 /// Pre-outbound envelope (`"TKW2"`), decoded as legacy until checked preparation.
 pub const PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5732;
 
-/// Shared envelope for worker versioning, command annotations, Nexus
-/// cancellation failures and child overrides (`"TKH3"`).
+/// One event outside the frozen TKH2 layout selects `"TKH3"` for the
+/// whole batch, including a child-only request or a nonempty cancel reason.
 pub const HISTORY_BATCH_V3: u32 = 0x544B_4833;
 
 /// Default envelope for batches that fit the frozen event layout (`"TKH2"`).
@@ -318,6 +325,53 @@ pub(crate) fn is_tkw5(bytes: &[u8]) -> bool {
     )
 }
 
+/// A retained source can require snapshot 10 even after its live run
+/// disappears. Restore still validates the complete envelope before use.
+pub(crate) fn is_tkw6(bytes: &[u8]) -> bool {
+    matches!(
+        postcard::take_from_bytes::<u32>(bytes),
+        Ok((WORKFLOW_STATE_V6, _))
+    )
+}
+
+fn has_repeated_child_id(state: &WorkflowState) -> bool {
+    // The old key omitted namespace. Bound scratch space by the pending
+    // count, retaining references only until we find the first collision.
+    let mut ids = BTreeSet::new();
+    state
+        .children
+        .values()
+        .any(|child| !ids.insert(&child.child_workflow_id))
+}
+
+/// Both positional formats must protect exactly the same child data.
+pub(crate) fn needs_tkw6(state: &WorkflowState) -> bool {
+    state.closed_children_for_describe.is_some() || has_repeated_child_id(state)
+}
+
+/// Enforce the same key and close invariants in memory, where a commit
+/// can bypass serialization, and in both positional readers.
+pub(crate) fn validate_children(state: &WorkflowState) -> std::result::Result<(), &'static str> {
+    if state
+        .children
+        .iter()
+        .any(|(&id, child)| id <= 0 || id != child.initiated_event_id)
+    {
+        return Err("invalid child initiation key");
+    }
+    if let Some(rows) = &state.closed_children_for_describe
+        && (state.is_open()
+            || !state.children.is_empty()
+            || rows.first().is_some_and(|row| row.initiated_event_id <= 0)
+            || rows
+                .windows(2)
+                .any(|pair| pair[0].initiated_event_id >= pair[1].initiated_event_id))
+    {
+        return Err("invalid pending children at close");
+    }
+    Ok(())
+}
+
 fn has_activity_build(activity: &tokeira_kernel::ActivityState) -> bool {
     let worker = &activity.worker_versioning;
     worker.assignment.is_some() || worker.deployment_seen || worker.offered_build.is_some()
@@ -427,7 +481,17 @@ impl Serialize for HotState<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let state = self.0;
         let nexus = has_nexus_attempt_extension(state);
-        if nexus || state.inherited_build_id.is_some() || has_activity_builds(state) {
+        if needs_tkw6(state) {
+            (
+                WORKFLOW_STATE_V6,
+                state,
+                nexus,
+                &state.inherited_build_id,
+                ActivityBuilds::capture(state),
+                &state.closed_children_for_describe,
+            )
+                .serialize(serializer)
+        } else if nexus || state.inherited_build_id.is_some() || has_activity_builds(state) {
             (
                 WORKFLOW_STATE_V5,
                 state,
@@ -621,14 +685,10 @@ pub struct StateExtensionError {
 /// The persisted blob kind of `workflow_hot.state_data`, as errors name it.
 const WORKFLOW_STATE_KIND: &str = "workflow_hot.state_data";
 
-/// Serialize the current materialized workflow state for `workflow_hot`: the
-/// envelope, the shared run state, under TKW5 the flag requiring section 11,
-/// the optional inherited build and the activity builds, then the state
-/// extension when any section has data.
-///
-/// A run without Nexus attempt data, an inherited build or activity builds
-/// keeps TKW4. Readers that predate TKW5 refuse it rather than drop those
-/// fields on rewrite.
+/// Every new close uses TKW6 because it keeps the Describe fields, even
+/// for an empty list. Repeated active workflow IDs also require TKW6.
+/// Otherwise preserve TKW4 or TKW5. The option precedes the extension
+/// so dropping an unknown extension section cannot lose Describe rows.
 pub fn encode_workflow_state(state: &WorkflowState) -> Result<Vec<u8>> {
     validate_outbound_state(state)?;
     validate_state_extension(state).map_err(|defect| StateExtensionError {
@@ -693,6 +753,7 @@ pub fn decode_workflow_state(run_key: RunKey, bytes: &[u8]) -> Result<WorkflowSt
     let payload = envelope_payload(
         WORKFLOW_STATE_KIND,
         &[
+            WORKFLOW_STATE_V6,
             WORKFLOW_STATE_V5,
             WORKFLOW_STATE_ENVELOPE_VERSION,
             PRE_ACTIVITY_RECEIPT_WORKFLOW_STATE_ENVELOPE_VERSION,
@@ -704,7 +765,7 @@ pub fn decode_workflow_state(run_key: RunKey, bytes: &[u8]) -> Result<WorkflowSt
     )?;
     let (mut state, extension) = postcard::take_from_bytes::<WorkflowState>(payload)?;
     let (version, _) = postcard::take_from_bytes::<u32>(bytes)?;
-    let (requires_nexus, extension) = if version == WORKFLOW_STATE_V5 {
+    let (requires_nexus, extension) = if matches!(version, WORKFLOW_STATE_V5 | WORKFLOW_STATE_V6) {
         let ((nexus, inherited, builds), tail) =
             postcard::take_from_bytes::<(bool, Option<tokeira_types::BuildId>, ActivityBuilds)>(
                 extension,
@@ -718,7 +779,10 @@ pub fn decode_workflow_state(run_key: RunKey, bytes: &[u8]) -> Result<WorkflowSt
             })?;
         // A writer selects TKW5 only for one of these, so a TKW5 run with
         // none of them, or with an empty inherited ID, is not one it wrote.
-        if (!nexus && inherited.is_none() && !has_activity_builds(&state))
+        if (version == WORKFLOW_STATE_V5
+            && !nexus
+            && inherited.is_none()
+            && !has_activity_builds(&state))
             || inherited.as_ref().is_some_and(|id| id.0.is_empty())
         {
             return Err(StateExtensionError {
@@ -733,6 +797,26 @@ pub fn decode_workflow_state(run_key: RunKey, bytes: &[u8]) -> Result<WorkflowSt
     } else {
         (false, extension)
     };
+    let extension = if version == WORKFLOW_STATE_V6 {
+        let (rows, tail) = postcard::take_from_bytes(extension)?;
+        state.closed_children_for_describe = rows;
+        tail
+    } else {
+        extension
+    };
+    validate_children(&state).map_err(|defect| StateExtensionError {
+        kind: WORKFLOW_STATE_KIND,
+        run_key,
+        defect,
+    })?;
+    if needs_tkw6(&state) != (version == WORKFLOW_STATE_V6) {
+        return Err(StateExtensionError {
+            kind: WORKFLOW_STATE_KIND,
+            run_key,
+            defect: "child data and workflow envelope disagree",
+        }
+        .into());
+    }
     if !extension.is_empty() {
         apply_state_extension(&mut state, extension).map_err(|defect| StateExtensionError {
             kind: WORKFLOW_STATE_KIND,
@@ -742,7 +826,8 @@ pub fn decode_workflow_state(run_key: RunKey, bytes: &[u8]) -> Result<WorkflowSt
     }
     if matches!(
         version,
-        WORKFLOW_STATE_V5
+        WORKFLOW_STATE_V6
+            | WORKFLOW_STATE_V5
             | WORKFLOW_STATE_ENVELOPE_VERSION
             | PRE_ACTIVITY_RECEIPT_WORKFLOW_STATE_ENVELOPE_VERSION
     ) {
@@ -759,8 +844,10 @@ pub fn decode_workflow_state(run_key: RunKey, bytes: &[u8]) -> Result<WorkflowSt
         }
         .into());
     }
-    if !matches!(version, WORKFLOW_STATE_ENVELOPE_VERSION | WORKFLOW_STATE_V5)
-        && !state.activity_start_receipts.is_empty()
+    if !matches!(
+        version,
+        WORKFLOW_STATE_ENVELOPE_VERSION | WORKFLOW_STATE_V5 | WORKFLOW_STATE_V6
+    ) && !state.activity_start_receipts.is_empty()
     {
         return Err(StateExtensionError {
             kind: WORKFLOW_STATE_KIND,
@@ -796,6 +883,7 @@ fn validate_outbound_state(state: &WorkflowState) -> Result<()> {
 pub(crate) fn validate_state_extension(
     state: &WorkflowState,
 ) -> std::result::Result<(), &'static str> {
+    validate_children(state)?;
     if state
         .inherited_build_id
         .as_ref()
@@ -1364,7 +1452,9 @@ pub(crate) fn requires_v3(event: &HistoryEvent) -> bool {
         || matches!(
             event.kind,
             tokeira_kernel::HistoryEventKind::NexusOperationCanceledWithFailure { .. }
+                | tokeira_kernel::HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason { .. }
         )
+        || event.kind.child_workflow_only()
         || event.kind.child_versioning_override().is_some()
         || event.kind.inherit_build_id()
         // Replay ignores an empty ID, but TKH2 would lose its presence.
@@ -1631,33 +1721,38 @@ mod tests {
             .collect()
     }
 
+    pub(super) fn child_format_nexus() -> tokeira_kernel::PendingNexusOperation {
+        tokeira_kernel::PendingNexusOperation {
+            delivery_stopped: false,
+            operation_id: "op".into(),
+            scheduled_event_id: 7,
+            endpoint: "e".into(),
+            service: "s".into(),
+            operation: "n".into(),
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: None,
+            scheduled_at: at(0),
+            started: false,
+            started_at: None,
+            attempt: 1,
+            last_attempt_complete_time: Some(at(0)),
+            last_attempt_failure: None,
+            next_attempt_at: Some(at(850_000_000)),
+            operation_token: String::new(),
+            input: Default::default(),
+            cancellation: None,
+        }
+    }
+
     #[test]
     fn frozen_nexus_attempt_times_require_a_new_envelope_only_while_present() {
         let mut state = layout_state();
-        state.pending_nexus_operations.insert(
-            "op".into(),
-            tokeira_kernel::PendingNexusOperation {
-                delivery_stopped: false,
-                operation_id: "op".into(),
-                scheduled_event_id: 7,
-                endpoint: "e".into(),
-                service: "s".into(),
-                operation: "n".into(),
-                schedule_to_close_timeout: None,
-                schedule_to_start_timeout: None,
-                start_to_close_timeout: None,
-                scheduled_at: at(0),
-                started: false,
-                started_at: None,
-                attempt: 1,
-                last_attempt_complete_time: None,
-                last_attempt_failure: None,
-                next_attempt_at: Some(at(850_000_000)),
-                operation_token: String::new(),
-                input: Default::default(),
-                cancellation: None,
-            },
-        );
+        let mut operation = child_format_nexus();
+        operation.last_attempt_complete_time = None;
+        state
+            .pending_nexus_operations
+            .insert("op".into(), operation);
         let old = encode_workflow_state(&state).unwrap();
         assert_eq!(decode_workflow_state(run_key(), &old).unwrap(), state);
         state
@@ -3705,6 +3800,7 @@ mod tests {
                 },
             )]),
             children: Default::default(),
+            closed_children_for_describe: None,
             pending_external_signals: Default::default(),
             pending_external_cancels: Default::default(),
             pending_updates: Default::default(),

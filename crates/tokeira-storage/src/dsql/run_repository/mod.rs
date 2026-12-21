@@ -103,6 +103,8 @@ mod derived_record_tests;
 mod dispatch;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod history_event_tests;
+#[cfg(test)]
+mod hot_probe_tests;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod large_value_tests;
 #[cfg(all(test, feature = "dsql-integration"))]
@@ -149,6 +151,10 @@ pub(crate) mod pause_point {
     /// What a pause point holds.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum PauseKey {
+        /// A competing starter can commit after the empty read but before the insert.
+        BeforeOutboundMarkerInsert,
+        /// Both inserts can be in flight before either starter commits.
+        AfterOutboundMarkerInsert,
         /// A fenced write of this run, after its fence read.
         Write(RunKey),
         /// An acquisition of this home, before its commit.
@@ -1049,6 +1055,18 @@ impl RunRepository for DsqlRunRepository {
         in_operation(tracing::debug_span!("dsql.read_history"), async move {
             self.do_read_history(run_key, after_event_id, limit).await
         })
+        .await
+    }
+
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<TransitionSeq>> {
+        in_operation(
+            tracing::debug_span!("dsql.history_event_sequence"),
+            async move { self.do_history_event_sequence(run_key, event_id).await },
+        )
         .await
     }
 
@@ -2500,6 +2518,7 @@ mod tests {
         for sql in [
             super::load::READ_HISTORY_BATCHES_SQL,
             super::load::READ_HISTORY_EVENT_BATCH_SQL,
+            super::load::READ_HISTORY_EVENT_SEQUENCE_SQL,
             super::load::READ_ALL_HISTORY_BATCHES_SQL,
         ] {
             assert!(
@@ -2772,6 +2791,7 @@ mod tests {
             activities: Default::default(),
             timers: Default::default(),
             children: Default::default(),
+            closed_children_for_describe: None,
             pending_external_signals: Default::default(),
             pending_external_cancels: Default::default(),
             pending_updates: Default::default(),

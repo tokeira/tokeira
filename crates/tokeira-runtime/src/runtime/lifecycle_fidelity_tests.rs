@@ -13,6 +13,7 @@ use tokeira_storage::{InMemoryStore, read_probe::ReadProbe};
 use tokeira_types::{RequestId, ShardEpoch, WorkflowId, WorkflowTaskToken};
 
 use super::{
+    repair_tests::{Point, Repo},
     tests::{deletion_runtime, deletion_start_request},
     *,
 };
@@ -1043,8 +1044,13 @@ async fn exclude_all_alone_filters_signals_and_updates_flushed_by_reset() {
     )));
 }
 
-#[tokio::test]
-async fn reset_excluding_all_keeps_buffered_child_completion_and_options_when_base_is_current() {
+async fn pending_for_reset() -> (
+    Arc<InMemoryStore>,
+    StartRequest,
+    WorkflowState,
+    i64,
+    Command,
+) {
     let repo = Arc::new(InMemoryStore::default());
     let mut start = deletion_start_request();
     start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
@@ -1079,7 +1085,12 @@ async fn reset_excluding_all_keeps_buffered_child_completion_and_options_when_ba
         priority: None,
     };
     let state = complete_commands(&repo, state, vec![initiate], false).await;
-    let initiated = state.children[&child].initiated_event_id;
+    let initiated = state
+        .children
+        .values()
+        .find(|entry| entry.child_workflow_id == child)
+        .unwrap()
+        .initiated_event_id;
     let confirmed = Command::ChildStartConfirmed(ChildStartConfirmedRequest {
         child_workflow_id: child.clone(),
         initiated_event_id: initiated,
@@ -1089,6 +1100,104 @@ async fn reset_excluding_all_keeps_buffered_child_completion_and_options_when_ba
         },
         now,
     });
+    (repo, start, state, initiated, confirmed)
+}
+
+#[tokio::test]
+async fn reset_excluding_started_refuses_buffered_outcome_atomically() {
+    let (repo, start, state, _, confirmed) = pending_for_reset().await;
+    let now = start.now;
+    let state = commit_command(
+        &repo,
+        LoadedRun::Existing(state),
+        signal("schedule", now),
+        false,
+    )
+    .await;
+    let state = complete_commands(&repo, state, Vec::new(), false).await;
+    let fork_event_id = state.last_event_id - 1;
+    let state = commit_command(&repo, LoadedRun::Existing(state), confirmed, false).await;
+    let state = start_task(&repo, state, false).await;
+    let state = commit_command(
+        &repo,
+        LoadedRun::Existing(state),
+        Command::ChildResolved(ChildResolvedRequest {
+            child_workflow_id: WorkflowId("holder".into()),
+            resolved_run_id: None,
+            resolution: ChildResolution::Completed {
+                result: Payloads::default(),
+            },
+            now,
+        }),
+        false,
+    )
+    .await;
+    assert_eq!(state.buffered_events.len(), 1);
+    let execution = ExecutionRef {
+        namespace_id: start.namespace_id,
+        workflow_id: start.workflow_id,
+        run_id: Some(start.run_id),
+    };
+    let mut request = tokeira_kernel::ResetRequest {
+        fork_event_id,
+        new_run_id: RunId::new(),
+        reapply_exclude_signal: false,
+        reapply_exclude_update: false,
+        reapply_exclude_all: false,
+        post_reset_versioning_overrides: Vec::new(),
+        expected_current_run_key: None,
+        reason: "excluded start".into(),
+        request: RequestContext::unattributed(now),
+        now,
+    };
+    let faults = Arc::new(Repo::with_inner(repo.as_ref().clone()));
+    let runtime = TokeiraRuntime::new(
+        faults.clone(),
+        1,
+        LaneConfig::default(),
+        TimerScannerConfig::default(),
+        WorkflowTimeoutScannerConfig::default(),
+    );
+    runtime.ready().await.unwrap();
+    let initial = repo.snapshot().await.unwrap();
+    *faults.fail.lock().unwrap() = Some(Point::Prepared);
+    let interrupted = Box::pin(runtime.reset_workflow(execution.clone(), request.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(interrupted.to_string(), "injected Prepared failure");
+    let target = RunKey::derive(
+        execution.namespace_id,
+        &execution.workflow_id,
+        request.new_run_id,
+    );
+    assert_eq!(repo.load_run(target).await.unwrap(), LoadedRun::Absent);
+    let before = repo.snapshot().await.unwrap();
+    assert!(
+        initial != before,
+        "the interrupted preparation must be durable"
+    );
+
+    request.new_run_id = RunId::new();
+    request.reapply_exclude_all = true;
+    let result = Box::pin(runtime.reset_workflow(execution, request)).await;
+    let error = result.unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<crate::KernelRejected>(),
+            Some(crate::KernelRejected(
+                tokeira_kernel::Reject::InconsistentResetChild("completed")
+            ))
+        ),
+        "{error:#}"
+    );
+    assert_eq!(repo.snapshot().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn reset_excluding_all_keeps_buffered_child_completion_and_options_when_base_is_current() {
+    let (repo, start, state, initiated, confirmed) = pending_for_reset().await;
+    let child = WorkflowId("holder".into());
+    let now = start.now;
     let state = commit_command(&repo, LoadedRun::Existing(state), confirmed, false).await;
     let state = complete_commands(&repo, state, Vec::new(), false).await;
     let fork = state.last_event_id - 1;

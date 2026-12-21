@@ -231,12 +231,10 @@ impl PairTransaction for SqlPair<'_> {
     }
 
     async fn check_successor(&mut self) -> Result<Option<PairCommitResult>> {
-        let row = sqlx::query_as::<_, (Uuid,)>(
-            "SELECT run_key FROM workflow_hot WHERE run_key = $1 FOR UPDATE",
-        )
-        .bind(self.successor_state.run_key.0)
-        .fetch_optional(&mut *self.tx)
-        .await?;
+        let row = sqlx::query(load::LOCK_HOT_RUN)
+            .bind(self.successor_state.run_key.0)
+            .fetch_optional(&mut *self.tx)
+            .await?;
         if row.is_some() {
             return Ok(Some(PairCommitResult::Conflict {
                 reason: "successor run already exists".into(),

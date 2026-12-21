@@ -103,6 +103,7 @@ fn open_state() -> WorkflowState {
         activities: BTreeMap::new(),
         timers: BTreeMap::new(),
         children: BTreeMap::new(),
+        closed_children_for_describe: None,
         pending_external_signals: BTreeMap::new(),
         pending_external_cancels: BTreeMap::new(),
         pending_updates: BTreeMap::new(),
@@ -228,6 +229,7 @@ fn record_marker() -> WorkflowCommand {
 
 fn signal_external(index: usize) -> WorkflowCommand {
     WorkflowCommand::SignalExternalWorkflowExecution {
+        child_workflow_only: false,
         target_namespace_id: NamespaceId::new(),
         target_namespace: Some("default".into()),
         target_workflow_id: WorkflowId(format!("target-{index}")),

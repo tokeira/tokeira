@@ -58,7 +58,7 @@ fn source(seed: u32, count: u8, kind: u8) -> Transition {
             }
             _ => {
                 state.children.insert(
-                    target.clone(),
+                    event,
                     ChildWorkflowState {
                         child_workflow_id: target,
                         namespace_id: state.namespace_id,
@@ -427,7 +427,7 @@ proptest! {
                 applied(store.commit_transition(state.run_key, close(&state), WriteFence::Unfenced).await.unwrap());
                 Some(state.run_key)
             } else { None };
-            let guard = DeliveryGuard::ChildStart { incarnation: operation.incarnation, expected_current: prior };
+            let guard = DeliveryGuard::CurrentOperation { incarnation: operation.incarnation, expected_current: prior };
             let mut competing = first;
             competing.next_state.run_key = RunKey::new(); competing.next_state.run_id = RunId::new();
             competing.request_dedupe_ops.clear();
@@ -509,7 +509,7 @@ proptest! {
                 let mut source = applied(store.commit_transition(initial.next_state.run_key, initial, WriteFence::Unfenced).await.unwrap());
                 let incarnation = crate::derive_operations(&source, home(&source)).unwrap().remove(0).incarnation;
                 let guard = if child_start {
-                    DeliveryGuard::ChildStart { incarnation, expected_current: None }
+                    DeliveryGuard::CurrentOperation { incarnation, expected_current: None }
                 } else { DeliveryGuard::Operation { incarnation } };
                 for _ in 0..advances {
                     source = applied(store.commit_transition(source.run_key, following(&source), WriteFence::Unfenced).await.unwrap());
@@ -538,7 +538,7 @@ proptest! {
                     result: tokeira_kernel::ChildStartResult::Started { child_run_id: RunId::new(), workflow_type: WorkflowType("child".into()) }, now: source.started_at,
                 })).unwrap();
                 applied(store.commit_transition(source.run_key, confirmed, WriteFence::Unfenced).await.unwrap());
-                let guard = if child_start { DeliveryGuard::ChildStart { incarnation, expected_current: None } }
+                let guard = if child_start { DeliveryGuard::CurrentOperation { incarnation, expected_current: None } }
                     else { DeliveryGuard::Operation { incarnation } };
                 let target = fresh_transition(RunKey::new());
                 let before = store.snapshot().await.unwrap();
@@ -586,5 +586,117 @@ proptest! {
             prop_assert!(matches!(InMemoryStore::from_snapshot(&old_version), Err(SnapshotError::VersionMismatch { found: 5, .. })), "old snapshot is refused");
             Ok(())
         })?;
+    }
+}
+
+#[tokio::test]
+async fn history_event_sequence_survives_empty_transitions_and_restore() {
+    let repo = InMemoryStore::default();
+    let key = RunKey::new();
+    let mut start = fresh_transition(key);
+    let events = crate::memory::projection_accumulator_tests::reset_history(&start.next_state);
+    start.history_events.extend(events[..5].iter().cloned());
+    start.event_principals.resize(5, None);
+    start.next_state.last_event_id = 5;
+    let first = applied(
+        repo.commit_transition(key, start, WriteFence::Unfenced)
+            .await
+            .unwrap(),
+    );
+    let middle = applied(
+        repo.commit_transition(key, following(&first), WriteFence::Unfenced)
+            .await
+            .unwrap(),
+    );
+    let mut last = following(&middle);
+    last.history_events.extend(events[5..].iter().cloned());
+    last.event_principals.resize(events.len() - 5, None);
+    last.next_state.last_event_id = events.last().unwrap().event_id;
+    let last = applied(
+        repo.commit_transition(key, last, WriteFence::Unfenced)
+            .await
+            .unwrap(),
+    );
+    let restored = InMemoryStore::from_snapshot(&repo.snapshot().await.unwrap()).unwrap();
+    for store in [&repo, &restored] {
+        assert_eq!(store.history_event_sequence(key, 0).await.unwrap(), None);
+        for id in 1..=last.last_event_id {
+            let seq = if id <= 5 {
+                first.transition_seq
+            } else {
+                last.transition_seq
+            };
+            assert_eq!(
+                store.history_event_sequence(key, id).await.unwrap(),
+                Some(seq)
+            );
+        }
+        assert_eq!(
+            store
+                .history_event_sequence(key, last.last_event_id + 1)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(100))]
+    // Feature: v132-child-workflow-ids, Property 5
+    // Only the before-image authorizes close work, including after the last intent retires.
+    #[test]
+    fn describe_copy_is_inert_across_close_and_recovery(
+        seed in any::<u32>(), policies in prop::collection::vec((0usize..3,any::<bool>()),2..15),
+        reverse in any::<bool>(),
+    ) {
+        block_on(async {
+            let store = InMemoryStore::default();
+            let mut start = source(seed,policies.len() as u8,2);
+            let mut expected = Vec::new();
+            for (child, &(policy, started)) in start.next_state.children.values_mut().zip(&policies) {
+                child.child_workflow_id = WorkflowId("shared".into());
+                child.workflow_type = WorkflowType(format!("type-{}",child.initiated_event_id));
+                child.parent_close_policy = [ParentClosePolicy::Terminate,ParentClosePolicy::RequestCancel,ParentClosePolicy::Abandon][policy];
+                if started {
+                    child.child_run_id = Some(RunId::new());
+                    child.started_event_id = Some(child.initiated_event_id+20);
+                }
+                expected.push(tokeira_kernel::ChildAtClose {
+                    workflow_id:child.child_workflow_id.clone(),run_id:child.child_run_id,
+                    workflow_type:child.workflow_type.clone(),initiated_event_id:child.initiated_event_id,
+                    parent_close_policy:child.parent_close_policy,
+                });
+            }
+            let key = start.next_state.run_key;
+            let live = applied(store.commit_transition(key,start,WriteFence::Unfenced).await.unwrap());
+            let closing = close(&live);
+            assert_eq!(closing.next_state.closed_children_for_describe.as_ref(),Some(&expected));
+            let work = crate::derive_close_intents(Some(&live),&closing,home(&live)).unwrap();
+            assert_eq!(work.len(),policies.iter().filter(|p|p.0!=2).count());
+            for copy in [None,Some(Vec::new()),Some(expected[1..].to_vec())] {
+                let mut variant = closing.clone();
+                variant.next_state.closed_children_for_describe = copy;
+                assert_eq!(work,crate::derive_close_intents(Some(&live),&variant,home(&live)).unwrap());
+                assert!(!crate::recovery_needed(&variant.next_state));
+                assert!(crate::recovery_entries(&variant.next_state).is_empty());
+                assert!(crate::derive_operations(&variant.next_state,home(&live)).unwrap().is_empty());
+            }
+            applied(store.commit_transition(key,closing,WriteFence::Unfenced).await.unwrap());
+            let mut rows = store.read_intent_page(home(&live),ScanBound::Capture,None,100).await.unwrap().rows;
+            assert_eq!(rows.len(),work.len());
+            if reverse { rows.reverse(); }
+            for row in rows {
+                let proof = IntentRetirement {key:row.key,outcome:DefinitiveOutcome::Obsolete};
+                assert!(store.retire_intent(proof,WriteFence::Unfenced).await.unwrap());
+                assert!(!store.retire_intent(proof,WriteFence::Unfenced).await.unwrap());
+            }
+            let restored = InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap();
+            restored.reconcile_outbound_run(home(&live),key,WriteFence::Unfenced).await.unwrap();
+            let LoadedRun::Existing(closed) = restored.load_run(key).await.unwrap() else {panic!("missing parent")};
+            assert_eq!(closed.closed_children_for_describe,Some(expected));
+            assert!(restored.read_intent_page(home(&live),ScanBound::Capture,None,100).await.unwrap().rows.is_empty());
+            assert!(restored.read_operation_page(home(&live),OperationKind::ChildStart,ScanBound::Capture,None,100).await.unwrap().rows.is_empty());
+        });
     }
 }

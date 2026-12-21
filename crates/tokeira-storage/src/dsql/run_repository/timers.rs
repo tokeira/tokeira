@@ -1,4 +1,12 @@
+//! Timer reads and conditional cleanup. A run being materialized can own
+//! timers before its hot row is visible.
+
 use super::*;
+
+/// The run and materialization checks must share a snapshot across publication.
+pub(super) const KEEP_TIMER: &str =
+    "SELECT (SELECT transition_seq FROM workflow_hot WHERE run_key = $1) IS NOT NULL
+         OR EXISTS (SELECT 1 FROM run_bulk_write WHERE run_key = $1 AND phase = $2)";
 
 impl DsqlRunRepository {
     #[instrument(name = "dsql.list_due_timers", skip(self), fields(limit))]
@@ -114,15 +122,11 @@ impl DsqlRunRepository {
                 // final transaction committed before it, the run has mutable
                 // state, and if not, it has its materializing record. The row
                 // stays either way; only a run with neither loses it.
-                let (kept,) = sqlx::query_as::<_, (bool,)>(
-                    "SELECT EXISTS (SELECT 1 FROM workflow_hot WHERE run_key = $1)
-                         OR EXISTS (SELECT 1 FROM run_bulk_write
-                                    WHERE run_key = $1 AND phase = $2)",
-                )
-                .bind(timer.run_key.0)
-                .bind(crate::BulkWritePhase::Materializing.to_db_smallint())
-                .fetch_one(&mut *tx)
-                .await?;
+                let kept: bool = sqlx::query_scalar(KEEP_TIMER)
+                    .bind(timer.run_key.0)
+                    .bind(crate::BulkWritePhase::Materializing.to_db_smallint())
+                    .fetch_one(&mut *tx)
+                    .await?;
                 if kept {
                     tx.rollback().await?;
                     return Ok(false);

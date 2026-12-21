@@ -678,7 +678,7 @@ impl DsqlRunRepository {
             return Err(lost.into());
         }
         super::preparation::claim_creation(&mut tx, run_key, run_key.0).await?;
-        let existing = sqlx::query_as::<_, (i32,)>("SELECT 1 FROM workflow_hot WHERE run_key = $1")
+        let existing = sqlx::query(load::PROBE_HOT_RUN)
             .bind(run_key.0)
             .fetch_optional(&mut *tx)
             .await?;
@@ -887,6 +887,23 @@ impl DsqlRunRepository {
     }
 }
 
+/// A visible run or a preparation before reconciliation still owns its rows.
+pub(super) const PURGE_PROTECTED: &str =
+    "SELECT (SELECT transition_seq FROM workflow_hot WHERE run_key = $1) IS NOT NULL
+         OR EXISTS (SELECT 1 FROM run_preparation WHERE target_run_key = $1 AND phase <> 5)";
+
+/// Logical deletion cancels ordinary source operations. Live operations
+/// still pin target proof, and open children pin every reset ancestor in
+/// their parent's workflow until their terminal intent takes over.
+/// The non-null sequence proves the source exists without allowing a
+/// key-only join to scan a secondary index for all sources.
+pub(super) const PURGE_TARGET_PINNED: &str =
+    "SELECT EXISTS (SELECT 1 FROM run_operation
+                    WHERE target_namespace = $1 AND target_workflow_id = $2
+                      AND (SELECT transition_seq FROM workflow_hot WHERE run_key = run_operation.source_run_key) IS NOT NULL)
+         OR EXISTS (SELECT 1 FROM run_intent WHERE target_namespace = $1 AND target_workflow_id = $2)
+         OR EXISTS (SELECT 1 FROM outbound_parent_reference WHERE parent_namespace_id = $1 AND parent_workflow_id = $2)";
+
 // Every purge page joins the visibility guard's OCC domain. In particular, a
 // purger paused before an earlier generation finished cannot delete a new one.
 async fn ordinary_purge_valid(
@@ -900,8 +917,10 @@ async fn ordinary_purge_valid(
     if phase != Some((BulkWritePhase::Purging.to_db_smallint(),)) {
         return Ok(false);
     }
-    let (protected,) = sqlx::query_as::<_, (bool,)>("SELECT EXISTS(SELECT 1 FROM workflow_hot WHERE run_key=$1) OR EXISTS(SELECT 1 FROM run_preparation WHERE target_run_key=$1 AND phase<>5)")
-        .bind(run.0).fetch_one(&mut **tx).await?;
+    let protected: bool = sqlx::query_scalar(PURGE_PROTECTED)
+        .bind(run.0)
+        .fetch_one(&mut **tx)
+        .await?;
     if protected {
         return Ok(false);
     }
@@ -921,14 +940,11 @@ async fn ordinary_purge_valid(
     .fetch_optional(&mut **tx)
     .await?;
     if let Some((namespace, workflow)) = identity {
-        // Logical deletion cancels ordinary source operations. Live operations
-        // still pin target proof, and open children pin every reset ancestor in
-        // their parent's workflow until their terminal intent takes over.
-        let (pinned,) = sqlx::query_as::<_, (bool,)>("SELECT \
-            EXISTS(SELECT 1 FROM run_operation o JOIN workflow_hot h ON h.run_key=o.source_run_key WHERE o.target_namespace=$1 AND o.target_workflow_id=$2) OR \
-            EXISTS(SELECT 1 FROM run_intent WHERE target_namespace=$1 AND target_workflow_id=$2) OR \
-            EXISTS(SELECT 1 FROM outbound_parent_reference WHERE parent_namespace_id=$1 AND parent_workflow_id=$2)")
-            .bind(namespace).bind(workflow).fetch_one(&mut **tx).await?;
+        let pinned: bool = sqlx::query_scalar(PURGE_TARGET_PINNED)
+            .bind(namespace)
+            .bind(workflow)
+            .fetch_one(&mut **tx)
+            .await?;
         if pinned {
             return Ok(false);
         }

@@ -4,7 +4,7 @@
 
 This design fills five gaps in the existing `tokeira-kernel` implementation to bring it in line with the architecture spec ([020-kernel.md](../../../docs/architecture/020-kernel.md)), and establishes a comprehensive test suite (property tests + golden transition tests) that pins the kernel's behavior.
 
-The existing kernel already implements the `Kernel` trait, `BasicKernel`, `TransitionBuilder`, all six top-level commands, seven workflow commands, request dedup, sticky affinity, and the 13-variant `Reject` enum. The changes are additive field additions and two new enum variants. Some new fields are non-optional (`workflow_task_timeout: Duration`, `attempt: u32`), which means existing call sites that construct `StartRequest`, `WorkflowState`, `WorkflowCommand::ScheduleActivity`, `ActivityState`, `HistoryEventKind::WorkflowExecutionStarted`, `HistoryEventKind::ActivityTaskScheduled`, and `DispatchOp::EnqueueActivityTask` will require updates to compile. No existing public API method signatures change.
+The kernel returns a transition or a typed rejection. [`.kiro/specs/v132-visibility-query-converter/`](../v132-visibility-query-converter/design.md) defines which completion errors leave the task untouched and which fail it.
 
 ### Scope
 
@@ -34,14 +34,14 @@ graph LR
 All new fields flow through the same path:
 1. Caller populates fields on `StartRequest` / `ActivityResolvedRequest` / `WorkflowCommand::ScheduleActivity`.
 2. `BasicKernel` copies them to `WorkflowState`, history events, and dispatch ops via `TransitionBuilder`.
-3. The kernel never interprets timeout values or retry policies — it is a pass-through recorder.
+3. Activity timeout validation is deterministic. It uses the command and the run timeout held in state.
 
 ### Design Decisions
 
 1. **`RetryPolicy` lives in `tokeira-types`** — it is a shared domain type referenced by kernel, runtime, and eventually edge/proto crates.
 2. **`workflow_task_timeout` is non-optional `Duration`** — the architecture spec mandates a default (typically 10s), so the kernel always has a value. The runtime provides the default if the caller omits it.
 3. **New `ActivityResolution` variants mirror Temporal's terminal states** — `TimedOut { timeout_type }` and `Canceled { details }` complete the activity lifecycle without changing the resolution dispatch pattern in `apply_activity_resolved`.
-4. **Activity timeout fields are `Option<Duration>`** — not all timeouts are set for every activity. The kernel passes them through without validation.
+4. **Activity timeouts** use `Option<Duration>` so the kernel can apply defaults before recording the effective durations.
 
 ## Components and Interfaces
 
@@ -223,28 +223,11 @@ The `WorkflowState` initializer gains the new timeout, retry, and attempt fields
 
 #### `apply_activity_resolved` (kernel.rs)
 
-The match on `ActivityResolution` gains two new arms:
-
-```rust
-ActivityResolution::TimedOut { timeout_type } => {
-    builder.emit(HistoryEventKind::ActivityTaskTimedOut {
-        activity_id: activity.activity_id.clone(),
-        timeout_type,
-    });
-}
-ActivityResolution::Canceled { details } => {
-    builder.emit(HistoryEventKind::ActivityTaskCanceled {
-        activity_id: activity.activity_id.clone(),
-        details,
-    });
-}
-```
-
-The existing post-match logic (remove from activities map, push `ActivityOp::Delete`, schedule WFT if none pending) applies identically to all four resolution variants.
+The direct resolution path checks the open run and activity before it checks cancellation and start state. For example, an unsolicited cancellation on a known activity gives `ActivityCancelNotRequested`. Only a timeout can resolve an unstarted activity through this command. A worker's token is checked separately (`service/history/api/respondactivitytaskcanceled/api.go:81-90 @ v1.32.0`). An accepted terminal event is buffered while a workflow task runs. The activity leaves the map immediately.
 
 #### `apply_workflow_command` for `ScheduleActivity` (kernel.rs)
 
-The `ActivityTaskScheduled` event, `ActivityState`, and `DispatchOp::EnqueueActivityTask` all gain the four timeout fields, copied from the `WorkflowCommand::ScheduleActivity` variant.
+The kernel requires a positive schedule-to-close or start-to-close timeout. It fills missing durations and caps them against the applicable timeouts. For example, a five-second start-to-close caps a ten-second heartbeat at five seconds. History, state and queued dispatch agree (`chasm/lib/activity/validator.go:171-216 @ v1.32.0`). [`.kiro/specs/v132-lifecycle-fidelity/`](../v132-lifecycle-fidelity/requirements.md) describes activity queue validation, which precedes timeout and duplicate checks.
 
 
 ## Data Models
@@ -320,15 +303,15 @@ pub struct WorkflowState {
 
 ### Property 2: Activity resolution event matches resolution variant
 
-*For any* open run with at least one activity and *for any* `ActivityResolution` variant (Completed, Failed, TimedOut, Canceled), when `ActivityResolved` is applied, the transition shall contain exactly one activity-terminal event whose kind matches the resolution variant and whose fields (activity_id, result/message/timeout_type/details) match the resolution payload.
+*For any* valid terminal resolution of a started activity, the kernel SHALL append or buffer exactly one matching activity terminal event. A cancellation requires a prior cancel request.
 
 **Validates: Requirements 4.1.3, 4.1.4**
 
-### Property 3: ScheduleActivity timeout pass-through
+### Property 3: ScheduleActivity timeout validation and normalization
 
-*For any* `ScheduleActivity` workflow command with arbitrary timeout values (`schedule_to_close_timeout`, `schedule_to_start_timeout`, `start_to_close_timeout`, `heartbeat_timeout`), when processed during `WorkflowTaskCompleted`, the emitted `ActivityTaskScheduled` event, the `ActivityState` entry in `next_state.activities`, and the `DispatchOp::EnqueueActivityTask` shall all carry timeout fields identical to the workflow command's values.
+*For any* otherwise valid activity schedule with an unused ID, the kernel SHALL return `BAD_SCHEDULE_ACTIVITY_ATTRIBUTES` through `InvalidCommandAttributes` if both close timeouts are absent or zero. For every accepted schedule, the event, state and any queued dispatch SHALL agree on the normalized durations.
 
-**Validates: Requirements 5.1.5, 5.1.6, 5.2.2, 5.3.2, 5.4.2**
+**Validates: Requirements 5.1.5, 5.1.6, 5.1.7, 5.2.2, 5.3.2, 5.4.2**
 
 ### Property 4: Event ID contiguity
 
@@ -338,7 +321,7 @@ pub struct WorkflowState {
 
 ### Property 5: Transition sequence increment
 
-*For any* valid `(LoadedRun, Command)` pair that produces a `Transition`, the `Transition`'s `expected_seq` shall equal the input `WorkflowState`'s `transition_seq` (or `TransitionSeq::ZERO` for `Absent`), and `next_state.transition_seq` shall equal `expected_seq + 1`.
+*For any* valid `(LoadedRun, Command)` pair that produces a state-changing `Transition`, the `Transition`'s `expected_seq` shall equal the input `WorkflowState`'s `transition_seq` (or `TransitionSeq::ZERO` for `Absent`), and `next_state.transition_seq` shall equal `expected_seq + 1`.
 
 **Validates: Requirements 6.2.1, 6.2.2, 8.1.4, 8.1.5**
 
@@ -350,7 +333,7 @@ pub struct WorkflowState {
 
 ### Property 7: Closed workflow no-schedule
 
-*For any* `Transition` where `next_state.status` is not `Running`: (a) `dispatch_ops` shall not contain `EnqueueWorkflowTask` or `EnqueueActivityTask`, (b) `next_state.pending_workflow_task` shall be `None`, and (c) `next_state.closed_at` shall be `Some`.
+*For any* `Transition` that closes the run: (a) `dispatch_ops` shall not contain `EnqueueWorkflowTask` or `EnqueueActivityTask`, (b) `next_state.pending_workflow_task` shall be `None`, and (c) `next_state.closed_at` shall be `Some`.
 
 **Validates: Requirements 6.4.1, 6.4.2, 6.4.3**
 
@@ -368,16 +351,16 @@ pub struct WorkflowState {
 
 ### Property 10: Request dedup correctness
 
-*For any* `Start` or `Signal` command that produces a `Transition`, the `request_dedupe_ops` shall contain exactly one entry with the command's `request_id`. *For any* `WorkflowTaskStarted`, `WorkflowTaskCompleted`, `ActivityResolved`, or `TimerDue` command that produces a `Transition`, the `request_dedupe_ops` shall be empty.
+*For any* successful `Start` or `Signal`, the kernel SHALL record the request ID once. Task start, ordinary task completion, activity resolution and timer delivery SHALL carry no deduplication entry. A discarded speculative completion SHALL identify the task by sequence and attempt.
 
 **Validates: Requirements 8.2.1, 8.2.2**
 
 
 ## Error Handling
 
-The kernel's error model is unchanged. All errors are expressed through the `Reject` enum, which is already comprehensive for Feature 1's command set.
+The kernel checks that the run is open, the task exists and has started, the sequence matches, and then the attempt and started event ID match. A forced task while paused fails before command order is considered (`service/history/api/respondworkflowtaskcompleted/api.go:202-219 @ v1.32.0`).
 
-### Existing Reject Variants (unchanged)
+### Rejections exercised by the foundation tests
 
 | Variant | Trigger |
 |---------|---------|
@@ -386,23 +369,22 @@ The kernel's error model is unchanged. All errors are expressed through the `Rej
 | `RunClosed(status)` | Command on closed run |
 | `NoPendingWorkflowTask` | WFT start/complete with no pending WFT |
 | `WorkflowTaskSeqMismatch` | Logical seq mismatch |
-| `WorkflowTaskAlreadyStarted` | WFT start when already started |
+| `WorkflowTaskAlreadyStarted` | A task start matches the sequence of an already started task. |
 | `WorkflowTaskTokenMismatch` | Token attempt/started_event_id mismatch |
 | `WorkflowTaskNotStarted` | WFT complete when not started |
-| `DuplicateActivityId` | ScheduleActivity with existing activity_id |
-| `DuplicateTimerId` | StartTimer with existing timer_id |
+| `InvalidCommandAttributes` with `SCHEDULE_ACTIVITY_DUPLICATE_ID` | An activity ID is open after validation, input size and pending count checks. |
+| `InvalidCommandAttributes` with `START_TIMER_DUPLICATE_ID` | A validated timer ID is open. |
 | `UnknownActivity` | ActivityResolved for unknown activity |
-| `UnknownTimer` | TimerDue for unknown timer |
-| `CommandsAfterClose` | Workflow command after close in same WFT |
+| `UnknownTimer` | TimerDue for an absent timer or a deadline in a later millisecond |
+| `CommandsAfterClose { index }` | A direct kernel command follows a successful close. |
 
-No new `Reject` variants are needed for this feature. The new `ActivityResolution::TimedOut` and `Canceled` variants follow the same code path as `Completed` and `Failed` — the activity must exist (or `UnknownActivity`), and the post-resolution logic is identical.
+A direct activity resolution can also give `ActivityCancelNotRequested` or `ActivityResponseBeforeStart`. Neither error removes the pending activity.
 
 ### Error Propagation
 
-The kernel returns `Result<Transition, Reject>`. The runtime layer is responsible for:
-- Translating `Reject` into appropriate gRPC status codes at the edge.
-- Logging rejection details for observability.
-- Deciding whether to retry (e.g., on `WorkflowTaskSeqMismatch` after a reload).
+On the wire, a close must be last. The edge checks declared command types and passes a sequence error to the kernel. After the task and pause checks, `RefusedOnReceipt` gives `InvalidArgument` without committing. For example, a stale task with a close followed by a timer gives `Workflow task not found.` before the sequence error. A matching task gets the sequence error before any command runs (`service/history/api/command_attr_validator.go:637-676 @ v1.32.0`).
+
+`InvalidCommandAttributes` discards the proposed completion. The runtime submits a workflow task failure and the RPC returns `InvalidArgument` with the cause and message. For example, a duplicate timer on the first attempt records `WorkflowTaskFailed`. On later attempts the same error returns without another failure event. `UNHANDLED_COMMAND` is the exception to that retry rule (`service/history/api/respondworkflowtaskcompleted/api.go:510-519,776-779 @ v1.32.0`).
 
 
 ## Testing Strategy
@@ -465,7 +447,7 @@ Each sub-strategy generates a `WorkflowState` in the right shape for the command
 |---|----------|---------|
 | 1 | Start field pass-through | Round-trip / invariant |
 | 2 | Activity resolution event matches variant | Invariant |
-| 3 | ScheduleActivity timeout pass-through | Round-trip / invariant |
+| 3 | ScheduleActivity timeout validation and normalization | Invariant |
 | 4 | Event ID contiguity | Invariant |
 | 5 | Transition sequence increment | Invariant |
 | 6 | At-most-one pending WFT | Invariant |
@@ -496,19 +478,19 @@ mod helpers {
 }
 ```
 
-**Golden Test Groups (10 success paths + 15 rejection paths):**
+**Golden tests for successful commands and rejections**
 
 Success paths:
 1. Start from Absent — full transition assertion including new timeout/retry fields
 2. Signal with no pending WFT — WFT scheduled
 3. Signal with pending WFT — no second WFT
-4. WorkflowTaskStarted — sticky affinity recorded
+4. WorkflowTaskStarted — starting on the recorded sticky queue preserves affinity and uses the scheduled attempt.
 5. WorkflowTaskCompleted with ScheduleActivity + StartTimer — including timeout fields
 6. WorkflowTaskCompleted with CompleteWorkflow — terminal close
 7. WorkflowTaskCompleted with FailWorkflow — terminal close
 8. ActivityResolved (Completed) — WFT scheduled
 9. ActivityResolved (TimedOut) — new variant, WFT scheduled
-10. ActivityResolved (Canceled) — new variant, WFT scheduled
+10. ActivityResolved (Canceled) for a started activity with cancellation requested — WFT scheduled.
 11. TimerDue — WFT scheduled
 
 Rejection paths (15 tests):
@@ -522,11 +504,11 @@ Rejection paths (15 tests):
 8. WFT Completed not started → `WorkflowTaskNotStarted`
 9. WFT Completed seq mismatch → `WorkflowTaskSeqMismatch`
 10. WFT Completed token mismatch → `WorkflowTaskTokenMismatch`
-11. ScheduleActivity duplicate → `DuplicateActivityId`
-12. StartTimer duplicate → `DuplicateTimerId`
+11. Duplicate activity → `InvalidCommandAttributes` with `Reported(22)` and the activity ID.
+12. Duplicate timer → `InvalidCommandAttributes` with `Reported(12)` and the timer ID.
 13. ActivityResolved unknown → `UnknownActivity`
 14. TimerDue unknown → `UnknownTimer`
-15. Commands after close → `CommandsAfterClose`
+15. Direct kernel command after a successful close → `CommandsAfterClose` at the following index.
 
 ### Downstream Call-Site Updates
 

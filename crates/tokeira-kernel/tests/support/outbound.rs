@@ -29,7 +29,7 @@ proptest! {
                 reapply_exclude_signal: false, reapply_exclude_update: false, reapply_exclude_all: false,
                 post_reset_versioning_overrides: vec![VersioningOverrideChange::Set(VersioningOverride::AutoUpgrade), VersioningOverrideChange::Clear],
                 expected_current_run_key: None, reason: "reason".into(), request: context.clone(), now: reset_at,
-            }, reapply, refused_child_starts: Default::default(), workflow_task_failure: Payload::new("fork"),
+            }, reapply, workflow_task_failure: Payload::new("fork"),
             activity_failures: [("running".into(), Payload::new("activity"))].into_iter().collect(),
             history_size_bytes: 2048, advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
         };
@@ -63,7 +63,7 @@ proptest! {
     ) {
         let now = fixed_now();
         let mut state = with_child(make_open_state(now), "child", 21, ParentClosePolicy::Abandon, started);
-        let first = state.children[&WorkflowId("child".into())].child_run_id.unwrap_or_default();
+        let first = state.children[&21].child_run_id.unwrap_or_default();
         let final_run = RunId(format!("{:032x}", u128::from(seed) + 1).parse().unwrap());
         if buffered { state = with_pending_wft(state, 45, Some(20), 1); }
         let payload = tokeira_types::Payload::new(seed.to_le_bytes().to_vec());

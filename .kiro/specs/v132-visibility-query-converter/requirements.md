@@ -897,12 +897,9 @@ in development and in production, including the error that tells me how to fix i
     cancel of no pending Nexus operation gives
     `BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES`. A cancel of an activity
     or operation whose finish is buffered records the cancel request and
-    nothing else. A child start whose workflow ID a pending child holds
-    does not fail the task: its initiated event is recorded, and after the
-    completion's other events its start fails with
-    `WORKFLOW_ALREADY_EXISTS` and a workflow task is scheduled unless one
-    is pending. A completion that closes the run records no failure, and
-    the pending child keeps its place.
+    nothing else. WHEN a valid child start names a pending child's workflow
+    ID, THE server SHALL admit it under the
+    [child workflow ID contract](../v132-child-workflow-ids/requirements.md).
 27. WHEN a terminate, cancel, pause or unpause names a run ID, THE server
     SHALL act on that run, closed or not, and on the current run when the
     ID is empty. WHEN a terminate or cancel carries a first execution run

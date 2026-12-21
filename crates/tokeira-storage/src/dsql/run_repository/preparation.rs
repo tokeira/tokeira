@@ -24,6 +24,12 @@ const READY: i16 = 2;
 const PURGING: i16 = 3;
 const PUBLISHED: i16 = 4;
 const RECONCILED: i16 = 5;
+
+/// A missing hot row alone cannot rule out an invisible bulk write.
+pub(super) const TARGET_OCCUPIED: &str =
+    "SELECT (SELECT transition_seq FROM workflow_hot WHERE run_key = $1) IS NOT NULL
+         OR EXISTS (SELECT 1 FROM run_bulk_write WHERE run_key = $1)";
+
 macro_rules! header_select { () => { "SELECT preparation_id,request_key,target_run_key,run_id,started_at_data,source_home,generation,phase,manifest_version,manifest_digest,manifest_data,manifest_parts FROM run_preparation" }; }
 type Header = (
     Uuid,
@@ -220,8 +226,10 @@ impl DsqlRunRepository {
                 }
                 record.token
             } else {
-                let (occupied,) = sqlx::query_as::<_, (bool,)>("SELECT EXISTS(SELECT 1 FROM workflow_hot WHERE run_key=$1) OR EXISTS(SELECT 1 FROM run_bulk_write WHERE run_key=$1)")
-                    .bind(state.run_key.0).fetch_one(&mut *tx).await?;
+                let occupied: bool = sqlx::query_scalar(TARGET_OCCUPIED)
+                    .bind(state.run_key.0)
+                    .fetch_one(&mut *tx)
+                    .await?;
                 ensure!(!occupied, "preparation target already has run storage");
                 claim_creation(&mut tx, state.run_key, proposed_token.generation).await?;
                 sqlx::query("INSERT INTO run_preparation(preparation_id,request_key,target_run_key,run_id,started_at_data,source_home,generation,phase,manifest_version,manifest_digest,manifest_data,manifest_parts) VALUES($1,$2,$3,$4,$5,$6,$7,$8,1,$9,$10,$11)")

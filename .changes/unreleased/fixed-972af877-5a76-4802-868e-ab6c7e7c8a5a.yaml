@@ -1,0 +1,5 @@
+kind: fixed
+body: Child-only signals and cancellation requests check that the sending workflow run is the target’s parent.
+time: 2026-12-21T00:50:30+00:00
+custom:
+    Slice: 972af877-5a76-4802-868e-ab6c7e7c8a5a

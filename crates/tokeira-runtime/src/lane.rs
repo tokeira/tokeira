@@ -214,6 +214,9 @@ pub struct LaneHandle {
 /// outcome cannot borrow a replacement acquisition, even at the same lease epoch.
 #[derive(Clone, Debug)]
 pub(crate) struct OutboundSubmission {
+    /// Derived at the receiver from the committed external initiation. A
+    /// sending peer cannot assert or suppress the parent restriction.
+    pub(crate) required_parent: Option<(tokeira_types::WorkflowId, RunId)>,
     pub(crate) attempt: crate::outbound::driver::Attempt,
     pub(crate) source_fence: tokeira_storage::WriteFence,
     pub(crate) authority: tokeira_storage::DeliveryGuard,
@@ -2963,6 +2966,23 @@ where
             }
             Err(error) => return Err(error),
         };
+        // Check the exact image each OCC attempt would commit. Neither
+        // command changes parentage. Signal validation comes first and a
+        // closed cancel succeeds even for an unrelated sender. An open
+        // duplicate cancel still needs the same parent. Refuse before any
+        // effects or receipt can escape (service/history/api/signalworkflow/api.go:45-85
+        // and service/history/api/requestcancelworkflow/api.go:46-79 @ v1.32.0).
+        if let Some((workflow, run)) = outbound.and_then(|s| s.required_parent.as_ref())
+            && transition.next_state.is_open()
+            && (transition.next_state.parent_workflow_id.as_ref() != Some(workflow)
+                || transition.next_state.parent_run_id != Some(*run))
+        {
+            if cached {
+                cache.evict(run_key);
+                continue;
+            }
+            return Err(KernelRejected(tokeira_kernel::Reject::MissingRun).into());
+        }
         // The backlinks join the transition before its fenced commit: they are
         // part of the run's image, never a side map.
         crate::signal_backlinks::record(repo, backlink_previous.as_ref(), command, &mut transition)
@@ -3487,7 +3507,8 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 { .. } => {
             "ChildWorkflowExecutionTimedOut"
         }
-        HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. } => {
+        HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }
+        | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly { .. } => {
             "SignalExternalWorkflowExecutionInitiated"
         }
         HistoryEventKind::ExternalWorkflowExecutionSignaled { .. }
@@ -3498,7 +3519,9 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         | HistoryEventKind::SignalExternalWorkflowExecutionFailedV2 { .. } => {
             "SignalExternalWorkflowExecutionFailed"
         }
-        HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. } => {
+        HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly { .. }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason { .. } => {
             "RequestCancelExternalWorkflowExecutionInitiated"
         }
         HistoryEventKind::ExternalWorkflowExecutionCancelRequested { .. } => {
@@ -4986,6 +5009,7 @@ mod tests {
             activities: BTreeMap::<String, ActivityState>::new(),
             timers: BTreeMap::new(),
             children: BTreeMap::new(),
+            closed_children_for_describe: None,
             pending_external_signals: BTreeMap::new(),
             pending_external_cancels: BTreeMap::new(),
             pending_updates: BTreeMap::new(),

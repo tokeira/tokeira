@@ -27,7 +27,7 @@ async fn legacy_source(repo: &InMemoryStore, index: u8, child: bool) -> Workflow
     let event = state.last_event_id + 1;
     let kind = if child {
         state.children.insert(
-            WorkflowId("child".into()),
+            event,
             ChildWorkflowState {
                 child_workflow_id: WorkflowId("child".into()),
                 namespace_id: state.namespace_id,
@@ -316,5 +316,56 @@ proptest! {
             }
             Ok(())
         })?;
+    }
+}
+
+#[tokio::test]
+async fn repair_recognizes_child_only_external_initiations() {
+    for (signal, mut event) in [
+        (true, crate::codec::child_tests::external_event(true, true)),
+        (
+            false,
+            crate::codec::child_tests::external_event(false, true),
+        ),
+        (false, crate::codec::child_tests::reason_event(false)),
+        (false, crate::codec::child_tests::reason_event(true)),
+    ] {
+        let repo = InMemoryStore::default();
+        let mut source = legacy_source(&repo, 0, false).await;
+        event.event_id = source.last_event_id;
+        repo.inner
+            .lock()
+            .await
+            .history
+            .get_mut(&source.run_key)
+            .unwrap()
+            .last_mut()
+            .unwrap()
+            .kind = event.kind;
+        let entry = source
+            .pending_external_signals
+            .get_mut(&source.last_event_id)
+            .unwrap();
+        entry.target_namespace_id = NamespaceId(uuid::Uuid::nil());
+        entry.target_workflow_id = WorkflowId("x".into());
+        entry.signal_name = "s".into();
+        if !signal {
+            source.pending_external_cancels.insert(
+                source.last_event_id,
+                tokeira_kernel::PendingExternalCancel {
+                    initiated_event_id: entry.initiated_event_id,
+                    target_namespace_id: entry.target_namespace_id,
+                    target_namespace: None,
+                    target_workflow_id: entry.target_workflow_id.clone(),
+                    target_run_id: None,
+                },
+            );
+            source.pending_external_signals.clear();
+        }
+        for metadata in [None, Some(Default::default())] {
+            source.outbound = metadata;
+            let (_, issues) = classify(&repo, source.clone(), &[]).await.unwrap();
+            assert!(issues.is_empty(), "{issues:?}");
+        }
     }
 }

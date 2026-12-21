@@ -33,9 +33,9 @@ impl TerminalCause {
     }
 
     fn from_error(error: &anyhow::Error, signal: bool) -> Option<Self> {
-        // These are the only definitive target refusals (processSignalExecution /
-        // processCancelExecution, transfer_queue_active_task_executor.go @ v1.31.0).
-        // Unknown errors, including misleading text, retain the obligation.
+        // Only typed terminal refusals resolve the initiation. Unknown errors
+        // retain it for retry even when their text resembles a terminal cause
+        // (service/history/transfer_queue_active_task_executor.go:599-613,747-766 @ v1.32.0).
         match error.downcast_ref::<KernelRejected>() {
             Some(KernelRejected(tokeira_kernel::Reject::MissingRun)) => {
                 Some(Self::MissingExecution)
@@ -72,27 +72,63 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 run: source.run_key,
                 detail: "external initiation history missing",
             })?;
-        let (namespace_id, workflow_id, run_id, _signal_data) = match &event.kind {
+        let (namespace_id, workflow_id, run_id, metadata) = match &event.kind {
             HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
                 namespace_id,
                 target_workflow_id,
                 target_run_id,
-                signal_name,
-                input,
-                header,
+                workflow_task_completed_event_id,
+                control,
                 ..
-            } if signal => (
-                *namespace_id,
-                target_workflow_id,
-                *target_run_id,
-                Some((signal_name, input, header)),
-            ),
-            HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
+            }
+            | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly {
                 namespace_id,
                 target_workflow_id,
                 target_run_id,
+                workflow_task_completed_event_id,
+                control,
                 ..
-            } if !signal => (*namespace_id, target_workflow_id, *target_run_id, None),
+            }
+            | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
+                namespace_id,
+                target_workflow_id,
+                target_run_id,
+                workflow_task_completed_event_id,
+                control,
+                ..
+            }
+            | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly {
+                namespace_id,
+                target_workflow_id,
+                target_run_id,
+                workflow_task_completed_event_id,
+                control,
+                ..
+            }
+            | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason {
+                namespace_id,
+                target_workflow_id,
+                target_run_id,
+                workflow_task_completed_event_id,
+                control,
+                ..
+            } if signal
+                == matches!(
+                    &event.kind,
+                    HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }
+                        | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly { .. }
+                ) =>
+            {
+                (
+                    *namespace_id,
+                    target_workflow_id,
+                    *target_run_id,
+                    tokeira_kernel::ExternalResolutionMetadata {
+                        workflow_task_completed_event_id: *workflow_task_completed_event_id,
+                        control: control.clone(),
+                    },
+                )
+            }
             _ => {
                 return Err(RecoveryError::InvalidIdentity {
                     run: source.run_key,
@@ -100,22 +136,6 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 }
                 .into());
             }
-        };
-        let metadata = match &event.kind {
-            HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
-                workflow_task_completed_event_id,
-                control,
-                ..
-            }
-            | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
-                workflow_task_completed_event_id,
-                control,
-                ..
-            } => tokeira_kernel::ExternalResolutionMetadata {
-                workflow_task_completed_event_id: *workflow_task_completed_event_id,
-                control: control.clone(),
-            },
-            _ => unreachable!("initiation kind validated above"),
         };
         let target_namespace = match &self.namespace_resolver {
             Some(resolver) => resolver.name_for_id(namespace_id).await?,
@@ -156,8 +176,8 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 )
                 .await;
             // Read evidence after every reply, including an apparent failure.
-            // Cancellation of an already-closed/cancelled target is a verified
-            // success without new history (requestcancelworkflow/api.go @ v1.31.0).
+            // Closed targets and repeated requests can succeed without
+            // recording a new cause (service/history/api/requestcancelworkflow/api.go:46-53,73-79 @ v1.32.0).
             if self
                 .external_provenance(&execution, &request_id, &row)
                 .await?
@@ -173,7 +193,16 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         None
                     }
                     Err(error) => match TerminalCause::from_error(&error, signal) {
-                        Some(cause) => Some(cause),
+                        Some(cause) => {
+                            // A refusal has no commit-time current pointer check.
+                            // Retry against a successor published during delivery.
+                            if run_id.is_none()
+                                && self.external_target(&execution).await? != Some(target)
+                            {
+                                return Err(RecoveryError::Obsolete.into());
+                            }
+                            Some(cause)
+                        }
                         None => return Err(error),
                     },
                     _ => anyhow::bail!("external destination outcome remains unverified"),
@@ -249,9 +278,10 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         if execution.run_id.is_some() {
             self.repo.resolve_execution(execution).await
         } else {
-            // A closed current run still answers idempotent signal requests and
-            // successful cancellation. The open-run index alone loses that
-            // behavior (signalworkflow/api.go and requestcancelworkflow/api.go @ v1.31.0).
+            // The open-run index would hide a closed current run that can
+            // still acknowledge a duplicate signal or a cancellation
+            // (service/history/api/signalworkflow/api.go:45-57 and
+            // service/history/api/requestcancelworkflow/api.go:46-53 @ v1.32.0).
             self.repo
                 .find_latest_run(execution.namespace_id, &execution.workflow_id)
                 .await

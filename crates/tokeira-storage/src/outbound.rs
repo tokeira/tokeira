@@ -229,12 +229,12 @@ pub struct OutboundPage<K, V> {
 /// an incarnation that is still derived. A source lease is not a target fence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeliveryGuard {
-    /// Child creation also fences the current execution used to evaluate its
-    /// reuse policy; a newer closed execution must not bypass that evaluation.
-    ChildStart {
-        /// Exact pending child initiation.
+    /// Fence the execution used for a child's reuse decision or an unpinned
+    /// external command. A concurrent successor forces fresh target selection.
+    CurrentOperation {
+        /// Exact pending initiation.
         incarnation: OperationIncarnation,
-        /// Current pointer observed before applying the accepted reuse policy.
+        /// Current pointer observed at target selection.
         expected_current: Option<RunKey>,
     },
     /// Operation incarnation still derived from the current source state.
@@ -259,7 +259,7 @@ impl DeliveryGuard {
     #[must_use]
     pub fn operation(self) -> Option<OperationIncarnation> {
         match self {
-            Self::Operation { incarnation, .. } | Self::ChildStart { incarnation, .. } => {
+            Self::Operation { incarnation, .. } | Self::CurrentOperation { incarnation, .. } => {
                 Some(incarnation)
             }
             Self::Intent(_) | Self::CurrentIntent { .. } => None,
@@ -485,7 +485,7 @@ pub fn derive_close_intents(
                 ..
             } => {
                 children.insert(
-                    child_workflow_id.clone(),
+                    event.event_id,
                     ChildWorkflowState {
                         child_workflow_id: child_workflow_id.clone(),
                         namespace_id: *namespace_id,
@@ -502,37 +502,59 @@ pub fn derive_close_intents(
             HistoryEventKind::ChildWorkflowExecutionStarted {
                 child_workflow_id,
                 child_run_id,
+                initiated_event_id,
                 ..
             } => {
-                if let Some(child) = children.get_mut(child_workflow_id) {
+                if let Some(child) = children.get_mut(initiated_event_id)
+                    && child.child_workflow_id == *child_workflow_id
+                {
                     child.child_run_id = Some(*child_run_id);
                 }
             }
             HistoryEventKind::StartChildWorkflowExecutionFailed {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionCompleted {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionFailed {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionCanceled {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTerminated {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTimedOut {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 {
-                child_workflow_id, ..
-            } => {
-                children.remove(child_workflow_id);
+                child_workflow_id,
+                initiated_event_id,
+                ..
+            } if children
+                .get(initiated_event_id)
+                .is_some_and(|child| child.child_workflow_id == *child_workflow_id) =>
+            {
+                children.remove(initiated_event_id);
             }
             _ => {}
         }
@@ -611,9 +633,8 @@ pub fn derive_close_intents(
                 },
             );
         }
-        let mut children: Vec<_> = children.into_values().collect();
-        children.sort_by_key(|child| child.initiated_event_id);
-        for (ordinal, child) in children.into_iter().enumerate() {
+        // The initiation key preserves the existing close ordinal order.
+        for (ordinal, child) in children.into_values().enumerate() {
             if child.parent_close_policy == ParentClosePolicy::Abandon {
                 continue;
             }

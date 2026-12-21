@@ -14,6 +14,23 @@ use super::{
 const READ_HOT_STATE: &str =
     "SELECT state_data, history_size_bytes, state_parts FROM workflow_hot WHERE run_key = $1";
 
+/// V004 gives each run one non-null `transition_seq`. No secondary index
+/// carries it, whereas any of them can cover `SELECT 1` or `SELECT run_key`.
+/// Boolean guards must consume the scalar with `IS NOT NULL` because
+/// `EXISTS` can discard its projection and scan the recovery index again.
+pub(super) const PROBE_HOT_RUN: &str = "SELECT transition_seq FROM workflow_hot WHERE run_key = $1";
+
+/// DSQL treats `FOR UPDATE` as a write of the matching row for conflict
+/// detection. Both publication paths fence that row by run key. An absent
+/// row still needs the separate creation claim.
+pub(super) const LOCK_HOT_RUN: &str =
+    "SELECT transition_seq FROM workflow_hot WHERE run_key = $1 FOR UPDATE";
+
+/// The shard alone is covered by the recovery and shard indexes.
+#[cfg(test)]
+pub(super) const READ_HOT_SHARD: &str =
+    "SELECT shard_id, transition_seq FROM workflow_hot WHERE run_key = $1";
+
 /// Bind both primary keys so even a hash join builds from at most one
 /// reservation. Publication moves the pointer and removes that reservation
 /// together, so a single statement sees the successor on either side.
@@ -106,6 +123,15 @@ const HISTORY_BATCH_PAGE: usize = 64;
 pub(super) const READ_HISTORY_EVENT_BATCH_SQL: &str = "
     SELECT first_event_id, last_event_id, transition_seq, events_data, events_parts,
         principals_data, principals_parts
+    FROM history_batch
+    WHERE run_key = $1 AND NOT EXISTS (SELECT 1 FROM run_preparation WHERE target_run_key = $1 AND phase < 4) AND first_event_id <= $2
+    ORDER BY first_event_id DESC
+    LIMIT 1";
+
+/// A reset only needs to identify the writing transition. Keep the seek and
+/// publication fence of [`READ_HISTORY_EVENT_BATCH_SQL`] without fetching payloads.
+pub(super) const READ_HISTORY_EVENT_SEQUENCE_SQL: &str = "
+    SELECT last_event_id, transition_seq
     FROM history_batch
     WHERE run_key = $1 AND NOT EXISTS (SELECT 1 FROM run_preparation WHERE target_run_key = $1 AND phase < 4) AND first_event_id <= $2
     ORDER BY first_event_id DESC
@@ -273,11 +299,10 @@ impl DsqlRunRepository {
                     &execution.workflow_id,
                     requested_run_id,
                 );
-                let row =
-                    sqlx::query_as::<_, (i32,)>("SELECT 1 FROM workflow_hot WHERE run_key = $1")
-                        .bind(run_key.0)
-                        .fetch_optional(permit.connection()?)
-                        .await?;
+                let row = sqlx::query(PROBE_HOT_RUN)
+                    .bind(run_key.0)
+                    .fetch_optional(permit.connection()?)
+                    .await?;
                 return Ok(row.map(|_| run_key));
             }
 
@@ -529,6 +554,38 @@ impl DsqlRunRepository {
             .into_iter()
             .map(|attributed| attributed.event)
             .collect())
+    }
+
+    /// A seek beyond the end still finds the last batch. Its upper bound
+    /// distinguishes a missing event from one written by that transition.
+    pub(super) async fn do_history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<TransitionSeq>> {
+        record_dsql_operation!(
+            self,
+            "history_event_sequence",
+            Some(self.shard_for_run_key(run_key)),
+            {
+                let mut permit = self.director.acquire(DbClass::Read).await?;
+                let row = sqlx::query_as::<_, (i64, i64)>(READ_HISTORY_EVENT_SEQUENCE_SQL)
+                    .bind(run_key.0)
+                    .bind(event_id)
+                    .fetch_optional(permit.connection()?)
+                    .await?;
+                metrics::record_dsql_rows_read(
+                    "history_event_sequence",
+                    usize::from(row.is_some()),
+                );
+                match row {
+                    Some((last, seq)) if event_id <= last => Ok(Some(TransitionSeq(
+                        convert::u64_from_i64(seq, "history transition_seq")?,
+                    ))),
+                    _ => Ok(None),
+                }
+            }
+        )
     }
 
     #[instrument(name = "dsql.read_history_event", skip(self), fields(run_key = %run_key.0, event_id))]

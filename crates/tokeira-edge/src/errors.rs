@@ -568,6 +568,18 @@ impl From<anyhow::Error> for EdgeError {
             return Self::FailedPrecondition("activity is already paused".into());
         }
         if let Some(tokeira_runtime::KernelRejected(
+            error @ tokeira_kernel::Reject::InconsistentResetChild(_),
+        )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
+        {
+            // The mask hashes the gRPC status error, including its prefix
+            // (service/frontend/fx.go:287-291, common/rpc/interceptor/service_error_interceptor.go:54-63,
+            // common/rpc/interceptor/mask_internal_error.go:67-86 @ v1.32.0).
+            return crate::workflow_service::masked_internal_error(
+                &format!("rpc error: code = Internal desc = {error}"),
+                "ResetWorkflowExecution",
+            );
+        }
+        if let Some(tokeira_runtime::KernelRejected(
             tokeira_kernel::Reject::ResetConstraintViolation { reason },
         )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
         {
@@ -829,6 +841,28 @@ impl From<anyhow::Error> for EdgeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_child_errors_mask_the_internal_grpc_status() {
+        for (action, hash) in [
+            ("initiation-failed", "c82dc671"),
+            ("completed", "a53869a5"),
+            ("failed", "5cde9b88"),
+            ("canceled", "e0ac2139"),
+            ("terminated", "cde87bf0"),
+            ("timedout", "712505db"),
+        ] {
+            let error = tokeira_runtime::KernelRejected(
+                tokeira_kernel::Reject::InconsistentResetChild(action),
+            );
+            let status = tonic::Status::from(EdgeError::from(anyhow::Error::new(error)));
+            assert_eq!(status.code(), tonic::Code::Internal);
+            assert_eq!(
+                status.message(),
+                format!("something went wrong, please retry ({hash})")
+            );
+        }
+    }
 
     #[test]
     fn namespace_errors_carry_the_v1_31_0_messages() {

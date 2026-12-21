@@ -314,10 +314,8 @@ pub fn verified_legacy_child(
     initiation: i64,
     child: &WorkflowState,
 ) -> bool {
-    parent.children.values().any(|pending| {
-        pending.initiated_event_id == initiation
-            && pending.namespace_id == child.namespace_id
-            && pending.child_workflow_id == child.workflow_id
+    parent.children.get(&initiation).is_some_and(|pending| {
+        pending.namespace_id == child.namespace_id && pending.child_workflow_id == child.workflow_id
     }) && child.parent_run_key == Some(parent.run_key)
         && child.parent_namespace_id == Some(parent.namespace_id)
         && child.parent_workflow_id.as_ref() == Some(&parent.workflow_id)
@@ -340,9 +338,8 @@ pub(crate) async fn classify<R: RunRepository + ?Sized>(
                 && state.is_open()
                 && state
                     .children
-                    .values()
-                    .any(|child| child.initiated_event_id == repair.initiation
-                        && child.child_run_id.is_none()),
+                    .get(&repair.initiation)
+                    .is_some_and(|child| child.child_run_id.is_none()),
             "repair must name an unresolved legacy child initiation"
         );
         ensure!(
@@ -372,6 +369,7 @@ pub(crate) async fn classify<R: RunRepository + ?Sized>(
                         matches!(
                             event.kind,
                             HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }
+                                | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly { .. }
                         )
                     })
                 }
@@ -380,6 +378,8 @@ pub(crate) async fn classify<R: RunRepository + ?Sized>(
                         matches!(
                             event.kind,
                             HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. }
+                                | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly { .. }
+                                | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason { .. }
                         )
                     })
                 }
@@ -441,8 +441,17 @@ pub(crate) async fn classify<R: RunRepository + ?Sized>(
             {
                 let event = repo.read_history_event(state.run_key, initiation).await?;
                 if !event.as_ref().is_some_and(|event| event.event_id == initiation && match kind {
-                    "external-signal" => matches!(event.kind, HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }),
-                    "external-cancel" => matches!(event.kind, HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. }),
+                    "external-signal" => matches!(
+                        event.kind,
+                        HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }
+                            | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly { .. }
+                    ),
+                    "external-cancel" => matches!(
+                        event.kind,
+                        HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. }
+                            | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly { .. }
+                            | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason { .. }
+                    ),
                     _ => matches!(event.kind, HistoryEventKind::NexusOperationScheduled { .. }),
                 }) {
                     let mut issue = unresolved(&state, &digest, initiation, "initiation_history"); issue.kind = kind.into(); issues.push(issue);

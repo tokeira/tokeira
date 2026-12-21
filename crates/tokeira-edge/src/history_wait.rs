@@ -489,6 +489,14 @@ where
             .await
     }
 
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<tokeira_types::TransitionSeq>> {
+        self.inner.history_event_sequence(run_key, event_id).await
+    }
+
     async fn read_history_event(
         &self,
         run_key: RunKey,
@@ -1148,7 +1156,7 @@ mod tests {
         let mut source = pinned_start_transition(namespace, &version);
         source.next_state.workflow_id = WorkflowId("parent".into());
         source.next_state.children.insert(
-            old.workflow_id.clone(),
+            1,
             tokeira_kernel::ChildWorkflowState {
                 child_workflow_id: old.workflow_id.clone(),
                 namespace_id: namespace,
@@ -1185,7 +1193,7 @@ mod tests {
         let last_new = successor.history_events.last().unwrap().event_id;
         let mut old_waiter = waits.receiver(old.run_key, old.last_event_id).await;
         let mut new_waiter = waits.receiver(new, 0).await;
-        let guard = tokeira_storage::DeliveryGuard::ChildStart {
+        let guard = tokeira_storage::DeliveryGuard::CurrentOperation {
             incarnation: row.incarnation,
             expected_current: Some(old.run_key),
         };

@@ -71,6 +71,9 @@ use chasm_extensions::{
 #[cfg(feature = "chasm-extensions")]
 pub use chasm_extensions::{EngineBuilder, NodeBuilder};
 
+mod child_describe;
+#[cfg(test)]
+mod child_describe_tests;
 mod connection;
 pub mod correlation_format;
 #[cfg(all(test, feature = "dsql-integration"))]
@@ -6086,13 +6089,10 @@ where
         let (loaded, stats) = self.repo.load_run_with_stats(run_key).await?;
         match loaded {
             LoadedRun::Existing(state) => {
-                // Describe surfaces history size and external-payload statistics
-                // (`describeworkflow/api.go:126,166 @ v1.31.0`). Both are
-                // state-maintained: the History Size is the statistic storage
-                // advances with every committed batch, the same number the
-                // continue-as-new advice and visibility read, and the payload
-                // statistics accumulate on the kernel state. No history read
-                // happens here (continue-as-new-advice, Requirements 7.1, 7.2).
+                // Only older closed runs need child history. Statistics
+                // still come directly from the selected image and its stats.
+                let pending_children =
+                    child_describe::pending_children(self.repo.as_ref(), &state).await?;
                 let history_size_bytes = stats.history_size_bytes;
                 let external_payload_count = state.external_payload_count;
                 let external_payload_size_bytes = state.external_payload_size_bytes;
@@ -6236,20 +6236,7 @@ where
                             },
                         )
                         .collect(),
-                    pending_children: state
-                        .children
-                        .values()
-                        .map(|child| tokeira_edge::translate::PendingChildDescription {
-                            workflow_id: child.child_workflow_id.0.clone(),
-                            run_id: child
-                                .child_run_id
-                                .as_ref()
-                                .map(|run_id| run_id.0.to_string()),
-                            workflow_type: String::new(),
-                            initiated_event_id: child.initiated_event_id,
-                            parent_close_policy: child.parent_close_policy,
-                        })
-                        .collect(),
+                    pending_children,
                     pending_workflow_task: state.pending_workflow_task.as_ref().map(|task| {
                         tokeira_edge::translate::PendingWorkflowTaskDescription {
                             original_scheduled_at: task.original_scheduled_at,
@@ -7729,7 +7716,7 @@ mod tests {
         ))
     }
 
-    fn boot_start_request(
+    pub(super) fn boot_start_request(
         namespace_id: tokeira_types::NamespaceId,
         index: usize,
     ) -> tokeira_kernel::StartRequest {

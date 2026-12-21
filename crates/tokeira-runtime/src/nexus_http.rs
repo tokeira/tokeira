@@ -327,8 +327,10 @@ impl HttpNexusClient {
         }
     }
 
-    /// Preserve the peer's custom or empty HTTP/1 reason on start and
-    /// cancellation errors. An absent extension leaves the canonical reason.
+    /// Preserve the HTTP/1 reason available to the transport on start and
+    /// cancellation errors. The parser supplies an empty reason for bytes
+    /// above 0x7F (httparse 1.10.1 src/lib.rs:839-883), so only the code
+    /// survives. An absent extension leaves the canonical reason.
     pub fn with_reason_phrase(mut self, read: fn(&http::Extensions) -> Option<&[u8]>) -> Self {
         self.reason_phrase = read;
         self
@@ -2001,6 +2003,23 @@ mod tests {
                 .collect::<Vec<_>>(),
             [3, 4]
         );
+    }
+
+    #[test]
+    fn temporal_body_limits_field_numbers_except_in_skipped_groups() {
+        // 2^29 with wire type 0 fits ConsumeTag inside a skipped group.
+        // Message and map decoders additionally enforce MaxValidNumber
+        // (protobuf-go v1.36.11 internal/impl/decode.go:153-159,
+        // internal/impl/codec_map.go:130-137, encoding/protowire/wire.go:130-149,525-531).
+        let field = [0x80, 0x80, 0x80, 0x80, 0x10, 1];
+        assert!(temporal_body(&field).is_err());
+        let mut entry = vec![0x0a, 6];
+        entry.extend(field);
+        assert!(temporal_body(&entry).is_err());
+        let mut skipped = vec![0x23];
+        skipped.extend(field);
+        skipped.extend([0x24, 0x12, 1, b'x']);
+        assert_eq!(temporal_body(&skipped).unwrap().data, b"x");
     }
 
     #[test]

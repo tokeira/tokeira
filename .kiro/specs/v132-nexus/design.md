@@ -740,10 +740,39 @@ host's letter case and explicit port while printing `%c3%a4` as `%C3%A4`
 A relative reference parses with an empty scheme. For example, `//h/x`
 fails the scheme check before the dispatch client can request a base URL.
 
-**Decision on dispatch URLs.** Tokeira also requires the dispatch client's
-URL parser to accept the HTTP or HTTPS endpoint. This prevents admission
-of a destination the client cannot use. Temporal checks the parsed scheme
-(`service/frontend/nexus_endpoint_client.go:356-362 @ v1.32.0`).
+**Dispatch URLs.** Creation and update keep the supplied URL when it
+parses with an HTTP or HTTPS scheme. For example, `http://`, `https://`
+and `http://h:99999` pass validation
+(`service/frontend/nexus_endpoint_client.go:351-362 @ v1.32.0`,
+Go 1.26.8 `net/url/url.go:486-496,629-639,762-774`). At dispatch Tokeira
+records a retryable call error for these addresses. The publisher schedules
+a later attempt for that start or cancellation. Other endpoints keep
+their own schedules. Temporal's retry paths for call errors are in
+`components/nexusoperations/executors.go:561-576,861-895 @ v1.32.0`.
+
+**Decision on an empty host.** Tokeira sends no start or cancellation
+request for `http://` or `https://`. The client returns
+`invalid nexus endpoint url: empty host` before connecting. For service
+`billing` and operation `op`, Temporal joins the service and operation to
+`http://` and posts to `http://billing/op`. Cancellation uses
+`http://billing/op/cancel` (`common/nexus/nexusrpc/client.go:258-264,265,286`
+and `common/nexus/nexusrpc/handle.go:25-26,34 @ v1.32.0`). Go joins an
+empty path into a relative path, writes it directly after `//` and
+parses the resulting string as a request URL (Go 1.26.8
+`net/url/url.go:486-496,816-842,1228-1251` and `net/http/request.go:902-921`).
+The workflow supplies the service name in its command
+(`components/nexusoperations/workflow/commands.go:220-227 @ v1.32.0`).
+Using it as the host would let the workflow choose which host the server
+contacts, including a private address or a metadata service.
+
+**Decision on port errors.** Tokeira reports the HTTP client's parse
+error, for example `invalid nexus endpoint url: invalid port number`.
+For `http://h:99999` Go builds a request for `h:99999` and a direct dial
+fails the port range check (Go 1.26.8 `net/lookup.go:430-432`,
+`components/nexusoperations/executors.go:1081-1087 @ v1.32.0`). Tokeira
+cannot build that request. Reporting the local error avoids guessing
+the transport or proxy diagnostic and echoing credentials from an
+unparsed URL.
 
 **Unexpected HTTP status.** Starts, cancellations and callbacks use one
 formatter. For example, a bare HTTP/1 `599` gives `"599"`, while HTTP/2
@@ -760,6 +789,16 @@ Go 1.26.8 `net/http/response.go:168-175`, `net/http/h2_bundle.go:9695`,
 `net/http/status.go:81-210` and Hyper 1.10.1
 `src/proto/h1/role.rs:1041-1050,1147-1149`).
 
+**Decision on HTTP/1 reasons.** Tokeira quotes the bare code when the
+reason contains bytes above 0x7F or a space after the code introduces
+an empty reason. For example, it quotes `502 Gütter` and `502 ` as
+`"502"`. Go preserves the status text, including the trailing space
+(Go 1.26.8 `net/http/response.go:168-175`,
+`common/nexus/nexusrpc/client.go:449-450 @ v1.32.0`). The HTTP parser
+returns an empty reason in both cases (httparse 1.10.1
+`src/lib.rs:839-883`). Recovering the text would require parsing the
+raw status line below Hyper.
+
 **Protobuf results.** The shared body reader skips a field whose wire
 type differs from its declaration. For example, `10 01 12 01 78` yields
 data `x`. Field 1 holds metadata entries, field 2 holds bytes and field 3
@@ -767,7 +806,12 @@ appends external references. The last data value or map entry for a key
 wins. Map keys must be UTF-8. The reader validates unknown fields too.
 An explicit stack matches each end marker to its start and allows 10,000
 nested groups inside the outer unknown group. Go starts that group at
-depth 10,000 and rejects a negative remaining depth. Malformed data ends
+depth 10,000 and rejects a negative remaining depth. A field numbered
+2^29 is invalid at the top level and in a map entry. Inside a skipped
+group the reader accepts it because the tag parser allows numbers
+through 2^31 − 1 (protobuf-go v1.36.11 `internal/impl/decode.go:153-159`,
+`internal/impl/codec_map.go:130-137` and
+`encoding/protowire/wire.go:130-149,168-177,525-531`). Malformed data ends
 the attempt before a result is delivered
 (`proto/upstream/temporal/api/common/v1/message.proto:33-44`,
 `common/nexus/payload_serializer.go:58-63 @ v1.32.0`, protobuf-go v1.36.11

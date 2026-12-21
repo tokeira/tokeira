@@ -1971,6 +1971,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unusable_endpoint_urls_back_off_start_and_cancel_without_connecting() {
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::custom(|url| -> Option<reqwest::Url> {
+                panic!("unexpected connection attempt to {url}")
+            }))
+            .build()
+            .unwrap();
+        let client = HttpNexusClient::with_client(http);
+        let op = pending();
+        for (base, reason) in [
+            ("http://", "empty host"),
+            ("https://", "empty host"),
+            ("http://h:99999", "invalid port number"),
+        ] {
+            let message = format!("invalid nexus endpoint url: {reason}");
+            assert_start_backoff(
+                client
+                    .start_operation(base, "id", "svc", "op", &op.input, None, &[])
+                    .await,
+                &message,
+            );
+
+            let options = NexusRequestOptions {
+                request: NEXUS_REQUEST_TIMEOUT.unsigned_abs(),
+                headers: Default::default(),
+            };
+            let error = client
+                .cancel_operation(base, "svc", "op", "token", options, &[])
+                .await
+                .unwrap_err();
+            let NexusCancellationAttemptOutcome::RetryableFailure {
+                failure,
+                next_attempt_at,
+                ..
+            } = cancel_transport_failure(
+                &tokeira_types::RandomIdentities,
+                0,
+                &error,
+                op.scheduled_at,
+            )
+            else {
+                panic!("expected a retryable cancel attempt")
+            };
+            assert!(next_attempt_at > op.scheduled_at);
+            assert_eq!(
+                payload_to_failure(&failure),
+                call_error_failure(message, false)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn invalid_headers_back_off_start_cancel_and_callback_without_sending() {
         let input = tokeira_types::Payloads(vec![tokeira_types::Payload {
             metadata: [

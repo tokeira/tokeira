@@ -1091,9 +1091,13 @@ that retries cannot give a handler more time than the operation has left.
     and `net/http/client.go:622-638,1047-1054`).
 31. WHEN a start, cancellation or callback reports an unexpected HTTP
     status, THE caller SHALL quote the status for that HTTP version.
-    HTTP/1 keeps the received reason. For example, `502 Upstream Broke`
-    gives `unexpected response status: "502 Upstream Broke"` and a bare
-    `599` gives `unexpected response status: "599"`. HTTP/2 uses the
+    HTTP/1 keeps the reason the HTTP parser supplies. For example,
+    `502 Upstream Broke` gives `unexpected response status: "502 Upstream Broke"`.
+    IF the reason contains a byte above 0x7F or is empty after a trailing
+    space, THEN THE caller SHALL quote only the code, as for a bare status.
+    For example, `502 Gütter` and `502 ` both give
+    `unexpected response status: "502"`. The parser discards the distinction
+    (httparse 1.10.1 `src/lib.rs:839-883`). HTTP/2 uses the
     number, a space and Go's status text. Examples include
     `unexpected response status: "599 "` and
     `unexpected response status: "413 Request Entity Too Large"`
@@ -1128,6 +1132,20 @@ that retries cannot give a handler more time than the operation has left.
     `service/frontend/nexus_completion_http_handler.go:219-224 @ v1.32.0`,
     protobuf-go v1.36.11 `encoding/protowire/wire.go:113-158` and
     `internal/impl/codec_gen.go:5052-5064`).
+36. WHEN a nonempty external URL within the length limit parses with
+    scheme `http` or `https`, THE frontend SHALL accept the URL on creation
+    and update. For example, `http://` and `http://h:99999` pass validation
+    (`service/frontend/nexus_endpoint_client.go:351-362 @ v1.32.0`).
+    WHEN a start or cancellation targets `http://`, `https://` or a port
+    outside the transport's range, THE runtime SHALL record a retryable
+    call error and schedule backoff without contacting any host.
+    For example, Tokeira sends no request for service `billing` at `http://`.
+    This deliberately keeps the workflow's service name from choosing
+    the host. Temporal joins that name into the URL and posts to
+    `http://billing/op` for operation `op`
+    (`common/nexus/nexusrpc/client.go:258-265,286-289` and
+    `common/nexus/nexusrpc/handle.go:25-26,34 @ v1.32.0`,
+    Go 1.26.8 `net/url/url.go:823-842,1233-1251`).
 
 ### Requirement 15: Stop delivery when history cannot record the answer
 

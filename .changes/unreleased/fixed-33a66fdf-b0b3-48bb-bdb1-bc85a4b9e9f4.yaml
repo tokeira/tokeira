@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus endpoint creation and updates accept HTTP and HTTPS URLs with an empty host or an out-of-range port. Tokeira retries starts and cancellations without connecting.
+time: 2026-12-21T21:04:43+00:00
+custom:
+    Slice: 33a66fdf-b0b3-48bb-bdb1-bc85a4b9e9f4

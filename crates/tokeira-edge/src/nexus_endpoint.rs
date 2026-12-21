@@ -581,9 +581,12 @@ pub(crate) fn validate_task_queue(task_queue: &str, max_length: usize) -> Result
     Ok(())
 }
 
-/// Parse userinfo escapes before checking the scheme, as in
-/// service/frontend/nexus_endpoint_client.go:351-362 @ v1.32.0. Also require
-/// the dispatch client's parser to accept the destination and scheme.
+/// Admission checks syntax and scheme (service/frontend/nexus_endpoint_client.go:351-362
+/// @ v1.32.0). Joining a service to `http://` makes it the host in Go
+/// (common/nexus/nexusrpc/client.go:258-264 and common/nexus/nexusrpc/handle.go:25
+/// @ v1.32.0, Go 1.26.8 net/url/url.go:823-842,1233-1251). Tokeira backs off
+/// before connecting so a workflow cannot select the server's destination
+/// through its service name.
 fn validate_external_url(url: &str, max_length: usize) -> Result<(), String> {
     if url.is_empty() {
         return Err("empty target URL".to_owned());
@@ -594,16 +597,12 @@ fn validate_external_url(url: &str, max_length: usize) -> Result<(), String> {
     let scheme = crate::grpc::translate::callback_url::parse(url)
         .map_err(|err| format!("invalid target URL: {err}"))?
         .scheme;
-    // A relative reference parses successfully in net/url. Report its
-    // empty scheme before the dispatch parser asks for a base URL.
     if scheme != "http" && scheme != "https" {
         return Err(format!(
             "invalid target URL scheme: {scheme:?}, expected http or https"
         ));
     }
-    url::Url::parse(url)
-        .map(|_| ())
-        .map_err(|err| format!("invalid target URL: parse {url:?}: {err}"))
+    Ok(())
 }
 
 /// Join accumulated validation issues into one `INVALID_ARGUMENT`
@@ -825,6 +824,46 @@ mod tests {
         create(&admin, external_spec("ep", "https://ex%c3%a4mple.test/x"))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn external_url_accepts_empty_host_at_creation() {
+        let admin = admin(&[]);
+        let spec = external_spec("ep", "http://");
+        let endpoint = create(&admin, spec.clone()).await.unwrap();
+        assert_eq!(endpoint.spec, Some(spec));
+    }
+
+    #[tokio::test]
+    async fn external_url_accepts_out_of_range_port_at_update() {
+        let admin = admin(&[]);
+        let other = create(&admin, external_spec("other", "https://other"))
+            .await
+            .unwrap();
+        let created = create(&admin, external_spec("ep", "http://h"))
+            .await
+            .unwrap();
+        let spec = external_spec("ep", "http://h:99999");
+        let updated = admin
+            .update(operatorservice::UpdateNexusEndpointRequest {
+                id: created.id,
+                version: created.version,
+                spec: Some(spec.clone()),
+            })
+            .await
+            .unwrap()
+            .endpoint
+            .unwrap();
+        assert_eq!(updated.spec, Some(spec));
+        let unchanged = admin
+            .get(operatorservice::GetNexusEndpointRequest {
+                id: other.id.clone(),
+            })
+            .await
+            .unwrap()
+            .endpoint
+            .unwrap();
+        assert_eq!(other, unchanged);
     }
 
     #[tokio::test]

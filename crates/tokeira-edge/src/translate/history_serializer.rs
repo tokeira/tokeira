@@ -755,7 +755,6 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             initiator,
             attempt,
             workflow_execution_timeout,
-            workflow_run_timeout,
             workflow_task_timeout,
             parent_workflow_id,
             parent_run_id,
@@ -792,7 +791,6 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             initiator,
             attempt,
             workflow_execution_timeout,
-            workflow_run_timeout,
             workflow_task_timeout,
             parent_workflow_id,
             parent_run_id,
@@ -851,18 +849,10 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                     .unwrap_or_default(),
                 attempt: *attempt as i32,
                 workflow_execution_timeout: to_opt_proto_duration(*workflow_execution_timeout),
-                // Fresh starts retain an omitted run limit unless bounded by execution.
-                // Retry and cron copy their start. Child and continue-as-new commands
-                // materialize zero even without a limit. Keep that zero off the timer path
-                // (service/history/api/create_workflow_util.go:328-338,363-373,
-                // service/history/workflow/retry.go:180-189,251-253,
-                // service/history/transfer_queue_active_task_executor.go:1704-1706 and
-                // service/history/workflow/mutable_state_impl.go:2653,2744-2746 @ v1.32.0).
+                // Only a positive execution limit fills an omitted run field
+                // (service/history/api/create_workflow_util.go:333-344,368-373 @ v1.32.0).
                 workflow_run_timeout: to_opt_proto_duration(
-                    workflow_run_timeout.or(*workflow_execution_timeout).or_else(|| {
-                        (parent_workflow_id.is_some() || matches!(initiator, Some(ContinueAsNewInitiator::Workflow)))
-                            .then_some(time::Duration::ZERO)
-                    }),
+                    event.kind.started_run_timeout().or(workflow_execution_timeout.filter(|d| d.is_positive())),
                 ),
                 workflow_task_timeout: Some(to_proto_duration(*workflow_task_timeout)),
                 identity: identity.clone(),

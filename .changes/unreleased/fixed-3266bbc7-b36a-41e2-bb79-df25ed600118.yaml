@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow history shows explicit zero execution and run timeouts as 0s across starts, retries and cron runs without creating deadlines.
+time: 2026-12-21T16:24:58+00:00
+custom:
+    Slice: 3266bbc7-b36a-41e2-bb79-df25ed600118

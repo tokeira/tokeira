@@ -3,7 +3,10 @@
 use prost::Message;
 use prost_reflect::{DescriptorPool, DynamicMessage};
 use time::Duration;
+use tokeira_kernel::{BasicKernel, ReplayContext};
 use tokeira_proto::history;
+use tokeira_storage::codec::{decode_history_events, encode_history_events};
+use tokeira_types::{NamespaceId, RunKey};
 
 use super::{
     Attributes, ContinueAsNewInitiator, HistoryEvent, HistoryEventKind, LogicalTaskSeq, RunId,
@@ -43,9 +46,63 @@ fn check_json(attrs: &serde_json::Value, run: Option<i64>, execution: Option<i64
 }
 
 #[test]
+fn zero_timeout_history_bytes_replay_without_deadlines() {
+    const FROZEN: &[u8] = &[
+        178, 144, 173, 162, 5, 3, 2, 228, 30, 1, 0, 16, 40, 0, 0, 0, 0, 0, 1, 87, 1, 113, 0, 0, 0,
+        0, 1, 114, 6, 99, 108, 105, 101, 110, 116, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 20, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 40, 228, 30, 1, 0, 50, 0, 0, 0, 0, 0, 23, 8,
+        7, 99, 104, 105, 108, 100, 45, 49, 7, 67, 104, 105, 108, 100, 87, 102, 7, 99, 104, 105,
+        108, 100, 45, 113, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0,
+        0, 1, 0, 0, 20, 0, 0, 0, 0, 0, 2, 228, 30, 1, 0, 16, 40, 0, 0, 0, 0, 52, 8, 16, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 42, 1, 87, 1, 113, 0, 0, 0, 0, 1, 0, 0, 20, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0,
+    ];
+    let run_key = RunKey::new();
+    let decoded = decode_history_events(run_key, FROZEN).unwrap();
+    assert_eq!(encode_history_events(&decoded).unwrap(), FROZEN);
+    let state = BasicKernel
+        .replay_history_prefix(
+            ReplayContext {
+                run_key,
+                namespace_id: NamespaceId::new(),
+                workflow_id: WorkflowId("wf".into()),
+                run_id: RunId::new(),
+                deployment: None,
+                build_id: None,
+                parent_run_key: None,
+                parent_workflow_id: None,
+                first_run_started_at: None,
+            },
+            &decoded[..1],
+        )
+        .unwrap();
+    assert!(
+        tokeira_storage::recovery_entries(&state)
+            .workflow_timeout
+            .is_none()
+    );
+    for (index, field) in [
+        "workflowExecutionStartedEventAttributes",
+        "startChildWorkflowExecutionInitiatedEventAttributes",
+        "workflowExecutionContinuedAsNewEventAttributes",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, json) = wire(decoded[index].clone());
+        check_json(&json[field], Some(0), (index < 2).then_some(0));
+    }
+    assert_eq!(
+        (state.workflow_execution_timeout, state.workflow_run_timeout),
+        (None, None)
+    );
+}
+
+#[test]
 fn started_workflow_timeouts_follow_start_origin() {
     for (origin, child, execution, run) in [
         (None, false, None, None),
+        (None, false, Some(0), None),
         (Some(ContinueAsNewInitiator::Retry), false, None, None),
         (
             Some(ContinueAsNewInitiator::CronSchedule),

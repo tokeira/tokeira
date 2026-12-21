@@ -432,14 +432,10 @@ fn frontend_visibility_max_page_size() -> usize {
         .unwrap_or(FRONTEND_VISIBILITY_MAX_PAGE_SIZE)
 }
 
-/// Translate a workflow **execution/run** timeout, applying Temporal's
-/// "zero means unlimited" convention: a zero (or absent) duration yields `None`
-/// (no timeout, no timer). v1.31.0 generates a timeout timer only when the
-/// expiration is non-zero (`service/history/workflow/task_generator.go:153-185 @
-/// v1.31.0`). Without this, the SDK's encoding of an unset timeout as `0s` would be
-/// read as `Some(ZERO)` and reaped as an immediately-due deadline by the workflow
-/// timeout scanner. NB: this is only for the execution/run timeouts — the
-/// workflow-task timeout has its own non-zero default and must not pass through here.
+// Only continue-as-new takes zero as a request to inherit a run limit.
+// Fresh starts preserve the distinction between zero and omission
+// (service/history/api/command_attr_validator.go:435-445 and
+// service/history/api/create_workflow_util.go:333-344 @ v1.32.0).
 fn workflow_timeout_to_time(value: Option<&prost_types::Duration>) -> Option<time::Duration> {
     proto_duration_to_time(value).filter(|duration| !duration.is_zero())
 }
@@ -8009,7 +8005,11 @@ fn proto_command_to_workflow_command_with_identities(
                 memo: attrs.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
                 search_attributes: Default::default(),
                 workflow_execution_timeout,
-                workflow_run_timeout,
+                // Child validation always writes a duration. The initiation and
+                // transfer must agree even when the worker omitted both fields
+                // (service/history/api/command_attr_validator.go:551-553 and
+                // service/history/transfer_queue_active_task_executor.go:1704-1706 @ v1.32.0).
+                workflow_run_timeout: Some(workflow_run_timeout.unwrap_or_default()),
                 workflow_task_timeout: workflow_task_timeout_to_time(
                     attrs.workflow_task_timeout.as_ref(),
                 )
@@ -11553,11 +11553,6 @@ mod tests {
 
     #[test]
     fn workflow_timeout_zero_maps_to_unlimited() {
-        // v1.31.0 treats a zero execution/run timeout as no-timeout (no timer is
-        // generated — `service/history/workflow/task_generator.go:153-185 @ v1.31.0`).
-        // The SDK encodes an unset timeout as `0s`, so a `Some(0)` proto duration MUST
-        // become `None`, or the workflow timeout scanner reaps an idle workflow as an
-        // immediately-due deadline. A positive duration is preserved; absent stays None.
         assert_eq!(
             workflow_timeout_to_time(Some(&prost_types::Duration {
                 seconds: 0,

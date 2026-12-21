@@ -200,6 +200,194 @@ async fn start_task_with_stamp(
     )
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(100))]
+    // Feature: v132-lifecycle-fidelity, Property 32
+    // Admission preserves independent zero fields while only positive limits reach state.
+    #[test]
+    fn zero_timeout_admission_and_deadlines(
+        execution in prop_oneof![Just(None), Just(Some(0i64)), (1i64..300).prop_map(Some)],
+        run in prop_oneof![Just(None), Just(Some(0i64)), (1i64..300).prop_map(Some)],
+    ) {
+        let admitted = crate::resolve_workflow_start_timeouts(
+            execution.map(Duration::seconds), run.map(Duration::seconds),
+        );
+        let bound = match (execution, run) {
+            (None | Some(0), _) => run,
+            (_, None | Some(0)) => execution,
+            (Some(e), Some(r)) => Some(e.min(r)),
+        };
+        prop_assert_eq!(admitted, (execution.map(Duration::seconds), bound.map(Duration::seconds)));
+        let start = tests::sample_start_request(admitted.0, admitted.1);
+        let opened = BasicKernel.apply(LoadedRun::Absent, Command::Start(start)).unwrap();
+        let state = opened.next_state;
+        prop_assert_eq!(state.workflow_execution_timeout, execution.filter(|s| *s > 0).map(Duration::seconds));
+        prop_assert_eq!(state.workflow_run_timeout, bound.filter(|s| *s > 0).map(Duration::seconds));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_timeout_retry_and_cron_copy_the_started_event() {
+    for (execution, run) in [
+        (None, None),
+        (Some(0), Some(0)),
+        (None, Some(0)),
+        (Some(0), None),
+        (Some(0), Some(30)),
+        (Some(30), Some(0)),
+    ] {
+        for retry in [true, false] {
+            let runtime = runtime().await;
+            let mut start = request(vec![1]);
+            (start.workflow_execution_timeout, start.workflow_run_timeout) =
+                crate::resolve_workflow_start_timeouts(
+                    execution.map(Duration::seconds),
+                    run.map(Duration::seconds),
+                );
+            if !retry {
+                start.retry_policy = None;
+                start.cron_schedule = Some("@every 2s".into());
+            }
+            runtime.start_workflow(start.clone()).await.unwrap();
+            let expected = (
+                execution.map(Duration::seconds),
+                run.map(|s| Duration::seconds(if s == 0 { execution.unwrap_or(0) } else { s })),
+            );
+            let tracked = runtime.workflow_timeout_tracking.snapshot();
+            if expected.1.is_some_and(|d| d.is_positive()) {
+                assert_eq!(tracked.len(), 1);
+                assert_eq!(
+                    evaluate_workflow_timeout(&tracked[0], start.now + Duration::seconds(1)),
+                    None
+                );
+            } else {
+                assert!(tracked.is_empty());
+            }
+            runtime
+                .complete_workflow_task(completion(&runtime, &start).await)
+                .await
+                .unwrap();
+            let (state, event) = successor(&runtime, &start).await.unwrap();
+            let HistoryEventKind::WorkflowExecutionStartedV2 {
+                workflow_execution_timeout,
+                workflow_run_timeout,
+                initiator,
+                ..
+            } = event.kind
+            else {
+                panic!("start")
+            };
+            assert_eq!(
+                initiator,
+                Some(if retry {
+                    tokeira_kernel::ContinueAsNewInitiator::Retry
+                } else {
+                    tokeira_kernel::ContinueAsNewInitiator::CronSchedule
+                })
+            );
+            assert_eq!((workflow_execution_timeout, workflow_run_timeout), expected);
+            assert_eq!(
+                state.workflow_execution_timeout,
+                expected.0.filter(|d| d.is_positive())
+            );
+            assert_eq!(
+                state.workflow_run_timeout,
+                expected.1.filter(|d| d.is_positive())
+            );
+        }
+    }
+}
+
+#[test]
+fn zero_timeout_on_legacy_unlimited_command_starts_is_copied() {
+    for child in [false, true] {
+        let mut start = request(vec![]);
+        if child {
+            start.parent_workflow_id = Some(tokeira_types::WorkflowId("parent".into()));
+            start.parent_run_id = Some(RunId::new());
+        } else {
+            start.initiator = Some(tokeira_kernel::ContinueAsNewInitiator::Workflow);
+        }
+        let opened = BasicKernel
+            .apply(LoadedRun::Absent, Command::Start(start))
+            .unwrap();
+        let event = &opened.history_events[0];
+        let inputs = started_event_inputs(event).unwrap();
+        assert_eq!(inputs.workflow_execution_timeout, None);
+        assert_eq!(inputs.workflow_run_timeout, Some(Duration::ZERO));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_timeout_continue_as_new_and_its_successors() {
+    for (execution, prior, requested, expected) in [
+        (None, None, None, 0),
+        (Some(0), None, Some(0), 0),
+        (Some(0), Some(30), None, 30),
+        (Some(0), Some(30), Some(10), 10),
+    ] {
+        let runtime = runtime().await;
+        let mut start = request(vec![1]);
+        start.workflow_execution_timeout = execution.map(Duration::seconds);
+        start.workflow_run_timeout = prior.map(Duration::seconds);
+        runtime.start_workflow(start.clone()).await.unwrap();
+        let mut task = completion(&runtime, &start).await;
+        let mut command = start.clone();
+        command.workflow_execution_timeout = None;
+        command.workflow_run_timeout = requested.map(Duration::seconds);
+        task.commands = vec![continue_command(&command)];
+        runtime.complete_workflow_task(task).await.unwrap();
+        let (state, event) = successor(&runtime, &start).await.unwrap();
+        let HistoryEventKind::WorkflowExecutionStartedV2 {
+            workflow_execution_timeout,
+            workflow_run_timeout,
+            ..
+        } = event.kind
+        else {
+            panic!("start")
+        };
+        let expected = (
+            start.workflow_execution_timeout,
+            Some(Duration::seconds(expected)),
+        );
+        assert_eq!((workflow_execution_timeout, workflow_run_timeout), expected);
+        assert_eq!(state.workflow_execution_timeout, None);
+        assert_eq!(
+            state.workflow_run_timeout,
+            expected.1.filter(|d| d.is_positive())
+        );
+        let inputs = started_event_inputs(&event).unwrap();
+        let timing = crate::successor::SuccessorTiming {
+            now: state.started_at,
+            backoff: Duration::seconds(1),
+        };
+        let retry = workflow_task::build_retry_successor_start(
+            &state,
+            &inputs,
+            state.retry_policy.as_ref().unwrap(),
+            RunId::new(),
+            timing,
+            None,
+            None,
+        );
+        let cron = workflow_task::build_cron_successor_start(
+            &state,
+            "@every 2s",
+            &inputs,
+            RunId::new(),
+            timing,
+            None,
+            None,
+        );
+        for next in [retry, cron] {
+            assert_eq!(
+                (next.workflow_execution_timeout, next.workflow_run_timeout),
+                expected
+            );
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn timed_out_successor_carries_server_failure() {
     // Retry and cron receive the same timeout failure (timer_queue_active_task_executor.go:680,743-753;
@@ -1021,7 +1209,10 @@ async fn replay_preserves_a_continued_as_new_event_without_a_run_timeout() {
     *workflow_task_timeout = Duration::seconds(10);
     let successor = build_successor_start(
         &close,
-        Some(&SuccessorPlan::ContinueAsNew { links: Vec::new() }),
+        Some(&SuccessorPlan::ContinueAsNew {
+            links: Vec::new(),
+            zero_execution_timeout: false,
+        }),
         clock() + Duration::seconds(1),
     )
     .unwrap()

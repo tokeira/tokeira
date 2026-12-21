@@ -6504,7 +6504,10 @@ mod tests {
             })
             .await;
         let (mut first, first_reply) = lane_message(run_key, "continue");
-        first.successor_plan = Some(SuccessorPlan::ContinueAsNew { links: Vec::new() });
+        first.successor_plan = Some(SuccessorPlan::ContinueAsNew {
+            links: Vec::new(),
+            zero_execution_timeout: false,
+        });
         let (_tx, mut rx) = mpsc::channel(8);
         let activity_tracking = crate::activity_timeout::ActivityTrackingState::default();
         let tracking = crate::timeout::WorkflowTimeoutTrackingState::default();
@@ -6591,7 +6594,7 @@ mod tests {
                 kernel.include_continue_event = is_continued_as_new;
                 let publisher = MockPublisher::new();
                 let (mut first, first_reply) = lane_message(run_key, "continue");
-        first.successor_plan = Some(SuccessorPlan::ContinueAsNew { links: Vec::new() });
+        first.successor_plan = Some(SuccessorPlan::ContinueAsNew { links: Vec::new(), zero_execution_timeout: false });
                 let (_tx, mut rx) = mpsc::channel(8);
                 let activity_tracking =
                     crate::activity_timeout::ActivityTrackingState::default();
@@ -6635,7 +6638,10 @@ mod tests {
         let kernel = ContinueAsNewKernel::continued_as_new();
         let publisher = MockPublisher::new().with_failure().await;
         let (mut first, first_reply) = lane_message(run_key, "continue");
-        first.successor_plan = Some(SuccessorPlan::ContinueAsNew { links: Vec::new() });
+        first.successor_plan = Some(SuccessorPlan::ContinueAsNew {
+            links: Vec::new(),
+            zero_execution_timeout: false,
+        });
         let (_tx, mut rx) = mpsc::channel(8);
         let activity_tracking = crate::activity_timeout::ActivityTrackingState::default();
         let tracking = crate::timeout::WorkflowTimeoutTrackingState::default();
@@ -6682,7 +6688,10 @@ mod tests {
             .with_submit_result(CommitResult::Duplicate)
             .await;
         let (mut first, first_reply) = lane_message(run_key, "continue");
-        first.successor_plan = Some(SuccessorPlan::ContinueAsNew { links: Vec::new() });
+        first.successor_plan = Some(SuccessorPlan::ContinueAsNew {
+            links: Vec::new(),
+            zero_execution_timeout: false,
+        });
         let (_tx, mut rx) = mpsc::channel(8);
         let activity_tracking = crate::activity_timeout::ActivityTrackingState::default();
         let tracking = crate::timeout::WorkflowTimeoutTrackingState::default();

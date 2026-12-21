@@ -1213,6 +1213,36 @@ impl HistoryEventKind {
         }
     }
 
+    /// Run duration for history and successor copies. Older child and
+    /// continue-as-new starts can omit a zero that validation always supplies
+    /// (service/history/api/command_attr_validator.go:443,551 @ v1.32.0).
+    /// Recover that zero before a retry changes the initiator. Never infer
+    /// a positive deadline here or invent presence for other start origins.
+    pub fn started_run_timeout(&self) -> Option<Duration> {
+        match self {
+            Self::WorkflowExecutionStarted {
+                workflow_execution_timeout,
+                workflow_run_timeout,
+                initiator,
+                parent_workflow_id,
+                ..
+            }
+            | Self::WorkflowExecutionStartedV2 {
+                workflow_execution_timeout,
+                workflow_run_timeout,
+                initiator,
+                parent_workflow_id,
+                ..
+            } => workflow_run_timeout.or_else(|| {
+                let command = parent_workflow_id.is_some()
+                    || matches!(initiator, Some(ContinueAsNewInitiator::Workflow));
+                (command && !workflow_execution_timeout.is_some_and(|d| d.is_positive()))
+                    .then_some(Duration::ZERO)
+            }),
+            _ => None,
+        }
+    }
+
     /// Older starts predate both legacy inheritance fields.
     pub fn inherited_build_id(&self) -> Option<&tokeira_types::BuildId> {
         match self {

@@ -199,6 +199,13 @@ fn stamp_callback_registration_times(
 
 pub const WORKFLOW_START_DELAY_TIMER_ID: &str = "__tokeira_workflow_start_delay";
 
+// Start history preserves a sent zero. State is the source for live and
+// recovered timers, so only positive durations may enter it, even on replay
+// (common/util.go:585-588 and service/history/workflow/mutable_state_impl.go:3070-3084 @ v1.32.0).
+fn workflow_limit(timeout: Option<Duration>) -> Option<Duration> {
+    timeout.filter(|limit| limit.is_positive())
+}
+
 fn positive_start_delay(delay: Option<time::Duration>) -> Option<time::Duration> {
     delay.filter(|delay| *delay > time::Duration::ZERO)
 }
@@ -598,8 +605,8 @@ impl BasicKernel {
             wft_stamp: 0,
             memo: memo.clone(),
             search_attributes: search_attributes.clone(),
-            workflow_execution_timeout: *workflow_execution_timeout,
-            workflow_run_timeout: *workflow_run_timeout,
+            workflow_execution_timeout: workflow_limit(*workflow_execution_timeout),
+            workflow_run_timeout: workflow_limit(*workflow_run_timeout),
             workflow_task_timeout: *workflow_task_timeout,
             retry_policy: retry_policy.clone(),
             attempt: *attempt,
@@ -766,8 +773,8 @@ impl BasicKernel {
             wft_stamp: 0,
             memo: req.memo.clone(),
             search_attributes: req.search_attributes.clone(),
-            workflow_execution_timeout: req.workflow_execution_timeout,
-            workflow_run_timeout: req.workflow_run_timeout,
+            workflow_execution_timeout: workflow_limit(req.workflow_execution_timeout),
+            workflow_run_timeout: workflow_limit(req.workflow_run_timeout),
             workflow_task_timeout: req.workflow_task_timeout,
             retry_policy: req.retry_policy.clone(),
             attempt: req.attempt,
@@ -968,8 +975,8 @@ impl BasicKernel {
             wft_stamp: 0,
             memo: req.memo.clone(),
             search_attributes: req.search_attributes.clone(),
-            workflow_execution_timeout: req.workflow_execution_timeout,
-            workflow_run_timeout: req.workflow_run_timeout,
+            workflow_execution_timeout: workflow_limit(req.workflow_execution_timeout),
+            workflow_run_timeout: workflow_limit(req.workflow_run_timeout),
             workflow_task_timeout: req.workflow_task_timeout,
             retry_policy: req.retry_policy.clone(),
             attempt: req.attempt,

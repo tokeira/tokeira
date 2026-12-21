@@ -688,14 +688,8 @@ async fn check_scheduled_timeouts(execution: i64, run: Option<i64>, expected_run
         fire_schedule(&service, &runtime, &id, clock.now(), engine).await;
         let task = poll(&runtime).await.unwrap();
         let attrs = started_attributes(&runtime, task.run_key).await;
-        assert_eq!(
-            attrs.workflow_run_timeout.unwrap_or_default(),
-            wire(expected_run.unwrap_or_default())
-        );
-        assert_eq!(
-            attrs.workflow_execution_timeout.unwrap_or_default(),
-            wire(execution)
-        );
+        assert_eq!(attrs.workflow_run_timeout, expected_run.or(run).map(wire));
+        assert_eq!(attrs.workflow_execution_timeout, Some(wire(execution)));
         let deadlines = runtime.workflow_timeout_tracking().snapshot();
         assert_eq!(deadlines.len(), usize::from(expected_run.is_some()));
         for deadline in deadlines {
@@ -737,6 +731,7 @@ async fn scheduled_run_is_bounded_by_execution_when_fired() {
 #[tokio::test(start_paused = true)]
 async fn scheduled_zero_limits_do_not_expire_at_start() {
     check_scheduled_timeouts(0, Some(0), None).await;
+    check_scheduled_timeouts(0, None, None).await;
     check_scheduled_timeouts(0, Some(30), Some(30)).await;
     check_scheduled_timeouts(30, Some(0), Some(30)).await;
 }

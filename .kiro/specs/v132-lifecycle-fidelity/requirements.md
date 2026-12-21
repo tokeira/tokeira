@@ -231,6 +231,8 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
 | `StartWorkflowExecutionResponse.first_execution_run_id` (6) | Chain_Head of the resolved run on every outcome: new start (`startworkflow/api.go:226-232`, or `:543-549` when it terminates the current run), dedup (`:353, 579, 600`), use-existing (`:755`), and `generateResponse`, which new and eager starts return through (`:817`, eager `:846`) | populate |
 | `SignalWithStartWorkflowExecutionResponse.first_execution_run_id` (4) | `signalwithstartworkflow/api.go:96-99` from the resolved run | populate |
 | `WorkflowExecutionAlreadyStartedFailure.first_execution_run_id` (3), `.start_request_id` (1) | `workflow_id_dedup.go:236-256` | populate both |
+| `StartWorkflowExecutionRequest` and `SignalWithStartWorkflowExecutionRequest` execution and run timeouts (6, 7) | A zero duration is present and unlimited. Only a positive execution limit can supply or shorten a run timeout (`service/history/api/create_workflow_util.go:333-344,363-374 @ v1.32.0`). | Preserve presence in started fields 7 and 8. Only positive limits create deadlines. |
+| `StartChildWorkflowExecutionCommandAttributes` execution and run timeouts (6, 7) | Preserve execution presence and always supply the bounded run duration (`service/history/api/command_attr_validator.go:551-553 @ v1.32.0`). | Copy both to child initiation fields 6 and 7 and the child start. |
 | `ContinueAsNewWorkflowExecutionCommandAttributes.workflow_run_timeout` (4), `.workflow_task_timeout` (5) | Absent or zero inherits from the current run. Invalid durations fail the task with `BAD_CONTINUE_AS_NEW_ATTRIBUTES` (`service/history/api/command_attr_validator.go:397,423-445 @ v1.32.0`). | Record the bounded durations on the close (5, 6) and successor start (8, 9). |
 | `StartWorkflowExecutionResponse.link` (4) on the multi-operation running-workflow leg | Started_Event_Ref_Link, `started = false`, `status = RUNNING` (`multioperation/api.go:334-339`) | populate |
 | `SignalWorkflowExecutionResponse.link` (1) | Request_Id_Ref_Link(`request_id`, `WORKFLOW_EXECUTION_SIGNALED`), unconditional (`signalworkflow/api.go:115-122`) | populate |
@@ -1465,7 +1467,7 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    (`service/worker/scheduler/workflow.go:246-250,578-596,611-628,1107-1125,1152-1155,1173-1189`
    and `common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0`).
 
-### Requirement 28: Timeouts when a workflow continues as new
+### Requirement 28: Workflow timeouts in history and across runs
 
 **User Story:** As a workflow author, I want the next run to keep the current
 run's timeouts when I omit them so that the workflow retains its deadlines.
@@ -1524,6 +1526,38 @@ gives the next run 5 seconds for both.
     without changing the action returned by `DescribeSchedule`. For example,
     the action still shows the requested 90-second run limit
     (`service/worker/scheduler/workflow.go:1152-1162,1513-1521 @ v1.32.0`).
+11. WHEN a fresh start, signal-with-start or schedule supplies a zero
+    execution or run timeout, THE started event SHALL retain each supplied
+    zero independently unless a positive execution limit supplies the run
+    timeout. For example, a zero execution timeout alone gives
+    `"workflowExecutionTimeout":"0s"` and no `workflowRunTimeout`
+    (`service/history/api/create_workflow_util.go:333-344,363-374`,
+    `service/history/api/signalwithstartworkflow/api.go:65`,
+    `service/worker/scheduler/workflow.go:1513-1521` and
+    `service/history/historybuilder/event_factory.go:55-57 @ v1.32.0`).
+12. WHEN a run retries or starts the next cron run, THE successor SHALL
+    copy the preceding start's execution and run fields, including omission
+    and zero. For example, a retry of an unlimited continue-as-new run
+    shows `"workflowRunTimeout":"0s"`
+    (`service/history/workflow/retry.go:189,251-253` and
+    `service/history/workflow/mutable_state_impl.go:3002-3004 @ v1.32.0`).
+13. WHEN a workflow continues as new, THE successor SHALL preserve the
+    execution timeout from the preceding start, including an explicit
+    zero or an omitted field
+    (`service/history/workflow/mutable_state_impl.go:2653,2744-2746 @ v1.32.0`).
+14. WHEN a worker starts a child, THE initiation and child start SHALL
+    preserve the child's execution timeout independently of its run
+    timeout. For example, a zero execution timeout and no run timeout
+    give two zero fields on both events
+    (`service/history/api/command_attr_validator.go:551-553`,
+    `service/history/historybuilder/event_factory.go:862-864` and
+    `service/history/transfer_queue_active_task_executor.go:1704-1706 @ v1.32.0`).
+15. WHEN a run starts or its history is replayed, THE server SHALL create
+    deadlines only for positive limits. For example, two zeros on a
+    scheduled start produce two empty protobuf duration messages and
+    no entry in the workflow timeout scanner
+    (`common/util.go:585-588` and
+    `service/history/workflow/mutable_state_impl.go:3070-3084 @ v1.32.0`).
 
 ## Iteration and Feedback Notes
 

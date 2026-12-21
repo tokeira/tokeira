@@ -22,6 +22,13 @@ use crate::runtime::workflow_task::{
 #[derive(Clone, Debug)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct SuccessorStartedEvent {
+    /// The timer projection drops zeros. Retry and cron copy the two fields
+    /// from the start that supplied execution info, preserving omission too
+    /// (service/history/workflow/mutable_state_impl.go:3002-3004 and
+    /// service/history/workflow/retry.go:189,251-253 @ v1.32.0).
+    pub workflow_execution_timeout: Option<Duration>,
+    /// Includes the zero materialized for an unlimited command.
+    pub workflow_run_timeout: Option<Duration>,
     pub input: Payloads,
     pub header: Option<Headers>,
     pub memo: Memo,
@@ -82,6 +89,7 @@ impl LegacyInheritance {
 pub(crate) fn started_event_inputs(event: &HistoryEvent) -> Result<SuccessorStartedEvent> {
     match &event.kind {
         HistoryEventKind::WorkflowExecutionStarted {
+            workflow_execution_timeout,
             input,
             header,
             memo,
@@ -93,6 +101,7 @@ pub(crate) fn started_event_inputs(event: &HistoryEvent) -> Result<SuccessorStar
             ..
         }
         | HistoryEventKind::WorkflowExecutionStartedV2 {
+            workflow_execution_timeout,
             input,
             header,
             memo,
@@ -103,6 +112,8 @@ pub(crate) fn started_event_inputs(event: &HistoryEvent) -> Result<SuccessorStar
             versioning_info,
             ..
         } => Ok(SuccessorStartedEvent {
+            workflow_execution_timeout: *workflow_execution_timeout,
+            workflow_run_timeout: event.kind.started_run_timeout(),
             input: input.clone(),
             header: header.clone(),
             memo: memo.clone(),
@@ -162,6 +173,9 @@ pub(crate) enum SuccessorPlan {
     RefusedContinueAsNew(crate::ContinueAsNewError),
     ContinueAsNew {
         links: Vec<Link>,
+        // The close carries the chain deadline. Only the start distinguishes
+        // the two unlimited forms (service/history/workflow/mutable_state_impl.go:2744-2746 @ v1.32.0).
+        zero_execution_timeout: bool,
     },
     Retry {
         started: Box<SuccessorStartedEvent>,
@@ -237,7 +251,11 @@ pub(crate) fn build_successor_start(
                 .into(),
             );
         }
-        let Some(SuccessorPlan::ContinueAsNew { links }) = plan else {
+        let Some(SuccessorPlan::ContinueAsNew {
+            links,
+            zero_execution_timeout,
+        }) = plan
+        else {
             return Err(anyhow!(
                 "continue-as-new close is missing its matching runtime plan"
             ));
@@ -247,6 +265,7 @@ pub(crate) fn build_successor_start(
             &transition.history_events,
             successor_now,
             links.clone(),
+            *zero_execution_timeout,
         ));
     }
     let close = transition
@@ -357,6 +376,7 @@ fn build_continue_as_new_start(
     history_events: &[HistoryEvent],
     now: OffsetDateTime,
     links: Vec<Link>,
+    zero_execution_timeout: bool,
 ) -> Option<StartRequest> {
     let successor_event = history_events.iter().find_map(|event| match &event.kind {
         HistoryEventKind::WorkflowExecutionContinuedAsNew {
@@ -509,7 +529,8 @@ fn build_continue_as_new_start(
             header,
             memo,
             search_attributes,
-            workflow_execution_timeout,
+            workflow_execution_timeout: workflow_execution_timeout
+                .or(zero_execution_timeout.then_some(Duration::ZERO)),
             workflow_run_timeout,
             workflow_task_timeout,
             retry_policy,

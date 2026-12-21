@@ -56,6 +56,8 @@ fn plan(
     now: OffsetDateTime,
 ) -> Option<SuccessorPlan> {
     let started = Box::new(SuccessorStartedEvent {
+        workflow_execution_timeout: state.workflow_execution_timeout,
+        workflow_run_timeout: state.workflow_run_timeout,
         input,
         versioning_info: version,
         cron_schedule: Some("* * * * *".into()),
@@ -72,7 +74,10 @@ fn plan(
         backoff: Duration::seconds(2),
     };
     Some(match kind {
-        0 => SuccessorPlan::ContinueAsNew { links: Vec::new() },
+        0 => SuccessorPlan::ContinueAsNew {
+            links: Vec::new(),
+            zero_execution_timeout: false,
+        },
         1 | 3 => SuccessorPlan::Retry {
             started,
             timing,

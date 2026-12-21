@@ -1317,11 +1317,17 @@ where
             *slot = successor_versioning_info;
             // These defaults are fixed by this run's start, so a fenced retry
             // for the same run key can reuse the prepared command.
-            (*workflow_run_timeout, *workflow_task_timeout) = resolve_continue_as_new_timeouts(
+            let (run, task) = resolve_continue_as_new_timeouts(
                 &predecessor,
                 *workflow_run_timeout,
                 *workflow_task_timeout,
             );
+            // Validation always produces a run duration. Persist the zero so
+            // retries and cron can copy it even after the initiator changes
+            // (service/history/api/command_attr_validator.go:435-445 and
+            // service/history/workflow/retry.go:189,251-253 @ v1.32.0).
+            *workflow_run_timeout = Some(run.unwrap_or_default());
+            *workflow_task_timeout = task;
         }
         Ok(())
     }
@@ -1988,6 +1994,8 @@ where
                 None,
                 Some(SuccessorPlan::ContinueAsNew {
                     links: started.links,
+                    zero_execution_timeout: started.workflow_execution_timeout
+                        == Some(Duration::ZERO),
                 }),
             ));
         }
@@ -2795,8 +2803,8 @@ pub(crate) fn build_retry_successor_start(
         header: started.header.clone(),
         memo: started.memo.clone(),
         search_attributes: started.search_attributes.clone(),
-        workflow_execution_timeout: state.workflow_execution_timeout,
-        workflow_run_timeout: state.workflow_run_timeout,
+        workflow_execution_timeout: started.workflow_execution_timeout,
+        workflow_run_timeout: started.workflow_run_timeout,
         workflow_task_timeout: state.workflow_task_timeout,
         retry_policy: Some(policy.clone()),
         conflict_policy: tokeira_kernel::WorkflowIdConflictPolicy::Fail,
@@ -2970,8 +2978,8 @@ pub(crate) fn build_cron_successor_start(
         header: started.header.clone(),
         memo: started.memo.clone(),
         search_attributes: started.search_attributes.clone(),
-        workflow_execution_timeout: state.workflow_execution_timeout,
-        workflow_run_timeout: state.workflow_run_timeout,
+        workflow_execution_timeout: started.workflow_execution_timeout,
+        workflow_run_timeout: started.workflow_run_timeout,
         workflow_task_timeout: state.workflow_task_timeout,
         retry_policy: state.retry_policy.clone(),
         conflict_policy: tokeira_kernel::WorkflowIdConflictPolicy::Fail,

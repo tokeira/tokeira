@@ -282,7 +282,10 @@ impl Fixture {
         let successor_plan = commands
             .iter()
             .any(|command| matches!(command, WorkflowCommand::ContinueAsNew { .. }))
-            .then(|| crate::successor::SuccessorPlan::ContinueAsNew { links: Vec::new() });
+            .then(|| crate::successor::SuccessorPlan::ContinueAsNew {
+                links: Vec::new(),
+                zero_execution_timeout: false,
+            });
         applied(
             self.lane
                 .submit_with_successor(
@@ -708,6 +711,63 @@ fn sibling_transition(source: &WorkflowState) -> tokeira_kernel::Transition {
             }),
         )
         .unwrap()
+}
+
+#[tokio::test]
+async fn zero_timeout_child_transfer_keeps_presence_without_deadlines() {
+    let fixture = Fixture::new(0).await;
+    let mut command = fixture.child_command(Vec::new());
+    let WorkflowCommand::StartChildWorkflow {
+        workflow_execution_timeout,
+        workflow_run_timeout,
+        ..
+    } = &mut command
+    else {
+        unreachable!()
+    };
+    *workflow_execution_timeout = Some(Duration::ZERO);
+    *workflow_run_timeout = Some(Duration::ZERO);
+    let before = fixture.complete(&fixture.source, vec![command]).await;
+    let row = tokeira_storage::derive_operations(&before, ShardId(0))
+        .unwrap()
+        .remove(0);
+    let initiated = row.incarnation.key.initiating_event;
+    let attempt = super::driver::Attempt::capture(&fixture.owner, ShardId(0)).unwrap();
+    fixture
+        .publisher()
+        .drive_outbound_operation(row, attempt, &fixture.owner)
+        .await
+        .unwrap();
+    let parent = state(&fixture.repo, before.run_key).await;
+    let seed = &parent.outbound.as_ref().unwrap().child_seeds[&initiated];
+    let key = RunKey::derive(
+        before.namespace_id,
+        &fixture.target.workflow_id,
+        seed.child_run_id,
+    );
+    let event = fixture
+        .repo
+        .read_history_event(key, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let HistoryEventKind::WorkflowExecutionStartedV2 {
+        workflow_execution_timeout,
+        workflow_run_timeout,
+        ..
+    } = event.kind
+    else {
+        panic!("expected child start")
+    };
+    assert_eq!(
+        (workflow_execution_timeout, workflow_run_timeout),
+        (Some(Duration::ZERO), Some(Duration::ZERO))
+    );
+    let child = state(&fixture.repo, key).await;
+    assert_eq!(
+        (child.workflow_execution_timeout, child.workflow_run_timeout),
+        (None, None)
+    );
 }
 
 #[tokio::test]

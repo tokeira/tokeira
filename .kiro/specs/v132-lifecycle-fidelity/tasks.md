@@ -591,8 +591,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
 
 - [x] 10. Admit bounded workflow timeouts and render unset limits in history
   - [x] 10.1 Distinguish a missing duration from a present zero.
-    - DONE. The serializer uses the start origin and the command event
-      kind. Admission caps run timeouts at the execution limit before
+    - DONE. The serializer preserves both fields and uses the command
+      origin for an implicit zero. Admission caps run timeouts at the execution limit before
       recording fresh starts and child commands. Both schedule drivers
       resolve zero and finite limits when the action fires.
     - _Requirements: 28.6–28.10_
@@ -602,6 +602,27 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       Admission tests check both orderings of the two limits. Scheduled
       starts check history, deadline tracking and the unchanged action.
     - _Requirements: 28.7–28.10_
+
+- [x] 11. Preserve explicit zero workflow timeouts
+  - [x] 11.1 Keep separate execution and run fields through start, signal,
+    schedule, child and successor creation.
+    - DONE. Requests and events keep explicit zeros. Live state and replay
+      project only positive limits. The release floor rule specifies the
+      older representation and the effect of an unlowered zero.
+    - _Requirements: 28.7–28.15_
+  - [x] 11.2 Check Property 32 for omitted, zero and positive durations.
+    - DONE. `zero_timeout_admission_and_deadlines` generates both fields
+      independently and checks admission and the limits in state.
+    - _Requirements: 28.8, 28.9, 28.11, 28.15_
+  - [x] 11.3 Check history, replay and deadline tracking together.
+    - DONE. Protobuf, JSON and frozen bytes cover zero and omission.
+      Runtime tests cover child transfer, both schedule drivers, retry,
+      cron, and continue-as-new with inherited and explicit limits.
+    - _Requirements: 28.6–28.15_
+  - [x] 11.4 Check for deferred timeout handling.
+    - DONE. The start and successor paths use recorded fields without
+      a chain walk. The release floor rule is in the design.
+    - _Requirements: 28.11–28.15_
 
 ## Task Dependency Graph
 
@@ -624,7 +645,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "7.1": [], "7.2": ["7.1"],
   "8.1": [], "8.2": ["8.1"], "8.3": ["8.2"],
   "9.1": [], "9.2": ["9.1"], "9.3": ["9.2"],
-  "10.1": ["9.3"], "10.2": ["10.1"]
+  "10.1": ["9.3"], "10.2": ["10.1"],
+  "11.1": ["10.2"], "11.2": ["11.1"], "11.3": ["11.1"], "11.4": ["11.2", "11.3"]
 }
 ```
 

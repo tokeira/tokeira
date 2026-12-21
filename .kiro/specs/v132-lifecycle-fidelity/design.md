@@ -177,39 +177,44 @@ timeouts are fixed for that run, so a commit retry can reuse the resolved
 command. For either form of the command, `resolve_continue_as_new_timeouts`
 fills missing values from the run, caps the run by the chain's execution
 duration and caps the task by both 120 seconds and the resulting run duration.
-An execution timeout also supplies the run timeout when neither the command
-nor the run has one. With no limit the run timeout stays `None`, so the
-scanner has no run deadline to enforce
+A positive execution limit also supplies the run timeout when neither
+the command nor the run has one. With no limit, validation records a zero
+duration for the close and the next start. The deadline stays absent
 (`service/history/api/command_attr_validator.go:435-445` and
-`service/history/api/create_workflow_util.go:28-29,362-395 @ v1.32.0`).
+`service/history/api/create_workflow_util.go:362-395 @ v1.32.0`).
 
-**Timeout presence in history.** An unlimited run has no stored deadline.
-For example, a fresh start without either limit omits both fields, while an
-unlimited continue-as-new close and its successor show `"workflowRunTimeout":"0s"`.
-Only the history serializer supplies the zero. A stored zero makes the
-scanner consider the run immediately due
-(`crates/tokeira-runtime/src/timeout.rs`, `evaluate_workflow_timeout`).
+**Timeout presence in history.** An unlimited duration can be present or
+absent. For example, a start with two explicit zeros shows
+`"workflowExecutionTimeout":"0s"` and `"workflowRunTimeout":"0s"` in
+JSON and two empty duration messages in protobuf. Omitting both fields
+shows neither. Sending only a zero execution timeout leaves the run
+field absent. The Go SDK sends both durations even when the caller leaves
+the options at zero (`internal/internal_workflow_client.go:2027-2029,2069-2071`
+in `go.temporal.io/sdk` v1.44.0).
 
-| Event with no execution or run limit | Execution timeout | Run timeout |
+| Event with no positive limit | Execution timeout | Run timeout |
 |---|---|---|
-| Fresh start and its retry or cron start | Absent | Absent |
+| Fresh start, signal-with-start or scheduled start | Zero if supplied, otherwise absent | Zero if supplied, otherwise absent |
+| Retry or cron start | Copy the preceding start | Copy the preceding start |
 | Continue-as-new close | No such field | Zero |
-| Continue-as-new successor start | Absent | Zero |
-| Child initiation and child start | Absent | Zero |
+| Continue-as-new successor start | Copy the preceding start | Zero |
+| Child initiation and child start | Zero if supplied on the child command, otherwise absent | Zero |
 
-The execution timeout bounds each run. For example, a 90-second run with
-a 30-second execution limit records a 30-second run timeout. Admission
-uses the smaller positive duration for fresh starts, signal-with-start,
-scheduled starts and child commands. Continue-as-new first inherits an omitted run limit,
-then applies the same bound. An execution limit alone supplies the run
-limit. Both commands always create a duration. Child and continue-as-new
-starts copy the validated command. The serializer uses the parent and
-the start initiator to distinguish these cases
-(`service/history/api/create_workflow_util.go:328-354,363-395`,
-`service/history/api/signalwithstartworkflow/api.go:65`,
-`service/history/api/command_attr_validator.go:435-445,551-553`,
-`service/history/transfer_queue_active_task_executor.go:1704-1706` and
+Only a positive execution limit can supply or shorten a fresh run limit.
+For example, a 90-second run or a zero run with a 30-second execution
+limit records 30 seconds for both fields. Fresh admission replaces the
+run duration only when the value changes. Child validation always writes
+the bounded run duration. Continue-as-new inherits the preceding run
+limit for a missing or zero request before applying that bound
+(`service/history/api/create_workflow_util.go:333-344,363-374`,
+`service/history/api/signalwithstartworkflow/api.go:65` and
+`service/history/api/command_attr_validator.go:435-445,551-553 @ v1.32.0`).
+Child transfer copies both fields. Continue-as-new copies the execution
+field from the chain and the run field from the validated command
+(`service/history/transfer_queue_active_task_executor.go:1704-1706`,
+`service/history/workflow/mutable_state_impl.go:2653,2744-2746` and
 `service/history/historybuilder/event_factory.go:55-57,489-490,862-864 @ v1.32.0`).
+
 The task timeout is present on all these events. An ordinary first task
 uses the resolved default, ten seconds without other limits
 (`common/primitives/constants.go:16`, `common/dynamicconfig/constants.go:2733-2736`,
@@ -226,16 +231,59 @@ retains the supplied durations so it can be described unchanged
 `service/worker/scheduler/activities.go:67-74` and
 `service/history/api/create_workflow_util.go:333-344,363-374 @ v1.32.0`).
 
-The kernel records the validated values on the close. The runtime copies
-them to the successor start, which supplies the run deadline and the default
-for later tasks (`service/history/historybuilder/event_factory.go:55-57,489-490`
-and `service/history/workflow/mutable_state_impl.go:2641-2653,2744-2746,3002-3004,3070-3084 @ v1.32.0`).
-Replay is safe because only a new worker command goes through validation.
-`build_continue_as_new_start` reads the close as recorded and
-`replay_history_prefix` reads the successor's own started event. Neither
-fills a missing recorded run timeout. The command and event encodings stay
-unchanged. Retry and cron take their timeouts from the run that started,
-outside this command path (`service/history/workflow/retry.go:180-189,251-253 @ v1.32.0`).
+**Stored timeouts and replay.** Start requests and history use their existing
+`Option<Duration>` fields. `None` is absent, `Some(Duration::ZERO)` is
+present and unlimited, and a positive duration is a limit. This preserves
+both fields independently without adding positional fields to a postcard
+record or changing a history or state envelope. For example, the pair of
+duration fields for two zeros encodes as `01 00 00 01 00 00`, while two
+absent fields encode as `00 00`.
+
+The kernel projects only positive durations into `WorkflowState` on start,
+signal-with-start and replay. For example, replay of a start with two
+zeros produces no recovery entry for workflow timeouts. This keeps zero
+out of the scanner, which treats a tracked zero as due at its anchor,
+and out of the execution deadline used to decide retries
+(`common/util.go:585-588`, `service/history/workflow/mutable_state_impl.go:3070-3084`
+and `service/history/workflow/retry.go:108-111 @ v1.32.0`).
+
+The existing point read of the preceding start supplies both fields for
+retry and cron. When an unlimited child or continue-as-new start lacks
+the run field, its parent or initiator identifies the zero required by
+command validation. History and successor copies share this rule. An
+ordinary start without a recorded field stays absent. A retry after an
+unlimited continue-as-new retains the zero run duration even though its
+own initiator is retry
+(`service/history/workflow/mutable_state_impl.go:3002-3004` and
+`service/history/workflow/retry.go:189,251-253 @ v1.32.0`). The
+continue-as-new plan carries the execution zero from that same read.
+The close supplies the positive chain limit and the recorded run duration.
+Only a new command undergoes validation. Rebuilding a successor never
+fills a missing recorded run limit from its predecessor. These operations
+require no additional reads or walks of the chain.
+
+**Release floor for timeout presence.** Below the durable release floor
+for 1.32, lower every present zero in these two workflow timeout fields
+to `None` before writing a start request or history event. Apply this to
+child initiation, continue-as-new close, successor and child start
+requests, including durable outbound work, and copies of these records
+in snapshots. Preserve positive limits, workflow task timeouts and the
+schedule action returned by describe. For example, two zeros lower to
+two absent fields. The original presence of a client zero cannot be
+recovered from that representation.
+
+Release 0.9.1 decodes these values in a TKH2 history batch. A normal
+load of state with absent limits is safe. An unlowered start request or
+a replay of unlowered history on 0.9.1 copies a zero into state, where
+the scanner can time the run out at its anchor. See
+`crates/tokeira-kernel/src/kernel.rs:489-490,631-632,823-824` and
+`crates/tokeira-runtime/src/timeout.rs:171-186 @ v0.9.1`.
+
+This rule applies alongside the envelope rules. For example, a
+reserved successor also needs the version 1 intent layout below the
+floor. Release 0.9.1 rejects a version 2 intent independently of the
+timeout values (`crates/tokeira-storage/src/dsql/run_repository/outbound.rs:645-649 @ v0.9.1`).
+The writer preserves the fields without a local floor check.
 
 **A3. Update-with-start (Req 3).** Runtime update admission (`crates/tokeira-runtime`
 update registry) gains a per-run counter `admitted + completed` distinct update ids
@@ -1193,6 +1241,15 @@ writes exactly the events that a fold over the pending operations accepts, and l
 the operations as that fold leaves them.
 
 **Validates: Requirements 16.9**
+
+### Property 32: Presence and deadlines are independent
+
+*For any* pair of omitted, zero or positive execution and run durations,
+admission SHALL preserve the execution field and the run field except
+where a positive execution limit supplies or shortens the run. Only
+the positive results SHALL enter workflow state.
+
+**Validates: Requirements 28.8, 28.9, 28.11, 28.15**
 
 ## Error Handling
 

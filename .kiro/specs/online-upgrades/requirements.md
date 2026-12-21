@@ -7,8 +7,9 @@ This spec says how a store moves from one Tokeira release to the next. The work 
 - **Stage one ships in 1.32.** The upgrade from 0.9.x to 1.32 stops the service once. The operator looks ahead with
   a read-only plan while 0.9.x serves, backs up, stops every Tokeira process, runs three commands and starts 1.32. The
   three commands plan the visibility upgrade, apply the schema and apply the visibility upgrade. Going back to 0.9.x
-  means restoring the backup. 1.32 also records in the store the oldest release allowed to use it, and every node checks
-  that record before it takes work.
+  means restoring the backup. The stop ends every schedule and every running batch operation, because 0.9.x keeps them
+  only in memory: the operator saves the schedules first and creates them again in 1.32. 1.32 also records in the store
+  the oldest release allowed to use it, and every node checks that record before it takes work.
 - **Stage two ships after 1.32.** Every later upgrade runs while the service answers. It rests on the record that stage
   one puts in place, and brings the command that raises it.
 
@@ -112,9 +113,19 @@ The service answers nothing from the moment the first process stops until 1.32 h
 So the length of the stop grows with stored data. The live proof measures each step on a store of known size, and the
 runbook gives those times so that an operator can estimate their own.
 
-Timers and timeouts keep counting while the service is stopped. Those that fall due fire when 1.32 has taken their
-shard. For example, an activity whose heartbeat timeout falls inside the stop times out then, and is retried under its
-retry policy.
+The timers and timeouts of runs keep counting while the service is stopped. Those that fall due fire when 1.32 has taken
+their shard. For example, an activity whose heartbeat timeout falls inside the stop times out then, and is retried under
+its retry policy.
+
+Schedules and running batch operations are lost, because 0.9.x keeps both only in the memory of one node:
+
+- **Schedules.** The operator saves each definition before the stop and creates it again once 1.32 answers. The new
+  schedule begins at its creation, so the times that fell inside the stop aren't caught up by themselves. The operator
+  can start them with a backfill. Runs that a schedule had already started go on like any other run.
+- **Batch operations.** One that is running ends where it is. The runs it has reached stay changed, and the others
+  aren't touched.
+
+1.32 stores both durably, so no later upgrade loses them.
 
 A new installation of 1.32 on an empty store applies every migration first, about 20 minutes on a fresh DSQL cluster in
 a live run. That doesn't grow with data, and the service has never answered yet.
@@ -183,6 +194,19 @@ What would let a 0.9.x node back in:
   `crates/tokeira-storage/src/dsql/run_repository/leases.rs`). So a 0.9.1 node that takes a lease again passes the lease
   fence, and 0.9.1 reads no floor.
 
+What 0.9.1 keeps only in memory:
+
+- **Schedules.** They are a map in the memory of the node that created them, and the map is empty at every start
+  (`ScheduleStore`, `crates/tokeira-runtime/src/schedule.rs @ v0.9.1`). A node answers list and describe calls from its
+  own map, and forwards none (`crates/tokeira-edge/src/grpc/workflow_service.rs @ v0.9.1`). A list shortens each
+  schedule's times and leaves out its action's input and options. A describe returns the whole definition
+  (`crates/tokeira-edge/src/translate/schedule.rs @ v0.9.1`).
+- **Batch operations.** They are a map of the same kind (`BatchOperationStore`, `crates/tokeira-runtime/src/batch.rs @
+  v0.9.1`). The work is a task of that node, and a graceful stop doesn't wait for it (`spawn_request`,
+  `crates/tokeira-edge/src/interceptors.rs @ v0.9.1`).
+- **A new schedule begins at its creation, and a backfill takes any range of times,** in Temporal v1.32.0 too
+  (`chasm/lib/scheduler/generator_tasks.go:65-69` and `chasm/lib/scheduler/backfiller_tasks.go:177-189 @ v1.32.0`).
+
 What 0.9.1 can't read:
 
 - **Closed runs.** Every close writes a `TKW6` state envelope (`crates/tokeira-storage/src/codec.rs`). 0.9.1 reads
@@ -249,14 +273,24 @@ to run, how long the service is down and how to go back.
 1. THE upgrade from 0.9.x to 1.32 SHALL be done with every Tokeira process stopped: nodes, embedded engines, the
    controller and the autoscaler.
 2. THE runbook `docs/operations/upgrades.md` SHALL give the steps in this order: plan the visibility upgrade while
-   0.9.x serves, back up, stop every process, plan again, apply the schema, apply the visibility upgrade, start 1.32
-   and check that it answers.
+   0.9.x serves, save the schedules and back up, stop every process, plan again, apply the schema, apply the visibility
+   upgrade, start 1.32, check that it answers and create the schedules again.
 3. THE runbook SHALL say, for each step, what stops answering, for how long, and whether the time grows with stored
    data.
 4. THE runbook SHALL list the mistakes that Tokeira can't detect, and what the operator must check in person for each.
 5. THE runbook and THE schema command SHALL say that once a 1.32 migration is recorded, going back to 0.9.x means
    restoring the backup, and that writes made after the backup are then lost.
 6. THE planned stop SHALL apply to the upgrade to 1.32 only. Requirement 13 governs every later upgrade.
+7. BEFORE its first step, THE runbook SHALL say that the stop ends every schedule and every running batch operation, and
+   that neither 1.32, nor 0.9.x started again, nor the backup brings them back.
+8. THE runbook SHALL have the operator save the definition of every schedule in every namespace before the stop, with
+   calls made to each 0.9.x node directly, because a node knows only its own schedules, and create the schedules again
+   once 1.32 answers.
+9. THE runbook SHALL say that a schedule's times between the stop and its new creation aren't caught up by themselves,
+   and how to start them with a backfill.
+10. THE runbook SHALL have the operator let running batch operations finish before the stop, or start them again once
+    1.32 answers. It SHALL say that a repeated batch can also act on runs that the first one reached, for example by
+    sending them a signal twice.
 
 ### Requirement 2: The schema command shuts 0.9.x out before it changes anything
 
@@ -427,6 +461,8 @@ that its first run isn't on an operator's data.
 7. THE rehearsal SHALL also show what the upgrade after 1.32 relies on. WHEN a later migration is recorded and the floor
    is still 1.32, 1.32 SHALL start and serve. WHEN the floor is then raised above 1.32, a running 1.32 node SHALL stop
    at its next take, and a new start of 1.32 SHALL be refused.
+8. THE rehearsal SHALL save one schedule from a 0.9.1 node before the stop and create it again in 1.32, and SHALL check
+   that it starts a run at its next time and that a backfill starts a run for a time inside the stop.
 
 ### Requirement 12: Stage one changes nothing else
 

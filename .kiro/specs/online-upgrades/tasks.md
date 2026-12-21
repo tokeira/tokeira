@@ -100,18 +100,22 @@ order:
 
 - [ ] 6. The runbook, the rehearsal and the documents
   - [ ] 6.1 Write `docs/operations/upgrades.md`: the steps in order, what each refuses, what stops answering and whether
-    it grows with stored data, the way back, and the mistakes that the operator must check for in person. Say that the
-    stop applies to this upgrade only. Put the plan before the schema step in `docs/operations/visibility-upgrade.md`.
-    - _Requirements: 1.1, 1.2, 1.3, 1.4, 1.5, 1.6_
+    it grows with stored data, the way back, and the mistakes that the operator must check for in person. Say first that
+    the stop ends every schedule and running batch operation. Say how to save the schedules from each node, create them
+    again and backfill the times they missed, and what repeating a batch does. Say that the stop
+    applies to this upgrade only. Put the plan before the schema step in `docs/operations/visibility-upgrade.md`.
+    - _Requirements: 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 1.10_
   - [ ] 6.2 Write the tool that fills a store through the public API of the `v0.9.1` release binaries: at least 100,000
     runs, as Requirement 11 describes, including one run whose visibility needs repair.
     - _Requirements: 11.2_
   - [ ] 6.3 On a throwaway cluster, deleted afterwards, follow the runbook on that store. Time every step and the
     silence of each shard. Make each mistake that the design's table says is refused. Check the runs, histories and
-    queries afterwards. Restore the backup and serve it with 0.9.1. On the upgraded store, record a later migration by
-    hand and start 1.32 on it, then raise the floor by hand and check that a running node stops at its next take and
-    that a new start is refused. Put the times and the store's size in the runbook, and record the results here.
-    - _Requirements: 11.1, 11.3, 11.4, 11.5, 11.6, 11.7, 12.1_
+    queries afterwards. Save one schedule from a 0.9.1 node before the stop, create it again in 1.32, and check its next
+    run and a backfill over the stop. Restore the backup and serve it with 0.9.1. On the upgraded store, record a later
+    migration by hand and start 1.32 on it, then raise the floor by hand and check that a running node stops at its next
+    take and that a new start is refused. Put the times and the store's size in the runbook, and record the results
+    here.
+    - _Requirements: 11.1, 11.3, 11.4, 11.5, 11.6, 11.7, 11.8, 12.1_
   - [ ] 6.4 Update the other documents and specs that the design lists for stage one, to the contract as it now stands.
     - _Requirements: 4.2, 8.1, 9.2, 12.2, 12.3_
   - [ ] 6.5 Deferral sweep for stage one. Search code comments for `online-upgrades`, this spec's task numbers, the

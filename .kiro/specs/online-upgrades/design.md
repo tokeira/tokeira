@@ -29,7 +29,8 @@ holding back every changed form costs more than it is worth here.
 
 **Availability, in plain words.** The upgrade to 1.32 silences the whole service from the first process stopped to
 1.32's first answer. That time grows with stored data, because the visibility upgrade reads every published run and the
-first start sweeps every shard. No later upgrade silences the service: a rolling restart costs each moved shard one
+first start sweeps every shard. It also ends every schedule and every running batch operation, which 0.9.x keeps only
+in memory. No later upgrade silences the service: a rolling restart costs each moved shard one
 lease write, or today's acquisition sweep until durable deadlines are in place, and a process running alone is silent
 for a few seconds while it hands over.
 
@@ -46,6 +47,8 @@ Sources:
 
 - **Stage one lands on the 1.32 campaign's work, before 1.32 is released.** The campaign brings the visibility upgrade
   command and the start refusal that stage one uses.
+- **1.32 stores schedules and batch operations durably.** The 1.32 work owns that. It can't bring back what 0.9.x held
+  in memory, so stage one has the operator carry the schedules across.
 - **Stage two lands after 1.32 is released.** It relies on every served store having a floor, and on every 1.32 node
   obeying it.
 - **`durable-deadlines-immediate-serving`** removes the takeover repair and the acquisition sweep. Its deadline record
@@ -81,15 +84,16 @@ Sources:
 | Step | Command or action | What it checks and refuses |
 |---|---|---|
 | 1. Look ahead, while 0.9.x serves | `tokeirad storage visibility-upgrade --config <locator> plan` | Read-only. Shows the number of runs and any unresolved run |
-| 2. Back up | A backup of the DSQL cluster | Nothing in Tokeira checks it |
+| 2. Save the schedules, and back up | Save every schedule's definition from every node, as below. Let running batch operations finish. Then take a backup of the DSQL cluster | Nothing in Tokeira checks any of it |
 | 3. Stop everything | Stop the autoscaler first, because it can start nodes. Then stop every node and embedded engine gracefully, then the controller | — |
-| 4. Plan | Step 1's command again. Keep its digest | Shows live leases and claims: if there are any, wait 30 seconds and plan again. If a run is unresolved, start 0.9.x again: nothing has changed yet |
+| 4. Plan | Step 1's command again. Keep its digest | Shows live leases and claims: if there are any, wait 30 seconds and plan again. If a run is unresolved, start 0.9.x again and create the schedules in it: the store hasn't changed yet |
 | 5. Apply the schema | `tkr schema setup --confirm-stopped-writers`, or `Engine::migrate` | Refuses while any lease or claim is live, without the confirmation, or if the schema is older than V136. Then shuts 0.9.x out |
 | 6. Apply the visibility upgrade | `tokeirad storage visibility-upgrade --config <locator> apply --plan-digest <digest> --confirm-stopped-writers` | Refuses if the schema isn't 1.32's, a lease or claim is live, the plan has changed, or a run is unresolved |
-| 7. Start 1.32 | Start the controller, then the nodes, then the autoscaler; or start the embedded engine. Check that every node is up and that a client's request is answered | A node or embedded engine refuses a store that step 5 or 6 hasn't finished, so one that has started shows that both are done |
+| 7. Start 1.32 | Start the controller, then the nodes, then the autoscaler; or start the embedded engine. Check that every node is up and that a client's request is answered. Then create the schedules again | A node or embedded engine refuses a store that step 5 or 6 hasn't finished, so one that has started shows that both are done |
 
-**The point of no return is step 5.** Until it records its first migration, starting 0.9.x again costs nothing. After
-it, going back means stopping everything, restoring the backup and starting 0.9.x on the restored cluster.
+**The point of no return is step 5.** Until it records its first migration, 0.9.x can start again on the same store.
+After it, going back means stopping everything, restoring the backup and starting 0.9.x on the restored cluster. Either
+way the schedules are gone from step 3 on, and the operator creates them again.
 
 **What the backup holds.** Writes made between the backup and the stop are lost by a restore. An operator who can't
 accept that takes the backup after step 3. That lengthens the stop by the time the backup takes.
@@ -98,18 +102,36 @@ accept that takes the backup after step 3. That lengthens the stop by the time t
 applies with `visibility_maintenance`, and calls `Engine::migrate` between the two. The opener refuses while a lease or
 claim is live, so an embedded host can't do step 1.
 
+**Saving the schedules.** 0.9.x keeps a schedule only in the memory of the node that created it, and no node knows the
+schedules of another. So the operator asks each node at its own address, not through a load balancer, and asks an
+embedded engine through its own client:
+
+- For each namespace, list the schedules, then describe each one and keep the whole answer. The list alone isn't enough,
+  because it leaves out most of the action.
+- Do it shortly before step 3. A schedule created or changed after that, or lost by a node that restarts, isn't in what
+  was saved.
+- In step 7, create each schedule from the saved definition, its paused state, remaining actions, memo and search
+  attributes included. 1.32 stores it durably, so one call to any node is enough.
+- The new schedule begins at its creation. Its times between the stop and then aren't caught up by themselves. Where
+  they matter, run a backfill over that range.
+- The new schedule doesn't know the runs that the old one started, so its overlap policy doesn't count them.
+
+**Batch operations.** A graceful stop doesn't wait for a running batch operation, so let it finish before step 3. One
+that is cut short leaves the runs it has reached changed and the others untouched, and no node remembers it. Starting it
+again in 1.32 can also act on runs that it had reached, if they still match: a signal then arrives twice.
+
 ### What the service does while it is stopped
 
-Workers and clients get connection errors, and the SDKs retry. Timers and timeouts keep counting. Those that fell due
-fire when 1.32 has swept their shard: a timer fires late, and an activity whose timeout fell inside the stop times out
-and is retried under its retry policy.
+Workers and clients get connection errors, and the SDKs retry. The timers and timeouts of runs keep counting. Those that
+fell due fire when 1.32 has swept their shard: a timer fires late, and an activity whose timeout fell inside the stop
+times out and is retried under its retry policy. No schedule starts anything until the operator has created it again.
 
 ### When a step is missed
 
 | Mistake | What happens | What refuses it |
 |---|---|---|
 | A node, embedded engine or autoscaler still runs at step 5 | The schema command names it and records nothing. 0.9.x keeps running | Requirement 2.1, new |
-| 0.9.x is started again between steps 3 and 5 | It serves normally. Step 5 then refuses, as above. Its new writes aren't in the backup | Requirement 2.1, new |
+| 0.9.x is started again between steps 3 and 5 | It serves, without its schedules. Step 5 then refuses, as above. Its new writes aren't in the backup | Requirement 2.1, new |
 | 0.9.x is started after step 5 | It refuses: "a later release migrated it" | 0.9.1's own schema check |
 | A fleet node was paused or cut off during the upgrade and resumes | Its renewals and its writes to runs fail, because the epoch has moved. It then registers with the controller again, and 1.32's refuses it, so it gets no new lease | The lease fence, once step 5 has advanced the epochs; Requirement 9, new |
 | Step 5 is interrupted | Neither release starts until the command has run again and finished, unless it stopped before the first migration was recorded; then 0.9.x still starts | Both schema checks |
@@ -122,9 +144,10 @@ and is retried under its retry policy.
 | **A 0.9.x controller is left running** | It hands shards to any node that registers with it, a forgotten 0.9.x node included | **Nothing. The operator checks** |
 | **A 0.9.x autoscaler is started after step 5** | It makes no schema check, can take the leader's lease again and can start or stop nodes. It writes no run | **Nothing. The operator checks** |
 | **A single 0.9.x process was suspended together with its clock, and wakes after step 5** | It believes its claim is good until its next renewal, at most 20 seconds, and can write to runs in that time, because its writes carry no fence | **Nothing. The operator checks** |
+| **A schedule wasn't saved before step 3** | It is gone, and the backup doesn't hold it. The operator writes it again from their own records | **Nothing. The operator checks** |
 | **The backup was skipped or is unusable** | There is no way back after step 5 | **Nothing. The command only asks** |
 
-The five rows in bold are the ones the runbook tells the operator to check in person. 0.9.x can't be changed to detect
+The six rows in bold are the ones the runbook tells the operator to check in person. 0.9.x can't be changed to detect
 them, and a guard in 1.32 can't see a process that has written nothing.
 
 A process running alone that was killed, not stopped, leaves its claim to expire. Step 5 refuses for up to 60 seconds,
@@ -141,6 +164,7 @@ sequenceDiagram
     participant DB as Store
     participant New as 1.32 nodes
     Op->>Cmd: visibility plan (0.9.x still serves)
+    Op->>Old: save every schedule from every node, let batch operations finish
     Op->>Op: back up
     Op->>Old: stop every process
     Op->>Cmd: visibility plan, keep the digest
@@ -152,7 +176,7 @@ sequenceDiagram
     Cmd->>DB: restore missing values, store ordered words, complete the marker
     Op->>New: start
     New->>DB: check schema, floor and marker, take leases reading the floor
-    Op->>New: check that every node is up and answers
+    Op->>New: check that every node is up and answers, then create the schedules again
 ```
 
 ```mermaid
@@ -582,6 +606,8 @@ from what 0.9.1 committed.
   as it covers history.
 - **Reset:** 1.32 can reset a run whose history 0.9.1 wrote, because it reads every older form.
 - **Continue-as-new:** a successor intent that 0.9.1 left pending is delivered by 1.32, which reads version 1 intents.
+- **Schedules and batch operations:** 0.9.1 commits neither, so neither resumes. The operator carries the schedules
+  across.
 - **Closed runs:** they aren't rewritten. Only their visibility rows gain what the visibility upgrade adds.
 
 ## Correctness Properties
@@ -774,9 +800,9 @@ writes nothing.
   - the conflict rules of Requirement 10;
   - in stage two, `finish-upgrade apply` while leases are renewed every second and runs commit.
 - **The rehearsal of stage one** (Requirement 11), on a store that the `v0.9.1` binaries created and filled. It follows
-  the runbook step by step, records each step's time, makes each mistake that is refused, and restores the backup. Then
-  it records a later migration by hand and raises the floor by hand, because the release after 1.32 relies on what a
-  1.32 binary does with both, and nothing in 1.32 does either.
+  the runbook step by step, records each step's time, saves one schedule and creates it again, makes each mistake that
+  is refused, and restores the backup. Then it records a later migration by hand and raises the floor by hand, because
+  the release after 1.32 relies on what a 1.32 binary does with both, and nothing in 1.32 does either.
 - **The live proof of stage two** (Requirement 26): a rolling upgrade of three nodes from 1.32 to the next release with
   a return before finishing, and each background pass on 100,000 runs.
 - **Simulation**, in stage two. A turmoil scenario runs a rolling upgrade, a return, finishing and a handover, and
@@ -787,7 +813,7 @@ writes nothing.
 Stage one:
 
 - **`docs/operations/upgrades.md`** (new): the steps above, each with what it refuses, what stops answering and its
-  measured time; the way back; and the mistakes the operator must check for in person.
+  measured time; how to carry schedules across; the way back; and the mistakes the operator must check for in person.
 - **`docs/operations/visibility-upgrade.md`:** the plan before the schema step, and a link to the runbook.
 - **`crates/tokeira-storage/AGENTS.md`:** the release floor, the closing transaction and the new migrations.
 - **`docs/testing/managed-embedded-dsql-live-aws.md` and `docs/testing/dsql-live-suites.md`:** the new live suites, and

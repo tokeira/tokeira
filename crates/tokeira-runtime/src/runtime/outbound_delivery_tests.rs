@@ -48,9 +48,11 @@ fn receiver(repo: Arc<InMemoryStore>, home: ShardId) -> TokeiraRuntime<InMemoryS
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
 
+    // Feature: v132-child-workflow-ids, Property 5
+    // Neither route may deliver a restricted signal to a run without this parent.
     // Feature: outbound-dispatch-recovery, Property 18: Remote delivery grants no extra authority.
     #[test]
-    fn peer_and_local_hydration_agree_under_owner_and_reference_changes(bytes in proptest::collection::vec(any::<u8>(), 0..128), mutation in prop_oneof![Just(0u8), 2u8..5]) {
+    fn peer_and_local_hydration_agree_under_owner_and_reference_changes(child_only in any::<bool>(), bytes in proptest::collection::vec(any::<u8>(), 0..128), mutation in prop_oneof![Just(0u8), 2u8..5]) {
         tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
             let initial = InMemoryStore::with_shard_count(8);
             let repo = InMemoryStore::from_snapshot(&initial.snapshot().await.unwrap()).unwrap();
@@ -70,9 +72,11 @@ proptest! {
             let mut transition = BasicKernel.apply(LoadedRun::Absent, Command::Start(source.clone())).unwrap();
             let initiation = transition.next_state.last_event_id + 1;
             transition.history_events.push(HistoryEvent { event_group_markers: Vec::new(), user_metadata: None, event_id: initiation, happened_at: source.now,
-                kind: HistoryEventKind::SignalExternalWorkflowExecutionInitiated { workflow_task_completed_event_id: 0,
+                kind: if child_only { HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly { workflow_task_completed_event_id: 0,
                     namespace_id: target.namespace_id, namespace: None, target_workflow_id: target.workflow_id.clone(), target_run_id: Some(target.run_id),
-                    signal_name: "signal".into(), input: payload.clone(), header: None, control: "control".into() } });
+                    signal_name: "signal".into(), input: payload.clone(), header: None, control: "control".into() } } else { HistoryEventKind::SignalExternalWorkflowExecutionInitiated { workflow_task_completed_event_id: 0,
+                    namespace_id: target.namespace_id, namespace: None, target_workflow_id: target.workflow_id.clone(), target_run_id: Some(target.run_id),
+                    signal_name: "signal".into(), input: payload.clone(), header: None, control: "control".into() } } });
             transition.event_principals.push(None); transition.next_state.last_event_id = initiation;
             transition.next_state.pending_external_signals.insert(initiation, PendingExternalSignal {
                 initiated_event_id: initiation, target_namespace_id: target.namespace_id, target_namespace: None,
@@ -107,14 +111,17 @@ proptest! {
             let attempt = Attempt::capture(&local.shard_owner, destination_home).unwrap();
             let local_result = local.outbound_publisher.receive_outbound(&reference, attempt, &local.shard_owner).await;
             let remote_result = remote.deliver_outbound_reference(reference.clone()).await;
-            prop_assert_eq!(matches!(local_result, Ok(CommitResult::Applied { .. })), mutation == 0);
-            prop_assert_eq!(matches!(remote_result, OutboundDeliveryOutcome::Applied { .. }), mutation == 0);
+            prop_assert_eq!(matches!(local_result, Ok(CommitResult::Applied { .. })), mutation == 0 && !child_only);
+            prop_assert_eq!(matches!(remote_result, OutboundDeliveryOutcome::Applied { .. }), mutation == 0 && !child_only);
+            if mutation == 0 && child_only {
+                assert!(matches!(remote_result, OutboundDeliveryOutcome::Terminal(crate::OutboundTerminalCause::MissingExecution)));
+            }
             for store in [&local_store, &remote_store] {
                 let LoadedRun::Existing(target_state) = store.load_run(target.run_key).await.unwrap() else { panic!("target missing"); };
-                prop_assert_eq!(target_state.signal_count, u64::from(mutation == 0));
+                prop_assert_eq!(target_state.signal_count, u64::from(mutation == 0 && !child_only));
                 prop_assert_eq!(store.load_run(source.run_key).await.unwrap(), LoadedRun::Existing(state.clone()));
             }
-            if mutation == 0 {
+            if mutation == 0 && !child_only {
                 remote.deliver_outbound_reference(reference).await;
                 let history = remote_store.read_history(target.run_key, 0, 100).await.unwrap();
                 let signals: Vec<_> = history.iter().filter_map(|event| match &event.kind { HistoryEventKind::WorkflowExecutionSignaled { input, .. } => Some(input), _ => None }).collect();

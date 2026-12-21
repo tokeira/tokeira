@@ -137,13 +137,13 @@ pub(super) async fn validate_guard(
     // after hydration while the destination remains owned by this node.
     let source_run = match guard {
         DeliveryGuard::Operation { incarnation, .. }
-        | DeliveryGuard::ChildStart { incarnation, .. } => incarnation.key.source_run,
+        | DeliveryGuard::CurrentOperation { incarnation, .. } => incarnation.key.source_run,
         DeliveryGuard::Intent(key) | DeliveryGuard::CurrentIntent { key, .. } => key.source_run,
     };
     if let Some(lost) = super::DsqlRunRepository::check_fence(tx, source_fence, source_run).await? {
         return Err(lost.into());
     }
-    if let DeliveryGuard::ChildStart {
+    if let DeliveryGuard::CurrentOperation {
         expected_current, ..
     }
     | DeliveryGuard::CurrentIntent {
@@ -165,7 +165,7 @@ pub(super) async fn validate_guard(
     }
     match guard {
         DeliveryGuard::Operation { incarnation }
-        | DeliveryGuard::ChildStart { incarnation, .. } => {
+        | DeliveryGuard::CurrentOperation { incarnation, .. } => {
             let source = read_source(tx, incarnation.key.source_run)
                 .await?
                 .ok_or(RecoveryError::Obsolete)?;

@@ -1799,6 +1799,7 @@ where
                 state.run_key,
                 command,
                 crate::lane::OutboundSubmission {
+                    required_parent: None,
                     source_fence: authority.attempt.fence.clone(),
                     attempt: authority.attempt,
                     authority: tokeira_storage::DeliveryGuard::Operation {

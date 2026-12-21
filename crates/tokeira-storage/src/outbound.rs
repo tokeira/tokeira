@@ -229,12 +229,12 @@ pub struct OutboundPage<K, V> {
 /// an incarnation that is still derived. A source lease is not a target fence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeliveryGuard {
-    /// Child creation also fences the current execution used to evaluate its
-    /// reuse policy; a newer closed execution must not bypass that evaluation.
-    ChildStart {
-        /// Exact pending child initiation.
+    /// Fence the execution used for a child's reuse decision or an unpinned
+    /// external command. A concurrent successor forces fresh target selection.
+    CurrentOperation {
+        /// Exact pending initiation.
         incarnation: OperationIncarnation,
-        /// Current pointer observed before applying the accepted reuse policy.
+        /// Current pointer observed at target selection.
         expected_current: Option<RunKey>,
     },
     /// Operation incarnation still derived from the current source state.
@@ -259,7 +259,7 @@ impl DeliveryGuard {
     #[must_use]
     pub fn operation(self) -> Option<OperationIncarnation> {
         match self {
-            Self::Operation { incarnation, .. } | Self::ChildStart { incarnation, .. } => {
+            Self::Operation { incarnation, .. } | Self::CurrentOperation { incarnation, .. } => {
                 Some(incarnation)
             }
             Self::Intent(_) | Self::CurrentIntent { .. } => None,

@@ -6984,6 +6984,7 @@ fn a_nul_id_is_refused_after_its_command_last_check() {
         ))
     };
     let cancel = |workflow_id: &str| WorkflowCommand::RequestCancelExternalWorkflowExecution {
+        child_workflow_only: false,
         target_namespace_id: state.namespace_id,
         target_namespace: None,
         target_workflow_id: WorkflowId(workflow_id.into()),
@@ -6991,6 +6992,7 @@ fn a_nul_id_is_refused_after_its_command_last_check() {
         control: String::new(),
     };
     let signal = |workflow_id: &str| WorkflowCommand::SignalExternalWorkflowExecution {
+        child_workflow_only: false,
         target_namespace_id: state.namespace_id,
         target_namespace: None,
         target_workflow_id: WorkflowId(workflow_id.into()),
@@ -8216,6 +8218,7 @@ fn pending_child_id_dispatches_each_start_and_confirms_independently() {
         vec![
             start_child("child-a"),
             WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                child_workflow_only: false,
                 target_namespace_id: NamespaceId::new(),
                 target_namespace: None,
                 target_workflow_id: WorkflowId("child-a".into()),
@@ -9562,6 +9565,7 @@ fn signal_external_workflow_happy_path() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::SignalExternalWorkflowExecution {
+                    child_workflow_only: false,
                     target_namespace_id: state.namespace_id,
                     target_namespace: None,
                     target_workflow_id: WorkflowId("target".into()),
@@ -9649,6 +9653,7 @@ fn request_cancel_external_workflow_happy_path() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                    child_workflow_only: false,
                     target_namespace_id: state.namespace_id,
                     target_namespace: None,
                     target_workflow_id: WorkflowId("target".into()),
@@ -15459,3 +15464,91 @@ fn legacy_schedule_command_defaults_use_workflow_build_id() {
 
 #[path = "support/workflow_task_heartbeat.rs"]
 mod workflow_task_heartbeat;
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(100))]
+    // Feature: v132-child-workflow-ids, Property 1
+    // Count starts by initiation, but reject cancels by ID in command order.
+    #[test]
+    fn child_batch_admission_matches_command_order(
+        batch in proptest::collection::vec((0u8..4, 0usize..3, 0usize..2, 0usize..4, proptest::bool::ANY, proptest::bool::ANY), 1..13),
+        limit in 0usize..7,
+    ) {
+        let (start, mut history, pending) = run_with_pending_child();
+        let live = absorb(&mut history, start_pending_wft(pending));
+        let namespaces = [live.namespace_id, NamespaceId::new()];
+        let mut commands = Vec::new();
+        let mut starts = Vec::new();
+        let mut external = Vec::new();
+        let mut refusal = None;
+        for (kind, id, ns, policy, child_workflow_only, pinned) in batch {
+            let name = ["child-a", "child-b", "child-c"][id];
+            let target_namespace_id = namespaces[ns];
+            let target_workflow_id = WorkflowId(name.into());
+            let target_run_id = pinned.then(RunId::new);
+            commands.push(match kind {
+                0 | 1 => {
+                    if limit > 0 && live.children.len() + starts.len() >= limit {
+                        refusal.get_or_insert(WorkflowTaskFailedCause::PendingChildWorkflowsLimitExceeded);
+                    }
+                    let mut cmd = start_child(name);
+                    if let WorkflowCommand::StartChildWorkflow { namespace_id, reuse_policy, .. } = &mut cmd {
+                        *namespace_id = target_namespace_id;
+                        *reuse_policy = [
+                            WorkflowIdReusePolicy::AllowDuplicate,
+                            WorkflowIdReusePolicy::AllowDuplicateFailedOnly,
+                            WorkflowIdReusePolicy::RejectDuplicate,
+                            WorkflowIdReusePolicy::TerminateIfRunning,
+                        ][policy];
+                        starts.push((target_workflow_id, target_namespace_id, *reuse_policy));
+                    }
+                    cmd
+                }
+                2 => {
+                    if starts.iter().any(|(wid, _, _)| wid == &target_workflow_id) {
+                        refusal.get_or_insert(WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes);
+                    }
+                    external.push((false, child_workflow_only));
+                    WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                        child_workflow_only, target_namespace_id, target_namespace: None,
+                        target_workflow_id, target_run_id, control: "cancel".into(),
+                    }
+                }
+                _ => {
+                    external.push((true, child_workflow_only));
+                    WorkflowCommand::SignalExternalWorkflowExecution {
+                        child_workflow_only, target_namespace_id, target_namespace: None,
+                        target_workflow_id, target_run_id, control: "signal".into(),
+                        signal_name: "poke".into(), input: Payloads::default(), header: None,
+                    }
+                }
+            });
+        }
+        let result = complete_started_wft(&live, commands, (limit > 0).then_some(limit), false);
+        if let Some(expected) = refusal {
+            assert!(matches!(result, Err(Reject::InvalidCommandAttributes { cause, .. }) if cause == expected));
+        } else {
+            let result = result.unwrap();
+            assert_eq!(dispatched_ids(&result), initiated_ids(&result));
+            let mut actual_starts = Vec::new();
+            let mut actual_external = Vec::new();
+            for event in &result.history_events {
+                if let Some(policy) = event.kind.child_reuse_policy() {
+                    let child = &result.next_state.children[&event.event_id];
+                    actual_starts.push((child.child_workflow_id.clone(), child.namespace_id, policy));
+                }
+                let signal = result.next_state.pending_external_signals.contains_key(&event.event_id);
+                if signal || result.next_state.pending_external_cancels.contains_key(&event.event_id) {
+                    actual_external.push((signal, event.kind.child_workflow_only()));
+                }
+            }
+            assert_eq!(actual_starts, starts);
+            assert_eq!(actual_external, external);
+            let live = absorb(&mut history, result);
+            let replay = kernel().replay_history_prefix(replay_context_from_start(&start), &history).unwrap();
+            assert_eq!(live.children, replay.children);
+            assert_eq!(live.pending_external_signals, replay.pending_external_signals);
+            assert_eq!(live.pending_external_cancels, replay.pending_external_cancels);
+        }
+    }
+}

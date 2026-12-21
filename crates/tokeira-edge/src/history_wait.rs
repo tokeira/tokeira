@@ -1193,7 +1193,7 @@ mod tests {
         let last_new = successor.history_events.last().unwrap().event_id;
         let mut old_waiter = waits.receiver(old.run_key, old.last_event_id).await;
         let mut new_waiter = waits.receiver(new, 0).await;
-        let guard = tokeira_storage::DeliveryGuard::ChildStart {
+        let guard = tokeira_storage::DeliveryGuard::CurrentOperation {
             incarnation: row.incarnation,
             expected_current: Some(old.run_key),
         };

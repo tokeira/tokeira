@@ -481,6 +481,7 @@ mod system_nexus {
         .unwrap()
         .unwrap();
         let submission = OutboundSubmission {
+            required_parent: None,
             authority,
             source_fence: attempt.fence.clone(),
             attempt,

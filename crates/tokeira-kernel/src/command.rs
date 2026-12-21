@@ -2667,6 +2667,9 @@ pub enum WorkflowCommand {
     },
     /// Send a signal to an external workflow.
     SignalExternalWorkflowExecution {
+        /// The destination must belong to the exact sending workflow and run.
+        #[serde(default)]
+        child_workflow_only: bool,
         target_namespace_id: NamespaceId,
         target_namespace: Option<String>,
         target_workflow_id: WorkflowId,
@@ -2678,6 +2681,9 @@ pub enum WorkflowCommand {
     },
     /// Request cancellation of an external workflow.
     RequestCancelExternalWorkflowExecution {
+        /// The destination must belong to the exact sending workflow and run.
+        #[serde(default)]
+        child_workflow_only: bool,
         target_namespace_id: NamespaceId,
         target_namespace: Option<String>,
         target_workflow_id: WorkflowId,

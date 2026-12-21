@@ -669,6 +669,7 @@ pub struct PendingActivityDescription {
     pub activity_options: ActivityOptions,
 }
 
+/// One pending initiation, including its requested type before Started.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingChildDescription {
     pub workflow_id: String,
@@ -676,6 +677,43 @@ pub struct PendingChildDescription {
     pub workflow_type: String,
     pub initiated_event_id: i64,
     pub parent_close_policy: ParentClosePolicy,
+}
+
+impl PendingChildDescription {
+    /// A missing closed projection requires the selected run's history.
+    /// A known empty projection must bypass that read just like a nonempty one
+    /// (service/history/api/describeworkflow/api.go:191-224 @ v1.32.0).
+    pub fn from_state(state: &tokeira_kernel::WorkflowState) -> Option<Vec<Self>> {
+        if state.is_open() {
+            return Some(
+                state
+                    .children
+                    .values()
+                    .map(|child| Self {
+                        workflow_id: child.child_workflow_id.0.clone(),
+                        run_id: child.child_run_id.map(|id| id.0.to_string()),
+                        workflow_type: child.workflow_type.0.clone(),
+                        initiated_event_id: child.initiated_event_id,
+                        parent_close_policy: child.parent_close_policy,
+                    })
+                    .collect(),
+            );
+        }
+        Some(
+            state
+                .closed_children_for_describe
+                .as_ref()?
+                .iter()
+                .map(|child| Self {
+                    workflow_id: child.workflow_id.0.clone(),
+                    run_id: child.run_id.map(|id| id.0.to_string()),
+                    workflow_type: child.workflow_type.0.clone(),
+                    initiated_event_id: child.initiated_event_id,
+                    parent_close_policy: child.parent_close_policy,
+                })
+                .collect(),
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

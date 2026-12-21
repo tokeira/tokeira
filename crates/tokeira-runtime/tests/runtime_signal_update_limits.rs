@@ -482,6 +482,7 @@ proptest! {
                 Command::WorkflowTaskCompleted(completion(
                     task,
                     vec![WorkflowCommand::SignalExternalWorkflowExecution {
+                        child_workflow_only: false,
                         target_namespace_id: namespace_id,
                         target_namespace: None,
                         target_workflow_id: WorkflowId(target_id.to_string()),

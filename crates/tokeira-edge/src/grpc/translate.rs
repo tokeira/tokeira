@@ -7817,6 +7817,7 @@ fn proto_command_to_workflow_command_with_identities(
                 admission,
             );
             Ok(WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                child_workflow_only: attrs.child_workflow_only,
                 target_namespace_id: NamespaceId(Uuid::nil()),
                 target_namespace: non_empty(attrs.namespace),
                 target_workflow_id: WorkflowId(attrs.workflow_id),
@@ -8008,6 +8009,7 @@ fn proto_command_to_workflow_command_with_identities(
                 (String::new(), None)
             };
             Ok(WorkflowCommand::SignalExternalWorkflowExecution {
+                child_workflow_only: attrs.child_workflow_only,
                 target_namespace_id: NamespaceId(Uuid::nil()),
                 target_namespace: non_empty(attrs.namespace),
                 target_workflow_id: WorkflowId(workflow_id),
@@ -8351,6 +8353,7 @@ pub fn workflow_command_to_proto(
             },
         )),
         WorkflowCommand::SignalExternalWorkflowExecution {
+            child_workflow_only,
             target_namespace_id,
             target_namespace,
             target_workflow_id,
@@ -8362,22 +8365,27 @@ pub fn workflow_command_to_proto(
         } => Some(
             Attributes::SignalExternalWorkflowExecutionCommandAttributes(
                 command::SignalExternalWorkflowExecutionCommandAttributes {
+                    child_workflow_only: *child_workflow_only,
                     namespace: target_namespace
                         .clone()
                         .unwrap_or_else(|| target_namespace_id.0.to_string()),
-                    execution: Some(workflow_execution_from_ids(
-                        target_workflow_id,
-                        target_run_id.unwrap_or(RunId(Uuid::nil())),
-                    )),
+                    // Only an absent run means current. A nil UUID is still a pin
+                    // (service/history/api/consistency_checker.go:187-194 @ v1.32.0).
+                    execution: Some(proto_common::WorkflowExecution {
+                        workflow_id: target_workflow_id.0.clone(),
+                        run_id: target_run_id
+                            .map(|run| run.0.to_string())
+                            .unwrap_or_default(),
+                    }),
                     signal_name: signal_name.clone(),
                     input: Some(payloads_from_domain(input)),
                     header: header.as_ref().map(headers_from_domain),
                     control: control.clone(),
-                    ..Default::default()
                 },
             ),
         ),
         WorkflowCommand::RequestCancelExternalWorkflowExecution {
+            child_workflow_only,
             target_namespace_id,
             target_namespace,
             target_workflow_id,
@@ -8386,6 +8394,7 @@ pub fn workflow_command_to_proto(
         } => Some(
             Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
                 command::RequestCancelExternalWorkflowExecutionCommandAttributes {
+                    child_workflow_only: *child_workflow_only,
                     namespace: target_namespace
                         .clone()
                         .unwrap_or_else(|| target_namespace_id.0.to_string()),

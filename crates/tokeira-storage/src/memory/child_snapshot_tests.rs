@@ -10,7 +10,7 @@ use super::{
     *,
 };
 use crate::codec::{
-    child_tests::{child, rows},
+    child_tests::{child, external_event, rows},
     encode_workflow_state,
 };
 
@@ -325,4 +325,59 @@ proptest! {
         tokio::runtime::Builder::new_current_thread().build().unwrap()
             .block_on(check_restored_operations(started, buffered, reverse, seed));
     }
+}
+
+#[tokio::test]
+async fn external_history_in_either_copy_selects_snapshot_nine() {
+    let key = RunKey(Uuid::nil());
+    for audit in [false, true] {
+        for signal in [false, true] {
+            for flag in [false, true] {
+                let store = InMemoryStore::from_snapshot(&released_snapshot_8(key, false)).unwrap();
+                let mut inner = store.inner.lock().await;
+                let events = if audit {
+                    &mut inner.transition_audit.get_mut(&key).unwrap()[0].history_events
+                } else {
+                    inner.history.get_mut(&key).unwrap()
+                };
+                events[0] = external_event(signal, flag);
+                drop(inner);
+                let restored = check_restore(&store, if flag { 9 } else { 8 }).await;
+                let image = restored.inner.lock().await;
+                let events = if audit {
+                    &image.transition_audit[&key][0].history_events
+                } else {
+                    &image.history[&key]
+                };
+                assert_eq!(events[0], external_event(signal, flag));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn child_only_snapshot_has_frozen_bytes() {
+    let key = RunKey(Uuid::nil());
+    let store = InMemoryStore::from_snapshot(&released_snapshot_8(key, false)).unwrap();
+    let events = vec![external_event(true, true), external_event(false, true)];
+    let mut inner = store.inner.lock().await;
+    inner.history.insert(key, events.clone());
+    inner.transition_audit.get_mut(&key).unwrap()[0].history_events = events;
+    drop(inner);
+    let bytes = store.snapshot().await.unwrap();
+    assert_eq!(
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+        concat!(
+            "0900000000000000000000000000000000011000000000000000000000000000000000020ae4",
+            "1e01000000000000004708100000000000000000000000000000000000017800017300000163",
+            "00000ce41e010000000000000048081000000000000000000000000000000000000178000163",
+            "0000000001100000000000000000000000000000000001100000000000000000000000000000",
+            "000001020ae41e01000000000000004708100000000000000000000000000000000000017800",
+            "01730000016300000ce41e010000000000000048081000000000000000000000000000000000",
+            "000178000163000000000000000000000000000001d8a6ada20500"
+        )
+    );
 }

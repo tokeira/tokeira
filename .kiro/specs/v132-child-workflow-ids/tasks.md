@@ -56,13 +56,18 @@ The [design](design.md) names the test cases and the
     - DONE. Reconnection retires an unused seed. Only a continuous copy of the actual initiation can release the gate or receive the outcome.
   - _Requirements: 3.4, 3.8–3.9, 5.1–5.9_
 
-- [ ] 8. Preserve external targeting and Describe fields (9 h)
-  - [ ] 8.1 Carry the child-only flag through both commands, two TKH3 initiation variants, sizing, `requires_v3`, frozen fixtures, wire output, replay, repair and both delivery paths. Verify the parent at the destination and preserve closed-target precedence (5 h). _Requirements: 1.5–1.6, 4.1–4.3, 6.4, 6.6–6.7_
-  - [ ] 8.2 Return all five fields from active entries or the closed parent's copy through the engine and edge. Update the Describe and history fixtures (2 h). _Requirements: 4.4, 4.7–4.9_
-  - [ ] 8.3 For a closed parent without a copy, fold paged history through close in Describe only. Test page boundaries, missing events and the absence of writes (2 h). _Requirements: 4.8–4.9, 6.1, 6.6_
+- [x] 8. Preserve external targeting and Describe fields (9 h)
+  - DONE. Signals and cancels preserve their targeting rules. Describe keeps one row per initiation across parent close.
+  - [x] 8.1 Carry the child-only flag through both commands, two TKH3 initiation variants, sizing, `requires_v3`, frozen fixtures, wire output, replay, repair and both delivery paths. Verify the parent at the destination and preserve closed-target precedence (5 h). _Requirements: 1.5–1.6, 4.1–4.3, 6.4, 6.6–6.7_
+    - DONE. A true flag selects a TKH3 event. Sizing, replay, repair, snapshots and wire output preserve both forms. Local and peer delivery verify the parent on the selected run and respect closed outcomes.
+  - [x] 8.2 Return all five fields from active entries or the closed parent's copy through the engine and edge. Update the Describe and history fixtures (2 h). _Requirements: 4.4, 4.7–4.9_
+    - DONE. The engine and edge return all five fields from active entries or the closed copy, including a known empty list.
+  - [x] 8.3 For a closed parent without a copy, fold paged history through close in Describe only. Test page boundaries, missing events and the absence of writes (2 h). _Requirements: 4.8–4.9, 6.1, 6.6_
+    - DONE. Only Describe reads older closed histories. Tests check page boundaries, the first close, incomplete history and read-only access.
   - _Requirements: 1.5–1.6, 4.1–4.4, 4.7–4.9, 6.1, 6.4, 6.6–6.7_
 
-- [ ] 9. Implement Property 1 in kernel and runtime outbound tests (3 h)
+- [x] 9. Implement Property 1 in kernel and runtime outbound tests (3 h)
+  - DONE. Generated batches check command order, namespaces and limits. Target deliveries check every reuse policy against status, age, delivery order and the exact termination fields.
   - Use `proptest` for at least 100 cases crossing the full policy table, command order, namespace, controlled time, independent closures, termination attributes and limit boundaries.
   - Tag `// Feature: v132-child-workflow-ids, Property 1`.
   - _Requirements: 1.1–1.6, 2.1–2.4, 3.1–3.2_
@@ -73,7 +78,8 @@ The [design](design.md) names the test cases and the
   - Tag `// Feature: v132-child-workflow-ids, Property 3`.
   - _Requirements: 3.4, 3.8–3.9, 5.1–5.9_
 
-- [ ] 11. Implement Property 5 in storage, runtime, engine and edge tests (4 h)
+- [x] 11. Implement Property 5 in storage, runtime, engine and edge tests (4 h)
+  - DONE. Generated cases check pinned and current targets, both flags, all close policies and all six parent closes. Independent event folds verify the five fields. Retirement, restore, redelivery and reset leave the copy independent of work.
   - Use `proptest` for at least 100 cases covering all close policies, target selection, child-only history round-trips, closed targets, mixed types, pending lists and repeated intent delivery.
   - Compare all five Describe fields by initiation with an independent fold through each close path. Retire intents, restore the store and prove the same rows remain without recreating work. Vary the copy alone and compare recovery and reset results.
   - Tag `// Feature: v132-child-workflow-ids, Property 5`.

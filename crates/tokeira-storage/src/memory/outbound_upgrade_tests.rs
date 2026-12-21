@@ -318,3 +318,47 @@ proptest! {
         })?;
     }
 }
+
+#[tokio::test]
+async fn repair_recognizes_child_only_external_initiations() {
+    for signal in [true, false] {
+        let repo = InMemoryStore::default();
+        let mut source = legacy_source(&repo, 0, false).await;
+        let mut event = crate::codec::child_tests::external_event(signal, true);
+        event.event_id = source.last_event_id;
+        repo.inner
+            .lock()
+            .await
+            .history
+            .get_mut(&source.run_key)
+            .unwrap()
+            .last_mut()
+            .unwrap()
+            .kind = event.kind;
+        let entry = source
+            .pending_external_signals
+            .get_mut(&source.last_event_id)
+            .unwrap();
+        entry.target_namespace_id = NamespaceId(uuid::Uuid::nil());
+        entry.target_workflow_id = WorkflowId("x".into());
+        entry.signal_name = "s".into();
+        if !signal {
+            source.pending_external_cancels.insert(
+                source.last_event_id,
+                tokeira_kernel::PendingExternalCancel {
+                    initiated_event_id: entry.initiated_event_id,
+                    target_namespace_id: entry.target_namespace_id,
+                    target_namespace: None,
+                    target_workflow_id: entry.target_workflow_id.clone(),
+                    target_run_id: None,
+                },
+            );
+            source.pending_external_signals.clear();
+        }
+        for metadata in [None, Some(Default::default())] {
+            source.outbound = metadata;
+            let (_, issues) = classify(&repo, source.clone(), &[]).await.unwrap();
+            assert!(issues.is_empty(), "{issues:?}");
+        }
+    }
+}

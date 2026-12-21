@@ -375,6 +375,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             || system_request_record(self.repo.as_ref(), namespace_id, &workflow, &request);
         attempt.validate(owner)?;
         let submission = OutboundSubmission {
+            required_parent: None,
             attempt,
             authority: reference.authority,
             source_fence: reference.source_fence.clone(),

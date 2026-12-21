@@ -317,3 +317,114 @@ proptest! {
         check_formats(&names, reverse, inherited, activity, nexus, copy_size, bad_id);
     }
 }
+
+pub(crate) fn external_event(signal: bool, child_only: bool) -> HistoryEvent {
+    let namespace_id = NamespaceId(Uuid::nil());
+    let target_workflow_id = WorkflowId("x".into());
+    let kind = match (signal, child_only) {
+        (true, false) => tokeira_kernel::HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
+            workflow_task_completed_event_id: 4, namespace_id, namespace: None,
+            target_workflow_id, target_run_id: None, control: "c".into(),
+            signal_name: "s".into(), input: Default::default(), header: None,
+        },
+        (true, true) => tokeira_kernel::HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly {
+            workflow_task_completed_event_id: 4, namespace_id, namespace: None,
+            target_workflow_id, target_run_id: None, control: "c".into(),
+            signal_name: "s".into(), input: Default::default(), header: None,
+        },
+        (false, false) => tokeira_kernel::HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
+            workflow_task_completed_event_id: 4, namespace_id, namespace: None,
+            target_workflow_id, target_run_id: None, control: "c".into(),
+        },
+        (false, true) => tokeira_kernel::HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly {
+            workflow_task_completed_event_id: 4, namespace_id, namespace: None,
+            target_workflow_id, target_run_id: None, control: "c".into(),
+        },
+    };
+    HistoryEvent {
+        event_id: if signal { 5 } else { 6 },
+        happened_at: time::OffsetDateTime::UNIX_EPOCH,
+        kind,
+        event_group_markers: Vec::new(),
+        user_metadata: None,
+    }
+}
+
+#[test]
+fn external_initiations_have_frozen_layouts() {
+    let mut layouts = Vec::new();
+    for signal in [true, false] {
+        for flag in [false, true] {
+            let event = external_event(signal, flag);
+            assert_eq!(requires_v3(&event), flag);
+            let batch = [event];
+            let bytes = encode_history_events(&batch).unwrap();
+            let version = if flag {
+                HISTORY_BATCH_V3
+            } else {
+                HISTORY_BATCH_ENVELOPE_VERSION
+            };
+            assert_eq!(postcard::take_from_bytes::<u32>(&bytes).unwrap().0, version);
+            assert_eq!(
+                history_batch_encoded_len(&batch).unwrap(),
+                bytes.len() as i64
+            );
+            assert_eq!(decode_history_events(RunKey::new(), &bytes).unwrap(), batch);
+            if flag {
+                assert!(
+                    envelope_payload(
+                        "history_batch.events_data",
+                        &[
+                            HISTORY_BATCH_ENVELOPE_VERSION,
+                            PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION
+                        ],
+                        RunKey::new(),
+                        &bytes
+                    )
+                    .is_err()
+                );
+            }
+            layouts.push(hex(&bytes));
+        }
+    }
+    assert_eq!(
+        layouts,
+        [
+            "b290ada205010ae41e01000000000000001f08100000000000000000000000000000000000017800017300000163",
+            "b390ada205010ae41e010000000000000047081000000000000000000000000000000000000178000173000001630000",
+            "b290ada205010ce41e010000000000000022081000000000000000000000000000000000000178000163",
+            "b390ada205010ce41e0100000000000000480810000000000000000000000000000000000001780001630000"
+        ]
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(100))]
+    // Feature: v132-child-workflow-ids, Property 5
+    // A later child-only request promotes the batch without changing earlier requests.
+    #[test]
+    fn mixed_external_history_sizes_and_flags(
+        flags in prop::collection::vec((any::<bool>(), any::<bool>()), 1..20),
+        limit in 48usize..300,
+    ) {
+        let events: Vec<_> = flags.iter().enumerate().map(|(index, &(signal, flag))| {
+            let mut event = external_event(signal, flag);
+            event.event_id = index as i64 + 1;
+            event
+        }).collect();
+        let ranges = reset_history_batches(&events, &vec![None; events.len()], limit).unwrap();
+        let mut cursor = 0;
+        for range in ranges {
+            assert_eq!(range.start, cursor);
+            cursor = range.end;
+            let bytes = encode_history_events(&events[range.clone()]).unwrap();
+            assert!(bytes.len() <= limit || range.len() == 1);
+            if cursor < events.len() {
+                assert!(encode_history_events(&events[range.start..=cursor]).unwrap().len() > limit);
+            }
+            assert_eq!(postcard::take_from_bytes::<u32>(&bytes).unwrap().0 == HISTORY_BATCH_V3, flags[range.clone()].iter().any(|f| f.1));
+            assert_eq!(decode_history_events(RunKey::new(), &bytes).unwrap(), events[range]);
+        }
+        assert_eq!(cursor, events.len());
+    }
+}

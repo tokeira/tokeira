@@ -558,6 +558,7 @@ fn obsolete_leftover_operation_reconciles_source() {
         let commands = (0..4)
             .map(
                 |i| WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                    child_workflow_only: false,
                     target_namespace_id: fixture.target.namespace_id,
                     target_namespace: None,
                     target_workflow_id: WorkflowId(format!("absent-{i}")),
@@ -639,6 +640,7 @@ fn source_outcome_survives_unrelated_source_advance() {
             .complete(
                 &fixture.source,
                 vec![WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                    child_workflow_only: false,
                     target_namespace_id: fixture.target.namespace_id,
                     target_namespace: None,
                     target_workflow_id: fixture.target.workflow_id.clone(),
@@ -1188,6 +1190,7 @@ fn check_external_delivery_survives_lost_publication(
         );
         let command = if cancel {
             WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                child_workflow_only: false,
                 target_namespace_id: fixture.target.namespace_id,
                 target_namespace: None,
                 target_workflow_id: fixture.target.workflow_id.clone(),
@@ -1196,6 +1199,7 @@ fn check_external_delivery_survives_lost_publication(
             }
         } else {
             WorkflowCommand::SignalExternalWorkflowExecution {
+                child_workflow_only: false,
                 target_namespace_id: fixture.target.namespace_id,
                 target_namespace: None,
                 target_workflow_id: fixture.target.workflow_id.clone(),

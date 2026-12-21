@@ -67,7 +67,7 @@ pub(crate) async fn seed(
         });
     let closing = close(&incumbent);
     let row = crate::derive_operations(&source, tokeira_types::ShardId(0))?.remove(0);
-    let guard = DeliveryGuard::ChildStart {
+    let guard = DeliveryGuard::CurrentOperation {
         incarnation: row.incarnation,
         expected_current: Some(incumbent.run_key),
     };

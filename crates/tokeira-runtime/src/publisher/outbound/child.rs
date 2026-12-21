@@ -420,7 +420,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 target,
                 (namespace_id, child_workflow_id),
                 crate::DeliveryPhase::ChildStart,
-                tokeira_storage::DeliveryGuard::ChildStart {
+                tokeira_storage::DeliveryGuard::CurrentOperation {
                     incarnation: row.incarnation,
                     expected_current,
                 },

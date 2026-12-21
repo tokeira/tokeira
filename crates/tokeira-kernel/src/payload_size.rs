@@ -199,7 +199,9 @@ pub fn buffered_event_payload_size(kind: &HistoryEventKind) -> usize {
         | HistoryEventKind::StartChildWorkflowExecutionInitiated { .. }
         | HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 { .. }
         | HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }
+        | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly { .. }
         | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly { .. }
         | HistoryEventKind::UpsertWorkflowSearchAttributes { .. }
         | HistoryEventKind::WorkflowPropertiesModified { .. }
         | HistoryEventKind::NexusOperationScheduled { .. }

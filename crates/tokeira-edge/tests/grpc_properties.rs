@@ -245,6 +245,8 @@ proptest! {
         }
     }
 
+    // Feature: v132-child-workflow-ids, Property 5
+    // Every initiation retains all five fields, including an empty run before Started.
     #[test]
     fn property_pending_children_count_and_fields(edge in arb_description()) {
         let proto = describe_response_to_proto(edge.clone());
@@ -252,6 +254,8 @@ proptest! {
         for (actual, expected) in proto.pending_children.iter().zip(edge.pending_children.iter()) {
             prop_assert_eq!(&actual.workflow_id, &expected.workflow_id);
             prop_assert_eq!(actual.initiated_id, expected.initiated_event_id);
+            prop_assert_eq!(&actual.workflow_type_name, &expected.workflow_type);
+            prop_assert_eq!(actual.run_id.as_str(), expected.run_id.as_deref().unwrap_or_default());
             prop_assert_eq!(
                 actual.parent_close_policy,
                 match expected.parent_close_policy {
@@ -1422,29 +1426,39 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
                     priority: None,
                 }
             }),
-        (arb_small_string(), arb_payloads(),).prop_map(|(target_workflow_id, input)| {
-            let target_namespace_id = tokeira_types::NamespaceId::new();
-            WorkflowCommand::SignalExternalWorkflowExecution {
-                target_namespace: Some(target_namespace_id.0.to_string()),
-                target_namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
-                target_workflow_id: tokeira_types::WorkflowId(target_workflow_id),
-                target_run_id: Some(tokeira_types::RunId::new()),
-                signal_name: "sig".into(),
-                input,
-                header: None,
-                control: "ctl".into(),
+        (
+            arb_small_string(),
+            arb_payloads(),
+            any::<bool>(),
+            any::<bool>()
+        )
+            .prop_map(|(target_workflow_id, input, child_workflow_only, pinned)| {
+                let target_namespace_id = tokeira_types::NamespaceId::new();
+                WorkflowCommand::SignalExternalWorkflowExecution {
+                    child_workflow_only,
+                    target_namespace: Some(target_namespace_id.0.to_string()),
+                    target_namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
+                    target_workflow_id: tokeira_types::WorkflowId(target_workflow_id),
+                    target_run_id: pinned.then(tokeira_types::RunId::new),
+                    signal_name: "sig".into(),
+                    input,
+                    header: None,
+                    control: "ctl".into(),
+                }
+            }),
+        (arb_small_string(), any::<bool>(), any::<bool>()).prop_map(
+            |(target_workflow_id, child_workflow_only, pinned)| {
+                let target_namespace_id = tokeira_types::NamespaceId::new();
+                WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                    child_workflow_only,
+                    target_namespace: Some(target_namespace_id.0.to_string()),
+                    target_namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
+                    target_workflow_id: tokeira_types::WorkflowId(target_workflow_id),
+                    target_run_id: pinned.then(tokeira_types::RunId::new),
+                    control: "ctl".into(),
+                }
             }
-        }),
-        arb_small_string().prop_map(|target_workflow_id| {
-            let target_namespace_id = tokeira_types::NamespaceId::new();
-            WorkflowCommand::RequestCancelExternalWorkflowExecution {
-                target_namespace: Some(target_namespace_id.0.to_string()),
-                target_namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
-                target_workflow_id: tokeira_types::WorkflowId(target_workflow_id),
-                target_run_id: Some(tokeira_types::RunId::new()),
-                control: "ctl".into(),
-            }
-        }),
+        ),
         (
             arb_small_string(),
             arb_small_string(),

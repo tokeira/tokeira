@@ -229,6 +229,7 @@ fn record_marker() -> WorkflowCommand {
 
 fn signal_external(index: usize) -> WorkflowCommand {
     WorkflowCommand::SignalExternalWorkflowExecution {
+        child_workflow_only: false,
         target_namespace_id: NamespaceId::new(),
         target_namespace: Some("default".into()),
         target_workflow_id: WorkflowId(format!("target-{index}")),

@@ -15,7 +15,8 @@
 //! TKHB and TKH2 use the frozen three-field event in `history_v2`. TKH3
 //! carries a true activity `use_workflow_build_id`, a worker stamp or nonzero
 //! redirect counter on either task start, nonzero routing revisions, command
-//! annotations, Nexus cancellation failures, child overrides, true build
+//! annotations, child-only external requests, Nexus cancellation failures,
+//! child overrides, true build
 //! inheritance flags and execution start builds or source stamps. One such
 //! event selects TKH3 for the whole batch. Other batches keep their TKH2
 //! bytes and History Size.
@@ -1453,6 +1454,7 @@ pub(crate) fn requires_v3(event: &HistoryEvent) -> bool {
             event.kind,
             tokeira_kernel::HistoryEventKind::NexusOperationCanceledWithFailure { .. }
         )
+        || event.kind.child_workflow_only()
         || event.kind.child_versioning_override().is_some()
         || event.kind.inherit_build_id()
         // Replay ignores an empty ID, but TKH2 would lose its presence.

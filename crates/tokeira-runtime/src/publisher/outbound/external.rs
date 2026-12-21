@@ -72,27 +72,55 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 run: source.run_key,
                 detail: "external initiation history missing",
             })?;
-        let (namespace_id, workflow_id, run_id, _signal_data) = match &event.kind {
+        let (namespace_id, workflow_id, run_id, metadata) = match &event.kind {
             HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
                 namespace_id,
                 target_workflow_id,
                 target_run_id,
-                signal_name,
-                input,
-                header,
+                workflow_task_completed_event_id,
+                control,
                 ..
-            } if signal => (
-                *namespace_id,
-                target_workflow_id,
-                *target_run_id,
-                Some((signal_name, input, header)),
-            ),
-            HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
+            }
+            | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly {
                 namespace_id,
                 target_workflow_id,
                 target_run_id,
+                workflow_task_completed_event_id,
+                control,
                 ..
-            } if !signal => (*namespace_id, target_workflow_id, *target_run_id, None),
+            }
+            | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
+                namespace_id,
+                target_workflow_id,
+                target_run_id,
+                workflow_task_completed_event_id,
+                control,
+                ..
+            }
+            | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly {
+                namespace_id,
+                target_workflow_id,
+                target_run_id,
+                workflow_task_completed_event_id,
+                control,
+                ..
+            } if signal
+                == matches!(
+                    &event.kind,
+                    HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }
+                        | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly { .. }
+                ) =>
+            {
+                (
+                    *namespace_id,
+                    target_workflow_id,
+                    *target_run_id,
+                    tokeira_kernel::ExternalResolutionMetadata {
+                        workflow_task_completed_event_id: *workflow_task_completed_event_id,
+                        control: control.clone(),
+                    },
+                )
+            }
             _ => {
                 return Err(RecoveryError::InvalidIdentity {
                     run: source.run_key,
@@ -100,22 +128,6 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 }
                 .into());
             }
-        };
-        let metadata = match &event.kind {
-            HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
-                workflow_task_completed_event_id,
-                control,
-                ..
-            }
-            | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
-                workflow_task_completed_event_id,
-                control,
-                ..
-            } => tokeira_kernel::ExternalResolutionMetadata {
-                workflow_task_completed_event_id: *workflow_task_completed_event_id,
-                control: control.clone(),
-            },
-            _ => unreachable!("initiation kind validated above"),
         };
         let target_namespace = match &self.namespace_resolver {
             Some(resolver) => resolver.name_for_id(namespace_id).await?,
@@ -173,7 +185,16 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         None
                     }
                     Err(error) => match TerminalCause::from_error(&error, signal) {
-                        Some(cause) => Some(cause),
+                        Some(cause) => {
+                            // A refusal has no commit-time current pointer check.
+                            // Retry against a successor published during delivery.
+                            if run_id.is_none()
+                                && self.external_target(&execution).await? != Some(target)
+                            {
+                                return Err(RecoveryError::Obsolete.into());
+                            }
+                            Some(cause)
+                        }
                         None => return Err(error),
                     },
                     _ => anyhow::bail!("external destination outcome remains unverified"),

@@ -33,7 +33,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             attempt.acquisition.shard_id == reference.destination_home,
             RecoveryError::Obsolete
         );
-        let (command, replacement, guard, namespace, workflow) =
+        let (command, replacement, guard, namespace, workflow, required_parent) =
             self.hydrate_delivery(reference).await.map_err(|error| {
                 // A missing recipe dependency is not a definitive external target
                 // refusal. Only the admitted destination command can produce one.
@@ -58,6 +58,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 reference.destination,
                 command,
                 OutboundSubmission {
+                    required_parent,
                     attempt,
                     authority: guard,
                     source_fence: reference.source_fence.clone(),
@@ -98,14 +99,16 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         DeliveryGuard,
         tokeira_types::NamespaceId,
         tokeira_types::WorkflowId,
+        Option<(tokeira_types::WorkflowId, tokeira_types::RunId)>,
     )> {
         let now = self.clock.now();
         let target = reference.destination;
         let mut guard = reference.authority;
         let mut replacement = None;
+        let mut required_parent = None;
         let (command, namespace, workflow) = match guard {
             DeliveryGuard::Operation { incarnation }
-            | DeliveryGuard::ChildStart { incarnation, .. } => {
+            | DeliveryGuard::CurrentOperation { incarnation, .. } => {
                 let LoadedRun::Existing(source) =
                     self.repo.load_run(incarnation.key.source_run).await?
                 else {
@@ -143,7 +146,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                             .find_latest_run(start.namespace_id, &start.workflow_id)
                             .await?;
                         let expected = match guard {
-                            DeliveryGuard::ChildStart {
+                            DeliveryGuard::CurrentOperation {
                                 expected_current, ..
                             } => expected_current,
                             _ => Some(target),
@@ -187,7 +190,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         };
                         // The accepted reuse decision and current pointer must
                         // survive until the same transaction creates/replaces it.
-                        guard = DeliveryGuard::ChildStart {
+                        guard = DeliveryGuard::CurrentOperation {
                             incarnation,
                             expected_current: current,
                         };
@@ -245,6 +248,19 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                             None => self.repo.find_latest_run(namespace, &workflow).await?,
                         };
                         ensure!(selected == Some(target), RecoveryError::Obsolete);
+                        // The issuer chooses the destination, but the receiver
+                        // re-reads both the flag and the sender from storage
+                        // (service/history/transfer_queue_active_task_executor.go:1620-1670 @ v1.32.0).
+                        if event.kind.child_workflow_only() {
+                            required_parent = Some((source.workflow_id.clone(), source.run_id));
+                        }
+                        if run_id.is_none() {
+                            // Selection can change again while queued at the lane.
+                            guard = DeliveryGuard::CurrentOperation {
+                                incarnation,
+                                expected_current: selected,
+                            };
+                        }
                         (command, namespace, workflow)
                     }
                     _ => return Err(RecoveryError::Obsolete.into()),
@@ -374,7 +390,14 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 }
             }
         };
-        Ok((command, replacement, guard, namespace, workflow))
+        Ok((
+            command,
+            replacement,
+            guard,
+            namespace,
+            workflow,
+            required_parent,
+        ))
     }
 }
 
@@ -416,6 +439,15 @@ pub(super) fn external_command(
             input,
             header,
             ..
+        }
+        | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly {
+            namespace_id,
+            target_workflow_id,
+            target_run_id,
+            signal_name,
+            input,
+            header,
+            ..
         } if signal => Ok((
             *namespace_id,
             target_workflow_id.clone(),
@@ -430,6 +462,12 @@ pub(super) fn external_command(
             }),
         )),
         HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
+            namespace_id,
+            target_workflow_id,
+            target_run_id,
+            ..
+        }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly {
             namespace_id,
             target_workflow_id,
             target_run_id,

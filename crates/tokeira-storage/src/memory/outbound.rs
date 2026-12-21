@@ -374,7 +374,7 @@ pub(super) fn validate_guard(
     target: &tokeira_kernel::WorkflowState,
 ) -> Result<()> {
     store.check_fence(source_fence)?;
-    if let DeliveryGuard::ChildStart {
+    if let DeliveryGuard::CurrentOperation {
         expected_current, ..
     }
     | DeliveryGuard::CurrentIntent {
@@ -390,7 +390,7 @@ pub(super) fn validate_guard(
     }
     match guard {
         DeliveryGuard::Operation { incarnation }
-        | DeliveryGuard::ChildStart { incarnation, .. } => {
+        | DeliveryGuard::CurrentOperation { incarnation, .. } => {
             let Some(source) = store.runs.get(&incarnation.key.source_run) else {
                 return Err(RecoveryError::Obsolete.into());
             };

@@ -5322,6 +5322,14 @@ impl BasicKernel {
                 namespace_id,
                 namespace,
                 ..
+            }
+            | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly {
+                target_workflow_id,
+                target_run_id,
+                signal_name,
+                namespace_id,
+                namespace,
+                ..
             } => {
                 state.pending_external_signals.insert(
                     event.event_id,
@@ -5351,6 +5359,13 @@ impl BasicKernel {
                 state.pending_external_signals.remove(initiated_event_id);
             }
             HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
+                target_workflow_id,
+                target_run_id,
+                namespace_id,
+                namespace,
+                ..
+            }
+            | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly {
                 target_workflow_id,
                 target_run_id,
                 namespace_id,
@@ -7691,6 +7706,7 @@ fn apply_workflow_command(
             Ok(false)
         }
         WorkflowCommand::SignalExternalWorkflowExecution {
+            child_workflow_only,
             target_namespace_id,
             target_namespace,
             target_workflow_id,
@@ -7731,8 +7747,8 @@ fn apply_workflow_command(
                 [("WorkflowId", target_workflow_id.0.as_str())],
             )?;
             let dispatch_header = header.clone();
-            let initiated_event_id =
-                builder.emit(HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
+            let initiated_event_id = builder.emit(if child_workflow_only {
+                HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly {
                     workflow_task_completed_event_id,
                     namespace_id: target_namespace_id,
                     namespace: target_namespace.clone(),
@@ -7742,7 +7758,20 @@ fn apply_workflow_command(
                     input: input.clone(),
                     header,
                     control: control.clone(),
-                });
+                }
+            } else {
+                HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
+                    workflow_task_completed_event_id,
+                    namespace_id: target_namespace_id,
+                    namespace: target_namespace.clone(),
+                    target_workflow_id: target_workflow_id.clone(),
+                    target_run_id,
+                    signal_name: signal_name.clone(),
+                    input: input.clone(),
+                    header,
+                    control: control.clone(),
+                }
+            });
             builder.state.pending_external_signals.insert(
                 initiated_event_id,
                 PendingExternalSignal {
@@ -7769,6 +7798,7 @@ fn apply_workflow_command(
             Ok(false)
         }
         WorkflowCommand::RequestCancelExternalWorkflowExecution {
+            child_workflow_only,
             target_namespace_id,
             target_namespace,
             target_workflow_id,
@@ -7830,7 +7860,16 @@ fn apply_workflow_command(
                 WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes,
                 [("WorkflowId", target_workflow_id.0.as_str())],
             )?;
-            let initiated_event_id = builder.emit(
+            let initiated_event_id = builder.emit(if child_workflow_only {
+                HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly {
+                    workflow_task_completed_event_id,
+                    namespace_id: target_namespace_id,
+                    namespace: target_namespace.clone(),
+                    target_workflow_id: target_workflow_id.clone(),
+                    target_run_id,
+                    control: control.clone(),
+                }
+            } else {
                 HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
                     workflow_task_completed_event_id,
                     namespace_id: target_namespace_id,
@@ -7838,8 +7877,8 @@ fn apply_workflow_command(
                     target_workflow_id: target_workflow_id.clone(),
                     target_run_id,
                     control: control.clone(),
-                },
-            );
+                }
+            });
             builder.state.pending_external_cancels.insert(
                 initiated_event_id,
                 PendingExternalCancel {
@@ -8857,8 +8896,8 @@ fn is_externally_originated(kind: &HistoryEventKind) -> bool {
         | HistoryEventKind::MarkerRecorded { .. }
         | HistoryEventKind::StartChildWorkflowExecutionInitiated { .. }
         | HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 { .. }
-        | HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }
-        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. }
+        | HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. } | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly { .. }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. } | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly { .. }
         | HistoryEventKind::UpsertWorkflowSearchAttributes { .. }
         | HistoryEventKind::WorkflowPropertiesModified { .. }
         | HistoryEventKind::NexusOperationScheduled { .. }

@@ -128,6 +128,9 @@ impl StoreExecutionResolver {
                 let assigned_build_id = state.assigned_build_id().cloned();
                 let pending_nexus_operations =
                     tokeira_edge::translate::describe_pending_nexus_operations(&state);
+                let pending_children =
+                    tokeira_edge::translate::PendingChildDescription::from_state(&state)
+                        .unwrap_or_default();
                 Ok(Some(WorkflowExecutionDescription {
                     assigned_build_id,
                     inherited_build_id: state.inherited_build_id,
@@ -213,22 +216,7 @@ impl StoreExecutionResolver {
                             },
                         )
                         .collect(),
-                    pending_children: state
-                        .children
-                        .iter()
-                        .map(|(&initiated_event_id, child)| {
-                            tokeira_edge::translate::PendingChildDescription {
-                                workflow_id: child.child_workflow_id.0.clone(),
-                                run_id: child
-                                    .child_run_id
-                                    .as_ref()
-                                    .map(|run_id| run_id.0.to_string()),
-                                workflow_type: String::new(),
-                                initiated_event_id,
-                                parent_close_policy: child.parent_close_policy,
-                            }
-                        })
-                        .collect(),
+                    pending_children,
                     pending_workflow_task: state.pending_workflow_task.as_ref().map(|task| {
                         tokeira_edge::translate::PendingWorkflowTaskDescription {
                             original_scheduled_at: task.original_scheduled_at,

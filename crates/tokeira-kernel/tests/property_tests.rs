@@ -417,6 +417,7 @@ fn bounded_workflow_command(
             priority: None,
         },
         2 => WorkflowCommand::SignalExternalWorkflowExecution {
+            child_workflow_only: false,
             target_namespace_id: namespace_id,
             target_namespace: None,
             target_workflow_id: WorkflowId(format!("signal-target-{index}")),
@@ -427,6 +428,7 @@ fn bounded_workflow_command(
             control: format!("signal-{index}"),
         },
         _ => WorkflowCommand::RequestCancelExternalWorkflowExecution {
+            child_workflow_only: false,
             target_namespace_id: namespace_id,
             target_namespace: None,
             target_workflow_id: WorkflowId(format!("cancel-target-{index}")),
@@ -1863,6 +1865,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
             )
                 .prop_map(|(target_workflow_id, with_run_id, signal_name, input)| {
                     vec![WorkflowCommand::SignalExternalWorkflowExecution {
+                        child_workflow_only: false,
                         target_namespace_id: NamespaceId::new(),
                         target_namespace: None,
                         target_workflow_id: WorkflowId(target_workflow_id),
@@ -1875,6 +1878,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                 }),
             (arb_small_string(), any::<bool>()).prop_map(|(target_workflow_id, with_run_id)| {
                 vec![WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                    child_workflow_only: false,
                     target_namespace_id: NamespaceId::new(),
                     target_namespace: None,
                     target_workflow_id: WorkflowId(target_workflow_id),
@@ -5850,6 +5854,7 @@ proptest! {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::SignalExternalWorkflowExecution {
+                    child_workflow_only: false,
                     target_namespace_id: state.namespace_id,
                     target_namespace: None,
                     target_workflow_id: WorkflowId(target_workflow_id.clone()),
@@ -5898,6 +5903,7 @@ proptest! {
         let expected = if named.is_some() { target_namespace_id } else { state.namespace_id };
         let command = if cancel {
             WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                child_workflow_only: false,
                 target_namespace_id,
                 target_namespace: target_namespace.clone(),
                 target_workflow_id: WorkflowId(target_workflow_id),
@@ -5906,6 +5912,7 @@ proptest! {
             }
         } else {
             WorkflowCommand::SignalExternalWorkflowExecution {
+                child_workflow_only: false,
                 target_namespace_id,
                 target_namespace: target_namespace.clone(),
                 target_workflow_id: WorkflowId(target_workflow_id),

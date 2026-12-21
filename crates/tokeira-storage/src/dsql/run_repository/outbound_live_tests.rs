@@ -1264,7 +1264,7 @@ async fn child_start_after_parent_commit(closed: bool) -> Result<()> {
     let incarnation = crate::derive_operations(&source, ShardId(0))?
         .remove(0)
         .incarnation;
-    let guard = DeliveryGuard::ChildStart {
+    let guard = DeliveryGuard::CurrentOperation {
         incarnation,
         expected_current: None,
     };

@@ -368,7 +368,7 @@ pub(crate) async fn classify<R: RunRepository + ?Sized>(
                     event.as_ref().is_some_and(|event| {
                         matches!(
                             event.kind,
-                            HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }
+                            HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. } | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly { .. }
                         )
                     })
                 }
@@ -376,7 +376,7 @@ pub(crate) async fn classify<R: RunRepository + ?Sized>(
                     event.as_ref().is_some_and(|event| {
                         matches!(
                             event.kind,
-                            HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. }
+                            HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. } | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly { .. }
                         )
                     })
                 }
@@ -438,8 +438,8 @@ pub(crate) async fn classify<R: RunRepository + ?Sized>(
             {
                 let event = repo.read_history_event(state.run_key, initiation).await?;
                 if !event.as_ref().is_some_and(|event| event.event_id == initiation && match kind {
-                    "external-signal" => matches!(event.kind, HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }),
-                    "external-cancel" => matches!(event.kind, HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. }),
+                    "external-signal" => matches!(event.kind, HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. } | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly { .. }),
+                    "external-cancel" => matches!(event.kind, HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. } | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly { .. }),
                     _ => matches!(event.kind, HistoryEventKind::NexusOperationScheduled { .. }),
                 }) {
                     let mut issue = unresolved(&state, &digest, initiation, "initiation_history"); issue.kind = kind.into(); issues.push(issue);

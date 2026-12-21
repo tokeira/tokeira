@@ -184,40 +184,46 @@ async fn child_replacement_live_source_close_conflicts_with_guard_read() -> Resu
     Ok(())
 }
 
-async fn checked_pair(
+// The races pause where production's boxed execute_pair would continue.
+// Keep both futures and the pair held across the pause off the test stack.
+fn checked_pair(
     fixture: &Fixture,
     closing: Transition,
     successor: Transition,
     guard: DeliveryGuard,
     fence: WriteFence,
-) -> Result<SqlPair<'static>> {
-    let mut pair = SqlPair {
-        tx: fixture.pool.begin().await?,
-        closing_state: closing.next_state.clone(),
-        successor_state: successor.next_state.clone(),
-        closing,
-        successor,
-        home: ShardId(0),
-        fence: fence.clone(),
-        partitions: 1,
-        shard_count: 1,
-        guard: Some((guard, fence)),
-        prior_history_size: 0,
-        prior_state_parts: None,
-        prior_derived: None,
-    };
-    pair.fence().await?;
-    assert!(pair.check_guard().await?.is_none());
-    Ok(pair)
+) -> impl Future<Output = Result<Box<SqlPair<'static>>>> {
+    Box::pin(async move {
+        let mut pair = Box::new(SqlPair {
+            tx: fixture.pool.begin().await?,
+            closing_state: closing.next_state.clone(),
+            successor_state: successor.next_state.clone(),
+            closing,
+            successor,
+            home: ShardId(0),
+            fence: fence.clone(),
+            partitions: 1,
+            shard_count: 1,
+            guard: Some((guard, fence)),
+            prior_history_size: 0,
+            prior_state_parts: None,
+            prior_derived: None,
+        });
+        pair.fence().await?;
+        assert!(pair.check_guard().await?.is_none());
+        Ok(pair)
+    })
 }
 
-async fn stage_pair(pair: &mut SqlPair<'_>) -> Result<()> {
-    assert!(pair.check_closing().await?.is_none());
-    assert!(pair.check_successor().await?.is_none());
-    assert!(pair.check_pointer().await?.is_none());
-    pair.write_closing().await?;
-    pair.write_successor().await?;
-    Ok(())
+fn stage_pair(pair: &mut SqlPair<'_>) -> impl Future<Output = Result<()>> {
+    Box::pin(async move {
+        assert!(pair.check_closing().await?.is_none());
+        assert!(pair.check_successor().await?.is_none());
+        assert!(pair.check_pointer().await?.is_none());
+        pair.write_closing().await?;
+        pair.write_successor().await?;
+        Ok(())
+    })
 }
 
 // A losing replacement must select the winning independent run before retrying.

@@ -58,6 +58,7 @@ mod preservation_property_tests;
 mod projection_accumulator_oracle;
 pub mod read_probe;
 pub mod recovery_index;
+pub mod reported_problems;
 pub mod schema_contract;
 pub mod signals;
 #[cfg(any(test, feature = "test-support"))]

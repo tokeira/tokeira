@@ -10,6 +10,7 @@ pub mod runtime_adapter;
 pub mod status_limit;
 pub mod tracing_interceptor;
 pub mod translate;
+pub(crate) mod worker_registry;
 pub mod workflow_service;
 
 pub mod outbound_delivery;

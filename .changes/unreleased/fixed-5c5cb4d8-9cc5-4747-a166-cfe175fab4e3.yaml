@@ -1,0 +1,5 @@
+kind: fixed
+body: Scheduling an activity checks the task queue, required activity ID and type, retry policy and name lengths before priority and timeouts.
+time: 2026-12-18T22:52:44+00:00
+custom:
+    Slice: 5c5cb4d8-9cc5-4747-a166-cfe175fab4e3

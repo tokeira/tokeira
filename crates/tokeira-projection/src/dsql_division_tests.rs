@@ -18,6 +18,70 @@ use crate::{
 };
 
 #[tokio::test]
+async fn dsql_removal_hides_cells_and_restoring_the_definition_recovers_them() -> Result<()> {
+    let Some(live) = Live::connect().await? else {
+        return Ok(());
+    };
+    let result = check_removal(&live).await;
+    live.finish().await?;
+    result
+}
+
+async fn check_removal(live: &Live) -> Result<()> {
+    let ns = live.namespace_id;
+    let store = &live.visibility;
+    let service = VisibilityQueryService::new(store.clone());
+    let list = |query: &str| {
+        service.list_workflows(ListWorkflowExecutionsRequest {
+            namespace: ns.0.to_string(),
+            query: Some(query.to_owned()),
+            page_size: 10,
+            next_page_token: None,
+        })
+    };
+    let name = "Paid".to_owned();
+    let names = std::slice::from_ref(&name);
+    let value = SearchAttrValue::Bool(true);
+    let key = RunKey(Uuid::new_v4());
+    let image = |seq| live.image(key, seq, vec![(name.clone(), value.clone())]);
+    let id = store
+        .register_attr(ns, name.clone(), SearchAttrType::Bool)
+        .await?;
+    store.apply(&image(1), 0).await?;
+    ensure!(list("Paid = true").await?.executions[0].search_attributes.0[&name] == value);
+    store.unregister_attrs(ns, names).await?;
+    store.unregister_attrs(ns, names).await?;
+    ensure!(store.resolve_attr(ns, &name).await?.is_none());
+    ensure!(store.registered_attrs(ns).await?.is_empty());
+    ensure!(list("Paid = true").await.is_err());
+    ensure!(list("").await?.executions[0].search_attributes.0.is_empty());
+    store.apply(&image(2), 0).await?;
+    store
+        .register_attr(ns, "Archived".into(), SearchAttrType::Bool)
+        .await?;
+    ensure!(list("Archived = true").await?.executions.is_empty());
+    store
+        .register_attr(ns, name.clone(), SearchAttrType::Keyword)
+        .await?;
+    ensure!(list("Paid IS NOT NULL").await?.executions.is_empty());
+    ensure!(
+        list("Paid IS NULL").await?.executions[0]
+            .search_attributes
+            .0
+            .is_empty()
+    );
+    store.unregister_attrs(ns, names).await?;
+    ensure!(
+        store
+            .register_attr(ns, name.clone(), SearchAttrType::Bool)
+            .await?
+            == id
+    );
+    ensure!(list("Paid = true").await?.executions[0].search_attributes.0[&name] == value);
+    Ok(())
+}
+
+#[tokio::test]
 async fn dsql_workflow_pages_cover_tied_open_and_closed_runs() -> Result<()> {
     let Some(live) = Live::connect().await? else {
         return Ok(());

@@ -387,6 +387,43 @@ workers and not the server's own, unless I ask for them.
    SHALL include them (`registry_impl.go:145-167, 427-444`).
 5. `DescribeWorker` SHALL return a System_Worker by its key; it has no exclusion
    (`registry_impl.go:169-184`).
+6. WHEN a node receives a heartbeat or a worker read, THE edge SHALL
+   use the same registry for that namespace across nodes. For example,
+   after a heartbeat on one node, another node lists, counts and describes
+   that worker (`client/matching/client_gen.go:139,256,450,470 @ v1.32.0`).
+7. WHEN the selected node has no observations for the namespace, THE edge
+   SHALL return an empty list, a zero count and a namespace-not-found error
+   on describe. After the namespace receives a batch, an unknown worker
+   returns worker-not-found (`service/matching/workers/registry_impl.go:98-115,153-166,169-183,436-443 @ v1.32.0`).
+8. WHEN a registry call crosses nodes, THE edge SHALL bound it by the
+   earlier of the caller deadline and the outbound delivery timeout.
+   Direct heartbeats and reads propagate the failure. A missing owner or
+   a second hop returns `UNAVAILABLE`. An expired deadline returns
+   `DEADLINE_EXCEEDED`.
+9. WHEN a shutdown heartbeat reaches the registry, THE registry SHALL
+   remove the worker's key immediately.
+   Under normal capacity the one-minute maintenance pass removes entries
+   older than five minutes (`service/matching/workers/registry_impl.go:108-116,193-205,341-345,354-360`
+   and `common/dynamicconfig/constants.go:1674-1697 @ v1.32.0`).
+10. WHEN a shutdown includes a heartbeat, THE edge SHALL cancel polls and
+    unload the sticky queue concurrently with recording the heartbeat and
+    wait for all three before responding. A failed observation does not
+    fail shutdown (`service/frontend/workflow_handler.go:3017-3064 @ v1.32.0`).
+11. WHEN a Nexus poll includes authorized heartbeats, THE edge SHALL proceed
+    without waiting for the registry owner. For example, a scoped worker
+    can receive a task even if its heartbeat times out
+    (`service/frontend/workflow_handler.go:6306-6340 @ v1.32.0`).
+12. WHEN a heartbeat crosses nodes, THE owner SHALL authorize the receiving
+    method with the caller's credentials in the requested namespace.
+    A shutdown uses `ShutdownWorker`. A Nexus observation uses
+    `RecordWorkerHeartbeat` until the release floor guarantees that every
+    owner understands an observation under `PollNexusTaskQueue`.
+    The entry node checks the poll and each scoped observation first
+    (`common/authorization/interceptor.go:160-172 @ v1.32.0`).
+13. WHEN forwarding a Nexus observation, THE edge SHALL never start a
+    second poll, even if the owner ignores the forwarding marker. For
+    example, a task waiting on the owner stays available to a worker
+    (`service/frontend/workflow_handler.go:6305-6326 @ v1.32.0`).
 
 ### Requirement 7: `CountWorkers`
 

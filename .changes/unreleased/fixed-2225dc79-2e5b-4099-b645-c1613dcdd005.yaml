@@ -1,0 +1,5 @@
+kind: fixed
+body: Worker shutdown cancels polls and unloads the sticky queue while the final heartbeat is in flight.
+time: 2026-12-20T17:09:26+00:00
+custom:
+    Slice: 2225dc79-2e5b-4099-b645-c1613dcdd005

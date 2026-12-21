@@ -309,10 +309,9 @@ use tokeira_runtime::{
     OBSERVATION_CHANNEL_CAPACITY, RECONCILE_CHANNEL_CAPACITY, RepositoryBackedTaskQueueConfigStore,
     RuntimeConfig, RuntimeShutdownHandle, ScheduleEngineConfig, ScheduleStore, SweepResult,
     TEMPORAL_CALLBACK_TOKEN_HEADER, TokeiraRuntime, WorkerComputeControllerService,
-    WorkerComputeOutbox, WorkerComputeReconciler, WorkflowTaskReportedProblem,
-    nexus_completion_headers, nexus_content_headers, nexus_content_type_header,
-    nexus_payload_to_body, reported_problem_from_state, run_schedule_engine,
-    system_callback_post_url,
+    WorkerComputeOutbox, WorkerComputeReconciler, nexus_completion_headers, nexus_content_headers,
+    nexus_content_type_header, nexus_payload_to_body, reported_problem_from_state,
+    run_schedule_engine, system_callback_post_url,
 };
 use tokeira_storage::{
     ConnectionDirector, DbClass, InMemoryWorkerComputeRepository, LeaseOutcome, LeaseRepository,
@@ -327,10 +326,11 @@ use tokeira_storage::{
         SchemaCompatibilityContract, SchemaCompatibilityError, SchemaDecision,
         SchemaMigrationPolicy, WarmupDeadline,
     },
+    reported_problems::apply_reported_problem_search_attribute,
 };
 use tokeira_types::{
-    ExecutionRef, IncarnationId, NamespaceId, NodeEndpoint, PlacementConfig, SearchAttrValue,
-    ShardEpoch, ShardId, WorkflowId,
+    ExecutionRef, IncarnationId, NamespaceId, NodeEndpoint, PlacementConfig, ShardEpoch, ShardId,
+    WorkflowId,
 };
 
 /// Nexus-endpoint bootstrap target used by the dev startup path. Kept in the
@@ -350,6 +350,12 @@ pub enum BootstrapNexusEndpointTarget {
 
 struct VisibilityRegistryOperatorApi<V> {
     inner: InMemoryOperatorApi,
+    // Keep concurrent local adds and removals in the same order in the
+    // projection registry and the user catalog. A caller's gRPC deadline
+    // drops the handler future, releasing the guard or cancelling its wait
+    // because Tokio's Mutex::lock removes a cancelled waiter. Without a
+    // deadline this can wait indefinitely like any other DSQL call.
+    catalog_write: tokio::sync::Mutex<()>,
     visibility_store: V,
     declared_search_attributes: Vec<(String, SearchAttrType)>,
     namespaces: Arc<dyn NamespaceCache>,
@@ -363,6 +369,7 @@ impl<V> VisibilityRegistryOperatorApi<V> {
     ) -> Self {
         Self {
             inner,
+            catalog_write: tokio::sync::Mutex::new(()),
             visibility_store,
             declared_search_attributes: Vec::new(),
             namespaces,
@@ -388,7 +395,45 @@ where
         &self,
         namespace: Option<&str>,
     ) -> Result<Vec<SearchAttributeDefinition>> {
-        self.inner.list_search_attributes(namespace).await
+        let Some(namespace) = namespace else {
+            return self.inner.list_search_attributes(None).await;
+        };
+        // A different frontend can commit a removal. Use the same namespace
+        // index as query admission so a local cache cannot expose a retired name.
+        let ns = self
+            .namespaces
+            .get(namespace)
+            .await?
+            .with_context(|| format!("namespace {namespace} not found"))?;
+        let definitions = self
+            .visibility_store
+            .registered_attrs(ns.namespace_id)
+            .await?;
+        Ok(definitions
+            .into_iter()
+            .filter(|(name, _)| {
+                !tokeira_projection::STANDARD_SEARCH_ATTRIBUTES
+                    .iter()
+                    .any(|attr| attr.name == name)
+                    && !self
+                        .declared_search_attributes
+                        .iter()
+                        .any(|(declared, _)| declared == name)
+            })
+            .map(|(name, kind)| SearchAttributeDefinition {
+                name,
+                attr_type: match kind {
+                    SearchAttrType::Keyword => "keyword",
+                    SearchAttrType::KeywordList => "keyword_list",
+                    SearchAttrType::Int => "int",
+                    SearchAttrType::Bool => "bool",
+                    SearchAttrType::Double => "double",
+                    SearchAttrType::Datetime => "datetime",
+                    SearchAttrType::Text => "text",
+                }
+                .to_owned(),
+            })
+            .collect())
     }
 
     async fn upsert_search_attribute(
@@ -397,6 +442,7 @@ where
         attr: SearchAttributeDefinition,
     ) -> Result<()> {
         let attr_type = visibility_search_attr_type(&attr.attr_type)?;
+        let _write = self.catalog_write.lock().await;
         // OperatorService mutates the user-visible catalog, but projection is
         // the authority that makes a field queryable. Register first so a
         // successful AddSearchAttributes response cannot expose an attribute
@@ -415,9 +461,43 @@ where
         self.inner.upsert_search_attribute(namespace, attr).await
     }
 
-    async fn remove_search_attribute(&self, namespace: &str, attr_name: &str) -> Result<()> {
+    async fn has_custom_attribute(
+        &self,
+        _namespace: &str,
+        namespace_id: NamespaceId,
+        name: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .visibility_store
+            .resolve_attr(namespace_id, name)
+            .await?
+            .is_some())
+    }
+
+    async fn remove_search_attributes(
+        &self,
+        namespace: &str,
+        namespace_id: NamespaceId,
+        names: &[String],
+    ) -> Result<()> {
+        // CHASM declarations also occupy registry rows, but are owned by
+        // component libraries and never installed by an operator.
+        let custom = names
+            .iter()
+            .filter(|name| {
+                !self
+                    .declared_search_attributes
+                    .iter()
+                    .any(|(declared, _)| declared == *name)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let _write = self.catalog_write.lock().await;
+        self.visibility_store
+            .unregister_attrs(namespace_id, &custom)
+            .await?;
         self.inner
-            .remove_search_attribute(namespace, attr_name)
+            .remove_search_attributes(namespace, namespace_id, names)
             .await
     }
 
@@ -3190,6 +3270,16 @@ type ServerStack = (
     Option<Arc<WireCoverageRecorder>>,
 );
 
+// The embedded transport uses port zero and a wildcard listener does not
+// identify a reachable host. Neither is an address to advertise to operators.
+fn frontend_address(addr: SocketAddr) -> String {
+    if addr.ip().is_unspecified() || addr.port() == 0 {
+        String::new()
+    } else {
+        addr.to_string()
+    }
+}
+
 #[derive(Debug)]
 enum StackTransport {
     Network(SocketAddr),
@@ -4713,7 +4803,15 @@ where
     );
     let operator_api = Arc::new(
         VisibilityRegistryOperatorApi::new(
-            InMemoryOperatorApi::new("tokeira-local", tokeira_build_info::SERVER_VERSION),
+            InMemoryOperatorApi::new(
+                effective_config.infrastructure.cluster_name.clone(),
+                tokeira_build_info::SERVER_VERSION,
+            )
+            .with_cluster_metadata(
+                i32::try_from(effective_config.infrastructure.placement.shard_count)
+                    .context("history shard count exceeds the Temporal API range")?,
+                frontend_address(advertised_addr),
+            ),
             operator_visibility_store,
             namespaces.clone(),
         )
@@ -5930,36 +6028,6 @@ impl<R> StoreExecutionResolver<R> {
     }
 }
 
-fn apply_reported_problem_search_attribute(
-    search_attributes: &mut tokeira_types::SearchAttributes,
-    problem: Option<WorkflowTaskReportedProblem>,
-) {
-    let Some(problem) = problem else {
-        return;
-    };
-    // v1.31.0 exposes exactly these two KeywordList elements, derived from the
-    // last NON-TRANSIENT WFT problem once AttemptsSinceLastSuccess reaches the
-    // configured threshold — a `Failed`-flavored pair or a `TimedOut` pair,
-    // per the persisted `LastWorkflowTaskFailure` oneof
-    // (`mutable_state_impl.go:6478-6491 @ v1.31.0`; the timed-out cause
-    // renders `TimeoutType.String()`, which is "StartToClose" for the only
-    // type v1.31.0 ever stores).
-    let entries = match &problem.problem {
-        tokeira_kernel::WorkflowTaskProblem::Failed(cause) => vec![
-            "category=WorkflowTaskFailed".to_string(),
-            format!("cause=WorkflowTaskFailedCause{}", cause.as_str()),
-        ],
-        tokeira_kernel::WorkflowTaskProblem::TimedOutStartToClose => vec![
-            "category=WorkflowTaskTimedOut".to_string(),
-            "cause=WorkflowTaskTimedOutCauseStartToClose".to_string(),
-        ],
-    };
-    search_attributes.0.insert(
-        "TemporalReportedProblems".to_string(),
-        SearchAttrValue::KeywordList(entries),
-    );
-}
-
 #[async_trait]
 impl<R> ExecutionResolver for StoreExecutionResolver<R>
 where
@@ -6028,9 +6096,6 @@ where
                 let history_size_bytes = stats.history_size_bytes;
                 let external_payload_count = state.external_payload_count;
                 let external_payload_size_bytes = state.external_payload_size_bytes;
-                // Derived straight from committed kernel state: the counter
-                // and problem identity live on the run, the threshold is read
-                // live at derive time (Tier 3.22 `DynamicConfigChanges`).
                 let reported_problem = reported_problem_from_state(&state);
                 let versioning_info = state.versioning_info.clone();
                 let most_recent_worker_version_stamp = versioning_info
@@ -6290,7 +6355,8 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt as _;
     // Endpoint target/config types are referenced only by the Nexus endpoint store
     // tests below; importing them here (not at crate scope) keeps the lib build clean.
-    use tokeira_runtime::{EndpointTarget, NexusEndpointConfig};
+    use tokeira_runtime::{EndpointTarget, NexusEndpointConfig, WorkflowTaskReportedProblem};
+    use tokeira_types::SearchAttrValue;
 
     #[test]
     fn loopback_callback_accepts_http_dates_and_rejects_invalid_start_time() {
@@ -7598,7 +7664,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_problem_search_attribute_has_exact_v131_keyword_list() {
+    fn reported_problem_search_attribute_has_exact_keyword_list() {
         let mut search_attributes = tokeira_types::SearchAttributes::default();
         apply_reported_problem_search_attribute(
             &mut search_attributes,
@@ -7621,9 +7687,6 @@ mod tests {
 
     #[test]
     fn reported_problem_search_attribute_renders_timeout_category() {
-        // A timeout-first sequence reports the TimedOut pair — v1.31.0 renders
-        // `TimeoutType.String()` for the only stored type
-        // (`mutable_state_impl.go:6486-6491 @ v1.31.0`).
         let mut search_attributes = tokeira_types::SearchAttributes::default();
         apply_reported_problem_search_attribute(
             &mut search_attributes,

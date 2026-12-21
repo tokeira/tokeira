@@ -218,9 +218,11 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - Request-id length first; create requires a request id; payload size before the
       memo rejection using the `limit.blobSize.*` consult sites (verified `Wired`,
       task 5.3); duration validation with exact messages; list caps of 5.
-    - DONE 2026-12-12. `validate_update_schedule_request` and
-      `validate_patch_schedule_request` in `crates/tokeira-edge/src/translate/schedule.rs`;
-      `list_schedules_response_to_proto` caps both lists.
+    - DONE. `validate_update_action` and `validate_update_after_action` check
+      the action and spec. `validate_update_payload` checks size and memo.
+      `validate_patch_schedule_request` checks patches and
+      `list_schedules_response_to_proto` caps both lists in
+      `crates/tokeira-edge/src/translate/schedule.rs`.
       `an_invalid_interval_or_phase_duration_is_refused_with_the_field_named`,
       `an_update_without_a_start_action_fails_the_size_check` and
       `a_patch_is_checked_in_v1_32_0_order` pin the texts.
@@ -566,6 +568,20 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       independently. No deferred timeout handling remains on this path.
     - _Requirements: 28.5, 28.6_
 
+- [x] 10. Admit bounded workflow timeouts and render unset limits in history
+  - [x] 10.1 Distinguish a missing duration from a present zero.
+    - DONE. The serializer uses the start origin and the command event
+      kind. Admission caps run timeouts at the execution limit before
+      recording fresh starts and child commands. Both schedule drivers
+      resolve zero and finite limits when the action fires.
+    - _Requirements: 28.6–28.10_
+  - [x] 10.2 Check presence and values in protobuf and JSON.
+    - DONE. History tests cover fresh, continued, retry, cron and child
+      starts, both command events and the scheduled workflow task.
+      Admission tests check both orderings of the two limits. Scheduled
+      starts check history, deadline tracking and the unchanged action.
+    - _Requirements: 28.7–28.10_
+
 ## Task Dependency Graph
 
 ```json
@@ -586,7 +602,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "6.1": [], "6.2": ["6.1"], "6.3": ["6.2"], "6.4": ["6.3"], "6.5": ["6.4"],
   "7.1": [], "7.2": ["7.1"],
   "8.1": [], "8.2": ["8.1"], "8.3": ["8.2"],
-  "9.1": [], "9.2": ["9.1"], "9.3": ["9.2"]
+  "9.1": [], "9.2": ["9.1"], "9.3": ["9.2"],
+  "10.1": ["9.3"], "10.2": ["10.1"]
 }
 ```
 

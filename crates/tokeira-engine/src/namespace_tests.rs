@@ -12,6 +12,7 @@ use crate::manual::{ManualOptions, ManualStack, build_manual_stack_with_options}
 use anyhow::Result;
 use async_trait::async_trait;
 use prost::Message;
+use tokeira_kernel::{HistoryEventKind, WorkflowTaskFailedCause};
 use tokeira_proto::{
     common,
     operatorservice::operator_service_server::OperatorService as _,
@@ -781,7 +782,8 @@ enum TargetCommand {
 }
 
 impl TargetCommand {
-    // Namespace names remain part of the v1.31.0 command contract.
+    // Lookup still uses the deprecated namespace name before comparing IDs
+    // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:982-993,1156-1172,1271-1282 @ v1.32.0).
     #[allow(deprecated)]
     fn wire(self, namespace: &str) -> command::Command {
         let (command_type, attributes) = match self {
@@ -832,25 +834,29 @@ impl TargetCommand {
         }
     }
 
-    fn recorded_id(self, event: &tokeira_kernel::HistoryEventKind) -> Option<NamespaceId> {
+    fn failure_cause(self) -> WorkflowTaskFailedCause {
+        match self {
+            Self::Child => WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+            Self::Signal => WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
+            Self::Cancel => {
+                WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes
+            }
+        }
+    }
+
+    fn recorded_id(self, event: &HistoryEventKind) -> Option<NamespaceId> {
         match (self, event) {
             (
                 Self::Child,
-                tokeira_kernel::HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 {
-                    namespace_id,
-                    ..
-                },
+                HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 { namespace_id, .. },
             )
             | (
                 Self::Signal,
-                tokeira_kernel::HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
-                    namespace_id,
-                    ..
-                },
+                HistoryEventKind::SignalExternalWorkflowExecutionInitiated { namespace_id, .. },
             )
             | (
                 Self::Cancel,
-                tokeira_kernel::HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
+                HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
                     namespace_id,
                     ..
                 },
@@ -861,31 +867,32 @@ impl TargetCommand {
 }
 
 async fn command_target_binding(command: TargetCommand) -> Result<()> {
-    for target in ["other", "source", "", "unknown"] {
+    for target in ["unknown", "other", "source", ""] {
         let store = InMemoryStore::default();
         let stack = node(&store, 32, None).await?;
         let source = register(&stack, &store, "source").await?;
         let other = register(&stack, &store, "other").await?;
         start(&stack, "source", "parent").await?;
-        let task = stack
-            .workflow
-            .poll_workflow_task_queue(worker_poll(api::PollWorkflowTaskQueueRequest {
-                namespace: "source".into(),
-                task_queue: Some(taskqueue::TaskQueue {
-                    name: "queue".into(),
+        let poll = || {
+            stack.workflow.poll_workflow_task_queue(worker_poll(
+                api::PollWorkflowTaskQueueRequest {
+                    namespace: "source".into(),
+                    task_queue: Some(taskqueue::TaskQueue {
+                        name: "queue".into(),
+                        ..Default::default()
+                    }),
+                    identity: "worker".into(),
                     ..Default::default()
-                }),
-                identity: "worker".into(),
-                ..Default::default()
-            }))
-            .await?
-            .into_inner();
+                },
+            ))
+        };
+        let task = poll().await?.into_inner();
         assert!(!task.task_token.is_empty());
         let key = store.list_runs_for_namespace(source).await?[0];
         let before = store.load_run(key).await?;
         let history = store.read_history(key, 0, 100).await?;
         let mut commands = Vec::new();
-        if target == "unknown" {
+        if matches!(target, "unknown" | "other") {
             commands.push(command::Command {
                 command_type: tokeira_proto::enums::CommandType::StartTimer as i32,
                 attributes: Some(command::command::Attributes::StartTimerCommandAttributes(
@@ -901,33 +908,63 @@ async fn command_target_binding(command: TargetCommand) -> Result<()> {
             });
         }
         commands.push(command.wire(target));
-        let result = stack
-            .workflow
-            .respond_workflow_task_completed(Request::new(
+        let complete = |task_token| {
+            stack.workflow.respond_workflow_task_completed(Request::new(
                 api::RespondWorkflowTaskCompletedRequest {
                     namespace: "source".into(),
-                    task_token: task.task_token,
+                    task_token,
                     identity: "worker".into(),
-                    commands,
+                    commands: commands.clone(),
                     ..Default::default()
                 },
             ))
-            .await;
+        };
+        let result = complete(task.task_token).await;
         if target == "unknown" {
             assert_eq!(result.unwrap_err().code(), Code::NotFound);
             assert_eq!(store.load_run(key).await?, before);
             assert_eq!(store.read_history(key, 0, 100).await?, history);
             assert!(store.list_runs_for_namespace(other).await?.is_empty());
+        } else if target == "other" {
+            let cause = command.failure_cause();
+            let message = format!(
+                "{}: cross namespace commands are not allowed",
+                cause.as_str()
+            );
+            let status = result.unwrap_err();
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(status.message(), message);
+            // The first attempt records only the failure. The transient retry writes
+            // nothing, even for commands before the refusal
+            // (service/history/api/respondworkflowtaskcompleted/api.go:486-512
+            // and service/history/workflow/workflow_task_state_machine.go:930-943 @ v1.32.0).
+            let failed = store.read_history(key, 0, 100).await?;
+            assert_eq!(failed.len(), history.len() + 1);
+            assert!(failed.starts_with(&history));
+            assert!(matches!(
+                &failed.last().unwrap().kind,
+                HistoryEventKind::WorkflowTaskFailed { failure_cause, .. } if *failure_cause == cause
+            ));
+            assert!(store.list_runs_for_namespace(other).await?.is_empty());
+
+            let retry = poll().await?.into_inner();
+            assert_eq!(retry.attempt, 2);
+            let before_retry = store.load_run(key).await?;
+            let status = complete(retry.task_token).await.unwrap_err();
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(status.message(), message);
+            assert_eq!(store.load_run(key).await?, before_retry);
+            assert_eq!(store.read_history(key, 0, 100).await?, failed);
+            assert!(store.list_runs_for_namespace(other).await?.is_empty());
         } else {
             result?;
-            let expected = if target == "other" { other } else { source };
             let recorded: Vec<_> = store
                 .read_history(key, 0, 100)
                 .await?
                 .iter()
                 .filter_map(|event| command.recorded_id(&event.kind))
                 .collect();
-            assert_eq!(recorded, vec![expected], "target {target:?}");
+            assert_eq!(recorded, vec![source], "target {target:?}");
         }
         stack.tasks.cancel_and_join().await;
     }

@@ -250,6 +250,117 @@ reviews each PR against Target_Release before the integration seat merges. Delta
     and Property 2 (target equals claim) green; bar green.
     - _Requirements: 11.7, 8.5_
 
+- [x] 8. Local cluster discovery and custom search attribute removal
+  - [x] 8.1 Wire cluster metadata through the engine and operator endpoint.
+    DONE. The running configuration supplies the identity and placement. The
+    edge checks malformed cursors and Property 10 covers page sizes.
+    - _Requirements: 13.1–13.6_
+  - [x] 8.2 Remove namespace definitions and preserve typed visibility values.
+    DONE. Registry deletion uses the supplied keys. Property 11 checks name
+    isolation and typing on the next write. Workflow commands and visibility
+    writes use registered types. The DSQL integration cases are compile-checked
+    only.
+    - _Requirements: 14.6–14.13_
+  - [x] 8.3 Validate removal through OperatorService and check both calls end to end.
+    DONE. The edge tests cover error precedence and retries. Engine tests exercise
+    discovery, queries, List and Describe for scheduled runs, standalone
+    activities and stored Keyword values. The feature matrix, generated pages
+    and readiness inventory describe the supported calls.
+    - _Requirements: 13.1–13.6, 14.1–14.14_
+
+- [x] 9. Search attribute values at admission and visibility
+  - [x] 9.1 Publish decodable values on each visibility write.
+    DONE. Both stores omit incompatible values and retain unmapped values
+    privately. Tests distinguish a cleared key from a present empty list
+    and check DSQL cells and signed bounds. Property 12 checks close visibility.
+    - _Requirements: 15.6–15.10_
+  - [x] 9.2 Check names and values before storing workflow commands.
+    DONE. The edge validates original payloads. The runtime preserves the
+    close check. Service tests cover nil keys, a buffered signal and its
+    retry, command context and the recorded failure.
+    - _Requirements: 15.1–15.4_
+  - [x] 9.3 Check scheduled starts and standalone activities.
+    DONE. Create compiles the spec before checking the action. Update checks
+    the action first. Tests pair an invalid cron string with a bad action value.
+    Standalone activity admission tests cover type and size precedence.
+    - _Requirements: 15.5_
+
+- [x] 10. Schedule and workflow command validation
+  - [x] 10.1 Admit schedule attributes through the namespace registry.
+    DONE. Create counts the division. Update checks the map before the
+    payload and memo. Service tests cover type, size and replacement.
+    - _Requirements: 15.11, 15.12_
+  - [x] 10.2 Preserve timeout and retry refusal order.
+    DONE. Completion keeps the wire error with its command. Service tests
+    check buffered events, mapping, queue errors before timeouts, negative
+    backoff coefficients and negative attempt limits in replies and history.
+    - _Requirements: 15.13_
+  - [x] 10.3 Reject empty upserts.
+    DONE. Tests distinguish missing command attributes, missing search
+    attributes and empty indexed fields in the RPC error and task failure.
+    - _Requirements: 15.14_
+  - [x] 10.4 Validate child names, cron and priority.
+    DONE. Service tests cover missing names, both cron errors and the
+    priority failure after search attribute values pass.
+    Property 13 checks byte limits and name order.
+    - _Requirements: 15.15_
+
+- [x] 11. Continue-as-new and activity validation
+  - [x] 11.1 Check the effective workflow type before the queue.
+    DONE. Property 14 covers inheritance, mapping and UTF-8 byte limits.
+    Service tests check the error and history with and without queue and
+    timeout errors.
+    - _Requirements: 15.16_
+  - [x] 11.2 Fail the workflow task on an invalid activity priority.
+    DONE. Property 15 checks priority fields in order and preserves valid
+    values. Service tests check command order, queue, retry, name and
+    timeout precedence in the response and history.
+    - _Requirements: 15.17_
+
+- [x] 12. Preserve empty keyword lists and check activity queue names in order
+  - [x] 12.1 Preserve present empty lists through workflow reads and commands.
+    DONE. Property 16 checks a second write. Service tests cover all three
+    spellings in Describe, start, upsert, child and continue-as-new history
+    and the child and successor runs.
+    - _Requirements: 15.9, 15.10, 15.18, 15.19, 15.20_
+  - [x] 12.2 Distinguish the schedule's attributes from its start action.
+    DONE. The schedule test checks both maps and verifies that DescribeSchedule
+    adds the registered KeywordList type to an untyped `[]` clear in the action.
+    - _Requirements: 15.21_
+  - [x] 12.3 Report malformed queue names before per-namespace restrictions.
+    DONE. Service tests cover long reserved names and sticky normal names
+    with invalid priority. The shared ID limit documents its API rationale.
+    - _Requirements: 15.17, 15.22_
+
+- [x] 13. Validate command destinations and scheduled activities
+  - [x] 13.1 Check destination IDs after lookup and child name mapping.
+    DONE. Service tests cover all three commands, aliases, inherited targets,
+    missing executions, required workflow IDs, byte limits, the original
+    run ID in errors, command order and the override.
+    They verify the response, failure event and absence of initiations.
+    - _Requirements: 15.23, 15.24, 15.27_
+  - [x] 13.2 Validate the queue, activity ID and type on every schedule.
+    DONE. Service tests check queue shape, reservation, required names,
+    retry policy, byte limits and timeout precedence with valid priority.
+    - _Requirements: 15.17, 15.22, 15.25_
+  - [x] 13.3 Apply fairness fields from the activity ID before validation.
+    DONE. Property 17 checks the ID and priority key across float32 weights.
+    Examples cover malformed hints, suffixes, hexadecimal inputs, invalid
+    priorities and the scheduled event.
+    - _Requirements: 15.17, 15.26_
+
+- [x] 14. Report workflow task problems and validate callback URLs
+  - [x] 14.1 Project reported problems for List and Count.
+    DONE. The memory and DSQL service tests compare Describe, List and
+    Count through failure and recovery. Property 18 checks both causes,
+    termination, deletion and fresh runs. The compatibility entry cites
+    the service test.
+    - _Requirements: 15.28, 15.29, 15.30_
+  - [x] 14.2 Match the Go callback parser and its diagnostics.
+    DONE. Full-message tests check parse order, host matching and URL
+    rendering. Property 19 checks the scope of the quoted URL.
+    - _Requirements: 15.31, 15.32_
+
 ## Task Dependency Graph
 
 ```json
@@ -264,7 +375,14 @@ reviews each PR against Target_Release before the integration seat merges. Delta
   "5.5": ["1.14", "4.6"], "5.6": ["1.14", "4.6"], "5.7": ["1.14", "4.6"],
   "6.1": ["4.6"], "6.2": ["5.1", "5.2", "5.3", "5.4", "5.5", "5.6", "5.7"], "6.3": ["6.1", "6.2"],
   "7.1": ["6.3", "3.6"], "7.2": ["7.1"], "7.3": ["7.1"], "7.4": ["7.1"], "7.5": ["7.1"], "7.6": ["7.1"],
-  "7.7": ["7.2", "7.3", "7.4", "7.5", "7.6"]
+  "7.7": ["7.2", "7.3", "7.4", "7.5", "7.6"],
+  "8.1": ["1.14"], "8.2": ["1.14"], "8.3": ["8.1", "8.2"],
+  "9.1": ["8.2"], "9.2": ["8.2"], "9.3": ["9.2"],
+  "10.1": ["9.3"], "10.2": ["9.2"], "10.3": ["9.2"], "10.4": ["10.2"],
+  "11.1": ["10.2"], "11.2": ["10.4"],
+  "12.1": ["9.2"], "12.2": ["12.1", "10.1"], "12.3": ["11.2"],
+  "13.1": ["10.2"], "13.2": ["12.3"], "13.3": ["13.2"],
+  "14.1": ["12.1"], "14.2": ["1.14"]
 }
 ```
 

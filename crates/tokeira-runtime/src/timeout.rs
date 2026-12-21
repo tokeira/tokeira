@@ -36,6 +36,21 @@ use crate::{
     lane::LaneHandle, metrics as runtime_metrics, scanner::pick_lane_for_run_key, shard::ShardOwner,
 };
 
+/// Resolve validated execution and run limits for a new workflow start.
+/// A zero means unlimited at admission but would be immediately due in
+/// [`evaluate_workflow_timeout`]. Only positive limits can bound a run
+/// (service/history/api/create_workflow_util.go:333-344,363-374 @ v1.32.0).
+/// Schedules retain the requested values for describe and resolve them at
+/// each firing (service/worker/scheduler/workflow.go:1152-1162,1513-1521 @ v1.32.0).
+pub fn resolve_workflow_start_timeouts(
+    execution: Option<Duration>,
+    run: Option<Duration>,
+) -> (Option<Duration>, Option<Duration>) {
+    let execution = execution.filter(|limit| limit.is_positive());
+    let run = run.filter(|limit| limit.is_positive());
+    (execution, run.into_iter().chain(execution).min())
+}
+
 /// Runtime-local timeout tracking entry for one open run.
 ///
 /// Captures only the fields the scanner needs to decide a timeout without

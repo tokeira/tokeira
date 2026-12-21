@@ -8,7 +8,9 @@ use std::{
 };
 use tokeira_proto::{
     common,
-    enums::{CommandType, EventType},
+    enums::{CommandType, EventType, IndexedValueType},
+    history::history_event::Attributes as EventAttributes,
+    operatorservice::{self as operator, operator_service_server::OperatorService as _},
     public::temporal::api::command::v1 as command,
     taskqueue,
     workflowservice::{self as api, workflow_service_server::WorkflowService as _},
@@ -16,6 +18,487 @@ use tokeira_proto::{
 use tokeira_runtime::{task_queue_config::TaskQueueConfigStore, test_clock::TestClock};
 use tokeira_types::{RandomIdentities, SeededIdentities};
 use tonic::Request;
+
+mod attributes;
+#[cfg(feature = "dsql-integration")]
+mod dsql;
+
+#[tokio::test]
+async fn list_clusters_uses_the_running_engines_configuration() {
+    let mut config = crate::TokeiraConfig::default();
+    config.infrastructure.cluster_name = "north".into();
+    config.infrastructure.placement.shard_count = 8;
+    config.infrastructure.placement.bundle_count = 8;
+    let engine = crate::Engine::start_with_config(config).await.unwrap();
+    let list = |token| crate::InProcessGrpcRequest {
+        service: "temporal.api.operatorservice.v1.OperatorService".into(),
+        rpc: "ListClusters".into(),
+        headers: Default::default(),
+        proto: operator::ListClustersRequest {
+            page_size: 1,
+            next_page_token: token,
+        }
+        .encode_to_vec()
+        .into(),
+    };
+    let first = engine.endpoint().call(list(Vec::new())).await.unwrap();
+    let page = operator::ListClustersResponse::decode(first.proto.as_slice()).unwrap();
+    assert_eq!(
+        page.clusters,
+        [operator::ClusterMetadata {
+            cluster_name: "north".into(),
+            cluster_id: "north".into(),
+            address: String::new(),
+            http_address: String::new(),
+            history_shard_count: 8,
+            initial_failover_version: 0,
+            is_replication_enabled: false,
+            is_connection_enabled: true,
+        }]
+    );
+    assert!(!page.next_page_token.is_empty());
+    let info = engine
+        .endpoint()
+        .call(crate::InProcessGrpcRequest {
+            service: "temporal.api.workflowservice.v1.WorkflowService".into(),
+            rpc: "GetClusterInfo".into(),
+            headers: Default::default(),
+            proto: api::GetClusterInfoRequest::default().encode_to_vec().into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        api::GetClusterInfoResponse::decode(info.proto.as_slice())
+            .unwrap()
+            .cluster_name,
+        page.clusters[0].cluster_name
+    );
+    let last = engine
+        .endpoint()
+        .call(list(page.next_page_token))
+        .await
+        .unwrap();
+    assert_eq!(
+        operator::ListClustersResponse::decode(last.proto.as_slice()).unwrap(),
+        Default::default()
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[test]
+fn cluster_address_requires_a_concrete_frontend() {
+    for (addr, expected) in [
+        ("0.0.0.0:7233", ""),
+        ("[::]:7233", ""),
+        ("127.0.0.1:0", ""),
+        ("127.0.0.1:7233", "127.0.0.1:7233"),
+    ] {
+        assert_eq!(crate::frontend_address(addr.parse().unwrap()), expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn remove_search_attributes_controls_queries_and_returned_values() {
+    let mut stack = stack(9).await;
+    let add = |name: &str, kind: IndexedValueType| {
+        stack
+            .operator
+            .add_search_attributes(Request::new(operator::AddSearchAttributesRequest {
+                namespace: "default".into(),
+                search_attributes: [(name.to_owned(), kind as i32)].into_iter().collect(),
+            }))
+    };
+    let remove = || {
+        stack.operator.remove_search_attributes(Request::new(
+            operator::RemoveSearchAttributesRequest {
+                namespace: "default".into(),
+                search_attributes: vec!["Paid".into()],
+            },
+        ))
+    };
+    let list = || {
+        stack
+            .operator
+            .list_search_attributes(Request::new(operator::ListSearchAttributesRequest {
+                namespace: "default".into(),
+            }))
+    };
+    let query = |q: &str| {
+        stack
+            .workflow
+            .list_workflow_executions(Request::new(api::ListWorkflowExecutionsRequest {
+                namespace: "default".into(),
+                query: q.to_owned(),
+                page_size: 10,
+                ..Default::default()
+            }))
+    };
+    let describe = || {
+        stack.workflow.describe_workflow_execution(Request::new(
+            api::DescribeWorkflowExecutionRequest {
+                namespace: "default".into(),
+                execution: Some(common::WorkflowExecution {
+                    workflow_id: "sale".into(),
+                    run_id: String::new(),
+                }),
+            },
+        ))
+    };
+    let fields = |info: tokeira_proto::workflow::WorkflowExecutionInfo| {
+        info.search_attributes.unwrap_or_default().indexed_fields
+    };
+    add("Paid", IndexedValueType::Bool).await.unwrap();
+    stack
+        .workflow
+        .start_workflow_execution(Request::new(api::StartWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_id: "sale".into(),
+            request_id: "sale-1".into(),
+            workflow_type: Some(common::WorkflowType {
+                name: "sale".into(),
+            }),
+            task_queue: Some(taskqueue::TaskQueue {
+                name: "sales".into(),
+                ..Default::default()
+            }),
+            search_attributes: Some(common::SearchAttributes {
+                indexed_fields: [(
+                    "Paid".into(),
+                    common::Payload {
+                        metadata: [("encoding".into(), b"json/plain".to_vec())]
+                            .into_iter()
+                            .collect(),
+                        data: b"true".to_vec(),
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    stack.passes.projection.run_once().await;
+    for _ in 0..2 {
+        assert_eq!(
+            list().await.unwrap().into_inner().custom_attributes["Paid"],
+            IndexedValueType::Bool as i32
+        );
+        let row = query("Paid = true")
+            .await
+            .unwrap()
+            .into_inner()
+            .executions
+            .remove(0);
+        assert_eq!(fields(row)["Paid"].data, b"true");
+        assert_eq!(
+            fields(
+                describe()
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .workflow_execution_info
+                    .unwrap()
+            )["Paid"]
+                .data,
+            b"true"
+        );
+        remove().await.unwrap();
+        remove().await.unwrap();
+        assert!(
+            !list()
+                .await
+                .unwrap()
+                .into_inner()
+                .custom_attributes
+                .contains_key("Paid")
+        );
+        let err = query("Paid = true").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            err.message(),
+            "invalid query: invalid search attribute: Paid"
+        );
+        assert!(fields(query("").await.unwrap().into_inner().executions.remove(0)).is_empty());
+        assert!(
+            fields(
+                describe()
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .workflow_execution_info
+                    .unwrap()
+            )
+            .is_empty()
+        );
+        add("Paid", IndexedValueType::Bool).await.unwrap();
+    }
+    remove().await.unwrap();
+    add("Archived", IndexedValueType::Bool).await.unwrap();
+    assert!(
+        query("Archived = true")
+            .await
+            .unwrap()
+            .into_inner()
+            .executions
+            .is_empty()
+    );
+    add("Paid", IndexedValueType::Keyword).await.unwrap();
+    assert!(
+        query("Paid IS NOT NULL")
+            .await
+            .unwrap()
+            .into_inner()
+            .executions
+            .is_empty()
+    );
+    assert!(
+        fields(
+            query("Paid IS NULL")
+                .await
+                .unwrap()
+                .into_inner()
+                .executions
+                .remove(0)
+        )
+        .is_empty()
+    );
+    let described = fields(
+        describe()
+            .await
+            .unwrap()
+            .into_inner()
+            .workflow_execution_info
+            .unwrap(),
+    );
+    assert_eq!(described["Paid"].data, b"true");
+    assert_eq!(described["Paid"].metadata["type"], b"Keyword");
+    assert!(!described.contains_key("Archived"));
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn child_and_delayed_successor_keep_registered_types() {
+    let stack = stack(12).await;
+    stack
+        .operator
+        .add_search_attributes(Request::new(operator::AddSearchAttributesRequest {
+            namespace: "default".into(),
+            search_attributes: [
+                ("Amount".into(), IndexedValueType::Double as i32),
+                ("Note".into(), IndexedValueType::Text as i32),
+            ]
+            .into(),
+        }))
+        .await
+        .unwrap();
+    let payload = |json: &str| common::Payload {
+        metadata: [("encoding".into(), b"json/plain".to_vec())].into(),
+        data: json.as_bytes().to_vec(),
+        ..Default::default()
+    };
+    let values = common::SearchAttributes {
+        indexed_fields: [
+            ("Amount".into(), payload("3")),
+            ("Note".into(), payload(r#""order""#)),
+        ]
+        .into(),
+    };
+    let run_id = start(&stack, "parent", 1000).await;
+    let task = poll(&stack, "parent").await;
+    complete(
+        &stack,
+        task,
+        vec![
+            command::Command {
+                command_type: CommandType::StartChildWorkflowExecution as i32,
+                attributes: Some(
+                    command::command::Attributes::StartChildWorkflowExecutionCommandAttributes(
+                        command::StartChildWorkflowExecutionCommandAttributes {
+                            workflow_id: "child".into(),
+                            workflow_type: Some(common::WorkflowType {
+                                name: "child".into(),
+                            }),
+                            search_attributes: Some(values.clone()),
+                            ..Default::default()
+                        },
+                    ),
+                ),
+                ..Default::default()
+            },
+            command::Command {
+                command_type: CommandType::ContinueAsNewWorkflowExecution as i32,
+                attributes: Some(
+                    command::command::Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
+                        command::ContinueAsNewWorkflowExecutionCommandAttributes {
+                            backoff_start_interval: Some(prost_types::Duration {
+                                seconds: 5,
+                                nanos: 0,
+                            }),
+                            search_attributes: Some(values),
+                            ..Default::default()
+                        },
+                    ),
+                ),
+                ..Default::default()
+            },
+        ],
+    )
+    .await;
+    let events = stack
+        .workflow
+        .get_workflow_execution_history(Request::new(api::GetWorkflowExecutionHistoryRequest {
+            namespace: "default".into(),
+            execution: Some(common::WorkflowExecution {
+                workflow_id: "parent".into(),
+                run_id,
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .history
+        .unwrap()
+        .events;
+    let fields: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| match event.attributes? {
+            EventAttributes::StartChildWorkflowExecutionInitiatedEventAttributes(attrs) => {
+                attrs.search_attributes
+            }
+            EventAttributes::WorkflowExecutionContinuedAsNewEventAttributes(attrs) => {
+                attrs.search_attributes
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fields.len(), 2);
+    for attrs in fields {
+        assert_eq!(attrs.indexed_fields["Amount"].metadata["type"], b"Double");
+        assert_eq!(attrs.indexed_fields["Note"].metadata["type"], b"Text");
+    }
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn untyped_text_upsert_is_queryable_and_returned() {
+    check_untyped_upsert(&mut stack(10).await, IndexedValueType::Text).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn untyped_datetime_upsert_is_queryable_and_returned() {
+    check_untyped_upsert(&mut stack(11).await, IndexedValueType::Datetime).await;
+}
+
+async fn check_untyped_upsert(stack: &mut ManualStack, kind: IndexedValueType) {
+    let (name, type_name, value, query) = match kind {
+        IndexedValueType::Text => (
+            "CustomTextField",
+            "Text",
+            r#""another string""#,
+            "CustomTextField = 'another'",
+        ),
+        IndexedValueType::Datetime => (
+            "CustomDatetimeField",
+            "Datetime",
+            r#""2024-03-01T12:34:56Z""#,
+            "CustomDatetimeField = '2024-03-01T12:34:56Z'",
+        ),
+        _ => unreachable!(),
+    };
+    stack
+        .operator
+        .add_search_attributes(Request::new(operator::AddSearchAttributesRequest {
+            namespace: "default".into(),
+            search_attributes: [
+                (name.to_owned(), kind as i32),
+                ("Retired".into(), IndexedValueType::Keyword as i32),
+            ]
+            .into(),
+        }))
+        .await
+        .unwrap();
+    start(stack, name, 1000).await;
+    let task = poll(stack, name).await;
+    let payload = common::Payload {
+        metadata: [("encoding".into(), b"json/plain".to_vec())].into(),
+        data: value.as_bytes().to_vec(),
+        ..Default::default()
+    };
+    let attrs = command::UpsertWorkflowSearchAttributesCommandAttributes {
+        search_attributes: Some(common::SearchAttributes {
+            indexed_fields: [
+                (name.to_owned(), payload.clone()),
+                ("Retired".into(), payload),
+            ]
+            .into(),
+        }),
+    };
+    complete(
+        stack,
+        task,
+        vec![command::Command {
+            command_type: CommandType::UpsertWorkflowSearchAttributes as i32,
+            attributes: Some(
+                command::command::Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
+                    attrs,
+                ),
+            ),
+            ..Default::default()
+        }],
+    )
+    .await;
+    stack.passes.projection.run_once().await;
+    stack
+        .operator
+        .remove_search_attributes(Request::new(operator::RemoveSearchAttributesRequest {
+            namespace: "default".into(),
+            search_attributes: vec!["Retired".into()],
+        }))
+        .await
+        .unwrap();
+    let check = |info: tokeira_proto::workflow::WorkflowExecutionInfo| {
+        assert_eq!(info.execution.unwrap().workflow_id, name);
+        let attrs = info.search_attributes.unwrap();
+        assert!(!attrs.indexed_fields.contains_key("Retired"));
+        let field = &attrs.indexed_fields[name];
+        assert_eq!(field.data, value.as_bytes());
+        assert_eq!(field.metadata["type"], type_name.as_bytes());
+    };
+    let mut rows = stack
+        .workflow
+        .list_workflow_executions(Request::new(api::ListWorkflowExecutionsRequest {
+            namespace: "default".into(),
+            query: query.into(),
+            page_size: 10,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .executions;
+    assert_eq!(rows.len(), 1);
+    check(rows.remove(0));
+    check(
+        stack
+            .workflow
+            .describe_workflow_execution(Request::new(api::DescribeWorkflowExecutionRequest {
+                namespace: "default".into(),
+                execution: Some(common::WorkflowExecution {
+                    workflow_id: name.into(),
+                    run_id: String::new(),
+                }),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .workflow_execution_info
+            .unwrap(),
+    );
+    stack.tasks.cancel_and_join().await;
+}
 
 #[test]
 fn manual_stacks_load_native_roots_once_across_runtimes() {

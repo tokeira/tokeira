@@ -1,4 +1,5 @@
-//! Workflow retry admission through command history, persisted successors and schedule actions.
+//! Workflow retry admission through command history and persisted successors.
+//! Both schedule drivers resolve defaults and timeouts only when the action fires.
 
 use super::*;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -379,10 +380,10 @@ async fn state(runtime: &TokeiraRuntime<InMemoryStore>, key: RunKey) -> Workflow
     state
 }
 
-async fn started_policy(
+async fn started_attributes(
     runtime: &TokeiraRuntime<InMemoryStore>,
     key: RunKey,
-) -> Option<RetryPolicy> {
+) -> tokeira_proto::history::WorkflowExecutionStartedEventAttributes {
     let event = runtime
         .repo()
         .read_history_event(key, 1)
@@ -394,7 +395,14 @@ async fn started_policy(
     else {
         panic!("started event")
     };
-    attrs.retry_policy
+    attrs
+}
+
+async fn started_policy(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    key: RunKey,
+) -> Option<RetryPolicy> {
+    started_attributes(runtime, key).await.retry_policy
 }
 
 async fn command_run(child: bool, policy: Option<RetryPolicy>, check_history: bool) {
@@ -629,6 +637,110 @@ fn schedule(policy: Option<RetryPolicy>) -> schedule::Schedule {
     }
 }
 
+async fn fire_schedule(
+    service: &WorkflowService,
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    id: &tokeira_runtime::ScheduleId,
+    now: OffsetDateTime,
+    engine: bool,
+) {
+    if engine {
+        tokeira_runtime::trigger_schedule_action(
+            &service.schedule_store,
+            runtime,
+            tokeira_types::DEFAULT_NAMESPACE_ID,
+            id,
+            now,
+            now,
+            false,
+        )
+        .await
+        .unwrap();
+    } else {
+        service
+            .trigger_scheduled_workflow(tokeira_types::DEFAULT_NAMESPACE_ID, id, now, now)
+            .await
+            .unwrap();
+    }
+}
+
+async fn check_scheduled_timeouts(execution: i64, run: Option<i64>, expected_run: Option<i64>) {
+    let wire = |seconds| prost_types::Duration { seconds, nanos: 0 };
+    let namespace = tokeira_types::DEFAULT_NAMESPACE_ID;
+    for engine in [false, true] {
+        let (service, runtime, clock) = fixture().await;
+        let mut schedule = schedule(None);
+        let start = schedule_translate::start_workflow_action_mut(Some(&mut schedule)).unwrap();
+        start.workflow_execution_timeout = Some(wire(execution));
+        start.workflow_run_timeout = run.map(wire);
+        let (_, id, entry, _) = schedule_translate::create_schedule_request_to_edge(
+            workflowservice::CreateScheduleRequest {
+                namespace: "default".into(),
+                schedule_id: "schedule".into(),
+                schedule: Some(schedule),
+                ..Default::default()
+            },
+            namespace,
+            clock.now(),
+        )
+        .unwrap();
+        service.schedule_store.create(entry).unwrap();
+        fire_schedule(&service, &runtime, &id, clock.now(), engine).await;
+        let task = poll(&runtime).await.unwrap();
+        let attrs = started_attributes(&runtime, task.run_key).await;
+        assert_eq!(
+            attrs.workflow_run_timeout.unwrap_or_default(),
+            wire(expected_run.unwrap_or_default())
+        );
+        assert_eq!(
+            attrs.workflow_execution_timeout.unwrap_or_default(),
+            wire(execution)
+        );
+        let deadlines = runtime.workflow_timeout_tracking().snapshot();
+        assert_eq!(deadlines.len(), usize::from(expected_run.is_some()));
+        for deadline in deadlines {
+            assert_eq!(deadline.run_key, task.run_key);
+            assert_eq!(
+                deadline.workflow_execution_timeout,
+                (execution > 0).then(|| Duration::seconds(execution))
+            );
+            assert_eq!(
+                deadline.workflow_run_timeout,
+                expected_run.map(Duration::seconds)
+            );
+            assert_eq!(
+                tokeira_runtime::evaluate_workflow_timeout(&deadline, clock.now()),
+                None
+            );
+        }
+        let stored = service
+            .schedule_store
+            .describe(namespace, &id)
+            .unwrap()
+            .action
+            .start_workflow;
+        assert_eq!(
+            stored.workflow_execution_timeout,
+            Some(Duration::seconds(execution))
+        );
+        assert_eq!(stored.workflow_run_timeout, run.map(Duration::seconds));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_run_is_bounded_by_execution_when_fired() {
+    check_scheduled_timeouts(30, Some(90), Some(30)).await;
+    check_scheduled_timeouts(90, Some(30), Some(30)).await;
+    check_scheduled_timeouts(30, None, Some(30)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_zero_limits_do_not_expire_at_start() {
+    check_scheduled_timeouts(0, Some(0), None).await;
+    check_scheduled_timeouts(0, Some(30), Some(30)).await;
+    check_scheduled_timeouts(30, Some(0), Some(30)).await;
+}
+
 async fn scheduled_retry_defaults(updated: bool, engine: bool) {
     let explicit = RetryPolicy {
         initial_interval: Some(prost_types::Duration {
@@ -677,29 +789,7 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
                 })
                 .unwrap();
         }
-        if engine {
-            tokeira_runtime::trigger_schedule_action(
-                &service.schedule_store,
-                &runtime,
-                tokeira_types::DEFAULT_NAMESPACE_ID,
-                &id,
-                clock.now(),
-                clock.now(),
-                false,
-            )
-            .await
-            .unwrap();
-        } else {
-            service
-                .trigger_scheduled_workflow(
-                    tokeira_types::DEFAULT_NAMESPACE_ID,
-                    &id,
-                    clock.now(),
-                    clock.now(),
-                )
-                .await
-                .unwrap();
-        }
+        fire_schedule(&service, &runtime, &id, clock.now(), engine).await;
         let task = poll(&runtime).await.unwrap();
         assert_eq!(
             started_policy(&runtime, task.run_key).await,

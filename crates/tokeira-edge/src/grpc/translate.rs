@@ -49,8 +49,9 @@ use tokeira_proto::{
             payload_to_domain, payload_to_failure, payload_to_optional_failure,
             payloads_from_domain, payloads_to_domain, search_attr_payload_to_domain,
             search_attr_value_to_payload, search_attributes_from_domain,
-            search_attributes_to_domain, task_queue_from_domain, task_queue_to_domain,
-            to_proto_duration, to_proto_timestamp, workflow_execution_from_ids,
+            search_attributes_to_domain, search_attributes_without_nil_from_domain,
+            task_queue_from_domain, task_queue_to_domain, to_proto_duration, to_proto_timestamp,
+            workflow_execution_from_ids,
         },
     },
     enums,
@@ -72,6 +73,7 @@ use tokeira_proto::{
     },
     workflowservice,
 };
+pub(crate) use tokeira_runtime::MAX_ID_LENGTH_LIMIT;
 use tokeira_runtime::{
     ComputeConfigScalingGroupUpdate, CreateDeployment, CreateVersion, DeleteDeployment,
     DeleteVersion, DeploymentPage, DeploymentView, DescribeVersion, ListDeployments,
@@ -102,7 +104,7 @@ use crate::{
     namespace_cache::NamespaceState,
     text_admission::{check_text, check_version},
     translate::{
-        ActivityExecutionSummary, CompletionCallback as EdgeCompletionCallback,
+        ActivityExecutionSummary, CommandAdmission, CompletionCallback as EdgeCompletionCallback,
         CountActivityExecutionsRequest, CountActivityExecutionsResponse,
         CountWorkflowExecutionsRequest, CountWorkflowExecutionsResponse,
         DeleteWorkflowExecutionRequest as EdgeDeleteWorkflowExecutionRequest,
@@ -110,9 +112,9 @@ use crate::{
         DescribeTaskQueueResponse as EdgeDescribeTaskQueueResponse,
         DescribeWorkflowExecutionRequest,
         ExecuteMultiOperationRequest as EdgeExecuteMultiOperationRequest,
-        ExecuteMultiOperationResponse as EdgeExecuteMultiOperationResponse, Link as EdgeLink,
-        LinkWorkflowEventReference, ListActivityExecutionsRequest, ListActivityExecutionsResponse,
-        ListNamespacesResponse as EdgeListNamespacesResponse,
+        ExecuteMultiOperationResponse as EdgeExecuteMultiOperationResponse, ExternalCommandError,
+        Link as EdgeLink, LinkWorkflowEventReference, ListActivityExecutionsRequest,
+        ListActivityExecutionsResponse, ListNamespacesResponse as EdgeListNamespacesResponse,
         ListTaskQueuePartitionsRequest as EdgeListTaskQueuePartitionsRequest,
         ListTaskQueuePartitionsResponse as EdgeListTaskQueuePartitionsResponse,
         ListWorkflowExecutionsRequest, ListWorkflowExecutionsResponse, MultiOperationFailure,
@@ -134,6 +136,7 @@ use crate::{
         UpdateWorkflowExecutionOptionsResponse as EdgeUpdateWorkflowExecutionOptionsResponse,
         UserMetadata, VersioningOverride, VersioningOverrideChange, WorkerVersioningMetadata,
         WorkflowExecutionDescription, WorkflowExecutionSummary,
+        history_serializer::search_attributes_patch_to_proto,
         to_internal::versioning_override_to_kernel,
     },
 };
@@ -218,17 +221,6 @@ pub(crate) fn proto_duration_value(
             });
         time::Duration::nanoseconds(nanos)
     })
-}
-
-fn retry_duration_to_time(
-    value: Option<&prost_types::Duration>,
-    maximum_attempts: i32,
-) -> Option<time::Duration> {
-    if maximum_attempts == 1 {
-        proto_duration_value(value)
-    } else {
-        proto_duration_to_time(value)
-    }
 }
 
 /// Frontend start validation is also used by schedule actions and multi-operation
@@ -380,14 +372,14 @@ fn validate_activity_attributes(
     retry_policy: Option<&proto_common::RetryPolicy>,
     priority: Option<&proto_common::Priority>,
     max_id_length: usize,
-) -> Result<(), ProtoConversionError> {
+) -> Result<(RetryPolicy, Option<KernelPriority>), ProtoConversionError> {
     if activity_id.is_empty() {
         return Err(invalid_argument("activityId is not set"));
     }
     if activity_type.is_empty() {
         return Err(invalid_argument("activityType is not set"));
     }
-    validate_activity_retry_policy(activity_retry_policy_with_defaults(retry_policy))?;
+    let policy = validate_activity_retry_policy(activity_retry_policy_with_defaults(retry_policy))?;
     for (field, value) in [("activityId", activity_id), ("activityType", activity_type)] {
         if value.len() > max_id_length {
             return Err(ProtoConversionError::InvalidArgument(format!(
@@ -396,10 +388,13 @@ fn validate_activity_attributes(
             )));
         }
     }
-    priority_to_edge(priority).map_err(|error| {
-        ProtoConversionError::InvalidArgument(format!("invalid priorities: {error}"))
-    })?;
-    Ok(())
+    let priority = priority.map(priority_to_kernel);
+    if let Some(priority) = &priority {
+        priority.validate().map_err(|error| {
+            ProtoConversionError::InvalidArgument(format!("invalid priorities: {error}"))
+        })?;
+    }
+    Ok((policy, priority))
 }
 
 /// Validate standalone activity timeouts before folding away the wire signs.
@@ -447,6 +442,20 @@ fn frontend_visibility_max_page_size() -> usize {
 /// workflow-task timeout has its own non-zero default and must not pass through here.
 fn workflow_timeout_to_time(value: Option<&prost_types::Duration>) -> Option<time::Duration> {
     proto_duration_to_time(value).filter(|duration| !duration.is_zero())
+}
+
+// Signal-with-start and child commands share fresh start admission.
+// Continue-as-new must first inherit its predecessor's run limit
+// (service/history/api/signalwithstartworkflow/api.go:65 and
+// service/history/api/command_attr_validator.go:435-445,551-553 @ v1.32.0).
+fn start_timeouts(
+    execution: Option<&prost_types::Duration>,
+    run: Option<&prost_types::Duration>,
+) -> (Option<time::Duration>, Option<time::Duration>) {
+    tokeira_runtime::resolve_workflow_start_timeouts(
+        proto_duration_to_time(execution),
+        proto_duration_to_time(run),
+    )
 }
 
 /// Translate an **activity** timeout with the same "zero means unset"
@@ -908,9 +917,12 @@ fn parse_callback_rules(json: &str) -> Option<Vec<CallbackAddressRule>> {
         .collect()
 }
 
-fn wildcard_host_matches(pattern: &str, host: &str) -> bool {
+#[path = "callback_url.rs"]
+mod callback_url;
+
+fn wildcard_host_matches(pattern: &str, host: impl AsRef<[u8]>) -> bool {
     let pattern = pattern.as_bytes();
-    let host = host.as_bytes();
+    let host = host.as_ref();
     let mut pattern_index = 0;
     let mut host_index = 0;
     let mut last_star = None;
@@ -956,41 +968,30 @@ fn validate_callback_url(
     // Parsing precedes the scheme and host checks. In particular, a broken
     // authority on an unknown scheme still reports a parse error
     // (chasm/lib/callback/config.go:100-125,137-150 @ v1.32.0).
-    let uri = parse_callback_uri(raw_url).map_err(|err| {
+    let url = callback_url::parse(raw_url).map_err(|err| {
         ProtoConversionError::InvalidArgument(format!("invalid callback url: {err}"))
     })?;
-    // Refusals display the parsed URL. net/url lowercases the scheme while
-    // retaining host case and an explicit port (net/url/url.go:452-455,816-837
-    // in Go 1.26.8). The reserved URLs above require exact input bytes.
-    let display_url = || {
-        let mut url = raw_url.to_owned();
-        if let Some(scheme) = &uri.scheme {
-            url[..scheme.as_str().len()].make_ascii_lowercase();
-        }
-        url
-    };
-    let insecure = match uri.scheme.as_ref().map(http::uri::Scheme::as_str) {
-        Some("https") => false,
-        Some("http") => true,
+    let insecure = match url.scheme.as_str() {
+        "https" => false,
+        "http" => true,
         _ => {
             return Err(ProtoConversionError::InvalidArgument(format!(
                 "invalid url: unknown scheme: {}",
-                display_url()
+                url.display
             )));
         }
     };
-    let host = callback_host(&uri);
-    if host.is_empty() {
+    if url.host.is_empty() {
         return Err(ProtoConversionError::InvalidArgument(
             "invalid url: missing host".to_string(),
         ));
     }
     for rule in address_rules.iter().filter(|rule| !rule.pattern.is_empty()) {
-        if wildcard_host_matches(&rule.pattern, host) {
+        if wildcard_host_matches(&rule.pattern, &url.host) {
             if insecure && !rule.allow_insecure {
                 return Err(ProtoConversionError::InvalidArgument(format!(
                     "invalid url: callback address does not allow insecure connections: {}",
-                    display_url()
+                    url.display
                 )));
             }
             return Ok(());
@@ -998,82 +999,8 @@ fn validate_callback_url(
     }
     Err(ProtoConversionError::InvalidArgument(format!(
         "invalid url: url does not match any configured callback address: {}",
-        display_url()
+        url.display
     )))
-}
-
-fn callback_host(uri: &http::uri::Parts) -> &str {
-    // net/url keeps user information separate from URL.Host. Address rules
-    // must never match a username (net/url/url.go:512-547 in Go 1.26.8).
-    uri.authority.as_ref().map_or("", |authority| {
-        let value = authority.as_str();
-        value.rsplit_once('@').map_or(value, |(_, host)| host)
-    })
-}
-
-fn parse_callback_uri(raw: &str) -> Result<http::uri::Parts, String> {
-    // net/url accepts an absent authority ("https://" or "http:/path")
-    // and relative references. An HTTP request URI requires an authority
-    // with a scheme, so keep those components separate until validation
-    // (net/url/url.go:432-508 in Go 1.26.8).
-    let (path, fragment) = raw.split_once('#').unwrap_or((raw, ""));
-    let path = path.split_once('?').map_or(path, |(path, _)| path);
-    if raw.bytes().any(|b| b.is_ascii_control()) {
-        return Err("invalid control character in URL".into());
-    }
-    for part in [path, fragment] {
-        for (i, _) in part.match_indices('%') {
-            if !part
-                .as_bytes()
-                .get(i + 1..i + 3)
-                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-            {
-                return Err("invalid URL escape".into());
-            }
-        }
-    }
-    if let Some((scheme, rest)) = path.split_once(':')
-        && !scheme.contains('/')
-        && rest
-            .strip_prefix("//")
-            .is_none_or(|tail| tail.is_empty() || tail.starts_with('/'))
-    {
-        let mut parts = http::uri::Parts::default();
-        parts.scheme = Some(
-            scheme
-                .parse::<http::uri::Scheme>()
-                .map_err(|e| e.to_string())?,
-        );
-        return Ok(parts);
-    }
-    if !path.contains(':') && !path.starts_with("//") {
-        return Ok(http::uri::Parts::default());
-    }
-    let uri = raw
-        .parse::<http::Uri>()
-        .map_err(|e| e.to_string())?
-        .into_parts();
-    // http::Uri accepts a textual port and arbitrary bracketed literals.
-    // net/url checks both before matching rules (net/url/url.go:549-637
-    // in Go 1.26.8). An IPv6 zone, if present, starts at the escaped percent.
-    let host = callback_host(&uri);
-    let suffix = if let Some(literal) = host.strip_prefix('[') {
-        let (address, suffix) = literal.split_once(']').ok_or("missing ']' in host")?;
-        let ip = address.split_once("%25").map_or(address, |(ip, _)| ip);
-        ip.parse::<std::net::Ipv6Addr>()
-            .map_err(|e| e.to_string())?;
-        suffix
-    } else {
-        host.find(':').map_or("", |i| &host[i..])
-    };
-    if !suffix.is_empty()
-        && !suffix
-            .strip_prefix(':')
-            .is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Err("invalid port after host".into());
-    }
-    Ok(uri)
 }
 
 fn callbacks_to_edge(
@@ -1273,32 +1200,6 @@ fn validate_activity_retry_policy(
     })
 }
 
-/// Normalize a supplied workflow policy before history and runtime state consume it.
-/// Both client starts and commands default before recording the policy
-/// (service/frontend/workflow_handler.go:6594-6602;
-/// service/history/api/command_attr_validator.go:442,516,566-578 @ v1.31.0).
-/// Callers preserve an absent policy rather than creating one.
-fn workflow_retry_policy_with_defaults(proto: &tokeira_proto::common::RetryPolicy) -> RetryPolicy {
-    tokeira_runtime::workflow_retry_policy_with_defaults(RetryPolicy {
-        initial_interval: retry_duration_to_time(
-            proto.initial_interval.as_ref(),
-            proto.maximum_attempts,
-        )
-        .unwrap_or(time::Duration::ZERO),
-        backoff_coefficient: if proto.backoff_coefficient > 0.0 {
-            proto.backoff_coefficient
-        } else {
-            0.0
-        },
-        maximum_interval: retry_duration_to_time(
-            proto.maximum_interval.as_ref(),
-            proto.maximum_attempts,
-        ),
-        maximum_attempts: proto.maximum_attempts.max(0) as u32,
-        non_retryable_error_types: proto.non_retryable_error_types.clone(),
-    })
-}
-
 fn parent_close_policy_to_domain(value: i32) -> ParentClosePolicy {
     match value {
         2 => ParentClosePolicy::Abandon,
@@ -1313,10 +1214,6 @@ fn parent_close_policy_from_domain(value: ParentClosePolicy) -> i32 {
         ParentClosePolicy::Abandon => 2,
         ParentClosePolicy::RequestCancel => 3,
     }
-}
-
-fn invalid_run_id(run_id: &str) -> ProtoConversionError {
-    ProtoConversionError::InvalidArgument(format!("Invalid RunId {run_id}."))
 }
 
 /// The google/uuid v1.6.0 function a run ID check mirrors. v1.32.0 checks a
@@ -2238,6 +2135,10 @@ fn stage_start_request(
     let own = own.err();
     let (priority, completion_callback_limit, completion_callbacks, links) = frontend_fields;
 
+    let (workflow_execution_timeout, workflow_run_timeout) = start_timeouts(
+        req.workflow_execution_timeout.as_ref(),
+        req.workflow_run_timeout.as_ref(),
+    );
     let request = StartWorkflowExecutionRequest {
         namespace: req.namespace,
         workflow_id: req.workflow_id,
@@ -2264,10 +2165,8 @@ fn stage_start_request(
         completion_callback_limit,
         user_metadata: user_metadata_to_edge(req.user_metadata.as_ref()),
         links,
-        workflow_execution_timeout: workflow_timeout_to_time(
-            req.workflow_execution_timeout.as_ref(),
-        ),
-        workflow_run_timeout: workflow_timeout_to_time(req.workflow_run_timeout.as_ref()),
+        workflow_execution_timeout,
+        workflow_run_timeout,
         workflow_task_timeout: workflow_task_timeout_to_time(req.workflow_task_timeout.as_ref()),
         retry_policy,
         conflict_policy,
@@ -3272,12 +3171,6 @@ fn require_non_empty(value: &str, field: &'static str) -> Result<(), ProtoConver
     }
     Ok(())
 }
-
-/// Maximum length of various server-side IDs (`limit.maxIDLength` default,
-/// `common/dynamicconfig/constants.go:423 @ v1.31.0`). Tokeira holds this as a
-/// constant rather than dynamic config: it is a behavioural limit, not a
-/// deployment-environment policy.
-pub(crate) const MAX_ID_LENGTH_LIMIT: usize = 1000;
 
 fn invalid_argument(text: &str) -> ProtoConversionError {
     ProtoConversionError::InvalidArgument(text.to_owned())
@@ -4490,8 +4383,9 @@ pub(crate) fn translate_checked_completion(
     // namespace inherit it (workflow_task_completed_handler.go @ v1.31.0).
     let request_namespace = req.namespace.clone();
 
-    // Leftover messages can shift a close command. Keep measurements and
-    // annotations beside their command until its final index is known.
+    // Leftover messages can shift a close command. Keep measurements,
+    // annotations and pending validation beside their command until
+    // its final index is known.
     let mut commands = Vec::new();
     let mut stopped = false;
     for (index, mut cmd) in req.commands.into_iter().enumerate() {
@@ -4530,17 +4424,22 @@ pub(crate) fn translate_checked_completion(
         };
         let sizes = command_payload_sizes(&cmd);
         if let Some((_, sentinel)) = refusal.take_if(|(failed, _)| *failed == index) {
-            commands.push((sentinel, sizes, annotations));
+            commands.push((sentinel, sizes, annotations, None));
             stopped = true;
             break;
         }
         if let Some(missing) = missing_attributes(&cmd) {
-            commands.push((missing, sizes, annotations));
+            commands.push((missing, sizes, annotations, None));
             stopped = true;
             break;
         }
-        match proto_command_to_workflow_command_with_identities(cmd, &request_namespace, identities)
-        {
+        let mut admission = CommandAdmission::default();
+        match proto_command_to_workflow_command_with_identities(
+            cmd,
+            &request_namespace,
+            identities,
+            &mut admission,
+        ) {
             Ok(WorkflowCommand::ProtocolMessage { message_id, .. }) => {
                 // Resolve the body from the messages index. A command
                 // referencing an ABSENT message id cannot be resolved here, so
@@ -4566,6 +4465,7 @@ pub(crate) fn translate_checked_completion(
                         },
                         sizes,
                         annotations,
+                        None,
                     ));
                 } else {
                     commands.push((
@@ -4577,10 +4477,16 @@ pub(crate) fn translate_checked_completion(
                         },
                         CommandPayloadSizes::default(),
                         annotations,
+                        None,
                     ));
                 }
             }
-            Ok(cmd) => commands.push((cmd, sizes, annotations)),
+            Ok(cmd) => commands.push((
+                cmd,
+                sizes,
+                annotations,
+                (admission != CommandAdmission::default()).then_some(admission),
+            )),
             Err(e) => return Err(e),
         }
     }
@@ -4607,6 +4513,7 @@ pub(crate) fn translate_checked_completion(
             },
             CommandPayloadSizes::default(),
             None,
+            None,
         ));
     }
     let mut leftover_commands = Vec::new();
@@ -4624,12 +4531,13 @@ pub(crate) fn translate_checked_completion(
                 },
                 sizes,
                 None,
+                None,
             ));
         }
     }
     let close_at = commands
         .iter()
-        .position(|(command, _, _)| {
+        .position(|(command, _, _, _)| {
             matches!(
                 command.semantic_command(),
                 WorkflowCommand::CompleteWorkflow { .. }
@@ -4643,10 +4551,14 @@ pub(crate) fn translate_checked_completion(
         commands.insert(close_at + offset, command);
     }
     let mut command_annotations = BTreeMap::new();
+    let mut command_admission = BTreeMap::new();
     let (commands, command_sizes): (Vec<_>, Vec<_>) = commands
         .into_iter()
         .enumerate()
-        .map(|(index, (command, sizes, annotations))| {
+        .map(|(index, (command, sizes, annotations, admission))| {
+            if let Some(admission) = admission {
+                command_admission.insert(index, admission);
+            }
             if let Some(annotations) = annotations {
                 command_annotations.insert(index, annotations);
             }
@@ -4706,6 +4618,7 @@ pub(crate) fn translate_checked_completion(
             .is_some_and(|capabilities| capabilities.discard_speculative_workflow_task_with_events),
         commands,
         command_annotations,
+        command_admission,
         command_sizes,
         paginated,
         completion_deployment,
@@ -7045,6 +6958,10 @@ pub(crate) fn signal_with_start_history_request(
     let ((priority, links, versioning_override), search_attributes) =
         defer_past_search_attributes(req.search_attributes.take(), after_search_attributes)?;
 
+    let (workflow_execution_timeout, workflow_run_timeout) = start_timeouts(
+        req.workflow_execution_timeout.as_ref(),
+        req.workflow_run_timeout.as_ref(),
+    );
     Ok(EdgeSignalWithStartWorkflowExecutionRequest {
         namespace: req.namespace,
         workflow_id: req.workflow_id,
@@ -7060,10 +6977,8 @@ pub(crate) fn signal_with_start_history_request(
         search_attributes: Default::default(),
         search_attribute_admission: search_attributes,
         identity: non_empty(req.identity),
-        workflow_execution_timeout: workflow_timeout_to_time(
-            req.workflow_execution_timeout.as_ref(),
-        ),
-        workflow_run_timeout: workflow_timeout_to_time(req.workflow_run_timeout.as_ref()),
+        workflow_execution_timeout,
+        workflow_run_timeout,
         workflow_task_timeout: workflow_task_timeout_to_time(req.workflow_task_timeout.as_ref()),
         retry_policy,
         conflict_policy,
@@ -7304,17 +7219,15 @@ fn protocol_message_sizes(body: Option<&prost_types::Any>) -> CommandPayloadSize
 }
 
 // A wire fault must go through completion so the failed task and its
-// replacement commit together. Keep the supplied names for diagnostics
-// when the kernel fills omitted continue-as-new fields from the run.
-// service/history/api/command_attr_validator.go:81-127,141-195,
-// 263-298,308-348,397-452,467-546 @ v1.32.0.
+// replacement commit together. Child and continue-as-new timing errors
+// wait for namespace mapping in admit_commands, even when conversion
+// would erase mixed signs (service/history/api/respondworkflowtaskcompleted/
+// workflow_task_completed_handler.go:1047-1078,1172-1199 @ v1.32.0).
 #[allow(deprecated)] // The target namespace still travels by name on the wire.
 fn invalid_command_attributes(
     attributes: &Attributes,
     default_namespace: &str,
 ) -> Option<WorkflowCommand> {
-    let mut workflow_type = "";
-    let mut task_queue = "";
     let mut namespace = default_namespace;
     let search_attributes = match attributes {
         Attributes::StartChildWorkflowExecutionCommandAttributes(a) => {
@@ -7331,12 +7244,19 @@ fn invalid_command_attributes(
         }
         _ => None,
     };
-    // Unaliasing precedes command validation. Decoded values, in contrast,
-    // follow the key count in the kernel (service/history/api/respondworkflowtaskcompleted/
-    // workflow_task_completed_handler.go:1053-1076,1172-1195,1328-1347 @ v1.32.0).
+    // Unaliasing precedes command validation. A continue-as-new must
+    // still reach the buffered-event check before even an unmappable NUL
+    // alias can fail it. Leave its map for admit_commands to defer
+    // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1047-1076,1172-1195,1328-1347 @ v1.32.0).
     if let Some(name) =
         search_attributes.and_then(crate::search_attribute_admission::unmappable_name)
     {
+        if matches!(
+            attributes,
+            Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(_)
+        ) {
+            return None;
+        }
         return Some(WorkflowCommand::InvalidSearchAttributes {
             message: crate::search_attribute_admission::missing_mapping(namespace, name),
         });
@@ -7362,113 +7282,6 @@ fn invalid_command_attributes(
                 "ScheduledEventId is not set on RequestCancelActivityTaskCommand.".to_owned()
             }),
         ),
-        Attributes::ScheduleActivityTaskCommandAttributes(a) => {
-            let queue_error = activity_task_queue_error(a.task_queue.as_ref());
-            // Only a well-formed queue reaches the kernel's reserved-name
-            // check, which precedes the other attribute checks.
-            if queue_error.is_none() {
-                task_queue = a.task_queue.as_ref().map_or("", |q| q.name.as_str());
-            }
-            (
-                WorkflowTaskFailedCause::BadScheduleActivityAttributes,
-                queue_error.or_else(|| invalid_activity_duration(a)),
-            )
-        }
-        Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(a) => (
-            WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes,
-            if a.workflow_id.is_empty() {
-                Some(format!(
-                    "WorkflowId is not set on RequestCancelExternalWorkflowExecutionCommand. \
-                     Namespace={} RunId={}",
-                    a.namespace, a.run_id
-                ))
-            } else if exceeds_id_length_limit(&a.workflow_id) {
-                Some(format!(
-                    "WorkflowId on RequestCancelExternalWorkflowExecutionCommand exceeds length limit. \
-                     WorkflowId={} Length={} Limit={MAX_ID_LENGTH_LIMIT} RunId={} Namespace={}",
-                    a.workflow_id,
-                    a.workflow_id.len(),
-                    a.run_id,
-                    a.namespace
-                ))
-            } else if !a.run_id.is_empty() && command_run_id(&a.run_id).is_none() {
-                Some(format!(
-                    "Invalid RunId set on RequestCancelExternalWorkflowExecutionCommand. \
-                     WorkflowId={} RunId={} Namespace={}",
-                    a.workflow_id, a.run_id, a.namespace
-                ))
-            } else {
-                // A NUL in the target's ID is refused by the kernel, after the
-                // pending-cancel limit that follows this validator.
-                None
-            },
-        ),
-        Attributes::SignalExternalWorkflowExecutionCommandAttributes(a) => {
-            let Some(execution) = &a.execution else {
-                return Some(WorkflowCommand::InvalidDuration {
-                    cause: WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
-                    message: "Execution is not set on SignalExternalWorkflowExecutionCommand."
-                        .into(),
-                    workflow_type: String::new(),
-                    task_queue: String::new(),
-                });
-            };
-            (
-                WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
-                if execution.workflow_id.is_empty() {
-                    Some(format!(
-                        "WorkflowId is not set on SignalExternalWorkflowExecutionCommand. \
-                         Namespace={} RunId={} SignalName={}",
-                        a.namespace, execution.run_id, a.signal_name
-                    ))
-                } else if exceeds_id_length_limit(&execution.workflow_id) {
-                    Some(format!(
-                        "WorkflowId on SignalExternalWorkflowExecutionCommand exceeds length limit. \
-                         WorkflowId={} Length={} Limit={MAX_ID_LENGTH_LIMIT} Namespace={} RunId={} SignalName={}",
-                        execution.workflow_id,
-                        execution.workflow_id.len(),
-                        a.namespace,
-                        execution.run_id,
-                        a.signal_name
-                    ))
-                } else if !execution.run_id.is_empty()
-                    && command_run_id(&execution.run_id).is_none()
-                {
-                    Some(format!(
-                        "Invalid RunId set on SignalExternalWorkflowExecutionCommand. \
-                         WorkflowId={} Namespace={} RunId={} SignalName={}",
-                        execution.workflow_id, a.namespace, execution.run_id, a.signal_name
-                    ))
-                } else if a.signal_name.is_empty() {
-                    // The validator's last check
-                    // (service/history/api/command_attr_validator.go:343-345 @ v1.32.0).
-                    // A NUL in the target's ID is refused by the kernel, after
-                    // the pending-signals limit and the input size.
-                    Some(format!(
-                        "SignalName is not set on SignalExternalWorkflowExecutionCommand. \
-                         WorkflowId={} Namespace={} RunId={}",
-                        execution.workflow_id, a.namespace, execution.run_id
-                    ))
-                } else {
-                    None
-                },
-            )
-        }
-        Attributes::StartChildWorkflowExecutionCommandAttributes(a) => {
-            let kind = a.workflow_type.as_ref().map_or("", |t| t.name.as_str());
-            (
-                WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
-                invalid_child_workflow_attributes(a, namespace, kind),
-            )
-        }
-        Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(a) => {
-            workflow_type = a.workflow_type.as_ref().map_or("", |t| t.name.as_str());
-            task_queue = a.task_queue.as_ref().map_or("", |q| q.name.as_str());
-            (
-                WorkflowTaskFailedCause::BadContinueAsNewAttributes,
-                invalid_continue_as_new_duration(a),
-            )
-        }
         Attributes::ScheduleNexusOperationCommandAttributes(a) => (
             WorkflowTaskFailedCause::BadScheduleNexusOperationAttributes,
             invalid_nexus_duration(a),
@@ -7478,11 +7291,8 @@ fn invalid_command_attributes(
     message.map(|message| WorkflowCommand::InvalidDuration {
         cause,
         message,
-        // v1.32.0 prints the type with `%s` and the queue as a protobuf
-        // message, so only the kernel's queue rendering escapes
-        // (service/history/api/command_attr_validator.go:405-456 @ v1.32.0).
-        workflow_type: workflow_type.to_owned(),
-        task_queue: task_queue.to_owned(),
+        workflow_type: String::new(),
+        task_queue: String::new(),
     })
 }
 
@@ -7491,23 +7301,26 @@ fn invalid_command_attributes(
 /// workflow's queue, so the kernel makes it next
 /// (chasm/lib/activity/validator.go:64-66 and
 /// common/tqid/task_queue_validator.go:73-147 @ v1.32.0).
-fn activity_task_queue_error(task_queue: Option<&taskqueue_proto::TaskQueue>) -> Option<String> {
-    let Some(task_queue) = task_queue else {
-        return Some("taskQueue is not set".to_owned());
-    };
+fn activity_task_queue(
+    task_queue: Option<&taskqueue_proto::TaskQueue>,
+) -> Result<&taskqueue_proto::TaskQueue, String> {
+    let task_queue = task_queue.ok_or_else(|| "taskQueue is not set".to_owned())?;
     if task_queue.name.is_empty() {
-        return Some("missing task queue name".to_owned());
+        return Err("missing task queue name".to_owned());
     }
     if exceeds_id_length_limit(&task_queue.name) {
-        return Some("taskQueue length exceeds limit".to_owned());
+        return Err("taskQueue length exceeds limit".to_owned());
     }
     if task_queue.name.starts_with("/_sys/") {
-        return Some("task queue name cannot start with reserved prefix /_sys/".to_owned());
+        return Err("task queue name cannot start with reserved prefix /_sys/".to_owned());
     }
     // A sticky queue's normal name gets the length check only.
-    (task_queue.kind == enums::TaskQueueKind::Sticky as i32
-        && exceeds_id_length_limit(&task_queue.normal_name))
-    .then(|| "taskQueue length exceeds limit".to_owned())
+    if task_queue.kind == enums::TaskQueueKind::Sticky as i32
+        && exceeds_id_length_limit(&task_queue.normal_name)
+    {
+        return Err("taskQueue length exceeds limit".to_owned());
+    }
+    Ok(task_queue)
 }
 
 // An empty ID, then its length, as both timer validators check them
@@ -7534,128 +7347,212 @@ fn invalid_timer_duration(attrs: &command::StartTimerCommandAttributes) -> Optio
         })
 }
 
+#[path = "activity_fairness.rs"]
+mod activity_fairness;
+
+// Retry validation precedes the length and priority checks. Only the raw
+// timeout signs remain to check here (chasm/lib/activity/validator.go:101-128 @ v1.32.0).
 fn invalid_activity_duration(
     attrs: &command::ScheduleActivityTaskCommandAttributes,
 ) -> Option<String> {
-    validate_activity_attributes(
-        &attrs.activity_id,
-        attrs.activity_type.as_ref().map_or("", |kind| &kind.name),
-        attrs.retry_policy.as_ref(),
-        attrs.priority.as_ref(),
-        MAX_ID_LENGTH_LIMIT,
+    validate_activity_durations(
+        attrs.schedule_to_close_timeout.as_ref(),
+        attrs.schedule_to_start_timeout.as_ref(),
+        attrs.start_to_close_timeout.as_ref(),
+        attrs.heartbeat_timeout.as_ref(),
     )
-    .and_then(|_| {
-        validate_activity_durations(
-            attrs.schedule_to_close_timeout.as_ref(),
-            attrs.schedule_to_start_timeout.as_ref(),
-            attrs.start_to_close_timeout.as_ref(),
-            attrs.heartbeat_timeout.as_ref(),
-        )
-    })
     .err()
     .map(|error| error.to_string())
 }
 
-fn invalid_child_workflow_attributes(
-    attrs: &command::StartChildWorkflowExecutionCommandAttributes,
-    namespace: &str,
+// Command timeouts precede the defaulted policy. Capture errors before
+// conversion erases invalid signs, but leave the actual command in place
+// for mapping and buffered-event checks (service/history/api/command_attr_validator.go:423-453,509-531,570-582
+// and common/retrypolicy/retry_policy.go:84-140 @ v1.32.0).
+fn command_retry_policy(
+    command: &str,
+    durations: [(&str, Option<&prost_types::Duration>); 3],
+    policy: Option<&proto_common::RetryPolicy>,
+    admission: &mut CommandAdmission,
+) -> Option<RetryPolicy> {
+    for (name, value) in durations {
+        if let Err(error) = validate_and_cap_proto_duration(value) {
+            admission.timing_error = Some(format!("Invalid {name} on {command}: {error}"));
+            return None;
+        }
+    }
+    match workflow_retry_policy(policy) {
+        Ok(policy) => policy,
+        Err(error) => {
+            admission.timing_error =
+                Some(format!("invalid WorkflowRetryPolicy on {command}: {error}"));
+            None
+        }
+    }
+}
+
+/// The caller has resolved the target namespace. Required names and byte
+/// limits precede all timing faults. Cron comes last
+/// before search attribute values (service/history/api/command_attr_validator.go:483-531,
+/// common/dynamicconfig/constants.go:494-499 and common/backoff/cron.go:15-28 @ v1.32.0).
+pub(crate) fn child_attribute_error(
+    id: &str,
     kind: &str,
+    namespace: &str,
+    timing_error: Option<&str>,
+    cron: Option<&str>,
 ) -> Option<String> {
-    let id = &attrs.workflow_id;
+    let limit = MAX_ID_LENGTH_LIMIT;
     if id.is_empty() {
         return Some(format!(
-            "Required field WorkflowId is not set on StartChildWorkflowExecutionCommand. \
-             WorkflowType={kind} Namespace={namespace}"
+            "Required field WorkflowId is not set on StartChildWorkflowExecutionCommand. WorkflowType={kind} Namespace={namespace}"
         ));
     }
     if kind.is_empty() {
         return Some(format!(
-            "Required field WorkflowType is not set on StartChildWorkflowExecutionCommand. \
-             WorkflowId={id} Namespace={namespace}"
+            "Required field WorkflowType is not set on StartChildWorkflowExecutionCommand. WorkflowId={id} Namespace={namespace}"
         ));
     }
-    if exceeds_id_length_limit(id) {
+    if namespace.len() > limit {
         return Some(format!(
-            "WorkflowId on StartChildWorkflowExecutionCommand exceeds length limit. \
-             WorkflowId={id} Length={} Limit={MAX_ID_LENGTH_LIMIT} WorkflowType={kind} \
-             Namespace={namespace}",
+            "Namespace on StartChildWorkflowExecutionCommand exceeds length limit. WorkflowId={id} WorkflowType={kind} Namespace={namespace} Length={} Limit={limit}",
+            namespace.len()
+        ));
+    }
+    if id.len() > limit {
+        return Some(format!(
+            "WorkflowId on StartChildWorkflowExecutionCommand exceeds length limit. WorkflowId={id} Length={} Limit={limit} WorkflowType={kind} Namespace={namespace}",
             id.len()
         ));
     }
-    if exceeds_id_length_limit(kind) {
+    if kind.len() > limit {
         return Some(format!(
-            "WorkflowType on StartChildWorkflowExecutionCommand exceeds length limit. \
-             WorkflowId={id} WorkflowType={kind} Length={} Limit={MAX_ID_LENGTH_LIMIT} \
-             Namespace={namespace}",
+            "WorkflowType on StartChildWorkflowExecutionCommand exceeds length limit. WorkflowId={id} WorkflowType={kind} Length={} Limit={limit} Namespace={namespace}",
             kind.len()
         ));
     }
-    let context = format!("WorkflowId={id} WorkflowType={kind} Namespace={namespace}");
-    [
-        (
-            "WorkflowExecutionTimeout",
-            attrs.workflow_execution_timeout.as_ref(),
-        ),
-        ("WorkflowRunTimeout", attrs.workflow_run_timeout.as_ref()),
-        ("WorkflowTaskTimeout", attrs.workflow_task_timeout.as_ref()),
-    ]
-    .into_iter()
-    .find_map(|(name, value)| {
-        validate_and_cap_proto_duration(value).err().map(|error| {
-            format!("Invalid {name} on StartChildWorkflowExecutionCommand: {error}. {context}")
-        })
-    })
-    .or_else(|| {
-        validate_retry_durations(attrs.retry_policy.as_ref())
-            .err()
-            .map(|error| {
-                format!(
-                    "invalid WorkflowRetryPolicy on StartChildWorkflowExecutionCommand: \
-                     {error}. {context}"
-                )
-            })
-    })
-    .or_else(|| {
-        if attrs.cron_schedule.is_empty() {
-            return None;
+    let reason = match timing_error {
+        Some(message) => message.to_owned(),
+        None => {
+            let error = validate_client_cron_schedule(cron).err()?;
+            format!("invalid CronSchedule on StartChildWorkflowExecutionCommand: {error}")
         }
-        validate_client_cron_schedule(Some(&attrs.cron_schedule))
-            .err()
-            .map(|error| {
-                format!(
-                    "invalid CronSchedule on StartChildWorkflowExecutionCommand: {error}. {context}"
-                )
-            })
+    };
+    Some(format!(
+        "{reason}. WorkflowId={id} WorkflowType={kind} Namespace={namespace}"
+    ))
+}
+
+// Even a valid UUID can lose its original spelling when parsed. Capture the
+// first target error while the wire fields are intact, but defer it until
+// the namespace check (service/history/api/command_attr_validator.go:271-293,318-345 @ v1.32.0).
+fn external_run_id(
+    namespace: &str,
+    id: &str,
+    run: &str,
+    signal: Option<&str>,
+    admission: &mut CommandAdmission,
+) -> Option<RunId> {
+    let limit = MAX_ID_LENGTH_LIMIT;
+    let message = if id.is_empty() {
+        match signal {
+            Some(name) => format!(
+                "WorkflowId is not set on SignalExternalWorkflowExecutionCommand. Namespace={namespace} RunId={run} SignalName={name}"
+            ),
+            None => format!(
+                "WorkflowId is not set on RequestCancelExternalWorkflowExecutionCommand. Namespace={namespace} RunId={run}"
+            ),
+        }
+    } else if exceeds_id_length_limit(namespace) {
+        let len = namespace.len();
+        match signal {
+            Some(name) => format!(
+                "Namespace on SignalExternalWorkflowExecutionCommand exceeds length limit. WorkflowId={id} Namespace={namespace} Length={len} Limit={limit} RunId={run} SignalName={name}"
+            ),
+            None => format!(
+                "Namespace on RequestCancelExternalWorkflowExecutionCommand exceeds length limit. WorkflowId={id} RunId={run} Namespace={namespace} Length={len} Limit={limit}"
+            ),
+        }
+    } else if exceeds_id_length_limit(id) {
+        let len = id.len();
+        match signal {
+            Some(name) => format!(
+                "WorkflowId on SignalExternalWorkflowExecutionCommand exceeds length limit. WorkflowId={id} Length={len} Limit={limit} Namespace={namespace} RunId={run} SignalName={name}"
+            ),
+            None => format!(
+                "WorkflowId on RequestCancelExternalWorkflowExecutionCommand exceeds length limit. WorkflowId={id} Length={len} Limit={limit} RunId={run} Namespace={namespace}"
+            ),
+        }
+    } else {
+        let run_id = command_run_id(run);
+        if run.is_empty() || run_id.is_some() {
+            if signal != Some("") {
+                return run_id;
+            }
+            format!(
+                "SignalName is not set on SignalExternalWorkflowExecutionCommand. WorkflowId={id} Namespace={namespace} RunId={run}"
+            )
+        } else {
+            match signal {
+                Some(name) => format!(
+                    "Invalid RunId set on SignalExternalWorkflowExecutionCommand. WorkflowId={id} Namespace={namespace} RunId={run} SignalName={name}"
+                ),
+                None => format!(
+                    "Invalid RunId set on RequestCancelExternalWorkflowExecutionCommand. WorkflowId={id} RunId={run} Namespace={namespace}"
+                ),
+            }
+        }
+    };
+    admission.external_error = Some(ExternalCommandError::InvalidTarget(message));
+    None
+}
+
+/// A missing signal execution precedes the namespace check. Other target
+/// faults follow it (service/history/api/command_attr_validator.go:263-295,308-345 @ v1.32.0).
+pub(crate) fn external_command_failure(
+    command: &WorkflowCommand,
+    error: Option<&ExternalCommandError>,
+    denied: bool,
+) -> Option<WorkflowCommand> {
+    let cause = match command {
+        WorkflowCommand::SignalExternalWorkflowExecution { .. } => {
+            WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes
+        }
+        WorkflowCommand::RequestCancelExternalWorkflowExecution { .. } => {
+            WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes
+        }
+        _ => return None,
+    };
+    let message = match error {
+        Some(ExternalCommandError::MissingExecution) => {
+            "Execution is not set on SignalExternalWorkflowExecutionCommand.".to_owned()
+        }
+        _ if denied => CROSS_NAMESPACE_DENIED.to_owned(),
+        Some(ExternalCommandError::InvalidTarget(message)) => message.clone(),
+        None => return None,
+    };
+    Some(WorkflowCommand::InvalidDuration {
+        cause,
+        message,
+        workflow_type: String::new(),
+        task_queue: String::new(),
     })
 }
 
-fn invalid_continue_as_new_duration(
-    attrs: &command::ContinueAsNewWorkflowExecutionCommandAttributes,
-) -> Option<String> {
-    [
-        ("WorkflowRunTimeout", attrs.workflow_run_timeout.as_ref()),
-        ("WorkflowTaskTimeout", attrs.workflow_task_timeout.as_ref()),
-        (
-            "BackoffStartInterval",
-            attrs.backoff_start_interval.as_ref(),
-        ),
-    ]
-    .into_iter()
-    .find_map(|(name, value)| {
-        validate_and_cap_proto_duration(value).err().map(|error| {
-            format!("Invalid {name} on ContinueAsNewWorkflowExecutionCommand: {error}")
-        })
-    })
-    .or_else(|| {
-        validate_retry_durations(attrs.retry_policy.as_ref())
-            .err()
-            .map(|error| {
-                format!(
-                    "invalid WorkflowRetryPolicy on ContinueAsNewWorkflowExecutionCommand: \
-                     {error}"
-                )
-            })
-    })
+/// Keep the validator text bare (service/history/api/command_attr_validator.go:597-599 @ v1.32.0).
+/// Task failure supplies the command-specific prefix
+/// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1555-1570,1614-1620 @ v1.32.0).
+pub(crate) const CROSS_NAMESPACE_DENIED: &str = "cross namespace commands are not allowed";
+
+/// A wire fault must occupy the child's command position so a prior command
+/// can still fail the task (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1188-1201 @ v1.32.0).
+pub(crate) fn invalid_child(message: String) -> WorkflowCommand {
+    WorkflowCommand::InvalidDuration {
+        cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+        message,
+        workflow_type: String::new(),
+        task_queue: String::new(),
+    }
 }
 
 pub(crate) fn invalid_nexus_duration(
@@ -7680,27 +7577,102 @@ pub(crate) fn invalid_nexus_duration(
     })
 }
 
+/// Translate in isolation when no namespace registry or pending close is
+/// available. Worker replies use complete task admission to order refusals
+/// against mappings and buffered events.
 pub fn proto_command_to_workflow_command(
     cmd: command::Command,
     default_namespace: &str,
 ) -> Result<WorkflowCommand, ProtoConversionError> {
-    proto_command_to_workflow_command_with_identities(
+    // Standalone translation has no namespace lookup. The completion
+    // path keeps the original payloads until it knows the registered types
+    // (common/searchattribute/sadefs/encode_value.go:40-60 @ v1.32.0).
+    let mut admission = CommandAdmission::default();
+    let mut command = proto_command_to_workflow_command_with_identities(
         cmd,
         default_namespace,
         &tokeira_types::RandomIdentities,
-    )
+        &mut admission,
+    )?;
+    if let Some(name) = admission
+        .search_attributes
+        .as_ref()
+        .and_then(crate::search_attribute_admission::unmappable_name)
+    {
+        return Ok(WorkflowCommand::InvalidSearchAttributes {
+            message: crate::search_attribute_admission::missing_mapping(default_namespace, name),
+        });
+    }
+    if let Some(failure) =
+        external_command_failure(&command, admission.external_error.as_ref(), false)
+    {
+        return Ok(failure);
+    }
+    match command.semantic_command() {
+        WorkflowCommand::StartChildWorkflow {
+            child_workflow_id,
+            workflow_type,
+            namespace,
+            cron_schedule,
+            ..
+        } => {
+            if let Some(message) = child_attribute_error(
+                &child_workflow_id.0,
+                &workflow_type.0,
+                namespace.as_deref().unwrap_or(default_namespace),
+                admission.timing_error.as_deref(),
+                cron_schedule.as_deref(),
+            ) {
+                return Ok(invalid_child(message));
+            }
+        }
+        WorkflowCommand::ContinueAsNew {
+            workflow_type,
+            task_queue,
+            ..
+        } => {
+            if let Some(message) = admission.timing_error {
+                return Ok(WorkflowCommand::InvalidDuration {
+                    cause: WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+                    message,
+                    workflow_type: workflow_type.0.clone(),
+                    task_queue: task_queue.0.clone(),
+                });
+            }
+        }
+        _ => {}
+    }
+    if let Some(attributes) = admission.search_attributes {
+        match command.semantic_command_mut() {
+            WorkflowCommand::UpsertSearchAttributesPatch(patch) => {
+                *patch = search_attributes_patch_to_domain(&attributes)?;
+            }
+            WorkflowCommand::StartChildWorkflow {
+                search_attributes, ..
+            }
+            | WorkflowCommand::ContinueAsNew {
+                search_attributes, ..
+            } => {
+                *search_attributes = search_attributes_to_domain(&attributes)?;
+            }
+            _ => {}
+        }
+    }
+    if let Some(message) = admission.priority_error {
+        return Ok(invalid_child(message));
+    }
+    Ok(command)
 }
 
 /// Allocate command-owned successors and Nexus IDs outside the deterministic kernel.
 // Both legacy compatibility flags are still observable in history.
 #[allow(deprecated)]
-pub(crate) fn proto_command_to_workflow_command_with_identities(
+fn proto_command_to_workflow_command_with_identities(
     cmd: command::Command,
     default_namespace: &str,
     identities: &dyn tokeira_types::IdentitySource,
+    admission: &mut CommandAdmission,
 ) -> Result<WorkflowCommand, ProtoConversionError> {
-    use command::command::Attributes;
-
     if let Some(attributes) = &cmd.attributes
         && let Some(invalid) = invalid_command_attributes(attributes, default_namespace)
     {
@@ -7708,25 +7680,40 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
     }
 
     match cmd.attributes {
-        Some(Attributes::ScheduleActivityTaskCommandAttributes(attrs)) => {
+        Some(Attributes::ScheduleActivityTaskCommandAttributes(mut attrs)) => {
+            activity_fairness::apply(&mut attrs);
+            let invalid = |message, queue: &str| WorkflowCommand::InvalidDuration {
+                cause: WorkflowTaskFailedCause::BadScheduleActivityAttributes,
+                message,
+                workflow_type: String::new(),
+                task_queue: queue.to_owned(),
+            };
+            // Only a well-formed queue reaches the reservation check against
+            // the parent's queue. An empty name on a shape error prevents the
+            // kernel from reporting a reservation ahead of it
+            // (common/tqid/task_queue_validator.go:74-85,93-117 @ v1.32.0).
+            let queue = match activity_task_queue(attrs.task_queue.as_ref()) {
+                Ok(queue) => queue,
+                Err(error) => return Ok(invalid(error, "")),
+            };
+            let activity_type = attrs.activity_type.take().unwrap_or_default().name;
+            let (retry_policy, priority) = match validate_activity_attributes(
+                &attrs.activity_id,
+                &activity_type,
+                attrs.retry_policy.as_ref(),
+                attrs.priority.as_ref(),
+                MAX_ID_LENGTH_LIMIT,
+            ) {
+                Ok(validated) => validated,
+                Err(error) => return Ok(invalid(error.to_string(), &queue.name)),
+            };
+            if let Some(message) = invalid_activity_duration(&attrs) {
+                return Ok(invalid(message, &queue.name));
+            }
             Ok(WorkflowCommand::ScheduleActivity {
                 activity_id: attrs.activity_id,
-                activity_type: attrs
-                    .activity_type
-                    .as_ref()
-                    .map(|activity_type| activity_type.name.clone())
-                    .unwrap_or_default(),
-                // `invalid_command_attributes` has refused a missing or empty
-                // queue, as v1.32.0 does (chasm/lib/activity/validator.go:64-66,
-                // common/tqid/task_queue_validator.go:73-147 @ v1.32.0), so a
-                // wire activity always names one. The
-                // kernel's default to the run's queue serves only commands
-                // built through the Rust API.
-                task_queue: attrs
-                    .task_queue
-                    .as_ref()
-                    .map(task_queue_to_domain)
-                    .unwrap_or_default(),
+                activity_type,
+                task_queue: task_queue_to_domain(queue),
                 input: attrs
                     .input
                     .as_ref()
@@ -7735,14 +7722,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                 header: attrs.header.as_ref().map(headers_to_domain),
                 request_eager_execution: attrs.request_eager_execution,
                 use_workflow_build_id: attrs.use_workflow_build_id,
-                // The scheduled event records the validated policy, including caps
-                // (service/history/historybuilder/event_factory.go:228-245 @ v1.31.0).
-                retry_policy: Some(
-                    validate_activity_retry_policy(activity_retry_policy_with_defaults(
-                        attrs.retry_policy.as_ref(),
-                    ))
-                    .expect("command retry policy validated before translation"),
-                ),
+                retry_policy: Some(retry_policy),
                 deployment: None,
                 build_id: None,
                 schedule_to_close_timeout: activity_timeout_to_time(
@@ -7755,7 +7735,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                     attrs.start_to_close_timeout.as_ref(),
                 ),
                 heartbeat_timeout: activity_timeout_to_time(attrs.heartbeat_timeout.as_ref()),
-                priority: attrs.priority.as_ref().map(priority_to_kernel),
+                priority,
             })
         }
         Some(Attributes::StartTimerCommandAttributes(attrs)) => {
@@ -7766,14 +7746,24 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                 timeout: delay,
             })
         }
+        // Unaliasing is a no-op for either empty shape. Distinguish them
+        // before domain conversion turns both into an empty patch
+        // (common/searchattribute/mapper.go:196-198 and service/history/api/command_attr_validator.go:355-367 @ v1.32.0).
+        None if cmd.command_type == enums::CommandType::UpsertWorkflowSearchAttributes as i32 => {
+            Ok(missing_upsert_field(
+                "UpsertWorkflowSearchAttributesCommandAttributes",
+            ))
+        }
         Some(Attributes::UpsertWorkflowSearchAttributesCommandAttributes(attrs)) => {
+            let Some(attributes) = attrs.search_attributes else {
+                return Ok(missing_upsert_field("SearchAttributes"));
+            };
+            if attributes.indexed_fields.is_empty() {
+                return Ok(missing_upsert_field("IndexedFields"));
+            }
+            admission.search_attributes = Some(attributes);
             Ok(WorkflowCommand::UpsertSearchAttributesPatch(
-                attrs
-                    .search_attributes
-                    .as_ref()
-                    .map(search_attributes_patch_to_domain)
-                    .transpose()?
-                    .unwrap_or_default(),
+                SearchAttributesPatch::default(),
             ))
         }
         Some(Attributes::ModifyWorkflowPropertiesCommandAttributes(attrs)) => {
@@ -7819,15 +7809,18 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
             })
         }
         Some(Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(attrs)) => {
+            let target_run_id = external_run_id(
+                &attrs.namespace,
+                &attrs.workflow_id,
+                &attrs.run_id,
+                None,
+                admission,
+            );
             Ok(WorkflowCommand::RequestCancelExternalWorkflowExecution {
                 target_namespace_id: NamespaceId(Uuid::nil()),
                 target_namespace: non_empty(attrs.namespace),
                 target_workflow_id: WorkflowId(attrs.workflow_id),
-                // `invalid_command_attributes` has failed the task for a run
-                // ID v1.32.0 refuses.
-                target_run_id: non_empty(attrs.run_id)
-                    .map(|run_id| command_run_id(&run_id).ok_or_else(|| invalid_run_id(&run_id)))
-                    .transpose()?,
+                target_run_id,
                 control: attrs.control,
             })
         }
@@ -7859,6 +7852,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                 .map(task_queue_to_domain)
                 .unwrap_or_default();
             let backoff = proto_duration_to_time(attrs.backoff_start_interval.as_ref());
+            admission.search_attributes = attrs.search_attributes;
             let command = WorkflowCommand::ContinueAsNew {
                 inherit_build_id: attrs.inherit_build_id,
                 new_run_id: RunId(identities.next_uuid()),
@@ -7876,12 +7870,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                     .map(payloads_to_domain)
                     .unwrap_or_default(),
                 memo: attrs.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
-                search_attributes: attrs
-                    .search_attributes
-                    .as_ref()
-                    .map(search_attributes_to_domain)
-                    .transpose()?
-                    .unwrap_or_default(),
+                search_attributes: Default::default(),
                 workflow_execution_timeout: None,
                 workflow_run_timeout: workflow_timeout_to_time(attrs.workflow_run_timeout.as_ref()),
                 // Zero asks for the current run's default. Substituting 10s here
@@ -7889,10 +7878,19 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                 // (service/history/api/command_attr_validator.go:435-445 @ v1.32.0).
                 workflow_task_timeout: proto_duration_to_time(attrs.workflow_task_timeout.as_ref())
                     .unwrap_or(time::Duration::ZERO),
-                retry_policy: attrs
-                    .retry_policy
-                    .as_ref()
-                    .map(workflow_retry_policy_with_defaults),
+                retry_policy: command_retry_policy(
+                    "ContinueAsNewWorkflowExecutionCommand",
+                    [
+                        ("WorkflowRunTimeout", attrs.workflow_run_timeout.as_ref()),
+                        ("WorkflowTaskTimeout", attrs.workflow_task_timeout.as_ref()),
+                        (
+                            "BackoffStartInterval",
+                            attrs.backoff_start_interval.as_ref(),
+                        ),
+                    ],
+                    attrs.retry_policy.as_ref(),
+                    admission,
+                ),
                 header: attrs.header.as_ref().map(headers_to_domain),
                 initial_versioning_behavior: continue_as_new_behavior_from_proto(
                     attrs.initial_versioning_behavior,
@@ -7934,6 +7932,11 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                 .map(|value| value.as_ref().map(versioning_override_to_kernel))
                 .map_err(|error| error.to_string())
                 .transpose();
+            admission.search_attributes = attrs.search_attributes;
+            let (workflow_execution_timeout, workflow_run_timeout) = start_timeouts(
+                attrs.workflow_execution_timeout.as_ref(),
+                attrs.workflow_run_timeout.as_ref(),
+            );
             Ok(WorkflowCommand::StartChildWorkflow {
                 inherit_build_id: attrs.inherit_build_id,
                 versioning_override,
@@ -7955,44 +7958,60 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                     .unwrap_or_default(),
                 header: attrs.header.as_ref().map(headers_to_domain),
                 memo: attrs.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
-                search_attributes: attrs
-                    .search_attributes
-                    .as_ref()
-                    .map(search_attributes_to_domain)
-                    .transpose()?
-                    .unwrap_or_default(),
-                workflow_execution_timeout: workflow_timeout_to_time(
-                    attrs.workflow_execution_timeout.as_ref(),
-                ),
-                workflow_run_timeout: workflow_timeout_to_time(attrs.workflow_run_timeout.as_ref()),
+                search_attributes: Default::default(),
+                workflow_execution_timeout,
+                workflow_run_timeout,
                 workflow_task_timeout: workflow_task_timeout_to_time(
                     attrs.workflow_task_timeout.as_ref(),
                 )
                 .unwrap_or(time::Duration::seconds(10)),
-                retry_policy: attrs
-                    .retry_policy
-                    .as_ref()
-                    .map(workflow_retry_policy_with_defaults),
+                retry_policy: command_retry_policy(
+                    "StartChildWorkflowExecutionCommand",
+                    [
+                        (
+                            "WorkflowExecutionTimeout",
+                            attrs.workflow_execution_timeout.as_ref(),
+                        ),
+                        ("WorkflowRunTimeout", attrs.workflow_run_timeout.as_ref()),
+                        ("WorkflowTaskTimeout", attrs.workflow_task_timeout.as_ref()),
+                    ],
+                    attrs.retry_policy.as_ref(),
+                    admission,
+                ),
                 cron_schedule: non_empty(attrs.cron_schedule),
                 parent_close_policy: parent_close_policy_to_domain(attrs.parent_close_policy),
                 reuse_policy: extract_reuse_policy(attrs.workflow_id_reuse_policy),
-                priority: attrs.priority.as_ref().map(priority_to_kernel),
+                // Stop admission before a later registry lookup can mask a bad
+                // priority, but let the child's search values fail first
+                // (service/history/api/command_attr_validator.go:529-535 @ v1.32.0).
+                priority: attrs
+                    .priority
+                    .as_ref()
+                    .map(priority_to_kernel)
+                    .inspect(|priority| {
+                        admission.priority_error = priority.validate().err().map(str::to_owned);
+                    }),
             })
         }
         Some(Attributes::SignalExternalWorkflowExecutionCommandAttributes(attrs)) => {
-            let execution = attrs
-                .execution
-                .as_ref()
-                .ok_or(ProtoConversionError::MissingField(
-                    "SignalExternalWorkflowExecutionCommandAttributes.execution",
-                ))?;
+            let (workflow_id, target_run_id) = if let Some(execution) = attrs.execution {
+                let run_id = external_run_id(
+                    &attrs.namespace,
+                    &execution.workflow_id,
+                    &execution.run_id,
+                    Some(&attrs.signal_name),
+                    admission,
+                );
+                (execution.workflow_id, run_id)
+            } else {
+                admission.external_error = Some(ExternalCommandError::MissingExecution);
+                (String::new(), None)
+            };
             Ok(WorkflowCommand::SignalExternalWorkflowExecution {
                 target_namespace_id: NamespaceId(Uuid::nil()),
                 target_namespace: non_empty(attrs.namespace),
-                target_workflow_id: WorkflowId(execution.workflow_id.clone()),
-                target_run_id: non_empty(execution.run_id.clone())
-                    .map(|run_id| command_run_id(&run_id).ok_or_else(|| invalid_run_id(&run_id)))
-                    .transpose()?,
+                target_workflow_id: WorkflowId(workflow_id),
+                target_run_id,
                 signal_name: attrs.signal_name,
                 input: attrs
                     .input
@@ -8049,6 +8068,12 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
     }
 }
 
+fn missing_upsert_field(field: &str) -> WorkflowCommand {
+    WorkflowCommand::InvalidSearchAttributes {
+        message: format!("{field} is not set on UpsertWorkflowSearchAttributesCommand."),
+    }
+}
+
 fn deletion_payload() -> proto_common::Payload {
     proto_common::Payload {
         metadata: BTreeMap::from([("encoding".to_string(), b"json/plain".to_vec())]),
@@ -8065,24 +8090,6 @@ fn memo_patch_from_domain(value: &MemoPatch) -> proto_common::Memo {
             .filter_map(|(key, change)| match change {
                 FieldChange::Unchanged => None,
                 FieldChange::Set(payload) => Some((key.clone(), payload_from_domain(payload))),
-                FieldChange::Clear => Some((key.clone(), deletion_payload())),
-            })
-            .collect(),
-    }
-}
-
-fn search_attributes_patch_from_domain(
-    value: &SearchAttributesPatch,
-) -> proto_common::SearchAttributes {
-    proto_common::SearchAttributes {
-        indexed_fields: value
-            .0
-            .iter()
-            .filter_map(|(key, change)| match change {
-                FieldChange::Unchanged => None,
-                FieldChange::Set(attribute) => {
-                    Some((key.clone(), search_attr_value_to_payload(attribute)))
-                }
                 FieldChange::Clear => Some((key.clone(), deletion_payload())),
             })
             .collect(),
@@ -8174,7 +8181,9 @@ pub fn workflow_command_to_proto(
         WorkflowCommand::UpsertSearchAttributes(search_attributes) => {
             Some(Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
                 command::UpsertWorkflowSearchAttributesCommandAttributes {
-                    search_attributes: Some(search_attributes_from_domain(search_attributes)),
+                    search_attributes: Some(search_attributes_without_nil_from_domain(
+                        search_attributes,
+                    )),
                 },
             ))
         }
@@ -8188,7 +8197,7 @@ pub fn workflow_command_to_proto(
         WorkflowCommand::UpsertSearchAttributesPatch(patch) => {
             Some(Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
                 command::UpsertWorkflowSearchAttributesCommandAttributes {
-                    search_attributes: Some(search_attributes_patch_from_domain(patch)),
+                    search_attributes: Some(search_attributes_patch_to_proto(patch)),
                 },
             ))
         }
@@ -8277,7 +8286,9 @@ pub fn workflow_command_to_proto(
                 workflow_task_timeout: Some(to_proto_duration(*workflow_task_timeout)),
                 retry_policy: retry_policy.as_ref().map(retry_policy_from_domain),
                 memo: Some(memo_from_domain(memo)),
-                search_attributes: Some(search_attributes_from_domain(search_attributes)),
+                search_attributes: Some(search_attributes_without_nil_from_domain(
+                    search_attributes,
+                )),
                 initial_versioning_behavior: continue_as_new_behavior_to_proto(
                     *initial_versioning_behavior,
                 ),
@@ -8320,7 +8331,9 @@ pub fn workflow_command_to_proto(
                 input: Some(payloads_from_domain(input)),
                 header: header.as_ref().map(headers_from_domain),
                 memo: Some(memo_from_domain(memo)),
-                search_attributes: Some(search_attributes_from_domain(search_attributes)),
+                search_attributes: Some(search_attributes_without_nil_from_domain(
+                    search_attributes,
+                )),
                 workflow_execution_timeout: workflow_execution_timeout.map(to_proto_duration),
                 workflow_run_timeout: workflow_run_timeout.map(to_proto_duration),
                 workflow_task_timeout: Some(to_proto_duration(*workflow_task_timeout)),
@@ -8551,11 +8564,9 @@ fn workflow_execution_info_from_description(
         // v1.44.0`; `tests/advanced_visibility_test.go:2715 @ v1.32.0`), so an
         // absent message is a client panic, not an empty answer.
         memo: Some(tokeira_proto::conversions::common::memo_without_nil_from_domain(&value.memo)),
-        search_attributes: Some(
-            tokeira_proto::conversions::common::search_attributes_without_nil_from_domain(
-                &value.search_attributes,
-            ),
-        ),
+        search_attributes: Some(search_attributes_without_nil_from_domain(
+            &value.search_attributes,
+        )),
         auto_reset_points: reset_points_to_proto(&value.auto_reset_points),
         // A worker stamp or deployment version alone implies neither ID
         // (service/history/api/describeworkflow/api.go:136-141 @ v1.32.0).
@@ -10951,6 +10962,74 @@ mod tests {
             prop_assert_eq!(stats, broker_backlog_stats_to_proto(total));
         }
 
+        // Feature: temporal-v1.32-compatibility, Property 15
+        // The first priority fault stays at the activity's command position.
+        #[test]
+        fn schedule_activity_priority_checks_key_then_fairness(
+            key in -1i32..=1, bytes in 62usize..=66, weight in -1i16..=1,
+        ) {
+            let priority = proto_common::Priority {
+                priority_key: key,
+                fairness_key: "é".repeat(bytes / 2) + &"a".repeat(bytes % 2),
+                fairness_weight: f32::from(weight),
+            };
+            let attrs = command::ScheduleActivityTaskCommandAttributes {
+                activity_id: "work".into(),
+                activity_type: Some(proto_common::ActivityType { name: "work".into() }),
+                task_queue: Some(taskqueue_proto::TaskQueue { name: "queue".into(), ..Default::default() }),
+                start_to_close_timeout: Some(prost_types::Duration { seconds: 1, nanos: 0 }),
+                priority: Some(priority.clone()),
+                ..Default::default()
+            };
+            let command = proto_command_to_workflow_command(command::Command {
+                attributes: Some(Attributes::ScheduleActivityTaskCommandAttributes(attrs)),
+                ..Default::default()
+            }, "default").unwrap();
+            let expected = if key < 0 { Some("priority key can't be negative") }
+                else if bytes > 64 { Some("fairness key length exceeds limit") }
+                else if weight < 0 { Some("must be greater than zero") } else { None };
+            match command {
+                WorkflowCommand::InvalidDuration { cause, message, task_queue, .. } => {
+                    prop_assert_eq!(cause, WorkflowTaskFailedCause::BadScheduleActivityAttributes);
+                    prop_assert_eq!(task_queue, "queue");
+                    prop_assert_eq!(message.strip_prefix("invalid priorities: "), expected);
+                    prop_assert!(expected.is_some());
+                }
+                WorkflowCommand::ScheduleActivity { priority: Some(actual), .. } => {
+                    prop_assert_eq!(expected, None);
+                    prop_assert_eq!(priority_from_kernel(&actual), priority);
+                }
+                other => prop_assert!(false, "unexpected {other:?}"),
+            }
+        }
+
+        // Feature: temporal-v1.32-compatibility, Property 13
+        // Child names use inclusive byte limits, with workflow ID checked first.
+        #[test]
+        fn child_name_limits_use_utf8_bytes(id_len in 997usize..=1003, type_len in 997usize..=1003) {
+            let name = |len: usize| "é".repeat(len / 2) + &"x".repeat(len % 2);
+            let child = command::StartChildWorkflowExecutionCommandAttributes {
+                workflow_id: name(id_len),
+                workflow_type: Some(proto_common::WorkflowType { name: name(type_len) }),
+                cron_schedule: "@every 3s".into(),
+                ..Default::default()
+            };
+            let command = proto_command_to_workflow_command(command::Command {
+                attributes: Some(Attributes::StartChildWorkflowExecutionCommandAttributes(child)),
+                ..Default::default()
+            }, "default").unwrap();
+            let expected = if id_len > 1000 { Some("WorkflowId") }
+                else if type_len > 1000 { Some("WorkflowType") } else { None };
+            match command {
+                WorkflowCommand::InvalidDuration { cause, message, .. } => {
+                    prop_assert_eq!(cause, WorkflowTaskFailedCause::BadStartChildExecutionAttributes);
+                    prop_assert_eq!(message.split_whitespace().next(), expected);
+                }
+                WorkflowCommand::StartChildWorkflow { .. } => prop_assert_eq!(expected, None),
+                other => prop_assert!(false, "unexpected {other:?}"),
+            }
+        }
+
         // Feature: v132-batch-operations-and-workers, Property 11: refusals on partition names and worker-commands queues
         // A worker-commands partition fails before its task type or stats are checked.
         #[test]
@@ -12491,23 +12570,153 @@ mod tests {
     }
 
     #[test]
-    fn callback_url_checks_parsing_before_scheme_and_host() {
-        for url in [
-            "ftp://[",
-            "http://bad:port",
-            "http://[not-an-ip]/cb",
-            "https://host:80:90/cb",
-            "ftp://example.com/%zz",
-            "http://bad host",
+    fn callback_url_parse_errors_include_the_go_input_and_diagnostic() {
+        for (url, expected) in [
+            (
+                "://host",
+                r#"invalid callback url: parse "://host": missing protocol scheme"#,
+            ),
+            (
+                "1http://host",
+                r#"invalid callback url: parse "1http://host": first path segment in URL cannot contain colon"#,
+            ),
+            (
+                "ftp://[",
+                r#"invalid callback url: parse "ftp://[": missing ']' in host"#,
+            ),
+            (
+                "http://bad:port#ignored",
+                r#"invalid callback url: parse "http://bad:port": invalid port ":port" after host"#,
+            ),
+            (
+                "https://host:80:90/cb",
+                r#"invalid callback url: parse "https://host:80:90/cb": invalid port ":80:90" after host"#,
+            ),
+            (
+                "https://[::1]bad",
+                r#"invalid callback url: parse "https://[::1]bad": invalid port "bad" after host"#,
+            ),
+            (
+                "http://a[b]",
+                r#"invalid callback url: parse "http://a[b]": invalid IP-literal"#,
+            ),
+            (
+                "http://[127.0.0.1]",
+                r#"invalid callback url: parse "http://[127.0.0.1]": invalid IP-literal"#,
+            ),
+            (
+                "http://[not-an-ip]/cb",
+                r#"invalid callback url: parse "http://[not-an-ip]/cb": invalid host: ParseAddr("not-an-ip"): unable to parse IP"#,
+            ),
+            (
+                "http://[::1::2]",
+                r#"invalid callback url: parse "http://[::1::2]": invalid host: ParseAddr("::1::2"): multiple :: in address (at ":2")"#,
+            ),
+            (
+                "http://[::1%25]",
+                r#"invalid callback url: parse "http://[::1%25]": invalid host: ParseAddr("::1%"): zone must be a non-empty string"#,
+            ),
+            (
+                "http://[::ffff:010.1.2.3]",
+                r#"invalid callback url: parse "http://[::ffff:010.1.2.3]": invalid host: ParseAddr("::ffff:010.1.2.3"): IPv4 field has octet with leading zero"#,
+            ),
+            (
+                "http://[::1%25z%0a]",
+                r#"invalid callback url: parse "http://[::1%25z%0a]": invalid URL escape "%0a""#,
+            ),
+            (
+                "ftp://example.com/%zzmore?q#frag",
+                r#"invalid callback url: parse "ftp://example.com/%zzmore?q": invalid URL escape "%zz""#,
+            ),
+            (
+                "http://host/%a",
+                r#"invalid callback url: parse "http://host/%a": invalid URL escape "%a""#,
+            ),
+            (
+                "http://host/%🙃",
+                r#"invalid callback url: parse "http://host/%🙃": invalid URL escape "%\xf0\x9f""#,
+            ),
+            (
+                "http://host#bad%",
+                r#"invalid callback url: parse "http://host#bad%": invalid URL escape "%""#,
+            ),
+            (
+                "http://%41.com",
+                r#"invalid callback url: parse "http://%41.com": invalid URL escape "%41""#,
+            ),
+            (
+                "http://bad host",
+                r#"invalid callback url: parse "http://bad host": invalid character " " in host name"#,
+            ),
+            (
+                "http://bad\\host",
+                r#"invalid callback url: parse "http://bad\\host": invalid character "\\" in host name"#,
+            ),
+            (
+                "http://a b@host",
+                r#"invalid callback url: parse "http://a b@host": net/url: invalid userinfo"#,
+            ),
+            (
+                "http://a%:pass@host",
+                r#"invalid callback url: parse "http://a%:pass@host": invalid URL escape "%""#,
+            ),
+            (
+                "http://a b@host:bad/%",
+                r#"invalid callback url: parse "http://a b@host:bad/%": invalid port ":bad" after host"#,
+            ),
+            (
+                "http://a\n\"?q=\0\u{7f}#x",
+                r#"invalid callback url: parse "http://a\n\"?q=\x00\x7f": net/url: invalid control character in URL"#,
+            ),
         ] {
-            let error = validate_callback_url(url, 1000, &[]).unwrap_err();
-            let status = proto_conversion_status(error);
+            let status =
+                proto_conversion_status(validate_callback_url(url, 1000, &[]).unwrap_err());
             assert_eq!(status.code(), Code::InvalidArgument);
-            assert!(
-                status.message().starts_with("invalid callback url: "),
-                "{url}: {status}"
-            );
+            assert_eq!(status.message(), expected, "{url:?}");
         }
+    }
+
+    #[test]
+    fn callback_url_uses_go_host_and_rendering_for_policy() {
+        for (url, host) in [
+            ("http://host/a b?q=%xx#x\n", "host"),
+            ("https://example.com:99999/cb", "example.com:99999"),
+            ("https://a:b@c@host:/", "host:"),
+            ("https://caf%C3%A9.example/", "café.example"),
+            ("https://[fe80::1%25en%200]:443/x", "[fe80::1%en 0]:443"),
+        ] {
+            let rules = [CallbackAddressRule {
+                pattern: host.into(),
+                allow_insecure: true,
+            }];
+            validate_callback_url(url, 1000, &rules).unwrap();
+        }
+        for (url, expected) in [
+            ("http:opaque%xx", "invalid url: missing host"),
+            ("https://user@/cb", "invalid url: missing host"),
+            ("a b", "invalid url: unknown scheme: a%20b"),
+            (
+                "ftp://host:80:90",
+                "invalid url: unknown scheme: ftp://host:80:90",
+            ),
+            (
+                "FTP://a:b@c@host/a b?q= #x y",
+                "invalid url: unknown scheme: ftp://a:b%40c@host/a%20b?q= #x%20y",
+            ),
+            (
+                "HTTPS://café/%2f x?%#\n",
+                "invalid url: url does not match any configured callback address: https://caf%C3%A9//%20x?%#%0A",
+            ),
+        ] {
+            let status =
+                proto_conversion_status(validate_callback_url(url, 1000, &[]).unwrap_err());
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(status.message(), expected, "{url:?}");
+        }
+    }
+
+    #[test]
+    fn callback_url_checks_parsing_before_scheme_and_host() {
         for url in [
             "invalid",
             "temporal://system/x",
@@ -12581,6 +12790,19 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(200))]
 
+        // Feature: temporal-v1.32-compatibility, Property 19
+        // Only a fragment error includes the fragment in the quoted URL.
+        #[test]
+        fn callback_url_escape_error_quotes_the_failing_component(
+            label in "[a-z]{1,12}", bad in "[g-z][0-9]", fragment in any::<bool>(),
+        ) {
+            let base = format!("https://{label}/");
+            let input = if fragment { format!("{base}#%{bad}") } else { format!("{base}%{bad}#ignored") };
+            let quoted = if fragment { input.clone() } else { format!("{base}%{bad}") };
+            let status = proto_conversion_status(validate_callback_url(&input, 1000, &[]).unwrap_err());
+            prop_assert_eq!(status.message(), format!("invalid callback url: parse \"{quoted}\": invalid URL escape \"%{bad}\""));
+        }
+
         // Feature: v132-nexus, Property 1: address policy decision
         // Only an exact reserved URL bypasses the first matching host and port rule.
         #[test]
@@ -12609,14 +12831,11 @@ mod tests {
             if let Err(status) = &result {
                 prop_assert_eq!(status.code(), Code::InvalidArgument);
             }
-            if kind == 4 {
-                prop_assert!(result.unwrap_err().message().starts_with("invalid callback url: "));
-                return Ok(());
-            }
             let expected = match kind {
                 0 | 1 => None,
                 2 => Some(format!("invalid url: unknown scheme: {url}")),
                 3 => Some("invalid url: missing host".into()),
+                4 => Some(format!("invalid callback url: parse \"{url}\": missing ']' in host")),
                 _ => match rules.iter().find(|rule| wildcard_host_matches_reference(&rule.pattern, &host)) {
                     None => Some(format!("invalid url: url does not match any configured callback address: {url}")),
                     Some(rule) if insecure && !rule.allow_insecure =>
@@ -12948,6 +13167,53 @@ mod tests {
         .expect("respond completed request should convert");
 
         assert!(edge.client_discards_speculative_with_events);
+    }
+
+    #[tokio::test]
+    async fn continue_as_new_defers_a_nul_alias_until_the_close() {
+        let command = command::Command {
+            command_type: enums::CommandType::ContinueAsNewWorkflowExecution as i32,
+            attributes: Some(Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
+                command::ContinueAsNewWorkflowExecutionCommandAttributes {
+                    search_attributes: Some(proto_common::SearchAttributes {
+                        indexed_fields: [("tag\0".into(), Default::default())].into(),
+                    }),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let mut req = translate_completion(
+            workflowservice::RespondWorkflowTaskCompletedRequest {
+                namespace: "orders".into(),
+                commands: vec![command],
+                ..Default::default()
+            },
+            &tokeira_types::RandomIdentities,
+            None,
+            None,
+        )
+        .unwrap();
+        let refusal = crate::search_attribute_admission::admit_commands(
+            &crate::EmptyVisibilityApi,
+            tokeira_types::DEFAULT_NAMESPACE_ID,
+            &req.namespace,
+            false,
+            &mut req.commands,
+            &req.command_sizes,
+            &req.command_admission,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            refusal,
+            Some(tokeira_runtime::ContinueAsNewError::Mapping(message))
+                if message == "Namespace orders has no mapping defined for search attribute tag\0"
+        ));
+        assert!(matches!(
+            req.commands[0],
+            WorkflowCommand::ContinueAsNew { .. }
+        ));
     }
 
     #[test]
@@ -13483,6 +13749,7 @@ mod tests {
     fn cluster_info_populated() {
         let proto = cluster_info_to_proto(ClusterInfo {
             cluster_name: "tokeira-local".to_string(),
+            address: String::new(),
             version: "0.1.0+abcdef12".to_string(),
             notes: vec!["in-memory operator api".to_string()],
             shard_count: 1,
@@ -13744,8 +14011,10 @@ mod tests {
             for (index, live) in values.into_iter().enumerate() {
                 let key = format!("key-{index}");
                 description.memo.0.insert(key.clone(), tokeira_types::Payload::new(if live { b"value".to_vec() } else { b"null".to_vec() }));
-                description.search_attributes.0.insert(key.clone(), tokeira_types::SearchAttrValue::KeywordList(if live { vec!["value".into()] } else { Vec::new() }));
-                if live { expected.push(key); }
+                if live {
+                    description.search_attributes.0.insert(key.clone(), tokeira_types::SearchAttrValue::KeywordList(Vec::new()));
+                    expected.push(key);
+                }
             }
             expected.sort();
             let info = describe_response_to_proto(description).workflow_execution_info.unwrap();

@@ -1,0 +1,5 @@
+kind: fixed
+body: Continue-as-new rejects unregistered search attributes even when their values are nil. A buffered signal takes precedence.
+time: 2026-12-18T16:02:19+00:00
+custom:
+    Slice: edda9564-4430-4e62-91b2-632685580432

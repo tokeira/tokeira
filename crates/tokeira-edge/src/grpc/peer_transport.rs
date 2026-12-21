@@ -182,7 +182,8 @@ pub(super) fn poll_stamp(
     }))
 }
 
-pub(crate) fn start_metadata(mut headers: HeaderMap) -> tonic::metadata::MetadataMap {
+/// Retain the caller's authentication headers across a newly framed peer request.
+pub(super) fn peer_metadata(mut headers: HeaderMap) -> tonic::metadata::MetadataMap {
     // Authenticators may consume custom headers. Retain those application
     // headers, but never copy gRPC/HTTP transport negotiation to another hop.
     let remove: Vec<_> = headers
@@ -208,7 +209,11 @@ pub(crate) fn start_metadata(mut headers: HeaderMap) -> tonic::metadata::Metadat
         headers.remove(name);
     }
     headers.remove(POLL_BUILD);
-    let mut metadata = tonic::metadata::MetadataMap::from_headers(headers);
+    tonic::metadata::MetadataMap::from_headers(headers)
+}
+
+pub(crate) fn start_metadata(headers: HeaderMap) -> tonic::metadata::MetadataMap {
+    let mut metadata = peer_metadata(headers);
     if let Some(stamp) = tokeira_runtime::worker_stamp()
         .filter(|stamp| !stamp.use_versioning && !stamp.build_id.is_empty())
     {
@@ -218,6 +223,51 @@ pub(crate) fn start_metadata(mut headers: HeaderMap) -> tonic::metadata::Metadat
         );
     }
     metadata
+}
+
+#[cfg(test)]
+pub(crate) mod test_io {
+    //! Adapt in-memory peer connections to the same HTTP/2 client used for TCP.
+
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll, ready},
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+    /// The client and server can run on one runtime without binding a socket.
+    pub(crate) struct ClientIo(pub(crate) DuplexStream);
+
+    impl hyper::rt::Read for ClientIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            mut buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut bytes = [0; 4096];
+            let len = bytes.len().min(buf.remaining());
+            let mut read = ReadBuf::new(&mut bytes[..len]);
+            ready!(Pin::new(&mut self.0).poll_read(cx, &mut read))?;
+            buf.put_slice(read.filled());
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl hyper::rt::Write for ClientIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
 }
 
 #[cfg(test)]

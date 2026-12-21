@@ -26,7 +26,8 @@ Measure what each command of a workflow task completion carries at the edge, che
     - _Requirements: 2.2_
   - [x] 2.3 Check an upsert's and ModifyWorkflowProperties' upserted fields, then the merged search attributes or memo
     - _Requirements: 2.3, 2.4_
-  - [x] 2.4 Check the search attribute key count on upserts, ContinueAsNewWorkflowExecution and StartChildWorkflowExecution, and put it before the edge's registered-key check on upserts
+  - [x] 2.4 Check the search attribute count after name mapping on upserts, ContinueAsNewWorkflowExecution and StartChildWorkflowExecution
+    - DONE. Engine tests check the mapping and count errors for 101 keys and unchanged history after an oversized retry.
     - _Requirements: 2.5_
   - [x] 2.5 Check each protocol message's body before it is applied
     - _Requirements: 2.6_

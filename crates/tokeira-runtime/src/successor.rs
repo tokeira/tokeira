@@ -6,7 +6,8 @@ use anyhow::{Context as _, Result, anyhow, ensure};
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
     HistoryEvent, HistoryEventKind, Link, StartRequest, Transition, VersioningBehavior,
-    WorkerVersionStamp, WorkflowState, WorkflowVersioningInfo, continue_as_new_successor_backoff,
+    WorkerVersionStamp, WorkflowState, WorkflowTaskFailedCause, WorkflowVersioningInfo,
+    continue_as_new_successor_backoff,
 };
 use tokeira_storage::RunRepository;
 use tokeira_types::{BuildId, Headers, Memo, Payloads, RunKey, SearchAttributes};
@@ -158,6 +159,7 @@ pub(crate) enum SuccessorCause {
 /// Prepared reads and decisions; boxing keeps payload metadata out of every lane future's stack.
 #[derive(Clone, Debug)]
 pub(crate) enum SuccessorPlan {
+    RefusedContinueAsNew(crate::ContinueAsNewError),
     ContinueAsNew {
         links: Vec<Link>,
     },
@@ -181,12 +183,60 @@ pub(crate) fn build_successor_start(
     successor_now: OffsetDateTime,
 ) -> Result<Option<StartRequest>> {
     let state = &transition.next_state;
-    if transition.history_events.iter().any(|e| {
-        matches!(
-            e.kind,
-            HistoryEventKind::WorkflowExecutionContinuedAsNew { .. }
-        )
-    }) {
+    if let Some((workflow_type, task_queue)) =
+        transition
+            .history_events
+            .iter()
+            .find_map(|e| match &e.kind {
+                HistoryEventKind::WorkflowExecutionContinuedAsNew {
+                    workflow_type,
+                    task_queue,
+                    ..
+                } => Some((workflow_type, task_queue)),
+                _ => None,
+            })
+    {
+        // The event is still tentative. Its inherited defaults and the
+        // buffered-event check came from the same lane attempt. Rejecting
+        // here discards the entire transition before either run is written
+        // (service/history/api/command_attr_validator.go:402-421,451-453 @ v1.32.0).
+        if let Some(SuccessorPlan::RefusedContinueAsNew(error)) = plan {
+            // Only errors after queue normalization include the queue in
+            // their context (service/history/api/command_attr_validator.go:402-453 @ v1.32.0).
+            let contextual = |message: &str| {
+                format!(
+                    "{message}. WorkflowType={} TaskQueue=name:\"{}\" kind:TASK_QUEUE_KIND_NORMAL",
+                    workflow_type.0, task_queue.0
+                )
+            };
+            let (cause, message) = match error {
+                crate::ContinueAsNewError::Mapping(message) => (
+                    WorkflowTaskFailedCause::BadSearchAttributes,
+                    message.clone(),
+                ),
+                crate::ContinueAsNewError::WorkflowType(message) => (
+                    WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+                    message.clone(),
+                ),
+                crate::ContinueAsNewError::Timing(message) => (
+                    WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+                    contextual(message),
+                ),
+                crate::ContinueAsNewError::Validation(message) => (
+                    WorkflowTaskFailedCause::BadSearchAttributes,
+                    contextual(&format!(
+                        "invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: {message}"
+                    )),
+                ),
+            };
+            return Err(
+                crate::KernelRejected(tokeira_kernel::Reject::InvalidCommandAttributes {
+                    cause,
+                    message: Some(message),
+                })
+                .into(),
+            );
+        }
         let Some(SuccessorPlan::ContinueAsNew { links }) = plan else {
             return Err(anyhow!(
                 "continue-as-new close is missing its matching runtime plan"
@@ -285,7 +335,7 @@ pub(crate) fn build_successor_start(
             };
             build_cron_successor_start(state, schedule, started, id, *timing, failure, last_result)
         }
-        SuccessorPlan::ContinueAsNew { .. } => {
+        SuccessorPlan::ContinueAsNew { .. } | SuccessorPlan::RefusedContinueAsNew(_) => {
             return Err(anyhow!(
                 "successor close has a mismatched continue-as-new plan"
             ));

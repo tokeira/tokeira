@@ -12,10 +12,11 @@ use prost_types::{Duration as ProtoDuration, Timestamp};
 use time::{Duration, OffsetDateTime};
 use tokeira_proto::{
     conversions::common::{
-        headers_from_domain, headers_to_domain, memo_from_domain, memo_to_domain,
-        payload_from_domain, payload_to_domain, payloads_from_domain, payloads_to_domain,
-        search_attributes_from_domain, search_attributes_to_domain, task_queue_from_domain,
-        to_proto_duration, to_proto_timestamp,
+        headers_from_domain, headers_to_domain, is_temporal_nil_payload, memo_from_domain,
+        memo_to_domain, payload_from_domain, payload_to_domain, payloads_from_domain,
+        payloads_to_domain, search_attributes_from_domain, search_attributes_to_domain,
+        search_attributes_without_nil_from_domain, task_queue_from_domain, to_proto_duration,
+        to_proto_timestamp,
     },
     enums,
     public::temporal::api::{
@@ -136,19 +137,16 @@ fn proto_duration_fault(value: &ProtoDuration) -> Option<String> {
     Some(format!("proto: duration ({fields}) {fault}"))
 }
 
-/// Every interval and phase of a schedule spec must be a valid protobuf
-/// duration, checked before the spec is compiled; v1.32.0 enforces this by
-/// default (`validateScheduleIntervalDurations`, `canonicalizeScheduleSpec`,
-/// `service/frontend/workflow_handler.go:6907-6934`;
-/// `frontend.enforceScheduleDurationValidation`,
-/// `common/dynamicconfig/constants.go:988-994 @ v1.32.0`).
-fn validate_schedule_spec_durations(
-    spec: Option<&proto_schedule::ScheduleSpec>,
-) -> Result<(), Status> {
-    for interval in spec
-        .map(|spec| spec.interval.as_slice())
-        .unwrap_or_default()
-    {
+/// Compile only the spec here. Translating the whole request on create
+/// would let schedule attributes or the initial patch mask a bad action
+/// (service/frontend/workflow_handler.go:3851-3871,3649-3669 @ v1.32.0).
+fn validate_schedule_spec(spec: Option<&proto_schedule::ScheduleSpec>) -> Result<(), Status> {
+    let Some(spec) = spec else {
+        return Ok(());
+    };
+    // A malformed protobuf duration takes precedence over compiler errors
+    // (service/frontend/workflow_handler.go:6924-6943 @ v1.32.0).
+    for interval in &spec.interval {
         for (field, value) in [("interval", &interval.interval), ("phase", &interval.phase)] {
             if let Some(fault) = value.as_ref().and_then(proto_duration_fault) {
                 return Err(Status::invalid_argument(format!(
@@ -157,7 +155,11 @@ fn validate_schedule_spec_durations(
             }
         }
     }
-    Ok(())
+    schedule_spec_to_domain(spec.clone())
+        .map(|_| ())
+        .map_err(|err| {
+            Status::invalid_argument(format!("Invalid schedule spec: {}", err.message()))
+        })
 }
 
 /// The checks v1.32.0 makes on a schedule's start-workflow action, in its
@@ -165,12 +167,9 @@ fn validate_schedule_spec_durations(
 /// task queue, the three timeouts, no cron schedule, and no ID reuse policy
 /// but `ALLOW_DUPLICATE` (`validateStartWorkflowArgsForSchedule`,
 /// `service/frontend/workflow_handler.go:3928-3984 @ v1.32.0`). Create and
-/// update make these checks. An absent action passes them. Validate
-/// decoded search text last, before the schedule can be stored. The
-/// action's own text is checked by [`check_schedule_text`] once every check
-/// v1.32.0 makes has passed.
+/// update make these checks. An absent action passes them. The handler
+/// checks the action's search attributes last against the namespace.
 fn validate_start_workflow_args_for_schedule(
-    namespace: &str,
     start: Option<&workflow::NewWorkflowExecutionInfo>,
 ) -> Result<(), Status> {
     let Some(start) = start else {
@@ -215,11 +214,6 @@ fn validate_start_workflow_args_for_schedule(
             "Scheduled workflow must not contain WorkflowIDReusePolicy",
         ));
     }
-    crate::search_attribute_admission::check_text_fields(
-        namespace,
-        start.search_attributes.as_ref(),
-    )
-    .map_err(Status::invalid_argument)?;
     Ok(())
 }
 
@@ -252,10 +246,86 @@ fn start_workflow_action(
     }
 }
 
+/// The action has its own attributes, independent of the scheduler workflow's.
+pub(crate) fn start_workflow_action_mut(
+    schedule: Option<&mut proto_schedule::Schedule>,
+) -> Option<&mut workflow::NewWorkflowExecutionInfo> {
+    let schedule_action::Action::StartWorkflow(start) =
+        schedule?.action.as_mut()?.action.as_mut()?;
+    Some(start)
+}
+
+/// The action uses the namespace's types even if the payload has no
+/// metadata. Take the map out before generic schedule conversion can
+/// infer a different type (service/frontend/workflow_handler.go:3971-3978
+/// and chasm/lib/workflow/validator.go:141-146 @ v1.32.0).
+pub(crate) fn take_action_attributes(
+    schedule: Option<&mut proto_schedule::Schedule>,
+) -> Option<super::SearchAttributeAdmission> {
+    let start = start_workflow_action_mut(schedule)?;
+    let sent = start.search_attributes.take()?;
+    // Describe returns the authored action before start filtering. Only clears
+    // need a separate copy, since admission has no typed value for them
+    // (service/frontend/workflow_handler.go:4564-4586 @ v1.32.0).
+    let clears = sent
+        .indexed_fields
+        .iter()
+        .filter(|(_, value)| is_temporal_nil_payload(value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    if !clears.is_empty() {
+        start.search_attributes = Some(common::SearchAttributes {
+            indexed_fields: clears,
+        });
+    }
+    Some(super::SearchAttributeAdmission {
+        sent,
+        later_refusal: None,
+    })
+}
+
+/// Workflow-backed creation overwrites any supplied division before mapping.
+/// Its JSON payload counts toward both the key and byte limits, even when
+/// the client supplied no attributes (service/frontend/workflow_handler.go:3641-3655,
+/// service/worker/scheduler/fx.go:27 and common/payload/payload.go:20-23,66-81 @ v1.32.0).
+pub(crate) fn create_attributes(
+    attributes: Option<common::SearchAttributes>,
+) -> super::SearchAttributeAdmission {
+    let mut sent = attributes.unwrap_or_default();
+    sent.indexed_fields.insert(
+        "TemporalNamespaceDivision".into(),
+        common::Payload {
+            metadata: [("encoding".into(), b"json/plain".to_vec())].into(),
+            data: br#""TemporalScheduler""#.to_vec(),
+            ..Default::default()
+        },
+    );
+    super::SearchAttributeAdmission {
+        sent,
+        later_refusal: None,
+    }
+}
+
+/// The scheduler workflow's private fields do not appear in Describe or List.
+/// Keep only the public view in the schedule store, which has no backing
+/// workflow (service/frontend/workflow_handler.go:4556-4568,6962-6980 @ v1.32.0).
+pub(crate) fn public_attributes(mut attributes: SearchAttributes) -> SearchAttributes {
+    for key in [
+        "TemporalNamespaceDivision",
+        "TemporalSchedulePaused",
+        "TemporalScheduleInfoJSON",
+        "BinaryChecksums",
+        "BuildIds",
+    ] {
+        attributes.0.remove(key);
+    }
+    attributes
+}
+
 /// CreateSchedule's checks, made after the namespace resolves and before the
 /// request is translated, in v1.32.0's order: the scheduler workflow ID the
 /// schedule ID makes, a request ID that is set and within the ID limit, the
-/// spec's durations, then the start action
+/// spec's durations and compilation, then the start action
 /// (`service/frontend/workflow_handler.go:3812-3863 @ v1.32.0`).
 ///
 /// For example a 978-byte schedule ID is refused with
@@ -273,46 +343,34 @@ pub fn validate_create_schedule_request(
     }
     validate_schedule_request_id_length(&request.request_id)?;
     let schedule = request.schedule.as_ref();
-    let start = start_workflow_action(schedule);
-    validate_schedule_spec_durations(schedule.and_then(|schedule| schedule.spec.as_ref()))?;
-    validate_start_workflow_args_for_schedule(&request.namespace, start)?;
-    // The request's aliases follow the action's
-    // (service/frontend/workflow_handler.go:3550-3552,3649-3655 @ v1.32.0).
-    crate::search_attribute_admission::check_text_fields(
-        &request.namespace,
-        request.search_attributes.as_ref(),
-    )
-    .map_err(Status::invalid_argument)?;
-    check_schedule_text(&request.schedule_id, &request.request_id, start)
+    validate_schedule_spec(schedule.and_then(|schedule| schedule.spec.as_ref()))?;
+    validate_start_workflow_args_for_schedule(start_workflow_action(schedule))
 }
 
-/// UpdateSchedule's checks, in v1.32.0's order: the request ID's length, the
-/// start action, the spec's durations, the size of the memo and the action's
-/// input together against the blob size limit, and last the refusal of any
-/// memo, which a workflow-backed schedule cannot take
-/// (`service/frontend/workflow_handler.go:4629-4697, 6880-6905 @ v1.32.0`).
-/// An update with no start action fails the size check:
-/// `"Only StartWorkflow action is supported for schedules"`.
-///
-/// For example an update whose memo alone is over the limit is refused with
-/// `INVALID_ARGUMENT` `"Blob data size exceeds limit."`, not with the memo
-/// refusal.
-pub fn validate_update_schedule_request(
+/// Attribute validation follows the action's other checks and precedes
+/// even the spec durations on update (service/frontend/workflow_handler.go:4643-4662 @ v1.32.0).
+pub(crate) fn validate_update_action(
     request: &workflowservice::UpdateScheduleRequest,
 ) -> Result<(), Status> {
     validate_schedule_request_id_length(&request.request_id)?;
+    validate_start_workflow_args_for_schedule(start_workflow_action(request.schedule.as_ref()))
+}
+
+/// Update compiles the spec after action admission and before the payload
+/// size and memo checks (service/frontend/workflow_handler.go:4649-4694 @ v1.32.0).
+pub(crate) fn validate_update_after_action(
+    request: &workflowservice::UpdateScheduleRequest,
+) -> Result<(), Status> {
     let schedule = request.schedule.as_ref();
-    let start = start_workflow_action(schedule);
-    validate_start_workflow_args_for_schedule(&request.namespace, start)?;
-    validate_schedule_spec_durations(schedule.and_then(|schedule| schedule.spec.as_ref()))?;
-    // Schedule aliases precede the size and memo checks, even for
-    // workflow-backed schedules (service/frontend/workflow_handler.go:4664-4694 @ v1.32.0).
-    crate::search_attribute_admission::check_text_fields(
-        &request.namespace,
-        request.search_attributes.as_ref(),
-    )
-    .map_err(Status::invalid_argument)?;
-    let Some(start) = start else {
+    validate_schedule_spec(schedule.and_then(|schedule| schedule.spec.as_ref()))
+}
+
+/// An invalid schedule attribute takes precedence even over a missing
+/// action at the size check (service/frontend/workflow_handler.go:4664-4696 @ v1.32.0).
+pub(crate) fn validate_update_payload(
+    request: &workflowservice::UpdateScheduleRequest,
+) -> Result<(), Status> {
+    let Some(start) = start_workflow_action(request.schedule.as_ref()) else {
         return Err(Status::invalid_argument(
             "Only StartWorkflow action is supported for schedules",
         ));
@@ -394,6 +452,19 @@ pub fn create_schedule_request_to_edge(
     ),
     Status,
 > {
+    // The handler has admitted the action against the namespace. Its
+    // errors precede the schedule's own aliases, which in turn precede
+    // Tokeira's storage checks (service/frontend/workflow_handler.go:3854-3871,3649-3655 @ v1.32.0).
+    crate::search_attribute_admission::check_text_fields(
+        &request.namespace,
+        request.search_attributes.as_ref(),
+    )
+    .map_err(Status::invalid_argument)?;
+    check_schedule_text(
+        &request.schedule_id,
+        &request.request_id,
+        start_workflow_action(request.schedule.as_ref()),
+    )?;
     if request.schedule_id.is_empty() {
         return Err(Status::invalid_argument("schedule_id must not be empty"));
     }
@@ -495,16 +566,40 @@ pub fn patch_schedule_request_to_edge(
     Ok((namespace_id, domain::ScheduleId(request.schedule_id), patch))
 }
 
+// Admission removes the scheduler's private attributes. Check presence after
+// encoding too, since Describe can drop nil values. Clients distinguish an
+// absent message from an empty map (service/frontend/workflow_handler.go:4556-4560,
+// 5235-5237,6962-6981 @ v1.32.0).
+fn schedule_attributes(attributes: common::SearchAttributes) -> Option<common::SearchAttributes> {
+    (!attributes.indexed_fields.is_empty()).then_some(attributes)
+}
+
+fn schedule_memo(memo: &Memo) -> common::Memo {
+    let mut memo = memo_from_domain(memo);
+    // Temporal overwrites a client-supplied ScheduleInfo at creation and
+    // strips it on read. Tokeira stores no scheduler value under that key.
+    // service/worker/scheduler/workflow.go:88 and
+    // service/frontend/workflow_handler.go:3682,6984-7016 @ v1.32.0.
+    memo.fields.remove("ScheduleInfo");
+    memo
+}
+
+/// Workflow-backed describe uses both cleaners' return values, so each
+/// message is absent when it has no public fields. The start action retains
+/// its own values (service/frontend/workflow_handler.go:4417-4426,4556-4569 @ v1.32.0).
 pub fn describe_schedule_response_to_proto(
     entry: &domain::ScheduleEntry,
 ) -> workflowservice::DescribeScheduleResponse {
     let mut info = schedule_info_to_proto(&entry.info);
     info.state_size_bytes = schedule_state_size_bytes(entry);
+    let memo = schedule_memo(&entry.memo);
     workflowservice::DescribeScheduleResponse {
         schedule: Some(schedule_to_proto(entry)),
         info: Some(info),
-        memo: Some(memo_from_domain(&entry.memo)),
-        search_attributes: Some(search_attributes_from_domain(&entry.search_attributes)),
+        memo: (!memo.fields.is_empty()).then_some(memo),
+        search_attributes: schedule_attributes(search_attributes_without_nil_from_domain(
+            &entry.search_attributes,
+        )),
         conflict_token: entry.conflict_token.clone(),
     }
 }
@@ -528,7 +623,9 @@ pub fn schedule_state_size_bytes(entry: &domain::ScheduleEntry) -> i64 {
         schedule: Some(schedule_to_proto(entry)),
         info: Some(info),
         memo: Some(memo_from_domain(&entry.memo)),
-        search_attributes: Some(search_attributes_from_domain(&entry.search_attributes)),
+        search_attributes: Some(search_attributes_without_nil_from_domain(
+            &entry.search_attributes,
+        )),
         conflict_token: entry.conflict_token.clone(),
     };
     let carried = entry.last_completion_result.as_ref().map_or(0, |result| {
@@ -541,6 +638,10 @@ pub fn schedule_state_size_bytes(entry: &domain::ScheduleEntry) -> i64 {
         .max(1)
 }
 
+/// Each entry keeps its memo even when empty and omits empty search attributes.
+/// The default CHASM list path cleans the workflow memo in place and ignores
+/// the cleaner's return value (common/dynamicconfig/constants.go:3159-3161,3174-3176
+/// and service/frontend/workflow_handler.go:3895-3902,5117,5128-5131,5219-5237 @ v1.32.0).
 pub fn list_schedules_response_to_proto(
     entries: Vec<domain::ScheduleEntry>,
     next_page_token: Option<Vec<u8>>,
@@ -550,8 +651,10 @@ pub fn list_schedules_response_to_proto(
             .iter()
             .map(|entry| proto_schedule::ScheduleListEntry {
                 schedule_id: entry.schedule_id.0.clone(),
-                memo: Some(memo_from_domain(&entry.memo)),
-                search_attributes: Some(search_attributes_from_domain(&entry.search_attributes)),
+                memo: Some(schedule_memo(&entry.memo)),
+                search_attributes: schedule_attributes(search_attributes_from_domain(
+                    &entry.search_attributes,
+                )),
                 info: Some(proto_schedule::ScheduleListInfo {
                     state_size_bytes: 0,
                     spec: Some(schedule_spec_to_proto_without_timezone_data(&entry.spec)),
@@ -796,6 +899,13 @@ pub fn schedule_action_to_domain(
             ),
             retry_policy: start.retry_policy.as_ref().map(retry_policy_to_domain),
             memo: start.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
+            search_attribute_clears: start
+                .search_attributes
+                .iter()
+                .flat_map(|attrs| &attrs.indexed_fields)
+                .filter(|(_, value)| is_temporal_nil_payload(value))
+                .map(|(name, value)| (name.clone(), payload_to_domain(value)))
+                .collect(),
             search_attributes: match start.search_attributes.as_ref() {
                 Some(attrs) => search_attributes_to_domain(attrs)
                     .map_err(|err| Status::invalid_argument(err.to_string()))?,
@@ -813,6 +923,13 @@ pub fn schedule_action_to_domain(
 
 pub fn schedule_action_to_proto(action: &domain::ScheduleAction) -> proto_schedule::ScheduleAction {
     let start = &action.start_workflow;
+    let mut attributes = search_attributes_without_nil_from_domain(&start.search_attributes);
+    attributes.indexed_fields.extend(
+        start
+            .search_attribute_clears
+            .iter()
+            .map(|(name, value)| (name.clone(), payload_from_domain(value))),
+    );
     proto_schedule::ScheduleAction {
         action: Some(schedule_action::Action::StartWorkflow(
             workflow::NewWorkflowExecutionInfo {
@@ -830,7 +947,7 @@ pub fn schedule_action_to_proto(action: &domain::ScheduleAction) -> proto_schedu
                 retry_policy: start.retry_policy.as_ref().map(retry_policy_from_domain),
                 cron_schedule: String::new(),
                 memo: Some(memo_from_domain(&start.memo)),
-                search_attributes: Some(search_attributes_from_domain(&start.search_attributes)),
+                search_attributes: Some(attributes),
                 user_metadata: start
                     .user_metadata
                     .as_ref()
@@ -1105,7 +1222,12 @@ fn compile_cron_string(cron: &str) -> Result<domain::StructuredCalendarSpec, Sta
         [second, minute, hour, dom, month, dow, year] => {
             vec![*second, *minute, *hour, *dom, *month, *dow, *year]
         }
-        _ => return Err(Status::invalid_argument("unsupported cron string")),
+        // service/worker/scheduler/calendar.go:273-295 @ v1.32.0
+        _ => {
+            return Err(Status::invalid_argument(
+                "CronString does not have 5-7 fields",
+            ));
+        }
     };
     Ok(domain::StructuredCalendarSpec {
         second: parse_calendar_field(fields[0], 0, 59, false)?,
@@ -1591,8 +1713,63 @@ mod tests {
         }
     }
 
-    #[test]
-    fn schedule_nul_is_rejected_in_both_maps_and_the_action() {
+    async fn check_action_attributes(
+        namespace: &str,
+        schedule: Option<&mut proto_schedule::Schedule>,
+    ) -> Result<(), Status> {
+        if let Some(attributes) = take_action_attributes(schedule) {
+            crate::search_attribute_admission::admit(
+                &crate::EmptyVisibilityApi,
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                namespace,
+                Some(&attributes.sent),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn schedule_text_checks(
+        create: &workflowservice::CreateScheduleRequest,
+    ) -> [Result<(), Status>; 2] {
+        let mut update = workflowservice::UpdateScheduleRequest {
+            namespace: create.namespace.clone(),
+            schedule_id: create.schedule_id.clone(),
+            schedule: create.schedule.clone(),
+            search_attributes: create.search_attributes.clone(),
+            ..update_request()
+        };
+        let mut create = create.clone();
+        let on_create = async {
+            validate_create_schedule_request(&create)?;
+            check_action_attributes(&create.namespace, create.schedule.as_mut()).await?;
+            create_schedule_request_to_edge(
+                create,
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                OffsetDateTime::UNIX_EPOCH,
+            )
+            .map(|_| ())
+        }
+        .await;
+        let on_update = async {
+            validate_update_action(&update)?;
+            check_action_attributes(&update.namespace, update.schedule.as_mut()).await?;
+            validate_update_after_action(&update)?;
+            crate::search_attribute_admission::admit(
+                &crate::EmptyVisibilityApi,
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                &update.namespace,
+                update.search_attributes.as_ref(),
+            )
+            .await?;
+            validate_update_payload(&update)
+        }
+        .await;
+        [on_create, on_update]
+    }
+
+    #[tokio::test]
+    async fn schedule_nul_is_rejected_in_both_maps_and_the_action() {
         let attrs = common::SearchAttributes {
             indexed_fields: [(
                 "Owner".into(),
@@ -1623,17 +1800,7 @@ mod tests {
                 &mut start_of(create.schedule.as_mut().unwrap().action.as_mut().unwrap())
                     .workflow_id;
             *workflow_id = "w\0".into();
-            let update = workflowservice::UpdateScheduleRequest {
-                namespace: create.namespace.clone(),
-                schedule_id: create.schedule_id.clone(),
-                schedule: create.schedule.clone(),
-                search_attributes: create.search_attributes.clone(),
-                ..update_request()
-            };
-            for result in [
-                validate_create_schedule_request(&create),
-                validate_update_schedule_request(&update),
-            ] {
+            for result in schedule_text_checks(&create).await {
                 assert_eq!(
                     result.unwrap_err().message(),
                     "Namespace orders has no mapping defined for search attribute tag\0"
@@ -1648,15 +1815,7 @@ mod tests {
             } else {
                 create.search_attributes = Some(attrs.clone());
             }
-            let update = workflowservice::UpdateScheduleRequest {
-                schedule: create.schedule.clone(),
-                search_attributes: create.search_attributes.clone(),
-                ..update_request()
-            };
-            for result in [
-                validate_create_schedule_request(&create),
-                validate_update_schedule_request(&update),
-            ] {
+            for result in schedule_text_checks(&create).await {
                 let error = result.unwrap_err();
                 assert_eq!(error.code(), tonic::Code::InvalidArgument);
                 assert!(error.message().contains("invalid value for search attribute Owner of type Keyword: value must not contain the NUL"));
@@ -1671,32 +1830,17 @@ mod tests {
             create.namespace = "orders".into();
             start_of(create.schedule.as_mut().unwrap().action.as_mut().unwrap()).workflow_id =
                 workflow_id.into();
-            let update = |create: &workflowservice::CreateScheduleRequest| {
-                workflowservice::UpdateScheduleRequest {
-                    namespace: create.namespace.clone(),
-                    schedule_id: create.schedule_id.clone(),
-                    schedule: create.schedule.clone(),
-                    search_attributes: create.search_attributes.clone(),
-                    ..update_request()
-                }
-            };
             create.search_attributes = Some(common::SearchAttributes {
                 indexed_fields: [("tag\0".into(), Default::default())].into(),
             });
-            for result in [
-                validate_create_schedule_request(&create),
-                validate_update_schedule_request(&update(&create)),
-            ] {
+            for result in schedule_text_checks(&create).await {
                 assert_eq!(
                     result.unwrap_err().message(),
                     "Namespace orders has no mapping defined for search attribute tag\0"
                 );
             }
             create.search_attributes = None;
-            for result in [
-                validate_create_schedule_request(&create),
-                validate_update_schedule_request(&update(&create)),
-            ] {
+            for result in schedule_text_checks(&create).await {
                 assert_eq!(
                     result.unwrap_err().message(),
                     format!("{field} must not contain the NUL character (U+0000).")
@@ -1751,7 +1895,7 @@ mod tests {
             }
             let outcomes = [
                 validate_create_schedule_request(&create),
-                validate_update_schedule_request(&update),
+                validate_update_action(&update),
             ];
             for outcome in outcomes {
                 if length == 979 {
@@ -1895,7 +2039,7 @@ mod tests {
         let mut request = update_request();
         request.schedule = None;
         assert_eq!(
-            refusal(validate_update_schedule_request(&request)),
+            refusal(validate_update_payload(&request)),
             (
                 tonic::Code::InvalidArgument,
                 "Only StartWorkflow action is supported for schedules".to_owned()
@@ -2099,7 +2243,10 @@ mod tests {
                 over_blob_limit: update.3,
                 memo: update.4,
             };
-            let outcome = validate_update_schedule_request(&faulty_update(faults));
+            let request = faulty_update(faults);
+            let outcome = validate_update_action(&request)
+                .and_then(|()| validate_update_after_action(&request))
+                .and_then(|()| validate_update_payload(&request));
             match first_update_refusal(faults) {
                 None => proptest::prop_assert!(outcome.is_ok()),
                 Some((code, message)) => {

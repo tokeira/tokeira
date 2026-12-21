@@ -213,6 +213,11 @@ Depends on: nothing (no dependencies on other umbrella features).
     - Remove `StartWorkflowExecutionRequest.cron_schedule` from unsupported list (now populated by schedule-triggered starts)
     - _Requirements: 15.2_
 
+  - [x] 8.4 Keep empty memos on list entries and omit them on describe.
+    DONE. RPC tests cover absent, internal and mixed fields. Both reads omit
+    empty search attributes. Clearing the last attribute removes the message.
+    - _Requirements: 3.5, 11.7_
+
 - [ ] 9. Property tests for pagination and proto translation
   - [ ]* 9.1 Write property test for pagination completeness (Property 8)
     - Generate random sets of schedules in a namespace (varying sizes)

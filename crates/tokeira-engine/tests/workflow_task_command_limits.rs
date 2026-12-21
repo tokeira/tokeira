@@ -17,12 +17,14 @@ use std::{collections::BTreeMap, time::Duration};
 use anyhow::{Context as _, Result, ensure};
 use http::{HeaderMap, HeaderValue};
 use proptest::prelude::*;
+use prost::Message;
 use tokeira_engine::{InProcessGrpcRequest, TemporalEndpoint};
 use tokeira_proto::{
     common::{Memo, Payload, Payloads, SearchAttributes, WorkflowExecution, WorkflowType},
-    enums::{CommandType, QueryResultType, WorkflowTaskFailedCause},
+    enums::{CommandType, IndexedValueType, QueryResultType, WorkflowTaskFailedCause},
     failure::Failure,
     history::{HistoryEvent, history_event::Attributes as EventAttributes},
+    operatorservice::AddSearchAttributesRequest,
     public::temporal::api::{
         command::v1::{
             Command, CompleteWorkflowExecutionCommandAttributes,
@@ -504,29 +506,42 @@ fn keyword(value: &str) -> Payload {
     }
 }
 
-/// More than 100 search attributes fail the workflow task with the count
-/// message, before the registered-key check; on the retried attempt an
-/// oversized command persists nothing.
-#[tokio::test]
-async fn a_later_attempt_persists_nothing() -> Result<()> {
-    let engine = limits_engine::start().await?;
-    let endpoint = engine.endpoint();
-    let name = "command-limits-later-attempt";
-    start(&endpoint, name).await?;
-    let task = poll(&endpoint, name).await?;
-    let unregistered: BTreeMap<String, Payload> = (0..101)
-        .map(|index| (format!("Unregistered{index:03}"), keyword("value")))
+async fn check_upsert_failure(
+    endpoint: &TemporalEndpoint,
+    name: &str,
+    registered: usize,
+    expected: &str,
+) -> Result<()> {
+    let indexed_fields: BTreeMap<_, _> = (0..101)
+        .map(|index| (format!("Custom{index:03}"), keyword("value")))
         .collect();
+    endpoint
+        .call(InProcessGrpcRequest {
+            service: "temporal.api.operatorservice.v1.OperatorService".into(),
+            rpc: "AddSearchAttributes".into(),
+            headers: HeaderMap::new(),
+            proto: AddSearchAttributesRequest {
+                namespace: NAMESPACE.into(),
+                search_attributes: indexed_fields
+                    .keys()
+                    .take(registered)
+                    .map(|key| (key.clone(), IndexedValueType::Keyword as i32))
+                    .collect(),
+            }
+            .encode_to_vec()
+            .into(),
+        })
+        .await?;
+    start(endpoint, name).await?;
+    let task = poll(endpoint, name).await?;
     let status = complete(
-        &endpoint,
+        endpoint,
         task.task_token,
         vec![command(
             CommandType::UpsertWorkflowSearchAttributes,
             Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
                 UpsertWorkflowSearchAttributesCommandAttributes {
-                    search_attributes: Some(SearchAttributes {
-                        indexed_fields: unregistered,
-                    }),
+                    search_attributes: Some(SearchAttributes { indexed_fields }),
                 },
             ),
         )],
@@ -534,13 +549,47 @@ async fn a_later_attempt_persists_nothing() -> Result<()> {
     )
     .await
     .expect_err("the completion is refused");
-    ensure!(status.code() == Code::InvalidArgument);
-    ensure!(
-        status.message()
-            == "BadSearchAttributes: number of search attributes 101 exceeds limit 100",
-        "{}",
-        status.message()
-    );
+    ensure!(status.code() == Code::InvalidArgument, "{status:?}");
+    ensure!(status.message() == expected, "{status:?}");
+    let failure = history(endpoint, name)
+        .await?
+        .into_iter()
+        .find_map(|event| match event.attributes {
+            Some(EventAttributes::WorkflowTaskFailedEventAttributes(failure)) => Some(failure),
+            _ => None,
+        })
+        .context("the first attempt records a failed workflow task")?;
+    ensure!(failure.cause == WorkflowTaskFailedCause::BadSearchAttributes as i32);
+    ensure!(failure.failure.context("a server failure")?.message == expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn upsert_checks_the_count_after_all_names_map() -> Result<()> {
+    let engine = limits_engine::start().await?;
+    check_upsert_failure(
+        &engine.endpoint(),
+        "command-limits-mapped-upsert",
+        101,
+        "BadSearchAttributes: number of search attributes 101 exceeds limit 100",
+    )
+    .await?;
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_later_attempt_persists_nothing() -> Result<()> {
+    let engine = limits_engine::start().await?;
+    let endpoint = engine.endpoint();
+    let name = "command-limits-later-attempt";
+    check_upsert_failure(
+        &endpoint,
+        name,
+        100,
+        "BadSearchAttributes: Namespace default has no mapping defined for search attribute Custom100",
+    )
+    .await?;
     let retry = poll(&endpoint, name).await?;
     ensure!(retry.attempt == 2, "attempt {}", retry.attempt);
     let before = history(&endpoint, name).await?;

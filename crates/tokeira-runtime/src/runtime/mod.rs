@@ -172,12 +172,9 @@ pub(crate) use activity::{
     evaluate_activity_eligibility,
 };
 
-/// v1.31.0 default number of consecutive workflow-task problems required
-/// before `TemporalReportedProblems` is surfaced.
-///
-/// This remains a release-pinned constant rather than a deployment knob
-/// (`common/dynamicconfig/constants.go:307-312 @ v1.31.0`).
-pub const REPORTED_PROBLEMS_THRESHOLD: u32 = 5;
+pub use tokeira_storage::reported_problems::{
+    REPORTED_PROBLEMS_THRESHOLD, WorkflowTaskReportedProblem, reported_problem_from_state,
+};
 
 /// v1.31.0 defaults worker-shutdown poll cancellation off
 /// (`common/dynamicconfig/constants.go:3207-3212 @ v1.31.0`).
@@ -232,71 +229,6 @@ fn cancel_worker_polls_on_shutdown() -> bool {
     crate::conformance::reads()
         .get_bool("frontend.enableCancelWorkerPollsOnShutdown")
         .unwrap_or(CANCEL_WORKER_POLLS_ON_SHUTDOWN)
-}
-
-/// The live reported-problems threshold consulted when deriving
-/// `TemporalReportedProblems`. In a production build this is exactly the pinned
-/// [`REPORTED_PROBLEMS_THRESHOLD`].
-#[cfg(not(feature = "conformance"))]
-#[inline]
-fn reported_problems_threshold() -> u32 {
-    REPORTED_PROBLEMS_THRESHOLD
-}
-
-/// Conformance builds read the threshold *live* from the override registry at
-/// the consult site — never cached on any state — so a mid-run change (Tier
-/// 3.22 `DynamicConfigChanges` sets it 0 then 2) takes effect on the next
-/// Describe. The key is honoured only when the control service set an override;
-/// otherwise the pinned default stands
-/// (spec `.kiro/specs/conformance-config-override/`).
-#[cfg(feature = "conformance")]
-#[inline]
-fn reported_problems_threshold() -> u32 {
-    let raw = crate::conformance::reads()
-        .get_i64("system.numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute");
-    raw.and_then(|value| u32::try_from(value).ok())
-        .unwrap_or(REPORTED_PROBLEMS_THRESHOLD)
-}
-
-/// Reported-problem observation used to derive `TemporalReportedProblems` on
-/// Describe, materialized from committed kernel state.
-#[derive(Clone, Debug, PartialEq)]
-pub struct WorkflowTaskReportedProblem {
-    /// Consecutive problems observed since the last successful WFT completion.
-    pub attempts_since_last_success: u32,
-    /// Identity of the last non-transient WFT problem (v1.31.0's
-    /// `LastWorkflowTaskFailure` oneof).
-    pub problem: tokeira_kernel::WorkflowTaskProblem,
-}
-
-/// Derive the reported problem for a run from its committed state.
-///
-/// The kernel advances `workflow_task_attempts_since_last_success` and
-/// `last_workflow_task_problem` under exactly v1.31.0's `failWorkflowTask`
-/// rules (non-sticky failures and non-sticky start-to-close timeouts count;
-/// success clears), so this is a pure read: publish once the count meets the
-/// threshold and a non-transient problem identity exists
-/// (`workflow_task_state_machine.go:1050-1054`,
-/// `mutable_state_impl.go:6478-6491 @ v1.31.0`).
-///
-/// The threshold is read *live* via `reported_problems_threshold`, so a
-/// mid-run override takes effect on the next call (Tier 3.22
-/// `DynamicConfigChanges`). A zero threshold disables publication, matching
-/// v1.31.0's dynamic-config semantics.
-pub fn reported_problem_from_state(
-    state: &tokeira_kernel::WorkflowState,
-) -> Option<WorkflowTaskReportedProblem> {
-    let threshold = reported_problems_threshold();
-    if threshold == 0 || state.workflow_task_attempts_since_last_success < threshold {
-        return None;
-    }
-    state
-        .last_workflow_task_problem
-        .clone()
-        .map(|problem| WorkflowTaskReportedProblem {
-            attempts_since_last_success: state.workflow_task_attempts_since_last_success,
-            problem,
-        })
 }
 
 /// A node's active acquisition of a partition's home bundle.
@@ -2223,6 +2155,28 @@ pub enum CompletionDeployment {
     VersionedOptions,
 }
 
+/// The same byte limit applies to names supplied by a client and workflow
+/// types inherited from a previous run (common/dynamicconfig/constants.go:494-498
+/// and service/history/api/command_attr_validator.go:402-410 @ v1.32.0).
+/// This is part of the API contract, so it stays constant across deployments.
+pub const MAX_ID_LENGTH_LIMIT: usize = 1000;
+
+/// A namespace lookup or validation fault on a continue-as-new command.
+/// The lane must still check the close against the buffered events left
+/// by earlier commands before it can refuse the workflow task.
+#[derive(Clone, Debug)]
+pub enum ContinueAsNewError {
+    /// Unaliasing failed before task queue or other attribute validation.
+    Mapping(String),
+    /// An oversized effective workflow type takes precedence over the queue.
+    WorkflowType(String),
+    /// Timeout or retry policy validation follows queue normalization and
+    /// precedes search attribute values (service/history/api/command_attr_validator.go:418-453 @ v1.32.0).
+    Timing(String),
+    /// A search attribute value needs the effective workflow type and queue.
+    Validation(String),
+}
+
 /// A completion's durable result and its optional completion-owned successor.
 /// No task is returned for duplicates or rejected commits; callers must not
 /// reload and substitute a newer pending task for this committed incarnation.
@@ -2537,7 +2491,7 @@ pub(crate) mod tests {
         collections::VecDeque,
         sync::{Arc, Mutex},
     };
-    use tokeira_storage::WriteFence;
+    use tokeira_storage::{WriteFence, reported_problems::reported_problems_threshold};
 
     use proptest::prelude::*;
     use tokio::runtime::Runtime;

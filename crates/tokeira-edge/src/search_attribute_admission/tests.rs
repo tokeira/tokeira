@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use proptest::prelude::*;
+use tokeira_proto::conversions::common::search_attributes_without_nil_from_domain;
 
 fn json(value: &str) -> proto_common::Payload {
     proto_common::Payload {
@@ -38,6 +40,51 @@ fn check_one(attr_type: SearchAttrType, value: proto_common::Payload) -> Result<
     let attributes = attributes(&[("Custom", value)]);
     let lookup = all_registered(&attributes, attr_type);
     validate("ns", &attributes, &lookup)
+}
+
+#[test]
+fn command_nul_values_reach_the_kernel_for_limit_checks() {
+    let sent = attributes(&[("Title", json(r#""a\u0000b""#))]);
+    let lookup = all_registered(&sent, SearchAttrType::Text);
+    let mut command = WorkflowCommand::UpsertSearchAttributesPatch(Default::default());
+    apply_command_types(&mut command, &sent, &lookup).unwrap();
+    let WorkflowCommand::UpsertSearchAttributesPatch(patch) = command else {
+        panic!("expected upsert patch")
+    };
+    assert_eq!(
+        patch.0["Title"],
+        FieldChange::Set(SearchAttrValue::Text("a\0b".into()))
+    );
+}
+
+#[test]
+fn command_typing_rejects_bad_values_and_preserves_clears() {
+    let mut sent = attributes(&[
+        ("Clear", nil()),
+        ("Count", json(r#""many""#)),
+        ("Title", json(r#""winter""#)),
+    ]);
+    let mut command = WorkflowCommand::UpsertSearchAttributesPatch(Default::default());
+    let lookup = SearchAttributeLookup::Registered(vec![
+        SearchAttrType::Text,
+        SearchAttrType::Int,
+        SearchAttrType::Text,
+    ]);
+    assert_eq!(
+        apply_command_types(&mut command, &sent, &lookup).unwrap_err(),
+        "invalid value for search attribute Count of type Int: many"
+    );
+    sent.indexed_fields.insert("Count".into(), json("[3]"));
+    apply_command_types(&mut command, &sent, &lookup).unwrap();
+    let WorkflowCommand::UpsertSearchAttributesPatch(patch) = command else {
+        panic!("expected upsert patch")
+    };
+    assert_eq!(patch.0["Clear"], FieldChange::Clear);
+    assert_eq!(patch.0["Count"], FieldChange::Set(SearchAttrValue::Int(3)));
+    assert_eq!(
+        patch.0["Title"],
+        FieldChange::Set(SearchAttrValue::Text("winter".into()))
+    );
 }
 
 #[test]
@@ -411,6 +458,22 @@ fn stored_one(
         .remove("Custom")
 }
 
+proptest! {
+    // Feature: temporal-v1.32-compatibility, Property 16
+    // A present empty KeywordList survives a read followed by a second write.
+    #[test]
+    fn empty_keyword_list_round_trips(whitespace in "[ \\t\\n\\r]{0,16}", nested in any::<bool>()) {
+        let empty = format!("[{whitespace}]");
+        let data = if nested { format!("[{empty}]") } else { empty };
+        let sent = attributes(&[("Custom", json(&data))]);
+        let lookup = all_registered(&sent, SearchAttrType::KeywordList);
+        let stored = to_stored(&sent, &lookup).unwrap();
+        prop_assert_eq!(stored.0.contains_key("Custom"), data != "[]");
+        let returned = search_attributes_without_nil_from_domain(&stored);
+        prop_assert_eq!(to_stored(&returned, &lookup).unwrap(), stored);
+    }
+}
+
 fn instant(text: &str) -> tokeira_types::SearchAttrValue {
     tokeira_types::SearchAttrValue::Datetime(
         time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).unwrap(),
@@ -573,7 +636,13 @@ fn a_value_is_stored_as_its_registered_type() {
         ("nil", T::Int, nil(), None),
         ("null", T::Keyword, json("null"), None),
         ("empty list", T::Keyword, json("[]"), None),
-        ("empty keyword list", T::KeywordList, json(" [ ] "), None),
+        ("keyword list clear", T::KeywordList, json("[]"), None),
+        (
+            "spaced empty list",
+            T::KeywordList,
+            json(" [ ] "),
+            Some(list(&[])),
+        ),
     ];
     for (name, attr_type, value, expected) in cases {
         assert_eq!(stored_one(attr_type, value), expected, "{name}");

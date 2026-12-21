@@ -575,6 +575,218 @@ stays true across the bump.
 6. WHEN the Claim flips, THE `docs/conformance/v1.32.0/tokeira-configuration.md` SHALL
    document each flip with its Target_Release citation.
 
+### Requirement 13: List the local cluster
+
+**User Story** As an operator, I want to discover the running cluster and its
+history shard count so that I can check a deployment with the Temporal CLI.
+For example, a listing with page size one returns the local cluster and a
+token. The next request returns an empty page.
+
+#### Acceptance Criteria
+
+1. IF the request is nil, THEN THE OperatorService SHALL return
+   `INVALID_ARGUMENT` with `Request is nil.`.
+2. WHEN `page_size` is zero or negative, THE OperatorService SHALL use 100.
+3. WHEN `next_page_token` is empty, THE OperatorService SHALL return one
+   `ClusterMetadata` with the configured cluster name as name and ID, the
+   available frontend address, an empty HTTP address, zero initial failover
+   version, the effective history shard count, connection enabled and replication disabled.
+4. WHEN the page is full, THE OperatorService SHALL return an opaque continuation
+   token whose next page has no clusters or token.
+5. WHEN the page is shorter than the requested size, THE OperatorService SHALL
+   return no token.
+6. IF the token is malformed, THEN THE OperatorService SHALL return `INTERNAL`
+   with a message beginning `error deserializing page token: Error in deserialization: `.
+
+### Requirement 14: Remove custom search attributes
+
+**User Story** As a namespace operator, I want to retire search attributes so
+that searches and execution details show only current definitions. For example,
+removing the Boolean attribute `Paid` hides its values. Adding a Boolean
+attribute named `Archived` does not expose those values. If I register
+`Report` as Text after removing its Keyword definition, a query for
+`Report = 'nightly'` finds a run with the value `"nightly report"` once
+its visibility is written again.
+
+#### Acceptance Criteria
+
+1. IF the request is nil, THEN THE OperatorService SHALL return
+   `INVALID_ARGUMENT` with `Request is nil.`.
+2. WHEN the caller supplies a nonempty namespace, THE OperatorService SHALL
+   check its length, authorize removal and resolve the namespace before
+   checking the list, returning `NOT_FOUND` with `Namespace <name> is not found.`
+   and the namespace detail for a missing namespace.
+3. IF the attribute list is empty, THEN THE OperatorService SHALL return
+   `INVALID_ARGUMENT` with `SearchAttributes are not set on request.`.
+4. IF the list is nonempty and the namespace is empty, THEN THE OperatorService
+   SHALL return `INVALID_ARGUMENT` with `Namespace is not set on request.`.
+5. IF a name has no custom mapping and is a system, predefined or allocated SQL
+   field, THEN THE OperatorService SHALL reject the entire request with
+   `INVALID_ARGUMENT` and `Unable to remove non-custom search attributes: <name>.`
+   for the first such name in request order.
+6. WHEN the request passes validation, THE OperatorService SHALL remove the
+   named custom definitions only in that namespace, ignore unknown and duplicate
+   names and return an empty response, including on retry.
+7. WHILE a definition is absent, THE visibility service SHALL reject queries on
+   that name as undefined and omit the name from returned attributes.
+8. WHILE a definition is absent, THE OperatorService SHALL omit it from
+   `ListSearchAttributes`.
+9. WHEN the same name and type are registered again, THE visibility service
+   SHALL expose retained values under that name.
+10. WHEN a different name is registered, THE visibility service SHALL keep
+    the original name's values private to that name and namespace.
+11. WHEN removing definitions, THE visibility store SHALL use registry keys
+    bounded by the request without reading or rewriting stored execution images.
+12. WHEN a name is registered again with a different type, THE visibility
+    service SHALL exclude cells of the previous type from queries and listings.
+13. WHEN writing an execution's visibility, THE visibility store SHALL decode
+    each registered value using its current type, including values from
+    schedule actions, standalone activities and existing workflow state.
+14. WHEN a workflow is described, THE WorkflowService SHALL return registered
+    custom attributes with their current type metadata and omit unmapped names,
+    independently of when visibility was written.
+
+### Requirement 15: Command validation and search attribute visibility
+
+**User Story** As a workflow operator, I want invalid values refused when
+submitted and a run's status to stay visible when I change a definition.
+For example, if I register a Double called `Score` again as Int, a run with
+`Score` equal to 3.5 still appears as closed when it finishes.
+
+1. WHEN a worker upserts search attributes, starts a child or continues as new,
+   THE WorkflowService SHALL resolve every supplied name in the destination
+   namespace, including names whose values are nil.
+2. IF a name has no mapping, THEN THE WorkflowService SHALL fail the workflow
+   task with `BAD_SEARCH_ATTRIBUTES` and return `INVALID_ARGUMENT` naming
+   the namespace and the attribute.
+3. WHEN buffered events remain at continue-as-new, THE WorkflowService SHALL
+   fail the task with `UNHANDLED_COMMAND` ahead of any search attribute error.
+4. IF a value fails to decode as the registered type after name, key count and
+   reserved-name checks, THEN THE WorkflowService SHALL fail the workflow task
+   with `BAD_SEARCH_ATTRIBUTES` and return `INVALID_ARGUMENT` with the value,
+   type and command context before applying payload size limits.
+5. WHEN creating or updating a scheduled start or starting a standalone
+   activity, THE WorkflowService SHALL reject an incompatible search attribute
+   with `INVALID_ARGUMENT` before storing the request.
+6. WHEN visibility reads a stored Double as Int, THE visibility store SHALL
+   accept precisely whole numbers in the signed 64-bit range.
+7. IF a stored attribute cannot decode under its current definition, THEN THE
+   visibility store SHALL omit that attribute from List and the index while
+   publishing the execution status, close time and all decodable values.
+8. WHILE an attribute has no definition, THE visibility store SHALL retain
+   its typed value privately, including before the first registration.
+9. WHEN a workflow supplies exactly `[]` for a KeywordList, THE WorkflowService
+   SHALL clear the key so List omits it.
+10. WHEN a KeywordList decodes to an empty list without clearing the key,
+    THE visibility store SHALL return `[]` in List and treat the key as
+    present with no matching elements. For example, `[[]]` matches
+    `Tags IS NOT NULL` and fails `Tags = ''`.
+11. WHEN a schedule is created or updated, THE WorkflowService SHALL check
+    its own search attributes against the namespace registry after the action
+    and spec pass and before the update payload and memo checks. For example,
+    an unknown name and a memo update return the name error.
+12. WHEN checking a schedule's attributes, THE WorkflowService SHALL enforce
+    the key count, registered types, value sizes and encoded size, including
+    the scheduler division on create. A refusal returns `INVALID_ARGUMENT`
+    and leaves the schedule unchanged.
+13. WHEN a worker starts a child or continues as new, THE WorkflowService
+    SHALL check name mappings before timeouts and the retry policy and check
+    the search attribute values afterwards. On continue-as-new, check
+    remaining buffered events before mapping and the effective task queue
+    after mapping and before timeouts.
+    IF the defaulted retry policy is invalid, THEN THE WorkflowService
+    SHALL fail the workflow task. For example, a negative attempt limit
+    fails both commands.
+14. IF an upsert omits its command attributes, omits `SearchAttributes` or
+    supplies no indexed fields, THEN THE WorkflowService SHALL fail the task
+    with `BAD_SEARCH_ATTRIBUTES` naming the missing field before applying
+    any size limit.
+15. WHEN a worker starts a child, THE WorkflowService SHALL require the
+    workflow ID and type, then check the namespace, ID and type byte lengths
+    in that order before timeouts, retry policy and cron. THE WorkflowService
+    SHALL check priority after search attribute values. A name, timeout,
+    retry, cron or priority failure returns `INVALID_ARGUMENT` and records
+    `BAD_START_CHILD_EXECUTION_ATTRIBUTES`.
+16. WHEN a worker continues as new, THE WorkflowService SHALL check the
+    requested workflow type, or the current type if omitted or empty, after
+    mapping search attributes and before checking the task queue. IF the
+    name exceeds 1,000 UTF-8 bytes, THEN THE WorkflowService SHALL fail
+    the task with `BAD_CONTINUE_AS_NEW_ATTRIBUTES` and return
+    `INVALID_ARGUMENT` naming the type, byte length and limit. For example,
+    500 copies of `é` fit and adding `x` gives a length of 1,001.
+17. IF a worker schedules an activity with an invalid priority, THEN THE
+    WorkflowService SHALL fail the task with `BAD_SCHEDULE_ACTIVITY_ATTRIBUTES`
+    and return `INVALID_ARGUMENT` with the same reason. THE WorkflowService
+    SHALL give earlier commands, queue, required names, retry policy and name
+    lengths precedence over priority, and priority precedence over timeouts.
+    For example, a negative priority key and a negative start-to-close timeout
+    give the priority error.
+18. WHEN a KeywordList contains no elements, THE WorkflowService SHALL
+    distinguish a set from a clear by the original bytes. For example,
+    `Tags = [[]]` and `Tags = [ ]` keep `Tags` in workflow descriptions and
+    start events. Only `Tags = []` among these three clears it.
+19. WHEN a worker upserts a KeywordList, THE history event SHALL retain the
+    operation for each key. Sending a returned set again SHALL keep the key.
+    For example, upserting `[ ]` sets the key and upserting `[]` removes it
+    from the run while leaving a clear in the event.
+20. WHEN a worker starts a child or continues as new, THE WorkflowService
+    SHALL preserve the same keys in the initiating or closing event and the
+    new run's start and description. For example, continuing with `Tags = [[]]`
+    keeps `Tags` even if the previous run had no tags.
+21. WHEN describing a schedule, THE WorkflowService SHALL distinguish the
+    schedule's own attributes from the authored start action. For example,
+    `Tags = [ ]` keeps the key in both maps. An explicit `Tags = []` appears
+    in the action and leaves the key out of the schedule's own attributes.
+22. IF a scheduled activity names a malformed task queue, THEN
+    THE WorkflowService SHALL report the queue format error before checking
+    the reservation. For example, a 1,001-byte name starting with
+    `temporal-sys-per-ns-` gives `taskQueue length exceeds limit`.
+23. WHEN a worker starts a child, signals an external workflow or requests
+    its cancellation, THE WorkflowService SHALL resolve a named destination
+    after authorization and use the source namespace for an empty destination.
+    An equal namespace ID passes the namespace check.
+24. IF the destination ID differs and `system.enableCrossNamespaceCommands`
+    is false, THEN THE WorkflowService SHALL fail the task at that command
+    and return `INVALID_ARGUMENT` without recording any initiations. For
+    example, a child from `orders` to `shipping` gives
+    `BadStartChildExecutionAttributes: cross namespace commands are not allowed`.
+    Child name mapping and signal execution presence precede this check.
+    Target workflow and run IDs follow it.
+25. WHEN a worker schedules an activity, THE WorkflowService SHALL check the
+    queue, required ID and type, retry policy, ID and type byte lengths,
+    priority and timeouts in order. For example, a missing ID and a negative
+    timeout give `BadScheduleActivityAttributes: activityId is not set`.
+26. WHEN an activity ID starts with a valid internal fairness key and weight,
+    THE WorkflowService SHALL replace the two fairness fields before validating
+    priority and retain the priority key and full ID. For example,
+    `x-temporal-internal-fairness-key[orders:1.5]send` supplies key `orders`
+    and weight 1.5. An absent or malformed prefix leaves priority unchanged.
+27. WHEN an external signal or cancellation passes the namespace check,
+    THE WorkflowService SHALL require a workflow ID, check the namespace
+    and workflow ID byte lengths in order, then validate the run ID.
+    For example, an empty workflow ID and a run ID of `bad` give
+    `WorkflowId is not set` and include `RunId=bad` in the error.
+28. WHEN five consecutive workflow task problems count toward reporting,
+    THE WorkflowService SHALL expose the same `TemporalReportedProblems`
+    KeywordList on Describe and in the corresponding visibility image.
+    For example, a worker failure followed by four transient failures matches
+    `TemporalReportedProblems = 'category=WorkflowTaskFailed'`.
+29. WHEN a workflow task succeeds, THE WorkflowService SHALL clear the
+    reported problem. For example, List and Count then match the run for
+    `TemporalReportedProblems IS NULL`. Closing a run without a successful
+    task preserves its report. Each successor uses its own task state.
+30. WHEN a query names `TemporalReportedProblems`, THE WorkflowService SHALL
+    support membership with `=` and `IN`, presence with `IS NOT NULL` and
+    absence with `IS NULL`, and reject grouping by this attribute.
+31. WHEN a callback URL fails to parse, THE WorkflowService SHALL return
+    `INVALID_ARGUMENT` with the complete Go parse error. For example,
+    `http://host:bad` gives
+    `invalid callback url: parse "http://host:bad": invalid port ":bad" after host`.
+32. WHEN a callback URL parses, THE WorkflowService SHALL check the scheme,
+    host and address policy in that order and render the parsed URL in
+    refusals that include it. For example, `https://host/a b` reaches the
+    address rules and displays as `https://host/a%20b`.
+
 ## Iteration and Feedback Notes
 
 - Decisions taken by the integration seat on 2026-09-14: target the GA tag, not

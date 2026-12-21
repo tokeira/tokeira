@@ -1156,9 +1156,8 @@ fn dsql_projection_accumulator_mixed_writers_and_pruning() {
 }
 
 impl Fixture {
-    /// Leave the visibility row that applying an image at `seq` leaves, with
-    /// `versions` as its applied `TemporalUsedWorkerDeploymentVersions` value, as the
-    /// projector's apply writes it: the whole encoded list on each element's row.
+    // The load reads the applied value once per image and never joins index cells.
+    // Only None omits the value. Some(&[]) stores a present empty list.
     async fn applied_row(
         &self,
         state: &WorkflowState,
@@ -1214,11 +1213,6 @@ impl Fixture {
             versions.iter().map(|&version| version.to_owned()).collect(),
         ))
         .unwrap();
-        // The visibility store keeps the applied value once, at the row's version, and
-        // none for an empty list, which writes no cells for a workflow.
-        if versions.is_empty() {
-            return;
-        }
         sqlx::query(
             "INSERT INTO execution_visibility_attr_value (namespace_id, run_key, \
              authority_epoch, source_transition_seq, attr_id, attr_type, value_data) \
@@ -1313,6 +1307,14 @@ async fn dsql_projection_accumulator_seeds_from_the_newer_of_image_and_applied_v
         .applied_row(&state, state.run_id, 4, Some(&["a"]))
         .await;
     assert_eq!(fixture.seed(&state).await.unwrap(), ["x"]);
+    states.push(state);
+
+    // An explicitly empty value supersedes an older image with versions.
+    let state = fixture.unseeded(Some((3, &["a"]))).await;
+    fixture
+        .applied_row(&state, state.run_id, 5, Some(&[]))
+        .await;
+    assert_eq!(fixture.seed(&state).await.unwrap(), Vec::<String>::new());
     states.push(state);
 
     // A row without the value seeds an empty list.

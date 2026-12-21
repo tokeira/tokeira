@@ -13,7 +13,7 @@ pub use search::{list_schedule_matching_times, schedule_backfill_times};
 use tokeira_kernel::deadline_after;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     hash::{Hash, Hasher},
     sync::Arc,
     time::Duration as StdDuration,
@@ -131,6 +131,11 @@ pub struct StartWorkflowAction {
     pub retry_policy: Option<tokeira_types::RetryPolicy>,
     pub memo: Memo,
     pub search_attributes: SearchAttributes,
+    /// Describe returns the authored action, including clears such as `[]`.
+    /// Keep them only in the in-memory action. A firing uses the filtered
+    /// map above (service/frontend/workflow_handler.go:3666-3677,4564-4568
+    /// and service/history/historybuilder/event_factory.go:74 @ v1.32.0).
+    pub search_attribute_clears: BTreeMap<String, Payload>,
     /// UI-facing metadata authored onto each scheduled workflow start.
     pub user_metadata: Option<tokeira_kernel::UserMetadata>,
 }
@@ -1743,6 +1748,11 @@ where
     );
     let run_id = RunId(runtime.identities().next_uuid());
     let run_key = RunKey::derive(namespace_id, &workflow_id, run_id);
+    let (workflow_execution_timeout, workflow_run_timeout) =
+        crate::timeout::resolve_workflow_start_timeouts(
+            entry.action.start_workflow.workflow_execution_timeout,
+            entry.action.start_workflow.workflow_run_timeout,
+        );
     let request = StartRequest {
         advice_policy: crate::runtime::continue_as_new_advice_policy(),
         run_key,
@@ -1759,8 +1769,8 @@ where
             schedule_id,
             nominal_time,
         ),
-        workflow_execution_timeout: entry.action.start_workflow.workflow_execution_timeout,
-        workflow_run_timeout: entry.action.start_workflow.workflow_run_timeout,
+        workflow_execution_timeout,
+        workflow_run_timeout,
         workflow_task_timeout: entry
             .action
             .start_workflow
@@ -2035,6 +2045,7 @@ mod tests {
                     retry_policy: None,
                     memo: Memo::default(),
                     search_attributes: SearchAttributes::default(),
+                    search_attribute_clears: Default::default(),
                     user_metadata: None,
                 },
             },

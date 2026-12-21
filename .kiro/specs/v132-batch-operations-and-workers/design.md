@@ -50,7 +50,7 @@ Tokeira's load signals. These choices affect the following answers and timings.
 | Batch type | Persisted as a snake-case string and mapped back on read, with dual spellings for older servers (`workflow_handler.go:5972-6006, 7035-7068`) | The runtime's own `BatchOperationType` enum, mapped at the edge | The store is never persisted, so no older spelling can exist. |
 | Listing batches | A visibility query on `TemporalNamespaceDivision = 'TemporalBatcher'` | Iteration over the store, newest first | The page-size rule is the frontend's, applied before either source is read. |
 | Item retries | In-place loop with the batch rate limiter waited on each attempt (`service/worker/batcher/activities.go:886-930 @ v1.32.0`) | In-place loop inside `run_batch_operation_inner`, with the existing per-second pacing slept on each attempt | The call may be retried within an item attempt. The deadline and delay rules above apply. |
-| Worker registry | In-memory buckets on the matching node that owns the namespace (`service/matching/workers/registry_impl.go`) | The process-local `HeartbeatStore` (`crates/tokeira-runtime/src/heartbeat.rs`) | Both are volatile and TTL-evicted; the read rules are the same. |
+| Worker registry | One matching partition per namespace (`client/matching/client_gen.go:139,256,450,470 @ v1.32.0`) | The existing queue owner for the namespace's registry partition | Every node reads the selected node's volatile store. |
 | Task-queue statistics | One task tracker per physical partition queue, merged across partitions (`physical_task_queue_manager.go:677-703`; `common/taskqueue/stats.go`) | One tracker per broker queue key; Tokeira has no partitions | Summing per-partition counts over one window gives the queue total, which is what one tracker counts. |
 | Partition names | `tqid.PartitionFromProto` parses `/_sys/<base>/<n>` into a partition | Parsed only to apply the root-partition refusal | Tokeira has one queue per name; only the refusal is observable. |
 
@@ -203,15 +203,97 @@ refusal.
 
 ### Worker registry (Requirements 6–9)
 
-**Classification at ingest.** `tokeira_types::WorkerHeartbeat`
-(`crates/tokeira-types/src/worker_heartbeat.rs:20-45`) gains
-`pub system_worker: bool`. The edge sets it in `worker_heartbeat_from_proto` from the
-admitted request context: when the context carries a propagated principal, `system_worker
-= principal.type == "temporal"`; otherwise `task_queue.starts_with("temporal-sys-")`.
-Both heartbeat paths (`record_worker_heartbeat`,
-`crates/tokeira-edge/src/grpc/workflow_service.rs:2458-2500`, and the Nexus-poll
-piggyback) use the same function. The store's upsert already replaces the whole
-observation, so re-classification on each heartbeat is free.
+**One registry per namespace.** A worker can heartbeat on one node and
+appear in a query on another. Matching uses the namespace ID and the fixed
+name `not-applicable` for all four calls, then looks up the partition's
+address (`client/matching/client_gen.go:133-150,250-267,444-481` and
+`client/matching/client.go:465-482 @ v1.32.0`). The matching handler uses
+the registry on that node (`service/matching/handler.go:601-625,664-675,711-725 @ v1.32.0`).
+
+Tokeira uses the same name with the resolved namespace ID and the existing
+workflow queue partition function. The controller snapshot supplies its
+bundle owner and endpoint. A remote call uses the existing peer channels
+and carries the caller's credentials for admission on the owner. A missing
+route or a peer pointing elsewhere returns `UNAVAILABLE`, since a local
+fallback could accept a heartbeat that other nodes cannot see. A single
+node uses its own store.
+
+**Admission on the owner.** The entry node authorizes the public method
+and checks each scoped observation before forwarding. Temporal calls
+matching internally to record the heartbeat
+(`common/authorization/interceptor.go:160-172` and
+`service/frontend/workflow_handler.go:3032-3049,6305-6326 @ v1.32.0`).
+Tokeira's owner authenticates the caller, resolves the namespace, checks
+the worker targets and confirms local ownership. The marker can suppress
+polling or shutdown effects. It grants no heartbeat permission. Only a
+failed insertion counts as a store error.
+
+**Nexus during rolling upgrades.** A remote observation always travels as
+`RecordWorkerHeartbeat`. An owner that ignores the marker can accept a
+heartbeat safely. If it received a poll instead, it could match a task
+to the background sender and the worker would never receive that task.
+The remote owner therefore authorizes `RecordWorkerHeartbeat` until the
+release floor in `.kiro/specs/online-upgrades/` guarantees that every
+node recognizes an observation under `PollNexusTaskQueue`. At that point
+the owner authorizes the outer poll action.
+
+Until then, whether Tokeira records a Nexus observation can depend on
+which node owns the registry. For example, suppose a custom authorizer
+allows `PollNexusTaskQueue` but denies `RecordWorkerHeartbeat`. Tokeira
+records the observation when the entry node owns the registry and drops
+it when the owner is remote. The poll continues in both cases.
+
+**Shutdown during rolling upgrades.** A remote shutdown heartbeat keeps
+the `ShutdownWorker` method. The entry node checks the live poll session
+for a scoped worker. An owner that recognizes the marker only records
+the heartbeat. An older owner denies a scoped shutdown without a matching
+local session. When admitted, it records the heartbeat, unloads the
+named sticky queue for that identity and cancels that worker's polls on
+the named queue. These are the requested shutdown effects, and none can
+claim a task for the sender.
+
+**Shutdown and polling.** Shutdown cancels polls and unloads the sticky
+queue concurrently with recording the final heartbeat. The response waits
+for all three. A Nexus poll sends its observation after identity and scope
+checks and proceeds directly to version validation. For example, a silent
+owner cannot delay registration of a scoped Nexus worker. Both paths log
+observation failures and continue
+(`service/frontend/workflow_handler.go:3017-3064,6306-6340 @ v1.32.0`).
+
+**Peer deadline.** Matching applies a timeout to each call and the frontend
+propagates errors on direct heartbeats and reads
+(`client/matching/client.go:30-31,457-459` and
+`service/frontend/workflow_handler.go:7378-7386,7400-7413,7425-7435,7528-7540 @ v1.32.0`).
+Matching's regular client default is one minute. Tokeira uses its existing
+five-second outbound delivery budget to bound the time shutdown can wait
+on an unreachable registry. The earlier caller deadline wins. The edge
+captures this deadline before spawning a Nexus send, so scheduling,
+routing, connection and response decoding share a single budget.
+
+**Background capacity.** The single-node router inserts locally. In a
+cluster each registry allows at most 64 concurrent background Nexus sends
+across all namespaces. Each uses one unary peer call, so the edge uses
+the existing `MAX_OFFER_HANDLERS` limit with separate permits. A poll can
+finish before its send, so the long-poll limit alone cannot bound this
+work. At capacity the edge logs and drops the observation before spawning
+a task. It never queues a sender or rejects the poll. The next heartbeat
+can refresh the worker.
+
+**Ownership changes.** Each node retains only its own observations. A node
+new to a namespace lists no workers, counts zero and returns
+`NamespaceNotFound` on describe until it receives a batch. The registry
+remembers the namespace even after its last worker leaves, so a missing
+worker then returns `NotFound`. Shutdown removes the key immediately.
+The one-minute maintenance pass evicts entries strictly older than five
+minutes, with capacity eviction also possible above one million entries
+(`service/matching/workers/registry_impl.go:98-115,153-183,193-205,341-345,354-384`
+and `common/dynamicconfig/constants.go:1674-1697 @ v1.32.0`).
+
+**Classification at ingest.** For each observation on all three paths,
+`worker_heartbeat_from_proto` uses the admitted principal's type when
+present. Otherwise the `temporal-sys-` queue prefix identifies a system
+worker. Every heartbeat replaces that classification
+(`service/matching/workers/registry_impl.go:118-132,527-532 @ v1.32.0`).
 
 **Read rules.** One pure helper in `crates/tokeira-edge/src/worker_inventory.rs`,
 `select_workers(heartbeats, query, include_system) -> Result<Vec<_>, Status>`, drops

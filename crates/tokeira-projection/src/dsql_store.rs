@@ -5,7 +5,11 @@
 //! DSQL connection foundation and codecs; projection owns how semantic projection
 //! ops become visibility rows.
 
-use std::{collections::BTreeSet, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+    time::Instant,
+};
 use tokeira_storage::dsql::in_operation;
 
 use anyhow::{Result, anyhow, bail};
@@ -34,7 +38,7 @@ use crate::{
         AttrDescriptor, AttrId, CompareOp, CompiledFilter, CountResult, ExecutionRow, FieldRef,
         FilterExpr, FilterValue, GroupByField, ListResult, NAMESPACE_DIVISION, PageBounds,
         PageToken, RollupCounter, RollupDelta, RollupDimension, SearchAttrType, SortOrder,
-        SystemField, normalize_search_attr_value, search_attr_type_of, text_search_tokens,
+        SystemField, projected_value, search_attr_type_of, text_search_tokens,
         visibility_version_is_newer, workflow_status_from_keyword,
     },
 };
@@ -132,6 +136,28 @@ impl DsqlVisibilityStore {
         }
     }
 
+    async fn image_definitions(
+        &self,
+        namespace_id: NamespaceId,
+        attributes: &SearchAttributes,
+    ) -> Result<HashMap<String, AttrDescriptor>> {
+        if attributes.0.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let names: Vec<_> = attributes.0.keys().map(String::as_str).collect();
+        let mut permit = self.director.acquire(DbClass::Projection).await?;
+        let rows = sqlx::query(
+            "SELECT attr_name, attr_id, attr_type FROM sa_registry WHERE namespace_id = $1 AND attr_name = ANY($2)",
+        )
+        .bind(namespace_id.0)
+        .bind(names)
+        .fetch_all(permit.connection()?)
+        .await?;
+        rows.into_iter()
+            .map(|row| Ok((row.try_get("attr_name")?, row_to_attr_descriptor(row)?)))
+            .collect()
+    }
+
     fn is_occ_conflict(error: &anyhow::Error) -> bool {
         error
             .chain()
@@ -226,8 +252,7 @@ impl DsqlVisibilityStore {
         partition_id: u32,
     ) -> Result<ApplyOutcome> {
         let memo = codec::encode(&row.memo)?;
-        let image =
-            ImageAttributes::build(search_attrs, row.archetype_id != ArchetypeId::WORKFLOW)?;
+        let image = ImageAttributes::build(search_attrs)?;
         let version = Version::of_row(row);
         let stripe = usize::try_from(stripe_for(row.run_key))?;
         let first = {
@@ -572,10 +597,10 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::debug_span!("dsql.visibility.upsert_search_attr_index"),
             async move {
-                let image = ImageAttributes::build(
-                    &[(AttrDescriptor { attr_id, attr_type }, value.clone())],
-                    false,
-                )?;
+                let image = ImageAttributes::build(&[(
+                    AttrDescriptor { attr_id, attr_type },
+                    value.clone(),
+                )])?;
                 let mut permit = self.director.acquire(DbClass::Projection).await?;
                 let mut tx = permit.begin().await?;
                 let version = current_version_of(&mut tx, namespace_id, run_key).await?;
@@ -636,68 +661,14 @@ impl VisibilityStore for DsqlVisibilityStore {
             tracing::debug_span!("dsql.visibility.list_executions"),
             async move {
                 let mut permit = self.director.acquire(DbClass::Projection).await?;
-                let (query, rows) =
-                    list_rows(permit.connection()?, namespace_id, filter, sort, page).await?;
-                if memo_page_needs_snapshot(
-                    rows.iter()
-                        .map(|row| row.try_get("memo_parts"))
-                        .collect::<Result<Vec<Option<i32>>, _>>()?
-                        .iter()
-                        .copied(),
-                ) {
-                    // The autocommit page is only a probe. Reread its rows and parts in
-                    // one guarded snapshot; a flip may replace parts between reads.
-                    let mut tx = permit.begin_read_only().await?;
-                    let rows = fetch_list_rows(
-                        &mut tx,
-                        &query.sql,
-                        namespace_id,
-                        &query.values,
-                        query.limit,
-                    )
-                    .await?;
-                    #[cfg(all(test, feature = "dsql-integration"))]
-                    memo_read_pause::reached(namespace_id).await;
-                    let result =
-                        decode_list_page(&mut tx, rows, namespace_id, sort, query.limit, false)
-                            .await?;
-                    tx.commit().await?;
-                    Ok(result)
-                } else {
-                    decode_list_page(
-                        permit.connection()?,
-                        rows,
-                        namespace_id,
-                        sort,
-                        query.limit,
-                        false,
-                    )
-                    .await
-                }
-            },
-        )
-        .await
-    }
-
-    async fn list_component_executions(
-        &self,
-        namespace_id: NamespaceId,
-        filter: &CompiledFilter,
-        sort: SortOrder,
-        page: &PageBounds,
-    ) -> Result<ListResult> {
-        in_operation(
-            tracing::debug_span!("dsql.visibility.list_component_executions"),
-            async move {
-                let mut permit = self.director.acquire(DbClass::Projection).await?;
-                // Both SELECTs must share DSQL's transaction snapshot: the hydration keeps
-                // only the values at each listed row's version, and a flip and its cleanup
-                // between two separate reads would delete them, so the row would list
-                // without its attributes.
+                // A concurrent image flip can retire values or memo parts. Read
+                // the page, definitions and both kinds of data in one snapshot.
                 let mut tx = permit.begin_read_only().await?;
                 let (query, rows) = list_rows(&mut tx, namespace_id, filter, sort, page).await?;
+                #[cfg(all(test, feature = "dsql-integration"))]
+                memo_read_pause::reached(namespace_id).await;
                 let result =
-                    decode_list_page(&mut tx, rows, namespace_id, sort, query.limit, true).await?;
+                    decode_list_page(&mut tx, rows, namespace_id, sort, query.limit).await?;
                 tx.commit().await?;
                 Ok(result)
             },
@@ -875,6 +846,44 @@ impl VisibilityStore for DsqlVisibilityStore {
         .await
     }
 
+    async fn registered_attrs(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Result<Vec<(String, SearchAttrType)>> {
+        in_operation(tracing::debug_span!("dsql.visibility.registered_attrs"), async move {
+            let mut permit = self.director.acquire(DbClass::Projection).await?;
+            let rows = sqlx::query("SELECT attr_name, attr_type FROM sa_registry WHERE namespace_id = $1 ORDER BY attr_name")
+                .bind(namespace_id.0)
+                .fetch_all(permit.connection()?)
+                .await?;
+            rows.into_iter().map(|row| {
+                let ty: i16 = row.try_get("attr_type")?;
+                Ok((row.try_get("attr_name")?, SearchAttrType::try_from(ty)?))
+            }).collect()
+        }).await
+    }
+
+    async fn unregister_attrs(&self, namespace_id: NamespaceId, names: &[String]) -> Result<()> {
+        in_operation(
+            tracing::debug_span!("dsql.visibility.unregister_attrs"),
+            async move {
+                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                // One statement makes a multi-name removal atomic. The unique
+                // (namespace_id, attr_name) index bounds the keys by the request.
+                // Keep the typed cells and values so a re-registration can recover them.
+                sqlx::query(
+                    "DELETE FROM sa_registry WHERE namespace_id = $1 AND attr_name = ANY($2)",
+                )
+                .bind(namespace_id.0)
+                .bind(names)
+                .execute(permit.connection()?)
+                .await?;
+                Ok(())
+            },
+        )
+        .await
+    }
+
     // The trait returns Option, not Result, so transient DSQL errors
     // (connection timeout, OCC) are indistinguishable from "row not found."
     // This is a trait-level limitation — the warn! log is the best we can do.
@@ -922,31 +931,16 @@ impl ProjectionSink for DsqlVisibilityStore {
         // apply's transaction, decides only whether the image is newer and what the
         // rollup deltas are.
         let mut row = ExecutionRow::from_projection_record(record);
-        let search_patch = record.context.search_attributes.clone();
-
-        let mut resolved_search_attrs = Vec::new();
-        for (name, value) in &search_patch.0 {
-            let Some(attr) = self.resolve_attr(record.context.namespace_id, name).await? else {
-                projection_metrics::record_sink_error_with_kind(
-                    partition_id,
-                    tokeira_observability::ProjectionErrorKindLabel::Sink,
-                );
-                bail!("unknown search attribute: {name}");
-            };
-            let normalized = match normalize_search_attr_value(attr.attr_type, value) {
-                Ok(normalized) => normalized,
-                Err(error) => {
-                    projection_metrics::record_sink_error_with_kind(
-                        partition_id,
-                        tokeira_observability::ProjectionErrorKindLabel::Serialization,
-                    );
-                    bail!("search attribute {name}: {error}");
-                }
-            };
-            resolved_search_attrs.push((attr, normalized.clone()));
-            row.search_attributes.0.insert(name.clone(), normalized);
-            row.search_attr_version += 1;
-        }
+        // Schedules, standalone activities and older runs can carry only
+        // the JSON shape. Resolve this image's names in one registry snapshot
+        // before building either the index cells or the values returned by List
+        // (common/persistence/visibility/store/sql/visibility_store.go:787-804 @ v1.32.0).
+        let registered = self
+            .image_definitions(row.namespace_id, &row.search_attributes)
+            .await?;
+        let resolved_search_attrs =
+            resolve_image_attributes(row.namespace_id, &mut row.search_attributes, &registered);
+        row.search_attr_version = resolved_search_attrs.len() as u64;
 
         let outcome = self
             .apply_row(record, &row, &resolved_search_attrs, partition_id)
@@ -956,7 +950,32 @@ impl ProjectionSink for DsqlVisibilityStore {
     }
 }
 
-/// Retain the probe's exact statement and binds for a snapshot reread.
+fn resolve_image_attributes(
+    namespace_id: NamespaceId,
+    attributes: &mut SearchAttributes,
+    registered: &HashMap<String, AttrDescriptor>,
+) -> Vec<(AttrDescriptor, SearchAttrValue)> {
+    let mut resolved_search_attrs = Vec::with_capacity(attributes.0.len());
+    attributes.0.retain(|name, value| {
+        // Removal can race an already admitted image. The name-derived ID
+        // keeps its cells private until a matching registration returns.
+        let attr = registered
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| AttrDescriptor {
+                attr_id: deterministic_attr_id(namespace_id, name),
+                attr_type: search_attr_type_of(value),
+            });
+        let Some(normalized) = projected_value(name, attr.attr_type, value) else {
+            return false;
+        };
+        *value = normalized;
+        resolved_search_attrs.push((attr, value.clone()));
+        true
+    });
+    resolved_search_attrs
+}
+
 struct ListQuery {
     sql: String,
     values: Vec<SqlValue>,
@@ -1039,10 +1058,6 @@ fn list_query(filter: &CompiledFilter, sort: SortOrder, page: &PageBounds) -> Re
     Ok(ListQuery { sql, values, limit })
 }
 
-fn memo_page_needs_snapshot(counts: impl Iterator<Item = Option<i32>>) -> bool {
-    counts.into_iter().any(|count| count.is_some())
-}
-
 async fn fetch_list_rows(
     connection: &mut PgConnection,
     sql: &str,
@@ -1065,23 +1080,20 @@ async fn decode_list_page(
     namespace_id: NamespaceId,
     sort: SortOrder,
     limit: usize,
-    hydrate_attributes: bool,
 ) -> Result<ListResult> {
     let mut executions = Vec::with_capacity(rows.len());
     for row in rows {
         executions.push(row_to_execution(connection, row).await?);
     }
     let next_page_token = PageToken::for_page(&executions, limit, sort);
-    if hydrate_attributes {
-        hydrate_component_attributes(connection, namespace_id, &mut executions).await?;
-    }
+    hydrate_attributes(connection, namespace_id, &mut executions).await?;
     Ok(ListResult {
         rows: executions,
         next_page_token,
     })
 }
 
-async fn hydrate_component_attributes(
+async fn hydrate_attributes(
     connection: &mut PgConnection,
     namespace_id: NamespaceId,
     executions: &mut [ExecutionRow],
@@ -1090,16 +1102,19 @@ async fn hydrate_component_attributes(
         return Ok(());
     }
     let run_keys: Vec<Uuid> = executions.iter().map(|row| row.run_key.0).collect();
-    // One value per attribute per image (`bounded-visibility-apply`). Rows of other
-    // versions, awaiting cleanup, are skipped below: only the listed row's version
-    // is the run's attributes.
+    // Restrict the read to current images of this page. A removed name has
+    // no registry row. A retyped name has the same ID but different type.
     let values = sqlx::query(
         "SELECT value.run_key, value.authority_epoch, value.source_transition_seq,
                 registry.attr_name, value.value_data
-         FROM execution_visibility_attr_value value
+         FROM execution_visibility_current current_row
+         JOIN execution_visibility_attr_value value ON value.namespace_id = current_row.namespace_id
+             AND value.run_key = current_row.run_key
+             AND value.authority_epoch = current_row.authority_epoch
+             AND value.source_transition_seq = current_row.source_transition_seq
          JOIN sa_registry registry ON registry.namespace_id = value.namespace_id
-             AND registry.attr_id = value.attr_id
-         WHERE value.namespace_id = $1 AND value.run_key = ANY($2)",
+             AND registry.attr_id = value.attr_id AND registry.attr_type = value.attr_type
+         WHERE current_row.namespace_id = $1 AND current_row.run_key = ANY($2)",
     )
     .bind(namespace_id.0)
     .bind(&run_keys)
@@ -1120,7 +1135,7 @@ async fn hydrate_component_attributes(
         let decoded: SearchAttrValue = codec::decode(&data)?;
         anyhow::ensure!(
             row.search_attributes.0.insert(name, decoded).is_none(),
-            "conflicting component visibility attribute images for run {key}"
+            "conflicting visibility attribute images for run {key}"
         );
     }
     Ok(())
@@ -1302,22 +1317,14 @@ fn attr_cells(attr_type: SearchAttrType, value: &SearchAttrValue) -> Result<Vec<
     })
 }
 
-fn stored_attr_cells(
-    attr_type: SearchAttrType,
-    value: &SearchAttrValue,
-    preserve_empty: bool,
-) -> Result<Vec<AttrCell>> {
+fn stored_attr_cells(attr_type: SearchAttrType, value: &SearchAttrValue) -> Result<Vec<AttrCell>> {
     let mut cells = attr_cells(attr_type, value)?;
-    // Empty lists and tokenless text still contribute a component value. Retain
-    // its encoded image without inventing an element/token that could match a
-    // predicate. A workflow's tokenless `Text` (such as `""`) is kept the same way:
-    // `1.32.0` stores it as an empty, non-`NULL` `tsvector`
-    // (`schema/postgresql/v12/visibility/schema.sql:85 @ v1.32.0`), so the run has
-    // the value, `IS NULL` is false on it and `TextField != 'a'` returns it. Without
-    // a cell the run would read as having no value. A workflow never stores an empty
-    // list: the edge drops it as `1.32.0` does (`common/payload/payload.go:84-111 @
-    // v1.32.0`).
-    if (preserve_empty || attr_type == SearchAttrType::Text) && cells.is_empty() {
+    // An exact [] clears the key before projection. A nested [[]] decodes
+    // to a present empty list. Like tokenless text it needs a cell for
+    // IS NOT NULL without inventing a searchable element or token
+    // (common/searchattribute/sadefs/encode_value.go:65-66,110-129,
+    // schema/postgresql/v12/visibility/schema.sql:85-88 @ v1.32.0).
+    if cells.is_empty() {
         cells.push(AttrCell::default());
     }
     if let SearchAttrValue::Text(text) = value {
@@ -1531,13 +1538,16 @@ fn negate_compare_op(op: CompareOp) -> CompareOp {
 fn compile_presence(field: &FieldRef, compiler: &mut SqlCompiler) -> Result<String> {
     match field {
         FieldRef::System(field) => Ok(format!("{} IS NOT NULL", system_column(*field))),
-        FieldRef::Custom { attr_id, .. } => {
+        FieldRef::Custom {
+            attr_id, attr_type, ..
+        } => {
+            let type_id = attr_type.to_db_smallint();
             let attr = compiler.push(SqlValue::Int(i64_from_u64(
                 attr_id.0,
                 "search attribute id",
             )?));
             Ok(format!(
-                "EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr})"
+                "EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr} AND idx.attr_type = {type_id})"
             ))
         }
     }
@@ -1566,13 +1576,16 @@ fn compile_multi_value_none(
 fn compile_is_null(field: &FieldRef, compiler: &mut SqlCompiler) -> Result<String> {
     match field {
         FieldRef::System(field) => Ok(format!("{} IS NULL", system_column(*field))),
-        FieldRef::Custom { attr_id, .. } => {
+        FieldRef::Custom {
+            attr_id, attr_type, ..
+        } => {
+            let type_id = attr_type.to_db_smallint();
             let attr = compiler.push(SqlValue::Int(i64_from_u64(
                 attr_id.0,
                 "search attribute id",
             )?));
             Ok(format!(
-                "NOT EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr})"
+                "NOT EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr} AND idx.attr_type = {type_id})"
             ))
         }
     }
@@ -2812,7 +2825,8 @@ mod tests {
         assert!(list.sql.contains("LIMIT $3"));
         for (sql, values) in [(list.sql, list.values), count] {
             assert!(sql.contains("AND archetype_id = 0"), "{sql}");
-            assert!(sql.contains(&format!("NOT EXISTS (SELECT 1 FROM execution_visibility_attr_cell idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = $2)")), "{sql}");
+            let keyword = SearchAttrType::Keyword.to_db_smallint();
+            assert!(sql.contains(&format!("NOT EXISTS (SELECT 1 FROM execution_visibility_attr_cell idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = $2 AND idx.attr_type = {keyword})")), "{sql}");
             assert_eq!(values, [SqlValue::Int(i64::try_from(division.0).unwrap())]);
         }
         let sql = default_status_sql();
@@ -2866,16 +2880,100 @@ mod tests {
     }
 
     #[test]
-    fn only_memo_pages_with_counts_need_a_snapshot() {
-        assert!(!memo_page_needs_snapshot([].into_iter()));
-        assert!(!memo_page_needs_snapshot([None, None].into_iter()));
-        for count in [0, 2, 3] {
-            assert!(memo_page_needs_snapshot([None, Some(count)].into_iter()));
+    fn retyped_values_only_build_decodable_cells() -> Result<()> {
+        let ns = NamespaceId(Uuid::nil());
+        let definitions = ["Score", "Fraction", "Overflow", "Minimum", "Wrong"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_owned(),
+                    AttrDescriptor {
+                        attr_id: deterministic_attr_id(ns, name),
+                        attr_type: SearchAttrType::Int,
+                    },
+                )
+            })
+            .collect();
+        let mut attrs = SearchAttributes(
+            [
+                ("Score".into(), SearchAttrValue::Double(3.0)),
+                ("Fraction".into(), SearchAttrValue::Double(3.25)),
+                ("Overflow".into(), SearchAttrValue::Double(i64::MAX as f64)),
+                ("Minimum".into(), SearchAttrValue::Double(i64::MIN as f64)),
+                ("Wrong".into(), SearchAttrValue::Keyword("three".into())),
+                ("Private".into(), SearchAttrValue::Bool(true)),
+                ("Empty".into(), SearchAttrValue::KeywordList(vec![])),
+            ]
+            .into(),
+        );
+        let resolved = resolve_image_attributes(ns, &mut attrs, &definitions);
+        assert_eq!(attrs.0.len(), 4);
+        assert_eq!(attrs.0["Score"], SearchAttrValue::Int(3));
+        assert_eq!(attrs.0["Minimum"], SearchAttrValue::Int(i64::MIN));
+        assert_eq!(attrs.0["Private"], SearchAttrValue::Bool(true));
+        assert!(resolved.iter().any(|(attr, _)| attr.attr_id
+            == deterministic_attr_id(ns, "Private")
+            && attr.attr_type == SearchAttrType::Bool));
+        let image = ImageAttributes::build(&resolved)?;
+        assert_eq!(image.cells.len(), 4);
+        assert_eq!(image.values.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn untyped_strings_build_text_tokens_and_typed_list_values() -> Result<()> {
+        let ns = NamespaceId(Uuid::nil());
+        let name = "Report".to_owned();
+        let attr_id = deterministic_attr_id(ns, &name);
+        let definitions = HashMap::from([(
+            name.clone(),
+            AttrDescriptor {
+                attr_id,
+                attr_type: SearchAttrType::Text,
+            },
+        )]);
+        let mut attrs = SearchAttributes(
+            [(
+                name.clone(),
+                SearchAttrValue::Keyword("nightly report".into()),
+            )]
+            .into(),
+        );
+        let resolved = resolve_image_attributes(ns, &mut attrs, &definitions);
+        let image = ImageAttributes::build(&resolved)?;
+        assert!(
+            image
+                .cells
+                .iter()
+                .any(|c| c.cell.text_token.as_deref() == Some("nightly")
+                    && c.attr_type == SearchAttrType::Text.to_db_smallint()
+                    && c.attr_id == attr_id.0 as i64)
+        );
+        assert_eq!(image.values.len(), 1);
+        assert_eq!(
+            image.values[0].attr_type,
+            SearchAttrType::Text.to_db_smallint()
+        );
+        let value: SearchAttrValue = codec::decode(&image.values[0].value_data)?;
+        assert_eq!(value, SearchAttrValue::Text("nightly report".into()));
+        assert_eq!(attrs.0[&name], value);
+        Ok(())
+    }
+
+    #[test]
+    fn null_and_presence_checks_require_the_registered_type() {
+        let field = custom(SearchAttrType::Text);
+        for compile in [compile_presence, compile_is_null] {
+            let sql = compile(&field, &mut SqlCompiler::new(2)).unwrap();
+            assert!(sql.contains(&format!(
+                "idx.attr_type = {}",
+                SearchAttrType::Text.to_db_smallint()
+            )));
         }
     }
 
     #[test]
-    fn empty_component_values_have_an_image_without_searchable_elements() {
+    fn empty_values_have_an_image_without_searchable_elements() -> Result<()> {
         for (kind, value) in [
             (
                 SearchAttrType::KeywordList,
@@ -2883,50 +2981,46 @@ mod tests {
             ),
             (SearchAttrType::Text, SearchAttrValue::Text("  !!! ".into())),
         ] {
-            let cells = stored_attr_cells(kind, &value, true).unwrap();
+            let attr = AttrDescriptor {
+                attr_id: AttrId(7),
+                attr_type: kind,
+            };
+            let image = ImageAttributes::build(&[(attr, value.clone())])?;
             assert_eq!(
-                cells.len(),
+                image.cells.len(),
                 if kind == SearchAttrType::Text { 2 } else { 1 }
             );
-            assert!(cells[0].keyword_value.is_none());
-            assert!(cells[0].text_token.is_none());
+            assert!(image.cells[0].cell.keyword_value.is_none());
+            assert!(image.cells[0].cell.text_token.is_none());
+            assert_eq!(image.values.len(), 1);
+            assert_eq!(
+                codec::decode::<SearchAttrValue>(&image.values[0].value_data)?,
+                value
+            );
         }
-        assert!(
-            stored_attr_cells(
-                SearchAttrType::KeywordList,
-                &SearchAttrValue::KeywordList(vec![]),
-                false
-            )
-            .unwrap()
-            .is_empty()
-        );
         let actual_empty_keyword = stored_attr_cells(
             SearchAttrType::KeywordList,
             &SearchAttrValue::KeywordList(vec![String::new()]),
-            true,
-        )
-        .unwrap();
+        )?;
         assert_eq!(actual_empty_keyword[0].keyword_value.as_deref(), Some(""));
+        Ok(())
     }
     #[test]
     fn a_workflows_tokenless_text_keeps_a_value_no_token_can_match() {
         for text in ["", "  ", " !!! "] {
             let value = SearchAttrValue::Text(text.into());
-            let cells = stored_attr_cells(SearchAttrType::Text, &value, false).unwrap();
+            let cells = stored_attr_cells(SearchAttrType::Text, &value).unwrap();
             assert_eq!(cells.len(), 2, "{text:?}");
             assert_eq!(cells[1].discriminator, "~u1");
             assert_eq!(cells[1].text_token.as_deref(), Some("/"));
             assert!(cells[0].text_token.is_none());
-            let image = ImageAttributes::build(
-                &[(
-                    AttrDescriptor {
-                        attr_id: AttrId(7),
-                        attr_type: SearchAttrType::Text,
-                    },
-                    value,
-                )],
-                false,
-            )
+            let image = ImageAttributes::build(&[(
+                AttrDescriptor {
+                    attr_id: AttrId(7),
+                    attr_type: SearchAttrType::Text,
+                },
+                value,
+            )])
             .unwrap();
             assert_eq!(image.values.len(), 1, "the value is kept for {text:?}");
         }

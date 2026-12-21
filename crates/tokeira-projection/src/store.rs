@@ -1,3 +1,6 @@
+//! Visibility storage keeps projection images independent of the names operators
+//! make available to queries. Only the active registry admits new requests.
+
 use anyhow::Result;
 use async_trait::async_trait;
 use tokeira_storage::ProjectionRecord;
@@ -96,6 +99,28 @@ pub trait VisibilityStore: Send + Sync {
         name: String,
         attr_type: SearchAttrType,
     ) -> Result<AttrId>;
+
+    /// Active definitions in this namespace, independent of which frontend
+    /// registered them. Includes the predefined and library-owned entries.
+    async fn registered_attrs(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Result<Vec<(String, SearchAttrType)>>;
+
+    /// Retire these definitions together, without rewriting any execution.
+    /// A repeated or unknown name has no effect.
+    async fn unregister_attrs(&self, namespace_id: NamespaceId, names: &[String]) -> Result<()>;
+
+    /// Resolve an already admitted image even when its definition has since
+    /// been removed. Query and admission paths must use `resolve_attr` instead.
+    async fn projection_attr(
+        &self,
+        namespace_id: NamespaceId,
+        name: &str,
+        _value_type: SearchAttrType,
+    ) -> Result<Option<AttrDescriptor>> {
+        self.resolve_attr(namespace_id, name).await
+    }
 
     async fn get_row(&self, run_key: RunKey) -> Option<ExecutionRow>;
 }

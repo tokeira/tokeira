@@ -34,11 +34,11 @@ An empty TOML document is valid. It selects Tokeira's documented safe defaults: 
 | `nexus-admin` — Nexus endpoint administration | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `nexus-operation-executions` — Nexus operation executions | unsupported | out-of-surface | absent | not-applicable | unavailable | unavailable | not-applicable / not-applicable |
 | `nexus-task-transport` — Nexus task transport | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
-| `remote-cluster` — Remote cluster administration | unsupported | in-surface | general-availability | enabled | unavailable | unavailable | not-applicable / not-applicable |
-| `reported-problems-search-attribute` — Workflow task reported problems | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
+| `remote-cluster` — Remote cluster administration | partial | in-surface | general-availability | enabled | conditional | none | not-applicable / immutable |
+| `reported-problems-search-attribute` — Workflow task reported problems | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `schedules` — Schedules | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `scoped-worker-authorization` — Scoped Worker authorization | implemented | not-applicable | not-applicable | not-applicable | disabled | toml: `policy.authorization.jwt.issuers[].worker_scopes or policy.authorization.aws_iam.worker_scopes` | worker, namespace, task-queue / startup-static |
-| `search-attributes` — Search attributes | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
+| `search-attributes` — Search attributes | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `task-queue-management` — Task queue management, priority, and fairness | implemented | in-surface | general-availability | enabled | enabled | public-api: `WorkflowService.UpdateTaskQueueConfig` | task-queue / durable-live-api |
 | `user-fairness` — Task queue User Fairness | implemented | in-surface | general-availability | disabled | disabled | toml: `policy.task_queues.enable_fairness = true` | cluster, task-queue / startup-static |
 | `v132-activity-execution-operators` — Activity execution operators | implemented | out-of-surface | absent | not-applicable | enabled | none | not-applicable / immutable |
@@ -186,7 +186,7 @@ Nexus endpoint CRUD, optimistic update, pagination, validation, and namespace-sa
 
 ### Nexus operation executions (`nexus-operation-executions`)
 
-These eight RPCs exist only in vendored API v1.62.11 and are absent from the v1.31.0 server's API v1.62.8.
+These eight RPCs are outside the v1.31.0 claim. After namespace validation they return UNIMPLEMENTED with the stock v1.32.0 refusal ‘Standalone Nexus operation is disabled’ (.kiro/specs/v132-nexus/).
 
 - Guidance: Absent from Temporal v1.31.0/API v1.62.8 and outside this compatibility claim.
 - Prerequisites: none
@@ -202,19 +202,19 @@ The three v1.31.0 Nexus worker transport RPCs and workflow operation lifecycle a
 
 ### Remote cluster administration (`remote-cluster`)
 
-Multi-cluster administration is outside the current deployment model.
+ListClusters returns the configured local cluster. Adding, updating and removing remote clusters are unsupported.
 
-- Guidance: Unavailable in Tokeira; no production enablement mechanism exists.
+- Guidance: ListClusters returns the local cluster. AddOrUpdateRemoteCluster and RemoveRemoteCluster return UNIMPLEMENTED.
 - Prerequisites: none
-- Evidence: manual-review `docs/conformance/v1.31.0/{supported.md,excluded.md}; docs/readiness/conformance.md`
+- Evidence: test `tokeira-engine list_clusters_uses_the_running_engines_configuration, service/frontend/operator_handler.go:714-750 @ v1.32.0`
 
 ### Workflow task reported problems (`reported-problems-search-attribute`)
 
-Describe derives the v1.31.0 TemporalReportedProblems KeywordList from kernel-state consecutive-problem accounting (failures and start-to-close timeouts, sticky-suppressed and cleared on WFT success, per failWorkflowTask @ v1.31.0) at the pinned default threshold of five; the last non-transient problem supplies the Failed or TimedOut category pair. The accumulator is durable with the run's hot state. Visibility-index projection of the attribute (v1.31.0 upserts it for ListWorkflowExecutions) remains open — the attribute currently surfaces on Describe only.
+Describe, List and Count share the TemporalReportedProblems KeywordList. Five consecutive counted workflow task failures or start-to-close timeouts expose the last non-transient category and cause. A successful task clears the pair (service/history/workflow/workflow_task_state_machine.go:873-878,1048-1093 @ v1.32.0).
 
 - Guidance: Enabled with an empty production configuration.
 - Prerequisites: none
-- Evidence: test `crates/tokeira-runtime/src/runtime/mod.rs::reported_problem_appears_at_default_threshold_and_carries_latest_cause`; test `apps/tokeirad/src/lib.rs::reported_problem_search_attribute_has_exact_v131_keyword_list`
+- Evidence: test `crates/tokeira-runtime/src/runtime/mod.rs::reported_problem_appears_at_default_threshold_and_carries_latest_cause`; test `crates/tokeira-engine/src/manual/tests/attributes.rs::reported_problems_match_describe_list_and_count_until_success`
 
 ### Schedules (`schedules`)
 
@@ -234,11 +234,11 @@ Tokeira-native, presence-activated credential attenuation limits a standard SDK 
 
 ### Search attributes (`search-attributes`)
 
-Search-attribute administration interacts with visibility projection and remains experimental.
+Operators can add, list and remove custom search attributes by namespace. Values stay with their name. Visibility writes and workflow Describe use the current registered type.
 
 - Guidance: Enabled with an empty production configuration.
 - Prerequisites: none
-- Evidence: manual-review `docs/conformance/v1.31.0/{supported.md,excluded.md}; docs/readiness/conformance.md`
+- Evidence: test `tokeira-engine remove_search_attributes_controls_queries_and_returned_values, service/frontend/operator_handler.go:412-467 @ v1.32.0`
 
 ### Task queue management, priority, and fairness (`task-queue-management`)
 
@@ -500,6 +500,7 @@ All accepted production leaves are listed below. Fields are startup-static; chan
 | `policy.http_api.additional_forwarded_headers` | configured parity | `[]` | no | yes | `http-json-api` | Additional exact or trailing-star header rules forwarded to gRPC. |
 | `policy.http_api.allowed_hosts` | stock parity | `["*"]` | no | yes | `http-json-api` | Case-sensitive host patterns admitted by the HTTP/JSON gateway. |
 | `policy.namespace_creation` | configured parity | `"open"` | no | yes | `namespace-management` | Choose open or controlled namespace creation. |
+| `policy.nexus_completion.callback_url_template` | configured parity | `<unset>` | no | yes | `nexus-task-transport` | Set a frontend URL reachable by external Nexus handlers, such as https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback. Only {{.NamespaceName}} and {{.NamespaceID}} expand. Without it, even synchronous external operations cannot start. |
 | `policy.nexus_completion.http_addr` | Tokeira native | `"127.0.0.1:7253"` | no | yes | `nexus-task-transport` | Inbound Nexus completion-callback listener. |
 | `policy.nexus_completion.retry_backoff_coefficient` | stock parity | `2.0` | no | yes | `nexus-task-transport` | Asynchronous Nexus completion retry multiplier. |
 | `policy.nexus_completion.retry_initial_interval_ms` | stock parity | `1000` | no | yes | `nexus-task-transport` | Initial asynchronous Nexus completion retry interval. |

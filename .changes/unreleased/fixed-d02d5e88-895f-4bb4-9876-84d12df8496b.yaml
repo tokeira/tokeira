@@ -1,0 +1,5 @@
+kind: fixed
+body: A remote worker registry checks ShutdownWorker permission for a final heartbeat and RecordWorkerHeartbeat permission for a heartbeat sent with a Nexus poll.
+time: 2026-12-20T17:09:26+00:00
+custom:
+    Slice: d02d5e88-895f-4bb4-9876-84d12df8496b

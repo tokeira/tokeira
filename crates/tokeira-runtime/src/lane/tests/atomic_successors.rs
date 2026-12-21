@@ -214,6 +214,7 @@ proptest! {
                     started.search_attributes = SearchAttributes([("key".into(), tokeira_types::SearchAttrValue::Int(7))].into());
                 }
                 SuccessorPlan::ContinueAsNew { links: original, .. } => *original = links.clone(),
+                SuccessorPlan::RefusedContinueAsNew(_) => unreachable!("fixture only builds accepted successors"),
             }
             let repo = MockRepo::new(LoadedRun::Existing(state.clone()), vec![CommitBehavior::Applied]);
             repo.state.lock().await.pair_behaviors = std::iter::repeat_n(PairBehavior::Conflict, conflicts).chain([match outcome { 0 => PairBehavior::Applied, 1 => PairBehavior::SizeRefused, 2 => PairBehavior::Duplicate, _ => PairBehavior::Error }]).collect();

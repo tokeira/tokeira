@@ -225,6 +225,481 @@ A single PR: `pinned.rs` (`COMPAT = "1.32.0"`, target unchanged), the
 `docs/conformance/v1.32.0/` folder, the matrix origin and evidence refresh, the
 digests, and every doc cite in Requirement 11.5–11.6. No behaviour change rides in it.
 
+### 10. Local cluster discovery and search attribute removal
+
+The operator can list the running cluster and remove custom search attributes
+from a namespace. The two requests use the existing operator authorization
+path. Their wire fields are defined in
+`proto/upstream/temporal/api/operatorservice/v1/request_response.proto:27-35,86-114`.
+
+#### ListClusters
+
+The engine supplies the local identity and placement to the same catalog as
+`GetClusterInfo`. The frontend copies the eight fields from the cluster record
+(`temporal/fx.go:785-809` and `service/frontend/operator_handler.go:734-750 @ v1.32.0`).
+For example, an embedded cluster named `north` with eight shards reports
+`north` for both identities, eight shards and empty addresses.
+
+| Field | Source in a single-cluster deployment |
+| --- | --- |
+| `cluster_name` | Configured infrastructure cluster name |
+| `cluster_id` | The same name as in `GetClusterInfo`, since the database ID identifies a different resource |
+| `address` | Concrete frontend gRPC address, empty for wildcard hosts or port zero |
+| `http_address` | Empty because metrics and Nexus callbacks are separate services |
+| `initial_failover_version` | Zero because there is no failover peer |
+| `history_shard_count` | Effective placement shard count |
+| `is_connection_enabled` | True for the active local cluster |
+| `is_replication_enabled` | False because there are no replication peers |
+
+A nil request fails before defaulting. A nonpositive size selects 100
+(`service/frontend/operator_handler.go:719-729`, `service/frontend/errors.go:18`
+and `service/frontend/admin_handler.go:77 @ v1.32.0`). A malformed token has the
+SQL decoder's status and message prefix (`common/persistence/sql/cluster_metadata.go:26-31`
+and `common/persistence/sql/common.go:93-100 @ v1.32.0`).
+
+**Pagination decision.** A full page returns a token denoting the position
+after the local cluster. Consuming it ends the listing, even at size one.
+The SQL store takes its cursor from the final row's name
+(`common/persistence/sql/cluster_metadata.go:51-58 @ v1.32.0`). PostgreSQL selects
+data, encoding and version, leaving the row name empty. An empty cursor selects
+the first page again (`common/persistence/sql/sqlplugin/cluster_metadata.go:13-18`
+and `common/persistence/sql/sqlplugin/postgresql/cluster_metadata.go:21-24,84-107 @ v1.32.0`).
+Tokeira uses an explicit end position so clients following tokens always finish.
+
+#### RemoveSearchAttributes
+
+A supplied namespace passes length, authorization and state checks before the
+handler runs. An omitted namespace reaches the SQL check after the list check
+(`service/frontend/fx.go:294-305`, `common/rpc/interceptor/namespace_validator.go:111-137,207-217,303-314`,
+`common/persistence/sql/metadata.go:94-104`, `service/frontend/operator_handler.go:329-374,431-441`
+and `service/frontend/errors.go:18,38,51 @ v1.32.0`). The handler checks each name
+against custom aliases first. A known non-alias fails the whole request. Unknown
+names and duplicates require no further change
+(`service/frontend/operator_handler.go:443-467`, `service/frontend/errors.go:87`,
+`common/searchattribute/name_type_map.go:141-172` and
+`common/searchattribute/sadefs/constants.go:125-143,170-190,253-261,352-365 @ v1.32.0`).
+
+Workflow commands use the registered type even when a payload has no type
+metadata. For example, an upsert of `"another string"` to a Text attribute
+matches a query for `'another'`. List and Describe return the complete string
+with type `Text`. The edge keeps the original payload until it can look up
+the child's target namespace or the current namespace for an upsert or a
+continue-as-new command
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1051-1075,1160-1191,1326-1348`,
+`common/searchattribute/validator.go:155` and
+`tests/advanced_visibility_test.go:1647-1655 @ v1.32.0`).
+
+**Stored value decision.** A value belongs to its namespace and name. Removing
+`Paid` and adding `Archived` cannot expose a payment flag as an archive flag.
+Temporal SQL allocates the first free field of a matching type, clears its
+alias on removal and maps stored fields to current aliases on reads
+(`service/frontend/operator_handler.go:273-319,443-467,532-543`,
+`service/frontend/namespace_handler.go:989-1009`,
+`common/persistence/visibility/store/sql/visibility_store.go:787-827,881-924`,
+`common/persistence/visibility/visibility_manager_impl.go:479-500` and
+`common/searchattribute/mapper.go:153-182,200-222 @ v1.32.0`). If all three Boolean
+fields are occupied and one is freed, the next Boolean name receives that field.
+Tokeira uses a stable identifier for each namespace and name so that a
+new name cannot disclose another name's data. It has no pool of fields to reuse.
+
+The engine removes the requested registry keys together before updating the
+in-memory catalog. DSQL uses the unique namespace and name index.
+A namespace listing reads that index so that every frontend sees committed
+removals, even when another frontend handled the request.
+
+**Visibility writes and reads.** Every visibility write decodes the value
+using the current definition. For example, a schedule action, a standalone
+activity or a stored workflow can supply `"nightly report"` as a Keyword.
+With `Report` registered as Text, the index contains the token `nightly` and
+List returns the whole string as Text. Both stores use the same conversion.
+A run's status and close time advance even if one attribute cannot be
+indexed. If `Score` changes from Double to Int, a stored 3.0 becomes Int 3.
+A stored 3.5 disappears from the index and List. History and run state keep
+the original values.
+
+**Decisions for typed visibility images.** Temporal decodes the original JSON
+as an int64 (`common/searchattribute/sadefs/encode_value.go:59-60,110-119
+@ v1.32.0`). Tokeira stores the decoded number, so JSON `3` and `3.0` have
+the same Double representation. At projection only, both qualify as Int if
+the number is integral and in the range from −2⁶³ inclusive to 2⁶³ exclusive.
+Admission checks the original JSON and refuses `3.0` for Int.
+
+Temporal returns a decode error before filtering nils
+(`common/searchattribute/encode.go:91-100` and
+`common/persistence/visibility/store/sql/visibility_store.go:800-826 @ v1.32.0`).
+Each Tokeira transition supplies the complete typed image. Retrying an
+incompatible value on every write would keep a closed run visible as open.
+Both stores warn and omit only that value from List and the index. If the
+run closes with `Score` equal to 3.5 under an Int definition, restoring the
+Double definition cannot bring the value back into that closed row. There
+is no later transition to publish it. Registry and storage errors still
+fail the write.
+
+**Empty keyword lists.** An exact `[]` clears a workflow key. The edge
+checks the original bytes before decoding, so `[[]]` and `[ ]` each supply
+a present empty KeywordList (`common/payload/payload.go:15-17,66-81,90-110`
+and `common/searchattribute/sadefs/encode_value.go:65-66,110-129 @ v1.32.0`).
+The SQL store removes nil values and re-encodes registered lists on read
+(`common/persistence/visibility/store/sql/visibility_store.go:800-827,895-924`
+and `common/persistence/sql/sqlplugin/postgresql/visibility.go:192-206 @ v1.32.0`).
+Both stores return `Tags = []` in List for `Tags = [[]]`. DSQL keeps a cell
+with no keyword so `Tags IS NOT NULL` matches and `Tags = ''` does not.
+
+**Preserving a set through a read.** A client can send a returned workflow
+attribute back without deleting it. For example, starting with `Tags = [[]]`
+returns `Tags = [ ]` in Describe and the started event. Temporal retains the
+original payload in these maps. Tokeira uses the key and its empty typed list
+as the presence marker. The stored map has no field for JSON spelling.
+Writing `[ ]` is the shortest way to preserve the empty list on another
+write without changing durable history, snapshots or run state. List remains
+a view of the decoded values.
+
+| Surface | Present empty list | Exact `[]` |
+| --- | --- | --- |
+| Workflow description | Keep the key | Omit the key and retain the map |
+| Workflow start, child initiation and continue-as-new events | Keep the key | Omit the key and omit the map if empty |
+| Upsert event | Record a set | Record a clear |
+| Child and successor starts | Use the command's list | Omit the key |
+| Schedule description | Keep the key | Omit the key from the schedule and retain the clear in the authored action |
+
+Start and continue-as-new events filter nil payloads. The child starts from
+the initiation attributes. A workflow-requested successor uses the command
+map, so omitting it does not copy the old run's keys
+(`service/history/historybuilder/event_factory.go:71-74,495-499,869-873`,
+`service/history/transfer_queue_active_task_executor.go:1708-1716` and
+`service/history/workflow/mutable_state_impl.go:2738-2753,3102-3107 @ v1.32.0`).
+
+An upsert event carries the command before merging. Temporal retains the
+original clear payload. Tokeira stores a single clear operation for all nil
+spellings and emits JSON `null` for it. This preserves the effect on replay
+without adding a payload to each stored clear. Describe clones the resulting
+map even when empty
+(`service/history/historybuilder/event_factory.go:723-734`,
+`service/history/workflow/mutable_state_impl.go:5257-5263,7596-7603` and
+`service/history/api/describeworkflow/api.go:239-259 @ v1.32.0`).
+
+The schedule's own attributes go through workflow start filtering.
+The action remains a request until it fires. The in-memory action keeps
+explicit clears separately so Describe can return them without setting
+those keys on the scheduled run
+(`service/frontend/workflow_handler.go:3666-3696,4556-4586` and
+`service/worker/scheduler/workflow.go:1158-1162,1527,1586-1599 @ v1.32.0`).
+DescribeSchedule fills in missing types on the action, including clears.
+For example, a registered KeywordList sent as `Tags = []` with only
+`encoding=json/plain` returns with `type=KeywordList` and the same `[]` data
+(`service/frontend/workflow_handler.go:4510-4514,4573-4586,4612-4617` and
+`common/searchattribute/search_attirbute.go:31-43 @ v1.32.0`).
+
+If a definition is absent when an image arrives, the stored variant supplies
+the type even before first registration, just as payload metadata can supply
+a missing type (`common/searchattribute/encode.go:66-97` and
+`common/searchattribute/sadefs/encode_value.go:45-50 @ v1.32.0`). The name
+stays private until registered. List joins the current image
+to the active definition by namespace, attribute ID and type in one snapshot.
+Presence, comparison and aggregation use that same type. Restoring a matching
+definition exposes retained cells. Registering `Report` as Text after removing
+its Keyword definition leaves Keyword cells hidden. The next visibility write
+for that execution indexes the string as Text.
+
+**Describe.** Workflow Describe applies the type map before aliasing
+(`service/frontend/workflow_handler.go:3320-3333`,
+`common/searchattribute/search_attirbute.go:31-43` and
+`common/searchattribute/mapper.go:153-175 @ v1.32.0`). Tokeira reads the
+namespace definitions once for all custom names, omits missing mappings
+and uses the registered type for metadata inferred from stored values.
+The payload data and history stay intact. A workflow can therefore describe
+`Report` as Text before the next visibility write. Standalone activity Describe
+returns the original payload from the component
+(`chasm/lib/activity/activity.go:199-203,1837-1839,1874` and
+`chasm/visibility.go:236-242 @ v1.32.0`).
+
+An undefined name such as `Paid` produces `INVALID_ARGUMENT` with
+`invalid query: invalid search attribute: Paid`
+(`common/persistence/visibility/store/query/resolve.go:51-84` and
+`common/persistence/visibility/store/query/errors.go:18-35 @ v1.32.0`).
+
+#### Search attribute admission
+
+A worker sending `"many"` for an Int called `Score` fails its workflow task.
+An upsert returns `INVALID_ARGUMENT` with
+`BadSearchAttributes: invalid value for search attribute Score of type Int: many`.
+The edge keeps the original map through namespace resolution. Mapping includes
+nil-valued keys and precedes validation. The validator checks the key count,
+reserved names and values before payload sizes
+(`common/searchattribute/mapper.go:186-215`,
+`common/namespace/namespace.go:365-370`,
+`common/searchattribute/validator.go:79-170,237-255 @ v1.32.0`).
+
+| Request | Validation and outcome |
+| --- | --- |
+| Upsert | Require the search attributes message and at least one indexed field. A nil value clears its key. |
+| Start child | Resolve the child namespace, map names and check the namespace ID. Check required names, byte limits, timeouts, retry policy and cron before search attribute values and priority. |
+| Continue as new | Check remaining buffered events, mapping, effective workflow type, effective queue, timeouts, retry policy and search attribute values in order. |
+| Create a schedule | Compile the spec and check the action including its attributes. Add the scheduler division to the schedule's map before checking it. |
+| Update a schedule | Check the action including its attributes, compile the spec, then check the schedule's own map before payload size and memo. An omitted map preserves the attributes and a present empty map clears them. |
+| Start standalone activity | Validate the original payload before the size checks. Refuse the request without starting an activity. |
+
+Mapping failures use the namespace error directly. The command handler adds
+context to validation errors and the workflow task failure supplies the RPC
+message (`service/history/api/command_attr_validator.go:350-367,402-453,483-531`,
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1047-1078,1156-1200,1320-1359,1555-1570,1614-1620`
+and `service/history/api/respondworkflowtaskcompleted/api.go:486-512,776-780 @ v1.32.0`).
+Schedule and activity requests return the first validation error without
+storing the action. For example, with cron string `bogus` and an invalid
+action attribute, create reports `Invalid schedule spec: CronString does not have 5-7 fields`
+and update reports the attribute error
+(`service/frontend/workflow_handler.go:3649-3669,3851-3871,3929-3978,4643-4696,6924-6943`,
+`service/worker/scheduler/calendar.go:273-295`,
+`chasm/lib/workflow/validator.go:141-146` and
+`chasm/lib/activity/validator.go:297-319 @ v1.32.0`).
+
+A schedule uses the registered type even if the payload lacks type metadata.
+For example, Describe returns a registered Text value as Text. Workflow-backed
+creation includes `TemporalNamespaceDivision` set to `TemporalScheduler` in
+the count and encoded size. Both reads omit empty search attributes after
+filtering. Only `DescribeSchedule` omits an empty memo. `ListSchedules`
+keeps it on each entry, as specified in
+[the schedule transport design](../edge-schedule-transport/design.md#proto-translation)
+(`service/frontend/workflow_handler.go:3641-3655,3895-3902,4417-4426,4556-4568,4664-4680,5117,5128-5131,5219-5237,6962-6994`,
+`service/worker/scheduler/fx.go:27`, `chasm/lib/workflow/validator.go:126-146`
+and `common/searchattribute/validator.go:79-113,155-170,203-232 @ v1.32.0`).
+
+An upsert needs at least one field. If the command omits its attributes,
+the task failure names `UpsertWorkflowSearchAttributesCommandAttributes`.
+An absent map reports
+`BadSearchAttributes: SearchAttributes is not set on UpsertWorkflowSearchAttributesCommand.`
+An empty map names `IndexedFields` instead. Each error fails the task at
+the upsert's position in the completion and leaves history free of upsert events
+(`service/history/api/command_attr_validator.go:355-367` and
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1328-1359 @ v1.32.0`).
+
+A child needs an ID and a type. The edge checks their presence in that order,
+then checks the resolved namespace, ID and type against the 1,000-byte limit.
+For example, 501 copies of `é` take 1,002 bytes. Cron must parse and have a
+next occurrence. A bad expression returns `invalid CronSchedule.` inside
+the child failure with the workflow ID, type and effective namespace
+(`service/history/api/command_attr_validator.go:467-535`,
+`common/dynamicconfig/constants.go:494-499` and `common/backoff/cron.go:15-28 @ v1.32.0`).
+
+The edge retains timing errors from the wire until name mapping succeeds.
+A missing mapping therefore wins over a negative timeout. Continue-as-new
+checks the effective workflow type before the queue. The runtime uses the
+current run's immutable type when the command omits it or supplies an empty
+name. The shared ID limit counts UTF-8 bytes. For example, 500 copies of
+`é` followed by `x` fail with `BadContinueAsNewAttributes` and
+`WorkflowType on ContinueAsNewWorkflowExecutionCommand exceeds length limit.`
+followed by `WorkflowType=`, the full name and ` Length=1001 Limit=1000`.
+This refusal carries no queue text. The lane checks the close for buffered
+events and skips the requested queue on either a mapping or a type failure
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1047-1078`,
+`service/history/api/command_attr_validator.go:397-421` and
+`common/dynamicconfig/constants.go:494-498 @ v1.32.0`).
+
+The queue takes precedence over timeouts. For example, a workflow on a normal queue
+that requests `temporal-sys-per-ns-private` and a run timeout of −1 second
+gets the queue error (`service/history/api/command_attr_validator.go:418-433`,
+`common/tqid/task_queue_validator.go:74-85` and
+`common/primitives/task_queues.go:57-72 @ v1.32.0`).
+
+Child starts and continue-as-new validate the retry policy after applying
+defaults and before decoding search attribute values. A single allowed attempt
+disables retries and skips policy validation. Otherwise a negative backoff
+coefficient or attempt limit fails the task. The default maximum interval
+is 100 times the initial interval in signed 64-bit nanoseconds. For example,
+an initial interval of 100,000,000 seconds makes the default maximum wrap
+to a negative duration and fails validation. A child reports
+`BadStartChildExecutionAttributes` and a successor reports
+`BadContinueAsNewAttributes` with the effective workflow type and queue
+(`service/history/api/command_attr_validator.go:397-453,509-531,570-582`
+and `common/retrypolicy/retry_policy.go:76-140 @ v1.32.0`).
+
+An invalid child priority fails the workflow task after the search attribute
+values pass. A priority key of −1 records
+`BadStartChildExecutionAttributes: priority key can't be negative`.
+If a registered Int also contains text, the task records `BadSearchAttributes`
+instead (`service/history/api/command_attr_validator.go:529-535`,
+`common/priorities/priority_util.go:15-17,51-62` and
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1555-1570 @ v1.32.0`).
+
+A deferred continue-as-new refusal travels with the runtime's successor plan.
+The lane applies the original close up to the failing check. A buffered signal
+produces `UnhandledCommand` and the retry sees the mapping error. An earlier
+timer cancellation can consume the last buffered event. Pending updates alone
+do not block the close (`service/history/api/respondworkflowtaskcompleted/api.go:374-382`
+and `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:934-944,1047-1060 @ v1.32.0`).
+The tentative close supplies inherited names. The runtime discards the
+transition before either run commits and follows normal task failure handling.
+
+#### Commands targeting another namespace
+
+A workflow can start a child, signal a workflow or request cancellation
+in its own namespace. For example, a worker in `orders` can name `orders`
+or leave the destination empty. A different name that resolves to the same
+ID passes too. Tokeira has one cluster, so global namespaces and replication
+are outside this contract.
+
+The edge uses the same value of `system.enableCrossNamespaceCommands` for
+target authorization and command validation throughout a completion. Its
+default is false. Only the conformance registry can enable it. When enabled,
+the edge authorizes each distinct destination and API pair first and
+allows commands between registered local namespaces
+(`common/authorization/interceptor.go:351-416`,
+`common/dynamicconfig/constants.go:144-148` and
+`service/history/api/command_attr_validator.go:585-614 @ v1.32.0`).
+
+The edge resolves each destination at its command's position. Lookup errors
+go directly to the caller. With the switch off, unequal IDs fail the task
+with the command's cause and `cross namespace commands are not allowed`.
+For example, a signal to `shipping` returns `INVALID_ARGUMENT` with
+`BadSignalWorkflowExecutionAttributes: cross namespace commands are not allowed`
+even with a malformed run ID. The first failed attempt records that message
+and discards the completion, including earlier commands.
+
+| Command | Check before comparing IDs | Failure prefix |
+| --- | --- | --- |
+| Start a child | Map search attribute names in the destination | `BadStartChildExecutionAttributes` |
+| Signal an external workflow | Require the execution message | `BadSignalWorkflowExecutionAttributes` |
+| Request external cancellation | Require the command attributes | `BadRequestCancelExternalWorkflowExecutionAttributes` |
+
+A child with an unmapped attribute fails with `BadSearchAttributes`.
+The worker's command retains the target name even when the signal omits
+its execution or the run ID cannot be parsed. This lets authorization and
+lookup run first. All three commands check the target workflow ID after the
+namespace check. Signals and cancellations require a workflow ID, check the
+namespace and workflow ID byte lengths in that order, then validate the run
+ID. For example, an empty workflow ID and run ID `bad` report
+`WorkflowId is not set` with `RunId=bad`. Errors preserve the run ID exactly
+as sent, including the case of a valid UUID
+(`service/history/api/command_attr_validator.go:263-295,308-345,467-505`,
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:173-185,978-1006,1156-1201,1267-1295,1555-1570,1614-1620`
+and `service/history/api/respondworkflowtaskcompleted/api.go:486-512,776-780 @ v1.32.0`).
+
+#### Scheduled activity admission
+
+An activity ID can supply both fairness fields. For example,
+`x-temporal-internal-fairness-key[orders:2.5]send` sets key `orders` and
+weight 2.5, preserving the entire ID and the numeric priority key. The
+edge reads only an exact prefix at the start, takes the text up to the
+first `]` and splits it at the first `:`. The key can be empty. The
+whole weight must parse with Go's `strconv.ParseFloat` at 32 bits. Decimal
+and hexadecimal values, digit separators, unsigned NaN and signed or
+unsigned infinities follow that parser. An overflow or malformed hint
+leaves the original priority untouched, including when absent. A valid
+hint creates a priority if needed before validation. The scheduled event
+carries the resulting priority
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:474-501`
+and `service/history/historybuilder/event_factory.go:238-249 @ v1.32.0`,
+`internal/strconv/atof.go:37-67,171-305,563-576,692-704` and
+`internal/strconv/atoi.go:251-296` in Go 1.26.8).
+
+An invalid activity priority fails the workflow task at the scheduling
+command's position. For example, a key of −1 gives
+`BadScheduleActivityAttributes: invalid priorities: priority key can't be negative`.
+The edge keeps the failure with the command. Only a well-formed queue
+reaches the check against the current run's queue. A name over 1,000 bytes
+fails the length check even if it starts with `temporal-sys-per-ns-`. The
+same limit applies to a sticky queue's normal name
+(`common/tqid/task_queue_validator.go:74-85,106-117,136-145` and
+`common/primitives/task_queues.go:57-71 @ v1.32.0`). Tokeira keeps this
+API limit constant across deployments
+(`common/dynamicconfig/constants.go:494-499 @ v1.32.0`).
+Every schedule requires a queue and a nonempty queue name. The edge
+checks the activity ID and type for presence, validates the defaulted retry
+policy once, then checks the ID and type against the same 1,000-byte limit.
+For example, a missing ID and a negative attempt limit give
+`activityId is not set`. With a 1,001-byte ID the attempt limit wins.
+A missing type gives `activityType is not set`. A 1,001-byte type with a
+valid policy gives `activityType exceeds length limit. Length=1001 Limit=1000`
+even with a negative timeout. Priority comes next and timeouts follow it
+(`service/history/api/command_attr_validator.go:81-129`,
+`chasm/lib/activity/validator.go:65-77,101-128` and
+`common/tqid/task_queue_validator.go:74-117 @ v1.32.0`).
+
+| First invalid priority field | Reason after `invalid priorities: ` |
+| --- | --- |
+| Negative priority key | `priority key can't be negative` |
+| Fairness key longer than 64 UTF-8 bytes | `fairness key length exceeds limit` |
+| Negative fairness weight | `must be greater than zero` |
+
+Zero weight passes. On the first attempt, the server discards the completion,
+records the cause and full message in `WorkflowTaskFailed` and returns the
+same message with `INVALID_ARGUMENT`. A repeated failure on a later attempt
+returns the error without another failure event
+(`common/priorities/priority_util.go:10-17,51-62`,
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:173-185,490-501,1555-1586,1614-1620`
+and `service/history/api/respondworkflowtaskcompleted/api.go:486-520,776-780,1123-1141 @ v1.32.0`).
+
+#### Reported workflow task problems
+
+Describe and visibility use the same two keywords. For example, five
+start-to-close timeouts give `category=WorkflowTaskTimedOut` and
+`cause=WorkflowTaskTimedOutCauseStartToClose`. A failed task gives
+`category=WorkflowTaskFailed` and `cause=WorkflowTaskFailedCause` followed
+by the API cause name or the decimal value of an unknown cause
+(`service/history/workflow/mutable_state_impl.go:7002-7046 @ v1.32.0`,
+`enums/v1/failed_cause.pb.go:205-298` and `enums/v1/workflow.pb.go:731`
+in go.temporal.io/api v1.63.5).
+
+The namespace threshold defaults to five. A positive value enables
+reporting and clearing. The conformance harness supplies the same threshold
+to both readers. A sticky failure and a schedule-to-start timeout do not
+increment the counter. Transient failures count but preserve the most
+recent non-transient cause. Signals leave the report intact. The next
+successful workflow task clears it
+(`common/dynamicconfig/constants.go:368-373`,
+`service/history/workflow/workflow_task_state_machine.go:256-264,873-878,930-952,1003-1019,1048-1093`
+and `service/history/workflow/mutable_state_impl.go:7049-7066 @ v1.32.0`).
+
+Production uses the default threshold. The conformance harness reads its
+override on Describe and when building each visibility image so a test
+can change the threshold mid-run without storing test policy in run state
+(`.kiro/specs/conformance-config-override/`). For example, a zero override
+hides the pair on Describe and in the next image. In Temporal, zero
+prevents adding or clearing a pair, so a previously published pair stays
+in place (`service/history/workflow/workflow_task_state_machine.go:873-878,1088-1093 @ v1.32.0`).
+
+The projection reads the committed counter even when a retry adds no
+history event. Each visibility image contains the current pair only while
+the run reports a problem. A termination can fail a started task and keeps
+any resulting report. A reset uses the rebuilt run's task state and its
+reset failure. Continue-as-new follows a successful task and starts a
+separate run with the command's attributes. No derived pair enters the
+attributes inherited by another run
+(`service/history/workflow/util.go:98-124`,
+`service/history/ndc/workflow_resetter.go:301-317,341-350,587-630,698-710` and
+`service/history/workflow/mutable_state_impl.go:2738-2752 @ v1.32.0`).
+
+Both stores index the predefined KeywordList. For example, a single run
+matching both entries of an `IN` list counts once. A missing pair matches
+`IS NULL`, and a present pair matches `IS NOT NULL`. Count rejects
+`GROUP BY TemporalReportedProblems`
+(`common/searchattribute/sadefs/constants.go:165`,
+`common/persistence/visibility/store/query/converter.go:84-91,117-122,292-304,420-424,467-481`
+and `common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-81,212-232 @ v1.32.0`).
+
+#### Callback URL validation
+
+The edge parses a callback URL before checking the scheme or address.
+For example, `ftp://[` gives
+`invalid callback url: parse "ftp://[": missing ']' in host`.
+The length check comes first. Only the exact reserved URLs bypass parsing.
+An unsupported scheme gives `invalid url: unknown scheme: <url>`, and
+HTTP or HTTPS without a host gives `invalid url: missing host`. Rules see
+the decoded host with its port and without user information. Delivery
+keeps the input URL
+(`chasm/lib/callback/validator.go:49-63` and
+`chasm/lib/callback/config.go:100-149 @ v1.32.0`).
+
+Go quotes the URL up to the fragment delimiter on a base parse failure and
+the entire input on a fragment failure. A space in a host is invalid.
+A path space displays as `%20`. A control byte before the fragment is
+invalid, while the fragment escapes it. The raw query and opaque part
+allow literal percent signs. Invalid escapes elsewhere quote up to three
+input bytes. A bracketed host requires IPv6 and reports the address
+parser's reason. HTTP and HTTPS ports accept any number of decimal digits,
+including zero digits (`net/url/url.go:40,67-76,106-151,369-412,432-639,687-723,750-775,816-864`
+and `net/netip/netip.go:114-190,205-341` in Go 1.26.8).
+
 ## Data Models
 
 ### Pins
@@ -515,6 +990,87 @@ byte-identical across repeated extraction of the same tag.
 directory yields no diff against the checked-in tree.
 
 **Validates: Requirements 1.4**
+
+### Property 10: Finite local cluster listings
+
+For any signed page size, following the returned tokens SHALL visit the
+configured local cluster exactly once and terminate in at most two requests.
+
+**Validates: Requirements 13.2, 13.3, 13.4, 13.5**
+
+### Property 11: Retained search attribute identity
+
+For any admitted keyword and later projection version, a different name
+SHALL never expose that value. Restoring the Keyword definition SHALL expose
+its retained cell. Registering the same name as Text SHALL hide the Keyword
+cell and the next visibility write SHALL expose the string as Text.
+
+**Validates: Requirements 14.7, 14.9, 14.10, 14.12, 14.13**
+
+### Property 12: Visibility advances across a type change
+
+For any stored whole or fractional Double in the signed 32-bit test range, a close
+after re-registration as Int SHALL publish its status, close time and other
+attributes. List SHALL include the converted value exactly when it is a
+whole number within the signed 64-bit range.
+
+**Validates: Requirements 15.6, 15.7**
+
+### Property 13: Child workflow name limits
+
+For any child workflow ID and type near the byte limit, admission SHALL
+reject the first name over 1,000 UTF-8 bytes, checking ID before type.
+A name of exactly 1,000 bytes passes that check.
+
+**Validates: Requirements 15.15**
+
+### Property 14: Effective workflow type length
+
+For any requested and inherited workflow types, a missing mapping SHALL win
+over either name. Otherwise the effective type SHALL fail before a timeout
+exactly when it exceeds 1,000 UTF-8 bytes.
+
+**Validates: Requirements 15.16**
+
+### Property 15: Activity priority order
+
+For any effective activity priority with valid preceding fields, the first invalid
+field in priority key, fairness key and weight order SHALL determine the
+task failure. A valid effective priority SHALL reach the activity command unchanged.
+
+**Validates: Requirements 15.17**
+
+### Property 16: Empty keyword lists survive readback
+
+For any empty JSON array with optional whitespace or a single surrounding
+array, writing the returned workflow attributes again SHALL preserve the
+key exactly when the original bytes differed from `[]`.
+
+**Validates: Requirements 15.9, 15.18, 15.19, 15.20, 15.21**
+
+### Property 17: Fairness fields from the activity ID
+
+For any nonnegative priority key, encodable fairness key of at most 64 bytes
+and finite nonnegative float32 weight, a valid decimal hint SHALL replace
+both fairness fields, preserve the priority key and leave the ID intact.
+
+**Validates: Requirements 15.17, 15.26**
+
+### Property 18: Reported problems belong to one run
+
+For any consecutive count at or above five and a recorded failure or
+timeout, the open image and a termination without a further task SHALL
+contain the same pair. A fresh run and the deletion image SHALL omit it.
+
+**Validates: Requirements 15.28, 15.29**
+
+### Property 19: Callback URL error scope
+
+For any malformed percent escape in a path or fragment, the error SHALL
+quote the offending bytes and include the fragment in the quoted URL
+exactly when the fragment fails.
+
+**Validates: Requirements 15.31**
 
 ### Cross-spec invariant (owned by each delta spec)
 

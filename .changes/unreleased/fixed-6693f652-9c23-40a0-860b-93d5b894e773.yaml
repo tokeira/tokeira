@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus polls continue immediately even when the worker registry cannot record a heartbeat, including for scoped workers.
+time: 2026-12-20T17:09:26+00:00
+custom:
+    Slice: 6693f652-9c23-40a0-860b-93d5b894e773

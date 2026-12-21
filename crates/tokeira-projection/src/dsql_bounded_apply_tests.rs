@@ -503,7 +503,7 @@ impl Live {
         }
         Ok(Prepared {
             memo: tokeira_storage::dsql::codec::encode(&row.memo)?,
-            image: super::ImageAttributes::build(&resolved, false)?,
+            image: super::ImageAttributes::build(&resolved)?,
             version: super::Version::of_row(&row),
             record,
             row,

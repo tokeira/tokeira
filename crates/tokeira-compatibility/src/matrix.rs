@@ -34,20 +34,12 @@ const TEMPORAL_GA_ENABLED: FeatureCatalogMetadata = FeatureCatalogMetadata {
     prerequisites: NO_PREREQUISITES,
 };
 
-const TEMPORAL_GA_UNAVAILABLE: FeatureCatalogMetadata = FeatureCatalogMetadata {
-    origin: FeatureOrigin::TemporalV1_31,
-    conformance: ConformanceDisposition::InSurface,
-    temporal_maturity: TemporalMaturity::GeneralAvailability,
-    temporal_default: DefaultPosture::Enabled,
-    tokeira_default: DefaultPosture::Unavailable,
-    enablement: FeatureEnablement {
-        kind: EnablementKind::Unavailable,
-        reference: None,
-    },
-    scopes: NO_POLICY_SCOPE,
-    mutability: PolicyMutability::NotApplicable,
-    guidance: "Unavailable in Tokeira; no production enablement mechanism exists.",
-    prerequisites: NO_PREREQUISITES,
+/// Availability depends on the requested RPC because only local discovery
+/// makes sense without replication peers.
+const REMOTE_CLUSTER_CATALOG: FeatureCatalogMetadata = FeatureCatalogMetadata {
+    tokeira_default: DefaultPosture::Conditional,
+    guidance: "ListClusters returns the local cluster. AddOrUpdateRemoteCluster and RemoveRemoteCluster return UNIMPLEMENTED.",
+    ..TEMPORAL_GA_ENABLED
 };
 
 const TEMPORAL_EXPERIMENTAL_EXCLUDED: FeatureCatalogMetadata = FeatureCatalogMetadata {
@@ -625,7 +617,7 @@ const REPORTED_PROBLEMS_EVIDENCE: &[CompatibilityEvidence] = &[
     },
     CompatibilityEvidence {
         kind: crate::CompatibilityEvidenceKind::Test,
-        reference: "apps/tokeirad/src/lib.rs::reported_problem_search_attribute_has_exact_v131_keyword_list",
+        reference: "crates/tokeira-engine/src/manual/tests/attributes.rs::reported_problems_match_describe_list_and_count_until_success",
     },
 ];
 
@@ -1113,27 +1105,30 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         }],
     },
     FeatureEntry {
-        catalog: TEMPORAL_GA_UNAVAILABLE,
+        catalog: REMOTE_CLUSTER_CATALOG,
         id: "remote-cluster",
         name: "Remote cluster administration",
-        state: FeatureState::Unsupported,
+        state: FeatureState::Partial,
         surfaces: REMOTE_CLUSTER_SURFACES,
         capability_field: None,
         dynamic_config_key: None,
         rpcs: REMOTE_CLUSTER_RPCS,
-        notes: "Multi-cluster administration is outside the current deployment model.",
-        evidence: MATRIX_AUDIT_EVIDENCE,
+        notes: "ListClusters returns the configured local cluster. Adding, updating and removing remote clusters are unsupported.",
+        evidence: &[CompatibilityEvidence {
+            kind: crate::CompatibilityEvidenceKind::Test,
+            reference: "tokeira-engine list_clusters_uses_the_running_engines_configuration, service/frontend/operator_handler.go:714-750 @ v1.32.0",
+        }],
     },
     FeatureEntry {
         catalog: TEMPORAL_GA_ENABLED,
         id: "reported-problems-search-attribute",
         name: "Workflow task reported problems",
-        state: FeatureState::Partial,
+        state: FeatureState::Implemented,
         surfaces: REPORTED_PROBLEMS_SURFACES,
         capability_field: None,
         dynamic_config_key: None,
         rpcs: EMPTY_RPCS,
-        notes: "Describe derives the v1.31.0 TemporalReportedProblems KeywordList from kernel-state consecutive-problem accounting (failures and start-to-close timeouts, sticky-suppressed and cleared on WFT success, per failWorkflowTask @ v1.31.0) at the pinned default threshold of five; the last non-transient problem supplies the Failed or TimedOut category pair. The accumulator is durable with the run's hot state. Visibility-index projection of the attribute (v1.31.0 upserts it for ListWorkflowExecutions) remains open — the attribute currently surfaces on Describe only.",
+        notes: "Describe, List and Count share the TemporalReportedProblems KeywordList. Five consecutive counted workflow task failures or start-to-close timeouts expose the last non-transient category and cause. A successful task clears the pair (service/history/workflow/workflow_task_state_machine.go:873-878,1048-1093 @ v1.32.0).",
         evidence: REPORTED_PROBLEMS_EVIDENCE,
     },
     FeatureEntry {
@@ -1170,13 +1165,16 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         catalog: TEMPORAL_GA_ENABLED,
         id: "search-attributes",
         name: "Search attributes",
-        state: FeatureState::Partial,
+        state: FeatureState::Implemented,
         surfaces: SEARCH_ATTRIBUTE_SURFACES,
         capability_field: None,
         dynamic_config_key: Some("compat.search_attributes"),
         rpcs: SEARCH_ATTRIBUTE_RPCS,
-        notes: "Search-attribute administration interacts with visibility projection and remains experimental.",
-        evidence: MATRIX_AUDIT_EVIDENCE,
+        notes: "Operators can add, list and remove custom search attributes by namespace. Values stay with their name. Visibility writes and workflow Describe use the current registered type.",
+        evidence: &[CompatibilityEvidence {
+            kind: crate::CompatibilityEvidenceKind::Test,
+            reference: "tokeira-engine remove_search_attributes_controls_queries_and_returned_values, service/frontend/operator_handler.go:412-467 @ v1.32.0",
+        }],
     },
     FeatureEntry {
         catalog: TASK_QUEUE_MANAGEMENT_CATALOG,

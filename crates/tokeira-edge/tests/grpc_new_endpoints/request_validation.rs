@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokeira_edge::grpc::deadline::CallDeadlineLayer;
 use tokeira_proto::{
     common::{
-        ActivityType, Payload, Payloads, ResetOptions, RetryPolicy, SearchAttributes,
+        ActivityType, Payload, Payloads, Priority, ResetOptions, RetryPolicy, SearchAttributes,
         WorkflowExecution, reset_options::Target,
     },
     failure::{Failure, failure::FailureInfo},
@@ -49,6 +49,12 @@ use workflowservice::{
     },
     start_batch_operation_request::Operation as BatchOperation,
 };
+
+#[path = "command_validation.rs"]
+mod command_validation;
+
+#[path = "keyword_list_presence.rs"]
+mod keyword_list_presence;
 
 const TIME_SKIPPING: &str = "The Time-Skipping feature is not enabled for namespace.";
 const QUEUE: &str = "validation";
@@ -945,7 +951,7 @@ fn attributes(fields: &[(&str, Payload)]) -> Option<SearchAttributes> {
     })
 }
 
-/// A service whose `default` namespace has registered three custom attributes.
+/// A service whose `default` namespace has registered custom attributes.
 async fn grpc_with_registered_attributes() -> WorkflowServiceGrpc {
     use tokeira_projection::{InMemoryVisibilityStore, SearchAttrType, VisibilityStore};
     let registry = InMemoryVisibilityStore::default();
@@ -953,6 +959,8 @@ async fn grpc_with_registered_attributes() -> WorkflowServiceGrpc {
         ("CustomKeyword", SearchAttrType::Keyword),
         ("CustomInt", SearchAttrType::Int),
         ("CustomList", SearchAttrType::KeywordList),
+        ("SpacedList", SearchAttrType::KeywordList),
+        ("ClearedList", SearchAttrType::KeywordList),
     ] {
         registry
             .register_attr(
@@ -3666,6 +3674,218 @@ fn legacy_reply(
         }),
         ..Default::default()
     }
+}
+
+async fn assert_command_failure(
+    commands: Vec<Command>,
+    cause: enums::WorkflowTaskFailedCause,
+    message: &str,
+) {
+    let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+    assert_command_failure_on(grpc, commands, cause, message).await;
+}
+
+async fn assert_command_failure_on(
+    grpc: WorkflowServiceGrpc,
+    commands: Vec<Command>,
+    cause: enums::WorkflowTaskFailedCause,
+    message: &str,
+) {
+    let run = grpc
+        .start_workflow_execution(Request::new(start_request("parent")))
+        .await
+        .unwrap()
+        .into_inner();
+    let task = legacy_poll(&grpc, false).await;
+    let error = grpc
+        .respond_workflow_task_completed(Request::new(legacy_reply(
+            task.task_token,
+            false,
+            commands,
+        )))
+        .await
+        .unwrap_err();
+    assert_eq!(refused(error), message);
+    let history = run_history(&grpc, "parent", &run.run_id).await;
+    let failures: Vec<_> = history
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => Some(failed),
+            Some(
+                Attributes::WorkflowTaskCompletedEventAttributes(_)
+                | Attributes::ActivityTaskScheduledEventAttributes(_)
+                | Attributes::WorkflowExecutionContinuedAsNewEventAttributes(_)
+                | Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(_)
+                | Attributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(_)
+                | Attributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(_),
+            ) => panic!("command took effect"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].cause, cause as i32);
+    assert_eq!(failures[0].failure.as_ref().unwrap().message, message);
+}
+
+#[tokio::test]
+async fn continue_as_new_type_limit_precedes_queue_and_timeout() {
+    let name = "é".repeat(500) + "x";
+    for bad_queue in [false, true] {
+        let mut command = continue_with_build(None);
+        let Some(command::Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(attrs)) =
+            &mut command.attributes
+        else {
+            unreachable!()
+        };
+        attrs.workflow_type = Some(tokeira_proto::common::WorkflowType { name: name.clone() });
+        if bad_queue {
+            attrs.task_queue = Some(TaskQueue {
+                name: "temporal-sys-per-ns-private".into(),
+                ..Default::default()
+            });
+            attrs.workflow_run_timeout = Some(prost_types::Duration {
+                seconds: -1,
+                nanos: 0,
+            });
+        }
+        assert_command_failure(
+            vec![command],
+            enums::WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+            &format!("BadContinueAsNewAttributes: WorkflowType on ContinueAsNewWorkflowExecutionCommand exceeds length limit. WorkflowType={name} Length=1001 Limit=1000"),
+        ).await;
+    }
+}
+
+fn activity_command(change: impl FnOnce(&mut ScheduleActivityTaskCommandAttributes)) -> Command {
+    let mut command = schedule_on_deployment_queue();
+    let Some(command::Attributes::ScheduleActivityTaskCommandAttributes(attrs)) =
+        &mut command.attributes
+    else {
+        unreachable!()
+    };
+    change(attrs);
+    command
+}
+
+#[tokio::test]
+async fn schedule_activity_queue_length_precedes_reservation_and_priority() {
+    let prefix = "temporal-sys-per-ns-";
+    for sticky in [false, true] {
+        let command = activity_command(|attrs| {
+            attrs.priority = Some(Priority {
+                priority_key: -1,
+                ..Default::default()
+            });
+            let queue = attrs.task_queue.as_mut().unwrap();
+            if sticky {
+                queue.name = format!("{prefix}private");
+                queue.kind = enums::TaskQueueKind::Sticky as i32;
+                queue.normal_name = "a".repeat(1001);
+            } else {
+                queue.name = format!("{prefix}{}", "a".repeat(1001 - prefix.len()));
+            }
+        });
+        assert_command_failure(
+            vec![command],
+            enums::WorkflowTaskFailedCause::BadScheduleActivityAttributes,
+            "BadScheduleActivityAttributes: taskQueue length exceeds limit",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn schedule_activity_priority_fails_the_task_before_timeouts() {
+    for (priority, reason) in [
+        (
+            Priority {
+                priority_key: -1,
+                ..Default::default()
+            },
+            "priority key can't be negative",
+        ),
+        (
+            Priority {
+                fairness_key: "é".repeat(33),
+                ..Default::default()
+            },
+            "fairness key length exceeds limit",
+        ),
+        (
+            Priority {
+                fairness_weight: -1.0,
+                ..Default::default()
+            },
+            "must be greater than zero",
+        ),
+    ] {
+        let command = activity_command(|attrs| {
+            if priority.priority_key == 0 {
+                attrs.start_to_close_timeout = Some(prost_types::Duration {
+                    seconds: -1,
+                    nanos: 0,
+                });
+            }
+            attrs.priority = Some(priority);
+        });
+        assert_command_failure(
+            vec![command],
+            enums::WorkflowTaskFailedCause::BadScheduleActivityAttributes,
+            &format!("BadScheduleActivityAttributes: invalid priorities: {reason}"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn schedule_activity_priority_respects_earlier_commands_and_fields() {
+    let invalid = || {
+        Some(Priority {
+            priority_key: -1,
+            ..Default::default()
+        })
+    };
+    let bad_policy = || {
+        Some(RetryPolicy {
+            maximum_attempts: -1,
+            ..Default::default()
+        })
+    };
+    let cause = enums::WorkflowTaskFailedCause::BadScheduleActivityAttributes;
+    let retry =
+        "BadScheduleActivityAttributes: MaximumAttempts cannot be negative on retry policy.";
+    assert_command_failure(
+        vec![
+            activity_command(|attrs| attrs.retry_policy = bad_policy()),
+            activity_command(|attrs| attrs.priority = invalid()),
+        ],
+        cause,
+        retry,
+    )
+    .await;
+    let command = activity_command(|attrs| {
+        attrs.priority = invalid();
+        attrs.retry_policy = bad_policy();
+    });
+    assert_command_failure(vec![command], cause, retry).await;
+    let command = activity_command(|attrs| {
+        attrs.priority = invalid();
+        attrs.activity_type = Some(ActivityType {
+            name: "t".repeat(1001),
+        });
+    });
+    assert_command_failure(
+        vec![command],
+        cause,
+        "BadScheduleActivityAttributes: activityType exceeds length limit. Length=1001 Limit=1000",
+    )
+    .await;
+    let command = activity_command(|attrs| {
+        attrs.priority = invalid();
+        attrs.task_queue.as_mut().unwrap().name = "temporal-sys-per-ns-private".into();
+    });
+    assert_command_failure(vec![command], cause,
+        "BadScheduleActivityAttributes: cannot use internal per-namespace task queue:temporal-sys-per-ns-private (in parent component task queue: validation)").await;
 }
 
 #[tokio::test]

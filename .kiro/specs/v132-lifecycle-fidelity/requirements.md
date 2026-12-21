@@ -1471,6 +1471,29 @@ gives the next run 5 seconds for both.
    use the recorded timeouts unchanged. For example, a close with no run
    timeout still starts a run with no run timeout even if its predecessor
    had a 30-second timeout.
+7. WHEN a continue-as-new or child command has no run or execution limit,
+   THE edge SHALL render a present zero run timeout on the command event and
+   the new run's started event. For example, history JSON contains
+   `"workflowRunTimeout":"0s"` and protobuf contains an empty duration
+   message (`service/history/api/command_attr_validator.go:435-445,551-553 @ v1.32.0`).
+8. WHEN a fresh start omits both limits, THE edge SHALL omit both fields,
+   including on a retry or cron run that copies this start. An execution
+   limit alone supplies the run limit. THE edge SHALL keep the resolved
+   workflow task timeout present, including on the scheduled task
+   (`service/history/api/create_workflow_util.go:328-354,368-394`,
+   `service/history/workflow/retry.go:180-189,251-253` and
+   `service/history/workflow/workflow_task_state_machine.go:353-369 @ v1.32.0`).
+9. WHEN a fresh start, scheduled start or child command specifies a run
+   limit or an execution limit, THE server SHALL use the smallest positive
+   duration as the run limit. A zero or missing limit is unlimited.
+   For example, a 90-second run with a 30-second execution limit records
+   30 seconds for each. Two zero limits create no deadline
+   (`service/history/api/create_workflow_util.go:333-338,363-374` and
+   `service/history/api/command_attr_validator.go:551-553 @ v1.32.0`).
+10. WHEN a schedule fires, THE server SHALL resolve timeouts for that start
+    without changing the action returned by `DescribeSchedule`. For example,
+    the action still shows the requested 90-second run limit
+    (`service/worker/scheduler/workflow.go:1152-1162,1513-1521 @ v1.32.0`).
 
 ## Iteration and Feedback Notes
 

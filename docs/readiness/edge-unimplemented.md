@@ -19,10 +19,8 @@ only; _No (n/N)_ = `tasks.md` exists, n of N tasks checked.
 
 | RPC | Service | How it stubs | Owning spec | Spec implemented |
 |-----|---------|--------------|-------------|------------------|
-| `RemoveSearchAttributes` | Operator | `unimplemented` | — (no spec) | No spec |
 | `AddOrUpdateRemoteCluster` | Operator | `unimplemented` | `api-conformance-remote-cluster` (registry only) | No (0/14) |
 | `RemoveRemoteCluster` | Operator | `unimplemented` | `api-conformance-remote-cluster` (registry only) | No (0/14) |
-| `ListClusters` | Operator | `unimplemented` | `api-conformance-remote-cluster` (registry only) | No (0/14) |
 
 ## Cross-reference with supported.md (minimality)
 
@@ -36,8 +34,7 @@ This list is **minimal and complete** when:
 
 | Entry | supported.md feature area |
 |-------|---------------------------|
-| `RemoveSearchAttributes` | Search attributes (operator) |
-| `AddOrUpdateRemoteCluster`, `RemoveRemoteCluster`, `ListClusters` | Remote-cluster registry |
+| `AddOrUpdateRemoteCluster`, `RemoveRemoteCluster` | Remote-cluster registry |
 
 To re-verify, confirm each row still maps to a `supported.md` feature area and check the
 reason for each in-surface `UNIMPLEMENTED` response omitted from this list.

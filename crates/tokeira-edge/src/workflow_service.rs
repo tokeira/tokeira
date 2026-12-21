@@ -99,6 +99,7 @@ use crate::{
     scoped_worker_session::{
         ScopedWorkerPollSession, ScopedWorkerSessionKey, ScopedWorkerSessionRegistry,
     },
+    search_attribute_admission::{standard_attribute, type_name},
     translate::{
         ActivityTarget, CountActivityExecutionsResponse, CountWorkflowExecutionsRequest,
         CountWorkflowExecutionsResponse, DeleteWorkflowExecutionRequest, DescribeTaskQueueRequest,
@@ -781,6 +782,21 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         _deployment: tokeira_runtime::CompletionDeployment,
     ) -> Result<WorkflowMutationOutcome> {
         self.complete_workflow_task(req).await
+    }
+
+    /// A deferred refusal must reach the lane with the original close.
+    /// Runtimes without that capability cannot safely accept this task.
+    async fn complete_workflow_task_with_validation(
+        &self,
+        req: WorkflowTaskCompletedRequest,
+        deployment: tokeira_runtime::CompletionDeployment,
+        successor_error: Option<tokeira_runtime::ContinueAsNewError>,
+    ) -> Result<WorkflowMutationOutcome> {
+        if successor_error.is_some() {
+            anyhow::bail!("continue-as-new validation unavailable");
+        }
+        self.complete_workflow_task_with_deployment(req, deployment)
+            .await
     }
 
     /// Check the page against the started task without consuming it. A
@@ -1592,7 +1608,8 @@ pub struct WorkflowService {
     router: Arc<dyn EdgeRouter>,
     history_waiters: HistoryWaitRegistry,
     worker_registry: WorkerRegistry,
-    heartbeat_store: Arc<dyn HeartbeatStore>,
+    /// Worker reads and observations must use the same namespace route.
+    pub(crate) inventory: crate::grpc::worker_registry::Registry,
     schedule_store: Arc<ScheduleStore>,
     task_queue_config_store: Arc<dyn TaskQueueConfigStore>,
     worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore>,
@@ -1973,19 +1990,24 @@ impl WorkflowService {
     pub(crate) async fn authorize_scoped_worker_shutdown(
         &self,
         context: &EdgeContext,
-        request_namespace: &str,
-        worker_instance_key: &str,
-        worker_identity: &str,
-        normal_task_queue: &str,
-        sticky_task_queue: Option<&str>,
+        req: &tokeira_proto::workflowservice::ShutdownWorkerRequest,
+        observation_only: bool,
     ) -> EdgeResult<()> {
         self.interceptors
             .authorize_worker_target(
                 context,
                 Action::ShutdownWorker,
-                tokeira_auth::WorkerTarget::TaskQueue { normal_task_queue },
+                tokeira_auth::WorkerTarget::TaskQueue {
+                    normal_task_queue: &req.task_queue,
+                },
             )
             .await?;
+        // Only the entry node owns the poll session. The owner of the
+        // registry can record an authorized heartbeat but cannot cancel a
+        // poll or unload a queue on the strength of a forwarding marker.
+        if observation_only {
+            return Ok(());
+        }
         let Some(claims) = context.claims.as_ref() else {
             return Ok(());
         };
@@ -1993,19 +2015,18 @@ impl WorkflowService {
             return Ok(());
         };
         let key = ScopedWorkerSessionKey {
-            namespace_id: resolved_namespace_id(context, request_namespace)?,
+            namespace_id: resolved_namespace_id(context, &req.namespace)?,
             subject: claims.subject.clone(),
-            worker_instance_key: WorkerInstanceKey(worker_instance_key.to_owned()),
+            worker_instance_key: WorkerInstanceKey(req.worker_instance_key.clone()),
         };
         self.scoped_worker_sessions
             .authorize_shutdown(
                 &key,
                 scope,
-                &WorkerIdentity(worker_identity.to_owned()),
-                &TaskQueueName(normal_task_queue.to_owned()),
-                sticky_task_queue
-                    .filter(|queue| !queue.is_empty())
-                    .map(|queue| TaskQueueName(queue.to_owned()))
+                &WorkerIdentity(req.identity.clone()),
+                &TaskQueueName(req.task_queue.clone()),
+                (!req.sticky_task_queue.is_empty())
+                    .then(|| TaskQueueName(req.sticky_task_queue.clone()))
                     .as_ref(),
                 None,
                 context.received_at,
@@ -2218,10 +2239,10 @@ impl WorkflowService {
             nexus_registry: Default::default(),
             nexus_http_waiters: NexusHttpWaiterRegistry::default(),
             long_polls,
+            inventory: crate::grpc::worker_registry::Registry::new(router.clone(), heartbeat_store),
             router,
             history_waiters,
             worker_registry,
-            heartbeat_store,
             schedule_store,
             task_queue_config_store,
             worker_task_provenance: Arc::new(tokeira_storage::InMemoryStore::default()),
@@ -2389,11 +2410,12 @@ impl WorkflowService {
     }
 
     pub fn heartbeat_store(&self) -> Arc<dyn HeartbeatStore> {
-        self.heartbeat_store.clone()
+        self.inventory.store()
     }
 
     pub fn with_heartbeat_store(mut self, heartbeat_store: Arc<dyn HeartbeatStore>) -> Self {
-        self.heartbeat_store = heartbeat_store;
+        self.inventory =
+            crate::grpc::worker_registry::Registry::new(self.router.clone(), heartbeat_store);
         self
     }
 
@@ -2788,7 +2810,7 @@ impl WorkflowService {
     ///
     /// A fault translation found among the checks v1.31.0 makes after the
     /// search attributes is refused here, after them.
-    async fn admit_start_search_attributes(
+    pub(crate) async fn admit_start_search_attributes(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         namespace: &str,
@@ -3025,7 +3047,7 @@ impl WorkflowService {
     pub async fn poll_nexus_task_queue(
         &self,
         headers: &HeaderMap,
-        req: crate::translate::nexus::PollNexusTaskQueueRequest,
+        mut req: crate::translate::nexus::PollNexusTaskQueueRequest,
     ) -> EdgeResult<Option<crate::translate::nexus::PollNexusTaskQueueResponse>> {
         let namespace_label = req.namespace.clone();
         let client_name = nexus_client_name(headers);
@@ -3070,15 +3092,20 @@ impl WorkflowService {
                         ),
                     )
                     .await?;
-                // Count the poll where v1.31.0 does: straight after authorization, before any
-                // check of the poll's own (see `LongPollGate`). The permit lives as long as this
-                // future, so every end of the poll, the caller's disconnect included, releases
-                // its place.
-                let _permit = self.long_polls.try_acquire()?;
-                crate::long_poll::validate_task_poll_timeout(
-                    req.caller_deadline,
-                    tokio::time::Instant::now(),
-                )?;
+                // Treat any marked request as observation-only even though
+                // outbound observations use RecordWorkerHeartbeat. A marked
+                // request must never claim a task or consume a poll permit.
+                let forwarded = crate::grpc::worker_registry::observation_only(headers);
+                let _permit = if forwarded {
+                    None
+                } else {
+                    let permit = self.long_polls.try_acquire()?;
+                    crate::long_poll::validate_task_poll_timeout(
+                        req.caller_deadline,
+                        tokio::time::Instant::now(),
+                    )?;
+                    Some(permit)
+                };
                 // Nexus admits heartbeat observations after identity validation
                 // even if versioning later fails (service/frontend/workflow_handler.go:6287-6335 @ v1.32.0).
                 validate_poll_task_queue(
@@ -3087,77 +3114,47 @@ impl WorkflowService {
                     req.normal_task_queue.as_deref(),
                 )?;
                 check_worker_identity(&req.worker_identity)?;
-                let heartbeat_count = req.worker_heartbeats.len();
-                let heartbeats = req
-                    .worker_heartbeats
-                    .into_iter()
-                    .map(|proto| {
-                        worker_heartbeat::worker_heartbeat_from_proto(
-                            namespace_id,
-                            proto,
-                            context.received_at,
-                            context.auth_principal.as_ref(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let scoped_worker = context
-                    .claims
-                    .as_ref()
-                    .is_some_and(|claims| claims.worker_scope.is_some());
-                if scoped_worker {
-                    for heartbeat in &heartbeats {
-                        self.authorize_worker_heartbeat(
-                            &context,
-                            Action::PollNexusTaskQueue,
-                            heartbeat,
-                        )
-                        .await?;
-                    }
-                }
-                match self.heartbeat_store.insert_batch(heartbeats.clone()) {
-                    Ok(()) => {
-                        for heartbeat in heartbeats {
-                            let key = heartbeat.worker_instance_key;
-                            let active = heartbeat.status.0 != 3;
-                            tokeira_runtime::metrics::record_worker_heartbeat_accepted(
+                let scoped_worker = is_scoped_worker(&context);
+                if !req.worker_heartbeats.is_empty() {
+                    let heartbeats = req
+                        .worker_heartbeats
+                        .iter()
+                        .cloned()
+                        .map(|proto| {
+                            worker_heartbeat::worker_heartbeat_from_proto(
                                 namespace_id,
-                                &key,
-                            );
-                            tokeira_runtime::metrics::record_worker_heartbeat_active(
-                                namespace_id,
-                                &key,
-                                active,
-                            );
+                                proto,
+                                context.received_at,
+                                context.auth_principal.as_ref(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if scoped_worker {
+                        for heartbeat in &heartbeats {
+                            self.authorize_worker_heartbeat(
+                                &context,
+                                Action::PollNexusTaskQueue,
+                                heartbeat,
+                            )
+                            .await?;
                         }
                     }
-                    Err(error) if scoped_worker => {
-                        tokeira_runtime::metrics::record_worker_heartbeat_rejected(
-                            &req.namespace,
-                            "store_error",
-                        );
-                        return Err(EdgeError::Internal(error.to_string()));
+                    if forwarded {
+                        self.inventory
+                            .accept_forwarded(
+                                namespace_id,
+                                &req.namespace,
+                                req.worker_heartbeats,
+                                heartbeats,
+                            )
+                            .await?;
+                        return Ok(None);
                     }
-                    Err(error) => {
-                        // Temporal dispatches this observation batch
-                        // asynchronously and does not fail the Nexus poll when
-                        // matching cannot record it (`workflow_handler.go:
-                        // 5957-5978 @ v1.31.0`).
-                        tokeira_runtime::metrics::record_worker_heartbeat_rejected(
-                            &req.namespace,
-                            "store_error",
-                        );
-                        tracing::warn!(
-                            ?error,
-                            namespace = %req.namespace,
-                            "failed to record Nexus-piggybacked worker heartbeat batch"
-                        );
-                    }
+                    self.inventory
+                        .observe_nexus(headers, namespace_id, &mut req, heartbeats);
+                } else if forwarded {
+                    return Ok(None);
                 }
-                tracing::debug!(
-                    namespace = %req.namespace,
-                    heartbeat_count,
-                    "recorded Nexus-piggybacked worker heartbeats"
-                );
                 validate_poll_versioning(
                     req.versioning,
                     req.is_sticky,
@@ -4802,6 +4799,41 @@ impl WorkflowService {
             .map_err(|error| EdgeError::BadRequest(error.to_string()))
     }
 
+    /// An authored clear has no stored value from which to infer a type.
+    /// DescribeSchedule fills in missing types on the response only, using
+    /// the current definitions and preserving any type the caller supplied
+    /// (service/frontend/workflow_handler.go:4510-4514,4573-4586,4612-4617
+    /// and common/searchattribute/search_attirbute.go:31-43 @ v1.32.0).
+    pub(crate) async fn annotate_schedule_action_attributes(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        attributes: &mut tokeira_proto::common::SearchAttributes,
+    ) -> EdgeResult<()> {
+        let registered = if attributes.indexed_fields.iter().any(|(name, value)| {
+            !value.metadata.contains_key("type") && standard_attribute(name).is_none()
+        }) {
+            self.visibility
+                .registered_search_attributes(namespace_id)
+                .await?
+        } else {
+            None
+        };
+        for (name, value) in &mut attributes.indexed_fields {
+            if value.metadata.contains_key("type") {
+                continue;
+            }
+            let kind = standard_attribute(name)
+                .map(|attribute| attribute.attr_type)
+                .or_else(|| registered.as_ref()?.get(name).copied());
+            if let Some(kind) = kind {
+                value
+                    .metadata
+                    .insert("type".into(), type_name(kind).as_bytes().to_vec());
+            }
+        }
+        Ok(())
+    }
+
     /// The schedule's tracked workflows that are still running, as describe
     /// reports them.
     ///
@@ -4974,6 +5006,11 @@ impl WorkflowService {
         );
         let run_id = RunId(self.identities().next_uuid());
         let run_key = RunKey::derive(namespace_id, &workflow_id, run_id);
+        let (workflow_execution_timeout, workflow_run_timeout) =
+            tokeira_runtime::resolve_workflow_start_timeouts(
+                entry.action.start_workflow.workflow_execution_timeout,
+                entry.action.start_workflow.workflow_run_timeout,
+            );
         let request = StartRequest {
             run_key,
             advice_policy: tokeira_runtime::continue_as_new_advice_policy(),
@@ -4990,8 +5027,8 @@ impl WorkflowService {
                 schedule_id,
                 nominal_time,
             ),
-            workflow_execution_timeout: entry.action.start_workflow.workflow_execution_timeout,
-            workflow_run_timeout: entry.action.start_workflow.workflow_run_timeout,
+            workflow_execution_timeout,
+            workflow_run_timeout,
             workflow_task_timeout: entry
                 .action
                 .start_workflow
@@ -6127,6 +6164,7 @@ impl WorkflowService {
         reply: &WorkerReply<tokeira_types::WorkflowTaskToken>,
         targets: Vec<(usize, &str, Action)>,
         reached: usize,
+        allow_cross_namespace: bool,
     ) -> EdgeResult<(
         HashMap<String, tokeira_types::NamespaceId>,
         Option<(usize, TargetNamespaceRefusal)>,
@@ -6154,7 +6192,7 @@ impl WorkflowService {
             );
             return Err(scoped_worker_denied());
         }
-        if cross_namespace_commands_enabled() {
+        if allow_cross_namespace {
             for (target_namespace, action) in &distinct {
                 self.interceptors
                     .authorize_existing_context(&reply.context, *action, target_namespace)
@@ -6258,6 +6296,7 @@ impl WorkflowService {
         headers: &HeaderMap,
         reply: &WorkerReply<tokeira_types::WorkflowTaskToken>,
         completion: AdmittedCompletion,
+        allow_cross_namespace: bool,
     ) -> EdgeResult<(
         RespondWorkflowTaskCompletedRequest,
         HashMap<String, tokeira_types::NamespaceId>,
@@ -6290,7 +6329,7 @@ impl WorkflowService {
                     req.commands.len()
                 };
                 let (bindings, refusal) = self
-                    .admit_completion_targets(reply, targets, reached)
+                    .admit_completion_targets(reply, targets, reached, allow_cross_namespace)
                     .await?;
                 if let Some(message) = sequence {
                     // The kernel refuses this once the task matches.
@@ -6302,12 +6341,14 @@ impl WorkflowService {
                     }];
                     req.command_sizes = vec![Default::default()];
                     req.command_annotations.clear();
+                    req.command_admission.clear();
                 } else if let Some((index, refusal)) = refusal {
                     // Nothing after the refused command is reached, and
                     // nothing before it may be skipped.
                     req.commands.truncate(index);
                     req.command_sizes.truncate(index);
                     req.command_annotations.retain(|at, _| *at < index);
+                    req.command_admission.retain(|at, _| *at < index);
                     req.commands
                         .push(WorkflowCommand::UnresolvedTargetNamespace { refusal });
                     if req.command_sizes.len() == index {
@@ -6368,7 +6409,7 @@ impl WorkflowService {
                         .collect()
                 };
                 let (bindings, target_refusal) = self
-                    .admit_completion_targets(reply, targets, reached)
+                    .admit_completion_targets(reply, targets, reached, allow_cross_namespace)
                     .await?;
                 // Only the commands before a missing target are reached, so
                 // only they can answer from the Nexus registry.
@@ -6436,8 +6477,11 @@ impl WorkflowService {
             None,
             None,
             async move {
+                // A live override must never enable a target we skipped
+                // authorizing, even if it changes while a lookup is in flight.
+                let allow_cross_namespace = cross_namespace_commands_enabled();
                 let (mut req, bindings) = self
-                    .admit_completion_commands(headers, &reply, completion)
+                    .admit_completion_commands(headers, &reply, completion, allow_cross_namespace)
                     .await?;
                 let WorkerReply {
                     token: task_token,
@@ -6500,19 +6544,48 @@ impl WorkflowService {
                 let query_only = task_token.logical_seq.0 == 0;
                 let deployment = req.completion_deployment;
                 let results = std::mem::take(&mut req.query_results);
+                let command_admission = std::mem::take(&mut req.command_admission);
                 let mut req = to_internal::workflow_task_completed_with_token(
-                    req, task_token, &context, self.clock().now(),
-                ).map_err(EdgeError::from)?;
+                    req,
+                    task_token,
+                    &context,
+                    self.clock().now(),
+                )
+                .map_err(EdgeError::from)?;
                 // A missing target needs no early check: its placeholder is
                 // refused only after the lane's version check. A failed
                 // search-attribute registry read would end the call first, so
                 // it must not mask a version refusal
                 // (service/history/api/respondworkflowtaskcompleted/api.go:202-283
                 // and service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1179 @ v1.32.0).
-                let reads_search_attributes = req.commands.iter().any(|command| matches!(command.semantic_command(),
-                    WorkflowCommand::UpsertSearchAttributesPatch(_)));
+                let reads_search_attributes = command_admission
+                    .values()
+                    .any(|entry| entry.search_attributes.is_some())
+                    || req.commands.iter().enumerate().any(|(index, command)| {
+                        match command.semantic_command() {
+                            WorkflowCommand::UpsertSearchAttributesPatch(_) => true,
+                            // A nil value drops out of history but its wire
+                            // key still needs a mapping in the target namespace.
+                            WorkflowCommand::StartChildWorkflow {
+                                search_attributes, ..
+                            }
+                            | WorkflowCommand::ContinueAsNew {
+                                search_attributes, ..
+                            } => req
+                                .command_sizes
+                                .get(index)
+                                .and_then(|sizes| sizes.search_attributes.as_ref())
+                                .map_or_else(
+                                    || !search_attributes.0.is_empty(),
+                                    |sizes| !sizes.value_sizes.is_empty(),
+                                ),
+                            _ => false,
+                        }
+                    });
                 if reads_search_attributes && !query_only {
-                    self.runtime.preflight_workflow_task_completion(&req, deployment).await
+                    self.runtime
+                        .preflight_workflow_task_completion(&req, deployment)
+                        .await
                         .map_err(|error| completion_error(error, &bytes))?;
                 }
                 // Reuse the admitted source and the exact targets already
@@ -6536,78 +6609,30 @@ impl WorkflowService {
                         } => (target_namespace.as_deref(), target_namespace_id),
                         _ => continue,
                     };
-                    if let Some(name) = name.filter(|name| !name.is_empty()) {
-                        *id = if name == namespace {
-                            namespace_id
-                        } else {
+                    *id = match name {
+                        Some(name) if !name.is_empty() && name != namespace => {
                             *bindings.get(name).ok_or_else(|| {
                                 EdgeError::Internal(
                                     "workflow command target was not admitted".into(),
                                 )
                             })?
-                        };
-                    }
+                        }
+                        _ => namespace_id,
+                    };
                 }
                 let answer_queries = self.deliver_query_results(&bytes, &results);
 
-                // Search-attribute registration is namespace-scoped edge state,
-                // so validate here and turn only the offending command into a
-                // kernel sentinel. The completion must still enter the
-                // authoritative transition so BAD_SEARCH_ATTRIBUTES is
-                // recorded before returning InvalidArgument
-                // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1179 @ v1.32.0).
-                for command_index in 0..req.commands.len() {
-                    let (namespace_id, namespace, keys) = match &req.commands[command_index] {
-                        WorkflowCommand::UpsertSearchAttributesPatch(patch) => {
-                            // Upserts check the key count before registration
-                            // (common/searchattribute/validator.go:79-96 @ v1.32.0).
-                            let limit = crate::grpc::payload_limits::search_attributes_number_of_keys_limit();
-                            let count = patch.0.len();
-                            if count > limit {
-                                req.commands[command_index] = WorkflowCommand::InvalidSearchAttributes {
-                                    message: format!("number of search attributes {count} exceeds limit {limit}"),
-                                };
-                                break;
-                            }
-                            (namespace_id, namespace.as_str(), patch.0.keys().cloned().collect())
-                        }
-                        WorkflowCommand::StartChildWorkflow {
-                            namespace_id: target, namespace: name, search_attributes, ..
-                        } => {
-                            // Resolve the child's original keys before validation,
-                            // including keys with nil values filtered from history.
-                            // Wire sizes retain those names. Internal callers can
-                            // omit the sizes (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1206
-                            // and service/history/historybuilder/event_factory.go:873 @ v1.32.0).
-                            let keys = match req.command_sizes.get(command_index)
-                                .and_then(|sizes| sizes.search_attributes.as_ref())
-                            {
-                                Some(sizes) => crate::search_attribute_admission::mappable_keys(sizes.value_sizes.keys()),
-                                None => crate::search_attribute_admission::mappable_keys(search_attributes.0.keys()),
-                            };
-                            if keys.is_empty() {
-                                continue;
-                            }
-                            (*target, name.as_deref().unwrap_or(&namespace), keys)
-                        }
-                        _ => continue,
-                    };
-                    if let tokeira_projection::SearchAttributeLookup::Unknown(unknown) = self
-                        .visibility
-                        .search_attribute_types(namespace_id, &keys)
-                        .await
-                        .map_err(EdgeError::from)?
-                    {
-                        req.commands[command_index] =
-                            tokeira_kernel::WorkflowCommand::InvalidSearchAttributes {
-                                message: crate::search_attribute_admission::missing_mapping(
-                                    namespace,
-                                    &unknown,
-                                ),
-                            };
-                        break;
-                    }
-                }
+                let successor_error = crate::search_attribute_admission::admit_commands(
+                    self.visibility.as_ref(),
+                    namespace_id,
+                    &namespace,
+                    allow_cross_namespace,
+                    &mut req.commands,
+                    &req.command_sizes,
+                    &command_admission,
+                )
+                .await?;
+                drop(command_admission);
 
                 // Hydrate an Acceptance message's command body with the update's
                 // name/input from the registry (the worker echoes only the message
@@ -6700,7 +6725,7 @@ impl WorkflowService {
                 let run_key = req.token.run_key;
                 let outcome = self
                     .runtime
-                    .complete_workflow_task_with_deployment(req, deployment)
+                    .complete_workflow_task_with_validation(req, deployment, successor_error)
                     .await;
                 // A persisted task failure still carries query answers. A
                 // version refusal, a refused command target or a dropped
@@ -6709,8 +6734,12 @@ impl WorkflowService {
                 // (service/history/api/respondworkflowtaskcompleted/api.go:221-272,442-451,510-513,768-780 @ v1.32.0).
                 if outcome.as_ref().err().is_none_or(|error| {
                     error.is::<tokeira_runtime::WorkflowTaskHeartbeatTimedOut>()
-                        || error.downcast_ref::<tokeira_runtime::InvalidWorkflowCommand>().is_some_and(|e| e.task_failed)
-                        || error.downcast_ref::<tokeira_runtime::UpdateMessageNotFound>().is_some_and(|e| e.task_failed)
+                        || error
+                            .downcast_ref::<tokeira_runtime::InvalidWorkflowCommand>()
+                            .is_some_and(|e| e.task_failed)
+                        || error
+                            .downcast_ref::<tokeira_runtime::UpdateMessageNotFound>()
+                            .is_some_and(|e| e.task_failed)
                 }) {
                     answer_queries.await;
                 }
@@ -6891,11 +6920,36 @@ impl WorkflowService {
             .await;
     }
 
+    /// Return the run with current custom definitions applied to the response
+    /// copy. Preserve an incompatible value because Describe does no validation.
     pub async fn describe_workflow_execution(
         &self,
         headers: &HeaderMap,
         req: DescribeWorkflowExecutionRequest,
     ) -> EdgeResult<WorkflowExecutionDescription> {
+        let (mut description, types) = self
+            .describe_workflow_execution_with_types(headers, req)
+            .await?;
+        for (key, value) in &mut description.search_attributes.0 {
+            if let Some(&kind) = types.get(key)
+                && let Ok(typed) = tokeira_projection::normalize_search_attr_value(kind, value)
+            {
+                *value = typed;
+            }
+        }
+        Ok(description)
+    }
+
+    /// Keep the wire type separate so gRPC can attach metadata without
+    /// changing the JSON data, even when a new definition cannot decode it.
+    pub(crate) async fn describe_workflow_execution_with_types(
+        &self,
+        headers: &HeaderMap,
+        req: DescribeWorkflowExecutionRequest,
+    ) -> EdgeResult<(
+        WorkflowExecutionDescription,
+        HashMap<String, tokeira_projection::SearchAttrType>,
+    )> {
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
             headers,
@@ -6929,26 +6983,53 @@ impl WorkflowService {
                 // A named run that is missing gets the execution manager's
                 // answer, as history loads it by both IDs
                 // (service/history/api/describeworkflow/api.go:77-87 @ v1.32.0).
-                self.retry_moved(|| async {
-                    let description = self
-                        .resolver
-                        .describe_execution(&req.namespace, &req.workflow_id, run_id)
-                        .await?
-                        .ok_or_else(|| {
-                            missing_execution(&req.namespace, &req.workflow_id, run_id)
-                        })?;
-                    if run_id.is_none()
-                        && !description.status.is_open()
-                        && self
-                            .resolve_run_key(&req.namespace, &req.workflow_id)
+                let mut description = self
+                    .retry_moved(|| async {
+                        let description = self
+                            .resolver
+                            .describe_execution(&req.namespace, &req.workflow_id, run_id)
                             .await?
-                            != description.run_key
-                    {
-                        return Err(AttemptError::Moved);
+                            .ok_or_else(|| {
+                                missing_execution(&req.namespace, &req.workflow_id, run_id)
+                            })?;
+                        if run_id.is_none()
+                            && !description.status.is_open()
+                            && self
+                                .resolve_run_key(&req.namespace, &req.workflow_id)
+                                .await?
+                                != description.run_key
+                        {
+                            return Err(AttemptError::Moved);
+                        }
+                        Ok(description)
+                    })
+                    .await?;
+                // ApplyTypeMap and AliasFields share one view of the namespace.
+                // Only a missing mapping hides a custom name. Older runs and
+                // schedule actions can carry Keyword for an untyped Text value
+                // (service/frontend/workflow_handler.go:3320-3333,
+                // common/searchattribute/search_attirbute.go:31-43 and
+                // common/searchattribute/mapper.go:153-175 @ v1.32.0).
+                let keys = crate::search_attribute_admission::mappable_keys(
+                    description.search_attributes.0.keys(),
+                );
+                let mut types = HashMap::new();
+                if !keys.is_empty()
+                    && let Some(registered) = self
+                        .visibility
+                        .registered_search_attributes(ctx.namespace_id()?)
+                        .await
+                        .map_err(EdgeError::from)?
+                {
+                    for key in keys {
+                        if let Some(&kind) = registered.get(&key) {
+                            types.insert(key, kind);
+                        } else {
+                            description.search_attributes.0.remove(&key);
+                        }
                     }
-                    Ok(description)
-                })
-                .await
+                }
+                Ok((description, types))
             },
         )
         .await
@@ -13923,10 +14004,12 @@ mod tests {
 
     // v1.32.0 answers the request's own checks, then, once the task matches,
     // the command order, then each command's target in order; none of these
-    // refusals persists anything. A deleted target is no refusal: the command
-    // is recorded (service/frontend/workflow_handler.go:1219-1231,
+    // refusals persists anything. A deleted entry still resolves and an
+    // alias with the source ID passes the namespace check
+    // (service/frontend/workflow_handler.go:1219-1231,
     // service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-175,
-    // common/namespace/nsregistry/registry.go:558-570 @ v1.32.0).
+    // common/namespace/nsregistry/registry.go:558-570 and
+    // service/history/api/command_attr_validator.go:592-599 @ v1.32.0).
     #[tokio::test]
     #[allow(deprecated)] // Target namespaces are deprecated on the wire.
     async fn request_and_command_order_checks_precede_every_target() -> Result<()> {
@@ -14029,6 +14112,7 @@ mod tests {
         service
             .namespaces
             .insert(ResolvedNamespace {
+                namespace_id,
                 state: crate::namespace_cache::NamespaceState::Deleted,
                 ..ResolvedNamespace::active("gone")
             })
@@ -14060,6 +14144,31 @@ mod tests {
                 } if namespace == "gone"
             )),
             "{history:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_deleted_target_with_a_different_id_reaches_the_namespace_check() -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        service
+            .namespaces
+            .insert(ResolvedNamespace {
+                state: crate::namespace_cache::NamespaceState::Deleted,
+                ..ResolvedNamespace::active("gone")
+            })
+            .await?;
+        let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service);
+        let task = poll_default_task(&runtime, namespace_id).await?;
+        let token = crate::task_token::encode(task.token, namespace_id)?;
+        let status = grpc
+            .respond_workflow_task_completed(wire_reply(&token, vec![wire_child("gone")]))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "BadStartChildExecutionAttributes: cross namespace commands are not allowed"
         );
         Ok(())
     }
@@ -14638,6 +14747,13 @@ mod tests {
                 signal_cause.clone(),
                 "BadSignalWorkflowExecutionAttributes: SignalName is not set on \
                  SignalExternalWorkflowExecutionCommand. WorkflowId=target Namespace= RunId=",
+            ),
+            (
+                signal("target", "12345678-ABCD-1234-ABCD-123456789ABC", ""),
+                signal_cause.clone(),
+                "BadSignalWorkflowExecutionAttributes: SignalName is not set on \
+                 SignalExternalWorkflowExecutionCommand. WorkflowId=target Namespace= \
+                 RunId=12345678-ABCD-1234-ABCD-123456789ABC",
             ),
             (
                 signal("target\u{0}", "", ""),
@@ -15531,6 +15647,7 @@ mod tests {
             wire_completion_empty: commands.is_empty(),
             commands,
             command_annotations: Default::default(),
+            command_admission: Default::default(),
             command_sizes: Vec::new(),
             return_new_workflow_task: false,
             force_create_new_workflow_task: false,

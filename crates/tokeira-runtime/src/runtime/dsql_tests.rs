@@ -69,6 +69,7 @@ async fn purge_contract_runs(
                 let closed = BasicKernel.apply(
                     LoadedRun::Existing(state.clone()),
                     Command::Terminate(TerminateRequest {
+                        first_execution_run_id: None,
                         reason: "storage contract fixture cleanup".into(),
                         details: None,
                         identity: "fixture".into(),
@@ -1191,6 +1192,7 @@ async fn purge_fan_out_runs(
                         repo,
                         key,
                         Command::Terminate(TerminateRequest {
+                            first_execution_run_id: None,
                             reason: "fan-out fixture cleanup".into(),
                             details: None,
                             identity: "fixture".into(),
@@ -1508,6 +1510,7 @@ async fn child_release_live_case(case: ChildReleaseCase) -> Result<()> {
                 repo.as_ref(),
                 child.run_key,
                 Command::Cancel(tokeira_kernel::CancelRequest {
+                    first_execution_run_id: None,
                     reason: "client cancels before parent close".into(),
                     external_initiator: None,
                     external_initiated_event_id: 0,
@@ -1545,6 +1548,7 @@ async fn child_release_live_case(case: ChildReleaseCase) -> Result<()> {
                 repo.as_ref(),
                 parent.run_key,
                 Command::Terminate(TerminateRequest {
+                    first_execution_run_id: None,
                     reason: "close before release".into(),
                     details: None,
                     identity: "fixture".into(),
@@ -1685,6 +1689,7 @@ async fn child_release_live_case(case: ChildReleaseCase) -> Result<()> {
                     repo.as_ref(),
                     key,
                     Command::Terminate(TerminateRequest {
+                        first_execution_run_id: None,
                         reason: "fixture cleanup".into(),
                         details: None,
                         identity: "fixture".into(),

@@ -338,6 +338,16 @@ where
         req: WorkflowTaskCompletedRequest,
         deployment: tokeira_runtime::CompletionDeployment,
     ) -> Result<WorkflowMutationOutcome> {
+        self.complete_workflow_task_with_validation(req, deployment, None)
+            .await
+    }
+
+    async fn complete_workflow_task_with_validation(
+        &self,
+        req: WorkflowTaskCompletedRequest,
+        deployment: tokeira_runtime::CompletionDeployment,
+        successor_error: Option<tokeira_runtime::ContinueAsNewError>,
+    ) -> Result<WorkflowMutationOutcome> {
         #[cfg(test)]
         let req = WorkflowTaskCompletedRequest {
             now: self.completion_now.unwrap_or(req.now),
@@ -346,7 +356,7 @@ where
         let started_event_id = req.token.started_event_id;
         let completed = self
             .runtime
-            .complete_workflow_task_with_deployment(req, deployment)
+            .complete_workflow_task_with_validation(req, deployment, successor_error)
             .await?;
         let result = completed.commit;
         let details = match &result {

@@ -401,7 +401,7 @@ fn resolve(
 fn exact(registry: &Registry, attrs: &SearchAttributes, stored: &Stored) -> Result<Work> {
     let mut present = stored.decoded()?;
     let values = resolve(registry, attrs, false)?;
-    let mut repair = ImageAttributes::build(&values, false)?;
+    let mut repair = ImageAttributes::build(&values)?;
     stored.verify_internal(&repair, false)?;
     for (attr, value) in values {
         let id = i64::try_from(attr.attr_id.0)?;
@@ -692,7 +692,7 @@ impl DsqlVisibilityStore {
         stored: &mut Stored,
     ) -> Result<Work> {
         let values = resolve(registry, &image.context.search_attributes, true)?;
-        let built = ImageAttributes::build(&values, run.archetype_id != 0)?;
+        let built = ImageAttributes::build(&values)?;
         let mut target = run.clone();
         let (epoch, seq) = image_version(&image)?;
         target.version = Version { epoch, seq };

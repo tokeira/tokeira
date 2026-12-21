@@ -142,6 +142,10 @@ pub fn memo_to_domain(value: &common::Memo) -> Memo {
     )
 }
 
+/// Visibility returns the decoded list, including a compact `[]` for a present
+/// empty list (common/persistence/visibility/store/sql/visibility_store.go:895-924
+/// @ v1.32.0). Use [`search_attributes_without_nil_from_domain`] for maps
+/// a worker can send back as workflow input.
 pub fn search_attributes_from_domain(value: &DomainSearchAttributes) -> common::SearchAttributes {
     common::SearchAttributes {
         indexed_fields: value
@@ -211,19 +215,33 @@ pub fn memo_without_nil_from_domain(value: &Memo) -> common::Memo {
     memo
 }
 
-/// Serialize search attributes with nil entries dropped. The message itself is
-/// always present, possibly empty, for the same describe contract as
-/// [`memo_without_nil_from_domain`] (`describeworkflow/api.go:257-259
-/// @ v1.32.0`). Dropping nil entries also covers values reconstructed from
-/// stored state outside frontend admission.
+/// Describe always carries the map, even if admission removed every key
+/// (service/history/api/describeworkflow/api.go:254-259 @ v1.32.0). A typed
+/// empty list is a present value, including in runs loaded from history.
 pub fn search_attributes_without_nil_from_domain(
     value: &DomainSearchAttributes,
 ) -> common::SearchAttributes {
-    let mut attributes = search_attributes_from_domain(value);
-    attributes
-        .indexed_fields
-        .retain(|_, payload| !is_temporal_nil_payload(payload));
-    attributes
+    common::SearchAttributes {
+        indexed_fields: value
+            .0
+            .iter()
+            .map(|(name, value)| (name.clone(), search_attr_value_for_write(value)))
+            .filter(|(_, payload)| !is_temporal_nil_payload(payload))
+            .collect(),
+    }
+}
+
+/// Encode a set operation so it survives another write. Temporal compares
+/// original bytes and keeps both `[ ]` and `[[]]` but clears exactly `[]`
+/// (common/payload/payload.go:66-95 @ v1.32.0). The typed map retains
+/// presence but loses the spelling, so use the shortest non-clearing JSON
+/// for a present empty list. Clears are separate patch operations.
+pub fn search_attr_value_for_write(value: &SearchAttrValue) -> common::Payload {
+    let mut payload = search_attr_value_to_payload(value);
+    if matches!(value, SearchAttrValue::KeywordList(items) if items.is_empty()) {
+        payload.data = b"[ ]".to_vec();
+    }
+    payload
 }
 
 /// Serialize a memo snapshot for a history event, omitting the message when
@@ -351,7 +369,13 @@ pub fn search_attr_payload_to_domain(
 }
 
 fn keyword_list_from_json(json: &serde_json::Value) -> Option<SearchAttrValue> {
-    let items = json.as_array()?;
+    // Without a namespace registry the payload can still name KeywordList.
+    // Decode a single wrapped list just as the registered path does
+    // (common/searchattribute/sadefs/encode_value.go:65-66,110-129 @ v1.32.0).
+    let items = match json.as_array()?.as_slice() {
+        [serde_json::Value::Array(inner)] => inner.as_slice(),
+        items => items,
+    };
     let values = items
         .iter()
         .map(|item| item.as_str().map(str::to_string))
@@ -604,15 +628,41 @@ mod tests {
     }
 
     #[test]
+    fn present_empty_list_round_trips_through_describe_and_history() {
+        let values = search_attributes_to_domain(&common::SearchAttributes {
+            indexed_fields: BTreeMap::from([
+                ("Tags".into(), json_payload(b"[[]]")),
+                ("Spaced".into(), json_payload(b"[ ]")),
+                ("Cleared".into(), json_payload(b"[]")),
+            ]),
+        })
+        .unwrap();
+        assert_eq!(values.0.len(), 2);
+        for key in ["Tags", "Spaced"] {
+            assert_eq!(values.0[key], SearchAttrValue::KeywordList(Vec::new()));
+        }
+        let describe = search_attributes_without_nil_from_domain(&values);
+        assert_eq!(search_attributes_to_domain(&describe).unwrap(), values);
+        assert_eq!(
+            filtered_search_attributes_from_domain(&values),
+            Some(describe)
+        );
+        assert_eq!(
+            search_attributes_from_domain(&values).indexed_fields["Tags"].data,
+            b"[]"
+        );
+    }
+
+    #[test]
     fn describe_shape_keeps_empty_messages_and_event_shape_omits_them() {
         let all_nil_memo = Memo(BTreeMap::from([(
             "nil".to_string(),
             tokeira_types::Payload::new(b"null".to_vec()),
         )]));
-        let all_nil_search = DomainSearchAttributes(BTreeMap::from([(
-            "empty".to_string(),
-            SearchAttrValue::KeywordList(Vec::new()),
-        )]));
+        let all_nil_search = search_attributes_to_domain(&common::SearchAttributes {
+            indexed_fields: BTreeMap::from([("empty".to_string(), json_payload(b"[]"))]),
+        })
+        .unwrap();
 
         assert!(
             memo_without_nil_from_domain(&all_nil_memo)

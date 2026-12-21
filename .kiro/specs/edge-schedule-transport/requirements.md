@@ -77,10 +77,14 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 
 #### Acceptance Criteria
 
-1. WHEN the `describe_schedule` endpoint is called with a valid namespace and schedule_id, THE handler SHALL return the schedule definition, info, memo, search attributes, and conflict token.
+1. WHEN `DescribeSchedule` finds the schedule, THE handler SHALL return the schedule definition, info and conflict token.
 2. WHEN the schedule does not exist, THE handler SHALL return `NOT_FOUND`.
 3. THE response SHALL include computed `future_action_times` (next 10 scheduled action times from the current moment).
 4. THE response SHALL include `recent_actions` (most recent 10 action results).
+5. WHEN describing a schedule, THE handler SHALL return only its public search
+   attributes and memo fields, omitting each message if it has no public fields.
+   For example, a schedule with only `TemporalSchedulePaused` and the memo key
+   `ScheduleInfo` has neither message in the response.
 
 ### Requirement 4: update_schedule Handler
 
@@ -191,11 +195,17 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 #### Acceptance Criteria
 
 1. WHEN the `list_schedules` endpoint is called with a namespace, THE handler SHALL return a paginated list of `ScheduleListEntry` items for all schedules in that namespace.
-2. EACH `ScheduleListEntry` SHALL include `schedule_id`, `memo`, `search_attributes`, and `ScheduleListInfo` (abbreviated spec, workflow type, notes, paused state, the last 5 recent actions, the first 5 future action times).
+2. EACH `ScheduleListEntry` SHALL include `schedule_id` and `ScheduleListInfo` (abbreviated spec, workflow type, notes, paused state, the last 5 recent actions, the first 5 future action times).
 3. WHEN the request includes `maximum_page_size`, THE handler SHALL return at most that many entries per page.
 4. WHEN more entries exist beyond the page, THE handler SHALL return a `next_page_token` that can be used to fetch the next page.
 5. WHEN the request includes a `next_page_token`, THE handler SHALL return the next page of results starting after the previous page's last entry.
 6. WHEN no schedules exist in the namespace, THE handler SHALL return an empty list with no next_page_token.
+7. WHEN listing schedules, THE handler SHALL return only public fields in each
+   entry, keeping `memo` even when empty and omitting empty `search_attributes`.
+   For example, a schedule with only `TemporalSchedulePaused` and the memo key
+   `ScheduleInfo` has an empty memo and no search attributes in its list entry.
+   Only `DescribeSchedule` omits the empty memo
+   (`service/frontend/workflow_handler.go:3895-3902,4417-4426,4556-4560,5117,5128-5131,5219-5237 @ v1.32.0`).
 
 ### Requirement 12: list_schedule_matching_times Handler
 

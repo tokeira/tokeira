@@ -363,6 +363,29 @@ fn validate_completion_task(
     Ok(())
 }
 
+// A run's workflow type is immutable, so the same effective name applies on
+// every lane retry. Mapping comes first, then the byte limit, then queue and
+// timing checks (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1053-1078
+// and service/history/api/command_attr_validator.go:402-425 @ v1.32.0).
+fn continue_as_new_error(
+    requested: &str,
+    inherited: &str,
+    error: Option<ContinueAsNewError>,
+) -> Option<ContinueAsNewError> {
+    let name = if requested.is_empty() {
+        inherited
+    } else {
+        requested
+    };
+    if !matches!(error, Some(ContinueAsNewError::Mapping(_))) && name.len() > MAX_ID_LENGTH_LIMIT {
+        return Some(ContinueAsNewError::WorkflowType(format!(
+            "WorkflowType on ContinueAsNewWorkflowExecutionCommand exceeds length limit. WorkflowType={name} Length={} Limit={MAX_ID_LENGTH_LIMIT}",
+            name.len()
+        )));
+    }
+    error
+}
+
 fn workflow_task_completion_limits() -> WorkflowTaskCompletionLimits {
     use tokeira_kernel::limits;
     WorkflowTaskCompletionLimits {
@@ -1428,11 +1451,25 @@ where
         req: WorkflowTaskCompletedRequest,
         deployment: CompletionDeployment,
     ) -> Result<WorkflowTaskCompletionOutcome> {
+        self.complete_workflow_task_with_validation(req, deployment, None)
+            .await
+    }
+
+    /// Carry a refusal on the first continue-as-new through normal task
+    /// matching and failure handling. A refused close cannot start a run.
+    pub async fn complete_workflow_task_with_validation(
+        &self,
+        req: WorkflowTaskCompletedRequest,
+        deployment: CompletionDeployment,
+        successor_error: Option<ContinueAsNewError>,
+    ) -> Result<WorkflowTaskCompletionOutcome> {
         let inline_requested = req.inline_workflow_task.is_some();
         let inline_identity = req.identity.clone();
         let completed_seq = req.token.logical_seq;
         let run_key = req.token.run_key;
-        let result = self.commit_workflow_task_completion(req, deployment).await;
+        let result = self
+            .commit_workflow_task_completion(req, deployment, successor_error)
+            .await;
         // Counted at the commit, once per call. Later reads that build the
         // inline or eager responses cannot change what was committed.
         runtime_metrics::record_workflow_task_completed(completion_outcome(
@@ -1517,6 +1554,7 @@ where
         &self,
         req: WorkflowTaskCompletedRequest,
         deployment: CompletionDeployment,
+        successor_error: Option<ContinueAsNewError>,
     ) -> Result<(CommitResult, Vec<(WorkflowCommand, uuid::Uuid)>)> {
         self.validate_workflow_task_token(&req.token).await?;
         let run_key = req.token.run_key;
@@ -1570,7 +1608,7 @@ where
         // Preparation can fail on storage reads. Leave update waiters registered
         // until every required successor input is ready, so a retry can resolve them.
         let (retry_continuation, cron_continuation, successor_plan) = self
-            .prepare_completion_successor(run_key, &mut req, deployment)
+            .prepare_completion_successor(run_key, &mut req, deployment, successor_error)
             .await?;
         if let Some(inline) = &mut req.inline_workflow_task {
             // Like a poll start, read advice before submission and reuse it on
@@ -1836,16 +1874,17 @@ where
         run_key: RunKey,
         req: &mut WorkflowTaskCompletedRequest,
         deployment: CompletionDeployment,
+        successor_error: Option<ContinueAsNewError>,
     ) -> Result<(
         Option<RetryContinuation>,
         Option<CronContinuation>,
         Option<SuccessorPlan>,
     )> {
-        let close = req
+        let close_index = req
             .commands
             .iter()
             .map(WorkflowCommand::semantic_command)
-            .find(|command| {
+            .position(|command| {
                 matches!(
                     command,
                     WorkflowCommand::CompleteWorkflow { .. }
@@ -1854,13 +1893,22 @@ where
                         | WorkflowCommand::CancelWorkflow { .. }
                 )
             });
-        if !matches!(
-            close,
-            Some(
-                WorkflowCommand::CompleteWorkflow { .. }
-                    | WorkflowCommand::FailWorkflow { .. }
-                    | WorkflowCommand::ContinueAsNew { .. }
-            )
+        if successor_error.is_some()
+            && !close_index.is_some_and(|index| {
+                matches!(
+                    req.commands[index].semantic_command(),
+                    WorkflowCommand::ContinueAsNew { .. }
+                )
+            })
+        {
+            anyhow::bail!("successor validation requires a continue-as-new command");
+        }
+        let Some(index) = close_index else {
+            return Ok((None, None, None));
+        };
+        if matches!(
+            req.commands[index].semantic_command(),
+            WorkflowCommand::CancelWorkflow { .. }
         ) {
             return Ok((None, None, None));
         }
@@ -1870,8 +1918,59 @@ where
         else {
             return Ok((None, None, None));
         };
+        let command = &mut req.commands[index];
+        let close = command.semantic_command_mut();
+        if let WorkflowCommand::ContinueAsNew {
+            workflow_type,
+            task_queue,
+            search_attributes,
+            inherit_build_id,
+            ..
+        } = close
+            && let Some(error) =
+                continue_as_new_error(&workflow_type.0, &state.workflow_type.0, successor_error)
+        {
+            // Keep the close in command order so an earlier timer cancellation can
+            // consume the last buffered event. A preflight read could miss
+            // both that cancellation and a signal racing the completion
+            // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:934-944,1047-1078 @ v1.32.0).
+            // Build ID and size checks follow all attribute failures
+            // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1081-1112 @ v1.32.0).
+            *inherit_build_id = false;
+            match &error {
+                ContinueAsNewError::Mapping(_) | ContinueAsNewError::WorkflowType(_) => {
+                    // Both refusals already carry their full text. Inherit safe
+                    // names and omit search values so neither queue validation
+                    // nor a NUL storage check can mask the earlier refusal
+                    // (service/history/api/command_attr_validator.go:402-453 @ v1.32.0).
+                    workflow_type.0.clear();
+                    *task_queue = Default::default();
+                    *search_attributes = Default::default();
+                }
+                ContinueAsNewError::Timing(message)
+                    if !tokeira_kernel::is_internal_per_ns_task_queue(&task_queue.0) =>
+                {
+                    // Only a reserved queue still needs the parent's exemption
+                    // check. Otherwise the kernel's duration refusal checks the
+                    // buffer, inherits names and quotes the queue before any
+                    // storage check (service/history/api/command_attr_validator.go:402-448 @ v1.32.0).
+                    *command = WorkflowCommand::InvalidDuration {
+                        cause: tokeira_kernel::WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+                        // The kernel replaces the separator before the context.
+                        // Preserve any punctuation in the retry error itself.
+                        message: format!("{message}."),
+                        workflow_type: std::mem::take(&mut workflow_type.0),
+                        task_queue: std::mem::take(&mut task_queue.0),
+                    };
+                }
+                ContinueAsNewError::Timing(_) | ContinueAsNewError::Validation(_) => {}
+            }
+            req.command_sizes.truncate(index);
+            req.commands.truncate(index + 1);
+            return Ok((None, None, Some(SuccessorPlan::RefusedContinueAsNew(error))));
+        }
         let started = Box::new(load_started_event_inputs(&*self.repo, run_key).await?);
-        if matches!(close, Some(WorkflowCommand::ContinueAsNew { .. })) {
+        if matches!(close, WorkflowCommand::ContinueAsNew { .. }) {
             // Resolve queue membership and timeouts before the pure transition.
             // The close event must suffice to start the successor after a crash
             // without consulting a registry that may have changed in the meantime
@@ -1895,7 +1994,7 @@ where
         // Retry precedes cron even when a policy exists. A declined retry is
         // still the failed event's RetryState (workflow_task_completed_handler.go:
         // 779-809 @ v1.31.0), not proof that the chain ends.
-        let retry = if matches!(close, Some(WorkflowCommand::FailWorkflow { .. })) {
+        let retry = if matches!(close, WorkflowCommand::FailWorkflow { .. }) {
             self.retry_continuation_for_completion(&state, req)
         } else {
             None
@@ -2946,6 +3045,26 @@ pub(crate) mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
+
+        // Feature: temporal-v1.32-compatibility, Property 14
+        // Only the effective name counts, between mapping and timing errors.
+        #[test]
+        fn continue_as_new_type_limit_uses_effective_utf8_bytes(
+            current in 998usize..=1002, supplied in prop::option::of(998usize..=1002),
+        ) {
+            let name = |length: usize| "é".repeat(length / 2) + &"a".repeat(length % 2);
+            let inherited = name(current);
+            let requested = supplied.map(name).unwrap_or_default();
+            let check = |error| continue_as_new_error(&requested, &inherited, error);
+            prop_assert!(matches!(check(Some(ContinueAsNewError::Mapping("missing".into()))),
+                Some(ContinueAsNewError::Mapping(_))));
+            let actual = check(Some(ContinueAsNewError::Timing("bad timeout".into())));
+            if supplied.unwrap_or(current) > 1000 {
+                prop_assert!(matches!(actual, Some(ContinueAsNewError::WorkflowType(_))));
+            } else {
+                prop_assert!(matches!(actual, Some(ContinueAsNewError::Timing(_))));
+            }
+        }
 
         #[test]
         fn completion_limit_resolution_matches_v1_31_policy(

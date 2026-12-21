@@ -45,7 +45,7 @@ use tokeira_projection::{
 use tokeira_proto::{
     conversions::common::{
         failure_to_payload, headers_from_domain, memo_from_domain, payload_to_failure,
-        payloads_from_domain, search_attributes_from_domain,
+        payloads_from_domain, search_attributes_without_nil_from_domain,
     },
     enums::WorkflowExecutionStatus,
     public::temporal::api::failure::v1 as failure_proto,
@@ -305,6 +305,7 @@ proptest! {
         prop_assert_eq!(proto.groups.len(), edge.groups.len());
     }
 
+    // Only admitted commands round-trip. Empty upserts must preserve the field-specific task failure.
     #[test]
     fn property_workflow_command_roundtrip(cmd in arb_workflow_command()) {
         match &cmd {
@@ -345,17 +346,21 @@ proptest! {
             WorkflowCommand::UpsertSearchAttributes(search_attributes) => {
                 let proto = workflow_command_to_proto(&cmd).unwrap();
                 let roundtrip = proto_command_to_workflow_command(proto, "").unwrap();
-                let expected = WorkflowCommand::UpsertSearchAttributesPatch(
-                    SearchAttributesPatch(
+                // A present but empty map cannot encode an update
+                // (service/history/api/command_attr_validator.go:359-364 @ v1.32.0).
+                let expected = if search_attributes.0.is_empty() {
+                    WorkflowCommand::InvalidSearchAttributes {
+                        message: "IndexedFields is not set on UpsertWorkflowSearchAttributesCommand.".into(),
+                    }
+                } else {
+                    WorkflowCommand::UpsertSearchAttributesPatch(SearchAttributesPatch(
                         search_attributes
                             .0
                             .iter()
-                            .map(|(key, value)| {
-                                (key.clone(), FieldChange::Set(value.clone()))
-                            })
+                            .map(|(key, value)| (key.clone(), FieldChange::Set(value.clone())))
                             .collect(),
-                    ),
-                );
+                    ))
+                };
                 prop_assert_eq!(roundtrip, expected);
             }
             WorkflowCommand::StartTimer { .. }
@@ -576,7 +581,9 @@ fn start_request_to_proto(
         request_id: edge.request_id.clone().unwrap_or_default(),
         request_eager_execution: edge.request_eager_execution,
         memo: Some(memo_from_domain(&edge.memo)),
-        search_attributes: Some(search_attributes_from_domain(&edge.search_attributes)),
+        search_attributes: Some(search_attributes_without_nil_from_domain(
+            &edge.search_attributes,
+        )),
         ..Default::default()
     }
 }
@@ -760,10 +767,7 @@ fn arb_memo() -> impl Strategy<Value = Memo> {
 fn arb_search_attr_value() -> impl Strategy<Value = SearchAttrValue> {
     prop_oneof![
         arb_small_string().prop_map(SearchAttrValue::Keyword),
-        // Non-empty only: an empty keyword list encodes as bare JSON `[]`,
-        // which the admission nil-filter drops as an unset marker
-        // (`common/payload/payload.go:94 @ v1.31.0`), so it cannot round-trip.
-        prop::collection::vec(arb_small_string(), 1..4).prop_map(SearchAttrValue::KeywordList),
+        prop::collection::vec(arb_small_string(), 0..4).prop_map(SearchAttrValue::KeywordList),
         any::<i64>().prop_map(SearchAttrValue::Int),
         any::<bool>().prop_map(SearchAttrValue::Bool),
         (-1_000_000i64..1_000_000i64).prop_map(|v| SearchAttrValue::Double(v as f64 / 10.0)),

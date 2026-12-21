@@ -5547,6 +5547,37 @@ mod tests {
         );
     }
 
+    proptest! {
+        // Feature: temporal-v1.32-compatibility, Property 18
+        // A close without task success preserves the last problem, while a fresh run starts clear.
+        #[test]
+        fn reported_problems_follow_the_run_through_close(attempts in 5u32..=u32::MAX, timeout in any::<bool>()) {
+            let mut state = sample_state(RunKey::new());
+            let (problem, category, cause) = if timeout {
+                (tokeira_kernel::WorkflowTaskProblem::TimedOutStartToClose,
+                 "category=WorkflowTaskTimedOut", "cause=WorkflowTaskTimedOutCauseStartToClose")
+            } else {
+                (tokeira_kernel::WorkflowTaskProblem::Failed(tokeira_kernel::WorkflowTaskFailedCause::ResetWorkflow),
+                 "category=WorkflowTaskFailed", "cause=WorkflowTaskFailedCauseResetWorkflow")
+            };
+            let listed = |state: &WorkflowState| prepare_workflow_projection(state, 0)
+                .unwrap().search_attributes.0.remove("TemporalReportedProblems");
+            state.last_workflow_task_problem = Some(problem);
+            state.workflow_task_attempts_since_last_success = 4;
+            prop_assert_eq!(listed(&state), None);
+            state.workflow_task_attempts_since_last_success = attempts;
+            let pair = Some(SearchAttrValue::KeywordList(vec![category.into(), cause.into()]));
+            prop_assert_eq!(listed(&state), pair.clone());
+            state.status = ExecutionStatus::Terminated;
+            state.closed_at = Some(state.started_at);
+            prop_assert_eq!(listed(&state), pair);
+            prop_assert!(!state.search_attributes.0.contains_key("TemporalReportedProblems"));
+            let deleted = crate::deleted_workflow_projection_context(&state, state.started_at, 0).unwrap();
+            prop_assert!(!deleted.search_attributes.0.contains_key("TemporalReportedProblems"));
+            prop_assert_eq!(listed(&sample_state(RunKey::new())), None);
+        }
+    }
+
     #[test]
     fn projection_derives_pinned_worker_deployment_search_attributes() {
         let run_key = RunKey::new();

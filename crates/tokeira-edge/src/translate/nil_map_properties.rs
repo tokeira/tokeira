@@ -146,8 +146,11 @@ proptest! {
             let mut payload = Payload::new(data.to_vec());
             payload.metadata.insert("encoding".into(), encoding.into_bytes());
             memo.0.insert(name.clone(), payload);
-            search.0.insert(name.clone(), SearchAttrValue::KeywordList(if kind < 3 { Vec::new() } else { vec!["kept".into()] }));
-            if kind >= 3 { kept.push(name); }
+            if kind >= 3 {
+                let list = if kind == 3 { Vec::new() } else { vec!["kept".into()] };
+                search.0.insert(name.clone(), SearchAttrValue::KeywordList(list));
+                kept.push(name);
+            }
         }
         kept.sort();
         for mut kind in snapshot_events() {

@@ -46,6 +46,8 @@ uuid.workspace = true
 
 [features]
 default = []
+# The runtime installs the same harness threshold reader used by Describe.
+conformance = []
 # Opt-in read observation and armed commit-conflict injection. Fixture hooks also
 # retain SQLx error classes without enabling the DSQL backend.
 test-support = ["dep:sqlx"]

@@ -262,6 +262,34 @@ Only a new command undergoes validation. Rebuilding a successor never
 fills a missing recorded run limit from its predecessor. These operations
 require no additional reads or walks of the chain.
 
+**Timeouts in Describe.** `DescribeWorkflowExecution` shows the same
+execution and run durations as the selected run's started event.
+For example, an unlimited child whose command omitted both fields shows
+only a zero run timeout. Temporal copies both durations from the started
+event into execution info and returns them in `executionConfig`
+(`service/history/workflow/mutable_state_impl.go:3002-3003`,
+`service/history/api/describeworkflow/api.go:105-115` and
+`service/frontend/workflow_handler.go:3337-3339 @ v1.32.0`).
+
+When both limits are positive, the engine can answer from `WorkflowState`
+without another read. Otherwise the state cannot distinguish zero from
+omission. The engine makes one point read of event 1 by the selected
+run key. The start is immutable, so a change of current run cannot mix
+one run's timeouts with another run's state. DSQL reads and decodes only
+the first history batch, including its parts if split. The cost depends
+on that batch's size and is independent of history length and chain
+length. A missing or invalid start fails the request. No extra fields
+are stored. `DescribeSchedule` uses the same resolver to check each
+tracked workflow, so the same bound applies per workflow it checks.
+
+Describe uses the same rule as history for a missing run field. A positive
+execution limit supplies the run limit. An unlimited child or continue-as-new
+start supplies zero. A fresh start with a zero execution timeout alone
+leaves the run field absent
+(`service/history/api/create_workflow_util.go:333-344,363-374` and
+`service/history/api/command_attr_validator.go:443,551 @ v1.32.0`).
+Expiration timestamps still use only the positive limits in state.
+
 **Release floor for timeout presence.** Below the durable release floor
 for 1.32, lower every present zero in these two workflow timeout fields
 to `None` before writing a start request or history event. Apply this to
@@ -1298,6 +1326,11 @@ the positive results SHALL enter workflow state.
   (`crates/tokeira-edge/tests/grpc_new_endpoints/request_validation.rs`); the worker's
   update request, and the header the update keeps, through both update paths of the
   edge service (`crates/tokeira-edge/src/workflow_service.rs` tests).
+- **Describe:** In-process workflow service tests in
+  `crates/tokeira-engine/src/start_admission_tests.rs` check the two
+  duration fields independently on direct starts, an unlimited child
+  and both runs across continue-as-new. An injected read failure checks
+  that only ambiguous timeouts need the start event.
 - **Corpus:** each phase ends with the owning tiers re-run three times on the
   `v1.32.0` fork; the Ledger rows are updated per the campaign's Requirement 10.
 - **Placement:** existing modules named in § Components; no new crates.

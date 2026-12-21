@@ -285,7 +285,7 @@ async fn build_authorization_stack(
         principal_attribution: authorization.principal_attribution,
     })
 }
-use tokeira_kernel::{Link, LoadedRun};
+use tokeira_kernel::{HistoryEventKind, Link, LoadedRun, WorkflowState};
 use tokeira_managed_dsql::{
     AwsDsqlControlPlane, CanonicalClusterIdentity, ClusterAction, CreateOrRecoverRequest,
     DsqlControlPlane, LifecycleEnvironment, LocalClusterDescriptorStore, ManagedDsqlError,
@@ -6032,9 +6032,52 @@ struct StoreExecutionResolver<R> {
     namespaces: Arc<dyn NamespaceCache>,
 }
 
-impl<R> StoreExecutionResolver<R> {
+impl<R: RunRepository> StoreExecutionResolver<R> {
     fn new(repo: Arc<R>, namespaces: Arc<dyn NamespaceCache>) -> Self {
         Self { repo, namespaces }
+    }
+
+    async fn describe_timeouts(
+        &self,
+        state: &WorkflowState,
+    ) -> Result<(Option<time::Duration>, Option<time::Duration>)> {
+        // Describe copies both start fields, including present zeros
+        // (service/history/workflow/mutable_state_impl.go:3002-3003 and
+        // service/history/api/describeworkflow/api.go:111-112 @ v1.32.0).
+        // State retains only positive limits, so it suffices when both are set.
+        let limits = (state.workflow_execution_timeout, state.workflow_run_timeout);
+        if matches!(limits, (Some(_), Some(_))) {
+            return Ok(limits);
+        }
+
+        // Event 1 is immutable. Reading it by the selected run key keeps the
+        // result consistent even if a successor becomes current during the read.
+        let key = state.run_key;
+        let start = self
+            .repo
+            .read_history_event(key, 1)
+            .await
+            .with_context(|| format!("read start event for Describe of run {}", key.0))?
+            .ok_or_else(|| anyhow!("missing start event for run {}", key.0))?;
+        let execution = match &start.kind {
+            HistoryEventKind::WorkflowExecutionStarted {
+                workflow_execution_timeout,
+                ..
+            }
+            | HistoryEventKind::WorkflowExecutionStartedV2 {
+                workflow_execution_timeout,
+                ..
+            } => *workflow_execution_timeout,
+            _ => return Err(anyhow!("event 1 is not a workflow start for run {}", key.0)),
+        };
+        // Match history on older starts. Only a positive execution limit can
+        // supply an omitted run limit
+        // (service/history/api/create_workflow_util.go:333-344,363-374 @ v1.32.0).
+        let run = start
+            .kind
+            .started_run_timeout()
+            .or(execution.filter(|d| d.is_positive()));
+        Ok((execution, run))
     }
 }
 
@@ -6096,10 +6139,13 @@ where
         let (loaded, stats) = self.repo.load_run_with_stats(run_key).await?;
         match loaded {
             LoadedRun::Existing(state) => {
-                // Only older closed runs need child history. Statistics
-                // still come directly from the selected image and its stats.
+                // Only older closed runs need child history.
                 let pending_children =
                     child_describe::pending_children(self.repo.as_ref(), &state).await?;
+                let (workflow_execution_timeout, workflow_run_timeout) =
+                    self.describe_timeouts(&state).await?;
+                // Use the same committed size as continue-as-new advice and
+                // visibility. Payload totals also come from the loaded state.
                 let history_size_bytes = stats.history_size_bytes;
                 let external_payload_count = state.external_payload_count;
                 let external_payload_size_bytes = state.external_payload_size_bytes;
@@ -6147,8 +6193,8 @@ where
                     ),
                     execution_config: tokeira_edge::translate::ExecutionConfigDescription {
                         task_queue: state.task_queue.0.clone(),
-                        workflow_execution_timeout: state.workflow_execution_timeout,
-                        workflow_run_timeout: state.workflow_run_timeout,
+                        workflow_execution_timeout,
+                        workflow_run_timeout,
                         default_workflow_task_timeout: state.workflow_task_timeout,
                         // Describe returns start-event metadata verbatim, even after later
                         // transitions (`describeworkflow/api.go:98-110 @ v1.31.0`). The kernel

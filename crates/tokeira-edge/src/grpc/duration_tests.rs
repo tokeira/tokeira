@@ -250,7 +250,17 @@ fn child_run_is_bounded_by_execution_at_admission() {
             )
             .unwrap();
         if execution == 0 && run.is_none() {
-            let mut initiated = transition.history_events.iter().find(|e| matches!(e.kind, tokeira_kernel::HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 { .. })).unwrap().clone();
+            let mut initiated = transition
+                .history_events
+                .iter()
+                .find(|e| {
+                    matches!(
+                        e.kind,
+                        tokeira_kernel::HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 { .. }
+                    )
+                })
+                .unwrap()
+                .clone();
             initiated.happened_at = OffsetDateTime::UNIX_EPOCH;
             let bytes = tokeira_storage::codec::encode_history_events(&[initiated]).unwrap();
             const FROZEN_CHILD: &[u8] = &[

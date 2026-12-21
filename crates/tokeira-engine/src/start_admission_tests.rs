@@ -1,6 +1,5 @@
-//! Start admission through a whole engine (`load-driven-admission`): which
-//! calls consult the start limit, the overloaded refusal at the wire, and an
-//! SDK client's retry of it.
+//! Workflow starts through a whole engine, including the timeouts reported by
+//! Describe, the start limit, its refusal at the wire and an SDK client's retry.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -725,6 +724,113 @@ proptest! {
             .expect("test runtime")
             .block_on(Box::pin(nothing_but_a_client_new_run_start_consults_the_limit(seed_value, calls)));
     }
+}
+
+fn assert_timeouts(
+    response: api::DescribeWorkflowExecutionResponse,
+    execution: Option<i64>,
+    run: Option<i64>,
+) {
+    let config = response.execution_config.expect("execution config");
+    assert_eq!(
+        (
+            config.workflow_execution_timeout,
+            config.workflow_run_timeout
+        ),
+        (execution.and_then(duration), run.and_then(duration)),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_timeouts_distinguishes_zero_omission_and_finite_limits() {
+    let stack = manual_stack(1, StartAdmission::Off).await;
+    for (id, execution, run, expected_run) in [
+        ("omitted", None, None, None),
+        ("finite", Some(60), Some(30), Some(30)),
+        ("capped", Some(60), Some(90), Some(60)),
+        ("inherited", Some(60), None, Some(60)),
+        ("bounded", Some(60), Some(0), Some(60)),
+        ("run-only", None, Some(30), Some(30)),
+        ("zero-execution", Some(0), None, None),
+        ("zero-run", None, Some(0), Some(0)),
+        ("zero-both", Some(0), Some(0), Some(0)),
+        ("finite-run", Some(0), Some(30), Some(30)),
+    ] {
+        let mut request = start_request(id, id);
+        request.workflow_execution_timeout = execution.and_then(duration);
+        request.workflow_run_timeout = run.and_then(duration);
+        start(&stack, request).await;
+        assert_timeouts(
+            describe(&stack, id).await.expect(id),
+            execution,
+            expected_run,
+        );
+    }
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_timeouts_unlimited_child_has_a_zero_run_timeout() {
+    let mut stack = manual_stack(2, StartAdmission::Off).await;
+    seed(&stack, Call::Child, 0).await;
+    run(&mut stack, Call::Child, 0).await.unwrap();
+    assert_timeouts(describe(&stack, "child0").await.unwrap(), None, Some(0));
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_timeouts_uses_the_selected_run_after_continue_as_new() {
+    let mut stack = manual_stack(3, StartAdmission::Off).await;
+    seed(&stack, Call::ContinueAsNew, 0).await;
+    let first = run_id(&describe(&stack, "w0").await.unwrap());
+    run(&mut stack, Call::ContinueAsNew, 0).await.unwrap();
+    let original = stack
+        .workflow
+        .describe_workflow_execution(Request::new(api::DescribeWorkflowExecutionRequest {
+            namespace: NAMESPACE.into(),
+            execution: Some(common::WorkflowExecution {
+                workflow_id: "w0".into(),
+                run_id: first,
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_timeouts(original, None, None);
+    assert_timeouts(describe(&stack, "w0").await.unwrap(), None, Some(0));
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_timeouts_needs_the_start_only_when_presence_is_ambiguous() {
+    let store = crate::manual::InMemoryStore::default();
+    let stack = build_manual_stack_with_options(
+        Arc::new(TestClock::new()),
+        Arc::new(SeededIdentities::new(4)),
+        ManualOptions {
+            store: Some(store.clone()),
+            ..ManualOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut finite = start_request("finite", "finite");
+    finite.workflow_execution_timeout = duration(60);
+    finite.workflow_run_timeout = duration(30);
+    start(&stack, finite).await;
+    let mut unlimited = start_request("unlimited", "unlimited");
+    unlimited.workflow_run_timeout = duration(0);
+    start(&stack, unlimited).await;
+
+    store.fail_history_event_reads(1).await;
+    assert_timeouts(
+        describe(&stack, "finite").await.unwrap(),
+        Some(60),
+        Some(30),
+    );
+    assert!(describe(&stack, "unlimited").await.is_err());
+    assert_timeouts(describe(&stack, "unlimited").await.unwrap(), None, Some(0));
+    stack.tasks.cancel_and_join().await;
 }
 
 // ── Engine integration ──────────────────────────────────────────────────────

@@ -623,6 +623,16 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - DONE. The start and successor paths use recorded fields without
       a chain walk. The release floor rule is in the design.
     - _Requirements: 28.11–28.15_
+  - [x] 11.5 Return the selected run's timeout fields in Describe.
+    - DONE. The engine uses positive limits from state or reads event 1
+      once when either field could be absent or zero. History, Describe
+      and successor copies share the rule for unlimited command starts.
+    - _Requirements: 28.6, 28.7, 28.15, 28.16_
+  - [x] 11.6 Check timeout presence through the workflow service.
+    - DONE. In-process tests cover omitted, zero and finite durations,
+      an unlimited child, both runs across continue-as-new and a failed
+      point read. Two positive limits need no history read.
+    - _Requirements: 28.7–28.9, 28.11, 28.16_
 
 ## Task Dependency Graph
 
@@ -646,7 +656,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "8.1": [], "8.2": ["8.1"], "8.3": ["8.2"],
   "9.1": [], "9.2": ["9.1"], "9.3": ["9.2"],
   "10.1": ["9.3"], "10.2": ["10.1"],
-  "11.1": ["10.2"], "11.2": ["11.1"], "11.3": ["11.1"], "11.4": ["11.2", "11.3"]
+  "11.1": ["10.2"], "11.2": ["11.1"], "11.3": ["11.1"], "11.4": ["11.2", "11.3"],
+  "11.5": ["11.4"], "11.6": ["11.5"]
 }
 ```
 

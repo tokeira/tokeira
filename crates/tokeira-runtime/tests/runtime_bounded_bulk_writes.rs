@@ -224,6 +224,7 @@ async fn reset(
                 new_run_id,
                 reapply_exclude_signal: false,
                 reapply_exclude_update: false,
+                reapply_exclude_nexus: false,
                 reapply_exclude_all: false,
                 post_reset_versioning_overrides: Vec::new(),
                 // The runtime reads it at admission.

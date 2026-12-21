@@ -10,7 +10,7 @@ use tokeira_kernel::{
     ChildResolution, ChildResolvedRequest, ChildStartConfirmedRequest, ChildStartResult,
     ChildWorkflowState, Command, CompletionCallback, CompletionCallbackAttemptedRequest,
     DispatchOp, ExternalCancelResolvedRequest, ExternalCancelResult, ExternalSignalResolvedRequest,
-    ExternalSignalResult, ExternalWorkflowExecution, FieldChange, LoadedRun, MemoPatch,
+    ExternalSignalResult, ExternalWorkflowExecution, FieldChange, Link, LoadedRun, MemoPatch,
     NexusCancellationAttemptOutcome, NexusCancellationAttemptedRequest,
     NexusCancellationRetryRequest, NexusCompletionOutcome, NexusOperationCancellationState,
     NexusOperationResolvedRequest, NexusOperationRetryRequest, NexusResolution, NexusTimeoutType,
@@ -32,10 +32,10 @@ use tokeira_kernel::{
     kernel::Kernel,
 };
 use tokeira_types::{
-    ExecutionStatus, Headers, LogicalTaskSeq, Memo, NamespaceId, Payload, Payloads, RequestContext,
-    RequestId, RetryPolicy, RunId, RunKey, SearchAttrValue, SearchAttributes, ShardEpoch,
-    StickyAffinity, TaskQueueName, TransitionSeq, WorkerIdentity, WorkflowId, WorkflowTaskToken,
-    WorkflowType,
+    EventPrincipal, ExecutionStatus, Headers, LogicalTaskSeq, Memo, NamespaceId, Payload, Payloads,
+    RequestContext, RequestId, RetryPolicy, RunId, RunKey, SearchAttrValue, SearchAttributes,
+    ShardEpoch, StickyAffinity, TaskQueueName, TransitionSeq, WorkerIdentity, WorkflowId,
+    WorkflowTaskToken, WorkflowType,
 };
 
 fn now() -> OffsetDateTime {
@@ -884,6 +884,7 @@ fn make_reset_request() -> ResetRequest {
         new_run_id: RunId::new(),
         reapply_exclude_signal: false,
         reapply_exclude_update: false,
+        reapply_exclude_nexus: false,
         reapply_exclude_all: false,
         post_reset_versioning_overrides: Vec::new(),
         expected_current_run_key: None,
@@ -8303,12 +8304,33 @@ fn try_reset_reapplying(
     state: &WorkflowState,
     reapply: Vec<HistoryEventKind>,
 ) -> Result<Transition, Reject> {
+    try_reset_reapplying_by(state, reapply, None)
+}
+
+/// When every event these helpers reapply first happened.
+fn original_time() -> OffsetDateTime {
+    now() - Duration::minutes(7)
+}
+
+fn try_reset_reapplying_by(
+    state: &WorkflowState,
+    reapply: Vec<HistoryEventKind>,
+    resetter: Option<EventPrincipal>,
+) -> Result<Transition, Reject> {
+    let mut request = make_reset_request();
+    request.request.principal = resetter;
     BasicKernel.prepare_reset_fork(
         state.clone(),
         tokeira_kernel::ResetFork {
             base_run_id: RunId::new(),
-            request: make_reset_request(),
-            reapply: reapply.into_iter().map(|kind| (kind, None)).collect(),
+            request,
+            reapply: reapply
+                .into_iter()
+                .map(|kind| tokeira_kernel::ReappliedEvent {
+                    kind,
+                    happened_at: original_time(),
+                })
+                .collect(),
             workflow_task_failure: payload("fork"),
             activity_failures: BTreeMap::new(),
             history_size_bytes: 0,
@@ -8722,6 +8744,345 @@ proptest::proptest! {
                 expected
             );
         }
+    }
+}
+
+fn principal(name: &str) -> EventPrincipal {
+    EventPrincipal {
+        principal_type: "jwt".into(),
+        name: name.into(),
+    }
+}
+
+fn nexus_started(operation_id: &str, scheduled_event_id: i64) -> HistoryEventKind {
+    HistoryEventKind::NexusOperationStarted {
+        operation_id: operation_id.into(),
+        scheduled_event_id,
+        operation_token: "handler-token".into(),
+        links: vec![handler_link()],
+    }
+}
+
+fn handler_link() -> Link {
+    Link::Activity {
+        namespace: "handler".into(),
+        activity_id: "activity".into(),
+        run_id: "run".into(),
+    }
+}
+
+/// The five outcomes a Nexus operation can have, in event order.
+fn nexus_outcomes(operation_id: &str, scheduled_event_id: i64) -> [HistoryEventKind; 5] {
+    let operation_id = operation_id.to_owned();
+    let (endpoint, service, operation) = ("endpoint", "service", "operation");
+    [
+        HistoryEventKind::NexusOperationCompleted {
+            operation_id: operation_id.clone(),
+            scheduled_event_id,
+            result: payloads("result"),
+            links: vec![handler_link()],
+        },
+        HistoryEventKind::NexusOperationFailed {
+            operation_id: operation_id.clone(),
+            scheduled_event_id,
+            failure: payload("failed"),
+        },
+        HistoryEventKind::NexusOperationCanceled {
+            operation_id: operation_id.clone(),
+            scheduled_event_id,
+            endpoint: endpoint.into(),
+            service: service.into(),
+            operation: operation.into(),
+            operation_token: "handler-token".into(),
+        },
+        HistoryEventKind::NexusOperationCanceledWithFailure {
+            operation_id: operation_id.clone(),
+            scheduled_event_id,
+            failure: payload("canceled"),
+        },
+        HistoryEventKind::NexusOperationTimedOut {
+            operation_id,
+            scheduled_event_id,
+            endpoint: endpoint.into(),
+            service: service.into(),
+            operation: operation.into(),
+            operation_token: "handler-token".into(),
+            timeout_type: NexusTimeoutType::StartToClose,
+        },
+    ]
+}
+
+/// The events a reset wrote between its failed workflow task and its new one.
+fn reapplied_events(transition: &Transition) -> &[HistoryEvent] {
+    let events = &transition.history_events;
+    assert!(matches!(
+        events.first().unwrap().kind,
+        HistoryEventKind::WorkflowTaskFailed { .. }
+    ));
+    assert!(matches!(
+        events.last().unwrap().kind,
+        HistoryEventKind::WorkflowTaskScheduled { .. }
+    ));
+    &events[1..events.len() - 1]
+}
+
+fn without_links(mut kind: HistoryEventKind) -> HistoryEventKind {
+    match &mut kind {
+        HistoryEventKind::NexusOperationStarted { links, .. }
+        | HistoryEventKind::NexusOperationCompleted { links, .. } => links.clear(),
+        _ => {}
+    }
+    kind
+}
+
+/// A copied operation `op-1` that waits for its start, beside another.
+fn state_with_copied_nexus_operations() -> WorkflowState {
+    let mut state = with_pending_nexus_operation(make_open_state_with_started_wft(), "op-1");
+    let mut other = state.pending_nexus_operations["op-1"].clone();
+    other.operation_id = "op-2".into();
+    other.scheduled_event_id = 13;
+    state.pending_nexus_operations.insert("op-2".into(), other);
+    state
+}
+
+// The scheduled event ID finds the operation and the request ID confirms it. An
+// event for any other operation is skipped and the reset goes on
+// (components/nexusoperations/events.go:327-359 and
+// service/history/ndc/workflow_resetter.go:1153-1183 @ v1.32.0).
+#[test]
+fn reset_reapplies_each_nexus_event_only_to_the_operation_it_names() {
+    let state = state_with_copied_nexus_operations();
+    let every_kind = |operation_id: &str, scheduled_event_id| {
+        std::iter::once(nexus_started(operation_id, scheduled_event_id))
+            .chain(nexus_outcomes(operation_id, scheduled_event_id))
+    };
+    for kind in every_kind("op-1", 12) {
+        let reset = reset_reapplying(&state, vec![kind.clone()]);
+        let [event] = reapplied_events(&reset) else {
+            panic!("{kind:?} is written once: {:?}", reset.history_events)
+        };
+        assert_eq!(event.kind, without_links(kind.clone()));
+        assert_eq!(event.happened_at, now());
+        let pending = &reset.next_state.pending_nexus_operations;
+        if matches!(kind, HistoryEventKind::NexusOperationStarted { .. }) {
+            assert!(pending["op-1"].started);
+        } else {
+            assert!(!pending.contains_key("op-1"), "{kind:?}");
+        }
+        assert_eq!(pending["op-2"], state.pending_nexus_operations["op-2"]);
+    }
+    for kind in every_kind("op-1", 13)
+        .chain(every_kind("op-1", 40))
+        .chain(every_kind("later-run", 12))
+        .chain(every_kind("after-the-reset", 40))
+    {
+        let reset = reset_reapplying(&state, vec![kind.clone()]);
+        assert!(reapplied_events(&reset).is_empty(), "{kind:?}");
+        assert_eq!(
+            reset.next_state.pending_nexus_operations,
+            state.pending_nexus_operations
+        );
+    }
+}
+
+// Start-to-close runs from the original start, so the operation keeps the
+// original time while the event takes the reset's
+// (components/nexusoperations/statemachine.go:161-170,364-402,594-601 @ v1.32.0).
+#[test]
+fn reset_starts_a_nexus_operation_at_its_original_time() {
+    let mut state = state_with_copied_nexus_operations();
+    let operation = state.pending_nexus_operations.get_mut("op-1").unwrap();
+    operation.cancellation = Some(tokeira_kernel::NexusOperationCancellation {
+        requested_event_id: 14,
+        requested_time: None,
+        state: NexusOperationCancellationState::Unspecified,
+        attempt: 0,
+        last_attempt_complete_time: None,
+        last_attempt_failure: None,
+        next_attempt_at: None,
+    });
+    operation.attempt = 2;
+    operation.last_attempt_failure = Some(payload("unavailable"));
+    operation.next_attempt_at = Some(now());
+    let started_twice = vec![nexus_started("op-1", 12), nexus_started("op-1", 12)];
+    let reset = reset_reapplying(&state, started_twice);
+
+    let [event] = reapplied_events(&reset) else {
+        panic!("a second start is skipped: {:?}", reset.history_events)
+    };
+    assert_eq!(event.happened_at, now());
+    assert_eq!(event.kind, without_links(nexus_started("op-1", 12)));
+    let operation = &reset.next_state.pending_nexus_operations["op-1"];
+    assert!(operation.started);
+    assert_eq!(operation.started_at, Some(original_time()));
+    assert_eq!(operation.last_attempt_complete_time, Some(original_time()));
+    assert_eq!(operation.attempt, 3);
+    assert_eq!(operation.operation_token, "handler-token");
+    assert_eq!(operation.last_attempt_failure, None);
+    assert_eq!(operation.next_attempt_at, None);
+    let cancellation = operation.cancellation.as_ref().unwrap();
+    assert_eq!(
+        cancellation.state,
+        NexusOperationCancellationState::Scheduled
+    );
+    assert_eq!(cancellation.requested_time, Some(original_time()));
+
+    for outcome in nexus_outcomes("op-1", 12) {
+        let reset = reset_reapplying(&state, vec![outcome]);
+        assert_eq!(reapplied_events(&reset).len(), 1);
+        assert!(
+            !reset
+                .next_state
+                .pending_nexus_operations
+                .contains_key("op-1"),
+            "an outcome takes the waiting cancellation with it"
+        );
+    }
+}
+
+#[test]
+fn reset_schedules_one_workflow_task_after_its_nexus_events() {
+    let state = state_with_copied_nexus_operations();
+    let completed = |id, scheduled| nexus_outcomes(id, scheduled)[0].clone();
+    let events = vec![
+        nexus_started("op-1", 12),
+        completed("op-1", 12),
+        nexus_started("op-2", 13),
+        completed("op-2", 13),
+        completed("op-2", 13),
+    ];
+    let reset = reset_reapplying(&state, events.clone());
+    let written: Vec<_> = reapplied_events(&reset)
+        .iter()
+        .map(|event| event.kind.clone())
+        .collect();
+    let expected: Vec<_> = events.into_iter().take(4).map(without_links).collect();
+    assert_eq!(written, expected);
+    assert!(reset.next_state.pending_nexus_operations.is_empty());
+    assert_eq!(
+        reset
+            .history_events
+            .iter()
+            .filter(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskScheduled { .. }))
+            .count(),
+        1
+    );
+}
+
+// A reapplied event is a new event, which v1.32.0 stamps with the principal of
+// the transaction that writes it
+// (service/history/ndc/workflow_resetter.go:363-374,948-1140 and
+// service/history/workflow/mutable_state_impl.go:7694-7713 @ v1.32.0).
+#[test]
+fn reset_stamps_its_own_principal_on_every_reapplied_kind() {
+    let state = with_child(
+        state_with_copied_nexus_operations(),
+        "child-a",
+        5,
+        ParentClosePolicy::Terminate,
+        false,
+    );
+    let reapply = vec![
+        HistoryEventKind::WorkflowExecutionSignaled {
+            signal_name: "signal".into(),
+            input: Payloads::default(),
+            header: None,
+            links: Vec::new(),
+            request_id: "signal-request".into(),
+            identity: Some("sender".into()),
+        },
+        HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+            request: tokeira_kernel::AdmittedUpdateRequest::new(
+                "update",
+                "handler",
+                Payloads::default(),
+            ),
+            origin: tokeira_kernel::UpdateAdmittedOrigin::Reapply,
+        },
+        HistoryEventKind::WorkflowExecutionOptionsUpdated {
+            identity: "operator".into(),
+            versioning_override: FieldChange::Set(VersioningOverride::AutoUpgrade),
+            completion_callbacks: FieldChange::Unchanged,
+            attached_completion_callbacks: Vec::new(),
+            attached_links: Vec::new(),
+            attached_request_id: None,
+            priority: FieldChange::Unchanged,
+        },
+        HistoryEventKind::WorkflowUpdateCallbacksAttached {
+            workflow_update_options: Vec::new(),
+        },
+        reset_answer(5, &state, 1),
+        reset_answer(5, &state, 2),
+        nexus_started("op-1", 12),
+        nexus_outcomes("op-1", 12)[0].clone(),
+    ];
+    for resetter in [Some(principal("resetter")), None] {
+        let reset = try_reset_reapplying_by(&state, reapply.clone(), resetter.clone()).unwrap();
+        assert_eq!(reapplied_events(&reset).len(), reapply.len());
+        assert_eq!(reset.event_principals.len(), reset.history_events.len());
+        for (event, stamped) in reset.history_events.iter().zip(&reset.event_principals) {
+            assert_eq!(stamped, &resetter, "{:?}", event.kind);
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(100))]
+    // Feature: v132-lifecycle-fidelity, Property 31
+    // Each Nexus event changes only the pending operation it names, or nothing.
+    #[test]
+    fn reset_matches_nexus_event_fold(
+        started in proptest::collection::vec(proptest::bool::ANY, 3),
+        tail in proptest::collection::vec((0usize..4, 0usize..4, 0usize..6), 0..20),
+    ) {
+        let mut state = make_open_state_with_started_wft();
+        let mut model = BTreeMap::new();
+        for (index, started) in started.into_iter().enumerate() {
+            let id = format!("op-{index}");
+            state = with_pending_nexus_operation(state, &id);
+            let operation = state.pending_nexus_operations.get_mut(&id).unwrap();
+            operation.scheduled_event_id = 20 + index as i64;
+            operation.started = started;
+            operation.started_at = started.then(now);
+            model.insert(id, operation.started_at);
+        }
+        let mut expected = Vec::new();
+        let mut reapply = Vec::new();
+        for (operation, scheduled, action) in tail {
+            let id = format!("op-{operation}");
+            let scheduled_event_id = 20 + scheduled as i64;
+            let kind = match action {
+                0 => nexus_started(&id, scheduled_event_id),
+                outcome => nexus_outcomes(&id, scheduled_event_id)[outcome - 1].clone(),
+            };
+            reapply.push(kind.clone());
+            if operation != scheduled {
+                continue;
+            }
+            match (model.get(&id).copied(), action) {
+                (None, _) | (Some(Some(_)), 0) => continue,
+                (Some(None), 0) => {
+                    model.insert(id, Some(original_time()));
+                }
+                _ => {
+                    model.remove(&id);
+                }
+            }
+            expected.push(without_links(kind));
+        }
+        let reset = reset_reapplying(&state, reapply);
+        let pending: BTreeMap<_, _> = reset
+            .next_state
+            .pending_nexus_operations
+            .iter()
+            .map(|(id, operation)| (id.clone(), operation.started_at))
+            .collect();
+        proptest::prop_assert_eq!(pending, model);
+        let written: Vec<_> = reapplied_events(&reset)
+            .iter()
+            .map(|event| event.kind.clone())
+            .collect();
+        proptest::prop_assert_eq!(written, expected);
     }
 }
 
@@ -12673,6 +13034,42 @@ fn nexus_operation_resolved_timed_out() {
         }
     ));
     assert!(transition.next_state.pending_workflow_task.is_some());
+}
+
+// The failure names the handler's token, which is empty before a start is
+// accepted (components/nexusoperations/executors.go:944-960 @ v1.32.0).
+#[test]
+fn nexus_operation_timeout_records_the_handlers_token() {
+    let waiting = with_pending_nexus_operation(make_open_state(), "op-1");
+    let mut started = with_started_nexus_operation(make_open_state(), "op-1");
+    started
+        .pending_nexus_operations
+        .get_mut("op-1")
+        .unwrap()
+        .operation_token = "handler-token".into();
+    for (state, expected) in [(waiting, ""), (started, "handler-token")] {
+        let transition = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                    expected_attempt: None,
+                    operation_id: "op-1".into(),
+                    scheduled_event_id: 12,
+                    resolution: NexusResolution::TimedOut {
+                        timeout_type: NexusTimeoutType::ScheduleToClose,
+                    },
+                    now: now(),
+                }),
+            )
+            .unwrap();
+        let HistoryEventKind::NexusOperationTimedOut {
+            operation_token, ..
+        } = &transition.history_events[0].kind
+        else {
+            panic!("expected a timeout")
+        };
+        assert_eq!(operation_token, expected);
+    }
 }
 
 #[test]

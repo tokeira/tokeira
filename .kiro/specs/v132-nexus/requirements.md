@@ -1126,4 +1126,5 @@ handler again.
    `service/history/tasks/utils.go:31-39 @ v1.32.0`).
 10. WHEN reset rebuilds a pending operation from history, THE runtime SHALL
     allow delivery again if the operation is eligible. For example, a reset
-    after scheduling and before start makes the start eligible again.
+    after scheduling and before start makes the start eligible again when the
+    reset reapplies no start or outcome for the operation.

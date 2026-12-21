@@ -1,0 +1,5 @@
+kind: fixed
+body: A reset now reapplies Nexus operation starts and outcomes recorded after the reset point, unless the request excludes Nexus, as v1.32.0 does.
+time: 2026-12-21T00:00:00+00:00
+custom:
+    Slice: e2f685c3-e963-4791-a280-05e416540ab5

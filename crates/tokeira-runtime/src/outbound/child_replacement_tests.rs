@@ -518,6 +518,7 @@ async fn reset_at(
                 new_run_id: RunId::new(),
                 reapply_exclude_signal: false,
                 reapply_exclude_update: false,
+                reapply_exclude_nexus: false,
                 reapply_exclude_all: true,
                 post_reset_versioning_overrides: Vec::new(),
                 expected_current_run_key: None,

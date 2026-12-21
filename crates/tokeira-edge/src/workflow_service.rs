@@ -189,13 +189,8 @@ pub(crate) struct BatchResetItem<'a> {
     pub(crate) reason: String,
     /// The id the runtime deduplicates this reset by.
     pub(crate) request_id: String,
-    /// Whether the reset leaves signals out of its reapply.
-    pub(crate) reapply_exclude_signal: bool,
-    /// Whether the reset leaves updates out of its reapply.
-    pub(crate) reapply_exclude_update: bool,
-    /// Whether all types are excluded, skipping the tail and later runs
-    /// (service/history/ndc/workflow_resetter.go:730-734,1380-1391 @ v1.32.0).
-    pub(crate) reapply_exclude_all: bool,
+    /// What the reset leaves out of its reapply.
+    pub(crate) reapply_exclusions: tokeira_runtime::ResetReapplyExclusions,
     /// The batch's post-reset overrides, in request order.
     pub(crate) post_reset_overrides: &'a [tokeira_runtime::BatchPostResetOverride],
 }
@@ -4428,9 +4423,7 @@ impl WorkflowService {
             fork_event_id,
             reason,
             request_id,
-            reapply_exclude_signal,
-            reapply_exclude_update,
-            reapply_exclude_all,
+            reapply_exclusions,
             post_reset_overrides,
         } = item;
         ensure_local(
@@ -4472,9 +4465,10 @@ impl WorkflowService {
                 ResetRequest {
                     fork_event_id,
                     new_run_id,
-                    reapply_exclude_signal,
-                    reapply_exclude_update,
-                    reapply_exclude_all,
+                    reapply_exclude_signal: reapply_exclusions.signal,
+                    reapply_exclude_update: reapply_exclusions.update,
+                    reapply_exclude_nexus: reapply_exclusions.nexus,
+                    reapply_exclude_all: reapply_exclusions.all,
                     post_reset_versioning_overrides,
                     // The runtime reads the current pointer when it admits the reset.
                     expected_current_run_key: None,

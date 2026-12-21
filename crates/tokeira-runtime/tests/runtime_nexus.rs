@@ -32,8 +32,9 @@ use tokeira_runtime::{
 };
 use tokeira_storage::{CommitResult, InMemoryStore, LeaseRepository, RunRepository, ScanBound};
 use tokeira_types::{
-    ExecutionRef, Memo, NamespaceId, Payload, Payloads, RequestContext, RequestId, RunId, RunKey,
-    SearchAttributes, ShardId, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowType,
+    EventPrincipal, ExecutionRef, Memo, NamespaceId, Payload, Payloads, RequestContext, RequestId,
+    RunId, RunKey, SearchAttributes, ShardId, TaskQueueName, WorkerIdentity, WorkflowId,
+    WorkflowType,
 };
 use tokio::{runtime::Runtime, sync::Barrier};
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -1410,6 +1411,7 @@ async fn cancel_on_a_stopped_start_creates_no_descriptor_or_http_call() -> Resul
                 },
                 reapply_exclude_signal: false,
                 reapply_exclude_update: false,
+                reapply_exclude_nexus: false,
                 reapply_exclude_all: false,
                 post_reset_versioning_overrides: vec![],
                 expected_current_run_key: None,
@@ -1973,6 +1975,15 @@ fn runtime_with_registry(
     client: Arc<dyn NexusHttpClient>,
     registry: NexusEndpointRegistry,
 ) -> TokeiraRuntime<InMemoryStore> {
+    runtime_with_clock(store, client, registry, tokeira_clock::system_clock())
+}
+
+fn runtime_with_clock(
+    store: Arc<InMemoryStore>,
+    client: Arc<dyn NexusHttpClient>,
+    registry: NexusEndpointRegistry,
+    clock: Arc<dyn tokeira_clock::Clock>,
+) -> TokeiraRuntime<InMemoryStore> {
     TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
         store,
         2,
@@ -1992,7 +2003,7 @@ fn runtime_with_registry(
         "127.0.0.1:0".into(),
         true,
         Some(Arc::new(CallbackNamespaces)),
-        tokeira_clock::system_clock(),
+        clock,
     )
 }
 
@@ -3805,6 +3816,7 @@ async fn callback_after_reset(delete: bool) -> Result<()> {
                 },
                 reapply_exclude_signal: false,
                 reapply_exclude_update: false,
+                reapply_exclude_nexus: false,
                 reapply_exclude_all: false,
                 post_reset_versioning_overrides: vec![],
                 expected_current_run_key: None,
@@ -3873,6 +3885,432 @@ async fn callback_after_reset(delete: bool) -> Result<()> {
             .iter()
             .any(|event| matches!(event.kind, HistoryEventKind::NexusOperationCompleted { .. }))
     );
+    Ok(())
+}
+
+fn event_principal(name: &str) -> EventPrincipal {
+    EventPrincipal {
+        principal_type: "jwt".into(),
+        name: name.into(),
+    }
+}
+
+/// A run with a Nexus operation that no handler answers by itself, and a reset
+/// point after it was scheduled.
+struct ResetCaller {
+    store: Arc<InMemoryStore>,
+    runtime: TokeiraRuntime<InMemoryStore>,
+    clock: Arc<NexusClock>,
+    execution: ExecutionRef,
+    run: RunKey,
+    scheduled_event_id: i64,
+    fork_event_id: i64,
+}
+
+impl ResetCaller {
+    async fn new(start_to_close_timeout: Option<time::Duration>, cancel: bool) -> Result<Self> {
+        let store = Arc::new(InMemoryStore::default());
+        let ns = NamespaceId::new();
+        let clock = Arc::new(NexusClock(Mutex::new(OffsetDateTime::now_utc())));
+        let runtime = runtime_with_clock(
+            store.clone(),
+            Arc::new(tokeira_runtime::NoopNexusHttpClient),
+            worker_registry(ns),
+            clock.clone(),
+        );
+        let workflow_id = WorkflowId("reset-caller".into());
+        let mut start = start_request(ns, workflow_id.clone(), "start");
+        start.run_key = RunKey::derive(ns, &workflow_id, start.run_id);
+        // A run that continues as new within a second delays its successor's
+        // first workflow task.
+        start.now -= time::Duration::minutes(1);
+        let run = start.run_key;
+        let execution = ExecutionRef {
+            namespace_id: ns,
+            workflow_id,
+            run_id: Some(start.run_id),
+        };
+        runtime.start_workflow(start).await?;
+        let mut caller = Self {
+            store,
+            runtime,
+            clock,
+            execution,
+            run,
+            scheduled_event_id: 0,
+            fork_event_id: 0,
+        };
+        caller
+            .finish(vec![Self::schedule("request", start_to_close_timeout)])
+            .await?;
+        caller.scheduled_event_id =
+            caller.state(run).await?.pending_nexus_operations["request"].scheduled_event_id;
+        if cancel {
+            caller.signal().await?;
+            let scheduled_event_id = caller.scheduled_event_id;
+            caller
+                .finish(vec![WorkflowCommand::CancelNexusOperation {
+                    scheduled_event_id,
+                }])
+                .await?;
+        }
+        caller.signal().await?;
+        caller.finish(vec![]).await?;
+        caller.fork_event_id = caller
+            .store
+            .read_history(run, 0, 256)
+            .await?
+            .iter()
+            .rfind(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskCompleted { .. }))
+            .expect("completed workflow task")
+            .event_id;
+        Ok(caller)
+    }
+
+    fn schedule(operation_id: &str, timeout: Option<time::Duration>) -> WorkflowCommand {
+        WorkflowCommand::ScheduleNexusOperation {
+            operation_id: operation_id.into(),
+            endpoint: "payments".into(),
+            service: "charge".into(),
+            operation: "authorize".into(),
+            input: payloads("input"),
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: timeout,
+        }
+    }
+
+    async fn finish(&self, commands: Vec<WorkflowCommand>) -> Result<()> {
+        finish_task(&self.runtime, self.execution.namespace_id, commands).await
+    }
+
+    async fn signal(&self) -> Result<()> {
+        let now = OffsetDateTime::now_utc();
+        self.runtime
+            .signal_workflow(
+                ExecutionRef {
+                    run_id: None,
+                    ..self.execution.clone()
+                },
+                SignalRequest {
+                    signal_name: "signal".into(),
+                    input: Payloads::default(),
+                    header: None,
+                    links: vec![],
+                    request: RequestContext {
+                        request_id: RequestId(Uuid::new_v4().to_string()),
+                        principal: Some(event_principal("sender")),
+                        ..RequestContext::unattributed(now)
+                    },
+                    now,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn resolve(
+        &self,
+        run: RunKey,
+        operation_id: &str,
+        resolution: NexusResolution,
+    ) -> Result<bool> {
+        self.runtime
+            .resolve_nexus_operation(
+                run,
+                operation_id.into(),
+                self.scheduled_event_id,
+                None,
+                resolution,
+            )
+            .await
+    }
+
+    async fn started(&self, run: RunKey, operation_id: &str) -> Result<()> {
+        let resolution = NexusResolution::Started {
+            operation_token: "handler".into(),
+            links: vec![],
+        };
+        assert!(self.resolve(run, operation_id, resolution).await?);
+        Ok(())
+    }
+
+    async fn completed(&self, run: RunKey, operation_id: &str) -> Result<()> {
+        let resolution = NexusResolution::Completed {
+            result: payloads("result"),
+            links: vec![],
+        };
+        assert!(self.resolve(run, operation_id, resolution).await?);
+        Ok(())
+    }
+
+    /// Deliver the handler's callback, which still names the original run.
+    async fn callback(&self) -> Result<bool> {
+        let resolution = NexusResolution::CompletionReceived {
+            namespace_id: Some(self.execution.namespace_id),
+            workflow_id: None,
+            operation_token: "handler".into(),
+            start_time: None,
+            start_links: vec![],
+            outcome: NexusCompletionOutcome::Succeeded {
+                result: payloads("result"),
+            },
+        };
+        self.resolve(self.run, "request", resolution).await
+    }
+
+    async fn reset(&self, reapply_exclude_nexus: bool) -> Result<RunKey> {
+        let now = self.clock.0.lock().unwrap().to_owned();
+        let reset = self
+            .runtime
+            .reset_workflow(
+                self.execution.clone(),
+                ResetRequest {
+                    fork_event_id: self.fork_event_id,
+                    new_run_id: RunId::new(),
+                    reason: "reset".into(),
+                    request: RequestContext {
+                        request_id: RequestId("reset".into()),
+                        principal: Some(event_principal("resetter")),
+                        ..RequestContext::unattributed(now)
+                    },
+                    reapply_exclude_signal: false,
+                    reapply_exclude_update: false,
+                    reapply_exclude_nexus,
+                    reapply_exclude_all: false,
+                    post_reset_versioning_overrides: vec![],
+                    expected_current_run_key: None,
+                    now,
+                },
+            )
+            .await?;
+        Ok(reset.successor_run_key)
+    }
+
+    async fn state(&self, run: RunKey) -> Result<tokeira_kernel::WorkflowState> {
+        match self.store.load_run(run).await? {
+            tokeira_kernel::LoadedRun::Existing(state) => Ok(state),
+            tokeira_kernel::LoadedRun::Absent => anyhow::bail!("missing run"),
+        }
+    }
+
+    /// What `run`'s history says about its operations after their schedule.
+    async fn answers(&self, run: RunKey) -> Result<Vec<&'static str>> {
+        let history = self.store.read_history(run, 0, 256).await?;
+        Ok(history
+            .iter()
+            .filter_map(|event| match event.kind {
+                HistoryEventKind::NexusOperationStarted { .. } => Some("started"),
+                HistoryEventKind::NexusOperationCompleted { .. } => Some("completed"),
+                HistoryEventKind::NexusOperationTimedOut { .. } => Some("timed-out"),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// The operation calls `run` still owes its handlers.
+    async fn owed(&self, run: RunKey, kind: tokeira_kernel::OperationKind) -> Result<Vec<i64>> {
+        let page = self
+            .store
+            .read_operation_page(ShardId(0), kind, ScanBound::Capture, None, 16)
+            .await?;
+        Ok(page
+            .rows
+            .iter()
+            .map(|row| row.incarnation.key)
+            .filter(|key| key.source_run == run)
+            .map(|key| key.initiating_event)
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn reset_keeps_an_outcome_that_followed_its_point_unless_nexus_is_excluded() -> Result<()> {
+    for exclude_nexus in [false, true] {
+        let caller = ResetCaller::new(None, false).await?;
+        caller.started(caller.run, "request").await?;
+        caller.completed(caller.run, "request").await?;
+        let run = caller.reset(exclude_nexus).await?;
+
+        let pending = caller.state(run).await?.pending_nexus_operations;
+        let owed = caller
+            .owed(run, tokeira_kernel::OperationKind::NexusStart)
+            .await?;
+        if exclude_nexus {
+            // The new run sends the start again under the same request ID, which
+            // the handler can deduplicate.
+            assert!(!pending["request"].started);
+            assert_eq!(owed, [caller.scheduled_event_id]);
+            assert!(caller.answers(run).await?.is_empty());
+        } else {
+            assert!(pending.is_empty());
+            assert!(owed.is_empty());
+            assert_eq!(caller.answers(run).await?, ["started", "completed"]);
+            assert!(!caller.callback().await?, "a repeat finds no operation");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reset_keeps_an_operation_that_started_after_its_point() -> Result<()> {
+    let caller = ResetCaller::new(None, true).await?;
+    caller.started(caller.run, "request").await?;
+    let run = caller.reset(false).await?;
+
+    let operation = caller.state(run).await?.pending_nexus_operations["request"].clone();
+    assert!(operation.started);
+    assert_eq!(operation.operation_token, "handler");
+    assert!(
+        caller
+            .owed(run, tokeira_kernel::OperationKind::NexusStart)
+            .await?
+            .is_empty()
+    );
+    // The cancellation waited for the start, so the new run owes it now.
+    assert_eq!(
+        caller
+            .owed(run, tokeira_kernel::OperationKind::NexusCancel)
+            .await?,
+        [caller.scheduled_event_id]
+    );
+    assert!(caller.callback().await?);
+    assert_eq!(caller.answers(run).await?, ["started", "completed"]);
+    assert!(caller.state(run).await?.pending_nexus_operations.is_empty());
+    Ok(())
+}
+
+// Start-to-close counts from the start the handler accepted, however late the
+// reset is (components/nexusoperations/statemachine.go:161-170 @ v1.32.0).
+#[tokio::test]
+async fn reset_fires_a_start_to_close_timeout_that_has_already_passed() -> Result<()> {
+    let caller = ResetCaller::new(Some(time::Duration::minutes(10)), false).await?;
+    caller.started(caller.run, "request").await?;
+    caller
+        .finish(vec![WorkflowCommand::CompleteWorkflow {
+            result: payloads("done"),
+        }])
+        .await?;
+    *caller.clock.0.lock().unwrap() += time::Duration::minutes(11);
+    let run = caller.reset(false).await?;
+    wait_for_history(&caller.store, run, |history| {
+        history.iter().any(|event| {
+            matches!(
+                event.kind,
+                HistoryEventKind::NexusOperationTimedOut {
+                    timeout_type: NexusTimeoutType::StartToClose,
+                    ..
+                }
+            )
+        })
+    })
+    .await?;
+    assert_eq!(caller.answers(run).await?, ["started", "timed-out"]);
+    Ok(())
+}
+
+// Terminating the current run flushes its buffer into history, where the reset
+// reads it (service/history/ndc/workflow_resetter.go:179-203 @ v1.32.0).
+#[tokio::test]
+async fn reset_keeps_an_outcome_waiting_behind_a_workflow_task() -> Result<()> {
+    let caller = ResetCaller::new(None, false).await?;
+    caller.signal().await?;
+    let _running = poll_wft(&caller.runtime, caller.execution.namespace_id, "workflow-q").await?;
+    caller.started(caller.run, "request").await?;
+    caller.completed(caller.run, "request").await?;
+    assert!(
+        caller.answers(caller.run).await?.is_empty(),
+        "the events are still buffered"
+    );
+    let run = caller.reset(false).await?;
+    assert_eq!(caller.answers(run).await?, ["started", "completed"]);
+    assert!(caller.state(run).await?.pending_nexus_operations.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reset_ignores_the_outcome_of_a_later_runs_own_operation() -> Result<()> {
+    let caller = ResetCaller::new(None, false).await?;
+    caller.signal().await?;
+    let new_run_id = RunId::new();
+    caller
+        .finish(vec![WorkflowCommand::ContinueAsNew {
+            inherit_build_id: false,
+            new_run_id,
+            workflow_type: WorkflowType("example".into()),
+            task_queue: TaskQueueName("workflow-q".into()),
+            input: Payloads::default(),
+            memo: Default::default(),
+            search_attributes: Default::default(),
+            workflow_execution_timeout: None,
+            workflow_run_timeout: None,
+            workflow_task_timeout: time::Duration::seconds(10),
+            retry_policy: None,
+            header: None,
+            initial_versioning_behavior: Default::default(),
+            successor_versioning_info: None,
+        }])
+        .await?;
+    let later = RunKey::derive(
+        caller.execution.namespace_id,
+        &caller.execution.workflow_id,
+        new_run_id,
+    );
+    caller
+        .finish(vec![ResetCaller::schedule("later", None)])
+        .await?;
+    // Both operations sit at the same event ID, so only the request ID tells
+    // them apart.
+    assert_eq!(
+        caller.state(later).await?.pending_nexus_operations["later"].scheduled_event_id,
+        caller.scheduled_event_id
+    );
+    caller.started(later, "later").await?;
+    caller.completed(later, "later").await?;
+
+    let run = caller.reset(false).await?;
+    assert!(caller.answers(run).await?.is_empty());
+    let pending = caller.state(run).await?.pending_nexus_operations;
+    assert_eq!(pending.keys().collect::<Vec<_>>(), ["request"]);
+    assert!(!pending["request"].started);
+    Ok(())
+}
+
+// Copied events keep who caused them. Reapplied events are new ones that the
+// reset writes (service/history/ndc/workflow_resetter.go:363-374,948-1140 and
+// service/history/workflow/mutable_state_impl.go:7694-7713 @ v1.32.0).
+#[tokio::test]
+async fn reset_attributes_only_the_events_it_writes_to_the_resetter() -> Result<()> {
+    let caller = ResetCaller::new(None, false).await?;
+    caller.started(caller.run, "request").await?;
+    caller.signal().await?;
+    let run = caller.reset(false).await?;
+    let history = caller.store.read_attributed_history(run, 0, 256).await?;
+    let (copied, written): (Vec<_>, Vec<_>) = history
+        .iter()
+        .partition(|entry| entry.event.event_id < caller.fork_event_id);
+    let signals = |entries: &[&tokeira_storage::AttributedHistoryEvent]| {
+        entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.event.kind,
+                    HistoryEventKind::WorkflowExecutionSignaled { .. }
+                )
+            })
+            .map(|entry| entry.principal.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(signals(&copied), [Some(event_principal("sender"))]);
+    assert_eq!(signals(&written), [Some(event_principal("resetter"))]);
+    for entry in written {
+        assert_eq!(
+            entry.principal,
+            Some(event_principal("resetter")),
+            "{:?}",
+            entry.event.kind
+        );
+    }
     Ok(())
 }
 

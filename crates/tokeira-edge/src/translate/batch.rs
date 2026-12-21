@@ -830,9 +830,13 @@ fn reset_target_from_proto(
 mod tests {
     use proptest::prelude::*;
     use time::OffsetDateTime;
-    use tokeira_proto::public::temporal::api::{
-        deployment::v1::WorkerDeploymentVersion, workflow::v1 as workflow,
+    use tokeira_proto::{
+        enums::ResetReapplyType as Reapply,
+        public::temporal::api::{
+            deployment::v1::WorkerDeploymentVersion, workflow::v1 as workflow,
+        },
     };
+    use tokeira_runtime::ResetReapplyExclusions;
     use uuid::Uuid;
 
     use super::*;
@@ -1722,44 +1726,89 @@ mod tests {
                 ..Default::default()
             }
         };
-        assert_eq!(
-            reapply(options(enums::ResetReapplyType::Unspecified, vec![])),
-            (false, false, false)
-        );
-        assert_eq!(
-            reapply(options(enums::ResetReapplyType::None, vec![])),
-            (true, true, false)
-        );
-        assert_eq!(
-            reapply(options(
-                enums::ResetReapplyType::AllEligible,
-                vec![enums::ResetReapplyExcludeType::Signal as i32],
-            )),
-            (true, false, false)
-        );
-        assert_eq!(
-            reapply(options(
-                enums::ResetReapplyType::Unspecified,
-                vec![enums::ResetReapplyExcludeType::Update as i32],
-            )),
-            (false, true, false)
-        );
-        // NONE needs both Nexus and the deprecated CANCEL_REQUEST to skip the
-        // history walk (service/history/api/resetworkflow/api.go:233-259 @ v1.32.0,
-        // service/history/ndc/workflow_resetter.go:730-734,1380-1391 @ v1.32.0).
+        let exclusions = |signal, update, nexus, all| ResetReapplyExclusions {
+            signal,
+            update,
+            nexus,
+            all,
+        };
+        let signal = enums::ResetReapplyExcludeType::Signal as i32;
+        let update = enums::ResetReapplyExcludeType::Update as i32;
+        let nexus = enums::ResetReapplyExcludeType::Nexus as i32;
         #[allow(deprecated)]
-        let all = vec![
-            enums::ResetReapplyExcludeType::Nexus as i32,
-            enums::ResetReapplyExcludeType::CancelRequest as i32,
-        ];
-        assert_eq!(
-            reapply(options(enums::ResetReapplyType::None, all.clone())),
-            (true, true, true)
-        );
-        assert_eq!(
-            reapply(options(enums::ResetReapplyType::Signal, all)),
-            (false, true, false)
-        );
+        let cancel_request = enums::ResetReapplyExcludeType::CancelRequest as i32;
+        // NONE and SIGNAL keep Nexus events, which only the exclude list leaves
+        // out. NONE needs both Nexus and the deprecated CANCEL_REQUEST to skip
+        // the history walk (service/history/api/resetworkflow/api.go:233-259,
+        // service/history/ndc/workflow_resetter.go:730-734,1380-1391 @ v1.32.0).
+        for (reapply_type, excludes, expected) in [
+            (
+                Reapply::Unspecified,
+                vec![],
+                exclusions(false, false, false, false),
+            ),
+            (Reapply::None, vec![], exclusions(true, true, false, false)),
+            (
+                Reapply::Signal,
+                vec![],
+                exclusions(false, true, false, false),
+            ),
+            (
+                Reapply::AllEligible,
+                vec![signal],
+                exclusions(true, false, false, false),
+            ),
+            (
+                Reapply::Unspecified,
+                vec![update],
+                exclusions(false, true, false, false),
+            ),
+            (
+                Reapply::Unspecified,
+                vec![nexus],
+                exclusions(false, false, true, false),
+            ),
+            (
+                Reapply::None,
+                vec![nexus],
+                exclusions(true, true, true, false),
+            ),
+            (
+                Reapply::None,
+                vec![nexus, cancel_request],
+                exclusions(true, true, true, true),
+            ),
+            (
+                Reapply::Signal,
+                vec![nexus, cancel_request],
+                exclusions(false, true, true, false),
+            ),
+        ] {
+            assert_eq!(
+                reapply(options(reapply_type, excludes.clone())),
+                expected,
+                "batch {reapply_type:?} {excludes:?}"
+            );
+            #[allow(deprecated)]
+            let direct = crate::grpc::translate::reset_request_to_edge(
+                workflowservice::ResetWorkflowExecutionRequest {
+                    namespace: "default".into(),
+                    workflow_execution: Some(proto_common::WorkflowExecution {
+                        workflow_id: "workflow".into(),
+                        run_id: String::new(),
+                    }),
+                    request_id: "reset".into(),
+                    reset_reapply_type: reapply_type as i32,
+                    reset_reapply_exclude_types: excludes.clone(),
+                    ..Default::default()
+                },
+            )
+            .expect("valid direct reset");
+            assert_eq!(
+                direct.reapply_exclusions, expected,
+                "direct {reapply_type:?} {excludes:?}"
+            );
+        }
         // Without `options`, the deprecated reapply type applies; the
         // top-level one is ignored once `options` is set.
         assert_eq!(
@@ -1768,11 +1817,11 @@ mod tests {
                 reset_reapply_type: enums::ResetReapplyType::Signal as i32,
                 ..Default::default()
             }),
-            (false, true, false)
+            exclusions(false, true, false, false)
         );
         let mut ignored = options(enums::ResetReapplyType::AllEligible, vec![]);
         ignored.reset_reapply_type = 42;
-        assert_eq!(reapply(ignored), (false, false, false));
+        assert_eq!(reapply(ignored), ResetReapplyExclusions::default());
     }
 
     #[test]

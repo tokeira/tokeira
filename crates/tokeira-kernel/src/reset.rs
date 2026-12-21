@@ -1,8 +1,21 @@
 //! Pure construction of the complete reset branch. The runtime supplies the
-//! replayed prefix, attributed reapply events, clocks, identities and failures;
+//! replayed prefix, reapply events with their original times, clocks, identities
+//! and failures;
 //! this module orders the new events before storage publishes any participant.
 
 use super::*;
+
+/// One event the reset writes again on the new run.
+#[derive(Clone, Debug)]
+pub struct ReappliedEvent {
+    /// What the new run records.
+    pub kind: HistoryEventKind,
+    /// When the original event happened. The new event takes the reset's time,
+    /// but a Nexus operation that it starts keeps this one, so start-to-close
+    /// counts from the real start
+    /// (components/nexusoperations/statemachine.go:364-402 @ v1.32.0).
+    pub happened_at: OffsetDateTime,
+}
 
 /// Frozen inputs for a reset fork, verified against the captured base history.
 /// No field is recomputed during storage retries. Failure payloads are built by
@@ -13,8 +26,12 @@ pub struct ResetFork {
     pub base_run_id: RunId,
     /// Accepted reset identity, options and clock.
     pub request: ResetRequest,
-    /// Eligible events in lineage order, retaining original attribution.
-    pub reapply: Vec<(HistoryEventKind, Option<EventPrincipal>)>,
+    /// Eligible events in lineage order. They carry no principal: a reapplied
+    /// event is a new event of the reset, so it gets the resetter's, like every
+    /// other event the reset writes
+    /// (service/history/ndc/workflow_resetter.go:363-374,928-1140 and
+    /// service/history/workflow/mutable_state_impl.go:7694-7713 @ v1.32.0).
+    pub reapply: Vec<ReappliedEvent>,
     /// ResetWorkflow failure used for the fork task.
     pub workflow_task_failure: tokeira_types::Payload,
     /// ResetWorkflow failures with the corresponding last heartbeat details.
@@ -115,7 +132,7 @@ impl BasicKernel {
             reset_reapply: fork
                 .reapply
                 .iter()
-                .map(|(event, _)| event.clone())
+                .map(|event| event.kind.clone())
                 .collect(),
             history_size_bytes: fork.history_size_bytes,
             advice_policy: fork.advice_policy,

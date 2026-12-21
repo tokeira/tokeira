@@ -933,6 +933,12 @@ pub struct ResetRequest {
     /// Exclude updates from the post-fork event reapply.
     #[serde(default)]
     pub reapply_exclude_update: bool,
+    /// Exclude Nexus operation events from the post-fork event reapply. Only
+    /// the exclude list sets it: the deprecated `NONE` and `SIGNAL` reapply
+    /// types keep Nexus events
+    /// (service/history/api/resetworkflow/api.go:233-259 @ v1.32.0).
+    #[serde(default)]
+    pub reapply_exclude_nexus: bool,
     /// Excluding every type skips the base's tail and all later runs. If the
     /// base is current, child events and options updates flushed by termination
     /// are still eligible for reapply

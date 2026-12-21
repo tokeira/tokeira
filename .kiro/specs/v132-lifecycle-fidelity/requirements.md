@@ -949,7 +949,9 @@ signals from the whole surviving chain, so that reset semantics match `1.32.0`.
    (`service/worker/batcher/activities.go:718-747 @ v1.32.0`, `:488-516 @ v1.31.0`;
    `service/history/api/resetworkflow/api.go:233-259 @ v1.32.0`). For example, a batch
    reset whose `options` exclude `SIGNAL` makes reset runs that carry none of the base's
-   later signals, as `ResetWorkflowExecution` with the same exclusion does.
+   later signals, as `ResetWorkflowExecution` with the same exclusion does. Excluding
+   `NEXUS` works the same way for the events of criterion 9, and `NONE` and `SIGNAL`
+   leave those events in.
 7. WHEN a batch reset resets one workflow, THE reset's request id SHALL be the version 5
    (SHA-1) UUID, in the nil namespace, of the job id, `reset`, the workflow id and the
    run id as the batch lists them, joined by `:`; an execution listed without a run id
@@ -968,6 +970,29 @@ signals from the whole surviving chain, so that reset semantics match `1.32.0`.
    @ v1.32.0`; the same check at `:2399-2402 @ v1.31.0`).
    Example: reapply type 42 with no post-reset operations → `INTERNAL`
    "unknown reset reapply type: 42".
+9. WHEN a reset reapplies events and its exclude list does not name `NEXUS`, THE reset
+   SHALL reapply each Nexus operation event that says the operation started, completed,
+   failed, was canceled or timed out. THE scheduled event ID and the request ID SHALL
+   both match an operation still pending in the new run. An event that matches none,
+   and a second start, SHALL be skipped. THE reset SHALL never reapply a scheduled or a
+   cancel-request event. A reapplied start SHALL give the operation the original event's
+   time, from which start-to-close runs, and the handler's token, and SHALL make a
+   cancellation that waits for the start due. A reapplied outcome SHALL remove the
+   operation and its cancellation. THE new events SHALL carry the reset's time and no
+   links (`components/nexusoperations/events.go:28-371`,
+   `components/nexusoperations/statemachine.go:298-421`,
+   `service/history/ndc/workflow_resetter.go:1115-1183 @ v1.32.0`). For example, a run
+   schedules a charge, completes a workflow task, and then the handler accepts the
+   charge and completes it. A reset to that workflow task gives a run whose history
+   already holds the start and the result, and the charge is not sent again. With
+   `NEXUS` excluded the new run sends the charge again under the same request ID.
+10. WHEN a reset writes a reapplied event of any kind, THE event SHALL carry the
+    principal of the caller that asked for the reset, or none when the server records
+    no principals. Events copied up to the reset point SHALL keep their own
+    (`service/history/ndc/workflow_resetter.go:363-374, 928-1140`,
+    `service/history/workflow/mutable_state_impl.go:7694-7713 @ v1.32.0`). For example,
+    when Alice sent a signal after the reset point and Bob resets the run, the reapplied
+    signal carries Bob's principal and still names Alice's client as its identity.
 
 ### Requirement 17: Suites kept clean
 

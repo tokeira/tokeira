@@ -712,7 +712,7 @@ run: `find_latest_run` answers none, the publication expects no current run and 
 the new run current. Its reapply walk follows each run's continue-as-new event from the
 base's events after the reset point, collecting signals in event order, and now stops
 at a run that loads absent instead of failing the reset; any other load error still
-fails it (`workflow_resetter.go:802-812 @ v1.32.0`). No kernel or storage change.
+fails it (`workflow_resetter.go:802-812 @ v1.32.0`). The walk needs no storage change.
 
 A batch reset carries `post_reset_operations` in `BatchOperationParams::Reset` as
 `BatchPostResetOverride` values (the kernel override change plus whether its pinned
@@ -727,12 +727,12 @@ translation runs once, when the batch starts; an operation it refuses is kept in
 reset fails with `InvalidArgument(message)` and counts as failed, as each reset the
 batcher sends fails (`activities.go:739-750 @ v1.32.0`).
 
-The batch also carries `reapply_exclude_signal` and `reapply_exclude_update`, read
+The batch also carries the reapply exclusions as a `ResetReapplyExclusions`, read
 from `options` when it is set and otherwise from the deprecated top-level
 `reset_reapply_type`, through `reset_reapply_exclusions`, the mapping the direct reset
-uses (`activities.go:718-747`, `resetworkflow/api.go:233-259 @ v1.32.0`). Each
-workflow's reset runs with the request id `deterministic_request_id` derives from the
-job id, `reset`, the workflow id and the listed run id
+uses (`activities.go:718-747`, `resetworkflow/api.go:233-259 @ v1.32.0`). Nexus events
+are left out only when the exclude list names them. Each workflow's reset runs with the
+request id `deterministic_request_id` derives from the job id, `reset`, the workflow id and the listed run id
 (`crates/tokeira-edge/src/batch_engine.rs`; `activities.go:605-615, 740-744
 @ v1.32.0`), in place of the batch request's id. The runtime's reset deduplicates by
 that id against the current run and the reset's prepared run, so a repeated reset of
@@ -741,6 +741,20 @@ listed execution once and does not retry an item; the derived id makes a repeat
 harmless all the same. The id is a version 5 UUID, and the edge computes its SHA-1
 itself because no dependency in the lockfile gives the edge one. The parameters are
 process-local, so no stored format changes.
+
+The reapply walk gives the kernel each selected event with its original time
+(`ReappliedEvent`). `reapply_nexus_event` (`crates/tokeira-kernel/src/kernel.rs`) finds
+the pending operation by request ID, compares the scheduled event ID and applies the
+event to it, or skips the event. A live start, a replayed start and a reapplied start
+share `accept_nexus_start`, which takes the time to record. The written event has the
+reset's time while the operation keeps the original one, so a start-to-close timeout
+that has already passed fires at once. The new run publishes the starts, cancels and
+timeouts that its final state still needs, so the reapply emits no dispatch of its own.
+A callback that names the old run finds the operation through the workflow's current run.
+
+`ReappliedEvent` carries no principal. The kernel stamps a reapplied event as it stamps
+the reset's other new events, with the principal on the reset request. Terminating the
+current run records that run's buffered events with their own principals.
 
 Describe emits the deprecated `behavior` beside every override, and for a pinned one
 `pinned_version = "<deployment>.<build>"`, through `described_versioning_override`
@@ -834,7 +848,7 @@ starts at the original failure, so its twentieth cause can still keep text
 | Schedule record (runtime) | resolved `catchup_window`; `state_size_bytes` derived at describe | `spec_processor.go:242-249`, `scheduler.go:745` |
 | Pause gate (edge consult site) | production `false`; conformance override `frontend.WorkflowPauseEnabled` | `constants.go:3634-3638` |
 | Backlinks policy (config) | conformance override `history.enableCHASMSignalBacklinks`, default `false` | `constants.go:3224-3231` |
-| Batch reset operation (`BatchOperationParams::Reset`) | `+ post_reset_overrides: Result<Vec<BatchPostResetOverride>, String>`, `+ reapply_exclude_signal: bool`, `+ reapply_exclude_update: bool` | `BatchOperationReset.post_reset_operations`, `options.reset_reapply_type`, `options.reset_reapply_exclude_types`, `reset_reapply_type` |
+| Batch reset operation (`BatchOperationParams::Reset`) | `+ post_reset_overrides: Result<Vec<BatchPostResetOverride>, String>`, `+ reapply_exclusions: Result<ResetReapplyExclusions, String>` | `BatchOperationReset.post_reset_operations`, `options.reset_reapply_type`, `options.reset_reapply_exclude_types`, `reset_reapply_type` |
 
 ## Replay signatures (2026-09-15, engine `d019b605`, fork `4d71235ef`)
 
@@ -1166,6 +1180,15 @@ from the command, predecessor and 10 seconds, the 120-second maximum and
 any resulting run limit.
 
 **Validates: Requirements 28.1, 28.2, 28.3, 28.4**
+
+### Property 31: Reapplied Nexus events follow their operation
+
+*For any* set of pending operations, started or not, and any sequence of Nexus events
+that name them by matching or mismatched request ID and scheduled event ID, the reset
+writes exactly the events that a fold over the pending operations accepts, and leaves
+the operations as that fold leaves them.
+
+**Validates: Requirements 16.9**
 
 ## Error Handling
 

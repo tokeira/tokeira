@@ -1398,15 +1398,10 @@ pub struct ResetWorkflowExecutionRequest {
     pub reason: String,
     pub workflow_task_finish_event_id: i64,
     pub request_id: Option<String>,
-    /// Post-fork reapply exclusion, computed from the proto's `reset_reapply_type`
+    /// Post-fork reapply exclusions, computed from the proto's `reset_reapply_type`
     /// and `reset_reapply_exclude_types`
     /// (service/history/api/resetworkflow/api.go:233-259 @ v1.32.0).
-    pub reapply_exclude_signal: bool,
-    pub reapply_exclude_update: bool,
-    /// Skip the base's tail and later runs. A current base's termination
-    /// batch still participates in reapply
-    /// (service/history/ndc/workflow_resetter.go:179-203,730-734 @ v1.32.0).
-    pub reapply_exclude_all: bool,
+    pub reapply_exclusions: tokeira_runtime::ResetReapplyExclusions,
     /// Ordered options updates applied to the forked run before its first new WFT.
     pub post_reset_versioning_overrides: Vec<VersioningOverrideChange>,
 }

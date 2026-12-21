@@ -388,6 +388,27 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `batch_reset_defers_unknown_reapply_type_to_each_reset` and
       `batch_reset_fails_each_workflow_on_an_unknown_reapply_type`.
     - _Requirements: 16.8_
+  - [x] 4.8 Reapply of Nexus operation events
+    - Match each event to a pending operation, keep its original time in the operation,
+      and honour the `NEXUS` exclusion on direct and batch resets.
+    - _Requirements: 16.6, 16.9_
+    - DONE: `reapply_nexus_event` and `accept_nexus_start`
+      (`crates/tokeira-kernel/src/kernel.rs`), `collect_reset_reapply`
+      (`crates/tokeira-runtime/src/lane.rs`) and `ResetReapplyExclusions`. Tests: the
+      `reset_*nexus*` tests in `crates/tokeira-kernel/tests/golden_tests.rs`,
+      `only_the_nexus_exclusion_drops_what_a_handler_did`, the `ResetCaller` tests in
+      `crates/tokeira-runtime/tests/runtime_nexus.rs` and
+      `batch_reset_forwards_reapply_settings`, which also checks the direct reset.
+  - [x] 4.9 Principal of reapplied events
+    - _Requirements: 16.10_
+    - DONE: a reapplied event takes the reset request's principal. Tests:
+      `reset_stamps_its_own_principal_on_every_reapplied_kind`,
+      `reset_orders_complete_suffix_and_stamps_the_resetter` and
+      `reset_attributes_only_the_events_it_writes_to_the_resetter`.
+  - [x] 4.10 Property test: Property 31 — reapplied Nexus events follow their operation
+    - _Requirements: 16.9_
+    - DONE: `reset_matches_nexus_event_fold`, 100 cases, in
+      `crates/tokeira-kernel/tests/golden_tests.rs`.
   - [x] 4.4 Property test: Property 19 — reset linkage and chain reapply
     - Tag: `… Property 19: reset linkage and chain reapply`
     - _Requirements: 16.1–16.3_

@@ -668,9 +668,10 @@ pub(crate) fn reset_request_with_identities(
     ResetRequest {
         fork_event_id: req.workflow_task_finish_event_id,
         new_run_id: RunId(identities.next_uuid()),
-        reapply_exclude_signal: req.reapply_exclude_signal,
-        reapply_exclude_update: req.reapply_exclude_update,
-        reapply_exclude_all: req.reapply_exclude_all,
+        reapply_exclude_signal: req.reapply_exclusions.signal,
+        reapply_exclude_update: req.reapply_exclusions.update,
+        reapply_exclude_nexus: req.reapply_exclusions.nexus,
+        reapply_exclude_all: req.reapply_exclusions.all,
         post_reset_versioning_overrides: req
             .post_reset_versioning_overrides
             .into_iter()

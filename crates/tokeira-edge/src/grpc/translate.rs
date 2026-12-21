@@ -77,9 +77,9 @@ pub(crate) use tokeira_runtime::MAX_ID_LENGTH_LIMIT;
 use tokeira_runtime::{
     ComputeConfigScalingGroupUpdate, CreateDeployment, CreateVersion, DeleteDeployment,
     DeleteVersion, DeploymentPage, DeploymentView, DescribeVersion, ListDeployments,
-    NewManagerIdentity, ScheduleError, SetCurrent, SetCurrentOutcome, SetManager,
-    SetManagerOutcome, SetRamping, SetRampingOutcome, UpdateComputeConfig, UpdateMetadata,
-    ValidateComputeConfig, VersionMetadataView, VersionView, cron_initial_backoff,
+    NewManagerIdentity, ResetReapplyExclusions, ScheduleError, SetCurrent, SetCurrentOutcome,
+    SetManager, SetManagerOutcome, SetRamping, SetRampingOutcome, UpdateComputeConfig,
+    UpdateMetadata, ValidateComputeConfig, VersionMetadataView, VersionView, cron_initial_backoff,
     go_quote::go_quote, retry::ActivityFailure,
 };
 use tokeira_storage::{
@@ -6706,7 +6706,7 @@ pub fn reset_request_to_edge(
     // The frontend checks the reapply type after the execution and before
     // inspecting any post-reset operation, even when there are none
     // (service/frontend/workflow_handler.go:2405-2414 @ v1.32.0, :2395-2402 @ v1.31.0).
-    let (reapply_exclude_signal, reapply_exclude_update, reapply_exclude_all) =
+    let reapply_exclusions =
         reset_reapply_exclusions(req.reset_reapply_type, &req.reset_reapply_exclude_types)
             .map_err(ProtoConversionError::Internal)?;
 
@@ -6723,14 +6723,12 @@ pub fn reset_request_to_edge(
         reason: req.reason,
         workflow_task_finish_event_id: req.workflow_task_finish_event_id,
         request_id: non_empty(req.request_id),
-        reapply_exclude_signal,
-        reapply_exclude_update,
-        reapply_exclude_all,
+        reapply_exclusions,
         post_reset_versioning_overrides,
     })
 }
 
-/// Return `(exclude_signal, exclude_update, exclude_all)` or the reset's INTERNAL message.
+/// Return what a reset leaves out of its reapply, or its INTERNAL message.
 /// Only UNSPECIFIED defaults to ALL_ELIGIBLE. Using the generated getter
 /// would also default unknown wire values before the frontend can refuse them
 /// (common/enums/defaults.go:65-69, service/frontend/workflow_handler.go:2409-2412,
@@ -6738,7 +6736,7 @@ pub fn reset_request_to_edge(
 pub(crate) fn reset_reapply_exclusions(
     reapply_type: i32,
     exclude_types: &[i32],
-) -> Result<(bool, bool, bool), String> {
+) -> Result<ResetReapplyExclusions, String> {
     let reapply = enums::ResetReapplyType::try_from(reapply_type)
         .map_err(|_| format!("unknown reset reapply type: {reapply_type}"))?;
     let (exclude_signal, exclude_update) = match reapply {
@@ -6751,16 +6749,23 @@ pub(crate) fn reset_reapply_exclusions(
     let excluded = |kind: enums::ResetReapplyExcludeType| exclude_types.contains(&(kind as i32));
     let exclude_signal = exclude_signal || excluded(enums::ResetReapplyExcludeType::Signal);
     let exclude_update = exclude_update || excluded(enums::ResetReapplyExcludeType::Update);
-    // NONE excludes only signals and updates. Skipping the history walk
-    // requires every type, including the deprecated CANCEL_REQUEST
+    let exclude_nexus = excluded(enums::ResetReapplyExcludeType::Nexus);
+    // NONE excludes only signals and updates, so Nexus events need the exclude
+    // list. Skipping the history walk requires every type, including the
+    // deprecated CANCEL_REQUEST
     // (service/history/api/resetworkflow/api.go:233-259 @ v1.32.0,
     // service/history/ndc/workflow_resetter.go:730-734,1380-1391 @ v1.32.0).
     #[allow(deprecated)]
     let exclude_all = exclude_signal
         && exclude_update
-        && excluded(enums::ResetReapplyExcludeType::Nexus)
+        && exclude_nexus
         && excluded(enums::ResetReapplyExcludeType::CancelRequest);
-    Ok((exclude_signal, exclude_update, exclude_all))
+    Ok(ResetReapplyExclusions {
+        signal: exclude_signal,
+        update: exclude_update,
+        nexus: exclude_nexus,
+        all: exclude_all,
+    })
 }
 
 /// The first present config is enough to refuse a direct or batch reset.

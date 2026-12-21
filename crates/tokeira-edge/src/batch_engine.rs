@@ -585,10 +585,9 @@ async fn apply_operation(
             // the type. INTERNAL also keeps the frontend client's retry
             // behavior (service/worker/batcher/activities.go:718-750,
             // service/frontend/workflow_handler.go:2405-2414, common/util.go:338-364 @ v1.32.0).
-            let (reapply_exclude_signal, reapply_exclude_update, reapply_exclude_all) =
-                reapply_exclusions
-                    .as_ref()
-                    .map_err(|message| EdgeError::Internal(message.clone()))?;
+            let reapply_exclusions = reapply_exclusions
+                .as_ref()
+                .map_err(|message| EdgeError::Internal(message.clone()))?;
             // The batcher resets with an id derived from the job and the
             // listed execution, so a repeated reset of the same item
             // deduplicates against the first instead of resetting again
@@ -609,9 +608,7 @@ async fn apply_operation(
                         fork_event_id,
                         reason: reason.clone(),
                         request_id,
-                        reapply_exclude_signal: *reapply_exclude_signal,
-                        reapply_exclude_update: *reapply_exclude_update,
-                        reapply_exclude_all: *reapply_exclude_all,
+                        reapply_exclusions: *reapply_exclusions,
                         post_reset_overrides: post_reset_overrides
                             .as_deref()
                             .map_err(|message| EdgeError::BadRequest(message.clone()))?,
@@ -835,7 +832,7 @@ mod tests {
             target: BatchResetTarget::LastWorkflowTask,
             reason: "r".to_owned(),
             post_reset_overrides: Ok(Vec::new()),
-            reapply_exclusions: Ok((false, false, false)),
+            reapply_exclusions: Ok(Default::default()),
         };
         let no_task = Err(EdgeError::BadRequest(NO_WORKFLOW_TASK_FOUND.to_owned()));
         assert_eq!(

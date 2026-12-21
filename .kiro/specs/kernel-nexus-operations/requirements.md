@@ -241,7 +241,7 @@ The feature introduces two workflow commands (within `WorkflowTaskCompleted`) an
 
 #### Acceptance Criteria
 
-1. WHEN a NexusOperationResolved command is received with a TimedOut variant for a known pending Nexus operation whose scheduled_event_id matches, THE Kernel SHALL emit a NexusOperationTimedOut event carrying the operation_id and scheduled_event_id.
+1. WHEN a NexusOperationResolved command is received with a TimedOut variant for a known pending Nexus operation whose scheduled_event_id matches, THE Kernel SHALL emit a NexusOperationTimedOut event carrying the operation_id, the scheduled_event_id and the token the handler gave when it accepted the start, which is empty before then (`components/nexusoperations/executors.go:944-960 @ v1.32.0`).
 2. WHEN a NexusOperationResolved command is received with a TimedOut variant, THE Kernel SHALL remove the operation from the pending_nexus_operations map.
 3. WHEN a NexusOperationResolved command is received with a TimedOut variant and no WFT is pending, THE Kernel SHALL schedule a workflow task.
 4. WHEN a NexusOperationResolved command is received with a TimedOut variant and a WFT is already pending, THE Kernel SHALL NOT schedule a second workflow task.

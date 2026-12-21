@@ -7,8 +7,8 @@ it ships in two stages.
 
 **Stage one, in 1.32.** The upgrade from 0.9.x stops the service once. The schema command refuses while an old process
 still holds anything, then shuts old processes out and writes the floor in one transaction. The visibility upgrade runs
-while everything is stopped, and 1.32 then starts. From that moment every node records its release and reads the floor
-whenever it takes a lease or claim.
+while everything is stopped, and 1.32 then starts. From that moment every node reads the floor at start and whenever it
+takes a lease or claim. The next release relies on that, so 1.32 must already do it.
 
 **Stage two, after 1.32.** Every later upgrade follows one path while the service answers:
 
@@ -46,7 +46,8 @@ Sources:
 
 - **Stage one lands on the 1.32 campaign's work, before 1.32 is released.** The campaign brings the visibility upgrade
   command and the start refusal that stage one uses.
-- **Stage two lands after 1.32 is released.** It relies on every served store having a floor.
+- **Stage two lands after 1.32 is released.** It relies on every served store having a floor, and on every 1.32 node
+  obeying it.
 - **`durable-deadlines-immediate-serving`** removes the takeover repair and the acquisition sweep. Its deadline record
   converts on stage two's runner, and its legacy pass runs for as long as the floor says an older release may write. So
   it ships in a release after 1.32. Until then, a rolling restart still sweeps each moved shard.
@@ -58,10 +59,12 @@ Sources:
 
 | Part | Stage | Why |
 |---|---|---|
-| Release floor, release records, schema check, floor at every take | One | 1.32 must already obey the floor when the release after it raises it |
-| `finish-upgrade` | One | Its locking is proven together with the takes it races. In the upgrade to 1.32 it has nothing to raise; its first use is the upgrade after 1.32 |
-| `upgrade-status` | One | It is the operator's last step after the planned stop |
-| Closing transaction, embedded `migrate`, the controller's refusal | One | They keep 0.9.x off an upgraded store. Nothing in 0.9.x does that before a later schema is recorded |
+| Release floor, schema check, floor at every take | One | 1.32 must already obey the floor when the release after it raises it, and how a 1.32 node reads it can't be changed later |
+| Closing transaction, embedded `migrate` | One | They keep 0.9.x off an upgraded store. Nothing in 0.9.x does that before a later schema is recorded |
+| The controller's refusal of older nodes | One | A 0.9.x node that was already running makes no new schema check. 1.32's controller would give it a shard at a new epoch, which passes the lease fence |
+| Node release records | Two | 1.32 needs none. An owner without a record counts as older than any floor, so a 1.32 node blocks finishing until it is replaced, as it should |
+| `finish-upgrade` | Two | The next release's binary runs it. After the upgrade to 1.32 there is nothing to raise |
+| `upgrade-status` | Two | A 1.32 node starts only when the schema, the floor and the visibility upgrade are in place, so its start already shows that the upgrade is done |
 | The conversions inside start, and the outbound recovery command | Kept in 1.32, retired in stage two | On a store from 0.9.x their markers are complete, so start reads a fixed number of rows. A release can drop them once it can refuse a store that 1.32 never served |
 | The takeover repair | Kept in 1.32, leaves in stage two | 1.32 derives work rows differently from 0.9.1, so the first takeover brings 0.9.1's rows up to date while the shard isn't serving |
 | Contract migrations | Two | 1.32 removes nothing. The rule matters to the first release that does |
@@ -83,8 +86,7 @@ Sources:
 | 4. Plan | Step 1's command again. Keep its digest | Shows live leases and claims: if there are any, wait 30 seconds and plan again. If a run is unresolved, start 0.9.x again: nothing has changed yet |
 | 5. Apply the schema | `tkr schema setup --confirm-stopped-writers`, or `Engine::migrate` | Refuses while any lease or claim is live, without the confirmation, or if the schema is older than V136. Then shuts 0.9.x out |
 | 6. Apply the visibility upgrade | `tokeirad storage visibility-upgrade --config <locator> apply --plan-digest <digest> --confirm-stopped-writers` | Refuses if the schema isn't 1.32's, a lease or claim is live, the plan has changed, or a run is unresolved |
-| 7. Start 1.32 | Start the controller, then the nodes, then the autoscaler; or start the embedded engine | Each refuses a store that step 5 or 6 hasn't finished |
-| 8. Check | `tokeirad storage upgrade-status --config <locator>` | Read-only. Every owner must be recorded at 1.32 |
+| 7. Start 1.32 | Start the controller, then the nodes, then the autoscaler; or start the embedded engine. Check that every node is up and that a client's request is answered | A node or embedded engine refuses a store that step 5 or 6 hasn't finished, so one that has started shows that both are done |
 
 **The point of no return is step 5.** Until it records its first migration, starting 0.9.x again costs nothing. After
 it, going back means stopping everything, restoring the backup and starting 0.9.x on the restored cluster.
@@ -109,10 +111,10 @@ and is retried under its retry policy.
 | A node, embedded engine or autoscaler still runs at step 5 | The schema command names it and records nothing. 0.9.x keeps running | Requirement 2.1, new |
 | 0.9.x is started again between steps 3 and 5 | It serves normally. Step 5 then refuses, as above. Its new writes aren't in the backup | Requirement 2.1, new |
 | 0.9.x is started after step 5 | It refuses: "a later release migrated it" | 0.9.1's own schema check |
-| A fleet node was paused or cut off during the upgrade and resumes | Its renewals and its writes to runs fail, because the epoch has moved. 1.32's controller refuses to register it | The lease fence, once step 5 has advanced the epochs; Requirement 11, new |
+| A fleet node was paused or cut off during the upgrade and resumes | Its renewals and its writes to runs fail, because the epoch has moved. It then registers with the controller again, and 1.32's refuses it, so it gets no new lease | The lease fence, once step 5 has advanced the epochs; Requirement 9, new |
 | Step 5 is interrupted | Neither release starts until the command has run again and finished, unless it stopped before the first migration was recorded; then 0.9.x still starts | Both schema checks |
 | Step 6 is interrupted | 1.32 refuses to start. The same command with the same digest continues | The visibility marker |
-| 1.32 is started before step 5 | It refuses, names the schema command and writes nothing. An embedded engine names `Engine::migrate` | The schema check; Requirement 10, new for embedded engines |
+| 1.32 is started before step 5 | It refuses, names the schema command and writes nothing. An embedded engine names `Engine::migrate` | The schema check; Requirement 8, new for embedded engines |
 | 1.32 is started before step 6 | It refuses and names the visibility upgrade | The visibility marker |
 | Step 5 is run although a run is unresolved | Step 6 refuses for the whole store. The operator repairs the evidence, or restores the backup | The visibility apply. Step 4 exists to prevent this |
 | The store is older than 0.9.0 | Step 5 refuses and names 0.9.1 | Requirement 2.10, new |
@@ -149,8 +151,8 @@ sequenceDiagram
     Op->>Cmd: visibility apply with the digest
     Cmd->>DB: restore missing values, store ordered words, complete the marker
     Op->>New: start
-    New->>DB: check schema, floor and marker, record release, take leases reading the floor
-    Op->>Cmd: upgrade-status
+    New->>DB: check schema, floor and marker, take leases reading the floor
+    Op->>New: check that every node is up and answers
 ```
 
 ```mermaid
@@ -181,8 +183,10 @@ The floor is a single row: `store_release_floor(name, release, revision, raised_
   epoch (V082).
 - **How a take reads it.** In its own transaction: `SELECT release, revision FROM store_release_floor WHERE name =
   'store' FOR KEY SHARE`.
-- **How it is raised.** The raise writes `revision + 1`. That conflicts with every such read, and DSQL fails whichever
-  of the two transactions commits last. This rule is checked live before anything relies on it (Requirement 13).
+- **How a later release raises it.** The raise writes `revision + 1`. That conflicts with every such read, and DSQL
+  fails whichever of the two transactions commits last. 1.32 has no code that raises. Its reads have to be right for
+  good, so this rule is checked live before anything relies on it, with the raise run as a plain statement
+  (Requirement 10).
 
 ```rust
 /// Major, minor and patch, ordered field by field. Pre-release and build suffixes are not part of a floor.
@@ -194,15 +198,17 @@ pub struct ReleaseFloor { pub release: Release, pub revision: i64 }
 pub trait ReleaseFloorRepository {
     /// None on a store that no floor-aware schema command has touched.
     async fn read(&self, tx: &mut Tx) -> Result<Option<ReleaseFloor>>;
-    /// Conditioned on `expected.revision`; never lowers the release.
-    async fn raise(&self, tx: &mut Tx, expected: &ReleaseFloor, to: Release) -> Result<RaiseOutcome>;
+    /// The same row `FOR KEY SHARE`, for a transaction that takes a lease or claim.
+    async fn read_for_take(&self, tx: &mut Tx) -> Result<Option<ReleaseFloor>>;
+    /// Writes revision 1, or leaves the row that is there.
+    async fn write_first(&self, tx: &mut Tx, release: Release) -> Result<()>;
 }
 ```
 
 - **How releases are stored.** As `major.minor.patch` text, parsed into `Release`. No dependency is added.
 - **The binary's own release.** It comes from the package version of `tokeira-build-info`, without a pre-release suffix.
-  The workspace version is set to 1.32's release number before any build can write a floor. A build that still carried
-  a 0.9 number would write a floor that no 1.32 store should have.
+  The workspace version is set to 0.10.0 before any build can write a floor. A build that still carried a 0.9 number
+  would write a floor that no 1.32 store should have, and 1.32's controller would refuse it.
 - **An in-memory store** belongs to one process, so it has no floor row and always allows its own release.
 
 ### Who writes the floor, when, and with which value
@@ -240,17 +246,19 @@ Why it is safe:
 - **It writes every lease row,** released ones included, so a lease that an old node takes or renews at the same moment
   conflicts with it, and only one of the two commits. If the old node wins, the command checks again and refuses. A
   store has one lease row per shard, 32 by default, so the transaction is small.
-- **A paused fleet node can't come back.** Without this step it could: its renewal checks only the epoch, and 0.9.1
-  allows a renewal of a lease that expired long ago if nobody took it. With the epoch advanced, its renewals and its
-  writes to runs fail.
-- **A stopped autoscaler's name leaves its row,** so no dead owner is left behind for `upgrade-status` to report.
+- **A paused fleet node can't use its old lease.** Without this step it could: its renewal checks only the epoch, and
+  0.9.1 allows a renewal of a lease that expired long ago if nobody took it. With the epoch advanced, its renewals and
+  its writes to runs fail. It could still take a lease anew if a controller told it to, which is why 1.32's controller
+  refuses it.
+- **A stopped autoscaler's name leaves its row,** so no lease names an owner from 0.9.x.
 - **An expired claim is left as it is.** Its next taker then still waits 5 minutes, which outlasts any transaction a
   killed single process had begun.
 - **An interruption is safe at every point.** Before the first 1.32 migration is recorded, 0.9.x still starts, and the
   next run repeats every check. After it, 0.9.x can't start, and the next run applies what is missing.
-- **One gap is caught later.** An old process that starts in the moment between the closing transaction and the first
-  recorded migration isn't seen here. It then holds a live lease or claim, and the visibility apply refuses because of
-  it.
+- **Two gaps are caught later.** One is an old process that starts in the moment between the closing transaction and the
+  first recorded migration. The other is an old process that takes, during that transaction, a shard or claim that has
+  never had a row: it inserts the row, and an insert conflicts with nothing the transaction wrote. Neither is seen here.
+  Each then holds a live lease or claim, and the visibility apply refuses because of it.
 
 ### The schema check (`crates/tokeira-storage/src/dsql/schema_compatibility.rs`)
 
@@ -270,17 +278,8 @@ A 1.32 process does these in order, and stops at the first refusal having writte
 
 1. check the schema and the floor;
 2. check the visibility marker, as `ensure_visibility_upgraded` does today;
-3. write its node release record;
-4. take the ownership claim if it runs alone, or register with the controller;
-5. take leases and sweep each shard, as today.
-
-### Node release records (`crates/tokeira-storage/src/dsql/release_floor.rs`)
-
-- **One row per owner.** `node_release(owner, release, recorded_at)`, written with an upsert once at start. The owner is
-  the name the node writes into `shard_lease.owner` and `tokeira_control_lease.owner_id`. A process that uses two names
-  writes two rows.
-- **Pruning.** `finish-upgrade apply` deletes records older than a day whose owner holds no lease or claim. The day
-  spares a node that has recorded itself and hasn't taken its first lease yet.
+3. take the ownership claim if it runs alone, or register with the controller;
+4. take leases and sweep each shard, as today.
 
 ### Embedded engines (`crates/tokeira-engine/src/lib.rs`)
 
@@ -295,7 +294,7 @@ A 1.32 process does these in order, and stops at the first refusal having writte
 ### The visibility upgrade (`crates/tokeira-engine/src/storage_maintenance.rs`, `crates/tokeira-projection/src/dsql_upgrade.rs`)
 
 The command keeps its behaviour: a read-only plan, an apply bound to the plan's digest, a durable position, and the
-refusals of Requirement 8. Stage one changes one thing: **the plan accepts a store at V136,** where today it needs
+refusals of Requirement 6. Stage one changes one thing: **the plan accepts a store at V136,** where today it needs
 1.32's own schema. The plan reads only tables that exist at V136. So an operator learns of an unresolved run while 0.9.x
 still serves, or at the latest before the step that can't be undone. The digest covers the binary's own migrations and
 the published runs, so the schema command doesn't change it. The apply keeps the full schema check.
@@ -314,7 +313,56 @@ the operator about size and damage; the plan made after the stop is the one to a
   admitting work, reports the reason through the drain state its heartbeat already carries, drains and exits. A process
   running alone fails its start. No path retries.
 
+### The controller refuses older nodes (`crates/tokeira-controller/src/connect_service.rs`)
+
+A node already reports its Tokeira version when it registers. The controller parses it and compares it with
+`OLDEST_COMPATIBLE_RELEASE`, which is 1.32 for 1.32's controller. An older or unreadable version gets
+`FAILED_PRECONDITION` with a message naming both releases. A 0.9.1 node answers that by reconnecting with a backoff, and
+is never told to take a shard.
+
+**Why the schema and the lease fence aren't enough.** Suppose a 0.9.1 node is paused through the upgrade and wakes when
+1.32's controller is up. It checked the schema when it started and doesn't check again. Its old leases fail, but it
+keeps running and registers. The closing transaction has cleared every lease's owner, and the controller gives shards
+without an owner to whichever nodes have registered. The node would take them at a new epoch, so its writes would pass
+the fence, and it reads no floor. It would then serve part of the upgraded store, and fail on every run that 1.32 has
+closed or updated. Only the refusal prevents that.
+
+**No store read is needed.** Once a later release raises the floor, a 1.32 node below it is stopped by its first take.
+
+## Components and Interfaces: Stage Two
+
+### Upgrading from one release to the next
+
+- **The schema command leaves the floor alone.** Its closing step never runs, because every store it accepts already has
+  a floor.
+- **One release at a time.** `OLDEST_COMPATIBLE_RELEASE` is the release before. The schema command refuses to apply, and
+  the binary refuses to start, while the floor is below that release, while a served store has no floor, or while a
+  conversion the previous release started is incomplete. The message names the step to finish first. So a release only
+  ever meets its predecessor's forms, and can drop a read path once the conversion that retired its form has completed.
+- **Contract migrations.** Each carries `requires_floor` in the build-time migration list (`schema_contract`). The
+  command applies one only when the floor is at least that value, and raises the floor to the introducing release when
+  it does.
+
+### Node release records (`crates/tokeira-storage/src/dsql/release_floor.rs`)
+
+- **One row per owner.** `node_release(owner, release, recorded_at)`, written with an upsert once at start. The owner is
+  the name the node writes into `shard_lease.owner` and `tokeira_control_lease.owner_id`. A process that uses two names
+  writes two rows. It writes them after its schema, floor and marker checks and before it takes or registers anything.
+- **A record speaks for one process.** Owner names are random ids made at each start. So a node that goes back to 1.32
+  has a name without a record, and counts as older.
+- **1.32 nodes have none,** and need none: an unrecorded owner blocks finishing until a node of the new release has
+  taken its lease or claim.
+- **Pruning.** `finish-upgrade apply` deletes records older than a day whose owner holds no lease or claim. The day
+  spares a node that has recorded itself and hasn't taken its first lease yet.
+
 ### Finishing an upgrade (`apps/tokeirad`, `tokeirad storage finish-upgrade`)
+
+This is the only code that raises the floor, apart from a contract migration. `ReleaseFloorRepository` gains the raise,
+conditioned on the revision, which never lowers the release:
+
+```rust
+async fn raise(&self, tx: &mut Tx, expected: &ReleaseFloor, to: Release) -> Result<RaiseOutcome>;
+```
 
 **`plan --to <release>`** reads, without writing, the floor, the lease of every execution home, the autoscaler's lease
 and both ownership claims. It joins `node_release` and prints JSON with:
@@ -349,34 +397,13 @@ renewed every 20 seconds, so one retry is enough. An expired claim doesn't block
 **Why the autoscaler's lease doesn't block.** Its owner writes no run, and a stopped autoscaler's random name can stay
 in the row for ever. An autoscaler below the floor can't take the lease again, because its take reads the floor.
 
-**After the upgrade to 1.32** the floor is already 1.32, so the plan says that nothing is left to raise.
-
-### The controller refuses older nodes (`crates/tokeira-controller/src/connect_service.rs`)
-
-A node already reports its Tokeira version when it registers. The controller parses it and compares it with
-`OLDEST_COMPATIBLE_RELEASE`, which is 1.32 for 1.32's controller. An older or unreadable version gets
-`FAILED_PRECONDITION` with a message naming both releases. A 0.9.1 node answers that by reconnecting with a backoff, and
-is never told to take a shard. No store read is needed: once a later release raises the floor, a node below it is
-stopped by its first take.
+**When the floor is already at the target,** the plan says that nothing is left to raise.
 
 ### Status (`apps/tokeirad`, `tokeirad storage upgrade-status`)
 
 It prints the floor, the schema version with any missing migration, the visibility marker and its position, and each
 lease and claim with its owner, recorded release and whether it is live. It marks owners that are unrecorded or older
 than its own release. It reads in the `Maintenance` class and writes nothing.
-
-## Components and Interfaces: Stage Two
-
-### Upgrading from one release to the next
-
-- **The schema command leaves the floor alone.** Its closing step is gone, because 1.32 obeys the floor.
-- **One release at a time.** `OLDEST_COMPATIBLE_RELEASE` is the release before. The schema command refuses to apply, and
-  the binary refuses to start, while the floor is below that release, while a served store has no floor, or while a
-  conversion the previous release started is incomplete. The message names the step to finish first. So a release only
-  ever meets its predecessor's forms, and can drop a read path once the conversion that retired its form has completed.
-- **Contract migrations.** Each carries `requires_floor` in the build-time migration list (`schema_contract`). The
-  command applies one only when the floor is at least that value, and raises the floor to the introducing release when
-  it does.
 
 ### The floor cache (`crates/tokeira-runtime`)
 
@@ -519,14 +546,14 @@ Stage one:
 
 | Table | Column or index | Type | Written by | Read by |
 |---|---|---|---|---|
-| `store_release_floor` | `name` (key), `release`, `revision`, `raised_at` | `TEXT`, `TEXT`, `BIGINT`, `TIMESTAMPTZ` | schema command, `finish-upgrade apply` | schema check, every take, `upgrade-status` |
+| `store_release_floor` | `name` (key), `release`, `revision`, `raised_at` | `TEXT`, `TEXT`, `BIGINT`, `TIMESTAMPTZ` | schema command; from stage two, `finish-upgrade apply` | schema check, every take |
 | `store_release_floor` | unique index `(name, revision)` | `ASYNC` | — | makes `revision` a key column |
-| `node_release` | `owner` (key), `release`, `recorded_at` | `TEXT`, `TEXT`, `TIMESTAMPTZ` | each node at start | `finish-upgrade`, `upgrade-status` |
 
 Stage two, each in the release that first uses it:
 
 | Table | Column or index | Type | Written by | Read by |
 |---|---|---|---|---|
+| `node_release` | `owner` (key), `release`, `recorded_at` | `TEXT`, `TEXT`, `TIMESTAMPTZ` | each node at start | `finish-upgrade`, `upgrade-status` |
 | `background_conversion` | `(name, shard_id)` key, `release`, `position`, `completed_at` | `TEXT`, `INTEGER`, `TEXT`, `BYTEA NULL`, `TIMESTAMPTZ NULL` | the runner | the runner, `upgrade-status` |
 | `visibility_unresolved` | `publication_key` (key), `reason`, `published_epoch`, `published_seq`, `found_at` | `TEXT`, `SMALLINT`, `BIGINT`, `BIGINT`, `TIMESTAMPTZ` | the visibility pass | `visibility-upgrade status`, `repair` |
 | `workflow_hot` | `derived_version` | `SMALLINT NULL` | every commit, the conversion | commits, the conversion |
@@ -559,16 +586,15 @@ from what 0.9.1 committed.
 
 ## Correctness Properties
 
-Properties 1 to 5 belong to stage one, and 6 to 14 to stage two.
+Properties 1 to 5 belong to stage one, and 6 to 15 to stage two.
 
-### Property 1: The floor only rises, and nothing below it takes a lease
+### Property 1: Nothing below the floor takes a lease or claim
 
-*For any* interleaving of floor raises, lease takes, claim takes, renewals, expiries and run commits in the model, the
-floor's release never decreases, no lease or claim is taken by a node below the floor after the raise that put it there
-commits, a raise commits only when every listed lease and unexpired claim belongs to a node recorded at the target, and
-no lease renewal or run commit fails because of a raise.
+*For any* interleaving of floor raises with takes of leases and claims by nodes of any release, no take by a node below
+the floor commits after the raise that put it there. A take refused for that reason isn't tried again. A take by a node
+that the floor allows is never refused because of the floor.
 
-**Validates: Requirements 3.5, 5.3, 6.1, 6.2, 6.3, 6.4, 7.3, 7.4, 7.5, 7.7, 7.8, 7.9**
+**Validates: Requirements 5.1, 5.2, 5.3, 5.4**
 
 ### Property 2: A store is accepted exactly when its floor allows it
 
@@ -576,7 +602,7 @@ no lease renewal or run commit fails because of a raise.
 the suffix has no gap, the floor is at or below the binary's release, and a floor exists whenever a migration above V136
 is recorded. Every check on the known prefix gives the same result as without a floor.
 
-**Validates: Requirements 3.6, 4.1, 4.2, 4.3, 4.4, 4.5**
+**Validates: Requirements 3.5, 4.1, 4.2, 4.3, 4.4, 4.5**
 
 ### Property 3: The closing transaction shuts out every earlier owner
 
@@ -584,8 +610,9 @@ is recorded. Every check on the known prefix gives the same result as without a 
 at which the schema command is interrupted and run again:
 
 - a run of the command that finds a live lease or claim records no migration;
-- after the closing transaction commits, no lease names an owner from before it, and no write fenced by an earlier
-  epoch commits;
+- after the closing transaction commits, no lease row that it wrote names an earlier owner, and no write fenced by an
+  earlier epoch commits;
+- a take that inserted a row beside it leaves a live lease or claim, which the visibility apply's own check finds;
 - expired claims are unchanged;
 - whenever a migration above V136 is recorded, the floor row exists and holds 1.32;
 - the repeated run ends in the same schema and floor as an uninterrupted one.
@@ -598,47 +625,56 @@ at which the schema command is interrupted and run again:
 proceeds exactly when the store is empty and the process may create its schema, or when the schema, the floor and the
 marker are all in place. Every refusal names the step to run and leaves the store as it was.
 
-**Validates: Requirements 9.1, 9.2, 9.3, 10.1, 10.3, 10.4**
+**Validates: Requirements 7.1, 7.2, 7.3, 8.1, 8.3, 8.4**
 
 ### Property 5: The controller admits a node by its release
 
 *For any* version text a node reports, the controller registers the node if and only if the text parses to a release at
 or above the oldest it works with, and a node it refuses never appears in a placement.
 
-**Validates: Requirements 11.1, 11.2**
+**Validates: Requirements 9.1, 9.2**
 
-### Property 6: Releases are taken one at a time, and removals wait
+### Property 6: The floor is raised only when it is safe, and never falls
+
+*For any* interleaving of raises, takes, renewals, expiries and run commits, by nodes with and without a release record,
+the floor's release never decreases. A raise commits only when every listed lease and every unexpired claim belongs to a
+node recorded at the target, so an owner without a record always blocks it. No lease renewal or run commit fails because
+of a raise, and a raise to the release the floor already has writes nothing.
+
+**Validates: Requirements 14.4, 15.3, 15.4, 15.5, 15.7, 15.8, 15.9, 15.10**
+
+### Property 7: Releases are taken one at a time, and removals wait
 
 *For any* list of migrations, floor and set of conversion progress rows, the schema command applies a contract migration
 only when the floor is at or above its requirement, and the floor it leaves is at least the introducing release. It
 applies nothing, and the binary doesn't start, while the floor is below the previous release or a conversion the
 previous release started is incomplete. Without a contract migration the floor is unchanged.
 
-**Validates: Requirements 16.4, 16.5, 18.1, 18.2, 18.3, 18.5**
+**Validates: Requirements 13.4, 13.5, 18.1, 18.2, 18.3, 18.5**
 
-### Property 7: The previous release reads everything written below the floor
+### Property 8: The previous release reads everything written below the floor
 
 *For any* history of commits, publications and settings made while the floor is below the new release, lowering is
 idempotent, and the previous release's own decoders accept every stored value and read back what was lowered. The new
 release reads both forms.
 
-**Validates: Requirements 16.2, 16.3, 19.1, 19.2, 19.4, 19.7**
+**Validates: Requirements 13.2, 13.3, 19.1, 19.2, 19.4, 19.7**
 
-### Property 8: Memory, storage and work rows agree below the floor
+### Property 9: Memory, storage and work rows agree below the floor
 
 *For any* sequence of transitions at `FormLevel::Previous`, the lane's cached state equals the decoded stored state, and
 the stored work rows equal what the previous release derives from that state.
 
 **Validates: Requirements 19.3, 19.6**
 
-### Property 9: Visibility writes and matches as the previous release until its switches
+### Property 10: Visibility writes and matches as the previous release until its switches
 
 *For any* publication made while the floor is below the release, no new row form is written. *For any* predicate
 compiled while the pass's marker is incomplete, the SQL equals the previous release's.
 
 **Validates: Requirements 20.2, 20.3**
 
-### Property 10: The visibility pass converges without inventing
+### Property 11: The visibility pass converges without inventing
 
 *For any* interleaving of projector publications with the pass, every published run ends either complete at its
 published version or recorded as unresolved. No value the pass writes comes from anything but verified evidence. The
@@ -646,7 +682,7 @@ marker completes only after every run has been reached.
 
 **Validates: Requirements 20.4, 20.5, 20.6, 20.7, 20.8, 21.1, 21.3**
 
-### Property 11: A converted run's rows are exactly what its state derives
+### Property 12: A converted run's rows are exactly what its state derives
 
 *For any* mix of stamps, stale records, rows of closed or vanished runs, activity rows without a queue digest, and
 concurrent commits, after the passes every run's work rows equal what its state derives under the derivation in force,
@@ -655,7 +691,7 @@ same for its run.
 
 **Validates: Requirements 22.1, 22.2, 22.4, 22.5, 22.8, 22.9**
 
-### Property 12: The runner is resumable and never overwrites a newer commit
+### Property 13: The runner is resumable and never overwrites a newer commit
 
 *For any* sequence of owner changes and crashes, every run that needs a conversion is converted at least once after the
 floor reaches its release, no conversion lands over a later commit, and completion is declared only when every shard has
@@ -663,7 +699,7 @@ finished a pass that began after the floor was raised.
 
 **Validates: Requirements 23.1, 23.2, 23.3, 23.4, 23.5**
 
-### Property 13: A handover leaves one process serving
+### Property 14: A handover leaves one process serving
 
 *For any* timing of request, renewal, drain and stop, at most one process admits work at a time. No commit of the
 predecessor lands after the successor's lease take. The successor serves within one renewal interval, plus 5 seconds,
@@ -671,7 +707,7 @@ plus its lease writes, after the request.
 
 **Validates: Requirements 24.1, 24.2, 24.3, 24.4, 24.5, 24.6, 24.7**
 
-### Property 14: A store that 1.32 never finished is refused without writing
+### Property 15: A store that 1.32 never finished is refused without writing
 
 *For any* combination of markers, floor row and store contents, start passes exactly when the store is empty, or the
 floor row exists and all four markers are complete. The number of reads doesn't depend on the contents, and a refusal
@@ -695,8 +731,8 @@ writes nothing.
 | One | Floor above the binary | `BelowReleaseFloor` at the schema check | Start refuses; names the floor and says that going back needs a restore from a backup |
 | One | A take finds the floor above the node | The take is refused; the node stops admitting work and exits | Requests to that node fail with today's unavailable error; other nodes serve |
 | One | A node below the controller's oldest release registers | Registration refused with `FAILED_PRECONDITION` | The node gets no shard; the message names both releases |
-| One | `finish-upgrade apply` finds a blocker, another release's number, or a missing migration | Refuses and names it | Nothing changes |
-| One | `finish-upgrade apply` conflicts | Checks again once, then refuses with "plan changed" | Nothing changes |
+| Two | `finish-upgrade apply` finds a blocker, another release's number, or a missing migration | Refuses and names it | Nothing changes |
+| Two | `finish-upgrade apply` conflicts | Checks again once, then refuses with "plan changed" | Nothing changes |
 | Two | The previous release's upgrade isn't finished | Schema command and start refuse | Names the step to finish first |
 | Two | Store that 1.32 never finished | Start refuses, writing nothing | Says to upgrade through 1.32 first |
 | Two | Visibility evidence missing or contradictory | The run is recorded as unresolved | That run misses the new matches until repaired or changed |
@@ -717,28 +753,30 @@ writes nothing.
 ## Testing Strategy
 
 - **Property-based tests** (`proptest`), each tagged `// Feature: online-upgrades, Property N`:
-  - Properties 1, 2, 3, 6 and 14 in `crates/tokeira-storage`, over generated ledgers, floors, lease tables and
+  - Properties 1, 2, 3, 6, 7 and 15 in `crates/tokeira-storage`, over generated ledgers, floors, lease tables and
     interruption points, against pure models of the repository;
   - Property 4 in `crates/tokeira-engine`, over the start decision as a pure function;
   - Property 5 in `crates/tokeira-controller`;
-  - Properties 7 and 8 over states and events that the kernel generates;
-  - Properties 9 and 10 in `crates/tokeira-projection`;
-  - Properties 11 and 12 in `crates/tokeira-runtime`, with the in-memory store and a paused clock;
-  - Property 13 over the claim's pure decision functions.
-- **Model check.** `spec/tla/31_release_floor.tla` models the floor raise and the closing transaction racing lease
-  takes, claim takes, renewals and fenced writes, by nodes that read the floor and by an old node that doesn't. Negative
-  configurations show that a plain read of the floor, a raise that skips expired claims, and a schema step without the
-  epoch advance each break it.
+  - Properties 8 and 9 over states and events that the kernel generates;
+  - Properties 10 and 11 in `crates/tokeira-projection`;
+  - Properties 12 and 13 in `crates/tokeira-runtime`, with the in-memory store and a paused clock;
+  - Property 14 over the claim's pure decision functions.
+- **Model check,** in stage two. `spec/tla/31_release_floor.tla` models the floor raise racing lease takes, claim takes,
+  renewals and fenced writes, by nodes with and without a release record. Negative configurations show that a plain read
+  of the floor and a raise that skips expired claims each break it. The closing transaction needs no model: each race
+  that it has to win is between two writes of one row, which Property 3 and the live proof cover.
 - **Unit tests** for fixed edges:
   - each refusal message;
   - release text parsing and ordering, 0.9.10 above 0.9.9 and 0.10.0 above both;
   - the visibility plan on a V136 schema, and its digest before and after the schema command;
   - an accepted newer schema takes no claim and writes nothing.
 - **DSQL integration tests**, on a throwaway cluster deleted afterwards:
-  - the conflict rules of Requirement 13;
-  - `finish-upgrade apply` while leases are renewed every second and runs commit.
-- **The rehearsal of stage one** (Requirement 14), on a store that the `v0.9.1` binaries created and filled. It follows
-  the runbook step by step, records each step's time, makes each mistake that is refused, and restores the backup.
+  - the conflict rules of Requirement 10;
+  - in stage two, `finish-upgrade apply` while leases are renewed every second and runs commit.
+- **The rehearsal of stage one** (Requirement 11), on a store that the `v0.9.1` binaries created and filled. It follows
+  the runbook step by step, records each step's time, makes each mistake that is refused, and restores the backup. Then
+  it records a later migration by hand and raises the floor by hand, because the release after 1.32 relies on what a
+  1.32 binary does with both, and nothing in 1.32 does either.
 - **The live proof of stage two** (Requirement 26): a rolling upgrade of three nodes from 1.32 to the next release with
   a return before finishing, and each background pass on 100,000 runs.
 - **Simulation**, in stage two. A turmoil scenario runs a rolling upgrade, a return, finishing and a handover, and
@@ -763,7 +801,7 @@ Stage one:
 
 Stage two:
 
-- **`docs/operations/upgrades.md`:** the path from one release to the next.
+- **`docs/operations/upgrades.md`:** the path from one release to the next, with finishing and the status command.
 - **`docs/operations/visibility-upgrade.md`:** the background pass, `status` and `repair`.
 - **`docs/operations/outbound-recovery-cutover.md`:** removed.
 - **`crates/tokeira-storage/AGENTS.md`:** expand and contract migrations, and the CHASM pointer retirement rule restated

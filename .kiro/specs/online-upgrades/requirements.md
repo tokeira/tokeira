@@ -4,11 +4,13 @@
 
 This spec says how a store moves from one Tokeira release to the next. The work ships in two stages.
 
-- **Stage one ships in 1.32.** The upgrade from 0.9.x to 1.32 stops the service once: the operator backs up, stops
-  every Tokeira process, runs three commands and starts 1.32. Going back to 0.9.x means restoring the backup. 1.32 also
-  records in the store the oldest release allowed to use it, and every node checks that record before it takes work.
+- **Stage one ships in 1.32.** The upgrade from 0.9.x to 1.32 stops the service once. The operator looks ahead with
+  a read-only plan while 0.9.x serves, backs up, stops every Tokeira process, runs three commands and starts 1.32. The
+  three commands plan the visibility upgrade, apply the schema and apply the visibility upgrade. Going back to 0.9.x
+  means restoring the backup. 1.32 also records in the store the oldest release allowed to use it, and every node checks
+  that record before it takes work.
 - **Stage two ships after 1.32.** Every later upgrade runs while the service answers. It rests on the record that stage
-  one puts in place.
+  one puts in place, and brings the command that raises it.
 
 **Why the first upgrade stops the service.** 1.32 stores many things in a form that 0.9.1 can't read. For example, every
 run that closes, every workflow update and every changed namespace is written in a new form, so a 0.9.1 node beside a
@@ -28,12 +30,14 @@ the data they share:
 Scope of stage one:
 
 - the upgrade from 0.9.x to 1.32 with a planned stop;
-- the store's release floor, the record of each node's release, and the check of both;
-- the command that raises the floor, and the command that shows where an upgrade stands;
+- the store's release floor, and the check of it at every start and every take of work;
+- the refusal of 0.9.x nodes by 1.32's controller;
 - the live proof of the whole upgrade on a store that 0.9.1 created and filled.
 
 Scope of stage two:
 
+- the record of each node's release, the command that raises the floor, and the command that shows where an upgrade
+  stands;
 - schema changes, new stored forms, visibility rebuilds and data conversions that run while the service answers;
 - the background conversion runner, which `durable-deadlines-immediate-serving` also uses for its deadline record;
 - the handover of a process running alone;
@@ -54,9 +58,8 @@ compare-and-swap, in the style of `crates/tokeira-runtime/src/deployment_registr
 - **Served store**: a store whose `shard_lease` table has a row, so some engine has run on it. Lease rows are never
   deleted. Any other store is an **empty store**.
 - **0.9.x**: releases 0.9.0 and 0.9.1. Both use schema version V136.
-- **1.32**: the Tokeira release that brings Temporal v1.32.0 compatibility. "1.32" is a label here. The Tokeira release
-  number is chosen when the release is cut and is higher than every 0.9 release. Floors compare Tokeira release numbers,
-  never Temporal's.
+- **1.32**: Tokeira release 0.10.0, which brings Temporal v1.32.0 compatibility. "1.32" is a label here. Floors compare
+  Tokeira release numbers, never Temporal's.
 - **1.32's migrations**: the schema migrations above V136 that the first 1.32 release brings. 0.9.x doesn't know them.
 - **Tokeira process**: a `tokeirad` node, an embedded engine, the placement controller or the autoscaler.
 - **Fleet node**: a `tokeirad` that takes its shards from the placement controller.
@@ -69,14 +72,14 @@ compare-and-swap, in the style of `crates/tokeira-runtime/src/deployment_registr
 - **Live**: said of a lease or claim that names an owner and hasn't expired.
 - **Release floor**: one durable row stating the oldest release allowed to use the store. It is raised and never
   lowered.
-- **Node release record**: a durable row, keyed by the owner name a node writes into leases and claims, stating the
-  release the node runs.
+- **Node release record**: a durable row that a node of a release after 1.32 writes, keyed by the owner name it writes
+  into leases and claims, stating the release the node runs.
 - **Schema command**: `tkr schema setup` for a fleet or a listener node, and `Engine::migrate` for an embedded engine.
 - **Visibility upgrade**: the operator command that completes the visibility index that 1.32 needs: it restores missing
   Text values and stores the words of each Text value in order.
 - **Unresolved run**: a run whose Text value can't be recovered from verified evidence.
-- **Finishing an upgrade**: the operator command that raises the floor to the new release. In stage two it is the point
-  after which going back means restoring a backup.
+- **Finishing an upgrade**: the operator command that raises the floor to the new release. It is part of stage two, and
+  is the point after which going back means restoring a backup.
 - **Old form, new form**: a stored format that the previous release can read, and one that only the new release can.
 - **Lowering**: turning a value that would be written in a new form into what the previous release writes for the same
   outcome.
@@ -169,6 +172,17 @@ What the maintenance commands check:
   releases it (`crates/tokeira-autoscaler/src/leader.rs`). A stopped autoscaler's name stays in the row until another
   autoscaler takes it.
 
+What would let a 0.9.x node back in:
+
+- **A 0.9.1 node that loses its leases keeps running.** It checks the schema only at start. It reconnects to its
+  controller for ever, whatever the error (`MembershipClient::run`, `crates/tokeira-runtime/src/membership.rs @
+  v0.9.1`), and 1.32's controller understands its registration.
+- **The controller gives every shard without an owner to the nodes that have registered,** whatever their release
+  (`compute_desired_placement`, `crates/tokeira-controller/src/placement.rs`).
+- **Taking a released lease advances its epoch** (`TAKE_OVER_LEASE`,
+  `crates/tokeira-storage/src/dsql/run_repository/leases.rs`). So a 0.9.1 node that takes a lease again passes the lease
+  fence, and 0.9.1 reads no floor.
+
 What 0.9.1 can't read:
 
 - **Closed runs.** Every close writes a `TKW6` state envelope (`crates/tokeira-storage/src/codec.rs`). 0.9.1 reads
@@ -189,6 +203,9 @@ What the floor rests on:
   (V082). A renewal writes only the expiry, so it conflicts with no such read.
 - **Nothing durable says which release a node runs.** A fleet node reports its version when it registers with the
   controller, and nothing uses it (`crates/tokeira-controller/src/connect_service.rs`).
+- **Owner names are new at every start.** A node's owner name is a random id made when it starts, and so is the name in
+  an ownership claim (`IncarnationId::new`, `crates/tokeira-types/src/ids.rs`; `crates/tokeira-engine/src/lib.rs`;
+  `crates/tokeira-engine/src/node_claim.rs`).
 
 What an upgrade after 1.32 builds on:
 
@@ -232,14 +249,14 @@ to run, how long the service is down and how to go back.
 1. THE upgrade from 0.9.x to 1.32 SHALL be done with every Tokeira process stopped: nodes, embedded engines, the
    controller and the autoscaler.
 2. THE runbook `docs/operations/upgrades.md` SHALL give the steps in this order: plan the visibility upgrade while
-   0.9.x serves, back up, stop every process, plan again, apply the schema, apply the visibility upgrade, start 1.32,
-   check the status.
+   0.9.x serves, back up, stop every process, plan again, apply the schema, apply the visibility upgrade, start 1.32
+   and check that it answers.
 3. THE runbook SHALL say, for each step, what stops answering, for how long, and whether the time grows with stored
    data.
 4. THE runbook SHALL list the mistakes that Tokeira can't detect, and what the operator must check in person for each.
 5. THE runbook and THE schema command SHALL say that once a 1.32 migration is recorded, going back to 0.9.x means
    restoring the backup, and that writes made after the backup are then lost.
-6. THE planned stop SHALL apply to the upgrade to 1.32 only. Requirement 16 governs every later upgrade.
+6. THE planned stop SHALL apply to the upgrade to 1.32 only. Requirement 13 governs every later upgrade.
 
 ### Requirement 2: The schema command shuts 0.9.x out before it changes anything
 
@@ -258,8 +275,8 @@ processes out once it proceeds, so that no 0.9.x node writes to an upgraded stor
 5. BEFORE the schema command records the first 1.32 migration on a served store, THE command SHALL do the following in
    one transaction: check again that no lease or claim is live, clear the owner and advance the epoch of every lease,
    and write the release floor. This is the closing transaction.
-6. IF an old process takes or renews a lease or claim while that transaction runs, THEN THE store SHALL let only one of
-   the two commit.
+6. IF an old process takes or renews a lease or claim that already has a row while that transaction runs, THEN THE store
+   SHALL let only one of the two commit.
 7. WHEN a fleet node that was paused or cut off before that transaction resumes after it, THE store SHALL refuse the
    node's lease renewals and its writes to runs.
 8. THE schema command SHALL leave an expired ownership claim as it is, so that a process that takes it later still waits
@@ -283,9 +300,8 @@ upgrade can rest on a recorded fact.
    SHALL be written with 1.32's own release, on an empty store and on a store from 0.9.x alike.
 3. THE floor row SHALL exist before the migration ledger records any migration above V136.
 4. WHILE a floor row exists, THE 1.32 schema command SHALL leave it unchanged.
-5. THE floor SHALL never be lowered.
-6. THE floor SHALL compare releases by major, minor and patch number, ignoring any pre-release suffix.
-7. THE workspace version SHALL carry the release number chosen for 1.32 before any build can write a floor.
+5. THE floor SHALL compare releases by major, minor and patch number, ignoring any pre-release suffix.
+6. THE workspace version SHALL be 0.10.0 before any build can write a floor.
 
 ### Requirement 4: A binary uses only a store whose floor allows it
 
@@ -303,19 +319,7 @@ its release may use, so that the upgrade after 1.32 can run without a stop.
    instruction to run the schema command again.
 5. THE checks that a binary makes on the migrations it knows SHALL CONTINUE TO give the results they give today.
 
-### Requirement 5: Each node records its release
-
-**User Story:** As an operator, I want the store to know which release each node runs, so that an upgrade is finished
-only when it is safe.
-
-#### Acceptance Criteria
-
-1. WHEN a node or embedded engine of 1.32 or later has passed its start checks, THE process SHALL write its node
-   release record under each owner name it uses in leases and claims, before it takes any lease or claim.
-2. THE record SHALL be written without the controller; a process running alone records its own release.
-3. A lease or claim whose owner has no node release record SHALL count as held by a release older than any floor.
-
-### Requirement 6: Every take reads the floor
+### Requirement 5: Every take reads the floor
 
 **User Story:** As an operator, I want a node that is too old to be unable to take work, so that a raised floor holds
 even for a node that comes back late.
@@ -329,7 +333,149 @@ even for a node that comes back late.
 3. WHEN a take is refused for that reason, THE process SHALL NOT retry it.
 4. WHEN the floor is raised while a process takes a lease or claim, THE store SHALL let only one of the two commit.
 
-### Requirement 7: Finishing an upgrade raises the floor
+### Requirement 6: The visibility upgrade runs while the service is stopped
+
+**User Story:** As an operator, I want to learn of damaged runs before I commit to the upgrade, and to be able to
+continue after an interruption, so that the stop is as short and as safe as it can be.
+
+#### Acceptance Criteria
+
+1. THE `tokeirad storage visibility-upgrade` command and the embedded maintenance calls SHALL offer a read-only plan,
+   and an apply that takes the plan's digest and the confirmation that every writer is stopped.
+2. WHILE the store is still at 0.9.x's schema, THE plan SHALL run on it, so that the operator learns the number of runs
+   and any unresolved run while going back costs nothing.
+3. WHILE 0.9.x serves, THE `tokeirad` command's plan SHALL run beside it without writing.
+4. WHEN nothing but the schema command has written since a plan was made, THE plan's digest SHALL still be accepted.
+5. IF 1.32's schema isn't applied, a lease or claim is live, the digest has changed, a run is unresolved, or the
+   confirmation is missing, THEN THE apply SHALL refuse, name the reason and change no visibility row.
+6. WHEN an apply was interrupted, THE same apply with the same digest SHALL continue from its durable position.
+7. WHEN the upgrade is complete, A repeated apply SHALL report that and write nothing.
+8. THE command SHALL NOT invent, blank or guess a Text value.
+
+### Requirement 7: 1.32 refuses to serve a store that isn't ready
+
+**User Story:** As an operator, I want an early start to be harmless, so that starting 1.32 in the wrong order costs
+nothing but a refusal.
+
+#### Acceptance Criteria
+
+1. IF a listener node starts on a store that lacks any of 1.32's migrations, THEN THE node SHALL refuse to start and
+   name the schema command.
+2. IF a node or embedded engine starts on a store that holds a run or a visibility row and whose visibility upgrade
+   isn't complete, THEN THE process SHALL refuse to start and name the visibility upgrade.
+3. WHEN a start is refused, THE process SHALL have written nothing to the store and taken no lease or claim.
+
+### Requirement 8: An embedded engine never upgrades a store by starting
+
+**User Story:** As a developer embedding Tokeira, I want the schema step to be a call that I make, so that starting a
+new version of my program can't shut the old one out by accident.
+
+#### Acceptance Criteria
+
+1. WHEN an embedded engine starts on a served store that lacks migrations it needs, THE engine SHALL refuse to start,
+   with the instruction to call `Engine::migrate`, and SHALL write nothing.
+2. THE `Engine::migrate` call SHALL apply the release's migrations with the checks and the confirmation of
+   Requirement 2, and wait for their index builds, without starting a runtime.
+3. WHEN an embedded engine starts on an empty store, THE engine SHALL CONTINUE TO create the schema itself.
+4. WHEN an embedded engine starts on a served store, THE engine SHALL NOT wait for an index build.
+
+### Requirement 9: The controller gives no shard to an older node
+
+**User Story:** As an operator, I want a forgotten old node to be turned away by the new controller, so that it can't be
+handed a shard of the upgraded store.
+
+#### Acceptance Criteria
+
+1. WHEN a node registers, THE controller SHALL compare the release the node reports with the oldest release the
+   controller works with. For 1.32's controller that is 1.32.
+2. IF the reported release is older, or can't be read as a release, THEN THE controller SHALL refuse the registration
+   with a message naming both releases, and SHALL direct no shard to the node.
+
+### Requirement 10: The conflict rules are proven on DSQL first
+
+**User Story:** As a Tokeira developer, I want the conflict rules that 1.32 relies on proven on DSQL before it ships,
+because a later release can't change how a 1.32 node reads the floor.
+
+#### Acceptance Criteria
+
+1. THE implementation SHALL show, on a throwaway cluster deleted afterwards, that a floor raise and a lease take can't
+   both commit, and that a floor raise and a claim take can't both commit, in either order.
+2. THE implementation SHALL show there that the schema command's closing transaction and an old process's take or
+   renewal of a lease or claim that already has a row can't both commit, and that a write fenced by an epoch from before
+   that transaction fails after it.
+3. THE results SHALL be recorded in the design before any later task relies on them.
+
+### Requirement 11: The whole upgrade is rehearsed and timed before release
+
+**User Story:** As the owner of the release, I want the whole upgrade run on a real 0.9.1 store before 1.32 ships, so
+that its first run isn't on an operator's data.
+
+#### Acceptance Criteria
+
+1. BEFORE 1.32 is released, THE upgrade SHALL be run by the runbook on a store that the 0.9.1 release created and
+   filled, on a throwaway cluster that is deleted afterwards.
+2. THE store SHALL hold at least 100,000 runs, open and closed, in several namespaces, with timers, activities,
+   children, updates, continue-as-new chains and Text values, including a run whose visibility needs repair.
+3. THE rehearsal SHALL record the time of every step, and the time from the last answer of 0.9.1 to the first answer of
+   1.32 on each shard. THE runbook SHALL give those times with the size of the store.
+4. AFTER the upgrade, runs that 0.9.1 started SHALL complete under 1.32, their histories SHALL read back unchanged, and
+   visibility queries SHALL find them.
+5. THE rehearsal SHALL make each mistake that this spec says is refused, and check the refusal: a live 0.9.1 node at the
+   schema step, a 0.9.1 node started after it, a paused 0.9.1 fleet node resumed after it with 1.32's
+   controller running, 1.32 started before each command, and each command interrupted and run again.
+6. THE rehearsal SHALL restore the backup and show that 0.9.1 serves it.
+7. THE rehearsal SHALL also show what the upgrade after 1.32 relies on. WHEN a later migration is recorded and the floor
+   is still 1.32, 1.32 SHALL start and serve. WHEN the floor is then raised above 1.32, a running 1.32 node SHALL stop
+   at its next take, and a new start of 1.32 SHALL be refused.
+
+### Requirement 12: Stage one changes nothing else
+
+**User Story:** As a Tokeira developer, I want this stage confined to how the upgrade runs, so that nothing a client
+sees changes because of it.
+
+#### Acceptance Criteria
+
+1. WHEN 1.32 serves, THE public API SHALL behave as Temporal v1.32.0 does for the same execution lineage.
+2. THE kernel SHALL NOT change.
+3. THE floor SHALL be a durable row, and SHALL NOT be a system workflow or dynamic configuration.
+
+## Stage Two Requirements: Ship After 1.32
+
+"The new release" below is any release after 1.32, and "the previous release" is the one before it.
+
+### Requirement 13: No later upgrade stops the service
+
+**User Story:** As an operator, I want every upgrade after 1.32 to run while the service answers, and to be able to go
+back until I finish it, so that a fault in a new release costs a rolling restart.
+
+#### Acceptance Criteria
+
+1. THE upgrade from 1.32, or from any later release, to the next release SHALL run while the service answers.
+2. WHILE the floor is below the new release, THE previous release SHALL start and serve on the store.
+3. WHILE the floor is below the new release, THE new release SHALL have written nothing that the previous release can't
+   read.
+4. WHILE the floor is below the previous release, a served store has no floor, or a background conversion that the
+   previous release started is incomplete, THE new release's schema command SHALL refuse to apply, and THE new release
+   SHALL refuse to start. The message names the step to finish first.
+5. THE new release's schema command SHALL leave the floor unchanged, except where Requirement 18 raises it.
+6. THE upgrade documentation SHALL say that releases are taken one at a time, and what stops answering at each step.
+
+### Requirement 14: Each node records its release
+
+**User Story:** As an operator, I want the store to know which release each node runs, so that an upgrade is finished
+only when it is safe.
+
+#### Acceptance Criteria
+
+1. WHEN a node or embedded engine of a release after 1.32 has passed its start checks, THE process SHALL write its node
+   release record under each owner name it uses in leases and claims, before it takes any lease or claim.
+2. THE record SHALL be written without the controller; a process running alone records its own release.
+3. THE owner name SHALL be new at every start, so that a record never speaks for a later process, such as a node that
+   has gone back to 1.32.
+4. A lease or claim whose owner has no node release record SHALL count as held by a release older than any floor. A 1.32
+   node writes no record, so it blocks finishing until a node of the new release has taken its place.
+
+### Requirement 15: Finishing an upgrade raises the floor
 
 **User Story:** As an operator, I want one confirmed step that says every node runs the new release, so that nothing
 older can use the store from then on.
@@ -351,67 +497,12 @@ older can use the store from then on.
 8. WHEN a claim renewal that began before the claim expired races the raise, THE store SHALL let only one of the two
    commit.
 9. WHILE the floor is already at the target release, THE plan SHALL say that nothing is left to raise, and THE apply
-   SHALL write nothing. This is the state right after the upgrade to 1.32.
+   SHALL write nothing.
+10. THE floor SHALL never be lowered.
+11. THE implementation SHALL show, on a throwaway cluster deleted afterwards, that finishing succeeds while leases are
+    renewed every second and runs commit, and that none of those renewals and commits fails because of it.
 
-### Requirement 8: The visibility upgrade runs while the service is stopped
-
-**User Story:** As an operator, I want to learn of damaged runs before I commit to the upgrade, and to be able to
-continue after an interruption, so that the stop is as short and as safe as it can be.
-
-#### Acceptance Criteria
-
-1. THE `tokeirad storage visibility-upgrade` command and the embedded maintenance calls SHALL offer a read-only plan,
-   and an apply that takes the plan's digest and the confirmation that every writer is stopped.
-2. WHILE the store is still at 0.9.x's schema, THE plan SHALL run on it, so that the operator learns the number of runs
-   and any unresolved run while going back costs nothing.
-3. WHILE 0.9.x serves, THE `tokeirad` command's plan SHALL run beside it without writing.
-4. WHEN nothing but the schema command has written since a plan was made, THE plan's digest SHALL still be accepted.
-5. IF 1.32's schema isn't applied, a lease or claim is live, the digest has changed, a run is unresolved, or the
-   confirmation is missing, THEN THE apply SHALL refuse, name the reason and change no visibility row.
-6. WHEN an apply was interrupted, THE same apply with the same digest SHALL continue from its durable position.
-7. WHEN the upgrade is complete, A repeated apply SHALL report that and write nothing.
-8. THE command SHALL NOT invent, blank or guess a Text value.
-
-### Requirement 9: 1.32 refuses to serve a store that isn't ready
-
-**User Story:** As an operator, I want an early start to be harmless, so that starting 1.32 in the wrong order costs
-nothing but a refusal.
-
-#### Acceptance Criteria
-
-1. IF a listener node starts on a store that lacks any of 1.32's migrations, THEN THE node SHALL refuse to start and
-   name the schema command.
-2. IF a node or embedded engine starts on a store that holds a run or a visibility row and whose visibility upgrade
-   isn't complete, THEN THE process SHALL refuse to start and name the visibility upgrade.
-3. WHEN a start is refused, THE process SHALL have written nothing to the store and taken no lease or claim.
-
-### Requirement 10: An embedded engine never upgrades a store by starting
-
-**User Story:** As a developer embedding Tokeira, I want the schema step to be a call that I make, so that starting a
-new version of my program can't shut the old one out by accident.
-
-#### Acceptance Criteria
-
-1. WHEN an embedded engine starts on a served store that lacks migrations it needs, THE engine SHALL refuse to start,
-   with the instruction to call `Engine::migrate`, and SHALL write nothing.
-2. THE `Engine::migrate` call SHALL apply the release's migrations with the checks and the confirmation of
-   Requirement 2, and wait for their index builds, without starting a runtime.
-3. WHEN an embedded engine starts on an empty store, THE engine SHALL CONTINUE TO create the schema itself.
-4. WHEN an embedded engine starts on a served store, THE engine SHALL NOT wait for an index build.
-
-### Requirement 11: The controller gives no shard to an older node
-
-**User Story:** As an operator, I want a forgotten old node to be turned away by the new controller, so that it can't be
-handed a shard of the upgraded store.
-
-#### Acceptance Criteria
-
-1. WHEN a node registers, THE controller SHALL compare the release the node reports with the oldest release the
-   controller works with. For 1.32's controller that is 1.32.
-2. IF the reported release is older, or can't be read as a release, THEN THE controller SHALL refuse the registration
-   with a message naming both releases, and SHALL direct no shard to the node.
-
-### Requirement 12: The operator can see where the upgrade stands
+### Requirement 16: The operator can see where the upgrade stands
 
 **User Story:** As an operator, I want one read-only command that shows the state of the upgrade, so that I know that it
 is complete.
@@ -423,75 +514,6 @@ is complete.
    is live.
 2. THE command SHALL mark every owner that is unrecorded or older than the binary running the command.
 3. THE command SHALL write nothing and read in the `Maintenance` connection class.
-
-### Requirement 13: The conflict rules are proven on DSQL first
-
-**User Story:** As a Tokeira developer, I want the conflict rules that this stage relies on proven on DSQL, so that the
-design rests on evidence.
-
-#### Acceptance Criteria
-
-1. THE implementation SHALL show, on a throwaway cluster deleted afterwards, that a floor raise and a lease take can't
-   both commit, and that a floor raise and a claim take can't both commit, in either order.
-2. THE implementation SHALL show there that finishing succeeds while leases are renewed every second and runs commit,
-   and that none of those renewals and commits fails because of it.
-3. THE implementation SHALL show there that the schema command's closing transaction and an old node's lease take,
-   lease renewal, claim take or claim renewal can't both commit, and that a write fenced by an epoch from before that
-   transaction fails after it.
-4. THE results SHALL be recorded in the design before any later task relies on them.
-
-### Requirement 14: The whole upgrade is rehearsed and timed before release
-
-**User Story:** As the owner of the release, I want the whole upgrade run on a real 0.9.1 store before 1.32 ships, so
-that its first run isn't on an operator's data.
-
-#### Acceptance Criteria
-
-1. BEFORE 1.32 is released, THE upgrade SHALL be run by the runbook on a store that the 0.9.1 release created and
-   filled, on a throwaway cluster that is deleted afterwards.
-2. THE store SHALL hold at least 100,000 runs, open and closed, in several namespaces, with timers, activities,
-   children, updates, continue-as-new chains and Text values, including a run whose visibility needs repair.
-3. THE rehearsal SHALL record the time of every step, and the time from the last answer of 0.9.1 to the first answer of
-   1.32 on each shard. THE runbook SHALL give those times with the size of the store.
-4. AFTER the upgrade, runs that 0.9.1 started SHALL complete under 1.32, their histories SHALL read back unchanged, and
-   visibility queries SHALL find them.
-5. THE rehearsal SHALL make each mistake that this spec says is refused, and check the refusal: a live 0.9.1 node at the
-   schema step, a 0.9.1 node started after it, a paused 0.9.1 fleet node resumed after it, 1.32 started before each
-   command, and each command interrupted and run again.
-6. THE rehearsal SHALL restore the backup and show that 0.9.1 serves it.
-
-### Requirement 15: Stage one changes nothing else
-
-**User Story:** As a Tokeira developer, I want this stage confined to how the upgrade runs, so that nothing a client
-sees changes because of it.
-
-#### Acceptance Criteria
-
-1. WHEN 1.32 serves, THE public API SHALL behave as Temporal v1.32.0 does for the same execution lineage.
-2. THE kernel SHALL NOT change.
-3. THE floor and the node release records SHALL be durable rows guarded by compare-and-swap, and SHALL NOT be system
-   workflows or dynamic configuration.
-
-## Stage Two Requirements: Ship After 1.32
-
-"The new release" below is any release after 1.32, and "the previous release" is the one before it.
-
-### Requirement 16: No later upgrade stops the service
-
-**User Story:** As an operator, I want every upgrade after 1.32 to run while the service answers, and to be able to go
-back until I finish it, so that a fault in a new release costs a rolling restart.
-
-#### Acceptance Criteria
-
-1. THE upgrade from 1.32, or from any later release, to the next release SHALL run while the service answers.
-2. WHILE the floor is below the new release, THE previous release SHALL start and serve on the store.
-3. WHILE the floor is below the new release, THE new release SHALL have written nothing that the previous release can't
-   read.
-4. WHILE the floor is below the previous release, a served store has no floor, or a background conversion that the
-   previous release started is incomplete, THE new release's schema command SHALL refuse to apply, and THE new release
-   SHALL refuse to start. The message names the step to finish first.
-5. THE new release's schema command SHALL leave the floor unchanged, except where Requirement 18 raises it.
-6. THE upgrade documentation SHALL say that releases are taken one at a time, and what stops answering at each step.
 
 ### Requirement 17: Schema additions are applied while the previous release serves
 
@@ -685,6 +707,6 @@ changes once an upgrade is finished.
 1. WHEN the floor has reached a release and its background passes have finished, THE public API SHALL behave as the
    Temporal release it targets does for the same execution lineage.
 2. THE kernel SHALL NOT change.
-3. THE conversions and the handover SHALL be durable rows guarded by compare-and-swap, and SHALL NOT be system workflows
-   or dynamic configuration.
+3. THE raise of the floor, the node release records, the conversions and the handover SHALL be durable rows guarded by
+   compare-and-swap, and SHALL NOT be system workflows or dynamic configuration.
 4. THE pacing of every background pass, the 5-second switch and the drain bound SHALL be constants.

@@ -6,7 +6,10 @@ use time::macros::datetime;
 use tokeira_clock::Clock;
 
 use super::*;
-use crate::test_clock::TestClock;
+use crate::{
+    schedule::dispatch::{BUFFER_LIMIT, Work},
+    test_clock::TestClock,
+};
 
 fn range(start: i32, end: i32, step: i32) -> Range {
     Range { start, end, step }
@@ -431,9 +434,61 @@ impl Case {
 
     fn runs(&self, exclude: bool) -> Vec<OffsetDateTime> {
         self.entry(exclude)
-            .window(self.start(), self.end(), Wake::Timer)
+            .window(self.end(), Wake::Timer)
             .1
             .scheduled_times()
+    }
+
+    /// Carry `entry` through a tick at each cut. The catchup cutoff stays at
+    /// `since`, as it does for one tick at the end, and nothing leaves the
+    /// buffer. Return what is left in it and what became of the other times.
+    fn walk(
+        mut entry: ScheduleEntry,
+        cuts: &[OffsetDateTime],
+        since: OffsetDateTime,
+    ) -> (i64, ScheduleEntry) {
+        let mut missed = 0;
+        for &now in cuts {
+            entry.policies.catchup_window = now - since;
+            let (wakeup, mut matches) = entry.window(now, Wake::Timer);
+            assert!(matches.times.len() <= BUFFER_LIMIT);
+            missed += matches.missed;
+            entry.info.search.wakeup = wakeup;
+            entry.advance_processed(now, &mut matches, Wake::Timer);
+            entry.info.search.last_tick = Some(now);
+            entry.admit(matches.times);
+        }
+        (missed, entry)
+    }
+
+    /// The nominal times that a driver starts when it runs only at `cuts`,
+    /// and the actions left. The schedule is all that lasts between them.
+    fn starts(mut entry: ScheduleEntry, cuts: &[OffsetDateTime]) -> (Vec<OffsetDateTime>, i64) {
+        let mut starts = Vec::new();
+        for &now in cuts {
+            let due = entry.elapsed(Work::Tick, now);
+            entry.admit(due);
+            entry.decide(&tokeira_types::RandomIdentities);
+            starts.extend(entry.info.starting.drain(..).map(|s| s.action.nominal_time));
+        }
+        (starts, entry.state.remaining_actions)
+    }
+
+    /// Cuts of the window, one of them inside the change and one on a run.
+    fn cuts(&self, offsets: &[i64], inside: i64, runs: &[OffsetDateTime]) -> Vec<OffsetDateTime> {
+        let mut cuts: Vec<_> = offsets
+            .iter()
+            .map(|&s| self.start() + Duration::seconds(s))
+            .collect();
+        // Even Lord Howe's half-hour change contains this cut, so a tick
+        // starts inside the second copy or among the shifted spring runs.
+        cuts.push(instant(self.at) + Duration::seconds(inside));
+        // A run exactly on a boundary belongs to the earlier tick only.
+        cuts.extend(runs.get(runs.len() / 2));
+        cuts.push(self.end());
+        cuts.sort_unstable();
+        cuts.dedup();
+        cuts
     }
 
     fn tick_runs(&self, exclude: bool, cuts: &[OffsetDateTime]) -> Vec<OffsetDateTime> {
@@ -488,6 +543,51 @@ impl Case {
     }
 }
 
+// The outage hides the whole change. London's clocks go forward at 01:00
+// UTC on 31 March 2024 and back at 01:00 UTC on 27 October.
+#[tokio::test(start_paused = true)]
+async fn an_outage_across_a_clock_change_starts_each_local_time_once() {
+    for at in [
+        datetime!(2024-03-31 01:00 UTC),
+        datetime!(2024-10-27 01:00 UTC),
+    ] {
+        let case = Case {
+            name: "Europe/London",
+            at: Timestamp::from_second(at.unix_timestamp()).unwrap(),
+            hour: None,
+            step: 30,
+            excluded_hour: 0,
+        };
+        let clock = Arc::new(TestClock::new());
+        let mut runtime = Arc::new(clocked_runtime(clock));
+        let store = Arc::new(ScheduleStore::new());
+        let mut entry = case.entry(false);
+        entry.policies.overlap_policy = OverlapPolicy::AllowAll;
+        let (namespace, id) = keys(&entry);
+        store.create(entry).unwrap();
+        for now in [case.end(), case.end() + Duration::HOUR] {
+            evaluate_all_schedules(&store, &runtime, now).await;
+            let entry = store.describe(namespace, &id).unwrap();
+            entry.info.search.executor.settle().await;
+        }
+        let repo = runtime.repo();
+        let mut started = Vec::new();
+        for key in repo.list_runs_for_namespace(namespace).await.unwrap() {
+            let LoadedRun::Existing(run) = repo.load_run(key).await.unwrap() else {
+                panic!("listed run")
+            };
+            started.push(run.workflow_id);
+        }
+        started.sort_by(|a, b| a.0.cmp(&b.0));
+        let expected = case.expected(false).into_iter();
+        let expected: Vec<_> = expected
+            .map(|time| schedule_workflow_id(&WorkflowId("wf".into()), time))
+            .collect();
+        assert_eq!(started, expected);
+        shutdown(Arc::get_mut(&mut runtime).unwrap()).await;
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
@@ -505,19 +605,7 @@ proptest! {
         for exclude in [false, true] {
             let uncut = case.tick_runs(exclude, &[case.end()]);
             prop_assert_eq!(&uncut, &case.expected(exclude));
-            let mut cuts: Vec<_> = offsets.iter()
-                .map(|&s| case.start() + Duration::seconds(s))
-                .collect();
-            // Even Lord Howe's half-hour change contains this cut, so a tick
-            // starts inside the second copy or among the shifted spring runs.
-            cuts.push(instant(case.at) + Duration::seconds(inside));
-            // A run exactly on a boundary belongs to the earlier tick only.
-            if let Some(&run) = uncut.get(uncut.len() / 2) {
-                cuts.push(run);
-            }
-            cuts.push(case.end());
-            cuts.sort_unstable();
-            cuts.dedup();
+            let cuts = case.cuts(&offsets, inside, &uncut);
             let fired = case.tick_runs(exclude, &cuts);
             prop_assert!(
                 fired.windows(2).all(|pair| pair[0] < pair[1]),
@@ -545,6 +633,85 @@ proptest! {
         prop_assert!(cursor + cron_initial_backoff(&cron, cursor).unwrap() > case.end());
         for exclude in [false, true] {
             prop_assert_eq!(case.runs(exclude), case.expected(exclude));
+        }
+    }
+
+    // Feature: v132-lifecycle-fidelity, Property 32
+    // One walk over a gap keeps, counts and drops the same times as any
+    // number of shorter ones, and leaves the same next wake.
+    #[test]
+    fn prop_a_gap_is_walked_the_same_whole_or_in_pieces(
+        case in around_change(),
+        offsets in prop::collection::vec(1..Case::WINDOW.whole_seconds(), 0..=8),
+        inside in 1..Duration::minutes(30).whole_seconds(),
+        jitter in prop::option::of(1..5400i64),
+        since in 0..Case::WINDOW.whole_seconds(),
+        room in prop_oneof![0..20usize, Just(BUFFER_LIMIT)],
+    ) {
+        for exclude in [false, true] {
+            let expected = case.expected(exclude);
+            let mut entry = case.entry(exclude);
+            entry.spec.end_time = None;
+            entry.spec.jitter = jitter.map(Duration::seconds);
+            let filler = BufferedAction {
+                nominal_time: case.start(),
+                schedule_time: case.start(),
+                overlap_policy_override: None,
+                manual: true,
+            };
+            entry.info.buffered_actions = vec![filler; BUFFER_LIMIT - room].into();
+            let since = case.start() + Duration::seconds(since);
+            let (missed, whole) = Case::walk(entry.clone(), &[case.end()], since);
+            let cuts = case.cuts(&offsets, inside, &expected);
+            let (again, pieces) = Case::walk(entry, &cuts, since);
+            prop_assert_eq!(missed, again, "cuts {:?}", cuts);
+            prop_assert_eq!(&whole.info.buffered_actions, &pieces.info.buffered_actions);
+            prop_assert_eq!(whole.info.buffer_dropped, pieces.info.buffer_dropped);
+            prop_assert_eq!(whole.info.last_processed, pieces.info.last_processed);
+            prop_assert_eq!(whole.info.search.wakeup, pieces.info.search.wakeup);
+            prop_assert_eq!(&whole.info.search.preview_prefix, &pieces.info.search.preview_prefix);
+            // Every local time in the gap is accounted for exactly once.
+            let kept = whole.info.buffered_actions.iter().skip(BUFFER_LIMIT - room);
+            let kept: Vec<_> = kept.map(|action| action.nominal_time).collect();
+            let first = missed as usize;
+            let last = first + kept.len();
+            prop_assert_eq!(&kept[..], &expected[first..last]);
+            let pending = matches!(whole.info.search.wakeup, Wakeup::At(_));
+            prop_assert_eq!(
+                last + whole.info.buffer_dropped as usize + usize::from(pending),
+                expected.len()
+            );
+        }
+    }
+
+    // Feature: v132-lifecycle-fidelity, Property 32
+    // A driver that runs at any set of instants starts each local time once,
+    // in order, until the schedule has no actions left.
+    #[test]
+    fn prop_restarts_start_each_local_time_once(
+        case in around_change(),
+        offsets in prop::collection::vec(1..Case::WINDOW.whole_seconds(), 0..=8),
+        inside in 1..Duration::minutes(30).whole_seconds(),
+        jitter in prop::option::of(1..5400i64),
+        actions in prop::option::of(1..40i64),
+    ) {
+        for exclude in [false, true] {
+            let expected = case.expected(exclude);
+            let mut entry = case.entry(exclude);
+            entry.spec.jitter = jitter.map(Duration::seconds);
+            entry.policies.overlap_policy = OverlapPolicy::AllowAll;
+            entry.state.limited_actions = actions.is_some();
+            entry.state.remaining_actions = actions.unwrap_or_default();
+            let due = list_schedule_matching_times(&entry, case.start(), case.end())
+                .unwrap()
+                .len()
+                .min(actions.map_or(usize::MAX, |n| n as usize));
+            let left = actions.map_or(0, |n| n - due as i64);
+            for cuts in [vec![case.end()], case.cuts(&offsets, inside, &expected)] {
+                let (starts, remaining) = Case::starts(entry.clone(), &cuts);
+                prop_assert_eq!(&starts[..], &expected[..due], "cuts {:?}", cuts);
+                prop_assert_eq!(remaining, left);
+            }
         }
     }
 

@@ -92,12 +92,12 @@ fn windows_and_the_look_ahead_answer_as_one_search() {
         for &cut in &cuts {
             let window = search_window(
                 &entry.spec,
-                from,
-                at(cut),
+                (from, at(cut)),
                 &entry.jitter_seed(),
                 limits,
                 carried,
                 None,
+                Keep::All,
             );
             times.extend(&window.times);
             warnings.extend(&window.warnings);
@@ -235,18 +235,17 @@ fn paused_window_keeps_only_the_preview_but_walks_as_far_as_an_active_window() {
             entry.spec.jitter = jitter;
             let seed = entry.jitter_seed();
             let action = |second| apply_jitter(at(second), jitter, &seed);
-            let last = at(held as i64) + Duration::milliseconds(999);
             entry.info.search.preview_prefix = (1..=held as i64).map(action).collect();
             entry.info.search.wakeup = Wakeup::At(Occurrence {
                 nominal: at(held as i64 + 1),
                 scheduled: action(held as i64 + 1),
             });
             let now = if jitter.is_some() { at(60) } else { at(43) };
-            let (_, full) = entry.window(last, now, Wake::Timer);
+            let (_, full) = entry.window(now, Wake::Timer);
             assert!(full.times.len() > SCHEDULE_DESCRIBE_ACTION_COUNT);
 
             entry.state.paused = true;
-            let (wakeup, mut bounded) = entry.window(last, now, Wake::Timer);
+            let (wakeup, mut bounded) = entry.window(now, Wake::Timer);
             let room = SCHEDULE_DESCRIBE_ACTION_COUNT - held;
             assert_eq!(bounded.times.len(), room);
             assert_eq!(bounded.times, full.times[..room]);
@@ -269,7 +268,7 @@ fn paused_window_keeps_only_the_preview_but_walks_as_far_as_an_active_window() {
                     }
                 );
             }
-            entry.advance_processed(now, &mut bounded.times, Wake::Timer);
+            entry.advance_processed(now, &mut bounded, Wake::Timer);
             assert!(bounded.times.is_empty());
             assert_eq!(entry.info.missed_catchup_window, 0);
             let expected: Vec<_> = (1..=SCHEDULE_DESCRIBE_ACTION_COUNT as i64)
@@ -947,7 +946,9 @@ async fn the_hard_stop_counts_across_tick_windows() {
         START + Duration::seconds(1),
         day(1) + Duration::seconds(10),
     );
-    assert_eq!(fired.last(), Some(&(day(1) - Duration::seconds(1))));
+    // The buffer holds 1,000 of the day's seconds. The cursor passes them all.
+    assert_eq!(fired.last(), Some(&(START + Duration::seconds(1001))));
+    assert_eq!(read().info.last_processed, day(1) - Duration::seconds(1));
     assert!(matches!(
         read().info.search.wakeup,
         Wakeup::Ahead { excluded: 11, .. }
@@ -1065,6 +1066,7 @@ async fn a_limited_start_charges_the_old_budget_before_awaiting_a_permit() {
                 namespace,
                 &id,
                 ScheduleChange::Patch(SchedulePatch::default()),
+                "",
                 clock.now(),
             )
             .unwrap();
@@ -1088,6 +1090,7 @@ async fn a_limited_start_charges_the_old_budget_before_awaiting_a_permit() {
                         replacement: Box::new(replacement),
                         replace_attributes: false,
                     },
+                    "",
                     clock.now(),
                 )
                 .unwrap(),
@@ -1117,6 +1120,7 @@ async fn a_patch_counts_a_miss_once_without_advancing_the_preview() {
             namespace,
             &id,
             ScheduleChange::Patch(SchedulePatch::default()),
+            "",
             clock.now(),
         )
         .unwrap()
@@ -1139,6 +1143,7 @@ async fn a_patch_counts_a_miss_once_without_advancing_the_preview() {
                 replacement: Box::new(patched),
                 replace_attributes: false,
             },
+            "",
             clock.now(),
         )
         .unwrap()
@@ -1259,7 +1264,7 @@ async fn a_busy_schedule_yields_to_the_next_schedule_and_gets_one_retry() {
         tokio::time::advance(StdDuration::from_secs(10)).await;
         let now = clock.now();
         {
-            let mut pass = std::pin::pin!(evaluate_all_schedules(&store, &runtime, start, now));
+            let mut pass = std::pin::pin!(evaluate_all_schedules(&store, &runtime, now));
             tokio::select! {
                 biased;
                 () = &mut pass => panic!("the retry must yield to the busy owner"),
@@ -1293,7 +1298,7 @@ async fn a_busy_schedule_yields_to_the_next_schedule_and_gets_one_retry() {
         executor.idle();
         drop(held);
         let next = clock.now();
-        tick_and_settle(&store, &runtime, now, next).await;
+        tick_and_settle(&store, &runtime, start, next).await;
         let info = read().info;
         assert_eq!(info.action_count, 1);
         assert_eq!(info.recent_actions[0].schedule_time, now);
@@ -1336,6 +1341,7 @@ async fn skip_decides_before_a_refusal_and_spends_the_replacement_limit() {
                 replacement: Box::new(replacement),
                 replace_attributes: false,
             },
+            "",
             clock.now(),
         )
         .unwrap()
@@ -1415,6 +1421,7 @@ async fn a_look_ahead_completed_during_a_backfill_permit_wait_survives_publicati
                 }],
                 ..Default::default()
             }),
+            "",
             now,
         )
         .unwrap();

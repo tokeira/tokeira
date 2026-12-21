@@ -5,7 +5,10 @@ use std::{io::Write, sync::Mutex};
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 use super::*;
-use crate::{schedule::search::probe, test_clock::TestClock};
+use crate::{
+    schedule::{dispatch::BUFFER_LIMIT, search::probe},
+    test_clock::TestClock,
+};
 use tokeira_clock::Clock;
 
 const START: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
@@ -232,8 +235,11 @@ async fn each_resolved_time_warns_once_across_ticks_and_backfill() {
         let _guard = metrics::set_default_local_recorder(&*recorder);
         let initial = read();
         let due = store.due_times(&initial, START, day(3));
+        // A whole day of seconds is due. The buffer holds the first 1,000.
+        assert_eq!(due.len(), BUFFER_LIMIT);
         assert_eq!(due.first(), Some(&day(2)));
-        assert_eq!(due.last(), Some(&(day(3) - Duration::seconds(1))));
+        assert_eq!(due.last(), Some(&(day(2) + Duration::seconds(999))));
+        assert_eq!(read().info.buffer_dropped, 86_400 - 1_000);
         assert!(store.due_times(&initial, START, day(2)).is_empty());
         store.background_searches_settled().await;
         assert_eq!(read().info.search.wakeup, Wakeup::At(unjittered(day(4))));

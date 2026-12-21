@@ -1583,7 +1583,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::ExecutionNotFound)?;
         self.submit(run_key, Command::Terminate(request)).await
     }
 
@@ -1917,7 +1917,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::ExecutionNotFound)?;
         self.submit(run_key, Command::Cancel(request)).await
     }
 

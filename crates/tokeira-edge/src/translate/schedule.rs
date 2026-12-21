@@ -1543,6 +1543,12 @@ fn schedule_action_with_attributes(
                     details: metadata.details.as_ref().map(payload_to_domain),
                 }
             }),
+            // Admission doesn't look at it. An invalid one fails each start
+            // (service/frontend/workflow_handler.go:3911-3960 @ v1.32.0).
+            priority: start
+                .priority
+                .as_ref()
+                .map(crate::grpc::translate::priority_to_kernel),
         },
     })
 }
@@ -1582,7 +1588,10 @@ pub fn schedule_action_to_proto(action: &domain::ScheduleAction) -> proto_schedu
                         details: metadata.details.as_ref().map(payload_from_domain),
                     }),
                 versioning_override: None,
-                priority: None,
+                priority: start
+                    .priority
+                    .as_ref()
+                    .map(crate::grpc::translate::priority_from_kernel),
             },
         )),
     }

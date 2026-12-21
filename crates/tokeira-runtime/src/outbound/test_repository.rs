@@ -23,8 +23,19 @@ use tokeira_types::{
     ExecutionRef, NamespaceId, QueueKey, RequestId, RunId, RunKey, ShardId, WorkflowId,
 };
 
+/// What becomes of one commit that carries a request ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestFault {
+    /// The store fails before it writes anything.
+    Refuse,
+    /// The store commits, and the caller sees an error.
+    LoseReply,
+    /// The home's lease was lost before the write.
+    NotOwner,
+}
+
 #[derive(Debug, Default)]
-pub(super) struct Repository {
+pub(crate) struct Repository {
     pub(super) inner: InMemoryStore,
     pub(super) refuse_pair: AtomicBool,
     pub(super) single_event_reads: AtomicUsize,
@@ -47,6 +58,29 @@ pub(super) struct Repository {
     pub(super) metadata_before_commit: Mutex<VecDeque<Transition>>,
     pub(super) metadata_commit_calls: AtomicUsize,
     pub(super) transition_before_destination: Mutex<Option<Transition>>,
+    /// Applied in order to the next commits that carry a request ID.
+    /// `None` lets one through.
+    pub(crate) request_faults: Mutex<VecDeque<Option<RequestFault>>>,
+    /// Every request ID that reached a commit, and when it did.
+    pub(crate) requests: Mutex<Vec<(RequestId, tokio::time::Instant)>>,
+}
+
+impl Repository {
+    pub(crate) fn over(inner: InMemoryStore) -> Self {
+        Self {
+            inner,
+            ..Self::default()
+        }
+    }
+
+    fn take_request_fault(&self, transition: &Transition) -> Option<RequestFault> {
+        let request = transition.request_dedupe_ops.first()?;
+        self.requests
+            .lock()
+            .unwrap()
+            .push((request.request_id.clone(), tokio::time::Instant::now()));
+        self.request_faults.lock().unwrap().pop_front().flatten()
+    }
 }
 
 impl Deref for Repository {
@@ -356,9 +390,24 @@ impl RunRepository for Repository {
         transition: Transition,
         fence: WriteFence,
     ) -> Result<CommitResult> {
-        self.inner
+        let fault = self.take_request_fault(&transition);
+        match fault {
+            Some(RequestFault::Refuse) => bail!("injected storage failure"),
+            Some(RequestFault::NotOwner) => {
+                return Err(
+                    crate::NotShardOwner::local(home, tokeira_types::ShardEpoch::ZERO).into(),
+                );
+            }
+            Some(RequestFault::LoseReply) | None => {}
+        }
+        let result = self
+            .inner
             .commit_transition_for_bundle(run_key, home, transition, fence)
-            .await
+            .await?;
+        if fault == Some(RequestFault::LoseReply) {
+            bail!("injected lost commit reply");
+        }
+        Ok(result)
     }
 
     fn outbound_ready(&self) -> bool {

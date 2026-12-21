@@ -668,6 +668,7 @@ async fn fire_schedule(
                     }),
                     ..Default::default()
                 },
+                "",
             )
             .await
             .unwrap();
@@ -881,7 +882,7 @@ async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
     };
 
     service
-        .apply_schedule_patch(namespace_id, &id, patch(None))
+        .apply_schedule_patch(namespace_id, &id, patch(None), "")
         .await
         .unwrap();
     tokeira_runtime::reconcile_running_workflows(&service.schedule_store, &runtime).await;
@@ -890,7 +891,7 @@ async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
     assert_eq!(triggered.conflict_token, token);
 
     service
-        .apply_schedule_patch(namespace_id, &id, patch(Some("held")))
+        .apply_schedule_patch(namespace_id, &id, patch(Some("held")), "")
         .await
         .unwrap();
     tokeira_runtime::reconcile_running_workflows(&service.schedule_store, &runtime).await;
@@ -911,7 +912,7 @@ async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
         ..patch(Some("held"))
     };
     service
-        .apply_schedule_patch(namespace_id, &id, both)
+        .apply_schedule_patch(namespace_id, &id, both, "")
         .await
         .unwrap();
     tokeira_runtime::reconcile_running_workflows(&service.schedule_store, &runtime).await;

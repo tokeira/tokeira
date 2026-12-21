@@ -2059,6 +2059,85 @@ gives the next run 5 seconds for both.
     the action still shows the requested 90-second run limit
     (`service/worker/scheduler/workflow.go:1152-1162,1513-1521 @ v1.32.0`).
 
+### Requirement 30: Schedules through failures, restarts and repeated requests
+
+**User Story:** As a schedule owner, I want each scheduled local time to run
+exactly once so that a storage failure, a restart, a clock change or a client's
+retry neither loses a run nor adds one. For example, a daily 01:30 in London
+starts one run on 27 October, when the clock shows 01:30 twice, even if the
+driver was stopped from midnight until noon.
+
+#### Acceptance Criteria
+
+1. WHEN a wake selects starts, or a cancel or terminate of the running
+   workflows, THE scheduler SHALL record them with their request IDs in the
+   step that publishes the decision, before it sends any of them. Each start
+   SHALL leave the record in the step that stores its result or its refusal.
+   Charging a limited action and moving the conflict token belong to the
+   decision alone. For example, a start that is sent three times costs one
+   action.
+2. WHEN a driver finds a recorded start, cancel or terminate that an earlier
+   one left, THE scheduler SHALL finish it first with the recorded request ID.
+   WHILE any is unfinished, THE scheduler SHALL apply no change, refresh no
+   tracked workflow and make no other decision. For example, a pause and an
+   update received during a retry take effect after it, and the retried start
+   keeps the definition it was decided with.
+3. WHEN a start, a cancel or a terminate fails, THE scheduler SHALL send it
+   again with the same request ID. Each attempt has 5 seconds. The wait between
+   attempts is 1 second at first and doubles up to 60 seconds. THE scheduler
+   SHALL give up instead of beginning a wait that would pass the deadline. The
+   deadline is 60 seconds for a Manual_Action, one hour for a cancel or a
+   terminate, and the end of the catchup window for any other start, but at
+   least 5 seconds and at most one hour. It counts from the moment the start's
+   turn begins, after its namespace permit, which it takes once. For example, a
+   trigger during a storage outage is sent at 0, 1, 3, 7, 15 and 31 seconds
+   (`service/worker/scheduler/workflow.go:182-194,1483-1496,1535-1545,1643-1677 @ v1.32.0`).
+4. IF a request is refused because its argument is invalid, the execution is
+   not found or the workflow ID is in use, THEN THE scheduler SHALL not send it
+   again (`service/worker/scheduler/activities.go:278-290` and
+   `common/util.go:302-321 @ v1.32.0`). IF the workflow belongs to another
+   node, THEN the request SHALL fail at once, because Tokeira does not forward
+   requests between nodes.
+5. WHEN a start is sent again, THE scheduler SHALL first look for a run that
+   its request ID made. That run is the result, whether it is open, has closed
+   or has continued as new. For example, a trigger whose answer was lost makes
+   one run, not two.
+6. WHEN a schedule is deleted or its driver stops, THE scheduler SHALL end
+   every wait for it at once.
+7. WHEN a schedule starts a workflow, THE started event SHALL carry the
+   identity `temporal-scheduler-<namespace>-<schedule ID>` and the action's
+   `priority`. Create and update SHALL accept any priority and describe SHALL
+   return it. An invalid one makes each start fail without a retry
+   (`service/worker/scheduler/workflow.go:1522,1532,1575-1577` and
+   `service/frontend/workflow_handler.go:678,3929-3979 @ v1.32.0`).
+8. WHEN `CreateSchedule` carries an initial patch, THE scheduler SHALL add the
+   schedule and accept the patch in one step. For example, a schedule created
+   with a pause never starts an action before the pause applies
+   (`service/worker/scheduler/workflow.go:283-286 @ v1.32.0`).
+9. WHEN a create repeats the request ID of the create that made the schedule,
+   THE frontend SHALL answer with the initial conflict token and change
+   nothing. WHEN a patch or an update repeats one of the last 64 request IDs
+   the schedule accepted, THE frontend SHALL answer with success and change
+   nothing. It SHALL compare the ID before the conflict token. An empty ID
+   repeats nothing. For example, an update that is sent twice with the token it
+   was read with succeeds twice and applies once
+   (`service/frontend/workflow_handler.go:3730`,
+   `service/history/api/startworkflow/api.go:338-359` and
+   `service/history/api/signalworkflow/api.go:45,88 @ v1.32.0`).
+10. WHEN a driver starts or resumes, THE scheduler SHALL continue each schedule
+    from the last instant that schedule was walked to, however long ago that
+    was. It SHALL count every time that missed the catchup window, admit the
+    others in order while the buffer has room and count the rest as dropped.
+    The last time inside the window becomes the last processed time even if it
+    was dropped. The outcome SHALL not depend on how many drivers or ticks
+    covered the gap. Schedules live in memory, so a driver can take over from
+    another only within one process (`service/worker/scheduler/workflow.go:708-748,1354-1367 @ v1.32.0`).
+11. WHEN a gap spans more than 60 seconds of schedule time, THE scheduler SHALL
+    walk it once, on the blocking pool and under a search permit. A walk SHALL
+    hold no more times than the buffer has room for. For example, a year of an
+    every-second schedule is counted in full and yields at most 1,000 starts,
+    while the driver keeps serving other schedules.
+
 ## Iteration and Feedback Notes
 
 - Replays on 2026-09-15 against the campaign head reproduced the baseline exactly for

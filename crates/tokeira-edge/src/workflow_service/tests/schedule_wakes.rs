@@ -5,12 +5,10 @@ use std::sync::Arc;
 
 use time::{Duration, OffsetDateTime};
 use tokeira_clock::Clock;
-#[cfg(feature = "test-support")]
-use tokeira_proto::public::temporal::api::schedule::v1::schedule_action;
 use tokeira_proto::{
     enums::ScheduleOverlapPolicy,
     public::temporal::api::schedule::v1::{
-        Schedule, SchedulePatch, ScheduleState, TriggerImmediatelyRequest,
+        Schedule, SchedulePatch, ScheduleState, TriggerImmediatelyRequest, schedule_action,
     },
     workflowservice::{
         CreateScheduleRequest, DescribeScheduleRequest, PatchScheduleRequest,
@@ -87,7 +85,7 @@ impl Scheduler {
             let next = self.last_tick + Duration::SECOND;
             self.clock
                 .advance((next - self.clock.now()).whole_milliseconds() as i64);
-            evaluate_all_schedules(&self.store, &self.runtime, self.last_tick, next).await;
+            evaluate_all_schedules(&self.store, &self.runtime, next).await;
             self.last_tick = next;
             self.settle_starts().await;
         }
@@ -98,7 +96,8 @@ impl Scheduler {
             .patch_schedule(Request::new(PatchScheduleRequest {
                 namespace: "default".into(),
                 schedule_id: ID.into(),
-                request_id: "patch".into(),
+                // The same ID would make every later patch a repeat.
+                request_id: tokeira_types::RunId::new().0.to_string(),
                 patch: Some(patch),
                 ..Default::default()
             }))
@@ -206,12 +205,7 @@ async fn a_patch_passes_a_held_buffered_start_and_skip_sees_its_outcome() {
     // The paused clock advances to the timeout only if the tick blocks.
     tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        evaluate_all_schedules(
-            &scheduler.store,
-            &scheduler.runtime,
-            scheduler.last_tick,
-            scheduler.clock.now(),
-        ),
+        evaluate_all_schedules(&scheduler.store, &scheduler.runtime, scheduler.clock.now()),
     )
     .await
     .expect("tick waited for a buffered start");
@@ -702,7 +696,7 @@ async fn a_tick_with_a_hundred_due_starts_returns_and_lets_a_pause_through() {
     scheduler.clock.advance(100_000);
     tokio::select! {
         biased;
-        () = evaluate_all_schedules(&scheduler.store, &scheduler.runtime, scheduler.last_tick, scheduler.clock.now()) => {}
+        () = evaluate_all_schedules(&scheduler.store, &scheduler.runtime, scheduler.clock.now()) => {}
         () = started.notified() => panic!("tick waited for a namespace permit"),
     }
     started.notified().await;
@@ -794,13 +788,7 @@ async fn missed_while_running(buffer: bool) -> Scheduler {
     scheduler
         .clock
         .advance(if buffer { 30_000 } else { 31_000 });
-    evaluate_all_schedules(
-        &scheduler.store,
-        &scheduler.runtime,
-        scheduler.last_tick,
-        scheduler.clock.now(),
-    )
-    .await;
+    evaluate_all_schedules(&scheduler.store, &scheduler.runtime, scheduler.clock.now()).await;
     scheduler.settle_starts().await;
     scheduler.last_tick = scheduler.clock.now();
     let running = scheduler.entry().info;
@@ -866,13 +854,7 @@ async fn a_watcher_and_refresh_share_one_wake_even_at_the_last_tick() {
             .running_workflows
             .is_empty()
     );
-    evaluate_all_schedules(
-        &scheduler.store,
-        &scheduler.runtime,
-        scheduler.last_tick,
-        scheduler.clock.now(),
-    )
-    .await;
+    evaluate_all_schedules(&scheduler.store, &scheduler.runtime, scheduler.clock.now()).await;
     scheduler.settle_starts().await;
     assert_eq!(scheduler.entry().info.missed_catchup_window, 2);
 }
@@ -1112,4 +1094,161 @@ async fn a_trigger_survives_a_later_pause_in_the_same_wake() {
     assert!(entry.state.paused);
     assert_eq!(entry.info.action_count, 2);
     assert_eq!(entry.info.recent_actions[1].schedule_time, trigger);
+}
+
+// service/frontend/workflow_handler.go:3730 and
+// service/history/api/signalworkflow/api.go:45,88 @ v1.32.0
+#[tokio::test(start_paused = true)]
+async fn repeated_schedule_requests_succeed_and_change_nothing() {
+    let scheduler = Scheduler::new(false).await;
+    let trigger = SchedulePatch {
+        trigger_immediately: Some(TriggerImmediatelyRequest {
+            overlap_policy: ScheduleOverlapPolicy::AllowAll as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let create = |request_id: &str| {
+        scheduler
+            .grpc
+            .create_schedule(Request::new(CreateScheduleRequest {
+                namespace: "default".into(),
+                schedule_id: "twice".into(),
+                request_id: request_id.into(),
+                schedule: Some(definition(false)),
+                initial_patch: Some(trigger.clone()),
+                ..Default::default()
+            }))
+    };
+    let read = || {
+        scheduler
+            .store
+            .describe(DEFAULT_NAMESPACE_ID, &ScheduleId("twice".into()))
+            .unwrap()
+    };
+    let first = create("create").await.unwrap().into_inner();
+    scheduler.settle_starts().await;
+    assert_eq!(read().info.action_count, 1);
+    let again = create("create").await.unwrap().into_inner();
+    assert_eq!(again, first);
+    let error = create("another").await.unwrap_err();
+    assert_eq!(error.code(), Code::AlreadyExists);
+
+    let patch = |request_id: &str| {
+        scheduler
+            .grpc
+            .patch_schedule(Request::new(PatchScheduleRequest {
+                namespace: "default".into(),
+                schedule_id: "twice".into(),
+                request_id: request_id.into(),
+                patch: Some(trigger.clone()),
+                ..Default::default()
+            }))
+    };
+    for (request_id, starts) in [("patch", 2), ("patch", 2), ("", 3), ("", 4)] {
+        scheduler.clock.advance(1000);
+        patch(request_id).await.unwrap();
+        scheduler.settle_starts().await;
+        assert_eq!(read().info.action_count, starts, "after {request_id:?}");
+    }
+
+    let token = read().conflict_token;
+    let update = |request_id: &str| {
+        let mut replacement = definition(false);
+        replacement.state.as_mut().unwrap().notes = request_id.into();
+        scheduler
+            .grpc
+            .update_schedule(Request::new(UpdateScheduleRequest {
+                namespace: "default".into(),
+                schedule_id: "twice".into(),
+                request_id: request_id.into(),
+                conflict_token: token.clone(),
+                schedule: Some(replacement),
+                ..Default::default()
+            }))
+    };
+    update("update").await.unwrap();
+    scheduler.settle_starts().await;
+    let updated = read();
+    assert_ne!(updated.conflict_token, token);
+    update("update").await.unwrap();
+    scheduler.settle_starts().await;
+    assert_eq!(read().conflict_token, updated.conflict_token);
+    let error = update("late").await.unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert_eq!(read().state.notes, "update");
+}
+
+// Neither create nor update judges the priority. Every start does
+// (service/frontend/workflow_handler.go:678,3929-3979 and
+// service/worker/scheduler/workflow.go:1532 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn a_schedules_priority_is_described_and_reaches_its_runs() {
+    let scheduler = Scheduler::new(false).await;
+    let priority = |key| tokeira_proto::common::Priority {
+        priority_key: key,
+        fairness_key: "tenant".into(),
+        fairness_weight: 2.5,
+    };
+    let with_priority = |key| {
+        let mut replacement = definition(false);
+        let Some(schedule_action::Action::StartWorkflow(action)) =
+            replacement.action.as_mut().unwrap().action.as_mut()
+        else {
+            panic!("missing workflow")
+        };
+        action.priority = Some(priority(key));
+        replacement
+    };
+    scheduler
+        .grpc
+        .create_schedule(Request::new(CreateScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: "urgent".into(),
+            request_id: "create".into(),
+            schedule: Some(with_priority(-1)),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    for (key, count) in [(-1, 0), (1, 1)] {
+        scheduler
+            .grpc
+            .update_schedule(Request::new(UpdateScheduleRequest {
+                namespace: "default".into(),
+                schedule_id: ID.into(),
+                request_id: key.to_string(),
+                schedule: Some(with_priority(key)),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        scheduler.settle_starts().await;
+        let described = scheduler.describe().await.schedule.unwrap();
+        let Some(schedule_action::Action::StartWorkflow(action)) = described.action.unwrap().action
+        else {
+            panic!("missing workflow")
+        };
+        assert_eq!(action.priority, Some(priority(key)));
+        scheduler
+            .patch(SchedulePatch {
+                trigger_immediately: Some(TriggerImmediatelyRequest::default()),
+                ..Default::default()
+            })
+            .await;
+        scheduler.settle_starts().await;
+        assert_eq!(scheduler.entry().info.action_count, count);
+    }
+    let run = scheduler.entry().info.running_workflows[0].run_key;
+    let history =
+        tokeira_storage::RunRepository::read_history(scheduler.runtime.repo().as_ref(), run, 0, 1)
+            .await
+            .unwrap();
+    let tokeira_kernel::HistoryEventKind::WorkflowExecutionStartedV2 { priority, .. } =
+        &history[0].kind
+    else {
+        panic!("the first event starts the run")
+    };
+    assert_eq!(priority.as_ref().unwrap().priority_key, 1);
+    assert_eq!(priority.as_ref().unwrap().fairness_key, "tenant");
 }

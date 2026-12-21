@@ -594,14 +594,36 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     ) {
     }
 
-    /// Hand the signal to the schedule's executor. A runtime without
-    /// a scheduler cannot acknowledge changes it will never process.
+    /// Create a schedule with its initial patch already accepted, and
+    /// return its first token. A repeat of the request that created it
+    /// returns the same token. A runtime without a scheduler can store a
+    /// definition but must refuse a patch it will never process.
+    fn create_schedule(
+        &self,
+        store: &Arc<ScheduleStore>,
+        entry: tokeira_runtime::ScheduleEntry,
+        patch: Option<SchedulePatch>,
+        _request_id: &str,
+        _now: OffsetDateTime,
+    ) -> Result<Vec<u8>, tokeira_runtime::ScheduleError> {
+        if patch.is_some() {
+            return Err(tokeira_runtime::ScheduleError::InvalidArgument(
+                "schedule runtime unavailable".into(),
+            ));
+        }
+        store.create(entry)
+    }
+
+    /// Hand the signal to the schedule's executor. A request ID it accepted
+    /// before succeeds and changes nothing. A runtime without a scheduler
+    /// cannot acknowledge changes it will never process.
     fn submit_schedule_change(
         &self,
         _store: &Arc<ScheduleStore>,
         _namespace_id: tokeira_types::NamespaceId,
         _schedule_id: &tokeira_runtime::ScheduleId,
         _change: tokeira_runtime::ScheduleChange,
+        _request_id: &str,
         _now: OffsetDateTime,
     ) -> Result<(), tokeira_runtime::ScheduleError> {
         Err(tokeira_runtime::ScheduleError::InvalidArgument(
@@ -4736,17 +4758,30 @@ impl WorkflowService {
             .request_schedule_refresh(&self.schedule_store, snapshot);
     }
 
+    pub(crate) fn create_schedule(
+        &self,
+        entry: tokeira_runtime::ScheduleEntry,
+        patch: Option<SchedulePatch>,
+        request_id: &str,
+    ) -> Result<Vec<u8>, tokeira_runtime::ScheduleError> {
+        let now = self.clock().now();
+        self.runtime
+            .create_schedule(&self.schedule_store, entry, patch, request_id, now)
+    }
+
     pub(crate) fn submit_schedule_change(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         schedule_id: &tokeira_runtime::ScheduleId,
         change: tokeira_runtime::ScheduleChange,
+        request_id: &str,
     ) -> Result<(), tokeira_runtime::ScheduleError> {
         self.runtime.submit_schedule_change(
             &self.schedule_store,
             namespace_id,
             schedule_id,
             change,
+            request_id,
             self.clock().now(),
         )
     }
@@ -4758,11 +4793,13 @@ impl WorkflowService {
         namespace_id: tokeira_types::NamespaceId,
         schedule_id: &tokeira_runtime::ScheduleId,
         patch: SchedulePatch,
+        request_id: &str,
     ) -> EdgeResult<()> {
         self.submit_schedule_change(
             namespace_id,
             schedule_id,
             tokeira_runtime::ScheduleChange::Patch(patch),
+            request_id,
         )
         .map_err(|err| EdgeError::BadRequest(err.to_string()))
     }

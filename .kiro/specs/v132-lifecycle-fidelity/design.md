@@ -1420,8 +1420,8 @@ attempt adds no action to the count or recent history. An automatic
 attempt still spends its limited action
 (`service/worker/scheduler/workflow.go:751-774,1413-1433,1462-1469,1506-1525 @ v1.32.0`).
 
-Each start reads the clock after obtaining its own permit. The request
-uses that instant for both `now` and `received_at`. A slow first start
+Each start reads the clock after obtaining its own permit, and again for
+every attempt. The request uses that instant for both `now` and `received_at`. A slow first start
 can delay the second without moving the admission cutoff
 (`service/worker/scheduler/workflow.go:1413-1419,1535-1556 @ v1.32.0`).
 The scheduler reads its clock immediately after a successful start.
@@ -1680,7 +1680,8 @@ and filters in place.
 The tick offers each available schedule its elapsed window. The walk runs
 from the last instant walked to the tick's `now`. Its cost grows with the window,
 at most one candidate for each second of it, and never with the distance to 2100.
-The previous tick's endpoint is excluded. With or without exclusions, a nominal
+The tick itself walks at most a minute and leaves a longer window to the executor
+(see *Gaps*). The previous walk's endpoint is excluded. With or without exclusions, a nominal
 time in the window whose jitter puts it past the tick is saved as `Wakeup::At`.
 For example, a start at second 10 with 9.389 seconds of jitter stays pending
 until the tick at second 20. Jitter ends before the next nominal time, so one
@@ -1748,6 +1749,66 @@ A search is CPU-bound, so more searches at once than there are cores finish none
 sooner. Without the bound, every schedule idle for 7 days would start its search on
 the first tick after a restart and fill tokio's blocking pool, which the storage layer
 also uses for the DNS lookups that open new database connections.
+
+*Work in flight.* A schedule sends its starts in three steps, so that nothing it
+has decided depends on the process that decided it.
+
+1. *Decide.* The wake selects starts, or a cancel or terminate, and publishes them
+   with the rest of its decision: `ScheduleInfo::starting` in send order, and at most
+   one stop in `ScheduleInfo::stopping`. Each start holds the buffered action, its
+   request ID, the run ID it proposes and whether it takes the running slot. The IDs
+   are drawn here, and a limited action is charged here.
+2. *Send.* `ScheduleStore::send_start` and `send_stop` in
+   `crates/tokeira-runtime/src/schedule/in_flight.rs` do all the waiting and return an
+   outcome. They change nothing in the schedule.
+3. *Record.* `ScheduleEntry::finish_start` stores the outcome and removes the start,
+   in one step. A thousand AllowAll starts are recorded one at a time as each answer
+   arrives.
+
+A pass sends its own decision, and an executor that finds a decision left by an
+earlier driver finishes that one first. Accepted changes wait in the schedule in the
+meantime. The changes a wake is applying stay in `ScheduleInfo::applying` until its
+decision is published, so a pass that is interrupted before then is done again from
+the same inputs. For example, if a driver stops after a start commits and before its
+answer is recorded, the next driver looks for the run by request ID, records it and
+only then applies the pause that arrived in between.
+
+*One run for each start.* Every attempt proposes the same run ID, because the store
+compares a request ID only within one run. Two attempts can therefore never make two
+runs, even if the first commits after the second began. Before any attempt that may
+follow another, `lookup_request_dedupe` looks for a run with the start's workflow ID
+and request ID. It finds the run after it has closed or continued as new, which a
+manual start needs, since it may reuse a closed ID. A start refused because the ID is
+in use is looked up too: the run in the way may be its own. After the last attempt
+one more lookup keeps a run whose answer was lost from being disowned.
+
+*Retries.* The intervals and deadlines are those of v1.32.0's local activities. The
+SDK gives up before a wait that would end after the deadline, so a manual start's
+last attempt begins 31 seconds after its first and not at 60. Waits use the injected
+clock and end when the schedule is deleted or the driver stops. An attempt that
+exceeds its 5 seconds counts as a failure with an unknown outcome. A home on another
+node is final: the request cannot succeed from this node, and retrying it would hold
+the schedule for up to an hour
+(`service/worker/scheduler/workflow.go:182-194,1483-1496,1535-1545` and
+`service/worker/scheduler/activities.go:278-290 @ v1.32.0`).
+
+*Repeated requests.* A schedule remembers the ID of the request that created it and
+the last 64 patch and update IDs it accepted. v1.32.0 remembers every signal ID until
+the scheduler workflow continues as new. The shorter list is deliberate: a client
+repeats a request within seconds, and a list without a bound would grow with every
+change to the schedule. The ID is compared before the conflict token, because the
+first copy of an update moves the token that both copies carry
+(`service/history/api/signalworkflow/api.go:45,88 @ v1.32.0`).
+
+*Gaps.* The driver keeps no position. A walk begins after the latest of the schedule's
+own `last_processed`, last walked instant, update time and creation time, so a driver
+that has just started continues exactly where the last one stopped. `Matches` keeps
+only what the buffer can hold and counts the rest, together with the times that missed
+the catchup window and the last time inside it. A walk longer than a minute goes to
+the executor, which runs it once on the blocking pool under a search permit. After an
+outage every schedule has such a walk, and the permits keep them from filling the
+pool. For example, a year of an every-second schedule visits 31.5 million times and
+returns at most 1,000.
 
 ### Phase D — reset
 
@@ -2250,6 +2311,17 @@ backfill agree with firing. Describe and list give the same prefixes as
 firing, including when the answers are held.
 
 **Validates: Requirements 27.7, 27.8, 27.10, 27.12**
+
+### Property 32: A gap is walked the same whole or in pieces
+
+*For any* calendar in a named zone, with or without exclusions and jitter, and
+*for any* set of instants at which a driver runs across a clock change, one walk
+over the whole gap keeps, counts and drops the same times as the walks between
+those instants and leaves the same next wake. Each scheduled local time is
+started, missed, dropped or still pending, and is counted once. With room in the
+buffer each starts once, in order, until a limited schedule has no actions left.
+
+**Validates: Requirements 27.12, 30.1, 30.10, 30.11**
 
 ## Error Handling
 

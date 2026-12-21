@@ -2,7 +2,10 @@
 //! with the clock and the first workflow start under test control.
 
 use super::*;
-use crate::test_clock::TestClock;
+use crate::{
+    schedule::in_flight::{new_request_id, schedule_request_context},
+    test_clock::TestClock,
+};
 use tokeira_clock::Clock;
 
 struct Fixture {
@@ -76,9 +79,8 @@ impl Fixture {
     }
 
     async fn tick(&self, seconds: u64) {
-        let last = self.clock.now();
         tokio::time::advance(StdDuration::from_secs(seconds)).await;
-        evaluate_all_schedules(&self.store, &self.runtime, last, self.clock.now()).await;
+        evaluate_all_schedules(&self.store, &self.runtime, self.clock.now()).await;
     }
 
     fn signal(&self, patch: SchedulePatch) -> ScheduleDispatch {
@@ -88,6 +90,7 @@ impl Fixture {
                 self.key.0,
                 &self.key.1,
                 ScheduleChange::Patch(patch),
+                "",
                 self.clock.now(),
             )
             .unwrap()
@@ -287,6 +290,7 @@ async fn a_backfill_uses_the_replacement_in_bounded_passes() {
                     replacement: Box::new(replacement),
                     replace_attributes: false,
                 },
+                "",
                 f.clock.now(),
             )
             .unwrap(),
@@ -736,8 +740,10 @@ async fn overlap_follows_a_continuation_and_leaves_a_reused_id_alone() {
     let original = &targets[0];
     let queue = &first.action.start_workflow.task_queue;
     continue_scheduled_run(&f.runtime, f.key.0, queue).await;
-    let request =
-        || schedule_request_context(f.clock.now(), f.runtime.identities().as_ref(), &first);
+    let request = || {
+        let id = new_request_id(f.runtime.identities().as_ref());
+        schedule_request_context(f.clock.now(), id, &first)
+    };
     let latest = || async {
         let key = f
             .runtime

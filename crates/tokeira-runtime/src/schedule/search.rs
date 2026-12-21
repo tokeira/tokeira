@@ -228,7 +228,7 @@ pub(super) struct Occurrence {
 #[derive(Debug, Default)]
 pub(super) struct Matches {
     pub(super) times: Vec<Occurrence>,
-    /// The first match before jitter, even if a full preview kept no times.
+    /// The walk's first match before jitter, whether or not it was kept.
     pub(super) first_nominal: Option<OffsetDateTime>,
     pub(super) next: Option<Occurrence>,
     // A search that exhausts the calendar can still warn, even though it
@@ -242,15 +242,46 @@ pub(super) struct Matches {
     /// The excluded candidates since the run's last time, or since it began:
     /// where a search that goes on from the horizon starts counting.
     pub(super) excluded: usize,
+    /// The last time the walk itself found, whether or not it was kept. The
+    /// run that is still open began after it.
+    pub(super) last_found: Option<OffsetDateTime>,
+    /// Times older than the catchup window.
+    pub(super) missed: i64,
+    /// The first of them, for a preview that still stands before them.
+    pub(super) missed_prefix: Vec<OffsetDateTime>,
+    /// Times within the catchup window that found the buffer full.
+    pub(super) dropped: i64,
+    /// The last time within the catchup window, even one that was dropped.
+    /// It moves the schedule's cursor either way
+    /// (service/worker/scheduler/workflow.go:734-739 @ v1.32.0).
+    pub(super) last_due: Option<OffsetDateTime>,
 }
 
-/// A skipped window needs only the part of the preview still missing.
+/// Which of the times it finds a walk returns.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Preview {
-    /// Times already processed cannot take a place in the preview.
-    pub(super) after: OffsetDateTime,
-    /// Free places after accounting for the cached wakeup.
-    pub(super) room: usize,
+pub(super) enum Keep {
+    /// Every one. The caller limits the count or the window.
+    All,
+    /// A skipped window needs only the part of the preview still missing.
+    Preview {
+        /// Times already processed cannot take a place in the preview.
+        after: OffsetDateTime,
+        /// Free places in the preview.
+        room: usize,
+    },
+    /// An elapsed window holds a time for every second since the driver last
+    /// ran, which can be a year ago. Return what the buffer can take and
+    /// count the rest, so that the answer is never larger than the buffer.
+    Due {
+        /// Times already processed are neither returned nor counted.
+        after: OffsetDateTime,
+        /// The first instant within the catchup window.
+        since: OffsetDateTime,
+        /// Free places in the buffer.
+        room: usize,
+        /// Free places in the preview, which missed times can fill.
+        preview: usize,
+    },
 }
 
 /// Where one walk of a longer run starts counting and where it stops.
@@ -266,18 +297,49 @@ pub(super) struct Run {
     pub(super) excluded: usize,
     /// The last nominal time this walk may look at.
     pub(super) horizon: OffsetDateTime,
-    preview: Option<Preview>,
+    /// A time that an earlier walk found and that is due in this window.
+    cached: Option<Occurrence>,
+    keep: Keep,
 }
 
 impl Run {
     const WHOLE: Self = Self {
         excluded: 0,
         horizon: NO_WINDOW_END,
-        preview: None,
+        cached: None,
+        keep: Keep::All,
     };
 }
 
 impl Matches {
+    // Times arrive in order, so every miss precedes the first time that is
+    // still within the window, and every drop follows the last one kept.
+    fn take(&mut self, time: Occurrence, keep: Keep) {
+        match keep {
+            Keep::All => self.times.push(time),
+            Keep::Preview { after, room } => {
+                if time.scheduled > after && self.times.len() < room {
+                    self.times.push(time);
+                }
+            }
+            Keep::Due { after, .. } if time.scheduled <= after => {}
+            Keep::Due { since, preview, .. } if time.scheduled < since => {
+                self.missed += 1;
+                if self.missed_prefix.len() < preview {
+                    self.missed_prefix.push(time.scheduled);
+                }
+            }
+            Keep::Due { room, .. } => {
+                self.last_due = Some(time.scheduled);
+                if self.times.len() < room {
+                    self.times.push(time);
+                } else {
+                    self.dropped += 1;
+                }
+            }
+        }
+    }
+
     pub(super) fn scheduled_times(self) -> Vec<OffsetDateTime> {
         self.times.into_iter().map(|time| time.scheduled).collect()
     }
@@ -385,8 +447,9 @@ pub(super) fn search(
 }
 
 /// The tick walks every time from `start` through `end`, continuing a run
-/// that has already counted `excluded` excluded candidates. A preview
-/// bounds only the retained times. The walk still reaches the same stop.
+/// that has already counted `excluded` excluded candidates. `cached` is a
+/// time before `start` that an earlier walk of the run found. `keep` bounds
+/// only the retained times. The walk still reaches the same stop.
 ///
 /// It looks at no more candidates than the window holds seconds, so its cost
 /// does not grow with the distance to the run's next time. When the window
@@ -395,12 +458,12 @@ pub(super) fn search(
 /// [`unfinished`](Matches::unfinished) and [`look_ahead`] goes on from `end`.
 pub(super) fn search_window(
     spec: &ScheduleSpec,
-    start: OffsetDateTime,
-    end: OffsetDateTime,
+    (start, end): (OffsetDateTime, OffsetDateTime),
     seed: &str,
     limits: Limits,
     excluded: usize,
-    preview: Option<Preview>,
+    cached: Option<Occurrence>,
+    keep: Keep,
 ) -> Matches {
     walk(
         spec,
@@ -412,7 +475,8 @@ pub(super) fn search_window(
         Run {
             excluded,
             horizon: end,
-            preview,
+            cached,
+            keep,
         },
     )
 }
@@ -480,12 +544,12 @@ pub(super) fn pending_at_update(
     }
     let result = search_window(
         spec,
-        nominal,
-        nominal,
+        (nominal, nominal),
         &entry.jitter_seed(),
         Limits::current(),
         0,
         None,
+        Keep::All,
     );
     let time = result.next.or_else(|| result.times.first().copied())?;
     (time.scheduled >= update).then_some(time)
@@ -501,6 +565,9 @@ fn walk(
     run: Run,
 ) -> Matches {
     let mut result = Matches::default();
+    if let Some(time) = run.cached {
+        result.take(time, run.keep);
+    }
     let mut cursor = spec
         .start_time
         .unwrap_or(OffsetDateTime::UNIX_EPOCH)
@@ -562,12 +629,8 @@ fn walk(
                 break;
             }
             result.first_nominal.get_or_insert(nominal);
-            if run
-                .preview
-                .is_none_or(|preview| actual > preview.after && result.times.len() < preview.room)
-            {
-                result.times.push(time);
-            }
+            result.last_found = Some(actual);
+            result.take(time, run.keep);
         }
         let Some(next) = nominal.checked_add(Duration::seconds(1)) else {
             break;

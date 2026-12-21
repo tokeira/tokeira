@@ -112,7 +112,7 @@ impl Watch {
                 if let (Some(store), Some(runtime), Some(owner)) =
                     (weak_store.upgrade(), runtime.upgrade(), owner.upgrade())
                 {
-                    if store.executor_stop.is_cancelled() {
+                    if store.stop_token().is_cancelled() {
                         return;
                     }
                     let tasks = store.executor_tasks.clone();

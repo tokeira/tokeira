@@ -1,0 +1,5 @@
+kind: added
+body: Schedule actions accept a priority, return it on describe and pass it to the workflows they start.
+time: 2026-12-21T23:21:30+00:00
+custom:
+    Slice: 0c1ee031-c8ec-4da4-a05d-b4902bdc508f

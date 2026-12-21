@@ -1,0 +1,5 @@
+kind: fixed
+body: A scheduled start whose answer was lost is found by its request ID, so a retry never makes a second run.
+time: 2026-12-21T23:21:30+00:00
+custom:
+    Slice: 2616c5f1-4925-451e-aab8-c363fe8d0bfd

@@ -1035,7 +1035,7 @@ pub(crate) fn priority_to_edge(
 // Command priorities have different validation points. In particular a
 // child must reach the kernel's search-value check before its priority
 // can fail the task (service/history/api/command_attr_validator.go:529-545 @ v1.32.0).
-fn priority_to_kernel(priority: &proto_common::Priority) -> KernelPriority {
+pub(crate) fn priority_to_kernel(priority: &proto_common::Priority) -> KernelPriority {
     KernelPriority {
         priority_key: priority.priority_key,
         fairness_key: priority.fairness_key.clone(),
@@ -1043,7 +1043,7 @@ fn priority_to_kernel(priority: &proto_common::Priority) -> KernelPriority {
     }
 }
 
-fn priority_from_kernel(priority: &KernelPriority) -> proto_common::Priority {
+pub(crate) fn priority_from_kernel(priority: &KernelPriority) -> proto_common::Priority {
     proto_common::Priority {
         priority_key: priority.priority_key,
         fairness_key: priority.fairness_key.clone(),

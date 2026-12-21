@@ -1103,6 +1103,49 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       names, their types, missing values and unregistered defaults.
     - _Requirements: 14.2, 14.3, 14.5_
 
+- [x] 25. Record a schedule's starts before sending them, and retry them
+  - [x] 25.1 Split a wake into deciding, sending and recording
+    - DONE. `each_start_is_recorded_while_a_later_one_waits` checks that results
+      arrive one at a time. `a_restarted_driver_finishes_the_start_its_predecessor_sent`
+      checks the recorded request ID, the single run and the single charge.
+    - _Requirements: 30.1, 30.2_
+  - [x] 25.2 Retry starts, cancels and terminates with one request ID
+    - DONE. `a_start_outlives_two_storage_failures_with_one_request_id` and
+      `a_start_gives_up_at_its_deadline` check the waits and both deadlines.
+      `a_start_whose_reply_is_lost_is_found_again_and_makes_one_run` and
+      `a_manual_start_whose_run_already_continued_and_closed_is_not_repeated`
+      check the lookup. `a_failed_stop_is_sent_again_and_the_waiting_start_follows_the_close`
+      covers cancel and terminate.
+    - DONE. `a_request_that_reaches_the_wrong_node_fails_at_once` and
+      `an_invalid_priority_refuses_each_start_and_is_never_retried` check
+      refusals that are final. `changes_received_during_a_retry_leave_the_start_as_it_was_decided`
+      and `deleting_a_schedule_ends_its_retries_at_once` check what a wait
+      gives way to.
+    - _Requirements: 30.2, 30.3, 30.4, 30.5, 30.6_
+  - [x] 25.3 Send the scheduler's identity and the action's priority
+    - DONE. `a_started_run_carries_the_schedulers_identity_and_priority` checks
+      history. `a_schedules_priority_is_described_and_reaches_its_runs` checks
+      create, update, describe and an invalid priority over gRPC.
+    - _Requirements: 30.7_
+  - [x] 25.4 Accept the initial patch with the create, and recognize repeats
+    - DONE. `no_observer_sees_a_new_schedule_without_its_initial_patch` checks
+      the single step. `repeated_schedule_requests_succeed_and_change_nothing`
+      repeats a create, a patch and an update over gRPC, with an empty ID and
+      with a token that the first copy moved.
+      `a_schedule_remembers_its_last_64_requests` checks the limit.
+    - _Requirements: 30.8, 30.9_
+  - [x] 25.5 Continue every schedule across a gap of any length
+    - DONE. Property 32 is `prop_a_gap_is_walked_the_same_whole_or_in_pieces`
+      and `prop_restarts_start_each_local_time_once`, 128 cases each.
+      `an_outage_across_a_clock_change_starts_each_local_time_once` runs the
+      driver over both London changes.
+      `a_restarted_driver_runs_what_it_missed_and_counts_the_rest` stops a
+      driver for an hour.
+    - DONE. `an_outage_is_walked_once_and_never_by_the_driver` and
+      `a_year_of_seconds_returns_no_more_times_than_the_buffer_holds` check
+      where a long walk runs and how much it keeps.
+    - _Requirements: 30.10, 30.11_
+
 ## Task Dependency Graph
 
 ```json
@@ -1153,7 +1196,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "21.1": ["20.2"], "21.2": ["21.1"], "21.3": ["21.2"],
   "22.1": ["21.3"], "22.2": ["22.1"], "22.3": ["22.2"], "22.4": ["13.1"],
   "23.1": ["22.3"], "23.2": ["23.1"], "23.3": ["23.2"], "23.4": ["22.4"],
-  "24.1": ["21.2"], "24.2": ["24.1", "23.2"], "24.3": ["23.4"]
+  "24.1": ["21.2"], "24.2": ["24.1", "23.2"], "24.3": ["23.4"],
+  "25.1": ["24.1"], "25.2": ["25.1"], "25.3": ["25.2"], "25.4": ["25.1"],
+  "25.5": ["25.1"]
 }
 ```
 

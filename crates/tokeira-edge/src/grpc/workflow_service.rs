@@ -2890,15 +2890,18 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let store = self.inner.schedule_store();
         let now = self.inner.clock().now();
         let memo = schedule::InitialMemoSize::of(&request);
-        let (namespace_id, schedule_id, entry, initial_patch) =
-            schedule::create_schedule_with_attributes(
-                request,
-                namespace_id,
-                now,
-                Some(attributes),
-            )?;
+        let request_id = request.request_id.clone();
+        let (_, schedule_id, entry, initial_patch) = schedule::create_schedule_with_attributes(
+            request,
+            namespace_id,
+            now,
+            Some(attributes),
+        )?;
         schedule::validate_create_schedule_memo(&store, &memo, &entry).await?;
-        let conflict_token = match store.create(entry) {
+        let created = self
+            .inner
+            .create_schedule(entry, initial_patch, &request_id);
+        let conflict_token = match created {
             Ok(token) => token,
             Err(ScheduleError::AlreadyExists) => {
                 // V1 schedules are backed by a scheduler workflow in Temporal,
@@ -2915,11 +2918,6 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             }
             Err(error) => return Err(schedule_error_status(error)),
         };
-        if let Some(patch) = initial_patch {
-            self.inner
-                .apply_schedule_patch(namespace_id, &schedule_id, patch)
-                .await?;
-        }
         Ok(Response::new(workflowservice::CreateScheduleResponse {
             conflict_token,
         }))
@@ -2983,6 +2981,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         // Omission preserves the old values, while an explicit empty map clears
         // them (service/worker/scheduler/workflow.go:1223-1255 @ v1.32.0).
         let replace_search_attributes = request.search_attributes.is_some();
+        let request_id = request.request_id.clone();
         let (_, _, _, replacement) = schedule::update_schedule_with_attributes(
             request,
             namespace_id,
@@ -2998,6 +2997,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                     replacement: Box::new(replacement),
                     replace_attributes: replace_search_attributes,
                 },
+                &request_id,
             )
             .map_err(schedule_error_status)?;
         Ok(Response::new(workflowservice::UpdateScheduleResponse {}))
@@ -3014,6 +3014,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .await?;
         let now = self.inner.clock().now();
         schedule::validate_patch_schedule_request(&request, now)?;
+        let request_id = request.request_id.clone();
         let (namespace_id, schedule_id, mut patch) =
             schedule::patch_schedule_request_to_edge(request, namespace_id)?;
         // PatchSchedule stamps an omitted trigger at receipt. CreateSchedule
@@ -3024,7 +3025,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             trigger.scheduled_time.get_or_insert(now);
         }
         self.inner
-            .apply_schedule_patch(namespace_id, &schedule_id, patch)
+            .apply_schedule_patch(namespace_id, &schedule_id, patch, &request_id)
             .await?;
         Ok(Response::new(workflowservice::PatchScheduleResponse {}))
     }

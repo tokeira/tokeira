@@ -136,8 +136,8 @@ impl<T: Ready> OrderedReady<T> {
         self.entries.values().flat_map(VecDeque::iter)
     }
 
-    /// For moving tasks to another queue. The counts don't follow a change to
-    /// anything that [`Ready`] reads.
+    /// The counts don't follow a change to anything that [`Ready`] reads.
+    #[cfg(test)]
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.entries.values_mut().flat_map(VecDeque::iter_mut)
     }
@@ -195,16 +195,6 @@ impl<T: Ready> OrderedReady<T> {
         });
     }
 
-    pub(super) fn append(&mut self, other: &mut Self) {
-        for (order, mut bucket) in std::mem::take(other).entries {
-            self.len += bucket.len();
-            for value in &bucket {
-                self.counts.add(value);
-            }
-            self.entries.entry(order).or_default().append(&mut bucket);
-        }
-    }
-
     /// Add this list's tasks of `source` to `backlog`.
     fn count_into(
         &self,
@@ -260,16 +250,6 @@ impl<T: Ready> ReadyQueues<T> {
                 .insert(queue.clone());
         }
         self.queues.entry(queue)
-    }
-
-    pub(super) fn insert(&mut self, queue: QueueKey, ready: OrderedReady<T>) {
-        *self.entry(queue).or_default() = ready;
-    }
-
-    pub(super) fn remove(&mut self, queue: &QueueKey) -> Option<OrderedReady<T>> {
-        let removed = self.queues.remove(queue)?;
-        forget_name(&mut self.names, queue);
-        Some(removed)
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&OrderedReady<T>) -> bool) {
@@ -385,9 +365,10 @@ mod tests {
             id: usize,
         },
         Expire(usize),
-        Promote {
+        Move {
             from: usize,
             to: usize,
+            id: usize,
         },
         DropEmpty,
     }
@@ -404,6 +385,14 @@ mod tests {
         }
     }
 
+    fn order(task: &Task) -> DeliveryOrder {
+        DeliveryOrder {
+            priority_key: task.key.clamp(1, 5),
+            fair_pass: task.created as i64 % 2,
+            insertion_tie: 0,
+        }
+    }
+
     fn step() -> impl Strategy<Value = Step> {
         prop_oneof![
             4 => (0usize..6, any::<bool>(), 0i16..8, 0u64..6).prop_map(
@@ -412,7 +401,8 @@ mod tests {
             1 => (0usize..6).prop_map(Step::Take),
             1 => (0usize..6, 0usize..40).prop_map(|(queue, id)| Step::Claim { queue, id }),
             1 => (2usize..5).prop_map(Step::Expire),
-            1 => (0usize..6, 0usize..6).prop_map(|(from, to)| Step::Promote { from, to }),
+            1 => (0usize..6, 0usize..6, 0usize..40)
+                .prop_map(|(from, to, id)| Step::Move { from, to, id }),
             1 => Just(Step::DropEmpty),
         ]
     }
@@ -445,15 +435,11 @@ mod tests {
                 match step {
                     Step::Insert { queue: index, own, key, created } => {
                         let source = if own { TaskSource::Own } else { TaskSource::Default };
-                        let order = DeliveryOrder {
-                            priority_key: key.clamp(1, 5),
-                            fair_pass: created as i64 % 2,
-                            insertion_tie: 0,
-                        };
+                        let task = Task { id, source, key, created };
                         ready
                             .entry(queue(index))
                             .or_default()
-                            .insert(order, Task { id, source, key, created });
+                            .insert(order(&task), task);
                     }
                     Step::Take(index) => {
                         if let Some(tasks) = ready.get_mut(&queue(index)) {
@@ -470,13 +456,14 @@ mod tests {
                             tasks.retain(|task| task.id % divisor != 0);
                         }
                     }
-                    Step::Promote { from, to } if from != to => {
-                        if let Some(mut moved) = ready.remove(&queue(from)) {
-                            ready.entry(queue(to)).or_default().append(&mut moved);
-                            prop_assert!(moved.is_empty());
+                    Step::Move { from, to, id } => {
+                        let moved = ready
+                            .get_mut(&queue(from))
+                            .and_then(|tasks| tasks.remove_where(|task| task.id == id));
+                        if let Some(task) = moved {
+                            ready.entry(queue(to)).or_default().insert(order(&task), task);
                         }
                     }
-                    Step::Promote { .. } => {}
                     Step::DropEmpty => ready.retain(|tasks| !tasks.is_empty()),
                 }
                 for index in 0..6 {

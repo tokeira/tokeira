@@ -790,6 +790,47 @@ measured from scheduling or start
 
 A Nexus queue description returns its own routing.
 
+**Waiting workflow and activity tasks.** Matching spools an unpinned task in
+the task queue's one default backlog and selects its version when it
+dispatches it, and again on every routing change
+(`service/matching/task_queue_partition_manager.go:889-950,2236-2239,2460-2487 @ v1.32.0`).
+Tokeira's broker parks a task under the version it routes to when it is
+offered, so a routing change has to move the offers that already wait. Three
+steps do that for workflow tasks, and all of them use the function that routes
+a new task, `routed_queue`, so no step can select differently:
+- **On a change or a versioned poll.** A change of the current or ramping
+  version, and every poll of a named version, compares the queue's routing
+  with the routing that its waiting workflow tasks were last checked against.
+  If they differ, the runtime takes a list of those tasks under every
+  version, reads their runs in the background and moves each task whose
+  route changed. The move keeps the task's place in the delivery order, its
+  age and its expiry, and wakes the polls it concerns. Activities that wait
+  for unversioned workers are routed one at a time too, by the function that
+  routes a new activity.
+- **When a poll takes a task.** The start reads the run and the routing
+  anyway. If the task now routes elsewhere, the runtime offers it there and
+  the poll waits on. This catches a task offered by a node that still held
+  the old routing.
+- **Discovery.** An offer lasts five seconds and discovery then routes the
+  task again from its dispatch row, so a node that saw no poll and no change
+  still corrects itself.
+
+A worker that caches a run is offered its tasks on its own queue. Matching
+sends such a task back to the normal queue when the workflow's version differs
+from the selected one, and leaves it alone when the run is pinned or no
+version is selected
+(`service/matching/task_queue_partition_manager.go:2168-2172,2214-2224,2263-2267 @ v1.32.0`).
+The second step applies the same rule. The run's normal queue can have its
+home on another node. The run's owner then delivers the task there: its sweep
+of cached tasks makes the same check every second.
+
+An unchanged routing costs a versioned poll one comparison under the broker's
+lock. A change costs one run read for each waiting task, one after another
+and outside that lock, so it doesn't compete with starts for connections.
+
+A start that finds a waiting poll follows the same routing: see the
+`reserved-poll-handoff` spec.
+
 **Stored fields and cost.** `StoredWorkerDeployment.queue_routing` maps a
 `VersionTaskQueue` (family name and type) to one `StoredQueueRouting`.
 The value holds current and ramp build IDs relative to the deployment,
@@ -1540,6 +1581,15 @@ inherited ID, assignment, most recent stamp and workflow task directive
 for each continue-as-new, retry and cron start, including timeouts.
 
 **Validates: Requirements 20.9, 20.10, 20.11**
+
+### Property 18: Waiting tasks follow the routing
+
+*For any* set of waiting workflow tasks, or of activities waiting for
+unversioned workers, and any change of the current or ramping version, each version's workers SHALL receive exactly the tasks whose
+workflow IDs route to that version afterwards, and no task SHALL be lost or
+delivered twice.
+
+**Validates: Requirements 16.18, 16.19, 16.20**
 
 ## Worker information on start, completion and Describe
 

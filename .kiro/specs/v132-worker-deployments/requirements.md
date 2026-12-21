@@ -957,6 +957,26 @@ so that traffic and pinned workflow notifications agree.
     `service/frontend/workflow_handler.go:3398-3404`,
     `common/nexus/failure.go:415-422` and
     `common/nexus/nexusrpc/server.go:158-159 @ v1.32.0`).
+18. WHEN a queue's routing changes, THE runtime SHALL give each workflow
+    task that waits there, and each activity that waits there for unversioned
+    workers, to the version that the task now routes to: a pinned task to its
+    pin, any other task to the version selected for its workflow ID, or to
+    unversioned workers when the routing names no version. For example, when green ramps to 25% over 40 waiting unversioned
+    tasks, green receives those whose workflow IDs the ramp selects and
+    unversioned workers receive the rest. When blue then becomes current it
+    receives the rest and green keeps its share
+    (`service/matching/task_queue_partition_manager.go:889-950,2122-2267,2460-2487 @ v1.32.0`).
+19. WHEN a poll takes a workflow task that no longer routes to the poll's
+    version, THE runtime SHALL offer the task to the version that it routes to
+    and keep the poll waiting. A task offered to the worker that caches its
+    run SHALL move only to another named version and only while the run is not
+    pinned. For example, a cached task on blue goes to green's workers once
+    green is current, and stays with blue when current is unset
+    (`service/matching/task_queue_partition_manager.go:2168-2172,2214-2224,2263-2267 @ v1.32.0`).
+20. WHEN moving waiting workflow tasks, THE runtime SHALL read each waiting
+    run at most once for each change of the queue's routing that a node
+    observes, however many polls arrive, and SHALL NOT hold up polls, starts
+    or the routing change while it reads.
 
 ### Requirement 17: Worker Deployment conflict tokens
 

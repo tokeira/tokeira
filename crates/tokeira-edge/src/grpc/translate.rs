@@ -15308,6 +15308,7 @@ mod tests {
         start.reserved_poller_identity = Some(tokeira_kernel::ReservedPollerIdentity {
             identity: tokeira_types::WorkerIdentity("poller".into()),
             worker_version: Some(stamp.clone()),
+            target: None,
         });
         let replay = tokeira_kernel::ReplayContext {
             run_key: start.run_key,

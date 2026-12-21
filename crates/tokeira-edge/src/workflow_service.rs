@@ -978,8 +978,9 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         self.task_queue_backlog_stats_by_priority(queue).await
     }
 
-    /// Absorb already-unversioned ready work into a promoted deployment queue.
-    async fn absorb_unversioned_backlog(&self, _queue: &tokeira_types::QueueKey) {}
+    /// Move the tasks that already wait on `queue`'s task queue to the versions
+    /// that its routing gives them now.
+    async fn reroute_waiting_tasks(&self, _queue: &tokeira_types::QueueKey) {}
 
     /// Apply the v1.31.0 worker-shutdown cancellation policy to outstanding
     /// matching polls. Returns whether the policy was enabled and applied.
@@ -6014,16 +6015,16 @@ impl WorkflowService {
                 // Include time spent waiting for matching, excluding the later
                 // start commit (service/matching/task_queue_partition_manager.go:848-851 @ v1.32.0).
                 let poll_started = tokio::time::Instant::now();
-                if internal.queue.deployment.is_some() {
-                    // A start can publish before this version's first poll has
-                    // registered task-queue membership. Re-key that disposable
-                    // unversioned offer now that the authoritative registry can
-                    // route it, mirroring v1.31.0's user-data-change re-resolution
-                    // of spooled work (`task_queue_partition_manager.go @
-                    // v1.31.0`). History remains the source of the pending WFT.
-                    self.runtime
-                        .absorb_unversioned_backlog(&internal.queue)
-                        .await;
+                // A sticky queue has no routing of its own to follow.
+                if internal.queue.deployment.is_some() && !is_sticky {
+                    // A task can be offered before this version's first poll
+                    // has registered task-queue membership, or before the
+                    // version was made current or ramping. Its offer follows
+                    // the routing that the registry gives now, as v1.32.0
+                    // resolves spooled work again when user data changes
+                    // (service/matching/task_queue_partition_manager.go:889-950,2460-2487
+                    // @ v1.32.0). History remains the source of the pending WFT.
+                    self.runtime.reroute_waiting_tasks(&internal.queue).await;
                 }
                 let (activation, matched) = tokeira_runtime::scope_poll_match(
                     None,
@@ -9128,9 +9129,7 @@ impl WorkflowService {
                 // poll wait (service/matching/task_queue_partition_manager.go:846-851 @ v1.32.0).
                 let poll_started = tokio::time::Instant::now();
                 if internal.queue.deployment.is_some() {
-                    self.runtime
-                        .absorb_unversioned_backlog(&internal.queue)
-                        .await;
+                    self.runtime.reroute_waiting_tasks(&internal.queue).await;
                 }
                 if let Some(rate) = internal.worker_rate_limit {
                     let config_key = TaskQueueConfigKey {

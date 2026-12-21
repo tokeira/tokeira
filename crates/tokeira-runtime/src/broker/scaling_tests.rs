@@ -91,10 +91,32 @@ impl Fixture {
         matched.expect("the take records its match")
     }
 
+    /// Move every task that waits on the default queue to `target`.
     async fn promote(&self, target: &QueueKey) {
         match self {
-            Self::Workflow(broker) => broker.promote_unversioned_backlog(target).await,
-            Self::Activity(broker) => broker.promote_unversioned_backlog(target).await,
+            Self::Workflow(broker) => {
+                let routing = StoredRoutingConfig::default();
+                for task in broker.waiting_under_old_routing(target, &routing).await {
+                    broker
+                        .move_waiting_task(&task, target.clone(), TaskSource::Default)
+                        .await;
+                }
+            }
+            Self::Activity(broker) => {
+                let waiting = broker.unversioned_ready_tasks(target).await;
+                let routes = waiting
+                    .into_iter()
+                    .map(|task| {
+                        (
+                            (task.run_key, task.activity_id, task.attempt),
+                            target.clone(),
+                        )
+                    })
+                    .collect();
+                broker
+                    .reroute_unversioned_ready_tasks(target, &routes)
+                    .await;
+            }
         }
     }
 
@@ -267,6 +289,38 @@ async fn a_promoted_task_still_counts_on_the_default_queue() {
                 expected
             );
         }
+    }
+}
+
+// A run that was pinned when its task was offered, and isn't any more, takes its
+// task's count along. No task is a version's own on the default queue.
+#[tokio::test]
+async fn a_moved_workflow_task_counts_where_its_run_does_now() {
+    let [fixture, _] = Fixture::both();
+    let Fixture::Workflow(broker) = &fixture else {
+        unreachable!("the first fixture is the workflow broker");
+    };
+    let (blue, green) = (fixture.queue(Some("blue")), fixture.queue(Some("green")));
+    let cases = [
+        (green.clone(), TaskSource::Default, (1, 0)),
+        (green, TaskSource::Own, (0, 1)),
+        (fixture.queue(None), TaskSource::Own, (1, 0)),
+    ];
+    for (current, (to, source, expected)) in cases.into_iter().enumerate() {
+        fixture.publish(&blue, TaskSource::Own).await;
+        let routing = StoredRoutingConfig {
+            revision_number: current as i64 + 1,
+            ..StoredRoutingConfig::default()
+        };
+        for task in broker.waiting_under_old_routing(&blue, &routing).await {
+            broker.move_waiting_task(&task, to.clone(), source).await;
+        }
+        let backlog = fixture.poll(&to).await.backlog;
+        assert_eq!(
+            (backlog.default.total().0, backlog.own.total().0),
+            expected,
+            "moved to {to:?} as {source:?}"
+        );
     }
 }
 

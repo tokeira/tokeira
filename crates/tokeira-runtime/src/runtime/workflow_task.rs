@@ -14,9 +14,12 @@
 use tokeira_kernel::deadline_after;
 
 use super::*;
-use crate::successor::{
-    LegacyInheritance, SuccessorCause, SuccessorPlan, SuccessorStartedEvent, SuccessorTiming,
-    load_started_event_inputs,
+use crate::{
+    successor::{
+        LegacyInheritance, SuccessorCause, SuccessorPlan, SuccessorStartedEvent, SuccessorTiming,
+        load_started_event_inputs,
+    },
+    workflow_delivery::{normal_queue, routed_queue, workflow_task_build_id, workflow_task_source},
 };
 use prost::Message as _;
 use tokeira_kernel::{
@@ -27,7 +30,7 @@ use tokeira_kernel::{
 use tokeira_observability::OutcomeLabel;
 use tokeira_proto::failure::{Failure, TimeoutFailureInfo, failure::FailureInfo};
 use tokeira_storage::{StoredRoutingConfig, WorkerDeploymentVersionKey};
-use tokeira_types::{WorkerTaskClass, WorkerTaskOrigin, WorkflowId};
+use tokeira_types::{LogicalTaskSeq, WorkerTaskClass, WorkerTaskOrigin, WorkflowId};
 use tracing::Instrument as _;
 
 /// Workflow-task routing target computed from durable run state plus registry config.
@@ -58,6 +61,81 @@ struct PolledWorkflowTaskTarget {
     /// Persisted History Size read with the run in the same round trip, the
     /// operand the kernel records on the started event.
     history_size_bytes: i64,
+}
+
+/// The versioning decisions of a workflow task's start, from one reading of its
+/// queue's routing.
+struct StartVersions {
+    resolved: ResolvedWorkflowTaskTarget,
+    deployment_transition: Option<VersionTarget>,
+    routing_target: Option<WorkerDeploymentVersionRef>,
+    target_revision_number: i64,
+}
+
+/// The revision a move to `target` records. The default queue dispatches at
+/// revision zero even when the notification target carries a routing revision.
+/// service/matching/task_queue_partition_manager.go:2139,2214-2230,2263-2267 @ v1.32.0
+fn transition_revision(target: &VersionTarget, resolved: &ResolvedWorkflowTaskTarget) -> i64 {
+    match target {
+        VersionTarget::Unversioned => 0,
+        VersionTarget::Deployment(_) => resolved.revision_number,
+    }
+}
+
+/// Where a start's first workflow task goes under `routing`: the queue whose
+/// waiting poll may take it, and what the start records for that poll.
+///
+/// `state` is the run as the start commits it. Publication would route that same
+/// state, so a waiting poll changes how soon the task arrives and not where.
+pub(crate) fn reserved_start_target(
+    state: &WorkflowState,
+    routing: Option<&StoredRoutingConfig>,
+) -> Option<(QueueKey, tokeira_kernel::ReservedStartTarget)> {
+    let pending = state.pending_workflow_task.as_ref()?;
+    let queue = routed_queue(routing, state, normal_queue(state));
+    let versions = resolve_start_versions(state, &queue, pending.logical_seq, routing);
+    let target = tokeira_kernel::ReservedStartTarget {
+        deployment_transition: versions.deployment_transition.map(|target| {
+            let revision = transition_revision(&target, &versions.resolved);
+            (target, revision)
+        }),
+        target_deployment_version: versions.routing_target,
+        target_revision_number: versions.target_revision_number,
+    };
+    Some((queue, target))
+}
+
+/// The queue that a waiting task now belongs on, when `routing` has moved it
+/// since it was offered on `offered`'s queue. `None` leaves it where it is, as
+/// does a task that isn't the run's waiting one: its start is refused anyway.
+///
+/// Matching picks a waiting task's version again whenever the queue's routing
+/// changes, so no poll of the old version receives it
+/// (service/matching/task_queue_partition_manager.go:889-950,2460-2487 @ v1.32.0).
+fn moved_queue(
+    state: &WorkflowState,
+    offered: &DispatchableWorkflowTask,
+    routing: &StoredRoutingConfig,
+) -> Option<QueueKey> {
+    let pending = state.pending_workflow_task.as_ref()?;
+    if pending.logical_seq != offered.logical_seq || pending.started_event_id.is_some() {
+        return None;
+    }
+    let routed = routed_queue(Some(routing), state, normal_queue(state));
+    if routed.deployment == offered.queue.deployment && routed.build_id == offered.queue.build_id {
+        return None;
+    }
+    // A worker that caches the run keeps it unless the queue routes it to
+    // another named version. A pin and a move to unversioned workers don't
+    // take the task from the cache
+    // (service/matching/task_queue_partition_manager.go:2168-2172,2214-2224,2277-2281 @ v1.32.0).
+    let cached = offered.queue.task_queue != state.task_queue;
+    if cached
+        && (routed.deployment.is_none() || state.effective_behavior() == VersioningBehavior::Pinned)
+    {
+        return None;
+    }
+    Some(routed)
 }
 
 /// One owner-local state/statistics read used by remote-start policy and sizing.
@@ -2222,10 +2300,18 @@ where
                 },
             )
             .await?;
-        let (target, _) = self
+        let (target, routing) = self
             .resolve_prepared_start(&prepared, &offered, false)
             .await?;
         if execution_home.is_some_and(|home| home != target.home) {
+            return Err(crate::WorkflowOfferRejected.into());
+        }
+        if let Some(queue) = routing
+            .as_ref()
+            .and_then(|routing| moved_queue(&prepared.state, &offered, routing))
+        {
+            self.offer_on_moved_queue(&prepared.state, offered, queue, execution_home)
+                .await;
             return Err(crate::WorkflowOfferRejected.into());
         }
         let local = self
@@ -2245,6 +2331,116 @@ where
         }
         self.start_polled_workflow_task_inner(offered, entered_at, worker, target, None)
             .await
+    }
+
+    /// Offer a task that a poll took on `queue` instead, the queue its routing
+    /// now names. The poll is then told that the task was withdrawn and waits on.
+    ///
+    /// Every version of a task queue has the same home, which is here. The normal
+    /// queue of a cached run can have its home on another node. This node's broker
+    /// then refuses the offer, and the run's owner delivers it: its sweep of
+    /// cached tasks makes the same decision every second. Discovery likewise
+    /// repeats an offer that is refused because the queue is full.
+    async fn offer_on_moved_queue(
+        &self,
+        state: &WorkflowState,
+        offered: DispatchableWorkflowTask,
+        queue: QueueKey,
+        execution_home: Option<ShardId>,
+    ) {
+        tracing::debug!(
+            run_key = %offered.run_key.0,
+            task_queue = %offered.queue.task_queue.0,
+            from_build = offered.queue.build_id.as_ref().map(|build| build.0.as_str()),
+            to_build = queue.build_id.as_ref().map(|build| build.0.as_str()),
+            "routing moved a waiting workflow task to another version"
+        );
+        let task = DispatchableWorkflowTask {
+            queue,
+            sticky_preferred: None,
+            normal_queue: None,
+            ..offered
+        };
+        let task_source = workflow_task_source(state);
+        let pending = state.pending_workflow_task.as_ref();
+        if pending
+            .is_some_and(|task| task.task_type == tokeira_kernel::WorkflowTaskType::Speculative)
+        {
+            self.broker
+                .publish_speculative_workflow_task(task, task_source, None)
+                .await;
+            return;
+        }
+        // The task was counted as added when it was first offered.
+        self.broker
+            .admit_workflow_offer_at_home(
+                task,
+                task_source,
+                crate::workflow_offers::OfferSource::Discovered,
+                pending.map(|task| task.scheduled_at),
+                None,
+                true,
+                execution_home,
+            )
+            .await;
+    }
+
+    /// Move the workflow tasks that wait on `queue`'s task queue to the versions
+    /// that its routing names now, if that routing has changed.
+    ///
+    /// v1.32.0 spools unpinned tasks in the task queue's one default backlog and
+    /// picks each one's version again whenever routing changes
+    /// (service/matching/task_queue_partition_manager.go:889-950,2214-2240,2460-2487
+    /// @ v1.32.0). Tokeira parks a task under the version it routed to, so a
+    /// change has to look at what waits under every version. Each task goes where
+    /// its own workflow ID routes: a ramp takes only its share.
+    ///
+    /// Every versioned poll asks. The broker answers an unchanged routing with
+    /// one comparison, so each waiting run is read once per change and not once
+    /// per poll. The reads run in the background, without the broker's lock, and
+    /// each move wakes the polls it concerns. A task that is missed, such as one
+    /// published by a node that still held the old routing, is caught when a poll
+    /// takes it, and discovery offers it again from its dispatch row.
+    pub async fn reroute_waiting_workflow_tasks(&self, queue: &QueueKey) -> Result<()> {
+        let Some(registry) = self.deployment_registry() else {
+            return Ok(());
+        };
+        let routing = registry
+            .workflow_task_routing_config(queue.namespace_id, &queue.task_queue.0)
+            .await?;
+        let waiting = self.broker.waiting_under_old_routing(queue, &routing).await;
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        let (repo, broker) = (self.repo.clone(), self.broker.clone());
+        let cancel = self.runtime_shutdown.cancellation_token();
+        let reroute = async move {
+            for offer in waiting {
+                match repo.load_run(offer.task.run_key).await {
+                    Ok(LoadedRun::Existing(state)) => {
+                        let queue = routed_queue(Some(&routing), &state, normal_queue(&state));
+                        if queue != offer.task.queue {
+                            let source = workflow_task_source(&state);
+                            broker.move_waiting_task(&offer, queue, source).await;
+                        }
+                    }
+                    Ok(LoadedRun::Absent) => {}
+                    Err(error) => tracing::warn!(
+                        ?error,
+                        run_key = %offer.task.run_key.0,
+                        "failed to reroute a waiting workflow task; its next poll or discovery will"
+                    ),
+                }
+            }
+        };
+        let _task = self.runtime_shutdown.spawn(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                () = reroute => {}
+            }
+        });
+        Ok(())
     }
 
     /// Start an offer received from another queue home. The receiver authorizes
@@ -2339,15 +2535,10 @@ where
             history_size_bytes: target.history_size_bytes,
             advice_policy,
             deployment_transition: target.deployment_transition.clone(),
-            // The default queue dispatches at revision zero even when
-            // the notification target carries a routing revision.
-            // service/matching/task_queue_partition_manager.go:2139,2214-2230,2263-2267 @ v1.32.0
-            deployment_transition_revision_number: target.deployment_transition.as_ref().map(
-                |target_version| match target_version {
-                    VersionTarget::Unversioned => 0,
-                    VersionTarget::Deployment(_) => target.resolved.revision_number,
-                },
-            ),
+            deployment_transition_revision_number: target
+                .deployment_transition
+                .as_ref()
+                .map(|version| transition_revision(version, &target.resolved)),
             target_version_changed_enabled: advice_policy.target_version_changed_enabled,
             target_revision_number: target.target_revision_number,
             target_deployment_version: target.routing_target,
@@ -2479,7 +2670,6 @@ fn resolve_start_target(
         state.namespace_id == offered.queue.namespace_id,
         "offered workflow namespace differs from run identity"
     );
-    let legacy_build = crate::workflow_delivery::workflow_task_build_id(state);
     if forwarded {
         // The internal endpoint is reachable by authenticated workers too.
         // An asserted offer cannot authorize another run's queue or version.
@@ -2494,25 +2684,33 @@ fn resolve_start_target(
         {
             return Err(crate::WorkflowOfferRejected.into());
         }
-        let (deployment, build_id) = if state.deployment.is_some() {
-            (state.deployment.clone(), state.build_id.clone())
-        } else if let Some(build) = &legacy_build {
-            (None, Some(build.clone()))
-        } else {
-            let version = routing.and_then(|config| {
-                resolve_workflow_task_target_version(config, state).deployment_version
-            });
-            (
-                version
-                    .as_ref()
-                    .map(|v| DeploymentId(v.deployment_name.clone())),
-                version.map(|v| BuildId(v.build_id)),
-            )
-        };
-        if offered.queue.deployment != deployment || offered.queue.build_id != build_id {
+        let routed = routed_queue(routing, state, normal_queue(state));
+        if offered.queue.deployment != routed.deployment
+            || offered.queue.build_id != routed.build_id
+        {
             return Err(crate::WorkflowOfferRejected.into());
         }
     }
+    let versions = resolve_start_versions(state, &offered.queue, offered.logical_seq, routing);
+    Ok(PolledWorkflowTaskTarget {
+        home,
+        resolved: versions.resolved,
+        deployment_transition: versions.deployment_transition,
+        routing_target: versions.routing_target,
+        target_revision_number: versions.target_revision_number,
+        history_size_bytes,
+    })
+}
+
+/// Decide the versions that a start on `queue` records. A reserved start and a
+/// published one share this, so their events and versioning state agree.
+fn resolve_start_versions(
+    state: &WorkflowState,
+    queue: &QueueKey,
+    logical_seq: LogicalTaskSeq,
+    routing: Option<&StoredRoutingConfig>,
+) -> StartVersions {
+    let legacy_build = workflow_task_build_id(state);
     let default = StoredRoutingConfig::default();
     let routing = routing.unwrap_or(&default);
     let resolved = resolve_workflow_task_target_version(routing, state);
@@ -2531,13 +2729,11 @@ fn resolve_start_target(
         || (state.effective_behavior() == VersioningBehavior::Unspecified
             && state.assigned_build_id().is_some())
     {
-        let build = offered
-            .queue
+        let build = queue
             .build_id
             .as_ref()
             .map(|build| WorkerDeploymentVersionRef {
-                deployment_name: offered
-                    .queue
+                deployment_name: queue
                     .deployment
                     .as_ref()
                     .map_or_else(String::new, |d| d.0.clone()),
@@ -2548,19 +2744,17 @@ fn resolve_start_target(
         directive_target_with_revision(routing, &state.workflow_id, use_ramping_version(state))
     };
     let speculative = state.pending_workflow_task.as_ref().is_some_and(|pending| {
-        pending.logical_seq == offered.logical_seq
+        pending.logical_seq == logical_seq
             && pending.task_type == tokeira_kernel::WorkflowTaskType::Speculative
     });
     let deployment_transition =
-        transition_for_polled_workflow_task(state, &resolved, &offered.queue, speculative);
-    Ok(PolledWorkflowTaskTarget {
-        home,
+        transition_for_polled_workflow_task(state, &resolved, queue, speculative);
+    StartVersions {
         resolved,
         deployment_transition,
         routing_target,
         target_revision_number,
-        history_size_bytes,
-    })
+    }
 }
 
 /// The workflow task `state` holds, started for `worker_identity`, as the poll it was started for

@@ -156,6 +156,8 @@ mod signal_admission_tests;
 #[cfg(test)]
 mod start_admission_tests;
 #[cfg(test)]
+mod start_routing_tests;
+#[cfg(test)]
 mod successor_semantics_tests;
 #[cfg(test)]
 mod timer_deadline_tests;

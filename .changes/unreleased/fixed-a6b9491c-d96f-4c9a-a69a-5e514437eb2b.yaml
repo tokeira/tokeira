@@ -1,0 +1,5 @@
+kind: fixed
+body: A ramping version takes only its share of the workflow tasks that already wait, and waiting tasks follow every change of the current or ramping version.
+time: 2026-12-21T23:30:00+00:00
+custom:
+    Slice: a6b9491c-d96f-4c9a-a69a-5e514437eb2b

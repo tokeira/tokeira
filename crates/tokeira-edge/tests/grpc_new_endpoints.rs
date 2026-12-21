@@ -47,6 +47,8 @@ mod command_history;
 mod namespace_call_authorization;
 #[path = "grpc_new_endpoints/request_validation.rs"]
 mod request_validation;
+#[path = "grpc_new_endpoints/start_routing.rs"]
+mod start_routing;
 
 /// A worker's poll, with the 70-second deadline Temporal's Go SDK gives one: a task poll
 /// without a deadline is refused.
@@ -347,18 +349,36 @@ async fn build_service_with_repository(
         Arc<dyn tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi>,
     ) -> Arc<dyn tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi>,
 ) -> WorkflowService {
-    let ns_id = tokeira_types::DEFAULT_NAMESPACE_ID;
-    let runtime = Arc::new(
+    let runtime = build_runtime(store.clone(), worker_deployments);
+    build_service_on_runtime(runtime, store, namespaces_to_seed, visibility, deployments).await
+}
+
+fn build_runtime(
+    store: Arc<InMemoryStore>,
+    worker_deployments: Arc<dyn WorkerDeploymentRepository>,
+) -> Arc<TokeiraRuntime<InMemoryStore>> {
+    Arc::new(
         TokeiraRuntime::new(
-            store.clone(),
+            store,
             4,
             LaneConfig::default(),
             TimerScannerConfig::default(),
             WorkflowTimeoutScannerConfig::default(),
         )
         .with_worker_deployment_repository(worker_deployments),
-    );
+    )
+}
 
+async fn build_service_on_runtime(
+    runtime: Arc<TokeiraRuntime<InMemoryStore>>,
+    store: Arc<InMemoryStore>,
+    namespaces_to_seed: Vec<ResolvedNamespace>,
+    visibility: Arc<dyn tokeira_edge::workflow_service::VisibilityApi>,
+    deployments: impl FnOnce(
+        Arc<dyn tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi>,
+    ) -> Arc<dyn tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi>,
+) -> WorkflowService {
+    let ns_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let namespaces = Arc::new(InMemoryNamespaceCache::new());
     for namespace in namespaces_to_seed {
         namespaces.insert(namespace).await.unwrap();

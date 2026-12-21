@@ -1158,6 +1158,7 @@ fn a_root_start_can_only_acquire_a_legacy_build_from_the_poll() {
         start.reserved_poller_identity = reserved.then(|| tokeira_kernel::ReservedPollerIdentity {
             identity: WorkerIdentity("poller".into()),
             worker_version: Some(WorkerVersionStamp::versioned(&build)),
+            target: None,
         });
         let context = replay_context_from_start(&start);
         let live = kernel()
@@ -15692,6 +15693,7 @@ proptest::proptest! {
         start.reserved_poller_identity = Some(tokeira_kernel::ReservedPollerIdentity {
             identity: WorkerIdentity("workflow".into()),
             worker_version: Some(WorkerVersionStamp { build_id: build.clone(), use_versioning: assigned }),
+            target: None,
         });
         let first = kernel().apply(LoadedRun::Absent, Command::Start(start.clone())).unwrap();
         let mut history = first.history_events.to_vec();

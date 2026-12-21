@@ -1741,6 +1741,35 @@ impl DeploymentRegistry {
             .unwrap_or_default())
     }
 
+    /// [`Self::workflow_task_routing_config`] when this node already holds
+    /// the answer: a listing that hasn't expired and that no local write has
+    /// overtaken. `None` otherwise, and it never reads storage.
+    ///
+    /// A start asks while it holds its lane. A listing past its expiry could
+    /// name the workers that another node has just routed away from, so the
+    /// start then leaves its first task to publication, which refreshes it.
+    pub(crate) fn loaded_workflow_task_routing(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: &str,
+    ) -> Option<StoredRoutingConfig> {
+        let snapshot = {
+            let cache = self
+                .routing_cache
+                .lock()
+                .expect("routing cache lock poisoned");
+            cache.namespaces.get(&namespace_id)?.last_good.clone()?
+        };
+        if Instant::now() >= snapshot.expires || snapshot.invalidated() {
+            return None;
+        }
+        Some(
+            snapshot
+                .routing(task_queue, DeploymentTaskQueueType::Workflow)
+                .unwrap_or_default(),
+        )
+    }
+
     /// Auto-upgrade and independent activities use this queue's own split.
     /// service/matching/task_queue_partition_manager.go:2144-2165,2186-2196 @ v1.32.0
     pub(crate) async fn activity_task_routing_config(

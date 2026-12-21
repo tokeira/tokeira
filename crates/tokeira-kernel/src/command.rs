@@ -1553,6 +1553,10 @@ pub struct ReservedPollerIdentity {
     /// Eager callers have no matching poll and supply no stamp.
     #[serde(skip)]
     pub worker_version: Option<WorkerVersionStamp>,
+    /// The routing answer that chose the poll. An eager first task bypasses
+    /// matching and has none.
+    #[serde(skip)]
+    pub target: Option<ReservedStartTarget>,
 }
 
 impl From<WorkerIdentity> for ReservedPollerIdentity {
@@ -1560,8 +1564,26 @@ impl From<WorkerIdentity> for ReservedPollerIdentity {
         Self {
             identity,
             worker_version: None,
+            target: None,
         }
     }
+}
+
+/// What a start records for the poll that its lane reserved.
+///
+/// It holds the operands that [`StartWorkflowTaskRequest`] gives a published
+/// task's start, taken from the one reading of the queue's routing that also
+/// chose the poll. The run, its Started event and the poll therefore agree even
+/// if routing changes before the commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReservedStartTarget {
+    /// The move to the poll's version, with the revision it dispatched at.
+    /// `None` when the run is already there, or is pinned.
+    pub deployment_transition: Option<(crate::VersionTarget, i64)>,
+    /// The version that the queue routes this workflow to.
+    pub target_deployment_version: Option<crate::WorkerDeploymentVersionRef>,
+    /// The routing revision of that version.
+    pub target_revision_number: i64,
 }
 
 /// Deprecated structured worker-version stamp reported by an SDK.

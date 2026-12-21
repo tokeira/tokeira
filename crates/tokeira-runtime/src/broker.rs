@@ -59,7 +59,9 @@ use std::{
 use anyhow::Result;
 use time::OffsetDateTime;
 use tokeira_clock::{Clock, system_clock};
-use tokeira_storage::{DeliveryOrder, DispatchableActivityTask, DispatchableWorkflowTask};
+use tokeira_storage::{
+    DeliveryOrder, DispatchableActivityTask, DispatchableWorkflowTask, StoredRoutingConfig,
+};
 use tokeira_types::{
     LogicalTaskSeq, NamespaceId, QueueKey, RunKey, ShardId, TaskQueueName, WorkerComputeQueueKey,
     WorkerComputeTaskType, WorkerIdentity,
@@ -371,6 +373,10 @@ struct BrokerState {
     /// Each queue's poller-scaling limiter and add/dispatch rates.
     scaling: ScalingBook<QueueKey>,
     refused: RefusedOffers,
+    /// The routing that each task queue's waiting tasks were last checked
+    /// against, by its unversioned key. Grows with distinct queues seen, as
+    /// `wakes` does.
+    checked_routing: HashMap<QueueKey, StoredRoutingConfig>,
 }
 
 /// Offers whose start the execution owner refused because the queue's build
@@ -1458,45 +1464,85 @@ impl InMemoryBroker {
         stats
     }
 
-    /// Move already-ready unversioned work onto a newly promoted deployment
-    /// queue and wake pollers parked there.
-    ///
-    /// Temporal matching lets a Current (or 100% Ramping) version consume the
-    /// unversioned backlog that existed before promotion. Rekeying disposable
-    /// broker entries preserves that observable routing without changing the
-    /// authoritative pending workflow task.
-    pub async fn promote_unversioned_backlog(&self, target: &QueueKey) {
-        let source = QueueKey {
-            namespace_id: target.namespace_id,
-            task_queue: target.task_queue.clone(),
-            task_kind: target.task_kind,
+    /// Every normal task that waits on `queue`'s task queue, under any version,
+    /// if `routing` differs from what they were last checked against. The caller
+    /// takes on that check: the next call with the same routing returns none.
+    pub(crate) async fn waiting_under_old_routing(
+        &self,
+        queue: &QueueKey,
+        routing: &StoredRoutingConfig,
+    ) -> Vec<TimestampedWorkflowTask> {
+        let unversioned = QueueKey {
             deployment: None,
             build_id: None,
+            ..queue.clone()
         };
         let mut inner = self.inner.lock().await;
-        let mut moved = inner.general_ready.remove(&source).unwrap_or_default();
-        if moved.is_empty() {
-            return;
-        }
-        for entry in moved.iter_mut() {
-            entry.task.queue = target.clone();
+        if inner.checked_routing.get(&unversioned) == Some(routing) {
+            return Vec::new();
         }
         inner
+            .checked_routing
+            .insert(unversioned.clone(), routing.clone());
+        inner
             .general_ready
-            .entry(target.clone())
+            .iter()
+            .filter(|(waiting, _)| {
+                waiting.task_queue == unversioned.task_queue
+                    && waiting.namespace_id == unversioned.namespace_id
+            })
+            .flat_map(|(_, ready)| ready.iter().cloned())
+            .collect()
+    }
+
+    /// Move one waiting task to another version of its task queue, and wake the
+    /// polls that wait there. Its place in the delivery order, its age and its
+    /// deduplication identity stay: this corrects a disposable coordinate and
+    /// publishes nothing. A task that a poll has taken meanwhile is left alone.
+    /// `task_source` says whose statistics the task belongs to from now on.
+    pub(crate) async fn move_waiting_task(
+        &self,
+        waiting: &TimestampedWorkflowTask,
+        to: QueueKey,
+        task_source: TaskSource,
+    ) {
+        let from = &waiting.task.queue;
+        let key = (waiting.task.run_key, waiting.task.logical_seq);
+        let mut inner = self.inner.lock().await;
+        let Some(mut entry) = inner.general_ready.get_mut(from).and_then(|ready| {
+            ready.remove_where(|entry| {
+                (entry.task.run_key, entry.task.logical_seq) == key
+                    && entry.entered_at == waiting.entered_at
+            })
+        }) else {
+            return;
+        };
+        // Speculative work has no retained offer to keep in step.
+        let moved = !entry.managed || inner.offers.reroute(key, entry.entered_at, &to);
+        if moved {
+            entry.task.queue = to.clone();
+            entry.source = source_on(&to, task_source);
+        }
+        let order = entry.task.order.expect("broker assigns workflow order");
+        inner
+            .general_ready
+            .entry(entry.task.queue.clone())
             .or_default()
-            .append(&mut moved);
-        Self::emit_queue_depths(&inner, &source);
-        Self::emit_queue_depths(&inner, target);
-        let wake = inner.wakes.entry(target.clone()).or_default().clone();
+            .insert(order, entry);
+        if !moved {
+            return;
+        }
+        Self::emit_queue_depths(&inner, from);
+        Self::emit_queue_depths(&inner, &to);
+        let wake = inner.wakes.entry(to.clone()).or_default().clone();
         drop(inner);
         tokeira_storage::notify_hint!(
             self.hint_gate.as_ref(),
             wake,
             notify_waiters,
             "workflow_poller",
-            ResourceKey::Queue(target.clone()),
-            vec![ResourceKey::Queue(target.clone())],
+            ResourceKey::Queue(to.clone()),
+            vec![ResourceKey::Queue(to.clone()), ResourceKey::Run(key.0)],
             Rediscovery::Pass("DiscoveryPass::run_once".into()),
         );
     }
@@ -3484,56 +3530,6 @@ impl InMemoryActivityBroker {
             .collect()
     }
 
-    /// Move already-ready unversioned activities onto a newly promoted
-    /// deployment queue and wake its pollers.
-    pub async fn promote_unversioned_backlog(&self, target: &QueueKey) {
-        let source = QueueKey {
-            namespace_id: target.namespace_id,
-            task_queue: target.task_queue.clone(),
-            task_kind: target.task_kind,
-            deployment: None,
-            build_id: None,
-        };
-        let mut inner = self.inner.lock().await;
-        let mut moved = inner.ready.remove(&source).unwrap_or_default();
-        if moved.is_empty() {
-            return;
-        }
-        let mut kept = OrderedReady::default();
-        while let Some(mut entry) = moved.pop_front() {
-            let order = entry.task.order.expect("broker assigns activity order");
-            if inner
-                .offers
-                .reroute(&incarnation(&entry.task), entry.token, target)
-            {
-                entry.task.queue = target.clone();
-                inner
-                    .ready
-                    .entry(target.clone())
-                    .or_default()
-                    .insert(order, entry);
-            } else {
-                kept.insert(order, entry);
-            }
-        }
-        if !kept.is_empty() {
-            inner.ready.insert(source.clone(), kept);
-        }
-        Self::emit_queue_depth(&inner, &source);
-        Self::emit_queue_depth(&inner, target);
-        let wake = inner.wakes.entry(target.clone()).or_default().clone();
-        drop(inner);
-        tokeira_storage::notify_hint!(
-            self.hint_gate.as_ref(),
-            wake,
-            notify_waiters,
-            "activity_poller",
-            ResourceKey::Queue(target.clone()),
-            vec![ResourceKey::Queue(target.clone())],
-            Rediscovery::Pass("DiscoveryPass::run_once".into()),
-        );
-    }
-
     /// Snapshot live-ready unversioned activities for authoritative rerouting.
     ///
     /// The caller resolves each task outside the broker lock because routing
@@ -4614,11 +4610,12 @@ mod tests {
             build_id: Some(BuildId("blue".into())),
             ..source.clone()
         };
+        let task = activity_task(source);
+        let identity = (task.run_key, task.activity_id.clone(), task.attempt);
+        broker.publish_activity_task(task, None).await.unwrap();
         broker
-            .publish_activity_task(activity_task(source), None)
-            .await
-            .unwrap();
-        broker.promote_unversioned_backlog(&target).await;
+            .reroute_unversioned_ready_tasks(&target, &HashMap::from([(identity, target.clone())]))
+            .await;
         broker.observe_worker_rate_limit(&target).await;
         tokio::time::advance(Duration::from_secs(1)).await;
         let ready = broker.backlog_stats_by_priority(&target).await;
@@ -5793,10 +5790,10 @@ mod tests {
         assert!(stats.dispatch_rate > 0.0);
     }
 
-    // Tier 4.29 invariant: promotion rekeys disposable backlog without losing
+    // Tier 4.29 invariant: rerouting rekeys disposable backlog without losing
     // or duplicating authoritative work.
     #[tokio::test]
-    async fn promotion_moves_workflow_and_activity_backlog_to_versioned_queues() {
+    async fn rerouting_moves_workflow_and_activity_backlog_to_versioned_queues() {
         let workflow_broker = InMemoryBroker::default();
         let unversioned_workflow = workflow_queue("queue-a", None, None);
         let versioned_workflow = QueueKey {
@@ -5807,9 +5804,27 @@ mod tests {
         workflow_broker
             .publish_workflow_task(workflow_task(unversioned_workflow.clone()), None)
             .await;
-        workflow_broker
-            .promote_unversioned_backlog(&versioned_workflow)
+        let routing = StoredRoutingConfig::default();
+        let waiting = workflow_broker
+            .waiting_under_old_routing(&versioned_workflow, &routing)
             .await;
+        assert_eq!(waiting.len(), 1);
+        for task in &waiting {
+            workflow_broker
+                .move_waiting_task(task, versioned_workflow.clone(), TaskSource::Default)
+                .await;
+            // A repeat, or a task that a poll has taken, changes nothing.
+            workflow_broker
+                .move_waiting_task(task, unversioned_workflow.clone(), TaskSource::Default)
+                .await;
+        }
+        assert!(
+            workflow_broker
+                .waiting_under_old_routing(&unversioned_workflow, &routing)
+                .await
+                .is_empty(),
+            "one routing is checked once"
+        );
 
         assert_eq!(
             workflow_broker
@@ -5836,12 +5851,17 @@ mod tests {
             build_id: versioned_workflow.build_id.clone(),
             ..unversioned_activity.clone()
         };
+        let task = activity_task(unversioned_activity.clone());
+        let identity = (task.run_key, task.activity_id.clone(), task.attempt);
         activity_broker
-            .publish_activity_task(activity_task(unversioned_activity.clone()), None)
+            .publish_activity_task(task, None)
             .await
             .unwrap();
         activity_broker
-            .promote_unversioned_backlog(&versioned_activity)
+            .reroute_unversioned_ready_tasks(
+                &versioned_activity,
+                &HashMap::from([(identity, versioned_activity.clone())]),
+            )
             .await;
 
         assert_eq!(

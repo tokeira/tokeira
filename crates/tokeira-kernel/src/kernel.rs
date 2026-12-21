@@ -1044,7 +1044,7 @@ impl BasicKernel {
             if let Some(identity) = req.reserved_poller_identity
                 && builder.state.pending_workflow_task.is_some()
             {
-                builder.start_pending_workflow_task(identity, req.advice_policy);
+                builder.start_pending_workflow_task(identity, req.advice_policy)?;
             }
         }
         builder.finish()
@@ -11013,12 +11013,12 @@ impl TransitionBuilder {
         &mut self,
         poller: crate::ReservedPollerIdentity,
         advice_policy: crate::command::ContinueAsNewAdvicePolicy,
-    ) {
+    ) -> Result<(), Reject> {
         let Some(pending) = self.state.pending_workflow_task.clone() else {
-            return;
+            return Ok(());
         };
         if pending.started_event_id.is_some() {
-            return;
+            return Ok(());
         }
         let attempt = pending.attempt.max(1);
         // A fresh run has committed no history batch yet, so v1.31.0 records a
@@ -11053,17 +11053,28 @@ impl TransitionBuilder {
         }
         self.state.workflow_task_build = started_build;
         self.state.workflow_task_redirect_counter = redirect.counter;
-        let target = self
-            .state
-            .assigned_build_id()
-            .map(|id| crate::WorkerDeploymentVersionRef {
-                deployment_name: String::new(),
-                build_id: id.0.clone(),
-            });
-        // An eager first task bypasses matching (service/history/api/create_workflow_util.go:107-118 @ v1.32.0).
+        let (target, revision, transition) = match poller.target {
+            Some(routed) => (
+                routed.target_deployment_version,
+                routed.target_revision_number,
+                routed.deployment_transition,
+            ),
+            // An eager first task bypasses matching (service/history/api/create_workflow_util.go:107-118 @ v1.32.0).
+            None => (
+                self.state
+                    .assigned_build_id()
+                    .map(|id| crate::WorkerDeploymentVersionRef {
+                        deployment_name: String::new(),
+                        build_id: id.0.clone(),
+                    }),
+                -1,
+                None,
+            ),
+        };
         let enabled = advice_policy.target_version_changed_enabled;
         let (changed, target_revision_number) =
-            self.state.apply_start_target(enabled, target.clone(), -1);
+            self.state
+                .apply_start_target(enabled, target.clone(), revision);
         let started_event_id = self.emit(HistoryEventKind::WorkflowTaskStarted {
             worker_version: poller.worker_version,
             build_id_redirect_counter: redirect.counter,
@@ -11093,6 +11104,13 @@ impl TransitionBuilder {
         current.target_revision_number = target_revision_number;
         current.target_deployment_version = target;
         current.advice = advice;
+        // As for a published task, the run moves to the version of the poll
+        // that takes it, after the Started event
+        // (service/history/api/recordworkflowtaskstarted/api.go:151-205 @ v1.32.0).
+        if let Some((target, revision)) = transition {
+            self.state.start_version_transition(target, revision)?;
+        }
+        Ok(())
     }
 
     /// Transition the run to a terminal status.

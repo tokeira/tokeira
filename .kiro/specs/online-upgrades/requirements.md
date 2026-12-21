@@ -205,7 +205,7 @@ What 0.9.1 keeps only in memory:
   v0.9.1`). The work is a task of that node, and a graceful stop doesn't wait for it (`spawn_request`,
   `crates/tokeira-edge/src/interceptors.rs @ v0.9.1`).
 - **A new schedule begins at its creation, and a backfill takes any range of times,** in Temporal v1.32.0 too
-  (`chasm/lib/scheduler/generator_tasks.go:65-69` and `chasm/lib/scheduler/backfiller_tasks.go:177-189 @ v1.32.0`).
+  (`service/worker/scheduler/workflow.go:270-278`, and `:479-495` with `:847-866` for backfills, `@ v1.32.0`).
 
 What 0.9.1 can't read:
 

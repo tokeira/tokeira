@@ -10,6 +10,7 @@ use tokeira_projection::{
 };
 use tokeira_proto::{
     common::{Payload, SearchAttributes, WorkflowType},
+    enums::ScheduleOverlapPolicy,
     public::temporal::api::schedule::v1::{
         BackfillRequest, CalendarSpec, Schedule, ScheduleAction, SchedulePatch, ScheduleSpec,
         ScheduleState, schedule_action,
@@ -62,11 +63,15 @@ fn calendar_schedule(mirrored: bool) -> Schedule {
 }
 
 #[tokio::test]
-async fn schedule_list_and_count_resolve_custom_id_and_paused() {
+async fn schedule_list_and_count_resolve_custom_scheduler_fields() {
     let store = InMemoryVisibilityStore::default();
     for (name, kind) in [
         ("ScheduleId", SearchAttrType::Int),
         ("SchedulePaused", SearchAttrType::Keyword),
+        ("ScheduleNextActionTime", SearchAttrType::Bool),
+        ("ScheduleIdleCloseTime", SearchAttrType::Bool),
+        ("ScheduleRunningWorkflowCount", SearchAttrType::Keyword),
+        ("ScheduleBufferedStartsCount", SearchAttrType::Keyword),
     ] {
         store
             .register_attr(tokeira_types::DEFAULT_NAMESPACE_ID, name.into(), kind)
@@ -86,6 +91,10 @@ async fn schedule_list_and_count_resolve_custom_id_and_paused() {
                 indexed_fields: [
                     ("ScheduleId".into(), json("5")),
                     ("SchedulePaused".into(), json("\"hold\"")),
+                    ("ScheduleNextActionTime".into(), json("true")),
+                    ("ScheduleIdleCloseTime".into(), json("false")),
+                    ("ScheduleRunningWorkflowCount".into(), json("\"busy\"")),
+                    ("ScheduleBufferedStartsCount".into(), json("\"empty\"")),
                 ]
                 .into(),
             }),
@@ -109,6 +118,16 @@ async fn schedule_list_and_count_resolve_custom_id_and_paused() {
             "nightly",
         ),
         ("ScheduleId IS NULL AND SchedulePaused IS NULL", "daily"),
+        (
+            "ScheduleNextActionTime = true AND ScheduleIdleCloseTime = false AND \
+             ScheduleRunningWorkflowCount = 'busy' AND ScheduleBufferedStartsCount = 'empty'",
+            "nightly",
+        ),
+        (
+            "ScheduleNextActionTime IS NULL AND ScheduleIdleCloseTime IS NULL AND \
+             ScheduleRunningWorkflowCount IS NULL AND ScheduleBufferedStartsCount IS NULL",
+            "daily",
+        ),
     ] {
         let list = grpc
             .list_schedules(Request::new(ListSchedulesRequest {
@@ -277,6 +296,72 @@ async fn replacement_receipts_do_not_wait_for_a_jitter_search_permit() {
     let current = &store.all_schedules()[0];
     assert!(current.state.limited_actions);
     assert!(current.spec.jitter.is_none());
+}
+
+#[tokio::test]
+async fn a_ten_year_backfill_answers_before_search_and_reports_excess_ranges() {
+    let (service, runtime) = schedule_test_service().await;
+    let grpc = WorkflowServiceGrpc::new(service);
+    let mut schedule = calendar_schedule(false);
+    schedule.spec.as_mut().unwrap().calendar[0].second = "0".into();
+    grpc.create_schedule(Request::new(CreateScheduleRequest {
+        namespace: "default".into(),
+        schedule_id: "minutes".into(),
+        request_id: "create".into(),
+        schedule: Some(schedule),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    let store = grpc.inner.schedule_store();
+    let mut held = Vec::new();
+    while let Poll::Ready(permit) = ready_at_once(store.search_permit()).await {
+        held.push(permit);
+    }
+    let range = BackfillRequest {
+        start_time: Some(Timestamp {
+            seconds: 1_262_304_000,
+            nanos: 500_000,
+        }),
+        end_time: Some(Timestamp {
+            seconds: 1_577_836_800,
+            nanos: 0,
+        }),
+        overlap_policy: ScheduleOverlapPolicy::AllowAll as i32,
+    };
+    let patch = grpc.patch_schedule(Request::new(PatchScheduleRequest {
+        namespace: "default".into(),
+        schedule_id: "minutes".into(),
+        request_id: "patch".into(),
+        patch: Some(SchedulePatch {
+            backfill_request: vec![range; 1_001],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }));
+    assert!(matches!(ready_at_once(patch).await, Poll::Ready(Ok(_))));
+    assert_eq!(store.all_schedules()[0].info.action_count, 0);
+    drop(held);
+    reconcile_running_workflows(&store, &runtime).await;
+    let info = grpc
+        .describe_schedule(Request::new(DescribeScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: "minutes".into(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .info
+        .unwrap();
+    assert_eq!(info.buffer_dropped, 1);
+    assert_eq!(info.action_count, 10);
+    assert_eq!(info.recent_actions.len(), 10);
+    for (i, action) in info.recent_actions.iter().enumerate() {
+        assert_eq!(
+            action.schedule_time.unwrap().seconds,
+            1_262_304_000 + i as i64 * 60
+        );
+    }
 }
 
 #[tokio::test]

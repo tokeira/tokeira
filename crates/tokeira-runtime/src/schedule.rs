@@ -438,6 +438,11 @@ pub struct ScheduleInfo {
     pending: Option<Box<dispatch::Pending>>,
     applying: Option<Arc<dispatch::Pending>>,
     backfills: VecDeque<BackfillRequest>,
+    /// Only the executor that owns this schedule writes the deadline.
+    /// After a backfill pass it is set exactly when the first remaining
+    /// range resolves to AllowAll, so a later range cannot force a wake
+    /// (service/worker/scheduler/workflow.go:798-800,874-877 @ v1.32.0).
+    backfill_wakeup: Option<OffsetDateTime>,
     // Persist last_processed, due_before_change, search.update_nominal
     // and search.list_wakeup with the schedule. Clearing the cache cannot
     // recover an update's nominal match or the list's cached wakeup.
@@ -487,6 +492,7 @@ impl ScheduleInfo {
             pending: None,
             applying: None,
             backfills: VecDeque::new(),
+            backfill_wakeup: None,
             last_processed: now,
             refresh_requested: false,
             due_before_change: VecDeque::new(),
@@ -631,6 +637,7 @@ pub struct ScheduleStore {
     // their cancellation and join boundary with the shared store.
     executor_stop: CancellationToken,
     executor_tasks: TaskTracker,
+    backfill_timers: dispatch::BackfillTimers,
     /// The searches the tick has running on the blocking pool, by schedule
     /// and purpose. A schedule has at most one of each at a time, so a slow
     /// one is not started again on every tick while it runs.
@@ -683,6 +690,7 @@ impl Default for ScheduleStore {
             next_start: tokio::sync::Mutex::default(),
             executor_stop: CancellationToken::new(),
             executor_tasks: TaskTracker::new(),
+            backfill_timers: dispatch::BackfillTimers::default(),
             background: Arc::new(tokio::sync::watch::Sender::new(HashSet::new())),
             search_permits: Arc::new(tokio::sync::Semaphore::new(default_search_bound())),
             #[cfg(any(test, feature = "test-support"))]
@@ -959,7 +967,12 @@ impl ScheduleStore {
         schedule_id: &ScheduleId,
     ) -> Result<(), ScheduleError> {
         self.schedules
-            .remove(&(namespace_id, schedule_id.clone()))
+            .remove_if(&(namespace_id, schedule_id.clone()), |key, entry| {
+                // Cancel under the same guard as registration. A recreation
+                // can have the very same ID and deadline.
+                self.backfill_timers.cancel(key, entry);
+                true
+            })
             .map(|(_, entry)| entry.info.search.executor.watcher.clear())
             .ok_or(ScheduleError::NotFound)
     }
@@ -973,7 +986,9 @@ impl ScheduleStore {
     /// time, never expire (`getRetentionExpiration`,
     /// `service/worker/scheduler/workflow.go:1679-1691 @ v1.32.0`); v1.32.0's
     /// scheduler exits once the expiration has passed (`:371-374, 806-809`).
-    /// A pending AllowAll backfill keeps its next wake. Buffered actions and running workflows
+    /// Only the first pending backfill can keep the schedule open, if its
+    /// policy resolves to AllowAll (`service/worker/scheduler/workflow.go:874-877 @ v1.32.0`).
+    /// Buffered actions and running workflows
     /// hold nothing open, as in v1.32.0, and a running workflow keeps running.
     ///
     /// Removal is the same map removal [`Self::delete`] makes, so describe
@@ -1241,9 +1256,9 @@ fn compile_optional_schedule_filter(
 }
 
 /// Evaluate a schedule query against the schedule's stored fields. The
-/// query reads no next action time and no counts: v1.32.0's default
-/// scheduler publishes none, so a condition on them is unknown
-/// ([`ScheduleFilterTarget`]), and evaluating one never searches the spec.
+/// default scheduler leaves CHASM columns empty. A registered custom
+/// attribute of the same name reads its stored value ([`ScheduleFilterTarget`]).
+/// Neither case searches the spec.
 fn schedule_matches(filter: Option<&ScheduleFilter>, schedule: &ScheduleEntry) -> bool {
     filter.is_none_or(|filter| {
         filter.matches(&ScheduleFilterTarget {
@@ -1675,7 +1690,13 @@ where
         let mut ticker = tokio::time::interval(config.tick_interval);
         let ticks = async {
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    (deadline, key) = store.backfill_timers.next(runtime.clock().as_ref()) => {
+                        store.wake_backfill(&runtime, key, deadline);
+                        continue;
+                    }
+                }
                 let now = runtime.clock().now();
                 evaluate_all_schedules(&store, &runtime, last_tick, now).await;
                 last_tick = now;
@@ -2095,6 +2116,30 @@ pub async fn evaluate_all_schedules<R>(
                         current.info.search.last_tick.get_or_insert(last_tick);
                     }
                     continue;
+                }
+                // The short timer replaces the regular wakeup. A driver
+                // tick may coincide with it, but cannot spend it early.
+                // Still poll a waiting workflow for a remote close
+                // (service/worker/scheduler/workflow.go:798-804,836-844 @ v1.32.0).
+                if let Some(deadline) = current.info.backfill_wakeup {
+                    if now >= deadline {
+                        let done = executor.begin();
+                        drop(current);
+                        drop(store.launch(
+                            runtime,
+                            key,
+                            executor,
+                            done,
+                            dispatch::Work::Signal,
+                            now,
+                        ));
+                        continue;
+                    }
+                    if current.info.buffered_actions.is_empty()
+                        || current.info.running_workflows.is_empty()
+                    {
+                        continue;
+                    }
                 }
                 // An outstanding run may already be closed, but a cached
                 // future deadline needs no work until a start or refresh.

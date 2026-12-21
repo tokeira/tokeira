@@ -2,14 +2,17 @@
 //! the first start. While it runs, the entry owns every new signal.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
 use time::{Duration, OffsetDateTime};
 use tokeira_storage::RunRepository;
 use tokeira_types::NamespaceId;
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{
+    sync::{Notify, watch},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -26,6 +29,71 @@ use crate::TokeiraRuntime;
 // (service/worker/scheduler/workflow.go:212-213,489-495,847-870,1354-1367 @ v1.32.0).
 pub(super) const BUFFER_LIMIT: usize = 1_000;
 const BACKFILL_LIMIT: usize = 10;
+
+/// A schedule whose first range resolves to AllowAll needs a wake one
+/// second after the pass finishes, even with a longer tick interval
+/// (service/worker/scheduler/workflow.go:798-800,822-829,874-877 @ v1.32.0).
+/// The driver serves deadlines between ticks, so a deadline can wait for
+/// the current evaluation pass. That pass never waits for a workflow
+/// start or a search permit.
+///
+/// Writers hold the schedule guard first. To avoid reversing that lock
+/// order, the reader releases the timer lock before looking up a schedule
+/// or waiting.
+#[derive(Debug, Default)]
+pub(super) struct BackfillTimers {
+    deadlines: Mutex<BTreeSet<(OffsetDateTime, ScheduleKey)>>,
+    changed: Notify,
+}
+
+impl BackfillTimers {
+    pub(super) fn cancel(&self, key: &ScheduleKey, entry: &ScheduleEntry) {
+        if let Some(at) = entry.info.backfill_wakeup {
+            self.deadlines
+                .lock()
+                .expect("backfill timers")
+                .remove(&(at, key.clone()));
+        }
+    }
+
+    fn arm(&self, key: &ScheduleKey, entry: &mut ScheduleEntry, now: OffsetDateTime) {
+        self.cancel(key, entry);
+        entry.info.backfill_wakeup = entry
+            .allow_all_backfill()
+            .then(|| now.saturating_add(Duration::SECOND));
+        if let Some(at) = entry.info.backfill_wakeup {
+            self.deadlines
+                .lock()
+                .expect("backfill timers")
+                .insert((at, key.clone()));
+            self.changed.notify_one();
+        }
+    }
+
+    pub(super) async fn next(
+        &self,
+        clock: &dyn tokeira_clock::Clock,
+    ) -> (OffsetDateTime, ScheduleKey) {
+        loop {
+            let wait = {
+                let mut deadlines = self.deadlines.lock().expect("backfill timers");
+                let wait = deadlines.first().map(|(at, _)| *at - clock.now());
+                if wait.is_some_and(|delay| !delay.is_positive()) {
+                    return deadlines.pop_first().expect("the earliest timer is due");
+                }
+                wait
+            };
+            if let Some(delay) = wait {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay.unsigned_abs()) => {}
+                    _ = self.changed.notified() => {}
+                }
+            } else {
+                self.changed.notified().await;
+            }
+        }
+    }
+}
 
 /// An admitted RPC has no dependency on the caller staying connected.
 #[derive(Debug)]
@@ -250,9 +318,16 @@ impl ScheduleEntry {
         let room = BUFFER_LIMIT - self.info.backfills.len();
         self.info.buffer_dropped +=
             changes.dropped + changes.backfills.len().saturating_sub(room) as i64;
-        self.info
-            .backfills
-            .extend(changes.backfills.iter().take(room).cloned());
+        for mut request in changes.backfills.iter().take(room).cloned() {
+            // The workflow asks strictly after start minus a millisecond.
+            // Our search includes its lower bound. Convert only at receipt,
+            // never on resumption or the tenth match would run twice
+            // (service/worker/scheduler/workflow.go:479-495,578-589,857-870 @ v1.32.0).
+            request.start_time = request
+                .start_time
+                .saturating_sub(Duration::MILLISECOND - Duration::NANOSECOND);
+            self.info.backfills.push_back(request);
+        }
         if let Some((paused, note)) = &changes.pause {
             self.state.paused = *paused;
             self.state.notes.clone_from(note);
@@ -285,6 +360,11 @@ impl ScheduleEntry {
     // (service/worker/scheduler/workflow.go:305-335,836-844 @ v1.32.0).
     fn elapsed(&mut self, work: Work, now: OffsetDateTime) -> Vec<Occurrence> {
         let (last, wake) = match work {
+            Work::Tick(_) if self.allow_all_backfill() && !self.info.refresh_requested => {
+                // Before the deadline a maintenance tick can only check
+                // for a watched close. It owns no elapsed range.
+                return Vec::new();
+            }
             Work::Tick(last) => (last, Wake::Timer),
             Work::Signal => (self.info.create_time, Wake::Signal),
             Work::Refresh | Work::Admitted { .. } => {
@@ -487,6 +567,39 @@ pub(super) enum Work {
 }
 
 impl ScheduleStore {
+    /// Deliver a due wake only if its deadline still belongs to this
+    /// schedule. A signal or tick can consume it between removing the
+    /// timer and acquiring the entry guard. A busy executor takes the
+    /// wake with its pending signals so only one pass owns the interval.
+    pub(super) fn wake_backfill<R: RunRepository + 'static>(
+        self: &Arc<Self>,
+        runtime: &Arc<TokeiraRuntime<R>>,
+        key: ScheduleKey,
+        deadline: OffsetDateTime,
+    ) {
+        let Some(mut current) = self.schedules.get_mut(&key) else {
+            return;
+        };
+        if current.info.backfill_wakeup != Some(deadline) {
+            return;
+        }
+        let executor = Arc::clone(&current.info.search.executor);
+        if executor.busy() {
+            current.info.pending.get_or_insert_default();
+            return;
+        }
+        let done = executor.begin();
+        drop(current);
+        drop(self.launch(
+            runtime,
+            key,
+            executor,
+            done,
+            Work::Signal,
+            runtime.clock().now(),
+        ));
+    }
+
     /// Accept a signal without waiting for a search, a workflow start or
     /// the previous wake. A nonzero token names the last published state.
     /// Unlike the workflow's later check, this lets the caller refresh
@@ -588,6 +701,8 @@ impl ScheduleStore {
                     // together share this cutoff even if a search must wait
                     // (service/worker/scheduler/workflow.go:305-325,841-844 @ v1.32.0).
                     now = now.max(runtime.clock().now());
+                    self.backfill_timers.cancel(key, &current);
+                    current.info.backfill_wakeup = None;
                     current.info.applying = current.info.pending.take().map(Arc::from);
                 }
                 let entry = current.clone();
@@ -612,19 +727,27 @@ impl ScheduleStore {
             let backfill = matches!(work, Work::Signal | Work::Admitted { .. })
                 || woke
                 || !due.is_empty()
-                || matches!(work, Work::Tick(_)) && entry.allow_all_backfill()
                 || before > 0 && entry.info.running_workflows.is_empty();
             entry.admit(due);
-            let search = (backfill && !entry.info.backfills.is_empty())
-                || entry.info.applying.as_ref().is_some_and(|changes| {
-                    !changes.backfills.is_empty()
-                        || changes.update.as_ref().is_some_and(|(update, _)| {
-                            update
-                                .spec
-                                .jitter
-                                .is_some_and(|amount| amount.is_positive())
-                        })
-                });
+            let changes = entry.info.applying.as_deref();
+            // Starts already buffered or about to enter from triggers
+            // cannot leave until after backfills. At half capacity even
+            // an empty range must wait, so no search permit is needed
+            // (service/worker/scheduler/workflow.go:325-335,363-368,850-854 @ v1.32.0).
+            let room = entry.info.buffered_actions.len() + changes.map_or(0, |c| c.triggers.len())
+                < BUFFER_LIMIT / 2;
+            let search = changes
+                .and_then(|c| c.update.as_ref())
+                .is_some_and(|(update, _)| {
+                    update
+                        .spec
+                        .jitter
+                        .is_some_and(|amount| amount.is_positive())
+                })
+                || (room
+                    && backfill
+                    && (!entry.info.backfills.is_empty()
+                        || changes.is_some_and(|c| !c.backfills.is_empty())));
             if search {
                 #[cfg(any(test, feature = "test-support"))]
                 self.search_started.notify_one();
@@ -703,16 +826,22 @@ impl ScheduleStore {
             decision.execute(self, runtime, &entry, now).await;
             // Finish and admission share the map guard. A receipt either
             // finds this owner or starts the next one, never falls between.
-            let Some(current) = self.schedules.get(key) else {
+            let Some(mut current) = self.schedules.get_mut(key) else {
                 break;
             };
             if !current.same_schedule(&entry) {
                 break;
             }
             let finished = runtime.clock().now();
+            if backfill {
+                self.backfill_timers.arm(key, &mut current, finished);
+            }
             if current.info.pending.is_some() || current.info.refresh_requested {
                 work = Work::Signal;
-            } else if admitted && current.timer_may_be_due(now, finished) {
+            } else if admitted
+                && !current.allow_all_backfill()
+                && current.timer_may_be_due(now, finished)
+            {
                 // The next pass owns only the newly elapsed interval. A
                 // miss, an empty interval or an unchanged waiting buffer
                 // cannot create a chain of empty passes

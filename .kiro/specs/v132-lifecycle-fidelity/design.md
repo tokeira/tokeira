@@ -83,8 +83,10 @@ Codex slice.
     preparation supplies the scheduler archetype's mapper, so a query may
     name `ScheduleNextActionTime`, `ScheduleIdleCloseTime`,
     `ScheduleRunningWorkflowCount` and `ScheduleBufferedStartsCount`
-    (`workflow_handler.go:5087-5133, 5137-5246, 5290-5345`). The mapper reads
-    them from the generic columns `TemporalDatetime01`, `TemporalDatetime02`,
+    (`workflow_handler.go:5087-5133, 5137-5246, 5290-5345`). A registered
+    custom name resolves first (`common/persistence/visibility/store/query/resolve.go:52-58 @ v1.32.0`).
+    For unregistered names the mapper reads
+    the generic columns `TemporalDatetime01`, `TemporalDatetime02`,
     `TemporalInt01` and `TemporalInt02` (`chasm/lib/scheduler/scheduler.go:75-86`,
     `library.go:65-71`). None of the four is reserved, so the schedule query
     validator accepts each (`service/worker/scheduler/query.go:97-104`). The
@@ -102,7 +104,7 @@ Codex slice.
     (`common/persistence/visibility/store/sql/query_converter.go:86-160,
     252-263`), and the database judges them with three-valued logic.
     `ScheduleFilter` in `crates/tokeira-projection/src/filter.rs` judges them
-    the same way: each of the four reads as NULL, a comparison with NULL is
+    the same way. Each unregistered field reads as NULL, a comparison with NULL is
     unknown, `NOT` of unknown is unknown, and a schedule matches only when the
     whole query is true. For example, `NOT ScheduleRunningWorkflowCount = 0`
     matches no schedule, and `ScheduleNextActionTime IS NULL` matches every
@@ -853,10 +855,7 @@ custom values 5 and `hold`. A schedule missing either value does not
 match. Registration binds the predicate to the custom column even when
 it is NULL. Each unregistered name uses its built-in value, the schedule's
 ID (keyword) or pause flag (Boolean). `TemporalSchedulePaused` always
-reads the flag. The edge requests each distinct alias once through
-`VisibilityApi::search_attribute_types`. This costs at most two asynchronous
-reads per request, independent of the number of predicates or schedules.
-No schedule lock spans a read. Without a registry the filter keeps the
+reads the flag. Without a registry the filter keeps the
 literal's type and uses a stored custom value when present, falling back
 to the built-in value otherwise
 (`common/persistence/visibility/store/query/resolve.go:52-78`,
@@ -938,14 +937,22 @@ No schedule query reparses stored JSON or searches a calendar
 `common/searchattribute/sadefs/encode_value.go:65-66,110-122` and
 `common/persistence/visibility/store/sql/visibility_store.go:800-824 @ v1.32.0`).
 
-`NOT` negates any condition; it binds tighter than `AND` and looser than a
-comparison. `ScheduleNextActionTime` and `ScheduleIdleCloseTime`
-(RFC 3339 text or integer nanoseconds),
-`ScheduleRunningWorkflowCount` and `ScheduleBufferedStartsCount` (integers) have
-their literals checked as those types and then read as NULL for every schedule (see
-Architecture departures), so the `ScheduleFilterTarget` the runtime fills holds only
-the schedule ID, the pause flag and the search attributes, and no list or count
-searches a spec. A query is judged with SQL's three-valued logic: a comparison, `IN`,
+Registered custom fields take precedence over the CHASM mapper. For example,
+with a Boolean `ScheduleNextActionTime`, the query `ScheduleNextActionTime = true`
+reads the stored Boolean. A missing value stays NULL. Only when no registration
+resolves the name does the filter use the CHASM type and read NULL.
+`ScheduleNextActionTime` and `ScheduleIdleCloseTime` then accept RFC 3339 text
+or integer nanoseconds. `ScheduleRunningWorkflowCount` and
+`ScheduleBufferedStartsCount` accept integers. Together with the ID and pause
+aliases these cost at most six asynchronous registry reads per request, one
+per distinct name mentioned, independent of the number of schedules.
+No schedule lock spans a read and no predicate searches a calendar
+(`common/searchattribute/sadefs/constants.go:299-322`,
+`common/persistence/visibility/store/query/resolve.go:52-58` and
+`chasm/lib/scheduler/scheduler.go:75-86 @ v1.32.0`).
+
+`NOT` negates any condition. It binds tighter than `AND` and looser than a
+comparison. A query is judged with SQL's three-valued logic. A comparison, `IN`,
 `BETWEEN` or `STARTS_WITH` on a NULL value is unknown, `NOT` leaves unknown unknown,
 `AND` is false when either side is false and `OR` true when either side is true, and
 a schedule matches only when the whole query is true; `IS NULL` and `IS NOT NULL` are
@@ -953,7 +960,7 @@ never unknown. A literal a system attribute cannot hold, `STARTS_WITH` on a non-
 system attribute, an empty `IN` list or an unknown operator fails `INVALID_ARGUMENT`.
 The converter reports the field type and offending value or operator
 (`common/persistence/visibility/store/query/converter.go:401-436,650-701 @ v1.32.0`).
-For example,
+For example, without custom registrations,
 `ScheduleRunningWorkflowCount >= 1 OR ScheduleId = 'a'` lists only schedule `a`, and
 `ScheduleRunningWorkflowCount = 'two'` is refused. Before the store lists or counts, the edge's
 `check_schedule_query` validates the names in v1.32.0's order
@@ -1028,8 +1035,8 @@ its mapper for schedule queries under default routing
   removes every unpaused schedule whose last event (`schedule_last_event`: the newest recent
   action's actual time, the create time and the update time) is at least
   `SCHEDULE_RETENTION`, 7 days, old and that cannot fire again: it is out of remaining
-  actions, or its spec has no time still to come. An active executor or
-  unfinished AllowAll backfill postpones removal. The removal is the map removal delete
+  actions, or its spec has no time still to come. An active executor or a first
+  pending backfill that resolves to AllowAll postpones removal. The removal is the map removal delete
   makes, guarded by the conflict token, the create time and the last event the
   schedule was judged at (`remove_unchanged`), so a request that changes the
   schedule, an action taken or a schedule recreated under the same ID meanwhile keeps
@@ -1306,13 +1313,54 @@ The entry retains the ordered triggers and ranges, the final pause state
 and note, and one token advance for every pause and unpause. There is
 no intervening buffer decision that could observe an intermediate note.
 
-**Buffer and start order.** Waiting actions precede new automatic times,
-then triggers. Backfills use the resulting calendar. The two limits are
-1,000 starts and 1,000 ongoing ranges. Excess entries increment
-`buffer_dropped`. The executor starts processing a range only below
-half the start capacity, taking at most ten backfill times per wake.
-An unfinished AllowAll range keeps its next tick and prevents expiry
-(`service/worker/scheduler/workflow.go:212-213,481-495,798-804,847-877,1354-1367,1679-1691 @ v1.32.0`).
+**Backfills run in bounded passes.** A patch queues ranges and returns without
+searching them. For example, ten years of minute starts occupy one range.
+The in-memory entry keeps up to 1,000 ongoing ranges and 1,000 buffered
+starts independently. Waiting starts precede new automatic times, then
+triggers. Each excess range or start adds one to the same `buffer_dropped`
+count before overlap selection. Describe reports that count
+(`proto/upstream/temporal/api/schedule/v1/message.proto:287-307,325-331`,
+`service/frontend/workflow_handler.go:4863-4878` and
+`service/worker/scheduler/workflow.go:212-213,465-495,1354-1367 @ v1.32.0`).
+
+Each wake uses the calendar after any replacement. The executor starts a
+range only below 500 buffered starts. One range at 499 can supply all ten
+starts. Two ranges with six times each can supply six and four if the
+buffer still has fewer than 500 after the first six. The first search
+begins one nanosecond after the requested start minus one millisecond,
+because the search includes its lower bound. Subsequent passes begin one
+nanosecond after the last admitted action's jittered time. Spending the last
+place keeps that range first, even at its end. The next pass tests for
+exhaustion. Manual starts retain their gate exemptions and nominal IDs
+(`service/worker/scheduler/workflow.go:305-335,363-368,479-495,578-589,708-755,847-872 @ v1.32.0`).
+
+One pass visits at most 1,000 ranges and admits at most ten times in total.
+Each exhausted range can cost one final search for a next time, so the
+bound is 1,010 next-time searches, including empty ranges. Each search
+retains the exclusion limit of 1,209,600 candidates and the calendar year
+limit. The executor searches on the blocking pool under one permit.
+At half capacity it needs no permit for backfills. The tick and patch
+never wait for these searches or for workflow starts
+(`common/dynamicconfig/constants.go:3517-3530` and
+`service/worker/scheduler/spec.go:295-340 @ v1.32.0`).
+
+Only the first range can hold the schedule open. Its override takes
+precedence over the current schedule policy. If it resolves to AllowAll,
+the engine sets a deadline one second after the wake finishes, even on a
+paused or exhausted schedule. A Skip range ahead of AllowAll gives no
+hold. A signal or a watched close can wake the executor sooner. The
+ordered timer set holds one deadline per such schedule. Insertion and
+removal cost logarithmic time in the number of held schedules. A timer
+releases the set lock before taking the entry guard and rechecks the
+deadline there. A coincident tick and timer share the same executor.
+The driver serves deadlines between ticks, so a deadline can wait for
+the evaluation pass in progress. That pass never waits for a workflow
+start or a search permit. An early maintenance tick can check for a
+remote close but cannot spend the next pass. A wake that drains the
+queue releases the hold and the ordinary last-event check applies
+(`service/worker/scheduler/workflow.go:371-387,798-844,874-877,1344-1351,1679-1705 @ v1.32.0`).
+
+**Buffer and start order.**
 
 The executor resolves each unspecified policy at the buffer decision.
 It selects AllowAll starts in order, then at most one non-overlapping

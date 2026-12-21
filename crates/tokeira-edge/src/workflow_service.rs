@@ -4773,12 +4773,12 @@ impl WorkflowService {
     /// v1.32.0 validates a schedule query against the namespace's registered
     /// search attributes (`service/frontend/workflow_handler.go:5138-5190`,
     /// `service/worker/scheduler/query.go:70-110 @ v1.32.0`). A custom
-    /// `ScheduleId` or `SchedulePaused` takes precedence over the built-in
-    /// alias (common/persistence/visibility/store/query/resolve.go:52-78 @ v1.32.0).
+    /// attribute takes precedence over both the CHASM scheduler fields and
+    /// the ID and pause aliases (common/persistence/visibility/store/query/resolve.go:52-78 @ v1.32.0).
     /// The registry is read through the same
     /// [`VisibilityApi::search_attribute_types`] seam that admits search
     /// attributes on writes, one async read per distinct candidate, including
-    /// at most two for those aliases before the store scan. A deployment
+    /// at most six for those schedule fields before the store scan. A deployment
     /// without a registry still checks syntax and reserved names.
     pub async fn check_schedule_query(
         &self,

@@ -132,9 +132,9 @@ not the kernel), the design says so explicitly.
 - Schedules: Manual_Actions bypass pause, remaining-actions, and catchup; paused
   schedules keep reconciling; list entries are capped; `ScheduleId` supports the
   full operator set; the resolved Catchup_Window is described; pause-on-failure keys
-  on failure and timeout only; `state_size_bytes` is `0` and the four schedule
-  search attributes read as NULL in a query, as the default scheduler answers;
-  interval and phase durations, time zones and request sizes are validated.
+  on failure and timeout only. `state_size_bytes` is `0`. Registered attributes
+  take precedence over the four CHASM schedule fields, which otherwise read as
+  NULL. Interval and phase durations, time zones and request sizes are validated.
 - Reset surfaces `reset_run_id`, reapplies along the surviving chain, tolerates a
   deleted current run, and batch reset carries post-reset options.
 - Service error messages truncate at 4000 bytes.
@@ -708,8 +708,11 @@ like `1.32.0`.
    or an empty patch alone SHALL NOT refresh the running set. For example, Skip
    starts the next action if the prior workflow has finished
    (`service/worker/scheduler/workflow.go:836-844,879-921,1031-1037,1354-1399,1447-1458 @ v1.32.0`).
-4. WHEN a backfill range is given, THE first matching time SHALL be inclusive of the
-   range start (`workflow.go:481-484`).
+4. WHEN a backfill range is given, THE scheduler SHALL search strictly after
+   the requested start minus one millisecond, through the end inclusive.
+   For example, on a schedule that runs every minute, a start half a
+   millisecond after noon includes noon. A start one millisecond after noon
+   excludes it (`service/worker/scheduler/workflow.go:479-495,578-589,708-711 @ v1.32.0`).
 5. WHEN buffered Manual_Actions are released, THE same bypass rules SHALL apply. A
    buffered action that is not a Manual_Action and is released while the schedule is
    paused or out of actions SHALL be dropped, not started
@@ -912,8 +915,14 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    98-140, 155-160 @ v1.32.0`).
 2. WHEN a schedule query references `ScheduleNextActionTime`,
    `ScheduleIdleCloseTime`, `ScheduleRunningWorkflowCount`, or
-   `ScheduleBufferedStartsCount`, THE request SHALL accept the name and THE filter
-   SHALL read its value as NULL for every schedule, without searching any spec.
+   `ScheduleBufferedStartsCount`, THE filter SHALL use the registered custom
+   type and value if the namespace registers that name. For example, a
+   keyword `ScheduleRunningWorkflowCount = 'busy'` matches a schedule that
+   sets that value. An absent value is NULL
+   (`common/searchattribute/sadefs/constants.go:299-322` and
+   `common/persistence/visibility/store/query/resolve.go:52-58 @ v1.32.0`).
+   WHEN the name is unregistered, THE filter SHALL validate the built-in
+   type and read NULL without searching any spec.
    `1.32.0` routes list and count through the CHASM scheduler's query path by
    default, which maps the four names to generic columns, and its default,
    workflow-backed scheduler never writes those columns
@@ -934,7 +943,7 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    7 and a missing value
    (`common/persistence/visibility/store/query/converter.go:326-347,438-464`
    and `common/persistence/visibility/store/sql/query_converter.go:228-249 @ v1.32.0`).
-   Likewise, `ScheduleRunningWorkflowCount = 0`, `NOT ScheduleRunningWorkflowCount = 0` and
+   With no custom registrations, `ScheduleRunningWorkflowCount = 0`, `NOT ScheduleRunningWorkflowCount = 0` and
    `ScheduleNextActionTime > '2026-01-01T00:00:00Z'` match no schedule,
    `ScheduleNextActionTime IS NULL` matches every schedule, and
    `ScheduleBufferedStartsCount > 0 OR TemporalSchedulePaused = true` matches the
@@ -968,7 +977,7 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    `ListSchedules` and `CountSchedules` SHALL fail `INVALID_ARGUMENT`
    `invalid query: invalid search attribute: <name>`, before any name is checked for
    reservation. A name resolves when it is a system or predefined search attribute, a
-   custom search attribute the namespace registers, `ScheduleId` or
+   custom search attribute the namespace registers, a CHASM scheduler field, `ScheduleId` or
    `TemporalScheduleId`, or one of these once the `Temporal` prefix is added or removed
    (`common/persistence/visibility/store/query/resolve.go:13-85`,
    `common/persistence/visibility/store/query/errors.go:22, 34-36 @ v1.32.0`). For
@@ -1104,7 +1113,8 @@ state size described as `1.32.0` describes them.
    `TZ=UTC @hourly` and `@daily` conflict
    (`service/worker/scheduler/spec.go:167-197 @ v1.32.0`).
 8. WHEN a schedule has been idle for 7 days since its last event, THE schedule SHALL be
-   removed unless an AllowAll backfill is still pending. Describe answers
+   removed unless the first pending backfill resolves to AllowAll
+   (`service/worker/scheduler/workflow.go:874-877,1679-1691 @ v1.32.0`). Describe answers
    `NOT_FOUND` `schedule not found`, list and count leave it
    out, and its ID is free for a new schedule. A schedule is idle unless it is paused,
    or it may still take a scheduled action (it is not out of remaining actions) and its
@@ -1766,12 +1776,31 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    actual times respectively
    (`service/worker/scheduler/activities.go:67-86` and
    `service/worker/scheduler/workflow.go:1535-1565 @ v1.32.0`).
-   WHEN a wake admits a time, THE scheduler SHALL keep at most 1,000
-   buffered starts and count each overflow in `buffer_dropped`. THE
-   scheduler SHALL keep up to 1,000 ongoing backfills, begin a range
-   only below half the start capacity and admit at most ten backfill
-   starts per wake. Backfills use the calendar after replacement
-   (`service/worker/scheduler/workflow.go:212-213,481-495,847-870,1354-1367 @ v1.32.0`).
+   WHEN a patch requests backfills, THE frontend SHALL acknowledge receipt
+   without waiting for a search or a start. For example, a ten-year range
+   on a minutely schedule returns while every search permit is busy
+   (`service/frontend/workflow_handler.go:4863-4878 @ v1.32.0`).
+   WHEN a wake applies patches, THE scheduler SHALL keep the first 1,000
+   pending backfill ranges in receipt order. WHEN it admits starts, THE
+   scheduler SHALL keep at most 1,000 buffered starts across all policies.
+   IF either limit is exceeded, THEN Describe SHALL include each excess
+   range or start in `buffer_dropped`. For example, the 1,001st range and
+   the 1,001st start together add two
+   (`service/worker/scheduler/workflow.go:212-213,479-495,1354-1367 @ v1.32.0`).
+   WHEN a schedule wakes, THE executor SHALL admit up to ten manual
+   backfill starts across all ranges using the calendar after any replacement.
+   WHILE fewer than 500 starts are buffered and budget remains, THE executor
+   SHALL search the first range, resuming strictly after its last admitted
+   time. For example, one range can take the buffer from 499 to 509. A
+   range that spends the tenth start stays first until a later wake
+   checks for more matches, even if that start fell exactly at the end
+   (`service/worker/scheduler/workflow.go:305-335,363-368,739-748,847-872 @ v1.32.0`).
+   WHILE the first pending backfill resolves to AllowAll, THE scheduler
+   SHALL prevent expiry and set its next timer for one second after
+   finishing the wake. Signals and watched completions can wake it sooner.
+   For example, an explicit Skip followed by AllowAll gives no hold, even
+   if the schedule defaults to AllowAll
+   (`service/worker/scheduler/workflow.go:371-387,798-809,836-844,874-877,1344-1351,1679-1691 @ v1.32.0`).
    WHEN deciding overlap, THE scheduler SHALL resolve unspecified
    policies from the current definition and select the entire buffer
    before any start. THE executor SHALL start the AllowAll selections

@@ -74,8 +74,9 @@ pub async fn compile_filter<S: VisibilityStore + ?Sized>(
 /// query: its ID, its pause flag and its search attributes.
 ///
 /// `ScheduleNextActionTime`, `ScheduleIdleCloseTime`,
-/// `ScheduleRunningWorkflowCount` and `ScheduleBufferedStartsCount` have no
-/// value here, because v1.32.0's default scheduler publishes none of them.
+/// `ScheduleRunningWorkflowCount` and `ScheduleBufferedStartsCount` read a
+/// registered custom attribute first. Only unregistered names refer to the
+/// CHASM columns, which v1.32.0's default scheduler leaves empty.
 /// Its frontend routes list and count through the CHASM scheduler's query
 /// path by default (`chasmSchedulerEnabled`,
 /// `service/frontend/workflow_handler.go:3895-3902`;
@@ -295,10 +296,7 @@ fn sql_or(left: Option<bool>, right: Option<bool>) -> Option<bool> {
 enum ScheduleField {
     ScheduleId { infer_custom: bool },
     Paused { infer_custom: bool },
-    NextActionTime,
-    IdleCloseTime,
-    RunningWorkflowCount,
-    BufferedStartsCount,
+    Unpublished,
     SearchAttribute(String),
 }
 
@@ -307,33 +305,36 @@ enum ScheduleField {
 type ScheduleLookup<'a> = Option<&'a dyn Fn(&str) -> Option<SearchAttrType>>;
 
 impl ScheduleField {
-    fn builtin(name: &str) -> Option<(Self, SearchAttrType)> {
+    fn chasm_type(name: &str) -> Option<SearchAttrType> {
         Some(match name {
-            "TemporalSchedulePaused" => (
-                Self::Paused {
-                    infer_custom: false,
-                },
-                SearchAttrType::Bool,
-            ),
-            "ScheduleNextActionTime" => (Self::NextActionTime, SearchAttrType::Datetime),
-            "ScheduleIdleCloseTime" => (Self::IdleCloseTime, SearchAttrType::Datetime),
-            "ScheduleRunningWorkflowCount" => (Self::RunningWorkflowCount, SearchAttrType::Int),
-            "ScheduleBufferedStartsCount" => (Self::BufferedStartsCount, SearchAttrType::Int),
+            "ScheduleNextActionTime" | "ScheduleIdleCloseTime" => SearchAttrType::Datetime,
+            "ScheduleRunningWorkflowCount" | "ScheduleBufferedStartsCount" => SearchAttrType::Int,
             _ => return None,
         })
     }
 
     // Bind the value source and the type together. A registered name refers
-    // to the custom column even on schedules where that column is NULL
-    // (common/persistence/visibility/store/query/resolve.go:52-78 and
+    // to the custom column even on schedules where that column is NULL.
+    // This lookup precedes both the CHASM mapper and the ID rewrite
+    // (common/searchattribute/sadefs/constants.go:299-322,
+    // common/persistence/visibility/store/query/resolve.go:52-78 and
     // service/worker/scheduler/schedule_id_query_rewriter.go:98-108,155-160 @ v1.32.0).
     fn resolve(name: &str, lookup: ScheduleLookup<'_>) -> Result<(Self, Option<SearchAttrType>)> {
-        if let Some((field, kind)) = Self::builtin(name) {
-            return Ok((field, Some(kind)));
+        if name == "TemporalSchedulePaused" {
+            return Ok((
+                Self::Paused {
+                    infer_custom: false,
+                },
+                Some(SearchAttrType::Bool),
+            ));
         }
-        if matches!(name, "ScheduleId" | "SchedulePaused") {
+        let chasm = Self::chasm_type(name);
+        if chasm.is_some() || matches!(name, "ScheduleId" | "SchedulePaused") {
             if let Some(kind) = lookup.and_then(|custom| custom(name)) {
                 return Ok((Self::SearchAttribute(name.to_owned()), Some(kind)));
+            }
+            if chasm.is_some() {
+                return Ok((Self::Unpublished, chasm));
             }
             // Only an embedder without a registry needs to infer the source
             // per schedule. In that case preserve the literal's own type.
@@ -374,11 +375,7 @@ impl ScheduleField {
                     target.paused,
                 )))
             }
-            // NULL for every schedule: see `ScheduleFilterTarget`.
-            Self::NextActionTime
-            | Self::IdleCloseTime
-            | Self::RunningWorkflowCount
-            | Self::BufferedStartsCount => None,
+            Self::Unpublished => None,
             Self::SearchAttribute(name) => custom(name),
         }
     }
@@ -472,7 +469,7 @@ impl ScheduleQuery {
     fn attribute_names(&self) -> Vec<&str> {
         let mut names = Vec::new();
         query::collect_query_columns(&self.0, &mut names);
-        names.retain(|name| ScheduleField::builtin(name).is_none());
+        names.retain(|name| *name != "TemporalSchedulePaused");
         names
     }
 
@@ -585,8 +582,12 @@ impl ScheduleQuery {
     }
 }
 
-// Syntax positions count from the start of the statement on the default
-// scheduler route. The division is the decimal ID of scheduler.scheduler
+// Syntax positions include the CHASM base query even for V1 schedules.
+// chasmSchedulerEnabled ORs creation (off) with history.enableCHASMSchedulerRouting
+// (on). List and count both pass that result to prepareSchedulerQuery
+// (common/dynamicconfig/constants.go:3159-3164,3174-3179 and
+// service/frontend/workflow_handler.go:3895-3902,5117-5132,5315-5330 @ v1.32.0).
+// The division is the decimal ID of scheduler.scheduler
 // (common/persistence/visibility/store/query/converter.go:238-249,
 // service/worker/scheduler/fx.go:25-28,42-48, chasm/scheduler.go:6-14,
 // chasm/registrable_component.go:205-207 and
@@ -640,6 +641,11 @@ fn rewritten_condition_len(expr: &Expr) -> usize {
             if field.name != "ScheduleId" {
                 return field.sql.len() + comparison;
             }
+            // For a synthetic ID the converter accepts only keyword
+            // literals here. A parenthesised scalar is a ParenExpr and
+            // fails before the rewrite (sqlparser v0.1.0 sql.y:2818-2826,
+            // common/persistence/visibility/store/query/converter.go:409-412,518-599
+            // and service/worker/scheduler/schedule_id_query_rewriter.go:163-181 @ v1.32.0).
             let ids = match right.as_ref() {
                 Value::Tuple(items) => items.len(),
                 _ => 1,
@@ -770,9 +776,9 @@ fn schedule_attribute_type(
         Some("ScheduleId") => Some(SearchAttrType::Keyword),
         None if name == "ScheduleId" => custom(name).or(Some(SearchAttrType::Keyword)),
         Some(rest) => standard_attribute_type(rest).or_else(|| custom(rest)),
-        None => {
-            custom(name).or_else(|| standard_attribute_type(&format!("{RESERVED_PREFIX}{name}")))
-        }
+        None => custom(name)
+            .or_else(|| ScheduleField::chasm_type(name))
+            .or_else(|| standard_attribute_type(&format!("{RESERVED_PREFIX}{name}"))),
     }
 }
 
@@ -1057,6 +1063,38 @@ mod tests {
     }
 
     #[test]
+    fn registered_schedule_fields_take_precedence_over_chasm() {
+        for name in [
+            "ScheduleNextActionTime",
+            "ScheduleIdleCloseTime",
+            "ScheduleRunningWorkflowCount",
+            "ScheduleBufferedStartsCount",
+        ] {
+            let mut attributes = SearchAttributes::default();
+            attributes
+                .0
+                .insert(name.into(), SearchAttrValue::Keyword("hold".into()));
+            let target = ScheduleFilterTarget {
+                schedule_id: "nightly",
+                paused: false,
+                search_attributes: &attributes,
+            };
+            let query = ScheduleQuery::parse(&format!("{name} = 'hold'")).unwrap();
+            assert_eq!(query.custom_candidates().collect::<Vec<_>>(), [name]);
+            let lookup = |alias: &str| (alias == name).then_some(SearchAttrType::Keyword);
+            assert!(query.check(lookup).unwrap().matches(&target));
+            assert!(query.check(|_| None).is_err());
+            let null = ScheduleQuery::parse(&format!("{name} IS NULL")).unwrap();
+            assert!(null.check(|_| None).unwrap().matches(&target));
+            assert!(!null.check(lookup).unwrap().matches(&target));
+            assert!(null.check(lookup).unwrap().matches(&ScheduleFilterTarget {
+                search_attributes: &SearchAttributes::default(),
+                ..target
+            }));
+        }
+    }
+
+    #[test]
     fn schedule_aliases_without_a_registry_use_stored_values_when_present() {
         let mut attributes = SearchAttributes::default();
         attributes
@@ -1253,7 +1291,7 @@ mod tests {
         }
     }
 
-    // The four scheduler attributes are NULL for every schedule, and the
+    // The four unregistered scheduler attributes are NULL, and the
     // query is read with SQL's three values, as v1.32.0's SQL visibility
     // reads the NULL generic columns of a workflow-backed schedule.
     #[test]

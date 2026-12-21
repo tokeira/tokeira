@@ -314,6 +314,230 @@ async fn a_backfill_uses_the_replacement_in_bounded_passes() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn backfills_check_half_capacity_between_ranges_and_skip_blocked_searches() {
+    let f = Fixture::new(1, OverlapPolicy::BufferAll);
+    f.tick(1).await;
+    f.read().info.search.executor.settle().await;
+    let end = f.clock.now() - Duration::MINUTE;
+    let range = BackfillRequest {
+        start_time: end - Duration::seconds(19),
+        end_time: end,
+        overlap_policy: None,
+    };
+    let waiting = BufferedAction {
+        nominal_time: end,
+        schedule_time: end,
+        overlap_policy_override: None,
+        manual: true,
+    };
+    let first = BackfillRequest {
+        start_time: end - Duration::seconds(11),
+        end_time: end - Duration::seconds(6),
+        overlap_policy: None,
+    };
+    let second = BackfillRequest {
+        start_time: end - Duration::seconds(5),
+        end_time: end,
+        overlap_policy: None,
+    };
+    f.store
+        .record(f.key.0, &f.key.1, |entry| {
+            entry.info.buffered_actions.resize(495, waiting.clone());
+        })
+        .unwrap();
+    f.signal(SchedulePatch {
+        backfill_request: vec![first, second.clone()],
+        ..Default::default()
+    })
+    .finish()
+    .await;
+    let stopped = f.read().info;
+    assert_eq!(stopped.buffer_size, 501);
+    assert_eq!(stopped.backfills.len(), 1);
+    assert_eq!(
+        stopped.backfills.front(),
+        Some(&BackfillRequest {
+            start_time: second.start_time - Duration::MILLISECOND + Duration::NANOSECOND,
+            ..second
+        })
+    );
+    f.store
+        .record(f.key.0, &f.key.1, |entry| {
+            entry.info.buffered_actions.truncate(495);
+        })
+        .unwrap();
+    f.signal(SchedulePatch::default()).finish().await;
+    let resumed = f.read().info;
+    assert_eq!(resumed.buffer_size, 501);
+    assert!(resumed.backfills.is_empty());
+    for i in 0..6 {
+        assert_eq!(
+            resumed.buffered_actions[495 + i].schedule_time,
+            second.start_time + Duration::seconds(i as i64)
+        );
+    }
+
+    f.store
+        .record(f.key.0, &f.key.1, |entry| {
+            entry.info.buffered_actions.clear();
+            entry.info.buffered_actions.resize(499, waiting.clone());
+        })
+        .unwrap();
+    f.signal(SchedulePatch {
+        backfill_request: vec![range.clone()],
+        ..Default::default()
+    })
+    .finish()
+    .await;
+    let info = f.read().info;
+    assert_eq!(info.buffer_size, 509);
+    assert_eq!(
+        info.buffered_actions[508].schedule_time,
+        end - Duration::seconds(10)
+    );
+    let mut permits = Vec::new();
+    while let Ok(permit) = f.store.search_permits.clone().try_acquire_owned() {
+        permits.push(permit);
+    }
+    f.store
+        .record(f.key.0, &f.key.1, |entry| {
+            entry.info.buffered_actions.truncate(500);
+        })
+        .unwrap();
+    let pending = f.signal(SchedulePatch {
+        backfill_request: vec![range; 1_000],
+        ..Default::default()
+    });
+    tokio::time::timeout(StdDuration::from_secs(1), pending.finish())
+        .await
+        .expect("a half-full buffer needs no search permit");
+    let full = f.read().info;
+    assert_eq!(full.backfills.len(), 1_000);
+    assert_eq!(full.backfills.front(), info.backfills.front());
+    assert_eq!(full.buffer_dropped, 1);
+    assert_eq!(full.buffer_size, 500);
+
+    f.store
+        .record(f.key.0, &f.key.1, |entry| {
+            entry.info.buffered_actions.resize(1_000, waiting);
+        })
+        .unwrap();
+    for (index, policy) in [
+        OverlapPolicy::AllowAll,
+        OverlapPolicy::BufferOne,
+        OverlapPolicy::BufferAll,
+        OverlapPolicy::Skip,
+        OverlapPolicy::CancelOther,
+        OverlapPolicy::TerminateOther,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.signal(SchedulePatch {
+            trigger_immediately: Some(TriggerImmediately {
+                overlap_policy: Some(policy),
+                scheduled_time: None,
+            }),
+            ..Default::default()
+        })
+        .finish()
+        .await;
+        let entry = f.read();
+        assert_eq!(entry.info.buffer_size, 1_000);
+        assert_eq!(entry.info.buffer_dropped, 2 + index as i64, "{policy:?}");
+        assert_eq!(entry.info.overlap_skipped, 0);
+    }
+    drop(permits);
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_first_backfill_holds_retention_until_its_one_second_wake() {
+    let mut f = Fixture::new(1, OverlapPolicy::AllowAll);
+    f.store
+        .record(f.key.0, &f.key.1, |entry| {
+            entry.state.remaining_actions = 0;
+        })
+        .unwrap();
+    let end = f.clock.now() - Duration::MINUTE;
+    let range = BackfillRequest {
+        start_time: end - Duration::seconds(9),
+        end_time: end,
+        overlap_policy: None,
+    };
+    f.signal(SchedulePatch {
+        backfill_request: vec![range.clone()],
+        ..Default::default()
+    })
+    .finish()
+    .await;
+    let finished = f.clock.now();
+    let expired = finished + SCHEDULE_RETENTION;
+    assert_eq!(f.read().info.action_count, 10);
+    assert!(f.store.remove_expired(expired).is_empty());
+    tokio::time::advance(StdDuration::from_millis(999)).await;
+    tick_and_settle(&f.store, &f.runtime, finished, f.clock.now()).await;
+    assert_eq!(f.read().info.backfills.len(), 1);
+    tokio::time::advance(StdDuration::from_millis(1)).await;
+    tick_and_settle(&f.store, &f.runtime, finished, f.clock.now()).await;
+    let entry = f.read();
+    assert!(entry.info.backfills.is_empty());
+    assert_eq!(entry.info.last_processed, f.clock.now());
+    assert_eq!(entry.info.action_count, 10);
+    assert!(retention_expired(&entry, expired));
+    f.store
+        .record(f.key.0, &f.key.1, |entry| {
+            entry.info.backfills.push_back(BackfillRequest {
+                overlap_policy: Some(OverlapPolicy::Skip),
+                ..range.clone()
+            });
+            entry.info.backfills.push_back(range);
+        })
+        .unwrap();
+    assert_eq!(f.store.remove_expired(expired), [f.key.clone()]);
+    shutdown(Arc::get_mut(&mut f.runtime).unwrap()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn allow_all_backfills_wake_between_driver_ticks() {
+    let f = Fixture::new(60, OverlapPolicy::Skip);
+    let cancel = CancellationToken::new();
+    let engine = run_schedule_engine(
+        f.store.clone(),
+        f.runtime.clone(),
+        ScheduleEngineConfig {
+            tick_interval: StdDuration::from_secs(60),
+        },
+        cancel.clone(),
+    );
+    tokio::time::advance(StdDuration::from_secs(1)).await;
+    let end = f.clock.now() - Duration::MINUTE;
+    f.signal(SchedulePatch {
+        backfill_request: vec![BackfillRequest {
+            start_time: end - Duration::minutes(11),
+            end_time: end,
+            overlap_policy: Some(OverlapPolicy::AllowAll),
+        }],
+        ..Default::default()
+    })
+    .finish()
+    .await;
+    let finished = f.clock.now();
+    let (started, release) = f.store.hold_next_start();
+    tokio::time::timeout(StdDuration::from_secs(2), started.notified())
+        .await
+        .expect("the backfill gets its own timer");
+    assert_eq!(f.clock.now() - finished, Duration::SECOND);
+    release.notify_one();
+    f.read().info.search.executor.settle().await;
+    assert_eq!(f.read().info.action_count, 11);
+    assert!(f.read().info.backfills.is_empty());
+    cancel.cancel();
+    engine.await.unwrap();
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn engine_shutdown_abandons_the_held_start_and_wakes_observers() {
     let f = Fixture::new(1, OverlapPolicy::AllowAll);
     let executor = f.read().info.search.executor;

@@ -1078,12 +1078,30 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       checks negated ranges, inequality and quoted literals. List and count
       evaluate the compiled filter returned by validation.
     - DONE. `schedule_aliases_follow_the_registered_type_and_value` and
-      `schedule_list_and_count_resolve_custom_id_and_paused` cover registered
+      `schedule_list_and_count_resolve_custom_scheduler_fields` cover registered
       aliases, missing values and built-in fields. Filter tests also cover
       queries without a registry and ordering on a keyword list.
     - DONE. `schedule_query_errors_preserve_parser_positions_and_clause_validation`
       checks both RPCs. Filter tests cover grouping, ordering and the ID rewrite.
     - _Requirements: 14.1–14.7_
+
+- [x] 24. Bound backfill work and resolve registered schedule fields
+  - [x] 24.1 Keep the range cursor and both queue limits across wakes
+    - DONE. `a_ten_year_backfill_answers_before_search_and_reports_excess_ranges`
+      checks immediate receipt, the first minute and the drop count in Describe.
+      `backfills_check_half_capacity_between_ranges_and_skip_blocked_searches`
+      checks the half-full cutoff, both limits and every overlap policy.
+    - _Requirements: 12.1, 12.2, 12.4, 27.7_
+  - [x] 24.2 Wake for the first AllowAll backfill and hold retention
+    - DONE. `only_the_first_backfill_holds_retention_until_its_one_second_wake`
+      covers the exact end of a range, an early tick and release of the hold.
+      `allow_all_backfills_wake_between_driver_ticks` checks the independent timer.
+    - _Requirements: 15.8, 27.7_
+  - [x] 24.3 Look up custom fields before the CHASM mapper
+    - DONE. `registered_schedule_fields_take_precedence_over_chasm` and
+      `schedule_list_and_count_resolve_custom_scheduler_fields` cover the four
+      names, their types, missing values and unregistered defaults.
+    - _Requirements: 14.2, 14.3, 14.5_
 
 ## Task Dependency Graph
 
@@ -1134,7 +1152,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "20.1": ["17.13", "18.1"], "20.2": ["20.1"],
   "21.1": ["20.2"], "21.2": ["21.1"], "21.3": ["21.2"],
   "22.1": ["21.3"], "22.2": ["22.1"], "22.3": ["22.2"], "22.4": ["13.1"],
-  "23.1": ["22.3"], "23.2": ["23.1"], "23.3": ["23.2"], "23.4": ["22.4"]
+  "23.1": ["22.3"], "23.2": ["23.1"], "23.3": ["23.2"], "23.4": ["22.4"],
+  "24.1": ["21.2"], "24.2": ["24.1", "23.2"], "24.3": ["23.4"]
 }
 ```
 

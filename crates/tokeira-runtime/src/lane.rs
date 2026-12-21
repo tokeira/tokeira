@@ -2631,14 +2631,18 @@ fn apply_successor<K: Kernel>(
     kernel: &K,
     replacement: Option<&Command>,
     successor_start: Option<&StartRequest>,
+    expiration: Option<time::OffsetDateTime>,
 ) -> Result<Box<tokeira_kernel::Transition>> {
-    let command = replacement.cloned().unwrap_or_else(|| {
-        Command::Start(successor_start.expect("successor start prepared").clone())
-    });
-    kernel
-        .apply(LoadedRun::Absent, command)
-        .map(Box::new)
-        .map_err(|reject| anyhow::Error::new(KernelRejected(reject)))
+    // Replacing a running execution starts a separate chain.
+    match replacement {
+        Some(command) => kernel.apply(LoadedRun::Absent, command.clone()),
+        None => kernel.start_successor(
+            successor_start.expect("successor start prepared").clone(),
+            expiration,
+        ),
+    }
+    .map(Box::new)
+    .map_err(|reject| anyhow::Error::new(KernelRejected(reject)))
 }
 
 fn successor_effects(successor: &tokeira_kernel::Transition) -> Box<SuccessorEffects> {
@@ -3042,7 +3046,11 @@ where
             // startworkflow/api.go:464-530 and signalwithstartworkflow/
             // signal_with_start_workflow.go:193-214 @ v1.31.0). Apply before
             // committing either run, so rejection cannot strand a close.
-            let mut successor = apply_successor(kernel, replacement, successor_start.as_deref())?;
+            let expiration = transition
+                .next_state
+                .execution_expiration(successor_plan.and_then(SuccessorPlan::recorded_expiration));
+            let mut successor =
+                apply_successor(kernel, replacement, successor_start.as_deref(), expiration)?;
             // A signal-with-start replacement authors its signal in the new run.
             crate::signal_backlinks::record_new_run(&mut successor);
             successor.growth_limits = transition.growth_limits;
@@ -3460,7 +3468,8 @@ async fn hand_over_start_poller<P>(
 fn history_event_type_name(event: &HistoryEvent) -> &'static str {
     match &event.kind {
         HistoryEventKind::WorkflowExecutionStarted { .. }
-        | HistoryEventKind::WorkflowExecutionStartedV2 { .. } => "WorkflowExecutionStarted",
+        | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        | HistoryEventKind::WorkflowExecutionStartedV3 { .. } => "WorkflowExecutionStarted",
         HistoryEventKind::WorkflowExecutionSignaled { .. } => "WorkflowExecutionSignaled",
         HistoryEventKind::WorkflowExecutionCancelRequested { .. } => {
             "WorkflowExecutionCancelRequested"
@@ -3713,6 +3722,7 @@ pub(crate) fn track_committed_run(
             event.kind,
             HistoryEventKind::WorkflowExecutionStarted { .. }
                 | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+                | HistoryEventKind::WorkflowExecutionStartedV3 { .. }
         )
     }) && (new_state.workflow_execution_timeout.is_some()
         || new_state.workflow_run_timeout.is_some())
@@ -4818,7 +4828,6 @@ mod tests {
     struct ContinueAsNewKernel {
         status: ExecutionStatus,
         include_continue_event: bool,
-        workflow_execution_timeout: Option<Duration>,
         workflow_run_timeout: Option<Duration>,
         retry_policy: Option<tokeira_types::RetryPolicy>,
         first_run_started_at: Option<OffsetDateTime>,
@@ -4831,7 +4840,6 @@ mod tests {
             Self {
                 status: ExecutionStatus::ContinuedAsNew,
                 include_continue_event: true,
-                workflow_execution_timeout: Some(Duration::minutes(30)),
                 workflow_run_timeout: Some(Duration::minutes(5)),
                 retry_policy: None,
                 first_run_started_at: None,
@@ -4873,7 +4881,7 @@ mod tests {
                         input: Payloads(vec![]),
                         memo: Memo::default(),
                         search_attributes: SearchAttributes::default(),
-                        workflow_execution_timeout: self.workflow_execution_timeout,
+                        workflow_execution_timeout: current.workflow_execution_timeout,
                         workflow_run_timeout: self.workflow_run_timeout,
                         workflow_task_timeout: Duration::seconds(15),
                         retry_policy: self.retry_policy.clone(),
@@ -6439,6 +6447,7 @@ mod tests {
         state.run_id = RunId::new();
         state.first_execution_run_id = Some(first_run_id);
         state.first_run_started_at = Some(chain_start);
+        state.workflow_execution_timeout = Some(Duration::minutes(30));
         state.retry_policy = Some(tokeira_types::RetryPolicy {
             initial_interval: Duration::seconds(1),
             backoff_coefficient: 2.0,
@@ -6506,6 +6515,7 @@ mod tests {
         let (mut first, first_reply) = lane_message(run_key, "continue");
         first.successor_plan = Some(SuccessorPlan::ContinueAsNew {
             links: Vec::new(),
+            recorded_expiration: None,
             zero_execution_timeout: false,
         });
         let (_tx, mut rx) = mpsc::channel(8);
@@ -6594,7 +6604,11 @@ mod tests {
                 kernel.include_continue_event = is_continued_as_new;
                 let publisher = MockPublisher::new();
                 let (mut first, first_reply) = lane_message(run_key, "continue");
-        first.successor_plan = Some(SuccessorPlan::ContinueAsNew { links: Vec::new(), zero_execution_timeout: false });
+                first.successor_plan = Some(SuccessorPlan::ContinueAsNew {
+                    links: Vec::new(),
+                    recorded_expiration: None,
+                    zero_execution_timeout: false,
+                });
                 let (_tx, mut rx) = mpsc::channel(8);
                 let activity_tracking =
                     crate::activity_timeout::ActivityTrackingState::default();
@@ -6640,6 +6654,7 @@ mod tests {
         let (mut first, first_reply) = lane_message(run_key, "continue");
         first.successor_plan = Some(SuccessorPlan::ContinueAsNew {
             links: Vec::new(),
+            recorded_expiration: None,
             zero_execution_timeout: false,
         });
         let (_tx, mut rx) = mpsc::channel(8);
@@ -6690,6 +6705,7 @@ mod tests {
         let (mut first, first_reply) = lane_message(run_key, "continue");
         first.successor_plan = Some(SuccessorPlan::ContinueAsNew {
             links: Vec::new(),
+            recorded_expiration: None,
             zero_execution_timeout: false,
         });
         let (_tx, mut rx) = mpsc::channel(8);

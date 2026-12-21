@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
-use tokeira_kernel::{BasicKernel, Command, Kernel, LoadedRun, OperationKind};
+use tokeira_kernel::{BasicKernel, Kernel, LoadedRun, OperationKind};
 use tokeira_storage::{
     IntentKind, IntentPayload, PublicationResult, RunPreparation, RunRepository,
 };
@@ -78,8 +78,34 @@ impl<R: RunRepository + 'static> Executor for Recovery<R> {
         // Rebuilding is deterministic: neither a new clock nor a new request/run
         // identity is drawn after close. A manifest upload interrupted at any page
         // can therefore resume with the same digest under a replacement owner.
+        // The reservation pins the closed source until publication. Its
+        // state and immutable start supply the same deadline as the lane
+        // without changing the positional intent or reading an ancestor.
+        let expiration = if start
+            .workflow_execution_timeout
+            .is_some_and(|d| d.is_positive())
+        {
+            let key = descriptor.key.source_run;
+            let LoadedRun::Existing(source) = self.repo.load_run(key).await? else {
+                anyhow::bail!("reserved successor is missing its source run {}", key.0);
+            };
+            let recorded = if source.first_run_started_at.is_some() && !source.has_reset_deadlines()
+            {
+                self.repo
+                    .read_history_event(key, 1)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("missing start for reserved source {}", key.0))?
+                    .kind
+                    .recorded_execution_expiration()
+            } else {
+                None
+            };
+            source.execution_expiration(recorded)
+        } else {
+            None
+        };
         let mut transition = BasicKernel
-            .apply(LoadedRun::Absent, Command::Start(*start))
+            .start_successor(*start, expiration)
             .map_err(crate::KernelRejected)?;
         transition.growth_limits = Some(crate::run_growth::run_growth_limits());
         let dispatch = transition.dispatch_ops.clone();

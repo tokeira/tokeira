@@ -1136,7 +1136,7 @@ fn start_from_absent() {
     assert_eq!(transition.history_events.len(), 2);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        HistoryEventKind::WorkflowExecutionStartedV3 { .. }
     ));
     assert!(matches!(
         transition.history_events[1].kind,
@@ -1228,7 +1228,7 @@ fn pinned_start_records_worker_deployment_name_for_live_state_and_replay() {
     );
     assert!(matches!(
         &transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 {
+        HistoryEventKind::WorkflowExecutionStartedV3 {
             worker_deployment_name: Some(name),
             ..
         } if name == "payments"
@@ -1308,7 +1308,7 @@ fn accepted_eager_start_authors_atomic_started_history() {
         &transition.history_events[0],
         HistoryEvent {
             event_id: 1,
-            kind: HistoryEventKind::WorkflowExecutionStartedV2 {
+            kind: HistoryEventKind::WorkflowExecutionStartedV3 {
                 eager_execution_accepted: true,
                 ..
             },
@@ -1345,7 +1345,7 @@ fn eager_candidate_without_inline_worker_is_clamped_false() {
     assert_eq!(transition.history_events.len(), 2);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 {
+        HistoryEventKind::WorkflowExecutionStartedV3 {
             eager_execution_accepted: false,
             ..
         }
@@ -1367,7 +1367,7 @@ fn eager_candidate_with_positive_backoff_is_clamped_false() {
     assert_eq!(transition.history_events.len(), 1);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 {
+        HistoryEventKind::WorkflowExecutionStartedV3 {
             eager_execution_accepted: false,
             ..
         }
@@ -1386,7 +1386,7 @@ fn delayed_start_commits_without_initial_wft_and_records_internal_timer() {
     assert_eq!(transition.history_events.len(), 1);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        HistoryEventKind::WorkflowExecutionStartedV3 { .. }
     ));
     assert!(transition.next_state.pending_workflow_task.is_none());
     assert!(transition.dispatch_ops.is_empty());
@@ -1522,7 +1522,7 @@ fn start_and_update_from_absent_is_one_transition() {
     assert_eq!(transition.history_events.len(), 2);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        HistoryEventKind::WorkflowExecutionStartedV3 { .. }
     ));
     assert!(matches!(
         transition.history_events[1].kind,
@@ -1553,6 +1553,23 @@ fn start_and_update_rejects_existing_run() {
 }
 
 #[test]
+fn signal_start_rounds_the_deadline_across_a_second() {
+    let mut request = make_signal_with_start_request();
+    request.first_run_started_at = None;
+    request.now = OffsetDateTime::UNIX_EPOCH + Duration::microseconds(999_500);
+    request.workflow_execution_timeout = Some(Duration::seconds(2));
+    let result = kernel()
+        .apply(LoadedRun::Absent, Command::SignalWithStart(request))
+        .unwrap();
+    assert_eq!(
+        result.history_events[0]
+            .kind
+            .recorded_execution_expiration(),
+        Some(OffsetDateTime::UNIX_EPOCH + Duration::seconds(3))
+    );
+}
+
+#[test]
 fn signal_with_start_from_absent() {
     let mut req = make_signal_with_start_request();
     let mut header = BTreeMap::new();
@@ -1569,7 +1586,7 @@ fn signal_with_start_from_absent() {
     assert_eq!(transition.history_events.len(), 3);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        HistoryEventKind::WorkflowExecutionStartedV3 { .. }
     ));
     assert!(matches!(
         transition.history_events[1].kind,
@@ -1580,7 +1597,7 @@ fn signal_with_start_from_absent() {
         HistoryEventKind::WorkflowTaskScheduled { .. }
     ));
     match &transition.history_events[0].kind {
-        HistoryEventKind::WorkflowExecutionStartedV2 {
+        HistoryEventKind::WorkflowExecutionStartedV3 {
             header: actual_header,
             links: actual_links,
             eager_execution_accepted: false,
@@ -13373,7 +13390,7 @@ fn golden_message_too_large_terminate_history() {
         .iter()
         .map(|event| match &event.kind {
             HistoryEventKind::WorkflowExecutionStarted { .. }
-            | HistoryEventKind::WorkflowExecutionStartedV2 { .. } => "WorkflowExecutionStarted",
+            | HistoryEventKind::WorkflowExecutionStartedV3 { .. } => "WorkflowExecutionStarted",
             HistoryEventKind::WorkflowTaskScheduled { .. } => "WorkflowTaskScheduled",
             HistoryEventKind::WorkflowTaskStarted { .. } => "WorkflowTaskStarted",
             HistoryEventKind::WorkflowTaskFailed { .. } => "WorkflowTaskFailed",

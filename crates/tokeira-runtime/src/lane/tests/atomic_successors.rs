@@ -76,6 +76,7 @@ fn plan(
     Some(match kind {
         0 => SuccessorPlan::ContinueAsNew {
             links: Vec::new(),
+            recorded_expiration: None,
             zero_execution_timeout: false,
         },
         1 | 3 => SuccessorPlan::Retry {
@@ -206,6 +207,7 @@ proptest! {
         Runtime::new().unwrap().block_on(async {
             let mut state = sample_state(RunKey::new());
             state.started_at = OffsetDateTime::UNIX_EPOCH + Duration::seconds(20);
+            state.workflow_execution_timeout = Some(Duration::minutes(30));
             state.retry_policy = Some(policy());
             let transition = closing(&state, kind);
             let kernel = FrozenClose(transition.clone());

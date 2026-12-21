@@ -6032,22 +6032,79 @@ struct StoreExecutionResolver<R> {
     namespaces: Arc<dyn NamespaceCache>,
 }
 
+struct DescribeTiming {
+    original_start_time: time::OffsetDateTime,
+    execution: Option<time::Duration>,
+    run: Option<time::Duration>,
+    execution_expiration: Option<time::OffsetDateTime>,
+    run_expiration: time::OffsetDateTime,
+}
+
+impl DescribeTiming {
+    fn from_state(
+        state: &WorkflowState,
+        execution: Option<time::Duration>,
+        run: Option<time::Duration>,
+        start: Option<&tokeira_kernel::HistoryEvent>,
+    ) -> Self {
+        // Describe reads live expirations. The first task's delay applies
+        // only to the original run window. Reset restarts both windows
+        // from its own clock without that delay
+        // (service/history/api/describeworkflow/api.go:145-146 and
+        // service/history/workflow/mutable_state_impl.go:3066-3084,9081-9097 @ v1.32.0).
+        let execution_expiration = state.execution_expiration(
+            start.and_then(|event| event.kind.recorded_execution_expiration()),
+        );
+        let run_expiration = if let Some(limit) = state.workflow_run_timeout {
+            let delay = if state.has_reset_deadlines() {
+                time::Duration::ZERO
+            } else {
+                state.workflow_start_delay.unwrap_or_default()
+            };
+            let end = deadline_after(state.started_at, limit.saturating_add(delay));
+            execution_expiration.map_or(end, |cap| end.min(cap))
+        } else {
+            // timestamppb.New(time.Time{}) is present at 0001-01-01 UTC.
+            time::OffsetDateTime::from_unix_timestamp(-62_135_596_800)
+                .expect("Go zero time fits the protobuf timestamp range")
+        };
+        Self {
+            // Describe reports event 1 of the selected run, including the copied
+            // time on a reset (service/history/api/describeworkflow/api.go:101,147
+            // @ v1.32.0). Only fresh starts can use the state clock directly.
+            original_start_time: start.map_or(state.started_at, |event| event.happened_at),
+            execution,
+            run,
+            execution_expiration,
+            run_expiration,
+        }
+    }
+}
+
 impl<R: RunRepository> StoreExecutionResolver<R> {
     fn new(repo: Arc<R>, namespaces: Arc<dyn NamespaceCache>) -> Self {
         Self { repo, namespaces }
     }
 
-    async fn describe_timeouts(
-        &self,
-        state: &WorkflowState,
-    ) -> Result<(Option<time::Duration>, Option<time::Duration>)> {
+    async fn describe_timing(&self, state: &WorkflowState) -> Result<DescribeTiming> {
         // Describe copies both start fields, including present zeros
         // (service/history/workflow/mutable_state_impl.go:3002-3003 and
         // service/history/api/describeworkflow/api.go:111-112 @ v1.32.0).
-        // State retains only positive limits, so it suffices when both are set.
-        let limits = (state.workflow_execution_timeout, state.workflow_run_timeout);
-        if matches!(limits, (Some(_), Some(_))) {
-            return Ok(limits);
+        // A fresh start with both limits has the exact event time in state.
+        // A reset overwrites both clocks, and a successor may carry an
+        // unrounded reset deadline. Share the one event lookup for all three
+        // fields, even after the predecessor has been deleted.
+        if let (Some(execution), Some(run)) =
+            (state.workflow_execution_timeout, state.workflow_run_timeout)
+            && state.first_run_started_at.is_none()
+            && !state.has_reset_deadlines()
+        {
+            return Ok(DescribeTiming::from_state(
+                state,
+                Some(execution),
+                Some(run),
+                None,
+            ));
         }
 
         // Event 1 is immutable. Reading it by the selected run key keeps the
@@ -6067,6 +6124,10 @@ impl<R: RunRepository> StoreExecutionResolver<R> {
             | HistoryEventKind::WorkflowExecutionStartedV2 {
                 workflow_execution_timeout,
                 ..
+            }
+            | HistoryEventKind::WorkflowExecutionStartedV3 {
+                workflow_execution_timeout,
+                ..
             } => *workflow_execution_timeout,
             _ => return Err(anyhow!("event 1 is not a workflow start for run {}", key.0)),
         };
@@ -6077,7 +6138,12 @@ impl<R: RunRepository> StoreExecutionResolver<R> {
             .kind
             .started_run_timeout()
             .or(execution.filter(|d| d.is_positive()));
-        Ok((execution, run))
+        Ok(DescribeTiming::from_state(
+            state,
+            execution,
+            run,
+            Some(&start),
+        ))
     }
 }
 
@@ -6142,10 +6208,10 @@ where
                 // Only older closed runs need child history.
                 let pending_children =
                     child_describe::pending_children(self.repo.as_ref(), &state).await?;
-                let (workflow_execution_timeout, workflow_run_timeout) =
-                    self.describe_timeouts(&state).await?;
+                let timing = self.describe_timing(&state).await?;
                 // Use the same committed size as continue-as-new advice and
-                // visibility. Payload totals also come from the loaded state.
+                // visibility (service/history/api/describeworkflow/api.go:130 @ v1.32.0).
+                // Payload totals also come from the loaded state.
                 let history_size_bytes = stats.history_size_bytes;
                 let external_payload_count = state.external_payload_count;
                 let external_payload_size_bytes = state.external_payload_size_bytes;
@@ -6193,8 +6259,8 @@ where
                     ),
                     execution_config: tokeira_edge::translate::ExecutionConfigDescription {
                         task_queue: state.task_queue.0.clone(),
-                        workflow_execution_timeout,
-                        workflow_run_timeout,
+                        workflow_execution_timeout: timing.execution,
+                        workflow_run_timeout: timing.run,
                         default_workflow_task_timeout: state.workflow_task_timeout,
                         // Describe returns start-event metadata verbatim, even after later
                         // transitions (`describeworkflow/api.go:98-110 @ v1.31.0`). The kernel
@@ -6309,17 +6375,10 @@ where
                             rule_id: None,
                         }
                     }),
-                    execution_expiration_time: state.workflow_execution_timeout.map(|timeout| {
-                        deadline_after(
-                            state.first_run_started_at.unwrap_or(state.started_at),
-                            timeout,
-                        )
-                    }),
-                    run_expiration_time: state
-                        .workflow_run_timeout
-                        .map(|timeout| deadline_after(state.started_at, timeout)),
+                    execution_expiration_time: timing.execution_expiration,
+                    run_expiration_time: Some(timing.run_expiration),
                     cancel_requested: state.cancel_requested,
-                    original_start_time: state.first_run_started_at.unwrap_or(state.started_at),
+                    original_start_time: timing.original_start_time,
                     versioning_info: versioning_info
                         .filter(|info| info.has_execution_versioning_info()),
                     worker_deployment_name: state.worker_deployment_name.clone(),

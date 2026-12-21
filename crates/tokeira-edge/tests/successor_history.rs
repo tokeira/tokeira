@@ -6,7 +6,16 @@ use proptest::prelude::*;
 use prost::Message as _;
 use std::sync::Arc;
 use time::{Duration, OffsetDateTime};
-use tokeira_edge::translate::history_serializer::history_event_to_proto;
+use tokeira_edge::{
+    grpc::translate::{
+        completed_response_to_proto, poll_response_to_proto, start_response_to_proto,
+    },
+    translate::{
+        PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedResponse,
+        StartWorkflowExecutionResponse, WorkflowQueryDto, WorkflowTaskPayloadDto,
+        history_serializer::history_event_to_proto,
+    },
+};
 use tokeira_kernel::{
     BasicKernel, Command, HistoryEventKind, Kernel, Link, LoadedRun, StartRequest, WorkflowCommand,
     WorkflowTaskCompletedRequest,
@@ -19,11 +28,14 @@ use tokeira_proto::{
     history::history_event::Attributes,
 };
 use tokeira_runtime::{RuntimeConfig, TokeiraRuntime, timeout::WorkflowTimeoutEntry};
-use tokeira_storage::{InMemoryStore, RunRepository, WriteFence};
+use tokeira_storage::{
+    InMemoryStore, RunRepository, WriteFence,
+    codec::{decode_history_events, encode_history_events},
+};
 use tokeira_types::{
-    Headers, Memo, NamespaceId, Payload, Payloads, QueueKey, RequestContext, RequestId,
-    RetryPolicy, RunKey, SearchAttrValue, SearchAttributes, ShardId, TaskKind, TaskQueueName,
-    WorkerIdentity, WorkflowId,
+    ExecutionStatus, Headers, Memo, NamespaceId, Payload, Payloads, QueueKey, RequestContext,
+    RequestId, RetryPolicy, RunId, RunKey, SearchAttrValue, SearchAttributes, ShardId, TaskKind,
+    TaskQueueName, WorkerIdentity, WorkflowId,
 };
 
 proptest! {
@@ -251,5 +263,180 @@ fn start_request(
         eager_execution_accepted: false,
         reserved_poller_identity: None,
         inherited_versioning_info: None,
+    }
+}
+
+fn started_batch() -> Vec<tokeira_kernel::HistoryEvent> {
+    let mut request = start_request(Some(Duration::seconds(19)), None);
+    request.now = OffsetDateTime::UNIX_EPOCH + Duration::microseconds(500);
+    request.run_id = RunId(uuid::Uuid::nil());
+    request.original_execution_run_id = Some(request.run_id);
+    BasicKernel
+        .apply(LoadedRun::Absent, Command::Start(request))
+        .unwrap()
+        .history_events
+        .into_vec()
+}
+
+fn expiration(attrs: Option<Attributes>) -> Option<prost_types::Timestamp> {
+    let Some(Attributes::WorkflowExecutionStartedEventAttributes(start)) = attrs else {
+        panic!("workflow start expected")
+    };
+    start.workflow_execution_expiration_time
+}
+
+#[test]
+fn unlimited_start_keeps_tkh2() {
+    for limit in [None, Some(Duration::ZERO)] {
+        let request = start_request(limit, None);
+        let key = request.run_key;
+        let transition = BasicKernel
+            .apply(LoadedRun::Absent, Command::Start(request))
+            .unwrap();
+        let bytes = encode_history_events(&transition.history_events).unwrap();
+        // Postcard encodes the TKH2 magic (0x544b4832) as a varint.
+        assert_eq!(&bytes[..5], &[178, 144, 173, 162, 5]);
+        assert_eq!(
+            decode_history_events(key, &bytes).unwrap(),
+            transition.history_events.as_slice()
+        );
+    }
+}
+
+#[tokio::test]
+async fn unlimited_start_keeps_snapshot_8() {
+    let store = InMemoryStore::default();
+    let request = start_request(None, None);
+    let key = request.run_key;
+    let transition = BasicKernel
+        .apply(LoadedRun::Absent, Command::Start(request))
+        .unwrap();
+    store
+        .commit_transition(key, transition, WriteFence::Unfenced)
+        .await
+        .unwrap();
+    let bytes = store.snapshot().await.unwrap();
+    assert_eq!(bytes[0], 8);
+    let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+    let original = store.read_history_event(key, 1).await.unwrap().unwrap();
+    assert_eq!(
+        restored.read_history_event(key, 1).await.unwrap(),
+        Some(original)
+    );
+}
+
+#[test]
+fn frozen_start_deadlines() {
+    const V1: &[u8] = &[
+        178, 144, 173, 162, 5, 2, 2, 228, 30, 1, 0, 0, 0, 160, 194, 30, 0, 0, 0, 0, 7, 101, 120,
+        97, 109, 112, 108, 101, 10, 119, 111, 114, 107, 102, 108, 111, 119, 45, 113, 0, 0, 0, 0,
+        11, 114, 101, 113, 45, 116, 105, 109, 101, 111, 117, 116, 0, 0, 0, 0, 0, 1, 1, 38, 0, 0,
+        20, 0, 0, 0, 0, 0, 0, 0, 0, 1, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 4, 228, 30, 1, 0, 0, 0, 160, 194, 30, 0, 0, 0, 7, 1, 10, 119, 111,
+        114, 107, 102, 108, 111, 119, 45, 113, 20, 0, 1,
+    ];
+    const V2: &[u8] = &[
+        178, 144, 173, 162, 5, 2, 2, 228, 30, 1, 0, 0, 0, 160, 194, 30, 0, 0, 0, 55, 7, 101, 120,
+        97, 109, 112, 108, 101, 10, 119, 111, 114, 107, 102, 108, 111, 119, 45, 113, 0, 0, 0, 0,
+        11, 114, 101, 113, 45, 116, 105, 109, 101, 111, 117, 116, 0, 0, 0, 0, 0, 1, 1, 38, 0, 0,
+        20, 0, 0, 0, 0, 0, 0, 0, 0, 1, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 4, 228, 30, 1, 0, 0, 0, 160, 194, 30, 0, 0, 0, 7, 1, 10, 119, 111,
+        114, 107, 102, 108, 111, 119, 45, 113, 20, 0, 1,
+    ];
+    let key = RunKey::new();
+    for frozen in [V1, V2] {
+        let decoded = decode_history_events(key, frozen).unwrap();
+        assert_eq!(encode_history_events(&decoded).unwrap(), frozen);
+        assert_eq!(decoded.len(), 2);
+        let Some(Attributes::WorkflowExecutionStartedEventAttributes(start)) =
+            history_event_to_proto(&decoded[0]).attributes
+        else {
+            panic!("start expected")
+        };
+        assert_eq!(start.workflow_execution_timeout.unwrap().seconds, 19);
+        assert_eq!(start.workflow_execution_expiration_time, None);
+    }
+    let batch = started_batch();
+    let bytes = encode_history_events(&batch).unwrap();
+    let decoded = decode_history_events(key, &bytes).unwrap();
+    assert_eq!(decoded, batch);
+    assert_eq!(
+        expiration(history_event_to_proto(&decoded[0]).attributes),
+        Some(prost_types::Timestamp {
+            seconds: 19,
+            nanos: 1_000_000
+        })
+    );
+}
+
+#[test]
+fn embedded_tasks_and_query_polls_preserve_execution_deadlines() {
+    let run_id = RunId::new();
+    let run_key = RunKey::new();
+    let task = PollWorkflowTaskQueueResponse {
+        task_token: vec![1],
+        started_event_id: 3,
+        previous_started_event_id: 0,
+        attempt: 1,
+        scheduled_time: None,
+        started_time: None,
+        payload: WorkflowTaskPayloadDto {
+            workflow_id: "wf".into(),
+            run_key,
+            run_id,
+            task_queue: "q".into(),
+            history: started_batch(),
+            history_principals: vec![None; 2],
+        },
+        query: None,
+        queries: Default::default(),
+        messages: vec![],
+        poller_scaling_decision: None,
+    };
+    let eager = start_response_to_proto(
+        StartWorkflowExecutionResponse {
+            run_key,
+            run_id,
+            first_execution_run_id: run_id,
+            transition_seq: 1,
+            last_event_id: 3,
+            started: true,
+            status: ExecutionStatus::Running,
+            attached_request_id: None,
+            eager_workflow_task: Some(task.clone()),
+        },
+        "ns".into(),
+        "wf".into(),
+    )
+    .eager_workflow_task
+    .unwrap();
+    let returned = completed_response_to_proto(RespondWorkflowTaskCompletedResponse {
+        transition_seq: 2,
+        last_event_id: 6,
+        execution_status: ExecutionStatus::Running,
+        new_run_id: None,
+        was_duplicate: false,
+        workflow_task: Some(task.clone()),
+        activity_tasks: vec![],
+        reset_history_event_id: 0,
+    })
+    .workflow_task
+    .unwrap();
+    let query = poll_response_to_proto(PollWorkflowTaskQueueResponse {
+        query: Some(WorkflowQueryDto {
+            query_type: "q".into(),
+            query_args: Payloads::default(),
+        }),
+        ..task
+    });
+    for response in [eager, returned, query] {
+        assert_eq!(response.workflow_type.unwrap().name, "example");
+        assert_eq!(
+            expiration(response.history.unwrap().events.remove(0).attributes),
+            Some(prost_types::Timestamp {
+                seconds: 19,
+                nanos: 1_000_000
+            })
+        );
     }
 }

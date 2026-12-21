@@ -345,7 +345,8 @@ fn event_user_metadata(event: &HistoryEvent) -> Option<proto_sdk::UserMetadata> 
     }
     match &event.kind {
         HistoryEventKind::WorkflowExecutionStarted { user_metadata, .. }
-        | HistoryEventKind::WorkflowExecutionStartedV2 { user_metadata, .. } => {
+        | HistoryEventKind::WorkflowExecutionStartedV2 { user_metadata, .. }
+        | HistoryEventKind::WorkflowExecutionStartedV3 { user_metadata, .. } => {
             user_metadata.as_ref().map(user_metadata_to_proto)
         }
         _ => None,
@@ -355,7 +356,8 @@ fn event_user_metadata(event: &HistoryEvent) -> Option<proto_sdk::UserMetadata> 
 fn event_links(event: &HistoryEvent) -> Vec<proto_common::Link> {
     match &event.kind {
         HistoryEventKind::WorkflowExecutionStarted { links, .. }
-        | HistoryEventKind::WorkflowExecutionStartedV2 { links, .. } => {
+        | HistoryEventKind::WorkflowExecutionStartedV2 { links, .. }
+        | HistoryEventKind::WorkflowExecutionStartedV3 { links, .. } => {
             links.iter().map(link_to_proto).collect()
         }
         HistoryEventKind::WorkflowExecutionSignaled { links, .. } => {
@@ -581,7 +583,8 @@ fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
     use tokeira_proto::enums::EventType as E;
     let et = match kind {
         HistoryEventKind::WorkflowExecutionStarted { .. }
-        | HistoryEventKind::WorkflowExecutionStartedV2 { .. } => E::WorkflowExecutionStarted,
+        | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        | HistoryEventKind::WorkflowExecutionStartedV3 { .. } => E::WorkflowExecutionStarted,
         HistoryEventKind::WorkflowExecutionCompleted { .. } => E::WorkflowExecutionCompleted,
         HistoryEventKind::WorkflowExecutionFailed { .. } => E::WorkflowExecutionFailed,
         HistoryEventKind::WorkflowExecutionTimedOut { .. } => E::WorkflowExecutionTimedOut,
@@ -807,8 +810,47 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             worker_deployment_name: _,
             priority,
             ..
+        }
+        | HistoryEventKind::WorkflowExecutionStartedV3 {
+            workflow_type,
+            task_queue,
+            input,
+            header,
+            workflow_start_delay,
+            completion_callbacks,
+            user_metadata: _,
+            links: _,
+            memo,
+            search_attributes,
+            request_id: _,
+            identity,
+            continued_execution_run_id,
+            first_execution_run_id,
+            retry_policy,
+            initiator,
+            attempt,
+            workflow_execution_timeout,
+            workflow_task_timeout,
+            parent_workflow_id,
+            parent_run_id,
+            parent_namespace_id,
+            parent_namespace_name,
+            parent_initiated_event_id,
+            root_workflow_id,
+            root_run_id,
+            original_execution_run_id,
+            continued_failure,
+            last_completion_result,
+            cron_schedule,
+            versioning_info,
+            worker_deployment_name: _,
+            priority,
+            ..
         } => Attributes::WorkflowExecutionStartedEventAttributes(
             history::WorkflowExecutionStartedEventAttributes {
+                // Reset refreshes live timeouts without rewriting the start
+                // (service/history/ndc/workflow_resetter.go:316-324,683-695 @ v1.32.0).
+                workflow_execution_expiration_time: event.kind.recorded_execution_expiration().map(to_proto_timestamp),
                 inherited_build_id: event.kind.inherited_build_id().map_or_else(String::new, |id| id.0.clone()),
                 source_version_stamp: event.kind.source_version_stamp().map(stamp),
                 workflow_type: Some(proto_common::WorkflowType {

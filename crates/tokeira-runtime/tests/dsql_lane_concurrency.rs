@@ -338,14 +338,13 @@ async fn drive(
     Ok((new_state.run_key, applied))
 }
 
-/// A run's start event, in either encoding: the engine records new starts as
-/// `WorkflowExecutionStartedV2`, and the count and first-event checks must
-/// agree on what a start is.
+/// Count each start once regardless of whether it records a deadline.
 fn is_started(kind: &HistoryEventKind) -> bool {
     matches!(
         kind,
         HistoryEventKind::WorkflowExecutionStarted { .. }
             | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+            | HistoryEventKind::WorkflowExecutionStartedV3 { .. }
     )
 }
 

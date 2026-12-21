@@ -268,12 +268,25 @@ async fn zero_timeout_retry_and_cron_copy_the_started_event() {
                 .await
                 .unwrap();
             let (state, event) = successor(&runtime, &start).await.unwrap();
-            let HistoryEventKind::WorkflowExecutionStartedV2 {
+            assert_eq!(
+                matches!(
+                    event.kind,
+                    HistoryEventKind::WorkflowExecutionStartedV3 { .. }
+                ),
+                execution.is_some_and(|s| s > 0),
+            );
+            let (HistoryEventKind::WorkflowExecutionStartedV2 {
                 workflow_execution_timeout,
                 workflow_run_timeout,
                 initiator,
                 ..
-            } = event.kind
+            }
+            | HistoryEventKind::WorkflowExecutionStartedV3 {
+                workflow_execution_timeout,
+                workflow_run_timeout,
+                initiator,
+                ..
+            }) = event.kind
             else {
                 panic!("start")
             };
@@ -767,7 +780,7 @@ proptest! {
             let (_, event) = successor(&runtime, &start).await.unwrap();
             let (actual_failure, actual_result) = match event.kind {
                 HistoryEventKind::WorkflowExecutionStartedV2 { continued_failure, last_completion_result, .. } => (continued_failure, last_completion_result),
-                _ => panic!("new starts must be V2"),
+                _ => panic!("unlimited starts must be V2"),
             };
             let expected_failure = match kind { 1 => None, 3 | 4 => Some(workflow_task::workflow_run_timeout_failure()), _ => Some(failure()) };
             prop_assert_eq!(actual_failure.as_ref().map(|p| Failure::decode(p.data.as_slice()).unwrap()), expected_failure.as_ref().map(|p| Failure::decode(p.data.as_slice()).unwrap()));
@@ -1148,7 +1161,7 @@ async fn continue_as_new_timeouts_reach_both_events_and_the_run_deadline() {
             Duration::seconds(expected_task),
         );
         assert_eq!((workflow_run_timeout, workflow_task_timeout), expected);
-        let HistoryEventKind::WorkflowExecutionStartedV2 {
+        let HistoryEventKind::WorkflowExecutionStartedV3 {
             workflow_run_timeout,
             workflow_task_timeout,
             ..
@@ -1211,6 +1224,7 @@ async fn replay_preserves_a_continued_as_new_event_without_a_run_timeout() {
         &close,
         Some(&SuccessorPlan::ContinueAsNew {
             links: Vec::new(),
+            recorded_expiration: None,
             zero_execution_timeout: false,
         }),
         clock() + Duration::seconds(1),
@@ -1338,7 +1352,7 @@ async fn workflow_retry_window_outcome(
         assert_eq!(next.first_run_started_at, Some(start.now));
         assert!(matches!(
             event.kind,
-            HistoryEventKind::WorkflowExecutionStartedV2 {
+            HistoryEventKind::WorkflowExecutionStartedV3 {
                 initiator: Some(tokeira_kernel::ContinueAsNewInitiator::Retry),
                 ..
             }

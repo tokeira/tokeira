@@ -38,6 +38,7 @@ async fn assert_committed(fixture: &Fixture, closed: RunKey, successor: RunKey) 
             Some(
                 HistoryEventKind::WorkflowExecutionStarted { .. }
                     | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+                    | HistoryEventKind::WorkflowExecutionStartedV3 { .. }
             )
         ),
         "pair committed without successor started event"

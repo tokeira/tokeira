@@ -16,9 +16,12 @@
 //! carries a true activity `use_workflow_build_id`, a worker stamp or nonzero
 //! redirect counter on either task start, nonzero routing revisions, command
 //! annotations, child-only requests, external cancel reasons, Nexus cancellation
-//! failures, child overrides, true build inheritance flags and execution start
-//! builds or source stamps. One such event selects TKH3 for the whole batch.
-//! Other batches keep their TKH2 bytes and History Size.
+//! failures, child overrides, true build inheritance flags, versioned starts
+//! with builds or source stamps and starts with a recorded execution deadline.
+//! One such event selects TKH3 for the whole batch and at least version 9 for
+//! snapshots containing it. An unlimited start keeps TKH2 and snapshot version
+//! 8 unless another field requires a newer layout. Other batches keep their
+//! TKH2 bytes and History Size.
 //!
 //! Expect TKH3 on most runs. The Go SDK defaults the flag on for same-queue
 //! activities and reports a build even when versioning is off
@@ -1453,6 +1456,7 @@ pub(crate) fn requires_v3(event: &HistoryEvent) -> bool {
             event.kind,
             tokeira_kernel::HistoryEventKind::NexusOperationCanceledWithFailure { .. }
                 | tokeira_kernel::HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason { .. }
+                | tokeira_kernel::HistoryEventKind::WorkflowExecutionStartedV3 { .. }
         )
         || event.kind.child_workflow_only()
         || event.kind.child_versioning_override().is_some()

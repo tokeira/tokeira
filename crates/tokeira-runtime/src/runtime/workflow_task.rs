@@ -1994,6 +1994,7 @@ where
                 None,
                 Some(SuccessorPlan::ContinueAsNew {
                     links: started.links,
+                    recorded_expiration: started.recorded_expiration,
                     zero_execution_timeout: started.workflow_execution_timeout
                         == Some(Duration::ZERO),
                 }),

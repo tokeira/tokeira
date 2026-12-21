@@ -2182,7 +2182,8 @@ where
             .first()
             .and_then(|event| match &event.kind {
                 HistoryEventKind::WorkflowExecutionStarted { request_id, .. }
-                | HistoryEventKind::WorkflowExecutionStartedV2 { request_id, .. } => {
+                | HistoryEventKind::WorkflowExecutionStartedV2 { request_id, .. }
+                | HistoryEventKind::WorkflowExecutionStartedV3 { request_id, .. } => {
                     Some(request_id.clone())
                 }
                 _ => None,

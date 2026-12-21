@@ -271,16 +271,27 @@ event into execution info and returns them in `executionConfig`
 `service/history/api/describeworkflow/api.go:105-115` and
 `service/frontend/workflow_handler.go:3337-3339 @ v1.32.0`).
 
-When both limits are positive, the engine can answer from `WorkflowState`
-without another read. Otherwise the state cannot distinguish zero from
-omission. The engine makes one point read of event 1 by the selected
-run key. The start is immutable, so a change of current run cannot mix
-one run's timeouts with another run's state. DSQL reads and decodes only
-the first history batch, including its parts if split. The cost depends
-on that batch's size and is independent of history length and chain
-length. A missing or invalid start fails the request. No extra fields
-are stored. `DescribeSchedule` uses the same resolver to check each
-tracked workflow, so the same bound applies per workflow it checks.
+Describe returns the time of event 1 in the selected run as
+`original_start_time`. For example, a continuation, retry or cron run
+starting at second 10 reports 10. Resetting that run at second 20 also
+reports 10 because the fork copies event 1
+(`service/history/api/describeworkflow/api.go:101,147`,
+`service/history/workflow/mutable_state_impl.go:1956-1980,2929-2936` and
+`service/history/ndc/workflow_resetter.go:683-695 @ v1.32.0`).
+
+A fresh start with two positive limits needs only `WorkflowState`.
+The kernel uses the same instant for `started_at` and event 1. A reset
+replaces both state clocks, so even with two positive limits it needs
+one point read of event 1. All other runs share the existing event 1
+read for the start time, zero versus omission and any inherited deadline
+with sub-millisecond precision. The start is immutable and the lookup uses
+the selected run key, so a change of current run cannot mix two runs.
+DSQL looks up one batch by run key and event ID. If the batch is split,
+DSQL reads it again with its parts in a read-only transaction. The cost
+depends on the first batch's size and is independent of history length
+and chain length. A missing or invalid start fails the request.
+`DescribeSchedule` uses the same resolver to check each tracked workflow,
+so the same bound applies per workflow it checks.
 
 Describe uses the same rule as history for a missing run field. A positive
 execution limit supplies the run limit. An unlimited child or continue-as-new
@@ -288,7 +299,67 @@ start supplies zero. A fresh start with a zero execution timeout alone
 leaves the run field absent
 (`service/history/api/create_workflow_util.go:333-344,363-374` and
 `service/history/api/command_attr_validator.go:443,551 @ v1.32.0`).
-Expiration timestamps still use only the positive limits in state.
+
+**Recorded and live deadlines.** A start records the chain deadline once.
+For example, if a chain starts at 0.0006 seconds with a 60-second timeout,
+the start and its retry at second 10 both record 60.001 seconds. Resetting
+the retry at 20.0006 seconds keeps 60.001 in history. Describe and the next
+continuation use 80.0006 seconds even after both earlier runs are deleted.
+
+- The caller supplies the clock. The kernel rounds the sum of that instant
+  and a positive execution timeout to milliseconds. Children use the
+  transfer instant and the child's timeout. The delay affects only the
+  run window (`common/util.go:570-597`,
+  `service/history/transfer_queue_active_task_executor.go:1704-1706,1722-1738`
+  and `service/history/historybuilder/event_factory.go:39,55-68 @ v1.32.0`).
+- Continue-as-new, retry and cron reuse the existing read of the source
+  start. The lane combines it with the source state at commit. The reset
+  request in state identifies a fork, so its refreshed deadline takes
+  precedence over the copied event. A successor of that fork carries the
+  exact refreshed value through every further hop
+  (`service/history/workflow/mutable_state_impl.go:2786,2800-2803` and
+  `service/history/workflow/retry.go:293,305-316 @ v1.32.0`).
+  When the two runs exceed the atomic write budget, the reservation
+  protects the closed source until publication. Recovery reads that
+  source state for a finite execution and at most its first history
+  batch for a carried deadline. No intent field or chain walk is needed.
+- Describe uses live state. A positive run limit includes the first
+  task delay and is capped by a present execution deadline. An unlimited
+  run returns a present timestamp with seconds `-62135596800` and zero
+  nanos. An unlimited execution omits its timestamp
+  (`service/history/workflow/mutable_state_impl.go:3061-3084` and
+  `service/history/api/describeworkflow/api.go:145-146 @ v1.32.0`).
+  Reset sets both anchors to the reset instant. Neither rounding nor
+  the copied delay applies to these windows
+  (`service/history/ndc/workflow_resetter.go:316-324,539-554,683-695`,
+  `service/history/ndc/resetter.go:107-134,212-214` and
+  `service/history/workflow/mutable_state_impl.go:9081-9097 @ v1.32.0`).
+
+**Stored starts and mixed releases.** Only a start with a recorded
+execution deadline uses `WorkflowExecutionStartedV3`. For example, an
+omitted or zero execution timeout selects `WorkflowExecutionStartedV2`
+and keeps TKH2 and snapshot version 8 unless another field requires the
+newer layout. The same rule applies to signal-with-start and successors.
+
+Postcard stores an enum position followed by fields in order. The appended
+V3 tag carries the V2 fields and an optional absolute
+`workflow_execution_expiration_time`. The frozen TKH2 enum skips this
+tag and those just before it, so a recorded deadline selects TKH3 and at
+least snapshot version 9. The envelope versions, tables and columns stay
+the same. The first start variant is decode-only. A reset copies the prefix as stored. Field 19 is
+absent on both earlier forms even when state supplies a finite live
+deadline from the chain anchor. Forward and reverse history, ordinary
+and query polls, eager starts and tasks returned at completion all
+serialize the recorded value without another read.
+
+The writer follows the appended update events and has no local release
+floor check. All readers must support the tag before a writer emits it.
+A reader that understands TKH3 but lacks the tag rejects the unknown
+variant. Release 0.9.1 rejects the TKH3 envelope and snapshot version 9
+themselves (`crates/tokeira-storage/src/codec.rs:108-111,694-704` and
+`crates/tokeira-storage/src/memory.rs:882,1004 @ v0.9.1`). This applies
+during a rolling upgrade or rollback. Lowering a zero duration alone
+cannot make this tag readable.
 
 **Release floor for timeout presence.** Below the durable release floor
 for 1.32, lower every present zero in these two workflow timeout fields
@@ -1279,6 +1350,14 @@ the positive results SHALL enter workflow state.
 
 **Validates: Requirements 28.8, 28.9, 28.11, 28.15**
 
+### Property 33: Execution deadline rounding
+
+*For any* start instant, first task delay and positive execution timeout,
+the recorded deadline SHALL equal the nearest millisecond to the sum of
+the instant and the timeout alone. An omitted timeout has no deadline.
+
+**Validates: Requirements 28.17, 28.19**
+
 ## Error Handling
 
 | Condition | Internal error | External status / message |
@@ -1330,7 +1409,11 @@ the positive results SHALL enter workflow state.
   `crates/tokeira-engine/src/start_admission_tests.rs` check the two
   duration fields independently on direct starts, an unlimited child
   and both runs across continue-as-new. An injected read failure checks
-  that only ambiguous timeouts need the start event.
+  a fresh run with two positive limits needs no start read. The deadline
+  tests also cover children, elapsed chain time and the original start
+  time of a continuation, retry, cron run and reset after both predecessor
+  runs are deleted. Edge tests check frozen TKH2 starts and snapshot
+  version 8 for unlimited executions.
 - **Corpus:** each phase ends with the owning tiers re-run three times on the
   `v1.32.0` fork; the Ledger rows are updated per the campaign's Requirement 10.
 - **Placement:** existing modules named in § Components; no new crates.

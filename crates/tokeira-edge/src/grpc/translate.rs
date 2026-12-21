@@ -5350,6 +5350,10 @@ pub fn poll_response_to_proto(
             | tokeira_kernel::event::HistoryEventKind::WorkflowExecutionStartedV2 {
                 workflow_type,
                 ..
+            }
+            | tokeira_kernel::event::HistoryEventKind::WorkflowExecutionStartedV3 {
+                workflow_type,
+                ..
             } => Some(workflow_type.0.clone()),
             _ => None,
         })

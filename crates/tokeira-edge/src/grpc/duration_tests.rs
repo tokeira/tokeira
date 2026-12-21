@@ -4,8 +4,8 @@ use super::*;
 use command::command::Attributes;
 use proptest::prelude::*;
 use tokeira_kernel::{
-    BasicKernel, Command, Kernel, LoadedRun, Reject, StartWorkflowTaskRequest, WorkflowState,
-    WorkflowTaskCompletedRequest, WorkflowTaskFailedCause as Cause,
+    BasicKernel, Command, HistoryEventKind, Kernel, LoadedRun, Reject, StartWorkflowTaskRequest,
+    WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause as Cause,
 };
 use tokeira_proto::public::temporal::api::{
     history::v1::history_event::Attributes as HistoryAttributes, schedule::v1 as schedule,
@@ -158,6 +158,12 @@ fn zero_timeout_presence_on_start_and_signal_with_start() {
                         .unwrap();
                 assert_eq!(bytes, FROZEN_START);
             }
+            if execution.unwrap_or_default() == 0 {
+                assert!(matches!(
+                    transition.history_events[0].kind,
+                    HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+                ));
+            }
             let event = crate::translate::history_serializer::history_event_to_proto(
                 &transition.history_events[0],
             );
@@ -171,6 +177,12 @@ fn zero_timeout_presence_on_start_and_signal_with_start() {
                 execution.map(|s| wire(s, 0))
             );
             assert_eq!(attrs.workflow_run_timeout, resolved.map(|s| wire(s, 0)));
+            assert_eq!(
+                attrs.workflow_execution_expiration_time,
+                execution
+                    .filter(|s| *s > 0)
+                    .map(|seconds| prost_types::Timestamp { seconds, nanos: 0 })
+            );
             let state = transition.next_state;
             assert_eq!(
                 state.workflow_execution_timeout,

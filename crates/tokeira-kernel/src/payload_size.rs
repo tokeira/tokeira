@@ -180,6 +180,7 @@ pub fn buffered_event_payload_size(kind: &HistoryEventKind) -> usize {
         // Kinds that never buffer.
         HistoryEventKind::WorkflowExecutionStarted { .. }
         | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        | HistoryEventKind::WorkflowExecutionStartedV3 { .. }
         | HistoryEventKind::WorkflowExecutionCompleted { .. }
         | HistoryEventKind::WorkflowExecutionFailed { .. }
         | HistoryEventKind::WorkflowExecutionTimedOut { .. }

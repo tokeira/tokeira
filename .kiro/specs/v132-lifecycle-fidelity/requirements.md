@@ -1569,6 +1569,52 @@ timeout shows only the execution timeout, even on a retry.
     (`service/history/workflow/mutable_state_impl.go:3002-3003`,
     `service/history/api/describeworkflow/api.go:105-115` and
     `service/frontend/workflow_handler.go:3337-3339 @ v1.32.0`).
+17. WHEN a workflow starts with a positive execution timeout, THE
+    started event SHALL record the start instant plus the timeout rounded
+    to the nearest millisecond, with ties rounded up. For example, a
+    30-second timeout starting at 0.0005 seconds expires at 30.001 seconds
+    even with a five-second first task delay. A child uses its own start
+    and timeout (`common/util.go:585-597`,
+    `service/history/transfer_queue_active_task_executor.go:1704-1706,1722-1738`
+    and `service/history/historybuilder/event_factory.go:55-68 @ v1.32.0`).
+18. WHEN an execution continues as new, retries or starts its next cron run,
+    THE new started event SHALL carry the live execution deadline unchanged.
+    For example, a retry at second 10 of a chain expiring at second 60
+    still expires at second 60
+    (`service/history/workflow/mutable_state_impl.go:2800-2803` and
+    `service/history/workflow/retry.go:305-316 @ v1.32.0`).
+19. WHEN any history or workflow task response includes the started event,
+    THE serializer SHALL return its recorded execution expiration in
+    field 19 and omit the field if absent. For example, a query poll for
+    an unlimited execution or a start encoded without a deadline omits it
+    (`proto/upstream/temporal/api/history/v1/message.proto:69`).
+20. WHEN a client describes a run, THE server SHALL return its live
+    execution deadline if finite and its run deadline in
+    `workflowExtendedInfo`. The run deadline is the earlier of the
+    execution deadline and the run start plus run timeout and first task
+    delay. For example, a run starting at second 10 with a 45-second
+    timeout and ten seconds of delay expires at second 60 if the execution
+    ends then. An unlimited run has a present timestamp at the start of
+    year 1 UTC and an unlimited execution has no timestamp
+    (`service/history/workflow/mutable_state_impl.go:3061-3084` and
+    `service/history/api/describeworkflow/api.go:145-146 @ v1.32.0`).
+21. WHEN a workflow resets, THE new run SHALL keep the copied event's
+    deadline and refresh both live windows from the reset clock, with the
+    execution cap, without rounding or adding the copied delay. For
+    example, resetting a retry at second 20 of a 60-second chain started
+    at second 0 leaves 60 in history and gives 80 in Describe, even if
+    both earlier runs are deleted
+    (`service/history/ndc/workflow_resetter.go:316-324,683-695`,
+    `service/history/ndc/resetter.go:107-134,212-214` and
+    `service/history/workflow/mutable_state_impl.go:9081-9097 @ v1.32.0`).
+22. WHEN a client describes a run, THE server SHALL return the time of
+    that run's first history event in `workflowExtendedInfo.originalStartTime`.
+    For example, if a run starts at second 0 and retries at second 10,
+    Describe returns 10 for the retry. A reset of the retry at second 20
+    also returns 10 because it copies the retry's start event
+    (`proto/upstream/temporal/api/workflow/v1/message.proto:124`,
+    `service/history/api/describeworkflow/api.go:101,147` and
+    `service/history/workflow/mutable_state_impl.go:1956-1980 @ v1.32.0`).
 
 ## Iteration and Feedback Notes
 

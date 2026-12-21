@@ -284,6 +284,7 @@ impl Fixture {
             .any(|command| matches!(command, WorkflowCommand::ContinueAsNew { .. }))
             .then(|| crate::successor::SuccessorPlan::ContinueAsNew {
                 links: Vec::new(),
+                recorded_expiration: None,
                 zero_execution_timeout: false,
             });
         applied(

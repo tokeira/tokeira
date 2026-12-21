@@ -631,8 +631,28 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   - [x] 11.6 Check timeout presence through the workflow service.
     - DONE. In-process tests cover omitted, zero and finite durations,
       an unlimited child, both runs across continue-as-new and a failed
-      point read. Two positive limits need no history read.
+      point read. A fresh run with two positive limits needs no history read.
     - _Requirements: 28.7–28.9, 28.11, 28.16_
+
+  - [x] 11.7 Store the execution deadline and preserve earlier starts.
+    - DONE. Only a recorded deadline selects the appended variant.
+      Frozen bytes check both earlier forms. An unlimited start keeps
+      TKH2 and snapshot version 8 when no other field needs a newer layout.
+    - _Requirements: 28.17–28.19_
+  - [x] 11.8 Test Property 33 and deadline propagation through every start.
+    - DONE. Generated starts check rounding. Examples cover child transfer,
+      continue-as-new, retry, cron, reserved publication and task responses.
+    - _Requirements: 28.17–28.19_
+  - [x] 11.9 Return live expiration times in Describe.
+    - DONE. In-process checks cover backoff, the execution cap, unlimited
+      windows and the separate reset and history clocks after deletion.
+      Deadline reads stay within the selected run.
+    - _Requirements: 28.20, 28.21_
+  - [x] 11.10 Return the selected run's original start time in Describe.
+    - DONE. Continue-as-new, retry and cron report their own start time.
+      A reset reports the copied event time after predecessor deletion.
+      Describe reads at most the selected run's first batch.
+    - _Requirements: 28.22_
 
 ## Task Dependency Graph
 
@@ -657,7 +677,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "9.1": [], "9.2": ["9.1"], "9.3": ["9.2"],
   "10.1": ["9.3"], "10.2": ["10.1"],
   "11.1": ["10.2"], "11.2": ["11.1"], "11.3": ["11.1"], "11.4": ["11.2", "11.3"],
-  "11.5": ["11.4"], "11.6": ["11.5"]
+  "11.5": ["11.4"], "11.6": ["11.5"], "11.7": ["11.6"], "11.8": ["11.7"], "11.9": ["11.8"], "11.10": ["11.9"]
 }
 ```
 

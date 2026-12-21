@@ -2,36 +2,23 @@
 
 ## Introduction
 
-Tokeira reaches Aurora DSQL through `aurora-dsql-sqlx-connector` 0.1.2 on SQLx 0.8. The
-connector's manifest takes `aws-sdk-dsql`'s default features, and that crate's `rustls`
-default enables the AWS SDK's legacy HTTPS client: hyper 0.14, h2 0.3.27, hyper-rustls
-0.24, tokio-rustls 0.24, rustls 0.21, and rustls-webpki 0.101.7. The connector is the only
-root of that client left in the workspace. Every other AWS SDK dependency already opts out
-of the defaults in favour of the modern client, and the tonic 0.14 move removed the legacy
-HTTP stack from every server surface. `deny.toml` carries four advisories against that
-client (RUSTSEC-2026-0098, -0099, -0104 for rustls-webpki 0.101.7 and RUSTSEC-2026-0258 for
-h2 0.3.27) as declared stop-gaps whose stated exit is this move.
+Tokeira connects to Aurora DSQL with `aurora-dsql-sqlx-connector` 0.2.3 and
+SQLx 0.9. It offers hybrid post-quantum key exchange for TLS 1.3 and verifies
+the certificate and endpoint name. For example, a cluster that accepts only
+`X25519MLKEM768` can complete the handshake, and so can one that accepts only
+`X25519`.
 
-Connector 0.2.2 pins `aws-sdk-dsql` with default features off, so the legacy client has no
-enabler once the pin moves. It requires SQLx 0.9, a major release whose one broad change is
-that every `query*()` function takes a SQL string proven safe by its type: only
-`&'static str` qualifies, and any other string must be wrapped in `AssertSqlSafe` by a
-caller who has audited it. Thirteen call sites in the storage, projection, and `tkr`
-crates pass built strings today. The connector also gates its OCC-retry error behind a
-feature Tokeira does not enable and reports through the `log` facade instead of `tracing`.
-
-This feature moves the three SQLx users to 0.9 and the connector to 0.2.2, attests every
-dynamic SQL site with the reason it cannot carry request data, removes the legacy client
-from the lock and the four advisories from `deny.toml`, re-scopes the engine's lock
-invariant now that the Connector Exception ends, makes the `log`-to-`tracing` bridge an
-explicit dependency, and proves the migrated connection path against a live DSQL cluster.
+The connector disables the default features of `aws-sdk-dsql`. The workspace
+excludes the legacy AWS HTTPS client, audits dynamic SQL passed to
+`AssertSqlSafe`, and routes connector diagnostics through the `log` facade.
+The connector's optional OCC retries are disabled.
 
 Public `tokeira-storage` signatures name SQLx types (`PgConnection`, `PgPool`,
 `sqlx::Error`), so a SQLx major is a breaking change for every downstream crate. It ships in
 the 0.3.0 train the gRPC stack move already requires; it adds no bump of its own.
 
 Authorities for this feature are the crate sources in the pinned registry, not their
-documentation: `aurora-dsql-sqlx-connector` 0.2.2 (with 0.1.2 for comparison), `sqlx`,
+documentation: `aurora-dsql-sqlx-connector` 0.2.3 (with 0.1.2 for comparison), `sqlx`,
 `sqlx-core`, and `sqlx-postgres` 0.9.0, `aws-sdk-dsql` 1.55.0 as locked, `aws-smithy-runtime`
 1.12.1, `aws-smithy-http-client` 1.2.0, `aws-runtime` 1.9.1, and `tracing-subscriber` 0.3.23.
 Temporal behaviour is untouched: the feature lives entirely below the storage repository
@@ -90,13 +77,12 @@ lifecycle run this feature reuses as evidence.
 ## Target State
 
 - **Manifests.** `crates/tokeira-storage/Cargo.toml` pins
-  `aurora-dsql-sqlx-connector = "=0.2.2"` with no features (the `pool` feature is dropped
-  because no code path uses the Connector's pool) and `sqlx = "0.9"` with default features
-  off and the present feature list. `crates/tokeira-projection/Cargo.toml` and
-  `apps/tkr/Cargo.toml` move their `sqlx` lines to 0.9 with their present feature lists. The
+  `aurora-dsql-sqlx-connector = "=0.2.3"` without optional features and
+  `sqlx = "0.9"` with default features off. Storage, projection, the engine tests and `tkr` all select
+  `tls-rustls-aws-lc-rs` with SQLx 0.9. The
   root `Cargo.toml` names `tracing-log` in the `tracing-subscriber` feature list.
 - **Lock.** Exactly one line each of `sqlx`, `sqlx-core`, `sqlx-postgres` (0.9) and
-  `aurora-dsql-sqlx-connector` (0.2.2). None of the Legacy Client Set. The SDK Type
+  `aurora-dsql-sqlx-connector` (0.2.3). None of the Legacy Client Set. The SDK Type
   Dependencies remain and are named as such by the Lock Invariant. Every other line moves
   only if the resolver requires it for the two new versions; the lock diff is reviewed.
 - **Advisories.** `deny.toml` drops RUSTSEC-2026-0098, -0099, -0104, and -0258. The two
@@ -108,73 +94,44 @@ lifecycle run this feature reuses as evidence.
   names all four enabled variants before a compiler-required fallback, and the `occ_retry`
   Failure Category is removed: the only producer was the Connector's `OCCRetryExhausted`
   variant, which its `retry_on_occ` helper alone constructs, which Tokeira never calls, and
-  which 0.2.2 compiles only under the `occ` feature.
+  which 0.2.3 compiles only under the `occ` feature.
 - **Diagnostics.** Connector records, now emitted through `log`, reach the process tracing
   subscriber through the Log Bridge, which is declared rather than inherited from a default.
 - **Live Evidence.** A new endpoint-gated test drives the Connector's IAM path end to end;
   the existing URL-gated storage and projection suites run on SQLx 0.9; the managed
   lifecycle test runs once on the migrated stack. The environment variables that gate them
   are documented under `docs/testing/`.
-- **Release notes.** A `changed` fragment (public storage signatures move to SQLx 0.9 types;
-  the connector moves to 0.2.2) and a `security` fragment (the legacy AWS client and its four
-  advisories leave the workspace).
+- **Release notes.** The notes identify the public SQLx 0.9 types, the connector
+  dependency and the TLS exchanges offered to operators.
 - **Out of scope.** Adopting the Connector's `occ` feature; consolidating `sqlx` into
   `[workspace.dependencies]`; changing Reservoir behaviour; moving AWS SDK crate versions
-  beyond what the resolver requires; SQLx's `sqlx.toml` configuration; changing `tkr`'s
-  narrower `sqlx` feature list (feature unification makes the difference moot inside the
-  workspace).
+  beyond what the resolver requires; SQLx's `sqlx.toml` configuration.
 
 ## Evidence From Current Code
 
-Manifests and lock (state at `origin/main` 6f974fe1):
+The SQLx clients share one provider selection.
 
-- `crates/tokeira-storage/Cargo.toml:22` pins `aurora-dsql-sqlx-connector = "=0.1.2"` with
-  `features = ["pool"]`, optional under `dsql`; `:31` pins `sqlx = "0.8"` with
-  `["runtime-tokio", "tls-rustls", "postgres", "time", "uuid"]`.
-  `crates/tokeira-projection/Cargo.toml:25` carries the same `sqlx` line;
-  `apps/tkr/Cargo.toml:28` carries `sqlx = "0.8"` with `["runtime-tokio", "tls-rustls",
-  "postgres"]`, not optional. No `sqlx` entry exists in `[workspace.dependencies]`.
-- `Cargo.lock` resolves `sqlx` 0.8.6, the connector 0.1.2, `aws-sdk-dsql` 1.55.0,
-  `aws-smithy-runtime` 1.12.1, `aws-smithy-http-client` 1.2.0, and both lines of hyper
-  (0.14.32, 1.10.1), h2 (0.3.27, 0.4.16), hyper-rustls (0.24.2, 0.27.9), rustls (0.21.12,
-  0.23.38), rustls-webpki (0.101.7, 0.103.13), and webpki-roots (0.26.11, 1.0.7).
-- `cargo tree -i aws-sdk-dsql -e features` shows the connector as the only enabler of
-  `aws-sdk-dsql/rustls`; `aws-sdk-dsql` 1.55.0 defines `rustls = ["aws-smithy-runtime/tls-rustls"]`
-  and `default = ["rustls", "default-https-client", "rt-tokio"]`;
-  `aws-smithy-runtime/tls-rustls` enables `connector-hyper-0-14-x` and
-  `aws-smithy-http-client/legacy-rustls-ring`, which is where hyper 0.14, hyper-rustls 0.24,
-  tokio-rustls 0.24, and rustls 0.21 enter. `webpki-roots` 0.26.11 has one parent,
-  `sqlx-core` 0.8.6. `tokeira-aws` and `tokeira-managed-dsql` already depend on
-  `aws-sdk-dsql` with `default-features = false, features = ["default-https-client",
-  "rt-tokio"]`.
+- The connector, storage, projection, engine tests and `tkr` all select
+  `tls-rustls-aws-lc-rs`. For example, `cargo tree -p tokeirad -e features -i sqlx-core`
+  and the same command for `tkr` show `_tls-rustls-aws-lc-rs` and no
+  `_tls-rustls-ring` feature.
+- `Cargo.lock` resolves SQLx 0.9.0, connector 0.2.3, rustls 0.23.46 and
+  webpki-roots 1.0.10. The connector takes `aws-sdk-dsql` without default features.
 - `aws-sdk-dsql-1.55.0/Cargo.toml:112` names `http = "0.2.9"` with no feature gate;
   `aws-smithy-runtime-1.12.1/Cargo.toml:153` names `http-body` 0.4.6 with no gate and `:137`
   always enables `aws-smithy-types/http-body-0-4-x`. `aws-runtime-1.9.1/Cargo.toml:114`
   names `http-body` 0.4 as optional. The SDK Type Dependencies therefore survive the move.
-- A scratch project depending only on `aurora-dsql-sqlx-connector = "0.2"` and
-  `sqlx = "0.9"` resolves the connector 0.2.2, `sqlx` 0.9.0, `aws-sdk-dsql` 1.69.0, hyper
-  1.11.1, h2 0.4.19, hyper-rustls 0.27.9, rustls 0.23.43, rustls-webpki 0.103.15, and no
-  copy of any Legacy Client Set crate.
 
-Connector 0.2.2 against 0.1.2 (registry sources):
+Connector 0.2.3 (registry sources):
 
-- `Cargo.toml.orig`: `aws-sdk-dsql = { version = "1.0", default-features = false }` (0.1.2:
-  `aws-sdk-dsql = "1.0"`); `sqlx = { version = "0.9", features = ["runtime-tokio",
-  "postgres", "tls-rustls-ring"] }`; `log = "0.4"` replaces `tracing = "0.1"`;
-  `aws-credential-types = "1"` added; `rust-version = "1.94"`; features `default = []`,
-  `pool`, `occ`.
-- `CHANGELOG.md`, entry `rust/sqlx/v0.2.1`: "Breaking change: upgraded sqlx from 0.8 to
-  0.9", "Dynamic SQL strings now require `AssertSqlSafe()` wrapping per sqlx 0.9", MSRV 1.85
-  to 1.94.
-- `src/connection.rs`: `connect(url)` and `connect_with(&DsqlConnectOptions) ->
-  Result<PgConnection>` are byte-identical between the two versions.
-- `src/error.rs`: `DsqlError::{ConfigError, TokenError, ConnectionError, DatabaseError}` keep
-  their shapes; `DsqlError` is `#[non_exhaustive]`, so downstream matches require a
-  fallback even at an exact version pin. `OCCRetryExhausted` gains an `occ_type` field and
-  `#[cfg(feature = "occ")]`.
-- `src/config.rs` and `src/pool.rs`: `tracing::warn!`/`tracing::error!` become `log::debug!`/
-  `log::error!`; `DsqlConnectOptions` gains an optional `credentials_provider`;
-  `from_connection_string` and `authenticated_pg_options` keep their signatures.
+- `Cargo.toml.orig:20` selects SQLx 0.9 with `runtime-tokio`, `postgres` and
+  `tls-rustls-aws-lc-rs`.
+- `src/connection.rs:15-19` passes the authenticated options to
+  `PgConnection::connect_with`. The connector enforces `VerifyFull`
+  (`src/config.rs:153-166`).
+- `src/error.rs:11-34` declares a non-exhaustive error type with configuration,
+  token, connection and database errors. Only the optional `occ` feature adds
+  `OCCRetryExhausted`.
 
 SQLx 0.9.0 against 0.8.6 (registry sources; `sqlx-0.9.0/CHANGELOG.md` section `0.9.0`):
 
@@ -183,10 +140,9 @@ SQLx 0.9.0 against 0.8.6 (registry sources; `sqlx-0.9.0/CHANGELOG.md` section `0
   `query_scalar.rs:322`, `raw_sql.rs:119`); the trait is implemented only for
   `&'static str` and `AssertSqlSafe` (`sql_str.rs:47-114`); `AssertSqlSafe<&str>` copies the
   string, the owned forms do not.
-- `#3821`: MSRV 1.94; combined runtime-and-TLS features deleted. The workspace uses
-  `runtime-tokio` and `tls-rustls`, which survive unchanged: `tls-rustls = ["tls-rustls-ring"]`,
-  `tls-rustls-ring = ["tls-rustls-ring-webpki"]` in both `sqlx-0.8.6/Cargo.toml:501-514` and
-  `sqlx-0.9.0/Cargo.toml:221-234`.
+- SQLx selects aws-lc-rs only when neither ring TLS feature is enabled
+  (`sqlx-core-0.9.0/src/net/tls/tls_rustls.rs:94-107`). The `tls-rustls`
+  alias enables ring (`sqlx-0.9.0/Cargo.toml:221-234`).
 - `#3960`: the `Arguments` trait loses its lifetime (`sqlx-core-0.9.0/src/arguments.rs:12`);
   `Query<'q, DB, A>` (`query.rs:18`), `Encode<'q, DB>` (`encode.rs:30`), and `PgArguments`
   (`sqlx-postgres-0.9.0/src/arguments.rs:70`) keep their shapes.
@@ -198,9 +154,8 @@ SQLx 0.9.0 against 0.8.6 (registry sources; `sqlx-0.9.0/CHANGELOG.md` section `0
   `PgConnectOptions::options()` escapes automatically; `#4008`: `#[derive(sqlx::Type)]`
   emits `PgHasArrayType` for newtypes; `#4077`: the `offline` feature becomes optional;
   `#3613`: `RawSql` methods gain a `DB` parameter; `#3383`: the `Migrate` trait changes.
-- The workspace's default feature set for `sqlx` (`any`, `macros`, `migrate`, `json`) is
-  enabled by the connector, which does not turn defaults off, in both 0.1.2 and 0.2.2;
-  the workspace's own manifests turn them off.
+- The connector enables SQLx defaults (`any`, `macros`, `migrate`, `json`).
+  Tokeira's own SQLx dependencies disable defaults.
 
 Workspace usage (anchors at `origin/main` 6f974fe1):
 
@@ -278,12 +233,12 @@ One row per dependency line this feature owns.
 
 | Line | Target | If violated | Persistence or side-effect impact |
 |------|--------|-------------|-----------------------------------|
-| `tokeira-storage` → `aurora-dsql-sqlx-connector` | `"=0.2.2"`, no features, optional under `dsql` | build fails under `--locked`; Lock Invariant fails on any Legacy Client Set line | none; connections are created the same way |
-| `tokeira-storage` → `sqlx` | `"0.9"`, defaults off, `["runtime-tokio", "tls-rustls", "postgres", "time", "uuid"]` | compile error at every built-string site (`SqlSafeStr`) | none |
-| `tokeira-projection` → `sqlx` | same line as storage | as above | none |
-| `tkr` → `sqlx` | `"0.9"`, defaults off, `["runtime-tokio", "tls-rustls", "postgres"]` | compile error in `commands/schema.rs` | none |
+| `tokeira-storage` → `aurora-dsql-sqlx-connector` | `"=0.2.3"`, no features, optional under `dsql` | build fails under `--locked`; Lock Invariant fails on any Legacy Client Set line | none; connections are created the same way |
+| `tokeira-storage` → `sqlx` | `"0.9"`, defaults off, `["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "time", "uuid"]` | compile error at every built-string site (`SqlSafeStr`) | none |
+| `tokeira-projection` and `tokeira-engine` tests → `sqlx` | same line as storage | as above | none |
+| `tkr` → `sqlx` | `"0.9"`, defaults off, `["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres"]` | compile error in `commands/schema.rs` | none |
 | root → `tracing-subscriber` | features gain `"tracing-log"` | the Log Bridge property fails | Connector diagnostics would vanish if the default were ever turned off |
-| `Cargo.lock` | one line each of `sqlx*` (0.9) and the connector (0.2.2); Legacy Client Set absent; SDK Type Dependencies allowed | Lock Invariant fails | none |
+| `Cargo.lock` | one line each of `sqlx*` (0.9) and the connector (0.2.3); Legacy Client Set absent; SDK Type Dependencies allowed | Lock Invariant fails | none |
 | `deny.toml` advisories | RUSTSEC-2026-0098, -0099, -0104, -0258 removed; RUSTSEC-2023-0089 and RUSTSEC-2026-0097 kept | `cargo deny check advisories` fails on an unused or missing ignore | none |
 
 ## SQLx 0.9 Change Policy
@@ -295,7 +250,7 @@ exposed" rows are verified by the searches recorded in the evidence above.
 |--------|----------|--------|
 | `SqlSafeStr` on `query*()` and `raw_sql` (#3723) | 13 sites | attest 11, pass the 2 slice elements by value (Requirement 3) |
 | MSRV 1.94 (#3821) | workspace `rust-version = "1.97"`, toolchain 1.97.1 | none |
-| combined runtime-and-TLS features deleted (#3821) | not used; `runtime-tokio` and `tls-rustls` survive | none |
+| combined runtime-and-TLS features deleted (#3821) | not used; separate `runtime-tokio` and `tls-rustls-aws-lc-rs` features | none |
 | `Arguments` lifetime removed (#3960) | trait not named; `Query<'q, Postgres, PgArguments>` unchanged | none |
 | `RawSql` gains `DB` parameter, `fetch_optional` return change (#3613, #3924) | not used | none |
 | `Decode for Cow` decodes owned (#3674) | not decoded | none |
@@ -320,10 +275,10 @@ and no second TLS stack is compiled into the server.
 
 #### Acceptance Criteria
 
-1. THE `tokeira-storage` manifest SHALL pin `aurora-dsql-sqlx-connector` at exactly `0.2.2`,
+1. THE `tokeira-storage` manifest SHALL pin `aurora-dsql-sqlx-connector` at exactly `0.2.3`,
    optional under the `dsql` feature, with no Connector features enabled.
-2. THE `tokeira-storage`, `tokeira-projection`, and `tkr` manifests SHALL name `sqlx` at
-   `0.9` with default features off and their present feature lists unchanged.
+2. THE storage, projection, engine and `tkr` manifests SHALL name `sqlx` at
+   `0.9` with default features off and `tls-rustls-aws-lc-rs` as their only TLS feature.
 3. THE workspace lock SHALL contain exactly one version each of `sqlx`, `sqlx-core`,
    `sqlx-postgres`, and `aurora-dsql-sqlx-connector`, on the 0.9 and 0.2 lines respectively.
 4. THE workspace lock SHALL contain no version of hyper 0.14, h2 0.3, hyper-rustls 0.24,
@@ -404,8 +359,8 @@ about what I observe.
    compiles the source variant without its `occ` feature.
 4. THE Connector error mapping SHALL name the four enabled variants before the
    compiler-required fallback to `connection`. `DsqlError` is `#[non_exhaustive]`
-   (`aurora-dsql-sqlx-connector` 0.2.2, `src/error.rs`), so Rust requires the fallback;
-   at the exact `=0.2.2` pin and feature set no value can reach it. A connector pin move
+   (`aurora-dsql-sqlx-connector` 0.2.3, `src/error.rs`), so Rust requires the fallback;
+   at the exact `=0.2.3` pin and feature set no value can reach it. A connector pin move
    SHALL be a reviewed dependency change whose review revisits this mapping.
 5. THE root manifest SHALL name `tracing-log` in the `tracing-subscriber` feature list, and
    THE workspace lock SHALL resolve `tracing-log` as a dependency of `tracing-subscriber`.
@@ -415,6 +370,9 @@ about what I observe.
 7. THE per-connection behaviour of the Connector path (an IAM token minted for each
    physical connection, TLS with `verify-full`, the admin role and the region taken from the
    configured endpoint) SHALL be unchanged, as verified by Live Evidence.
+8. WHEN opening a TLS 1.3 connection, THE DSQL client SHALL offer
+   `X25519MLKEM768` first and accept a supported classical exchange such
+   as X25519. Both exchanges require `verify-full`.
 
 ### Requirement 5: Public types and release notes
 
@@ -428,9 +386,9 @@ surprise.
    SHALL keep their names and shapes, now over SQLx 0.9 types.
 2. THE feature SHALL ship in the 0.3.0 release and SHALL NOT change the workspace version
    itself; the release train owns the bump.
-3. THE feature SHALL add a `changed` release-note fragment stating that public storage
-   signatures move to SQLx 0.9 types and the Connector to 0.2.2, and a `security` fragment
-   stating that the legacy AWS HTTPS client and its four advisories leave the workspace.
+3. THE release notes SHALL identify the SQLx 0.9 public types and connector
+   version, the exclusion of the legacy AWS HTTPS client and its four advisories,
+   and support for hybrid key exchange with classical fallback.
 4. THE `tkr` binary SHALL compile and its schema commands SHALL keep their behaviour.
 
 ### Requirement 6: Live Evidence and verification

@@ -18,6 +18,7 @@ mod media_type;
 mod payload;
 mod post_url;
 mod status;
+mod tls;
 pub use failure::{
     InvalidNexusCompletion, NexusWorkerFailureError, admit_nexus_completion_failure,
     nexus_completion_cause,
@@ -275,7 +276,7 @@ fn manual_http() -> reqwest::Client {
         .get_or_init(|| {
             // Native roots can require a keychain read. Reuse that setup, but never
             // retain idle connections whose driver belongs to a previous runtime.
-            let http = reqwest::Client::builder()
+            let http = tls::builder()
                 .pool_max_idle_per_host(0)
                 .build()
                 .expect("manual Nexus HTTP client construction");
@@ -322,7 +323,9 @@ impl HttpNexusClient {
     /// reader through [`Self::with_reason_phrase`].
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: tls::builder()
+                .build()
+                .expect("Nexus HTTP client construction"),
             reason_phrase: |_| None,
         }
     }
@@ -787,7 +790,9 @@ impl HttpNexusCompletionClient {
     /// reader through [`Self::with_reason_phrase`].
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: tls::builder()
+                .build()
+                .expect("Nexus HTTP client construction"),
             reason_phrase: |_| None,
         }
     }

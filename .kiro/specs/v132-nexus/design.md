@@ -837,6 +837,15 @@ each Nexus link remains a separate field
 (`common/nexus/nexusrpc/server.go:73-83` and
 `common/nexus/nexusrpc/api.go:65-69 @ v1.32.0`).
 
+**HTTPS key exchange.** Operations and completion callbacks use the
+[outbound TLS policy](../dsql-connector-sqlx-09/design.md#outbound-tls).
+For example, a TLS 1.3 endpoint that accepts only X25519MLKEM768 can
+serve a cancellation, and a callback endpoint that accepts only X25519
+can receive a completion. The Nexus client supplies its own aws-lc-rs
+configuration so embedding applications need no process-wide change.
+It verifies the hostname and chain against WebPKI and system roots and
+offers HTTP/2 and HTTP/1.1.
+
 **Decision on transport diagnostics.** Use Go's cause text for deadlines,
 refused connections, unknown hosts, certificate trust failures, handshake
 failures and resets. Use the endpoint host and port when the resolved peer

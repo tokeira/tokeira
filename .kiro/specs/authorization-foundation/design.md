@@ -54,8 +54,10 @@ kernel purity untouched (the principal is request *input*, deterministic under r
 
 JWT validation needs a Rust JWT library: **`jsonwebtoken`** (RS256/ES256, JWKS `jwk` module,
 pure-Rust via `ring`/`aws-lc-rs`) as a workspace dependency, subject to `deny.toml` review. JWKS
-fetch and the STS verification call use the existing workspace `reqwest` (`rustls-tls`,
-`Cargo.toml:89`). Parsing the small fixed `GetCallerIdentityResponse` XML adds **`quick-xml`**
+fetch and the STS verification call use the workspace `reqwest`. The server installs
+aws-lc-rs before it builds these clients. They follow the [outbound TLS policy](../dsql-connector-sqlx-09/design.md#outbound-tls).
+For example, an HTTPS key server can select X25519MLKEM768 or classical X25519
+without changing certificate verification. Parsing the small fixed `GetCallerIdentityResponse` XML adds **`quick-xml`**
 (same governance). Deliberately **no** `aws-sdk-*` dependency on the auth path — the STS call is
 one presigned HTTPS request, and the SDK's credential machinery is exactly what the design must
 not need (the *client* signs; the server only forwards and reads).

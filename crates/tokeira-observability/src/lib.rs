@@ -271,6 +271,18 @@ mod tests {
     }
 
     #[test]
+    fn https_trace_exporter_builds_a_client() {
+        let mut config = test_config();
+        config.tracing.enabled = true;
+        config.tracing.protocol = OtlpProtocol::Http;
+        config.tracing.endpoint = Some("https://collector.invalid/v1/traces".into());
+
+        let tracer = crate::tracing::install_otlp_tracer(&config).unwrap();
+
+        assert!(tracer.is_some());
+    }
+
+    #[test]
     fn disabled_trace_export_does_not_require_otlp_endpoint() {
         let mut config = test_config();
         config.tracing = TraceExportConfig {

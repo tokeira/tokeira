@@ -93,7 +93,7 @@ serde.workspace = true
 # The connection tests read accepted sockets' keepalive options back.
 socket2 = { version = "0.6.3", features = ["all"] }
 # The live attribute-copy check seeds and reads an operator-supplied cluster.
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "time", "uuid"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "time", "uuid"] }
 # The manual-stack tests drive the runtime's passes and the edge's owned tasks,
 # so the test build turns their fixture support on. Path-only on purpose, like
 # the other crates' feature-enabling dev-dependencies.

@@ -4253,7 +4253,8 @@ where
     } else {
         HttpNexusClient::for_manual_stack
     };
-    let nexus_http_client: Arc<dyn tokeira_runtime::NexusHttpClient> = Arc::new(new_http());
+    let nexus_http_client: Arc<dyn tokeira_runtime::NexusHttpClient> =
+        Arc::new(new_http().with_reason_phrase(nexus_http_transport::reason_phrase));
 
     // The runtime owns execution orchestration, scanners, brokers, and all
     // run-local in-memory coordination such as buffered consistent queries.
@@ -4314,6 +4315,8 @@ where
     } else {
         HttpNexusCompletionClient::for_manual_stack
     };
+    let new_http_completion =
+        || new_http_completion().with_reason_phrase(nexus_http_transport::reason_phrase);
     let (
         nexus_callback_listener,
         in_process_nexus_client,

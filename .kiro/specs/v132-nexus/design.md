@@ -727,6 +727,72 @@ cause without the POST prefix. For example, a cancellation can report
 `unexpected EOF` (`common/nexus/nexusrpc/client.go:323-327,404-412`
 and `common/nexus/nexusrpc/handle.go:34-43 @ v1.32.0`).
 
+**Endpoint and callback URLs.** Endpoint creation and update check the URL
+after its length and before its scheme. Both use the callback URL parser.
+For example, a password containing `%zz` fails parsing before any request
+can be sent. The admission error quotes the input as Go does. The POST
+failure formatter handles valid destinations, including passwords masked
+as `***`, and decodes the original host before escaping it. This keeps the
+host's letter case and explicit port while printing `%c3%a4` as `%C3%A4`
+(`service/frontend/nexus_endpoint_client.go:90-92,119-121,351-362`,
+`chasm/lib/callback/config.go:105-111 @ v1.32.0` and Go 1.26.8
+`net/url/url.go:512-545,636-639,831-837`).
+A relative reference parses with an empty scheme. For example, `//h/x`
+fails the scheme check before the dispatch client can request a base URL.
+
+**Decision on dispatch URLs.** Tokeira also requires the dispatch client's
+URL parser to accept the HTTP or HTTPS endpoint. This prevents admission
+of a destination the client cannot use. Temporal checks the parsed scheme
+(`service/frontend/nexus_endpoint_client.go:356-362 @ v1.32.0`).
+
+**Unexpected HTTP status.** Starts, cancellations and callbacks use one
+formatter. For example, a bare HTTP/1 `599` gives `"599"`, while HTTP/2
+gives `"599 "`. The engine reads Hyper's HTTP/1 reason extension before
+the runtime consumes the response. An empty phrase leaves only the number.
+Hyper omits the extension for a canonical HTTP/1 phrase. HTTP/2 has no
+reason on the wire, so the formatter always inserts a space followed by
+Go's status text, including `Request Entity Too Large` for 413. The status
+code and typed failure still decide retry behavior
+(`common/nexus/nexusrpc/client.go:98-134,375-376,425-452`,
+`common/nexus/nexusrpc/handle.go:39-46` and
+`common/nexus/nexusrpc/completion.go:81-86 @ v1.32.0`,
+Go 1.26.8 `net/http/response.go:168-175`, `net/http/h2_bundle.go:9695`,
+`net/http/status.go:81-210` and Hyper 1.10.1
+`src/proto/h1/role.rs:1041-1050,1147-1149`).
+
+**Protobuf results.** The shared body reader skips a field whose wire
+type differs from its declaration. For example, `10 01 12 01 78` yields
+data `x`. Field 1 holds metadata entries, field 2 holds bytes and field 3
+appends external references. The last data value or map entry for a key
+wins. Map keys must be UTF-8. The reader validates unknown fields too.
+An explicit stack matches each end marker to its start and allows 10,000
+nested groups inside the outer unknown group. Go starts that group at
+depth 10,000 and rejects a negative remaining depth. Malformed data ends
+the attempt before a result is delivered
+(`proto/upstream/temporal/api/common/v1/message.proto:33-44`,
+`common/nexus/payload_serializer.go:58-63 @ v1.32.0`, protobuf-go v1.36.11
+`internal/impl/decode.go:136-230`, `internal/impl/codec_map.go:115-170`,
+`internal/impl/codec_gen.go:5052-5064,5410-5413` and
+`encoding/protowire/wire.go:28,113-158`).
+
+**Decision on unknown bytes.** Go retains unknown fields in the message.
+Tokeira discards them after checking the raw body against the transport
+limit. This keeps unknown bytes from bypassing the limit without changing
+the stored payload format. For example, an unknown field alone can fill
+the body even though the decoded payload has no known fields
+(`components/nexusoperations/response_size_limiter.go:44-53` and
+`components/nexusoperations/executors.go:308-315 @ v1.32.0`,
+protobuf-go v1.36.11 `internal/impl/decode.go:216-229`).
+
+**Decision on duplicate content fields.** Tokeira keeps the last valid
+spelling in bytewise key order, so `type=a` wins over `Type=b` for every
+delivery. Temporal's `Header.Set` keeps the last entry in Go map iteration
+order, which may vary. The ordered metadata map makes retries reproducible
+without choosing a new ordering. Body length still controls framing and
+each Nexus link remains a separate field
+(`common/nexus/nexusrpc/server.go:73-83` and
+`common/nexus/nexusrpc/api.go:65-69 @ v1.32.0`).
+
 **Decision on transport diagnostics.** Use Go's cause text for deadlines,
 refused connections, unknown hosts, certificate trust failures, handshake
 failures and resets. Use the endpoint host and port when the resolved peer

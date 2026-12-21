@@ -228,6 +228,13 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - DONE. The bar passed. `TestWorkerRegistryTestSuite` passed all seven
       leaves in each of three runs, including `TestWorkerRegistry_CountWorkers`
       (7 pass / 0 fail / 0 skip, Ledger row 8.42).
+  - [x] 2.11 Match worker query diagnostics and evaluation order.
+    - _Requirements: 8.1–8.3, 8.5, 8.6, 8.9, 8.10_
+    - DONE. List and count share statement validation. Tests pin positions
+      and tokens for parentheses, prefix `NOT`, mixed nesting, `IN` and
+      malformed predicates and ordering clauses. The parsed expression
+      supplies the jumps. Tests cover comments and workers that skip or
+      reach a function, arithmetic, a computed range or a `CASE` expression.
 
 - [x] 3. Task-queue statistics and poll refusals
   - DONE. Across the six suites, 23 terminal tests passed and six skipped

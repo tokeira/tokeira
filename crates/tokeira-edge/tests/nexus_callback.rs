@@ -346,6 +346,31 @@ proptest! {
 }
 
 #[tokio::test]
+async fn succeeded_callback_skips_wrong_wire_types_before_resolution() {
+    let token = encoded_token(RunKey::new(), "op-1", 7);
+    let runtime = FakeRuntime::new(Behavior::Accepted);
+    let response = handle_nexus_callback(
+        &runtime,
+        Some(&token),
+        None,
+        Some("succeeded"),
+        &nexus_content_type_header(Some("application/x-temporal-payload")),
+        &[0x10, 1, 0x12, 2, b'o', b'k'],
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    let calls = runtime.calls();
+    let NexusResolution::CompletionReceived {
+        outcome: NexusCompletionOutcome::Succeeded { result },
+        ..
+    } = &calls[0].3
+    else {
+        panic!("expected a succeeded result")
+    };
+    assert_eq!(result.0[0].data, b"ok");
+}
+
+#[tokio::test]
 async fn succeeded_callback_rejects_malformed_wire_before_resolution_and_keeps_raw_types() {
     let token = encoded_token(RunKey::new(), "op-1", 7);
     let runtime = FakeRuntime::new(Behavior::Accepted);

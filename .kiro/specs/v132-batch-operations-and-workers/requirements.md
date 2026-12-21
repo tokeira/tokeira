@@ -474,16 +474,24 @@ whose evaluation reaches that field does not match.
 4. THE supported fields SHALL remain `WorkerInstanceKey`, `WorkerIdentity`, `HostName`,
    `TaskQueue`, `DeploymentName`, `BuildId`, `SdkName`, `SdkVersion`, `StartTime`,
    `HeartbeatTime`, `WorkerStatus` and `status` (`worker_query_engine.go:15-28`).
-5. This rule is unchanged from `1.31.0`; Tokeira's parse-time refusal differed from both
-   releases.
-6. WHEN a query's parsed expression is nested 1000 levels or deeper, counted as the
-   `1.32.0` parser counts from the statement the query is wrapped in, or its
-   parentheses nest 200 deep, THE call SHALL fail with `INVALID_ARGUMENT`
-   "malformed query: <reason>", and the server SHALL stay up
-   (`github.com/temporalio/sqlparser` `v0.1.0`, `ast.go:44-48, 113-129` and
-   `sql.go:22-28`).
-   - Example: `TaskQueue='a' OR ` repeated 20,000 times, then `TaskQueue='b'` → that
-     refusal.
+5. WHEN a filter contains an unsupported operand, THE engine SHALL fail
+   evaluation only for a worker that reaches it. For example, a worker on
+   `q` matches `TaskQueue = 'q' OR LENGTH(HostName) = 1`. A worker on
+   another queue reaches the function and does not match. The same rule
+   applies to arithmetic, a range with a computed bound, a `CASE` expression
+   and prefix `NOT` (`service/matching/workers/worker_query_engine.go:208-259,302-312,345-365`
+   and `service/matching/workers/registry_impl.go:413-425 @ v1.32.0`).
+6. WHEN the parser reaches the 200th nested opening parenthesis or prefix
+   `NOT` in any combination, THE call SHALL fail with `INVALID_ARGUMENT`
+   and the complete parser diagnostic. For example, 200 opening parentheses
+   give `malformed query: max nesting level reached at position 228`.
+   Repeating `NOT ` 200 times before a field gives
+   `malformed query: max nesting level reached at position 827 near 'not'`.
+   WHEN the parsed statement reaches depth 1000, THE call SHALL fail with
+   `INVALID_ARGUMENT` and `malformed query: max ast depth reached`
+   (`service/matching/workers/worker_query_engine.go:169-173,191-205 @ v1.32.0`,
+   `github.com/temporalio/sqlparser` v0.1.0 `sql.go:22-28,4772-4777,6215-6220`,
+   `token.go:434-441` and `ast.go:44-67,113-129`).
 7. THE engine SHALL compare a string field with the literal as the `1.32.0` parser
    prints it back, without its outer quotes and without unescaping it
    (`common/sqlquery/query.go:35-40`; `worker_query_engine.go:316 @ v1.32.0`).
@@ -497,6 +505,16 @@ whose evaluation reaches that field does not match.
 9. THE engine SHALL accept any whitespace between the tokens of a query, including tabs
    and newlines, and SHALL accept and ignore an `ORDER BY` clause
    (`worker_query_engine.go:169-186 @ v1.32.0`).
+   THE parser SHALL skip SQL comments between tokens and after the filter.
+   For example, `TaskQueue = 'q' -- note` and `TaskQueue = 'q' /* c */`
+   both select workers on `q` (`github.com/temporalio/sqlparser` v0.1.0
+   `token.go:420-430,517-535`).
+10. WHEN the parser reports a syntax error, THE call SHALL include the byte
+    position in the prepared SQL statement and any token the parser names.
+    For example, `TaskQueue IS wrong` gives
+    `malformed query: syntax error at position 46 near 'wrong'`
+    (`service/matching/workers/worker_query_engine.go:169-173,191-205 @ v1.32.0`
+    and `github.com/temporalio/sqlparser` v0.1.0 `token.go:434-441`).
 
 ### Requirement 9: Environment info in heartbeats
 

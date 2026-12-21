@@ -25,6 +25,21 @@ pub(super) const SEGMENT: &AsciiSet = &QUERY
     .remove(b'=')
     .remove(b'@');
 const PATH: &AsciiSet = &SEGMENT.remove(b'/').remove(b';').remove(b',');
+// Go 1.26.8 src/net/url/gen_encoding_table.go:166-177 permits these
+// delimiters in the host, including the brackets around IPv6 addresses.
+const HOST: &AsciiSet = &PATH
+    .add(b'/')
+    .add(b'@')
+    .remove(b'!')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')')
+    .remove(b'*')
+    .remove(b'[')
+    .remove(b']')
+    .remove(b'<')
+    .remove(b'>')
+    .remove(b'"');
 const USER: &AsciiSet = &PATH.add(b'/').add(b':').add(b'@');
 const FRAGMENT: &AsciiSet = &PATH
     .remove(b'?')
@@ -68,11 +83,15 @@ fn quoted_url(address: &str, segments: &[&str], callback: Option<&str>) -> Optio
     // and three stars even for an empty password. Never format the password
     // (Go 1.26.8 src/net/http/client.go:622-638,1047-1053 and src/net/url/url.go:514-544).
     let host = if let Some((user, host)) = authority.rsplit_once('@') {
-        if let Some((name, _)) = user.split_once(':') {
-            result.extend(percent_decode_str(name));
+        // Invalid escapes fail url.Parse before stripPassword runs. A
+        // masked POST would imply the client sent a request that it could
+        // never construct (Go 1.26.8 src/net/url/url.go:512-545).
+        if let Some((name, password)) = user.split_once(':') {
+            super::decode_percent_bytes(password.as_bytes())?;
+            result.extend(super::decode_percent_bytes(name.as_bytes())?);
             result.extend_from_slice(b":***@");
         } else {
-            let name: Vec<_> = percent_decode_str(user).collect();
+            let name = super::decode_percent_bytes(user.as_bytes())?;
             result.extend_from_slice(percent_encode(&name, USER).to_string().as_bytes());
             result.push(b'@');
         }
@@ -80,15 +99,12 @@ fn quoted_url(address: &str, segments: &[&str], callback: Option<&str>) -> Optio
     } else {
         authority
     };
-    // URL.String preserves host spelling and an explicit default port.
-    // NewRequest removes only an empty port (Go 1.26.8 src/net/url/url.go:834-863
+    // Parse decodes Host and URL.String escapes its bytes anew. The
+    // original authority retains case and explicit default ports that
+    // reqwest normalizes (Go 1.26.8 src/net/url/url.go:636-639,831-837
     // and src/net/http/request.go:910-911).
-    let host = host.strip_suffix(':').unwrap_or(host);
-    result.extend_from_slice(
-        utf8_percent_encode(host, percent_encoding::CONTROLS)
-            .to_string()
-            .as_bytes(),
-    );
+    let host = super::decode_percent_bytes(host.strip_suffix(':').unwrap_or(host).as_bytes())?;
+    result.extend(percent_encode(&host, HOST).to_string().bytes());
     let (tail, fragment) = tail.split_once('#').unwrap_or((tail, ""));
     let (path, query) = tail
         .split_once('?')
@@ -176,6 +192,27 @@ fn callback_query(raw: &str, callback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_urls_reescape_the_decoded_host() {
+        for host in ["ex%c3%a4mple.test", "exämple.test"] {
+            assert_eq!(
+                quoted_url(&format!("https://{host}/x"), &[], None).unwrap(),
+                r#""https://ex%C3%A4mple.test/x""#
+            );
+        }
+    }
+
+    #[test]
+    fn post_urls_reject_malformed_user_escapes() {
+        for url in [
+            "https://user:p%zz@h",
+            "https://user:p%2@h",
+            "https://u%:pass@h",
+        ] {
+            assert_eq!(quoted_url(url, &[], None), None);
+        }
+    }
 
     #[test]
     fn post_errors_keep_the_original_authority_and_empty_path() {

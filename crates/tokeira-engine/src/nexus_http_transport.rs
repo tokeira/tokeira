@@ -15,6 +15,7 @@ use std::{
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt as _, Full};
+use hyper::ext::ReasonPhrase;
 use tokeira_edge::nexus_http::{
     MAX_NEXUS_PAYLOAD_BYTES, NexusHttpHandler, NexusHttpRequest, NexusHttpResponse,
 };
@@ -129,6 +130,12 @@ where
     }
 }
 
+/// Hyper keeps only noncanonical HTTP/1 reason phrases, including an
+/// explicitly empty one. Keep this transport type out of the runtime.
+pub(crate) fn reason_phrase(extensions: &http::Extensions) -> Option<&[u8]> {
+    extensions.get::<ReasonPhrase>().map(ReasonPhrase::as_bytes)
+}
+
 fn to_http_response(response: NexusHttpResponse, version: Version) -> Response<Body> {
     let mut result = Response::new(Body::new(Full::new(Bytes::from(response.body))));
     *result.status_mut() =
@@ -142,9 +149,15 @@ fn to_http_response(response: NexusHttpResponse, version: Version) -> Response<B
             continue;
         };
         if let Some(value) = response_header_value(version, value) {
-            // Repeated Nexus links are distinct. A full map must not panic
-            // on an untrusted metadata entry.
-            let _ = result.headers_mut().try_append(name, value);
+            // Header.Set collapses case variants. Metadata arrives in
+            // BTreeMap order, so the last spelling wins deterministically.
+            // Nexus links still repeat (common/nexus/nexusrpc/api.go:65-69
+            // and common/nexus/nexusrpc/server.go:73-83 @ v1.32.0).
+            if name.as_str().starts_with("content-") {
+                let _ = result.headers_mut().try_insert(name, value);
+            } else {
+                let _ = result.headers_mut().try_append(name, value);
+            }
         }
     }
     result
@@ -295,6 +308,26 @@ mod tests {
         assert_eq!(parts.headers["content-length"], "4");
         assert!(!parts.headers.contains_key("content-encoding"));
         parts.headers
+    }
+
+    #[tokio::test]
+    async fn synchronous_results_replace_content_fields_case_insensitively() {
+        for version in [Version::HTTP_11, Version::HTTP_2] {
+            let fields = sync_result(
+                version,
+                &[
+                    ("type", b"a"),
+                    ("Type", b"b"),
+                    ("X-Foo", b"1"),
+                    ("x-foo", b"2"),
+                ],
+            )
+            .await;
+            for (name, expected) in [("content-type", "a"), ("content-x-foo", "2")] {
+                assert_eq!(fields.get_all(name).iter().count(), 1);
+                assert_eq!(fields[name], expected);
+            }
+        }
     }
 
     #[tokio::test]

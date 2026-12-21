@@ -7,7 +7,7 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Instant,
 };
 use tokeira_storage::dsql::in_operation;
@@ -2047,7 +2047,19 @@ fn system_column(field: SystemField) -> &'static str {
     // workflow-shaped ones; the workflow query surface keeps the same field names.
     match field {
         SystemField::Archetype => "archetype_id",
-        SystemField::ActivityDivision => "archetype_id::TEXT",
+        SystemField::ActivityDivision => {
+            // WHERE and GROUP BY must see the same public keyword. The separate
+            // equality on the stored key still scopes the scan. Only constants
+            // enter the expression, so user values remain parameters.
+            static DIVISION: LazyLock<String> = LazyLock::new(|| {
+                format!(
+                    "(CASE archetype_id WHEN {} THEN '{}' ELSE archetype_id::TEXT END)",
+                    crate::STORED_ACTIVITY_ARCHETYPE.0,
+                    crate::ACTIVITY_DIVISION,
+                )
+            });
+            &DIVISION
+        }
         SystemField::WorkflowId => "business_id",
         SystemField::RunId => "run_id::TEXT",
         SystemField::WorkflowType => "execution_type",
@@ -2791,6 +2803,43 @@ mod tests {
                     .unwrap();
                 assert_eq!(values[param - 2], expected, "{query}: {sql}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_division_sql_compares_and_groups_public_text_with_stored_scope() {
+        let store = crate::InMemoryVisibilityStore::default();
+        let ns = NamespaceId(Uuid::nil());
+        let activity = ArchetypeId(356_119_067);
+        for test in [
+            "= '3332429922'",
+            "!= '356119067'",
+            "IN ('3332429922', 'x')",
+            "NOT IN ('356119067', 'x')",
+            "BETWEEN '33' AND '34'",
+            "STARTS_WITH '333'",
+        ] {
+            let query = format!("TemporalNamespaceDivision {test} GROUP BY NamespaceDivision");
+            let compiled = crate::compile_query(
+                Some(&query),
+                ns,
+                &store,
+                crate::QuerySurface::Activity(activity),
+            )
+            .await
+            .unwrap();
+            let mut filter = compiled.filter;
+            filter.archetype = Some(activity);
+            let (sql, _) = count_sql(&filter).unwrap();
+            let Some(GroupByField::System(group)) = compiled.group_by else {
+                panic!("missing division")
+            };
+            let column = system_column(group);
+            assert!(column.contains("3332429922"), "{column}");
+            assert!(
+                sql.contains(column) && sql.contains("AND archetype_id = 356119067"),
+                "{sql}"
+            );
         }
     }
 

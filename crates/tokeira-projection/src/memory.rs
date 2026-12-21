@@ -904,6 +904,16 @@ fn reject_multi_value_range(field: &FieldRef, op: &str) -> Result<()> {
     Ok(())
 }
 
+// Map the row, never the operand. Rewriting equality alone would expose
+// the storage key in ranges, negations and grouped counts.
+fn activity_division(id: ArchetypeId) -> String {
+    if id == crate::STORED_ACTIVITY_ARCHETYPE {
+        crate::ACTIVITY_DIVISION.to_owned()
+    } else {
+        id.0.to_string()
+    }
+}
+
 fn field_value(
     inner: &VisibilityState,
     row: &ExecutionRow,
@@ -914,7 +924,7 @@ fn field_value(
             Some(FilterValue::Int(i64::from(row.archetype_id.0)))
         }
         FieldRef::System(SystemField::ActivityDivision) => {
-            Some(FilterValue::String(row.archetype_id.0.to_string()))
+            Some(FilterValue::String(activity_division(row.archetype_id)))
         }
         FieldRef::System(SystemField::WorkflowId) => {
             Some(FilterValue::String(row.workflow_id.0.clone()))
@@ -1029,9 +1039,10 @@ fn group_value(
     field: &GroupByField,
 ) -> Option<String> {
     match field {
-        GroupByField::System(SystemField::Archetype | SystemField::ActivityDivision) => {
-            Some(row.archetype_id.0.to_string())
+        GroupByField::System(SystemField::ActivityDivision) => {
+            Some(activity_division(row.archetype_id))
         }
+        GroupByField::System(SystemField::Archetype) => Some(row.archetype_id.0.to_string()),
         GroupByField::System(SystemField::ExecutionStatus) => Some(row.status_keyword.clone()),
         GroupByField::System(SystemField::WorkflowType) => Some(row.workflow_type.0.clone()),
         GroupByField::System(SystemField::TaskQueue) => Some(row.task_queue.0.clone()),

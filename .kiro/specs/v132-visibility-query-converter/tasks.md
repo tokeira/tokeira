@@ -446,4 +446,11 @@ has a required property-based test task. Corpus checkpoints run the named suites
       new run alone receives the signal or update.
     - _Requirements: 13.30_
 
+  - [x] 3.22 Use Temporal's public standalone activity division.
+    - _Requirements: 8.5, 8.7, 8.8, 9.1_
+    - DONE. The memory and DSQL stores compare and group the public keyword.
+      Shared list and count cases cover both spellings, ranges, prefixes,
+      negation and the stored key. SQL checks keep the scope on that key.
+      The gRPC test checks the projected list map and the original Describe map.
+
 - [ ] 4. Admit starts for a pending child ID under 13.26 as specified in [tasks 2 and 6 of `v132-child-workflow-ids`](../v132-child-workflow-ids/tasks.md).

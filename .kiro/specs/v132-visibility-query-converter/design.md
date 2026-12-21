@@ -699,6 +699,49 @@ archetype because the response and field aliases are specific to that kind
 of execution. For example, an activity query naming a scheduler division
 returns no schedulers. This restriction applies to lists and counts.
 
+**Standalone activity division.** The public keyword is `3332429922`.
+For example, `NamespaceDivision STARTS_WITH '333'` finds the same activities
+as `TemporalNamespaceDivision = '3332429922'`. The name `activity.activity`
+has that unsigned decimal fingerprint under `farm.Fingerprint32` in
+`github.com/dgryski/go-farm` at `3414d57e47da`
+(`chasm/lib/activity/library.go:27-35`, `chasm/library.go:58-60`,
+`chasm/registrable_component.go:191-194,205-207`, `chasm/tree.go:3118-3121` and
+`service/history/visibility_queue_task_executor.go:482-486 @ v1.32.0`).
+
+Both stores map the activity row to that keyword before comparing or
+grouping. Equality, inequality, `IN`, `NOT IN`, ordered comparisons,
+`BETWEEN` and prefix tests including their negations all compare text.
+For example, `BETWEEN '33' AND '34'` includes the activity and
+`NOT IN ('356119067')` keeps it. Rewriting a query literal would give the
+wrong answer for a prefix or range. DSQL uses the same `CASE` expression
+in the predicate and grouping. The separate endpoint predicate uses
+the stored FNV-1a key `356119067` even for a named division
+(`common/persistence/visibility/store/query/converter.go:104-115,129-135,401-465,507-509`
+and `common/persistence/visibility/store/sql/query_converter.go:162-201 @ v1.32.0`).
+
+Storage keys, component references, task tokens and embedder queries keep
+their FNV values so existing runs and references resolve unchanged. Only
+the standalone activity has a public CHASM list and count here. Schedules
+use the workflow division `TemporalScheduler` and Nexus operations have
+no corresponding public archetype query in Tokeira. Tokeira-specific
+components keep FNV because no Temporal division identifies them.
+
+Activity lists include the public keyword in the search attributes.
+Temporal assigns the division when projecting the row and separates only
+numbered CHASM attributes such as `TemporalKeyword01` from the public map.
+The predefined division keeps its name. Tokeira writes the keyword into
+each list summary, overriding a supplied division without changing the
+stored attributes. Describe reads the start's attributes directly. For
+example, a start with no search attributes has a division in List and
+an empty map in Describe
+(`common/searchattribute/search_attirbute.go:46-55`,
+`common/persistence/visibility/visibility_manager_impl.go:197-199,217-221,239-240,272-282`,
+`common/searchattribute/sadefs/constants.go:181,314-320,375-385`,
+`common/searchattribute/mapper.go:149-159`,
+`chasm/visibility_manager.go:117-118`, `chasm/lib/activity/frontend.go:191-214`,
+`chasm/lib/activity/activity.go:199-203,1837-1839,1874` and
+`chasm/visibility.go:236-242 @ v1.32.0`).
+
 History is authority (`AGENTS.md` §3): nothing here writes; the converter reads
 projection rows that are derived from committed transitions. The kernel is untouched
 (`AGENTS.md` §2). Storage: no migration and no schema change; the design reads the
@@ -964,9 +1007,8 @@ Steps, in the order requirements Requirement 1.5 fixes:
    BY or ORDER BY) is `TemporalNamespaceDivision`. On `QuerySurface::Workflow`, when it
    is not, it conjoins `IsNull { TemporalNamespaceDivision }` to the user expression
    (an absent expression becomes just that condition). On `QuerySurface::Activity`, a
-   division comparison compiles to an `archetype_id` comparison against the decimal
-   value (a non-decimal value matches nothing, `NO_ARCHETYPE_MATCH`); no default
-   condition is added because the forced scope already selects the archetype.
+   division comparison uses the public keyword described above. The forced
+   scope already selects the stored archetype.
 7. The caller's forced archetype is set on `CompiledFilter.archetype` after
    compilation, as today; the parser cannot reach it.
 

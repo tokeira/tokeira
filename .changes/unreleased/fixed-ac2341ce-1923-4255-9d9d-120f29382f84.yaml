@@ -1,0 +1,5 @@
+kind: fixed
+body: Standalone activity lists, filters and counts use Temporal's namespace division. During a rolling upgrade, older nodes still answer with the FNV value.
+time: 2026-12-21T18:40:04+00:00
+custom:
+    Slice: ac2341ce-1923-4255-9d9d-120f29382f84

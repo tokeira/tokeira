@@ -25,6 +25,15 @@ use uuid::Uuid;
 /// The predefined keyword used for workflow visibility partitions.
 pub(crate) const NAMESPACE_DIVISION: &str = "TemporalNamespaceDivision";
 
+/// FNV-1a/32 of `activity.activity` in the CHASM registry. This stays the
+/// scope key even when a query explicitly names a public division.
+pub(crate) const STORED_ACTIVITY_ARCHETYPE: ArchetypeId = ArchetypeId(356_119_067);
+
+/// Decimal FarmHash fingerprint of the same name. Visibility compares the
+/// keyword as text, including for ranges and prefixes (chasm/lib/activity/library.go:27-35,
+/// chasm/registrable_component.go:205-207 and service/history/visibility_queue_task_executor.go:482-486 @ v1.32.0).
+pub(crate) const ACTIVITY_DIVISION: &str = "3332429922";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AttrId(pub u64);
 

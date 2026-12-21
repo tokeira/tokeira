@@ -2200,7 +2200,7 @@ mod tests {
     use crate::namespace_cache::{InMemoryNamespaceCache, ResolvedNamespace};
 
     use super::*;
-    use tokeira_runtime::{nexus_content_type_header, parse_media_type};
+    use tokeira_runtime::{nexus_content_headers, nexus_content_type_header, parse_media_type};
 
     #[derive(Debug)]
     struct RecordingAuthorizer {
@@ -3023,15 +3023,16 @@ mod tests {
             "/namespaces/default/task-queues/queue/nexus-services/service/operation".to_owned(),
             Vec::new(),
         );
-        start.headers = vec![
-            (
-                "Content-Type".to_owned(),
-                "application/x-unknown".to_owned(),
-            ),
-            ("Content-X".to_owned(), String::new()),
-        ];
-        // Unknown content keeps even empty values (common/nexus/payload_serializer.go:37-39,93-96
-        // @ v1.32.0). Go counts the value tag and zero length that prost omits.
+        // The transport separates content from routing headers. Even an empty
+        // first value becomes metadata (common/nexus/nexusrpc/api.go:53-62 and
+        // common/nexus/payload_serializer.go:37-39,92-97 @ v1.32.0).
+        let http = http::Request::builder()
+            .header("Content-Type", "application/x-unknown")
+            .header("Content-X", "")
+            .body(())
+            .unwrap();
+        start.content_headers = nexus_content_headers(http.headers());
+        // Go counts the value tag and zero length that prost omits.
         let metadata_size = http_body_to_payload(&start).unwrap().encoded_len() + 2;
         let limit = MAX_NEXUS_PAYLOAD_BYTES;
         for size in [limit - 1, limit, limit + 1] {

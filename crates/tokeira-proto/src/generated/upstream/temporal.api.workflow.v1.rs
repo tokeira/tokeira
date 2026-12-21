@@ -764,7 +764,7 @@ pub struct WorkflowExecutionOptions {
     /// `BatchOperationUpdateWorkflowExecutionOptions`, etc., use a mask that covers the entire field.
     #[prost(message, optional, tag = "3")]
     pub time_skipping_config: ::core::option::Option<
-        super::super::common::v1::TimeSkippingConfig,
+        crate::time_skipping::TimeSkippingConfig,
     >,
 }
 /// Used to override the versioning behavior (and pinned deployment version, if applicable) of a

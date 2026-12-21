@@ -298,13 +298,57 @@ silently misreads the run.
 
 ## Wire notes
 
-- `temporal.api.common.v1.TimeSkippingConfig` carries `enabled` at tag 1,
-  `fast_forward_config` at 2, `disable_propagation` at 3 and
-  `max_session_skip_count` at 4
-  (`proto/upstream/temporal/api/common/v1/message.proto:421-445`). Presence alone
-  triggers the refusal, including an empty message.
-- `PollWorkflowExecutionTimeSkippingResponse`, `FastForwardPollingResult`,
-  `TimeSkippingInfo` and `TimeSkippingStatePropagation` are never written.
+The frontend checks for time-skipping settings after earlier validation
+(`service/frontend/workflow_handler.go:699-715 @ v1.32.0`).
+For example, `12 02 08 01` sets a one-second `fast_forward`
+in API v1.63.0. The decoder keeps both messages present, skips the seconds
+and leaves the fast-forward ID empty. A valid start receives Time_Skipping_Refusal.
+
+All four layouts use tag 1 for the `enabled` boolean.
+
+| API releases | Tag 2 | Tag 3 | Tag 4 | Tag 5 | Tag 6 |
+|---|---|---|---|---|---|
+| v1.62.8–v1.62.11 | `disable_propagation` (bool) | Absent | `max_skipped_duration` | `max_elapsed_duration` | `max_target_time` (timestamp) |
+| v1.62.12–v1.62.14 | Reserved | Absent | `max_skipped_duration` | `max_elapsed_duration` | Reserved |
+| v1.63.0–v1.63.4 | `fast_forward` (duration) | `disable_child_propagation` or `disable_propagation` (bool) | Absent | Absent | Absent |
+| v1.63.5–v1.64.6 | `fast_forward_config` (message) | `disable_propagation` (bool) | `max_session_skip_count` (int32) | Absent | Absent |
+
+See `workflow/v1/message.pb.go:2200-2210,2314-2329` in API v1.62.8 and
+`:2218-2228,2305-2314` in v1.62.12, and
+`proto/upstream/temporal/api/common/v1/message.proto:421-464` in v1.63.5.
+A bool at tag 2 does not create a fast-forward message. A duration at
+that tag does, because both messages are length-delimited. Inside it,
+`seconds` and `nanos` are varints at tags 1 and 2 (protobuf-go v1.36.11
+`types/known/durationpb/duration.pb.go:149,156`). Both are skipped where
+`id` and `duration` require length-delimited values. The nested boolean
+`enable_fast_forward_propagation` at tag 3 in v1.64.4–v1.64.6 is unknown.
+
+Only `TimeSkippingConfig` has a generator mapping. One wire-type check
+covers it and its nested `FastForwardConfig`. A private adapter borrows
+the generated fast-forward message and delegates matching fields to its
+decoder so repeated values merge in place. Mismatches follow the unknown
+field path at both levels (protobuf-go v1.36.11
+`internal/impl/codec_field.go:175-192`, `internal/impl/codec_gen.go:32-35,611-618,5053-5064`
+and `internal/impl/decode.go:176-230`). A descriptor test checks names,
+numbers, types and labels for both messages.
+
+**Decision on decoder limits.** Both levels use prost's request limits.
+The nested merge checks the declared length and consumes one level of
+the enclosing recursion budget. Skipping a field cannot restart the
+budget or bypass the request's field-number checks. Prost starts with
+100 levels and accepts field numbers through 2²⁹ − 1 (prost 0.14.3
+`src/lib.rs:30`, `src/encoding.rs:100-127,139-198,797-818`).
+Protobuf-go starts a skipped group with a depth budget of 10,000 and
+accepts field numbers through 2³¹ − 1 inside it (v1.36.11
+`encoding/protowire/wire.go:28,113-149,168-177,525-531`). Keeping prost's
+checks bounds recursion across the entire request and avoids a separate
+parser for skipped fields.
+
+**Decision on unknown bytes.** Protobuf-go can retain skipped fields.
+Tokeira drops them like its other prost bindings. Every request setting
+the config is refused, so no accepted settings are lost and no run stores
+them. `PollWorkflowExecutionTimeSkippingResponse`, `FastForwardPollingResult`,
+`TimeSkippingInfo` and `TimeSkippingStatePropagation` are never written.
 
 ## Correctness Properties
 
@@ -374,12 +418,25 @@ metadata for the previous layout.
 
 **Validates: Requirements 9.5–9.7 and Data Models**
 
+### Property 7: Time-skipping settings preserve the wire contract
+
+*For any* settings value, encoding and length match prost's derive and
+decoding returns that value. *For any* sequence of correctly typed fields,
+including repetitions, both decoders agree. Inserting a complete field with
+a mismatched wire type in the settings or their fast-forward message leaves
+the surrounding fields unchanged. Truncating a field inside its key or
+value yields a decode error without a panic.
+
+**Validates: Requirements 1.6, 1.7, 3.5**
+
 ## Testing Strategy
 
 - Properties 1–3 drive the edge translators directly. Property 4 exercises the
   edge and runtime through the in-memory store. Kernel tests cover Property 5.
   `tokeira-storage` codec tests cover Property 6, with batches encoded in both
   layouts and the frozen fixtures.
+- Property 7 uses a derived reference message in the edge tests. Raw gRPC
+  requests exercise every admission path, including both kinds of batch.
 - Unit tests pin Time_Skipping_Refusal, the partial-update text, the pagination
   text with the namespace name, the multi-op failure shape and the limit constant.
 - In-process gRPC and HTTP tests in

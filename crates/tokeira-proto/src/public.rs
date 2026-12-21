@@ -30,6 +30,7 @@ pub mod temporal {
         }
         pub mod common {
             pub mod v1 {
+                pub use crate::time_skipping::TimeSkippingConfig;
                 include!("generated/upstream/temporal.api.common.v1.rs");
             }
         }

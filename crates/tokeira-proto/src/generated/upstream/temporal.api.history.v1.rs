@@ -237,7 +237,7 @@ pub struct WorkflowExecutionStartedEventAttributes {
     /// will be reflected in the WorkflowExecutionOptionsUpdatedEvent.
     #[prost(message, optional, tag = "41")]
     pub time_skipping_config: ::core::option::Option<
-        super::super::common::v1::TimeSkippingConfig,
+        crate::time_skipping::TimeSkippingConfig,
     >,
     /// The time-skipping state propagated from a previous run of this workflow. This can be nil
     /// if no time skipping has occurred or there is no previous run.
@@ -1093,7 +1093,7 @@ pub struct StartChildWorkflowExecutionInitiatedEventAttributes {
     /// The propagated time-skipping configuration for the child workflow.
     #[prost(message, optional, tag = "21")]
     pub time_skipping_config: ::core::option::Option<
-        super::super::common::v1::TimeSkippingConfig,
+        crate::time_skipping::TimeSkippingConfig,
     >,
     /// The time-skipping state propagated from the parent workflow. This can be nil if no time skipping
     /// has occurred or there is no previous run.
@@ -1301,7 +1301,7 @@ pub struct WorkflowExecutionOptionsUpdatedEventAttributes {
     /// TimeSkippingConfig override upserted in this event. Represents the full config.
     #[prost(message, optional, tag = "7")]
     pub time_skipping_config: ::core::option::Option<
-        super::super::common::v1::TimeSkippingConfig,
+        crate::time_skipping::TimeSkippingConfig,
     >,
     /// Indicates the time skipping config was updated by the recent call to update
     /// workflow execution options.

@@ -1,0 +1,5 @@
+kind: fixed
+body: Older clients that set time-skipping options receive UNIMPLEMENTED when the feature is disabled, as in Temporal, instead of an internal decoding error.
+time: 2026-12-21T21:04:42+00:00
+custom:
+    Slice: 2f091e21-02e5-4e03-a1a7-e029c7928a9b

@@ -160,6 +160,12 @@ fn generate(workspace_root: &Path, outputs: &Outputs) -> Result<()> {
         .build_server(true)
         .btree_map(".")
         .emit_rerun_if_changed(false)
+        // Older clients use different wire types for tags 2 and 4. Keep
+        // the exception local to the message that needs to accept them.
+        .extern_path(
+            ".temporal.api.common.v1.TimeSkippingConfig",
+            "crate::time_skipping::TimeSkippingConfig",
+        )
         .out_dir(&upstream_out)
         .compile_fds(upstream.set)
         .context("generate upstream Temporal bindings")?;

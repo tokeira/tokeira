@@ -521,48 +521,6 @@ pub struct OnConflictOptions {
     #[prost(bool, tag = "3")]
     pub attach_links: bool,
 }
-/// The configuration for time skipping of an execution.
-/// When time skipping is enabled, virtual time advances automatically whenever there is no in-flight work.
-/// Options like fast_forward, disable_propagation, and max_session_skip_count are provided for granular
-/// control of the execution's time skipping behavior. See each field's comment for a detailed explanation.
-///
-/// An example of workflows with time skipping:
-/// For workflows, an execution is a chain of runs including retries, cron, and continue-as-new.
-/// In-flight work includes activities, child workflows, Nexus operations, signal/cancel external workflow operations, etc.
-/// User timers are not classified as in-flight work and will be skipped over; the virtual clock may also skip to the
-/// time point of the registered fast-forward when there is no in-flight work.
-/// Whenever time is skipped, the skip count is incremented by one; max_session_skip_count bounds the number of skips allowed within a single time-skipping session.
-/// For child workflows, by default, if the parent execution is skipping time, the child execution will also skip time,
-/// but a parent's fast_forward won't affect its child's execution. A flag is provided to disable propagation of the
-/// "enabled" flag to child workflows; regardless of that flag, a child workflow inherits the virtual time from the
-/// parent execution as its start time.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct TimeSkippingConfig {
-    /// Enables or disables time skipping for this workflow execution.
-    #[prost(bool, tag = "1")]
-    pub enabled: bool,
-    /// An optional opt-in to control time-skipping behavior through fast-forward; see its definition for details.
-    #[prost(message, optional, tag = "2")]
-    pub fast_forward_config: ::core::option::Option<FastForwardConfig>,
-    /// By default, executions started by another execution (e.g. a child workflow of a parent workflow or
-    /// a schedule with the time-skipping policy enabled) inherit the "enabled" flag and skip time when possible.
-    /// This flag disables that inheritance.
-    #[prost(bool, tag = "3")]
-    pub disable_propagation: bool,
-    /// The maximum number of skips allowed every time this field is updated. It protects the execution from
-    /// situations like unlimited retries when backoff is skipped.
-    ///
-    /// Every time the execution skips time, the skip count is incremented by one, and when it reaches
-    /// max_session_skip_count, time skipping stops. Whenever this config field is updated, the accumulated
-    /// skip count is cleared, marking the start of a new session.
-    /// For an execution with a chain of runs (retry, cron, continue-as-new), the count is accumulated
-    /// across all runs within the same session.
-    ///
-    /// If this field is not set, the server applies a large default value (e.g. 100). The default can
-    /// be changed through dynamic config, and is overridden by this field when set.
-    #[prost(int32, tag = "4")]
-    pub max_session_skip_count: i32,
-}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FastForwardConfig {
     /// A client-supplied ID, required field, set alongside `duration`. It is used to poll for
@@ -609,7 +567,9 @@ pub struct TimeSkippingInfo {
     /// skipping time — e.g. it is set to false once `max_session_skip_count` is reached, the fast-forward
     /// completes, or a client call disables time skipping.
     #[prost(message, optional, tag = "2")]
-    pub effective_config: ::core::option::Option<TimeSkippingConfig>,
+    pub effective_config: ::core::option::Option<
+        crate::time_skipping::TimeSkippingConfig,
+    >,
     /// The execution's current fast-forward, if any. Unset if time skipping is enabled without a fast-forward.
     #[prost(message, optional, tag = "4")]
     pub fast_forward_info: ::core::option::Option<TimeSkippingFastForwardInfo>,

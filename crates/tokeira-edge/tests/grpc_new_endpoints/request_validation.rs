@@ -56,6 +56,9 @@ mod command_validation;
 #[path = "keyword_list_presence.rs"]
 mod keyword_list_presence;
 
+#[path = "time_skipping.rs"]
+mod time_skipping;
+
 const TIME_SKIPPING: &str = "The Time-Skipping feature is not enabled for namespace.";
 const QUEUE: &str = "validation";
 #[cfg(feature = "test-support")]

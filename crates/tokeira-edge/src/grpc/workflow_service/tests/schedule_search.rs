@@ -1,10 +1,13 @@
 //! Schedule search failures through the WorkflowService RPC handlers, and
 //! the searches they run off the async worker.
 
-use std::{future::Future, pin::pin, task::Poll};
+use std::{future::Future, pin::pin, sync::Arc, task::Poll};
 
 use prost_types::Timestamp;
 use tokeira_conformance::{OverrideValue, overrides};
+use tokeira_projection::{
+    InMemoryVisibilityStore, SearchAttrType, VisibilityQueryService, VisibilityStore,
+};
 use tokeira_proto::{
     common::{Payload, SearchAttributes, WorkflowType},
     public::temporal::api::schedule::v1::{
@@ -14,14 +17,15 @@ use tokeira_proto::{
     taskqueue::TaskQueue,
     workflow::NewWorkflowExecutionInfo,
     workflowservice::{
-        CreateScheduleRequest, DescribeScheduleRequest, ListScheduleMatchingTimesRequest,
-        PatchScheduleRequest, UpdateScheduleRequest,
+        CountSchedulesRequest, CreateScheduleRequest, DescribeScheduleRequest,
+        ListScheduleMatchingTimesRequest, ListSchedulesRequest, PatchScheduleRequest,
+        UpdateScheduleRequest,
     },
 };
 use tokeira_runtime::conformance::{OverrideReads, install};
 use tonic::{Code, Request};
 
-use super::{WorkflowServiceGrpc, WorkflowServiceGrpcApi};
+use super::{WorkflowServiceGrpc, WorkflowServiceGrpcApi, standalone::visibility_service};
 use crate::workflow_service::schedule_test_service;
 use tokeira_runtime::reconcile_running_workflows;
 
@@ -54,6 +58,78 @@ fn calendar_schedule(mirrored: bool) -> Schedule {
             )),
         }),
         ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn schedule_list_and_count_resolve_custom_id_and_paused() {
+    let store = InMemoryVisibilityStore::default();
+    for (name, kind) in [
+        ("ScheduleId", SearchAttrType::Int),
+        ("SchedulePaused", SearchAttrType::Keyword),
+    ] {
+        store
+            .register_attr(tokeira_types::DEFAULT_NAMESPACE_ID, name.into(), kind)
+            .await
+            .unwrap();
+    }
+    let grpc = visibility_service(Arc::new(VisibilityQueryService::new(store)));
+    let json = |value: &str| Payload {
+        metadata: [("encoding".into(), b"json/plain".to_vec())].into(),
+        data: value.as_bytes().to_vec(),
+        ..Default::default()
+    };
+    for (id, attributes) in [
+        (
+            "nightly",
+            Some(SearchAttributes {
+                indexed_fields: [
+                    ("ScheduleId".into(), json("5")),
+                    ("SchedulePaused".into(), json("\"hold\"")),
+                ]
+                .into(),
+            }),
+        ),
+        ("daily", None),
+    ] {
+        grpc.create_schedule(Request::new(CreateScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: id.into(),
+            schedule: Some(calendar_schedule(false)),
+            request_id: id.into(),
+            search_attributes: attributes,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    }
+    for (query, expected) in [
+        (
+            "ScheduleId = 5 AND SchedulePaused = 'hold' AND TemporalSchedulePaused = false",
+            "nightly",
+        ),
+        ("ScheduleId IS NULL AND SchedulePaused IS NULL", "daily"),
+    ] {
+        let list = grpc
+            .list_schedules(Request::new(ListSchedulesRequest {
+                namespace: "default".into(),
+                query: query.into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.schedules.len(), 1);
+        assert_eq!(list.schedules[0].schedule_id, expected);
+        let count = grpc
+            .count_schedules(Request::new(CountSchedulesRequest {
+                namespace: "default".into(),
+                query: query.into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(count.count, 1);
     }
 }
 

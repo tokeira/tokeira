@@ -652,7 +652,6 @@ async fn fire_schedule(
             tokeira_types::DEFAULT_NAMESPACE_ID,
             id,
             now,
-            now,
             false,
         )
         .await

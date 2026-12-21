@@ -3948,6 +3948,27 @@ mod tests {
                 present.then_some(&tokeira_types::SearchAttrValue::KeywordList(Vec::new())),
                 "{data}"
             );
+            let mut update = update_request();
+            update.search_attributes = Some(attribute("Tags", data.as_bytes()));
+            start_of(update.schedule.as_mut().unwrap().action.as_mut().unwrap())
+                .search_attributes = update.search_attributes.clone();
+            let attrs = admit_update_schedule_request(&visibility, namespace, &mut update)
+                .await
+                .unwrap();
+            let (_, _, _, replacement) = update_schedule_with_attributes(
+                update,
+                namespace,
+                OffsetDateTime::UNIX_EPOCH,
+                Some(attrs),
+            )
+            .unwrap();
+            let action = replacement.action.start_workflow;
+            assert_eq!(replacement.search_attributes, admitted.schedule, "{data}");
+            assert_eq!(action.search_attributes, admitted.schedule, "{data}");
+            assert_eq!(
+                action.search_attribute_clears.contains_key("Tags"),
+                !present
+            );
         }
     }
 

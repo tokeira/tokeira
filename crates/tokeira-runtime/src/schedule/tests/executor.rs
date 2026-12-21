@@ -38,6 +38,43 @@ impl Fixture {
         self.store.describe(self.key.0, &self.key.1).unwrap()
     }
 
+    async fn waiting() -> Self {
+        let f = Self::new(10, OverlapPolicy::BufferOne);
+        for _ in 0..2 {
+            f.tick(10).await;
+            f.read().info.search.executor.settle().await;
+        }
+        assert_eq!(f.read().info.buffer_size, 1);
+        f
+    }
+
+    async fn close_and_expect_release(self) {
+        let waiting = self.read();
+        let (started, release) = self.store.hold_next_start();
+        complete_next_task(
+            &self.runtime,
+            self.key.0,
+            &waiting.action.start_workflow.task_queue,
+            |_| tokeira_kernel::WorkflowCommand::FailWorkflow {
+                failure: failure_payload("finished"),
+            },
+        )
+        .await;
+        tokio::time::timeout(StdDuration::from_secs(1), started.notified())
+            .await
+            .expect("the watcher releases the start without a timer");
+        release.notify_one();
+        waiting.info.search.executor.settle().await;
+        let info = self.read().info;
+        assert_eq!(info.action_count, 2);
+        assert_eq!(info.buffer_size, 0);
+        assert_eq!(
+            info.recent_actions[0].start_workflow_status,
+            WorkflowExecutionStatus::Failed
+        );
+        self.stop().await;
+    }
+
     async fn tick(&self, seconds: u64) {
         let last = self.clock.now();
         tokio::time::advance(StdDuration::from_secs(seconds)).await;
@@ -57,6 +94,7 @@ impl Fixture {
     }
 
     async fn stop(mut self) {
+        self.store.delete(self.key.0, &self.key.1).unwrap();
         shutdown(Arc::get_mut(&mut self.runtime).unwrap()).await;
     }
 }
@@ -461,5 +499,281 @@ async fn an_idle_wake_skips_refresh_and_the_next_start_sees_a_finished_run() {
     assert_eq!(info.action_count, 2);
     assert_eq!(info.overlap_skipped, 0);
     assert_ne!(info.running_workflows, running);
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlap_follows_a_continuation_and_leaves_a_reused_id_alone() {
+    let f = Fixture::new(10, OverlapPolicy::CancelOther);
+    f.tick(10).await;
+    f.read().info.search.executor.settle().await;
+    let first = f.read();
+    let targets = &first.info.running_workflows;
+    let original = &targets[0];
+    let queue = &first.action.start_workflow.task_queue;
+    continue_scheduled_run(&f.runtime, f.key.0, queue).await;
+    let request =
+        || schedule_request_context(f.clock.now(), f.runtime.identities().as_ref(), &first);
+    let latest = || async {
+        let key = f
+            .runtime
+            .repo()
+            .find_latest_run(f.key.0, &original.workflow_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let LoadedRun::Existing(state) = f.runtime.repo().load_run(key).await.unwrap() else {
+            panic!("missing current run");
+        };
+        state
+    };
+    assert_ne!(latest().await.run_id, original.run_id);
+    cancel_workflows(&f.runtime, targets, request()).await;
+    assert!(latest().await.cancel_requested);
+    terminate_workflows(&f.runtime, targets, request()).await;
+    assert_eq!(latest().await.status, ExecutionStatus::Terminated);
+    f.signal(SchedulePatch {
+        trigger_immediately: Some(TriggerImmediately {
+            scheduled_time: Some(first.info.recent_actions[0].schedule_time),
+            overlap_policy: None,
+        }),
+        ..Default::default()
+    })
+    .finish()
+    .await;
+    let reused = latest().await;
+    assert_ne!(chain_root(&reused), original.run_id);
+    assert!(reused.status.is_open());
+    let closed = load_chain_latest_run(&f.runtime, original)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed.status, ExecutionStatus::Terminated);
+    cancel_workflows(&f.runtime, targets, request()).await;
+    terminate_workflows(&f.runtime, targets, request()).await;
+    assert_eq!(latest().await, reused);
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_start_wakes_on_the_last_run_without_a_tick() {
+    let f = Fixture::waiting().await;
+    let waiting = f.read();
+    let queue = &waiting.action.start_workflow.task_queue;
+    continue_scheduled_run(&f.runtime, f.key.0, queue).await;
+    assert_eq!(f.read().info.action_count, 1);
+    f.close_and_expect_release().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_wake_cannot_consume_a_new_watch_on_the_same_chain() {
+    let f = Fixture::waiting().await;
+    let waiting = f.read();
+    let running = load_chain_latest_run(&f.runtime, &waiting.info.running_workflows[0])
+        .await
+        .unwrap()
+        .unwrap();
+    let executor = &waiting.info.search.executor;
+    let done = executor.begin();
+    // On this single-threaded runtime the queued wake cannot run until
+    // we yield. Replace its subscription under the same schedule guard.
+    f.runtime.schedule_watchers.closed(&running);
+    {
+        let current = f.store.schedules.get_mut(&f.key).unwrap();
+        executor.watcher.clear();
+        assert!(executor.watcher.arm(&f.store, &f.runtime, &f.key, &current));
+    }
+    f.store.executor_tasks.close();
+    f.store.executor_tasks.wait().await;
+    f.store.executor_tasks.reopen();
+    {
+        let current = f.store.schedules.get_mut(&f.key).unwrap();
+        assert!(!executor.watcher.arm(&f.store, &f.runtime, &f.key, &current));
+    }
+    executor.idle();
+    drop(done);
+    f.close_and_expect_release().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_notification_that_finds_the_chain_open_renews_the_watch() {
+    let f = Fixture::waiting().await;
+    let waiting = f.read();
+    let original = &waiting.info.running_workflows[0];
+    let task = f
+        .runtime
+        .poll_workflow_task(
+            tokeira_types::QueueKey {
+                namespace_id: f.key.0,
+                task_queue: waiting.action.start_workflow.task_queue.clone(),
+                task_kind: tokeira_types::TaskKind::Workflow,
+                deployment: None,
+                build_id: None,
+            },
+            tokeira_types::WorkerIdentity("worker".into()),
+            StdDuration::from_secs(5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let base = task.token.run_key;
+    let fork_event_id = task.token.started_event_id + 1;
+    f.runtime
+        .complete_workflow_task(task_completion(task.token, vec![]))
+        .await
+        .unwrap();
+    let now = f.clock.now();
+    let new_run_id = RunId::new();
+    f.runtime
+        .reset_workflow(
+            ExecutionRef {
+                namespace_id: f.key.0,
+                workflow_id: original.workflow_id.clone(),
+                run_id: Some(original.run_id),
+            },
+            tokeira_kernel::ResetRequest {
+                fork_event_id,
+                new_run_id,
+                reapply_exclude_signal: false,
+                reapply_exclude_update: false,
+                reapply_exclude_all: false,
+                post_reset_versioning_overrides: Vec::new(),
+                expected_current_run_key: None,
+                reason: "reset".into(),
+                request: RequestContext::unattributed(now),
+                now,
+            },
+        )
+        .await
+        .unwrap();
+    let LoadedRun::Existing(base) = f.runtime.repo().load_run(base).await.unwrap() else {
+        panic!("missing reset base");
+    };
+    assert_eq!(base.status, ExecutionStatus::Terminated);
+    let reset = load_chain_latest_run(&f.runtime, original)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reset.run_id, new_run_id);
+    assert!(reset.is_open());
+
+    // Reset publishes outside the lane and sends no close. Inject a
+    // notification here to exercise a wake that finds the chain open.
+    let before = search::probe::RUN_READS.get();
+    f.runtime.schedule_watchers.closed(&base);
+    f.store.executor_tasks.close();
+    f.store.executor_tasks.wait().await;
+    f.store.executor_tasks.reopen();
+    assert!(search::probe::RUN_READS.get() > before);
+    assert_eq!(f.read().info.buffer_size, 1);
+    f.close_and_expect_release().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_chain_read_on_wake_rechecks_the_close_without_a_tick() {
+    let f = Fixture::waiting().await;
+    search::probe::FAIL_RUN_READ.set(true);
+    f.close_and_expect_release().await;
+    assert!(!search::probe::FAIL_RUN_READ.get());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_executor_picks_up_the_close_without_another_signal_or_tick() {
+    let f = Fixture::waiting().await;
+    let waiting = f.read();
+    let mut permits = Vec::new();
+    while let Ok(permit) = f.store.search_permits.clone().try_acquire_owned() {
+        permits.push(permit);
+    }
+    // This interval contains no match. A newly admitted start would
+    // refresh the running set independently of the watch.
+    let pending = f.signal(SchedulePatch {
+        backfill_request: vec![BackfillRequest {
+            start_time: f.clock.now() - Duration::seconds(4),
+            end_time: f.clock.now() - Duration::seconds(2),
+            overlap_policy: None,
+        }],
+        ..Default::default()
+    });
+    f.store.wait_for_executor_search().await;
+    terminate_workflows(
+        &f.runtime,
+        &waiting.info.running_workflows,
+        RequestContext::unattributed(f.clock.now()),
+    )
+    .await;
+    // The executor owns one token until it finishes. Wait for the
+    // callback's token to drop while that executor is still blocked.
+    while f.store.executor_tasks.len() > 1 {
+        tokio::task::yield_now().await;
+    }
+    assert!(waiting.info.search.executor.busy());
+    drop(permits);
+    pending.finish().await;
+    let info = f.read().info;
+    assert_eq!(info.action_count, 2);
+    assert_eq!(info.buffer_size, 0);
+    assert_eq!(
+        info.recent_actions[1].schedule_time,
+        waiting.info.buffered_actions[0].schedule_time
+    );
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn skip_observes_a_close_during_the_search_permit_wait() {
+    let f = Fixture::new(10, OverlapPolicy::Skip);
+    f.tick(10).await;
+    f.read().info.search.executor.settle().await;
+    let running = f.read().info.running_workflows;
+    let mut permits = Vec::new();
+    while let Ok(permit) = f.store.search_permits.clone().try_acquire_owned() {
+        permits.push(permit);
+    }
+    let pending = f.signal(SchedulePatch {
+        backfill_request: vec![BackfillRequest {
+            start_time: f.clock.now() - Duration::seconds(11),
+            end_time: f.clock.now() - Duration::seconds(9),
+            overlap_policy: None,
+        }],
+        ..Default::default()
+    });
+    f.store.wait_for_executor_search().await;
+    terminate_workflows(
+        &f.runtime,
+        &running,
+        RequestContext::unattributed(f.clock.now()),
+    )
+    .await;
+    drop(permits);
+    pending.finish().await;
+    let info = f.read().info;
+    assert_eq!(info.overlap_skipped, 0);
+    assert_eq!(info.action_count, 2);
+    assert_ne!(info.running_workflows, running);
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminate_other_observes_a_close_before_the_watch_is_armed() {
+    let f = Fixture::new(10, OverlapPolicy::TerminateOther);
+    f.tick(10).await;
+    let executor = f.read().info.search.executor;
+    executor.settle().await;
+    continue_scheduled_run(
+        &f.runtime,
+        f.key.0,
+        &f.read().action.start_workflow.task_queue,
+    )
+    .await;
+    f.tick(10).await;
+    executor.settle().await;
+    let info = f.read().info;
+    assert_eq!(
+        info.recent_actions[0].start_workflow_status,
+        WorkflowExecutionStatus::Terminated
+    );
+    assert_eq!(info.action_count, 2);
+    assert_eq!(info.buffer_size, 0);
     f.stop().await;
 }

@@ -132,11 +132,14 @@ impl ScheduleDispatch {
 // The entry is always locked before changing ownership. A watch receiver
 // contains no work. Closing its sender also wakes observers on shutdown.
 #[derive(Debug, Default)]
-pub(super) struct Executor(Mutex<Option<watch::Receiver<()>>>);
+pub(super) struct Executor {
+    pending: Mutex<Option<watch::Receiver<()>>>,
+    pub(super) watcher: super::watcher::Watch,
+}
 
 impl Executor {
     fn tail(&self) -> Option<watch::Receiver<()>> {
-        self.0.lock().expect("schedule executor").clone()
+        self.pending.lock().expect("schedule executor").clone()
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -145,13 +148,17 @@ impl Executor {
 
     pub(super) fn begin(&self) -> watch::Sender<()> {
         let (done, pending) = watch::channel(());
-        let previous = self.0.lock().expect("schedule executor").replace(pending);
+        let previous = self
+            .pending
+            .lock()
+            .expect("schedule executor")
+            .replace(pending);
         debug_assert!(previous.is_none());
         done
     }
 
     pub(super) fn idle(&self) {
-        self.0.lock().expect("schedule executor").take();
+        self.pending.lock().expect("schedule executor").take();
     }
 
     pub(super) async fn settle(&self) {
@@ -430,7 +437,8 @@ impl Decision {
         let key = (definition.namespace_id, definition.schedule_id.clone());
         loop {
             if self.terminate || self.cancel {
-                let request = schedule_request_context(now, runtime.identities().as_ref());
+                let request =
+                    schedule_request_context(now, runtime.identities().as_ref(), definition);
                 let targets = &definition.info.running_workflows;
                 if self.terminate {
                     terminate_workflows(runtime, targets, request).await;
@@ -560,8 +568,8 @@ impl ScheduleStore {
     }
 
     async fn drain<R: RunRepository + 'static>(
-        &self,
-        runtime: &TokeiraRuntime<R>,
+        self: &Arc<Self>,
+        runtime: &Arc<TokeiraRuntime<R>>,
         key: &ScheduleKey,
         executor: &Arc<Executor>,
         mut work: Work,
@@ -702,7 +710,7 @@ impl ScheduleStore {
                 break;
             }
             let finished = runtime.clock().now();
-            if current.info.pending.is_some() {
+            if current.info.pending.is_some() || current.info.refresh_requested {
                 work = Work::Signal;
             } else if admitted && current.timer_may_be_due(now, finished) {
                 // The next pass owns only the newly elapsed interval. A
@@ -711,6 +719,33 @@ impl ScheduleStore {
                 // (service/worker/scheduler/workflow.go:214,383-388,811-844 @ v1.32.0).
                 work = Work::Tick(now);
                 now = finished;
+            } else if executor.watcher.arm(self, runtime, key, &current) {
+                // Subscribe before checking the first incumbent again.
+                // A close before registration is visible in this read,
+                // one after it also signals the owner. A still-open run
+                // must not cause a second overlap decision or count a wake.
+                let first = current.info.running_workflows[0].clone();
+                drop(current);
+                let open = super::load_chain_latest_run(runtime, &first)
+                    .await
+                    .map_or(true, |state| {
+                        state.is_some_and(|state| state.status.is_open())
+                    });
+                let Some(current) = self.schedules.get(key) else {
+                    break;
+                };
+                if !current.same_schedule(&entry) {
+                    break;
+                }
+                if open
+                    && current.info.pending.is_none()
+                    && !current.info.refresh_requested
+                    && !executor.watcher.arm(self, runtime, key, &current)
+                {
+                    executor.idle();
+                    return;
+                }
+                work = Work::Signal;
             } else {
                 executor.idle();
                 return;

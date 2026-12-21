@@ -1046,6 +1046,45 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       checks the workflow answer and the schedule answer together.
     - _Requirements: 14.2, 14.6_
 
+- [x] 23. Follow scheduled workflow chains and wake waiting starts
+  - [x] 23.1 Restrict overlap requests to the chain the schedule started
+    - DONE. `overlap_follows_a_continuation_and_leaves_a_reused_id_alone`
+      checks cancellation and termination through continue-as-new and ID
+      reuse. The workflow ID and trigger helpers take only the inputs they use.
+    - _Requirements: 12.1, 15.5_
+  - [x] 23.2 Wake a buffered start when its first blocking chain finishes
+    - DONE. `a_waiting_start_wakes_on_the_last_run_without_a_tick` and
+      `terminate_other_observes_a_close_before_the_watch_is_armed` cover
+      both sides of registration. `skip_observes_a_close_during_the_search_permit_wait`
+      checks the overlap decision after a permit wait.
+    - DONE. A local close wakes the executor immediately. Remote closes
+      are observed on the next driver tick, within one interval (1 s by
+      default). `a_notification_that_finds_the_chain_open_renews_the_watch` and
+      `a_failed_chain_read_on_wake_rechecks_the_close_without_a_tick` cover
+      renewal. `a_busy_executor_picks_up_the_close_without_another_signal_or_tick`
+      isolates delivery during a backfill that admits no start.
+    - DONE. `a_delayed_wake_cannot_consume_a_new_watch_on_the_same_chain`
+      checks that only the token of the current subscription can mark it ready.
+    - _Requirements: 12.3, 15.5, 27.7_
+  - [x] 23.3 Deliver a describe refresh as soon as the reply omits a run
+    - DONE. `describe_refresh_recounts_a_miss_after_returning_the_snapshot`
+      checks the reply and the next wake without advancing the clock.
+    - _Requirements: 12.3, 15.6, 27.7_
+  - [x] 23.4 Validate schedule query fields, literals, operators and clauses
+    - DONE. `schedule_keyword_list_refusals_precede_scanning_and_reservation`
+      checks refusal text and precedence. `schedule_keyword_lists_distinguish_a_present_array_from_a_deletion_marker`
+      covers update and create. The filter design names all four schedule fields.
+    - DONE. `schedule_validation_and_evaluation_share_visibility_syntax`
+      checks negated ranges, inequality and quoted literals. List and count
+      evaluate the compiled filter returned by validation.
+    - DONE. `schedule_aliases_follow_the_registered_type_and_value` and
+      `schedule_list_and_count_resolve_custom_id_and_paused` cover registered
+      aliases, missing values and built-in fields. Filter tests also cover
+      queries without a registry and ordering on a keyword list.
+    - DONE. `schedule_query_errors_preserve_parser_positions_and_clause_validation`
+      checks both RPCs. Filter tests cover grouping, ordering and the ID rewrite.
+    - _Requirements: 14.1–14.7_
+
 ## Task Dependency Graph
 
 ```json
@@ -1094,7 +1133,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "19.1": ["16.1"], "19.2": ["19.1", "16.4", "18.2"], "19.3": ["19.2"],
   "20.1": ["17.13", "18.1"], "20.2": ["20.1"],
   "21.1": ["20.2"], "21.2": ["21.1"], "21.3": ["21.2"],
-  "22.1": ["21.3"], "22.2": ["22.1"], "22.3": ["22.2"], "22.4": ["13.1"]
+  "22.1": ["21.3"], "22.2": ["22.1"], "22.3": ["22.2"], "22.4": ["13.1"],
+  "23.1": ["22.3"], "23.2": ["23.1"], "23.3": ["23.2"], "23.4": ["22.4"]
 }
 ```
 

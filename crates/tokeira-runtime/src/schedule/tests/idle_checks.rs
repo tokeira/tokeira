@@ -145,17 +145,9 @@ async fn reconciling_running_workflows_writes_nothing_while_they_run() {
     let (namespace_id, schedule_id) = keys(&entry);
     store.create(entry).expect("create");
     let mut runtime = Arc::new(make_runtime(Arc::new(InMemoryStore::default())));
-    trigger_schedule_action(
-        &store,
-        &runtime,
-        namespace_id,
-        &schedule_id,
-        day(0),
-        day(0),
-        true,
-    )
-    .await
-    .expect("trigger");
+    trigger_schedule_action(&store, &runtime, namespace_id, &schedule_id, day(0), true)
+        .await
+        .expect("trigger");
     let started = store.describe(namespace_id, &schedule_id).expect("started");
     assert_eq!(started.info.running_workflows.len(), 1);
 
@@ -185,15 +177,7 @@ async fn a_failed_scheduled_start_uses_an_action_and_records_nothing() {
     let created = store.create(entry).expect("create");
     let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
     let start = |manual| {
-        trigger_schedule_action(
-            &store,
-            &runtime,
-            namespace_id,
-            &schedule_id,
-            day(1),
-            day(1),
-            manual,
-        )
+        trigger_schedule_action(&store, &runtime, namespace_id, &schedule_id, day(1), manual)
     };
 
     start(false).await.expect("start");

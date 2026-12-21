@@ -9,7 +9,10 @@
 mod dispatch;
 mod local_time;
 mod search;
+mod watcher;
 mod workflow_cron;
+
+pub(crate) use watcher::ScheduleWatchers;
 
 pub use dispatch::{ScheduleChange, ScheduleDispatch};
 use search::{Limits, Occurrence, SearchState, search};
@@ -27,8 +30,8 @@ use dashmap::DashMap;
 use thiserror::Error;
 use time::{Duration, OffsetDateTime, UtcOffset, macros::format_description};
 use tokeira_kernel::{
-    CancelRequest, LoadedRun, StartRequest, TerminateRequest, WorkflowIdConflictPolicy,
-    WorkflowIdReusePolicy,
+    CancelRequest, HistoryEventKind, LoadedRun, StartRequest, TerminateRequest,
+    WorkflowIdConflictPolicy, WorkflowIdReusePolicy,
 };
 use tokeira_projection::filter::{ScheduleFilter, ScheduleFilterTarget, compile_schedule_filter};
 use tokeira_proto::conversions::common::payload_to_failure;
@@ -74,6 +77,13 @@ pub struct ScheduleEntry {
 }
 
 impl ScheduleEntry {
+    /// Wait for already accepted work without starting another wake.
+    /// A reconciliation would itself refresh the running set and mask a missed signal.
+    #[cfg(feature = "test-support")]
+    pub async fn wait_for_executor(&self) {
+        self.info.search.executor.settle().await;
+    }
+
     // A full update keeps the cursor but filters by the jittered time.
     // Jitter cannot cross the next raw match, so only the nominal time
     // recovered by replace can precede the update and still qualify.
@@ -757,18 +767,6 @@ impl ScheduleStore {
             .ok_or(ScheduleError::NotFound)
     }
 
-    /// Wake this schedule on the next pass when describe filtered out a
-    /// tracked run. The query returns its original snapshot without waiting
-    /// for reconciliation (service/frontend/workflow_handler.go:4535-4550 @ v1.32.0).
-    pub fn request_refresh(&self, snapshot: &ScheduleEntry) {
-        let key = (snapshot.namespace_id, snapshot.schedule_id.clone());
-        if let Some(mut current) = self.schedules.get_mut(&key)
-            && current.same_schedule(snapshot)
-        {
-            current.info.refresh_requested = true;
-        }
-    }
-
     /// Evaluate a standalone replacement without an engine. RPCs use
     /// [`Self::submit_change`] so that no change can split a running pass.
     pub fn replace(
@@ -962,7 +960,7 @@ impl ScheduleStore {
     ) -> Result<(), ScheduleError> {
         self.schedules
             .remove(&(namespace_id, schedule_id.clone()))
-            .map(|_| ())
+            .map(|(_, entry)| entry.info.search.executor.watcher.clear())
             .ok_or(ScheduleError::NotFound)
     }
 
@@ -1094,11 +1092,23 @@ impl ScheduleStore {
         query: Option<&str>,
     ) -> Result<(Vec<ScheduleEntry>, Option<Vec<u8>>), ScheduleCountError> {
         let filter = compile_optional_schedule_filter(query)?;
+        Ok(self.list_filtered(namespace_id, page_size, page_token, filter.as_ref()))
+    }
+
+    /// Apply the namespace's validated predicate before pagination. Parsing
+    /// again here would lose the attribute types resolved at admission.
+    pub fn list_filtered(
+        &self,
+        namespace_id: NamespaceId,
+        page_size: usize,
+        page_token: &[u8],
+        filter: Option<&ScheduleFilter>,
+    ) -> (Vec<ScheduleEntry>, Option<Vec<u8>>) {
         let mut entries: Vec<ScheduleEntry> = self
             .schedules
             .iter()
             .filter(|entry| entry.key().0 == namespace_id)
-            .filter(|entry| schedule_matches(filter.as_ref(), entry.value()))
+            .filter(|entry| schedule_matches(filter, entry.value()))
             .map(|entry| entry.value().clone())
             .collect();
         entries.sort_by(|a, b| a.schedule_id.cmp(&b.schedule_id));
@@ -1106,7 +1116,7 @@ impl ScheduleStore {
         let limit = page_size.max(1);
         let end = (start + limit).min(entries.len());
         let next = (end < entries.len()).then(|| encode_token(end as u64));
-        Ok((entries[start..end].to_vec(), next))
+        (entries[start..end].to_vec(), next)
     }
 
     pub fn count(&self, namespace_id: NamespaceId) -> usize {
@@ -1124,13 +1134,21 @@ impl ScheduleStore {
         query: Option<&str>,
     ) -> Result<u64, ScheduleCountError> {
         let filter = compile_optional_schedule_filter(query)?;
-        let count = self
-            .schedules
+        Ok(self.count_filtered(namespace_id, filter.as_ref()))
+    }
+
+    /// Count all matches of the same namespace-specific predicate as
+    /// [`Self::list_filtered`], without materializing the matching entries.
+    pub fn count_filtered(
+        &self,
+        namespace_id: &NamespaceId,
+        filter: Option<&ScheduleFilter>,
+    ) -> u64 {
+        self.schedules
             .iter()
             .filter(|entry| entry.key().0 == *namespace_id)
-            .filter(|entry| schedule_matches(filter.as_ref(), entry.value()))
-            .count();
-        Ok(count as u64)
+            .filter(|entry| schedule_matches(filter, entry.value()))
+            .count() as u64
     }
 
     // Take only keys before waiting. The snapshot that decides overlap must
@@ -1301,6 +1319,7 @@ fn remove_unchanged(
                     && schedule_last_event(&current.info) == schedule_last_event(&judged.info)
             },
         )
+        .inspect(|(_, entry)| entry.info.search.executor.watcher.clear())
         .is_some()
 }
 
@@ -1367,7 +1386,6 @@ fn effective_overlap(policy: OverlapPolicy, running: bool, buffer_size: usize) -
 pub fn schedule_workflow_id(
     base_workflow_id: &WorkflowId,
     nominal_time: OffsetDateTime,
-    _keep_original: bool,
 ) -> WorkflowId {
     let suffix = nominal_second(nominal_time)
         .format(format_description!(
@@ -1668,6 +1686,9 @@ where
         store.executor_stop.cancel();
         store.executor_tasks.close();
         store.executor_tasks.wait().await;
+        for entry in store.schedules.iter() {
+            entry.info.search.executor.watcher.clear();
+        }
     })
 }
 
@@ -2075,6 +2096,26 @@ pub async fn evaluate_all_schedules<R>(
                     }
                     continue;
                 }
+                // An outstanding run may already be closed, but a cached
+                // future deadline needs no work until a start or refresh.
+                // Advance the maintenance cursor under the same guard as
+                // signal receipt so an arriving refresh cannot be consumed.
+                if !current.info.running_workflows.is_empty()
+                    && current.info.buffered_actions.is_empty()
+                    && current.info.due_before_change.is_empty()
+                    && current.info.pending.is_none()
+                    && !current.info.refresh_requested
+                    && !current.allow_all_backfill()
+                    && match current.info.search.wakeup {
+                        Wakeup::At(time) => time.scheduled > now,
+                        Wakeup::Exhausted | Wakeup::LimitExceeded => true,
+                        _ => false,
+                    }
+                {
+                    let last = current.info.search.last_tick.get_or_insert(now);
+                    *last = (*last).max(now);
+                    continue;
+                }
                 let done = executor.begin();
                 (current.clone(), executor, done)
             };
@@ -2102,7 +2143,7 @@ pub async fn evaluate_all_schedules<R>(
                 let before = current.info.buffered_actions.len();
                 current.admit(due);
                 if current.info.buffered_actions.is_empty() && !current.allow_all_backfill() {
-                    if current.info.pending.is_none() {
+                    if current.info.pending.is_none() && !current.info.refresh_requested {
                         executor.idle();
                         continue;
                     }
@@ -2272,15 +2313,16 @@ async fn refresh_schedule<R: RunRepository + 'static>(
     let count = if watcher_only { 1 } else { runs.len() };
     for workflow in runs.iter().take(count) {
         match load_chain_latest_run(runtime, workflow).await {
-            Some(state) if state.status.is_open() => continue,
-            Some(state) => completed.push(CompletedWorkflowObservation {
+            Err(_) => continue,
+            Ok(Some(state)) if state.status.is_open() => continue,
+            Ok(Some(state)) => completed.push(CompletedWorkflowObservation {
                 workflow_id: workflow.workflow_id.clone(),
                 run_id: workflow.run_id,
                 status: state.status,
                 result: state.close_result,
                 failure: state.close_failure,
             }),
-            None => {}
+            Ok(None) => {}
         }
         finished.push(workflow.clone());
     }
@@ -2303,47 +2345,80 @@ async fn refresh_schedule<R: RunRepository + 'static>(
     true
 }
 
-/// Load the latest run of the execution chain a scheduled start began, or
-/// `None` when the started run cannot be loaded.
-///
-/// v1.32.0's scheduler watches a start by its workflow ID and first execution
-/// run ID: it reads the workflow's current run and takes that run's status if
-/// it belongs to the same chain (`service/worker/scheduler/activities.go:116-147,
-/// workflow.go:1609, 1636 @ v1.32.0`). A continued-as-new or reset run
-/// therefore keeps the schedule's action running, and the action completes with
-/// the chain's last run. A run belongs to the chain when its chain root, the
-/// first run it descends from by continue-as-new or reset, is the started run's.
-/// An unrelated later run under the same workflow ID has its own root, so the
-/// started run's own state decides.
-async fn load_chain_latest_run<R>(
+// Prefer the current execution even if the first run has aged out. After
+// ID reuse, follow just the original chain's close events. A lookup error
+// or a reserved successor is not evidence of completion
+// (service/worker/scheduler/activities.go:123-151,176-203,216-228,314-365
+// and service/history/api/consistency_checker.go:257-272 @ v1.32.0).
+async fn load_chain_latest_run<R: RunRepository + 'static>(
     runtime: &TokeiraRuntime<R>,
     workflow: &WorkflowExecution,
-) -> Option<tokeira_kernel::WorkflowState>
-where
-    R: RunRepository + 'static,
-{
+) -> anyhow::Result<Option<tokeira_kernel::WorkflowState>> {
     #[cfg(test)]
-    search::probe::RUN_READS.set(search::probe::RUN_READS.get() + 1);
-    let LoadedRun::Existing(started) = runtime.repo().load_run(workflow.run_key).await.ok()? else {
-        return None;
-    };
-    if started.status.is_open() {
-        return Some(started);
-    }
-    let latest_key = runtime
-        .repo()
-        .find_latest_run(workflow.namespace_id, &workflow.workflow_id)
-        .await
-        .ok()
-        .flatten()
-        .filter(|key| *key != workflow.run_key);
-    if let Some(latest_key) = latest_key
-        && let Ok(LoadedRun::Existing(latest)) = runtime.repo().load_run(latest_key).await
-        && chain_root(&latest) == chain_root(&started)
     {
-        return Some(latest);
+        search::probe::RUN_READS.set(search::probe::RUN_READS.get() + 1);
+        anyhow::ensure!(
+            !search::probe::FAIL_RUN_READ.replace(false),
+            "injected chain read failure"
+        );
     }
-    Some(started)
+    let repo = runtime.repo();
+    let mut target = ExecutionRef {
+        namespace_id: workflow.namespace_id,
+        workflow_id: workflow.workflow_id.clone(),
+        run_id: None,
+    };
+    loop {
+        let Some(key) = crate::resolve_published_run(repo.as_ref(), &target).await? else {
+            return Ok(None);
+        };
+        let LoadedRun::Existing(state) = repo.load_run(key).await? else {
+            return Ok(None);
+        };
+        if chain_root(&state) != workflow.run_id {
+            anyhow::ensure!(target.run_id.is_none(), "scheduled workflow chain mismatch");
+            target.run_id = Some(workflow.run_id);
+            continue;
+        }
+        if state.status.is_open() {
+            return Ok(Some(state));
+        }
+        if target.run_id.is_none() {
+            // A continuation can commit between resolving the key and
+            // reading it. Confirm closure against the current pointer.
+            if crate::resolve_published_run(repo.as_ref(), &target).await? == Some(key) {
+                return Ok(Some(state));
+            }
+        }
+        // Each committed link advances to a distinct successor. Reuse
+        // fixes the length of this historical chain. Never scan a run's
+        // payload history or hold the schedule guard during the walk.
+        let close = repo.read_history(key, state.last_event_id - 1, 1).await?;
+        let next = match close.first().map(|event| &event.kind) {
+            Some(HistoryEventKind::WorkflowExecutionContinuedAsNew { new_run_id, .. }) => {
+                Some(*new_run_id)
+            }
+            Some(
+                HistoryEventKind::WorkflowExecutionCompleted {
+                    new_execution_run_id,
+                    ..
+                }
+                | HistoryEventKind::WorkflowExecutionFailed {
+                    new_execution_run_id,
+                    ..
+                }
+                | HistoryEventKind::WorkflowExecutionTimedOut {
+                    new_execution_run_id,
+                    ..
+                },
+            ) => *new_execution_run_id,
+            _ => None,
+        };
+        let Some(next) = next else {
+            return Ok(Some(state));
+        };
+        target.run_id = Some(next);
+    }
 }
 
 /// The first run of the chain `state` belongs to.
@@ -2407,7 +2482,7 @@ fn workflow_execution_status(status: ExecutionStatus) -> WorkflowExecutionStatus
 /// For a limited automatic action, [`ScheduleStore::record`] advances the
 /// token when it debits the action. Recording success leaves it unchanged.
 /// The runtime clock after the permit wait supplies the start instant
-/// even if a caller passed an earlier request time.
+/// independently of the nominal firing time.
 /// A refusal adds neither a recent action nor a successful start
 /// (service/worker/scheduler/workflow.go:751-774,1413-1433,1462-1469 @ v1.32.0).
 pub async fn trigger_schedule_action<R>(
@@ -2416,7 +2491,6 @@ pub async fn trigger_schedule_action<R>(
     namespace_id: NamespaceId,
     schedule_id: &ScheduleId,
     nominal_time: OffsetDateTime,
-    _requested_at: OffsetDateTime,
     manual: bool,
 ) -> Result<(), ScheduleError>
 where
@@ -2462,11 +2536,7 @@ async fn start_claimed<R: RunRepository + 'static>(
     let carry = action.overlap_policy_override != Some(OverlapPolicy::AllowAll);
     let namespace_id = entry.namespace_id;
     let schedule_id = &entry.schedule_id;
-    let workflow_id = schedule_workflow_id(
-        &entry.action.start_workflow.workflow_id,
-        nominal_time,
-        entry.policies.keep_original_workflow_id,
-    );
+    let workflow_id = schedule_workflow_id(&entry.action.start_workflow.workflow_id, nominal_time);
     #[cfg(any(test, feature = "test-support"))]
     {
         let gate = store.start_gate.lock().expect("start gate").take();
@@ -2618,6 +2688,11 @@ async fn start_claimed<R: RunRepository + 'static>(
     true
 }
 
+/// Request cancellation of each current run, fenced by the run the
+/// schedule started. Closure or ID reuse between refresh and commit
+/// must neither release the buffer nor affect the replacement chain
+/// (service/worker/scheduler/activities.go:233-254 and
+/// service/worker/scheduler/workflow.go:1643-1659 @ v1.32.0).
 pub async fn cancel_workflows<R>(
     runtime: &TokeiraRuntime<R>,
     workflows: &[WorkflowExecution],
@@ -2626,16 +2701,16 @@ pub async fn cancel_workflows<R>(
     R: RunRepository + 'static,
 {
     for workflow in workflows {
-        let _ = runtime
+        if let Err(error) = runtime
             .cancel_workflow(
                 ExecutionRef {
                     namespace_id: workflow.namespace_id,
                     workflow_id: workflow.workflow_id.clone(),
-                    run_id: Some(workflow.run_id),
+                    run_id: None,
                 },
                 CancelRequest {
-                    first_execution_run_id: None,
-                    reason: "schedule overlap policy".to_string(),
+                    first_execution_run_id: Some(workflow.run_id.0.to_string()),
+                    reason: "cancelled by schedule overlap policy".to_string(),
                     external_initiator: None,
                     external_initiated_event_id: 0,
                     links: Vec::new(),
@@ -2643,10 +2718,17 @@ pub async fn cancel_workflows<R>(
                     now: runtime.clock().now(),
                 },
             )
-            .await;
+            .await
+        {
+            tracing::warn!(%error, workflow_id = %workflow.workflow_id.0, "schedule cancellation failed");
+        }
     }
 }
 
+/// Target the same chain as cancellation. Even a successful termination
+/// waits for the watcher to observe closure before the next start
+/// (service/worker/scheduler/activities.go:256-275 and
+/// service/worker/scheduler/workflow.go:1661-1677 @ v1.32.0).
 pub async fn terminate_workflows<R>(
     runtime: &TokeiraRuntime<R>,
     workflows: &[WorkflowExecution],
@@ -2655,34 +2737,43 @@ pub async fn terminate_workflows<R>(
     R: RunRepository + 'static,
 {
     for workflow in workflows {
-        let _ = runtime
+        if let Err(error) = runtime
             .terminate_workflow(
                 ExecutionRef {
                     namespace_id: workflow.namespace_id,
                     workflow_id: workflow.workflow_id.clone(),
-                    run_id: Some(workflow.run_id),
+                    run_id: None,
                 },
                 TerminateRequest {
-                    first_execution_run_id: None,
-                    reason: "schedule overlap policy".to_string(),
-                    details: Some(Payloads::default()),
+                    first_execution_run_id: Some(workflow.run_id.0.to_string()),
+                    reason: "terminated by schedule overlap policy".to_string(),
+                    details: None,
                     identity: request.caller_identity.clone().unwrap_or_default(),
                     links: Vec::new(),
                     request: request.clone(),
                     now: runtime.clock().now(),
                 },
             )
-            .await;
+            .await
+        {
+            tracing::warn!(%error, workflow_id = %workflow.workflow_id.0, "schedule termination failed");
+        }
     }
 }
 
 fn schedule_request_context(
     now: OffsetDateTime,
     identities: &dyn tokeira_types::IdentitySource,
+    schedule: &ScheduleEntry,
 ) -> RequestContext {
     RequestContext {
         request_id: RequestId(identities.next_uuid().to_string()),
-        caller_identity: Some("schedule-engine".to_string()),
+        // The overlap request's identity is visible in workflow history
+        // (service/worker/scheduler/workflow.go:1575-1577,1643-1669 @ v1.32.0).
+        caller_identity: Some(format!(
+            "temporal-scheduler-{}-{}",
+            schedule.namespace, schedule.schedule_id.0
+        )),
         principal: None,
         received_at: now,
     }
@@ -3577,7 +3668,6 @@ mod tests {
                 namespace_id,
                 &schedule_id,
                 OffsetDateTime::UNIX_EPOCH + Duration::seconds(at),
-                OffsetDateTime::UNIX_EPOCH + Duration::seconds(at),
                 true,
             )
         };
@@ -3624,7 +3714,6 @@ mod tests {
             &runtime,
             namespace_id,
             &schedule_id,
-            OffsetDateTime::UNIX_EPOCH,
             OffsetDateTime::UNIX_EPOCH,
             false,
         )
@@ -4222,14 +4311,19 @@ mod tests {
 
         // Feature: edge-schedule-transport, Property 7: Workflow ID generation determinism
         #[test]
-        fn prop_schedule_workflow_id_is_deterministic(base in "[a-z][a-z0-9]{0,12}", ts in 0i64..100_000) {
+        fn prop_schedule_workflow_id_is_deterministic(
+            base in "[a-z][a-z0-9]{0,12}",
+            ts in 0i64..100_000,
+        ) {
             let workflow_id = WorkflowId(base);
             let nominal = OffsetDateTime::UNIX_EPOCH + Duration::seconds(ts);
-            let with_offset = (nominal + Duration::milliseconds(999)).to_offset(time::macros::offset!(+5:30));
-            let expected = format!("{}-{}", workflow_id.0, nominal.format(&time::format_description::well_known::Rfc3339).unwrap());
-            prop_assert_eq!(schedule_workflow_id(&workflow_id, with_offset, true).0, expected.clone());
-            let generated = schedule_workflow_id(&workflow_id, nominal, false);
-            prop_assert_eq!(generated.clone(), schedule_workflow_id(&workflow_id, nominal, false));
+            let with_offset = (nominal + Duration::milliseconds(999))
+                .to_offset(time::macros::offset!(+5:30));
+            let suffix = nominal.format(&time::format_description::well_known::Rfc3339).unwrap();
+            let expected = format!("{}-{suffix}", workflow_id.0);
+            let generated = schedule_workflow_id(&workflow_id, nominal);
+            prop_assert_eq!(&generated, &schedule_workflow_id(&workflow_id, with_offset));
+            prop_assert_eq!(&generated, &schedule_workflow_id(&workflow_id, nominal));
             prop_assert_eq!(generated.0, expected);
         }
     }
@@ -4476,6 +4570,32 @@ mod tests {
             .expect("complete workflow task");
     }
 
+    async fn continue_scheduled_run(
+        runtime: &TokeiraRuntime<InMemoryStore>,
+        namespace_id: NamespaceId,
+        task_queue: &TaskQueueName,
+    ) {
+        complete_next_task(runtime, namespace_id, task_queue, |state| {
+            tokeira_kernel::WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
+                new_run_id: RunId::new(),
+                workflow_type: state.workflow_type.clone(),
+                task_queue: state.task_queue.clone(),
+                input: Payloads::default(),
+                memo: Memo::default(),
+                search_attributes: SearchAttributes::default(),
+                workflow_execution_timeout: None,
+                workflow_run_timeout: None,
+                workflow_task_timeout: state.workflow_task_timeout,
+                retry_policy: None,
+                header: None,
+                initial_versioning_behavior: Default::default(),
+                successor_versioning_info: None,
+            }
+        })
+        .await;
+    }
+
     fn failure_payload(message: &str) -> Payload {
         use prost::Message as _;
         Payload::new(
@@ -4508,7 +4628,6 @@ mod tests {
             namespace_id,
             &schedule_id,
             OffsetDateTime::UNIX_EPOCH,
-            OffsetDateTime::UNIX_EPOCH,
             false,
         )
         .await
@@ -4520,25 +4639,7 @@ mod tests {
             .running_workflows[0]
             .clone();
 
-        complete_next_task(&runtime, namespace_id, &task_queue, |state| {
-            tokeira_kernel::WorkflowCommand::ContinueAsNew {
-                inherit_build_id: false,
-                new_run_id: RunId::new(),
-                workflow_type: state.workflow_type.clone(),
-                task_queue: state.task_queue.clone(),
-                input: Payloads::default(),
-                memo: Memo::default(),
-                search_attributes: SearchAttributes::default(),
-                workflow_execution_timeout: None,
-                workflow_run_timeout: None,
-                workflow_task_timeout: state.workflow_task_timeout,
-                retry_policy: None,
-                header: None,
-                initial_versioning_behavior: Default::default(),
-                successor_versioning_info: None,
-            }
-        })
-        .await;
+        continue_scheduled_run(&runtime, namespace_id, &task_queue).await;
         reconcile_running_workflows(&store, &runtime).await;
         let stored = store
             .describe(namespace_id, &schedule_id)
@@ -4592,7 +4693,6 @@ mod tests {
             &runtime,
             namespace_id,
             &schedule_id,
-            OffsetDateTime::UNIX_EPOCH,
             OffsetDateTime::UNIX_EPOCH,
             false,
         )

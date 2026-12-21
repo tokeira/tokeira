@@ -141,7 +141,7 @@ impl Scheduler {
     }
 }
 
-async fn finished_run(buffer: bool) -> Scheduler {
+async fn running_before_due_time(buffer: bool) -> Scheduler {
     let mut scheduler = Scheduler::new(false).await;
     let trigger = || SchedulePatch {
         trigger_immediately: Some(TriggerImmediatelyRequest {
@@ -160,6 +160,10 @@ async fn finished_run(buffer: bool) -> Scheduler {
     }
     scheduler.through(19).await;
     scheduler.clock.advance(200);
+    scheduler
+}
+
+async fn close_running(scheduler: &Scheduler) {
     let running = scheduler.entry().info.running_workflows;
     assert_eq!(running.len(), 1);
     terminate_workflows(
@@ -168,12 +172,12 @@ async fn finished_run(buffer: bool) -> Scheduler {
         RequestContext::unattributed(scheduler.clock.now()),
     )
     .await;
-    scheduler
 }
 
 #[tokio::test(start_paused = true)]
 async fn skip_refreshes_a_run_that_finished_between_the_tick_and_the_patch() {
-    let scheduler = finished_run(false).await;
+    let scheduler = running_before_due_time(false).await;
+    close_running(&scheduler).await;
     scheduler.clock.advance(300);
     scheduler
         .patch(SchedulePatch {
@@ -194,15 +198,23 @@ async fn skip_refreshes_a_run_that_finished_between_the_tick_and_the_patch() {
 #[cfg(feature = "test-support")]
 #[tokio::test(start_paused = true)]
 async fn a_patch_passes_a_held_buffered_start_and_skip_sees_its_outcome() {
-    let scheduler = finished_run(true).await;
+    let scheduler = running_before_due_time(true).await;
     let (started, release) = scheduler.store.hold_next_start();
-    tokio::select! {
-        biased;
-        () = evaluate_all_schedules(&scheduler.store, &scheduler.runtime,
-            scheduler.last_tick, scheduler.clock.now()) => {}
-        () = started.notified() => panic!("tick waited for a buffered start"),
-    }
+    close_running(&scheduler).await;
     started.notified().await;
+    // A tick that finds the watcher busy yields once for its retry.
+    // The paused clock advances to the timeout only if the tick blocks.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        evaluate_all_schedules(
+            &scheduler.store,
+            &scheduler.runtime,
+            scheduler.last_tick,
+            scheduler.clock.now(),
+        ),
+    )
+    .await
+    .expect("tick waited for a buffered start");
     assert!(scheduler.entry().info.running_workflows.is_empty());
     scheduler.clock.advance(300);
     tokio::select! {
@@ -231,14 +243,7 @@ async fn a_patch_passes_a_held_buffered_start_and_skip_sees_its_outcome() {
 async fn a_trigger_during_a_jitter_permit_wait_uses_the_new_action() {
     let scheduler = Scheduler::new(false).await;
     scheduler.clock.advance(19_500);
-    let mut permits = Vec::new();
-    loop {
-        tokio::select! {
-            biased;
-            permit = scheduler.store.search_permit() => permits.push(permit),
-            () = std::future::ready(()) => break,
-        }
-    }
+    let permits = scheduler.hold_search_permits().await;
     let mut replacement = definition(false);
     let Some(schedule_action::Action::StartWorkflow(action)) =
         replacement.action.as_mut().unwrap().action.as_mut()
@@ -602,7 +607,24 @@ async fn an_update_returns_before_its_due_starts_and_supplies_their_definition()
 #[cfg(feature = "test-support")]
 #[tokio::test(start_paused = true)]
 async fn a_pause_claims_the_buffered_release_before_deciding_skip() {
-    let scheduler = finished_run(true).await;
+    let scheduler = running_before_due_time(true).await;
+    // Keep the current wake in an empty backfill so completion and
+    // pause are both ready for the next decision.
+    let permits = scheduler.hold_search_permits().await;
+    scheduler
+        .patch(SchedulePatch {
+            backfill_request: vec![
+                tokeira_proto::public::temporal::api::schedule::v1::BackfillRequest {
+                    start_time: Some(at(1_000)),
+                    end_time: Some(at(2_000)),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        })
+        .await;
+    scheduler.store.wait_for_executor_search().await;
+    close_running(&scheduler).await;
     scheduler.clock.advance(300);
     let (started, release) = scheduler.store.hold_next_start();
     tokio::select! {
@@ -610,6 +632,7 @@ async fn a_pause_claims_the_buffered_release_before_deciding_skip() {
         () = scheduler.patch(SchedulePatch { pause: "hold".into(), ..Default::default() }) => {}
         () = started.notified() => panic!("pause waited for the released start"),
     }
+    drop(permits);
     started.notified().await;
     let claimed = scheduler.entry();
     assert!(claimed.state.paused);
@@ -811,6 +834,12 @@ async fn describe_refresh_recounts_a_miss_after_returning_the_snapshot() {
     let filtered = scheduler.describe().await.info.unwrap();
     assert!(filtered.running_workflows.is_empty());
     assert_eq!(filtered.missed_catchup_window, 1);
+    #[cfg(feature = "test-support")]
+    {
+        scheduler.entry().wait_for_executor().await;
+        assert!(scheduler.entry().info.running_workflows.is_empty());
+    }
+    #[cfg(not(feature = "test-support"))]
     scheduler.through(33).await;
     assert_eq!(
         scheduler
@@ -850,6 +879,18 @@ async fn a_watcher_and_refresh_share_one_wake_even_at_the_last_tick() {
 
 #[cfg(feature = "test-support")]
 impl Scheduler {
+    async fn hold_search_permits(&self) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        let mut permits = Vec::new();
+        loop {
+            tokio::select! {
+                biased;
+                permit = self.store.search_permit() => permits.push(permit),
+                () = std::future::ready(()) => break,
+            }
+        }
+        permits
+    }
+
     async fn held() -> (Self, Arc<tokio::sync::Notify>) {
         let scheduler = Self::new(false).await;
         let mut old = scheduler.entry();

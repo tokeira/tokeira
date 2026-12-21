@@ -28,8 +28,8 @@ Codex slice.
   update completion callbacks; the corpus leaves that need them are D5's.
 - D4 owns versioning-override semantics; D6 applies its deprecated-field describe
   rule (Requirement 16.5) and nothing else.
-- D3 owns the visibility query converter; the schedule list filter in
-  `tokeira-projection::filter` is a separate parser owned here.
+- The schedule filter in `tokeira-projection::filter` shares the visibility
+  parser and converter checks with `v132-visibility-query-converter`.
 
 ### Non-goals
 
@@ -621,7 +621,8 @@ The executor refreshes tracked runs when it admits a start or handles
 a refresh request. It checks after the search permit wait and before
 deciding overlap, including while paused. A completion leaves an
 existing pause note intact. A waiting action watches the first tracked
-workflow so it can run on completion even without another timer.
+workflow. Local lane closes wake the schedule immediately. The next
+driver tick detects a remote close within one interval (1 s by default).
 An empty patch with no waiter and no elapsed action reads no runs
 (`service/worker/scheduler/workflow.go:879-938,1031-1037,1354-1399,1447-1458 @ v1.32.0`). `BufferedAction::manual` preserves the
 distinction during overlap waits. Automatic times enter the buffer
@@ -843,9 +844,24 @@ jitter add nothing.
 `crates/tokeira-projection/src/filter.rs` parses comparisons (`=`, `!=`, `>`, `>=`, `<`,
 `<=`), `IN`, `NOT IN`, `STARTS_WITH`, `NOT STARTS_WITH`, `BETWEEN`, `IS NULL` and
 `IS NOT NULL`, with case-insensitive keywords, joined by `AND` and `OR` with SQL
-precedence (`OR` binds looser) and parentheses. `ScheduleId` compares the schedule's ID, which is never null, as v1.32.0's rewrite to a `WorkflowId`
-comparison implies; a custom search attribute named `ScheduleId` takes precedence
-(`service/worker/scheduler/schedule_id_query_rewriter.go:29-74, 98-150 @ v1.32.0`).
+precedence (`OR` binds looser) and parentheses.
+
+The namespace chooses the source and type of `ScheduleId` and `SchedulePaused`.
+For example, with an integer `ScheduleId` and a keyword `SchedulePaused`,
+`ScheduleId BETWEEN 1 AND 7 AND SchedulePaused = 'hold'` matches the
+custom values 5 and `hold`. A schedule missing either value does not
+match. Registration binds the predicate to the custom column even when
+it is NULL. Each unregistered name uses its built-in value, the schedule's
+ID (keyword) or pause flag (Boolean). `TemporalSchedulePaused` always
+reads the flag. The edge requests each distinct alias once through
+`VisibilityApi::search_attribute_types`. This costs at most two asynchronous
+reads per request, independent of the number of predicates or schedules.
+No schedule lock spans a read. Without a registry the filter keeps the
+literal's type and uses a stored custom value when present, falling back
+to the built-in value otherwise
+(`common/persistence/visibility/store/query/resolve.go:52-78`,
+`common/searchattribute/mapper.go:235-242` and
+`service/worker/scheduler/schedule_id_query_rewriter.go:98-108,132-140,155-160 @ v1.32.0`).
 
 A schedule's custom keyword list matches an exact element. For example,
 `Tags IN ('a', 'c')` matches a list containing `b` and `c`. Both list
@@ -857,7 +873,59 @@ nothing. SQL NULL leaves even the negative tests unknown
 `common/persistence/visibility/store/query/converter.go:420-424` and
 `common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-81,212-246 @ v1.32.0`).
 
-A new schedule treats the exact payload `[]` as a deletion marker.
+The edge validates the literal types and operators of every predicate before looking at any
+schedule. For example, `Tags > 3` reports the integer, while `Tags > '3'`
+reports the unsupported operator. `BETWEEN` checks the field type before
+either bound. The shared visibility parser preserves these distinctions
+during the name lookup. The converter checks tuple members left to right
+and validates comparisons before checking for reserved fields.
+For example, `BuildIds > 'a'` reports the operator before reservation
+(`common/searchattribute/sadefs/constants.go:156-157`,
+`common/persistence/visibility/store/query/resolve.go:52-84`,
+`service/worker/scheduler/query.go:82-105,121-134`,
+`common/persistence/visibility/store/query/converter.go:117-122,401-451,531-543,655-662,696-701`
+and `common/persistence/visibility/store/query/errors.go:34-50 @ v1.32.0`).
+
+Syntax errors report the parser's byte position. For example, `ScheduleId =`
+fails at position 40 in the SQL statement built for validation.
+`GROUP BY` and `ORDER BY` first undergo the converter's checks on the
+original query. For example, grouping by `ScheduleId` fails the field
+allowlist. Sorting by an unknown field fails name resolution. The scheduler
+rewrites comparisons and null tests on the built-in ID, retaining grouping
+and dropping ordering when it rebuilds the condition. A custom ID skips
+this rewrite. Any remaining clause lands inside parentheses, so the
+parser reports a syntax error at its keyword. For example,
+`ORDER BY ScheduleId` fails at position 213. The filter keeps the first
+clause's byte offset. When the scheduler rewrites an ID and retains
+grouping, the filter counts the formatted condition's bytes instead.
+For example, `ScheduleId='a' GROUP BY NamespaceDivision` fails at
+position 275 because the rewritten comparison covers both forms of
+the workflow ID. The default scheduler query prefix contributes to
+both positions. Neither case requires another parse
+(`common/persistence/visibility/store/query/converter.go:238-254,286-321`,
+`common/persistence/visibility/store/query/errors.go:18-23,34-36`,
+`service/worker/scheduler/query.go:82-105,121-135`,
+`service/worker/scheduler/schedule_id_query_rewriter.go:53-70,76-101,111-177`,
+`service/worker/scheduler/fx.go:42-48` and
+`service/frontend/workflow_handler.go:5146-5149,5169-5192 @ v1.32.0`).
+
+List and count evaluate the filter the edge validates. For example,
+`Rank NOT BETWEEN 1 AND 7` excludes both endpoints and a missing rank.
+`Tags IN ('it''s blue', 'red')` tests the first alternative as `it's blue`.
+The edge parses once with the visibility parser's nesting bound of 200.
+It gathers names, reads the registry at most once per distinct candidate
+and compiles the predicates in order. Reservation is checked on the
+complete filter. Each keyword list literal is checked once, using space
+bounded by the query text and one entry per literal. The store takes
+the compiled filter directly. Calls without a registry use the same
+grammar and compare custom literals with the stored attribute values
+(`service/worker/scheduler/query.go:82-105,121-134`,
+`common/persistence/visibility/store/query/converter.go:238-254,326-347,438-464,518-543`
+and `common/persistence/visibility/store/sql/query_converter.go:228-249 @ v1.32.0`).
+
+Create and update treat exact `[]` and `null` as deletion markers on
+both the schedule and its workflow start. Describe also retains the
+original clear payloads on the start action.
 For example, `[ ]` survives the byte check and decodes as a present
 empty list. The edge makes that distinction in the existing typed
 decode, under the same attribute size limits. It adds no payload parse
@@ -871,7 +939,8 @@ No schedule query reparses stored JSON or searches a calendar
 `common/persistence/visibility/store/sql/visibility_store.go:800-824 @ v1.32.0`).
 
 `NOT` negates any condition; it binds tighter than `AND` and looser than a
-comparison. `ScheduleNextActionTime` (RFC 3339 text or integer nanoseconds),
+comparison. `ScheduleNextActionTime` and `ScheduleIdleCloseTime`
+(RFC 3339 text or integer nanoseconds),
 `ScheduleRunningWorkflowCount` and `ScheduleBufferedStartsCount` (integers) have
 their literals checked as those types and then read as NULL for every schedule (see
 Architecture departures), so the `ScheduleFilterTarget` the runtime fills holds only
@@ -881,13 +950,12 @@ searches a spec. A query is judged with SQL's three-valued logic: a comparison, 
 `AND` is false when either side is false and `OR` true when either side is true, and
 a schedule matches only when the whole query is true; `IS NULL` and `IS NOT NULL` are
 never unknown. A literal a system attribute cannot hold, `STARTS_WITH` on a non-text
-system attribute, an empty `IN` list or an unknown operator fails `INVALID_ARGUMENT`
-`"unsupported schedule query"`. For example,
+system attribute, an empty `IN` list or an unknown operator fails `INVALID_ARGUMENT`.
+The converter reports the field type and offending value or operator
+(`common/persistence/visibility/store/query/converter.go:401-436,650-701 @ v1.32.0`).
+For example,
 `ScheduleRunningWorkflowCount >= 1 OR ScheduleId = 'a'` lists only schedule `a`, and
-`ScheduleRunningWorkflowCount = 'two'` is refused. The schedule's own fields are
-`ScheduleId`, `TemporalSchedulePaused` and `SchedulePaused` (which v1.32.0 resolves by
-adding the `Temporal` prefix) and the three scheduler attributes; every other name is
-a search attribute. Before the store lists or counts, the edge's
+`ScheduleRunningWorkflowCount = 'two'` is refused. Before the store lists or counts, the edge's
 `check_schedule_query` validates the names in v1.32.0's order
 (`service/worker/scheduler/query.go:70-110 @ v1.32.0`). First the whole query must
 parse. Then every name must resolve: a system or predefined attribute, a custom
@@ -897,8 +965,9 @@ with the `Temporal` prefix toggled
 that does not, left to right, fails `INVALID_ARGUMENT`
 `invalid query: invalid search attribute: <name>`. The registry is read through
 `VisibilityApi::search_attribute_types`, the seam that admits search attributes on
-writes, one read per name. Last, a name v1.32.0 reserves (a system or predefined
-search attribute or any `Temporal`-prefixed name but `TemporalSchedulePaused`) fails
+writes, one read per distinct candidate. Last, a name v1.32.0 reserves
+(a system or predefined search attribute or any `Temporal`-prefixed name
+but `TemporalSchedulePaused`) fails
 `INVALID_ARGUMENT` `invalid query filter for schedules: cannot filter on "<name>"`.
 For example, `ExecutionDuration > '1s' AND Foo = 'x'` is refused for `Foo` when the
 namespace has no `Foo`, and for `ExecutionDuration` when it has one.
@@ -906,11 +975,12 @@ namespace has no `Foo`, and for `ExecutionDuration` when it has one.
 schedule-id rewrite runs. `NamespaceId`, `Memo`, `MemoEncoding` and
 `VisibilityTaskKey` are in no type map, so they are refused as unknown. Without a
 registry the edge refuses no name as unknown, and `compile_schedule_filter` still
-refuses reserved names, including those four. v1.32.0 supplies the three
-scheduler attributes to its query validator when schedule calls route to the CHASM
-scheduler, as they do by default (`service/frontend/workflow_handler.go:3895-3902,
-5158-5177`; `common/dynamicconfig/constants.go:3174-3179 @ v1.32.0`), so Tokeira
-accepts them.
+refuses reserved names, including those four. The CHASM scheduler registers
+the four schedule fields alongside execution status. The frontend supplies
+its mapper for schedule queries under default routing
+(`chasm/lib/scheduler/library.go:65-71`, `chasm/lib/scheduler/scheduler.go:75-86`,
+`service/frontend/workflow_handler.go:3895-3902,5158-5177` and
+`common/dynamicconfig/constants.go:3174-3179 @ v1.32.0`).
 
 **C4. Describe fidelity (Req 15).**
 
@@ -1084,17 +1154,71 @@ moves the cursor past both times. A trigger or backfill wakes the workflow
 as part of its patch. An update wakes it under the old definition
 (`service/worker/scheduler/workflow.go:305-335,708-740,779-787,811-844,1088-1099 @ v1.32.0`).
 
-A buffered start makes the scheduler watch the first running workflow.
-Its completion wakes the schedule. Describe also requests a wake when
-it removes a workflow from the response. It returns the count from
-the query, before the refresh. Both events set one pending flag on the
-schedule. The executor consumes it together with any due timer,
-so a completion and refresh observed together recount the prefix once.
-A late describe cannot wake a new schedule under the same ID because
-it must match the original executor. Without a watcher, new start or
-refresh request the executor leaves tracked workflows alone
+**Decision on close delivery.** A local lane wakes a waiting schedule
+as soon as it commits the end of the first blocking chain. A close
+committed on another node is seen on the next driver tick, within one
+tick interval (1 s by default). For example, when A continues as B,
+the start waits through A's close. If B finishes on another node, the
+next tick checks B. Tokeira uses the tick for remote closes because
+it does not forward requests between nodes (`ensure_local` in
+`crates/tokeira-edge/src/routing.rs`). Temporal's watcher uses a long
+poll served by the run's shard owner
+(`service/worker/scheduler/activities.go:123-132`,
+`service/worker/scheduler/workflow.go:1619-1639`,
+`client/history/client_gen.go:662-679` and
+`service/history/handler.go:884-901 @ v1.32.0`).
+
+Describe also wakes the schedule immediately when
+it omits a tracked run. The response uses the snapshot taken before
+refresh. A completion and refresh ready together share a single elapsed
+range, so they recount the missed prefix once
 (`service/frontend/workflow_handler.go:4516-4550` and
-`service/worker/scheduler/workflow.go:383-388,789-790,836-844,1031-1037,1447-1458 @ v1.32.0`).
+`service/worker/scheduler/workflow.go:789-790,836-844,1031-1037,1447-1458,1619-1641 @ v1.32.0`).
+
+A waiting schedule owns one callback keyed by namespace and first run
+ID across all local lanes. There is no sleeping task per tracked run.
+The executor registers before checking the chain again, covering a
+close during the start or overlap request. A terminal commit removes
+the callback and queues one short task to notify the executor. The
+committing lane does one indexed removal and takes no schedule lock.
+A close with a successor leaves the callback armed. Deletion, expiry,
+draining the buffer and shutdown release it. The callback and describe
+both check the original executor under the schedule lock. They either
+wake it or leave the request with its current owner. This also prevents
+a delayed wake from reaching a recreated schedule.
+
+A notification consumes the callback. Only a repository check releases
+the slot. A busy executor sees the spent callback before going idle,
+even if no other signal arrives. If the chain is still open or a read
+fails, the executor registers again before rechecking. This covers a
+close between notification and registration. For example, a notification
+that finds the chain open leaves the next start buffered and the watch armed.
+Each registration has its own token. A queued wake must present that
+token under the schedule guard before marking the callback consumed.
+If the buffer drains and fills again on the same chain, a delayed wake
+cannot mark the new callback consumed or prevent its removal on deletion.
+Renewing the watch adds at most one index insert and one chain read
+per wake that finds the chain open or cannot read it.
+
+Each check reads the current pointer and a run, confirming
+the pointer once if the run is closed. An unpublished successor or a
+read error keeps the slot occupied. If another chain owns the ID,
+the executor starts at the original run and follows the recorded
+successor IDs. It reads at most one lookup, one run and one final event
+per run of that chain. No request or tick waits for these reads.
+Registration adds one check of the first chain. Each wake checks the
+first chain while a start waits and at most one full pass over the
+tracked set on admission or describe refresh. The tick retains the
+first-chain check for missed notifications, including remote commits
+(`service/worker/scheduler/activities.go:123-151,176-203,216-228,314-365 @ v1.32.0`).
+
+Without a waiter, an admission or a refresh, a tracked run costs no
+repository reads. A tick with a future cached deadline or an exhausted
+search and no other work advances the maintenance cursor inline.
+Otherwise a tracked schedule may use one executor task per tick to
+walk the elapsed seconds, even if the tracked run has already finished.
+A wake uses the same bounded elapsed walk as a signal and never
+holds the driver or the describe request for a calendar search.
 
 The elapsed search caches the number of misses between the cursor and
 the end of its walk. Each wake adds that prefix in constant time. A patch
@@ -1197,7 +1321,20 @@ conflict with a selection even if its start later fails. BufferOne
 keeps the first waiting time. CancelOther and TerminateOther replace a
 selection that has yet to start. Against a running workflow they keep
 the request buffered until closure and suppress overlapping starts.
-Termination takes precedence. The executor charges only eligible
+Termination takes precedence. Both policies send only the workflow ID
+as the target and restrict the request to the first run ID recorded
+by the schedule. The kernel checks the restriction against the run
+admitted by the commit fence. A reused ID cannot redirect the request.
+Cancellation of a closed execution has no effect. Termination of a
+closed execution and a mismatched open chain fail. A refusal does not
+release the slot or fail the schedule. The next decision can try again
+after checking the chain
+(`service/history/api/requestcancelworkflow/api.go:30-62`,
+`service/history/api/terminateworkflow/api.go:30-58`,
+`service/worker/scheduler/activities.go:233-289` and
+`service/worker/scheduler/workflow.go:1436-1458,1643-1677 @ v1.32.0`).
+
+The executor charges only eligible
 automatic selections. A manual request may reuse a closed workflow ID.
 Automatic starts reject duplicates. An explicit AllowAll override omits
 the last completion result and continued failure
@@ -2091,7 +2228,8 @@ firing, including when the answers are held.
 | Schedule calendar range, step or comment out of bounds | same | `INVALID_ARGUMENT` `"Invalid schedule spec: invalid calendar spec: <faults>"` |
 | Schedule interval under a second, or its phase negative or not under it | same | `INVALID_ARGUMENT` `"Invalid schedule spec: interval is too small"` / `"… phase is negative"` / `"… phase cannot be greater than Interval"` |
 | Matching-times query reaches the exclusion bound | `ScheduleError::InvalidArgument` | `INVALID_ARGUMENT` `"the schedule calendar specification has too many exclusions. Please modify the specification."` |
-| Unsupported schedule query | existing | `INVALID_ARGUMENT` `"unsupported schedule query"` |
+| Malformed schedule query | visibility parser | `INVALID_ARGUMENT` `"invalid query: malformed SQL query: <diagnostic>"` |
+| Schedule query with invalid literal, operator or clause | visibility converter | `INVALID_ARGUMENT` `"invalid query: <converter message>"` |
 | Status message over 4000 bytes | — | same code, truncated message |
 
 ## Testing Strategy

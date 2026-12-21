@@ -59,8 +59,8 @@ not the kernel), the design says so explicitly.
 - D5 (`v132-nexus`) owns the `__temporal_system` Nexus endpoint, signal-with-start
   from a workflow, and update completion callbacks. D4 (`v132-worker-deployments`)
   owns versioning-override semantics; D6 consumes one deprecated-field rule from it.
-  D3 (`v132-visibility-query-converter`) owns the visibility converter; D6 owns the
-  schedule list filter, which is a separate parser.
+  The schedule list filter shares the parser and literal checks from
+  `v132-visibility-query-converter` and evaluates the result on schedules.
 
 ## Glossary
 
@@ -132,7 +132,7 @@ not the kernel), the design says so explicitly.
 - Schedules: Manual_Actions bypass pause, remaining-actions, and catchup; paused
   schedules keep reconciling; list entries are capped; `ScheduleId` supports the
   full operator set; the resolved Catchup_Window is described; pause-on-failure keys
-  on failure and timeout only; `state_size_bytes` is `0` and the three schedule
+  on failure and timeout only; `state_size_bytes` is `0` and the four schedule
   search attributes read as NULL in a query, as the default scheduler answers;
   interval and phase durations, time zones and request sizes are validated.
 - Reset surfaces `reset_run_id`, reapplies along the surviving chain, tolerates a
@@ -689,10 +689,25 @@ like `1.32.0`.
    update its recent action and remove it from the running set even while paused.
    WHEN a start enters the buffer or a refresh signal arrives, THE scheduler SHALL
    refresh tracked workflows before deciding overlap. WHILE a start waits, THE
-   scheduler SHALL watch the first tracked workflow for completion. An idle tick
+   scheduler SHALL watch the first tracked workflow. WHEN a local lane commits
+   the end of that chain, THE scheduler SHALL wake at once, including when
+   its executor is busy. IF a notification finds the chain open or the read
+   fails, THEN THE executor SHALL register again before rechecking the chain.
+   A notification SHALL apply only to the subscription that requested it.
+   For example, if a start stops waiting and another start waits on the
+   same chain, a delayed notification leaves the new watch in place.
+   WHEN another node commits the close, THE scheduler SHALL observe it on the
+   next driver tick, within one tick interval (1 s by default). This is a
+   deliberate choice because Tokeira does not forward requests between nodes.
+   Temporal polls the run's shard owner
+   (`service/worker/scheduler/activities.go:123-132,216-228`,
+   `service/worker/scheduler/workflow.go:1619-1639` and
+   `client/history/client_gen.go:662-679 @ v1.32.0`).
+   A closure during a search permit wait SHALL
+   be visible to the overlap decision for a newly admitted start. An idle tick
    or an empty patch alone SHALL NOT refresh the running set. For example, Skip
    starts the next action if the prior workflow has finished
-   (`service/worker/scheduler/workflow.go:879-921,1031-1037,1354-1399,1447-1458 @ v1.32.0`).
+   (`service/worker/scheduler/workflow.go:836-844,879-921,1031-1037,1354-1399,1447-1458 @ v1.32.0`).
 4. WHEN a backfill range is given, THE first matching time SHALL be inclusive of the
    range start (`workflow.go:481-484`).
 5. WHEN buffered Manual_Actions are released, THE same bypass rules SHALL apply. A
@@ -880,10 +895,21 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
 
 #### Acceptance Criteria
 
-1. WHEN a schedule query compares `ScheduleId` with `=`, `!=`, `IN`, `NOT IN`,
+1. WHEN the namespace registers `ScheduleId` or `SchedulePaused`, THE filter
+   SHALL use that attribute's registered type and its value on each schedule.
+   A missing value is NULL. For example, with an integer `ScheduleId` and a
+   keyword `SchedulePaused`, `ScheduleId = 5 AND SchedulePaused = 'hold'`
+   matches a schedule that sets both values, regardless of its ID and pause
+   flag. WHEN either name is unregistered, THE filter SHALL use the schedule's
+   ID as a keyword or its pause flag as a Boolean, respectively.
+   `TemporalSchedulePaused` always reads the pause flag
+   (`common/persistence/visibility/store/query/resolve.go:52-78`,
+   `common/searchattribute/mapper.go:235-242` and
+   `service/worker/scheduler/schedule_id_query_rewriter.go:98-108,132-140,155-160 @ v1.32.0`).
+   WHEN a schedule query compares the schedule's ID with `=`, `!=`, `IN`, `NOT IN`,
    `STARTS_WITH`, `NOT STARTS_WITH`, `IS NULL`, or `IS NOT NULL`, THE filter SHALL
    evaluate it exactly (`service/worker/scheduler/schedule_id_query_rewriter.go:29-74,
-   98-135, 146-150 @ v1.32.0`; `tests/schedule_test.go:2235-2364`).
+   98-140, 155-160 @ v1.32.0`).
 2. WHEN a schedule query references `ScheduleNextActionTime`,
    `ScheduleIdleCloseTime`, `ScheduleRunningWorkflowCount`, or
    `ScheduleBufferedStartsCount`, THE request SHALL accept the name and THE filter
@@ -901,8 +927,14 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    `AND` and `OR` combine unknown as SQL does, `IS NULL` is true and `IS NOT NULL`
    false, and a schedule matches only when the whole query is true
    (`common/persistence/visibility/store/sql/query_converter.go:86-160, 252-263`).
-   `NOT` SHALL negate any condition. For example,
-   `ScheduleRunningWorkflowCount = 0`, `NOT ScheduleRunningWorkflowCount = 0` and
+   `NOT` SHALL negate any condition. WHEN a schedule query is admitted, THE
+   list and count operations SHALL evaluate the validated expression with
+   the same operators and decoded literals. For example, for an integer
+   attribute `Rank`, `Rank NOT BETWEEN 1 AND 7` matches 8 and excludes both
+   7 and a missing value
+   (`common/persistence/visibility/store/query/converter.go:326-347,438-464`
+   and `common/persistence/visibility/store/sql/query_converter.go:228-249 @ v1.32.0`).
+   Likewise, `ScheduleRunningWorkflowCount = 0`, `NOT ScheduleRunningWorkflowCount = 0` and
    `ScheduleNextActionTime > '2026-01-01T00:00:00Z'` match no schedule,
    `ScheduleNextActionTime IS NULL` matches every schedule, and
    `ScheduleBufferedStartsCount > 0 OR TemporalSchedulePaused = true` matches the
@@ -910,8 +942,18 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    `TestScheduleCountsVisibility` (`tests/schedule_test.go:5154-5234, 5453-5536`),
    which create their schedules on the CHASM scheduler and expect live values, are
    Registry_Skips: `1.32.0`'s default scheduler publishes none of the four.
-3. IF a query uses an unsupported field or operator, THEN THE request SHALL fail
-   `INVALID_ARGUMENT` as today.
+3. IF a query uses a literal or operator incompatible with the resolved type
+   of any field, THEN list and count SHALL return `INVALID_ARGUMENT` with the
+   converter's message. WHEN a `KeywordList` comparison uses an operator other
+   than `=`, `!=`, `IN` or `NOT IN`, THE converter SHALL refuse it with the
+   operator and attribute name. `IS NULL` and `IS NOT NULL` are valid null tests.
+   For example, `Tags > 'a'` fails with `invalid query: operation is not supported: operator '>' not supported for KeywordList type search attribute 'Tags'`.
+   IF a `KeywordList` comparison includes a non-text literal, THEN THE converter SHALL
+   report the first invalid value before checking the operator. For example,
+   `Tags > 3` fails with `invalid query: invalid expression: invalid value type for search attribute Tags of type KeywordList: 3 (type: int64)`.
+   A range such as `Tags BETWEEN 1 AND 2` fails on the field type first
+   (`common/persistence/visibility/store/query/converter.go:117-122,401-451,531-543,655-662,696-701`
+   and `common/persistence/visibility/store/query/errors.go:34-50 @ v1.32.0`).
 4. IF a schedule query names a reserved field, THEN `ListSchedules` and
    `CountSchedules` SHALL fail `INVALID_ARGUMENT`
    `invalid query filter for schedules: cannot filter on "<name>"`. A reserved field is
@@ -920,8 +962,8 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    `common/searchattribute/sadefs/constants.go:186-193, 299-311 @ v1.32.0`). For
    example, `ExecutionDuration > '1s'` and `TemporalScheduleId = 'nightly'` are both
    refused, and `TemporalSchedulePaused = true` is accepted
-   (`tests/schedule_test.go:1135-1140`). A malformed predicate anywhere in the query is
-   refused as unsupported first, as v1.32.0 resolves every name before it checks any.
+   (`tests/schedule_test.go:1135-1140`). Syntax and conversion errors take
+   precedence over reservation.
 5. IF a schedule query names a field that resolves to no search attribute, THEN
    `ListSchedules` and `CountSchedules` SHALL fail `INVALID_ARGUMENT`
    `invalid query: invalid search attribute: <name>`, before any name is checked for
@@ -935,7 +977,10 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    `ExecutionDuration > '1s' AND Foo = 'x'` is refused for `Foo`; and
    `CustomKeywordField = 'x'` is accepted once the namespace registers
    `CustomKeywordField`. A deployment without a search-attribute registry refuses no
-   name as unknown.
+   name as unknown. WHERE there is no registry, THE filter SHALL use the
+   stored custom value of `ScheduleId` or `SchedulePaused` when present and
+   the schedule's own ID or pause flag otherwise. For example, an integer
+   value of 5 matches `ScheduleId = 5`.
 6. WHEN list or count compares a custom `KeywordList`, THE filter SHALL match
    `=` on exact membership and `IN` on any common element. THE filter SHALL
    negate those results for `!=` and `NOT IN`. A present empty list matches both
@@ -943,6 +988,25 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    `Tags NOT IN ('red', 'blue')` includes an empty list and excludes both a
    missing field and a list containing `blue`
    (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-81,212-246 @ v1.32.0`).
+   WHEN create or update supplies a keyword list on the schedule or its start
+   action, THE stored attributes SHALL keep `[ ]` as a present empty list and
+   omit the key for exact `[]` and `null`. Describe retains authored clears
+   on the action (`common/payload/payload.go:90-95` and
+   `common/searchattribute/sadefs/encode_value.go:65-66,110-123 @ v1.32.0`).
+7. IF a schedule query is malformed, THEN list and count SHALL return
+   `INVALID_ARGUMENT` with the parser's diagnostic. For example, `ScheduleId =`
+   gives `invalid query: malformed SQL query: syntax error at position 40`.
+   WHEN a query includes `GROUP BY` or `ORDER BY`, THE converter SHALL
+   validate the clause before the scheduler wraps the condition. For example,
+   `GROUP BY ScheduleId` fails with
+   `invalid query: operation is not supported: 'GROUP BY' clause is not supported for search attribute ScheduleId`.
+   A clause that reaches the parenthesized condition fails at its keyword.
+   For example, `ORDER BY ScheduleId` gives
+   `invalid query: malformed SQL query: syntax error at position 213 near 'order'`
+   (`common/persistence/visibility/store/query/converter.go:238-254,286-321`,
+   `common/persistence/visibility/store/query/errors.go:18-23,34-36`,
+   `service/worker/scheduler/schedule_id_query_rewriter.go:53-70` and
+   `service/frontend/workflow_handler.go:5169-5192 @ v1.32.0`).
 
 ### Requirement 15: Schedule describe fidelity
 
@@ -989,13 +1053,22 @@ state size described as `1.32.0` describes them.
    schedule drains as continued-as-new runs complete, and that completing a reset run
    completes the original action (`tests/schedule_test.go:443, 1549-1672, 2536, 2566,
    2605-2612, 2733, 2778-2785`).
+   WHEN CancelOther or TerminateOther targets a tracked workflow, THE scheduler
+   SHALL send the workflow ID and the first execution run ID of the chain it
+   started. For example, if A continues as B, cancellation targets B. IF the
+   workflow ID belongs to a new chain, THEN THE scheduler SHALL leave it alone.
+   THE buffered start SHALL wait for observed closure even if the request fails
+   (`service/worker/scheduler/activities.go:233-275` and
+   `service/worker/scheduler/workflow.go:1436-1458,1643-1677 @ v1.32.0`).
 6. WHEN a schedule is described, THE `info.running_workflows` SHALL list only the
    tracked workflows whose latest run is still running and belongs to the chain the
    schedule started; a workflow that is not found is left out and one that cannot be
    read is kept (`service/frontend/workflow_handler.go:4516-4533 @ v1.32.0`). For
    example, describing a schedule right after its last backfilled run completes lists
-   no running workflow, though the scheduler records the completion on its next tick
-   (`tests/schedule_test.go:4508-4514`).
+   no running workflow. WHEN describe filters out a run, THE frontend SHALL
+   wake the scheduler immediately and return the snapshot without waiting for
+   refresh (`service/frontend/workflow_handler.go:4535-4550` and
+   `service/worker/scheduler/workflow.go:789-790,1031-1037 @ v1.32.0`).
 7. WHEN a calendar's `second`, `minute` or `hour` is `*` or a stepped range such as
    `*/6`, THE calendar SHALL span the field's whole range (0–59, 0–59, 0–23); an empty
    field means 0 (`service/worker/scheduler/calendar.go:226-228 @ v1.32.0`). For

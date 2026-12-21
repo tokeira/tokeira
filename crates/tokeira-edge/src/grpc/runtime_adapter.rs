@@ -113,6 +113,14 @@ impl<R> WorkflowRuntimeApi for RuntimeAdapter<R>
 where
     R: RunRepository + 'static,
 {
+    fn request_schedule_refresh(
+        &self,
+        store: &Arc<tokeira_runtime::ScheduleStore>,
+        snapshot: &tokeira_runtime::ScheduleEntry,
+    ) {
+        store.request_refresh(&self.runtime, snapshot);
+    }
+
     fn submit_schedule_change(
         &self,
         store: &Arc<tokeira_runtime::ScheduleStore>,

@@ -398,7 +398,7 @@ async fn a_running_workflow_leaves_the_token_and_the_held_times_alone() {
     let described = store
         .describe(namespace_id, &schedule_id)
         .expect("describe");
-    trigger_schedule_action(&store, &runtime, namespace_id, &schedule_id, NOW, NOW, true)
+    trigger_schedule_action(&store, &runtime, namespace_id, &schedule_id, NOW, true)
         .await
         .expect("trigger");
 

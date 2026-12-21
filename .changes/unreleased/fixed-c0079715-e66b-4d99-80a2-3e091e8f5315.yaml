@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule overlap cancellation and termination follow the latest run after continue-as-new and leave a reused workflow ID alone.
+time: 2026-12-21T15:54:45+00:00
+custom:
+    Slice: c0079715-e66b-4d99-80a2-3e091e8f5315

@@ -2960,7 +2960,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         // returns its snapshot without waiting for the refresh
         // (service/frontend/workflow_handler.go:4510-4551 @ v1.32.0).
         if needs_refresh {
-            store.request_refresh(&entry);
+            self.inner.request_schedule_refresh(&entry);
         }
         Ok(Response::new(response))
     }
@@ -3093,19 +3093,17 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .admit_namespace_call(&headers, &req.namespace, Action::ListSchedules)
             .await?;
         let page_size = schedule::schedule_list_page_size(req.maximum_page_size);
-        let query = req.query.trim();
-        if !query.is_empty() {
-            self.inner.check_schedule_query(namespace_id, query).await?;
-        }
+        let filter = self
+            .inner
+            .check_schedule_query(namespace_id, &req.query)
+            .await?;
         let store = self.inner.schedule_store();
-        let (entries, next_page_token) = store
-            .list(
-                namespace_id,
-                page_size,
-                &req.next_page_token,
-                (!query.is_empty()).then_some(query),
-            )
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let (entries, next_page_token) = store.list_filtered(
+            namespace_id,
+            page_size,
+            &req.next_page_token,
+            filter.as_ref(),
+        );
         let entries = schedule::fill_list_future_action_times(&store, entries).await?;
         Ok(Response::new(schedule::list_schedules_response_to_proto(
             entries,
@@ -3397,15 +3395,14 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = self
             .admit_namespace_call(&headers, &req.namespace, Action::CountSchedules)
             .await?;
-        let query = req.query.trim();
-        if !query.is_empty() {
-            self.inner.check_schedule_query(namespace_id, query).await?;
-        }
+        let filter = self
+            .inner
+            .check_schedule_query(namespace_id, &req.query)
+            .await?;
         let count = self
             .inner
             .schedule_store()
-            .count_schedules(&namespace_id, (!query.is_empty()).then_some(query))
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            .count_filtered(&namespace_id, filter.as_ref());
         Ok(Response::new(workflowservice::CountSchedulesResponse {
             count: count as i64,
             groups: Vec::new(),

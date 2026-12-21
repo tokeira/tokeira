@@ -1319,17 +1319,9 @@ async fn skip_decides_before_a_refusal_and_spends_the_replacement_limit() {
     store.create(other.clone()).unwrap();
     store.create(entry).unwrap();
     let first = start + Duration::SECOND;
-    trigger_schedule_action(
-        &store,
-        &runtime,
-        namespace,
-        &other.schedule_id,
-        first,
-        first,
-        true,
-    )
-    .await
-    .unwrap();
+    trigger_schedule_action(&store, &runtime, namespace, &other.schedule_id, first, true)
+        .await
+        .unwrap();
     tokio::time::advance(StdDuration::from_secs(3)).await;
     // The refusal cannot resurrect an already skipped time
     // (service/worker/scheduler/buffer.go:58-69 and service/worker/scheduler/workflow.go:1396-1430 @ v1.32.0).

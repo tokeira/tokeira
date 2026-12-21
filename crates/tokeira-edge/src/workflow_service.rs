@@ -585,6 +585,15 @@ pub(crate) enum ActivityPollResult {
 
 #[async_trait]
 pub trait WorkflowRuntimeApi: Send + Sync + 'static {
+    /// Hand off a successful describe's refresh. A runtime without a
+    /// scheduler has no executor to wake.
+    fn request_schedule_refresh(
+        &self,
+        _store: &Arc<ScheduleStore>,
+        _snapshot: &tokeira_runtime::ScheduleEntry,
+    ) {
+    }
+
     /// Hand the signal to the schedule's executor. A runtime without
     /// a scheduler cannot acknowledge changes it will never process.
     fn submit_schedule_change(
@@ -4722,6 +4731,11 @@ impl WorkflowService {
         resolve_reset_target_from_history(&history, target)
     }
 
+    pub(crate) fn request_schedule_refresh(&self, snapshot: &tokeira_runtime::ScheduleEntry) {
+        self.runtime
+            .request_schedule_refresh(&self.schedule_store, snapshot);
+    }
+
     pub(crate) fn submit_schedule_change(
         &self,
         namespace_id: tokeira_types::NamespaceId,
@@ -4753,31 +4767,34 @@ impl WorkflowService {
         .map_err(|err| EdgeError::BadRequest(err.to_string()))
     }
 
-    /// Refuse a non-empty schedule query as v1.32.0 does before it lists or
-    /// counts anything.
+    /// Return the validated predicate for list and count. An empty query
+    /// includes every schedule in the namespace.
     ///
     /// v1.32.0 validates a schedule query against the namespace's registered
     /// search attributes (`service/frontend/workflow_handler.go:5138-5190`,
-    /// `service/worker/scheduler/query.go:70-110 @ v1.32.0`), so a name the
-    /// namespace has not registered is refused rather than matching nothing.
+    /// `service/worker/scheduler/query.go:70-110 @ v1.32.0`). A custom
+    /// `ScheduleId` or `SchedulePaused` takes precedence over the built-in
+    /// alias (common/persistence/visibility/store/query/resolve.go:52-78 @ v1.32.0).
     /// The registry is read through the same
     /// [`VisibilityApi::search_attribute_types`] seam that admits search
-    /// attributes on writes, one read per name the query reads; a query can
-    /// name only as many attributes as its text holds, so the reads are
-    /// bounded by the query itself. A deployment without a registry refuses
-    /// no name as unknown, as it does on writes; the schedule store's own
-    /// compile still refuses reserved names.
+    /// attributes on writes, one async read per distinct candidate, including
+    /// at most two for those aliases before the store scan. A deployment
+    /// without a registry still checks syntax and reserved names.
     pub async fn check_schedule_query(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         query: &str,
-    ) -> Result<(), EdgeError> {
-        let names = tokeira_projection::filter::schedule_query_attribute_names(query)
+    ) -> Result<Option<tokeira_projection::ScheduleFilter>, EdgeError> {
+        if query.trim().is_empty() {
+            return Ok(None);
+        }
+        let query = tokeira_projection::filter::ScheduleQuery::parse(query)
             .map_err(|error| EdgeError::BadRequest(error.to_string()))?;
-        let mut custom = HashSet::new();
-        for candidate in names.iter().filter_map(|name| {
-            tokeira_projection::filter::schedule_attribute_custom_candidate(name)
-        }) {
+        let mut custom = HashMap::new();
+        for candidate in query.custom_candidates() {
+            if custom.contains_key(candidate) {
+                continue;
+            }
             if candidate.contains('\0') {
                 // No registered alias can contain NUL. Let the schedule
                 // converter render its usual unknown-field error.
@@ -4789,14 +4806,23 @@ impl WorkflowService {
                 .await
                 .map_err(EdgeError::from)?
             {
-                tokeira_projection::SearchAttributeLookup::Registered(_) => {
-                    custom.insert(candidate);
+                tokeira_projection::SearchAttributeLookup::Registered(types) => {
+                    custom.insert(candidate, types.first().copied());
                 }
-                tokeira_projection::SearchAttributeLookup::Unknown(_) => {}
-                tokeira_projection::SearchAttributeLookup::Unavailable => return Ok(()),
+                tokeira_projection::SearchAttributeLookup::Unknown(_) => {
+                    custom.insert(candidate, None);
+                }
+                tokeira_projection::SearchAttributeLookup::Unavailable => {
+                    return query
+                        .without_registry()
+                        .map(Some)
+                        .map_err(|error| EdgeError::BadRequest(error.to_string()));
+                }
             }
         }
-        tokeira_projection::filter::check_schedule_query_names(&names, |name| custom.contains(name))
+        query
+            .check(|name| custom.get(name).copied().flatten())
+            .map(Some)
             .map_err(|error| EdgeError::BadRequest(error.to_string()))
     }
 
@@ -4838,13 +4864,11 @@ impl WorkflowService {
     /// The schedule's tracked workflows that are still running, as describe
     /// reports them.
     ///
-    /// The scheduler learns of a completion only on its next tick, so describe
-    /// checks each tracked workflow live, as v1.32.0 does: it keeps one only
-    /// while the workflow ID's latest run is running and belongs to the chain
-    /// the schedule started, drops one that is not found, and keeps one it
-    /// cannot read (`service/frontend/workflow_handler.go:4516-4533 @ v1.32.0`).
-    /// The stored set is left alone; the next tick records the completion, as
-    /// v1.32.0's refresh signal does (`:4535-4550`).
+    /// Without a waiting start the scheduler can retain a closed chain.
+    /// Describe checks the current run and its first run ID, omitting
+    /// missing chains and retaining unreadable ones. The handler requests
+    /// a refresh only after preparing the response successfully
+    /// (service/frontend/workflow_handler.go:4516-4550 @ v1.32.0).
     pub async fn schedule_running_workflows(
         &self,
         namespace: &str,

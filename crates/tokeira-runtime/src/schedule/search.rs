@@ -779,6 +779,8 @@ pub(super) mod probe {
         pub(in super::super) static NEXT_TIME_SEARCHES: Cell<u64> = const { Cell::new(0) };
         /// Chain reads by the schedule executor.
         pub(in super::super) static RUN_READS: Cell<u64> = const { Cell::new(0) };
+        /// Fail only the next chain lookup, leaving lane reads unaffected.
+        pub(in super::super) static FAIL_RUN_READ: Cell<bool> = const { Cell::new(false) };
         /// Bookkeeping writes through `ScheduleStore::record`.
         pub(in super::super) static RECORDS: Cell<u64> = const { Cell::new(0) };
     }

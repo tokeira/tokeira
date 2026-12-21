@@ -245,6 +245,134 @@ async fn visibility_reads_keep_persistence_limits_and_provider_errors() {
 }
 
 #[tokio::test]
+async fn schedule_query_errors_preserve_parser_positions_and_clause_validation() {
+    let grpc = service(Arc::new(VisibilityQueryService::new(
+        InMemoryVisibilityStore::default(),
+    )));
+    for (predicate, refusal) in [
+        (
+            "ScheduleId =",
+            "malformed SQL query: syntax error at position 40",
+        ),
+        (
+            "ScheduleId IN ()",
+            "malformed SQL query: syntax error at position 44",
+        ),
+        (
+            "SchedulePaused",
+            "invalid expression: incomplete expression",
+        ),
+        (
+            "GROUP BY ScheduleId",
+            "operation is not supported: 'GROUP BY' clause is not supported for search attribute ScheduleId",
+        ),
+        (
+            "GROUP BY SchedulePaused, ScheduleId",
+            "operation is not supported: 'GROUP BY' clause supports only a single field",
+        ),
+        (
+            "ORDER BY ScheduleId",
+            "malformed SQL query: syntax error at position 213 near 'order'",
+        ),
+        (
+            "SchedulePaused = true ORDER BY ScheduleId",
+            "malformed SQL query: syntax error at position 235 near 'order'",
+        ),
+        ("ORDER BY Missing", "invalid search attribute: Missing"),
+    ] {
+        assert_schedule_refusal(&grpc, predicate, refusal).await;
+    }
+}
+
+#[tokio::test]
+async fn schedule_keyword_list_refusals_precede_scanning_and_reservation() {
+    let store = InMemoryVisibilityStore::default();
+    store
+        .register_attr(
+            tokeira_types::DEFAULT_NAMESPACE_ID,
+            "Tags".into(),
+            SearchAttrType::KeywordList,
+        )
+        .await
+        .unwrap();
+    let grpc = service(Arc::new(VisibilityQueryService::new(store)));
+    for (predicate, refusal) in [
+        (
+            "Tags > 'a' AND Missing = 1",
+            "operation is not supported: operator '>' not supported for KeywordList type search attribute 'Tags'",
+        ),
+        (
+            "WorkflowId = 'abc' OR Tags STARTS_WITH 'b'",
+            "operation is not supported: operator 'STARTS_WITH' not supported for KeywordList type search attribute 'Tags'",
+        ),
+        (
+            "Tags NOT STARTS_WITH 'b'",
+            "operation is not supported: operator 'NOT STARTS_WITH' not supported for KeywordList type search attribute 'Tags'",
+        ),
+        (
+            "BuildIds > 'a'",
+            "operation is not supported: operator '>' not supported for KeywordList type search attribute 'BuildIds'",
+        ),
+        (
+            "Tags LIKE 'b%'",
+            "operation is not supported: operator 'LIKE' not supported for KeywordList type search attribute 'Tags'",
+        ),
+        (
+            "Tags BETWEEN 1 AND 2",
+            "invalid expression: cannot do range condition on search attribute 'Tags' of type KeywordList",
+        ),
+        (
+            "Tags >= 42",
+            "invalid expression: invalid value type for search attribute Tags of type KeywordList: 42 (type: int64)",
+        ),
+        (
+            "Tags != 1.25",
+            "invalid expression: invalid value type for search attribute Tags of type KeywordList: 1.25 (type: float64)",
+        ),
+        (
+            "Tags NOT IN ('text', true, 3)",
+            "invalid expression: invalid value type for search attribute Tags of type KeywordList: true (type: bool)",
+        ),
+        (
+            "Tags = NULL",
+            "invalid expression: unexpected value type *sqlparser.NullVal",
+        ),
+        (
+            "Missing = 1 OR Tags > 'a'",
+            "invalid search attribute: Missing",
+        ),
+    ] {
+        assert_schedule_refusal(&grpc, predicate, refusal).await;
+    }
+}
+
+async fn assert_schedule_refusal(grpc: &WorkflowServiceGrpc, predicate: &str, refusal: &str) {
+    let list = grpc
+        .list_schedules(Request::new(workflowservice::ListSchedulesRequest {
+            namespace: "default".into(),
+            query: predicate.into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    let count = grpc
+        .count_schedules(Request::new(workflowservice::CountSchedulesRequest {
+            namespace: "default".into(),
+            query: predicate.into(),
+        }))
+        .await
+        .unwrap_err();
+    for error in [list, count] {
+        assert_eq!(error.code(), Code::InvalidArgument, "{predicate}");
+        assert_eq!(
+            error.message(),
+            format!("invalid query: {refusal}"),
+            "{predicate}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn schedule_field_with_nul_is_unknown_without_a_registry_read() {
     let error = FailingStore::AtCapacity
         .service()

@@ -134,7 +134,7 @@ impl WorkerRegistry {
     /// The kind filter matters for query blackhole detection: an activity or
     /// Nexus poller cannot answer a workflow query even when it shares the same
     /// task queue family and deployment version (`checkQueryBlackholed`,
-    /// `service/matching/task_queue_partition_manager.go @ v1.31.0`).
+    /// `service/matching/task_queue_partition_manager.go:2418-2449 @ v1.32.0`).
     pub fn has_recent_poller_for_deployment_version_on_task_queue(
         &self,
         namespace_id: NamespaceId,
@@ -195,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn poll_observation_survives_request_cancellation_until_explicit_shutdown() {
+    fn a_shut_down_worker_leaves_and_the_queue_goes_with_the_last() {
         let registry = WorkerRegistry::default();
         let now = OffsetDateTime::UNIX_EPOCH;
         let queue = queue("queue", "build");

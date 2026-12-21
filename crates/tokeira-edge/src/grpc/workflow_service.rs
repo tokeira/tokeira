@@ -9180,6 +9180,7 @@ mod tests {
             .iter()
             .map(|poller| (poller.identity.as_str(), poller.deployment_options.as_ref()))
             .collect();
+        // Listed by worker identity, not by version.
         assert_eq!(
             listed,
             [("unversioned", None), ("versioned", Some(&options))]

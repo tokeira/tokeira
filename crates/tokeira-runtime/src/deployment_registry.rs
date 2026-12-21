@@ -802,7 +802,7 @@ impl DeploymentRegistry {
     /// family has no recent workflow poller. Activity and Nexus pollers, and
     /// pollers on a sibling task queue, cannot answer the query. This is the observable
     /// `checkQueryBlackholed` contract from
-    /// `service/matching/task_queue_partition_manager.go @ v1.31.0`, derived
+    /// `service/matching/task_queue_partition_manager.go:2418-2449 @ v1.32.0`, derived
     /// here from Tokeira's durable deployment registry plus ephemeral poll
     /// observations rather than a Temporal matching-service topology.
     pub async fn pinned_query_is_blackholed(

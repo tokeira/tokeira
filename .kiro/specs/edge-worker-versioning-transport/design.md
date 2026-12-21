@@ -161,35 +161,9 @@ mutation concern:
 `RECENT_POLLER_WINDOW` is a runtime constant of five minutes for this MVP. It
 can become configuration later if needed.
 
-`WorkerRegistry` is extended from an exact-key lookup cache into an
-observational poller registry:
-
-```rust
-pub struct WorkerVersionMetadata {
-    pub deployment: Option<DeploymentId>,
-    pub build_id: Option<BuildId>,
-    pub last_seen_at: OffsetDateTime,
-}
-
-impl WorkerRegistry {
-    pub fn register(&self, key: WorkerRegistrationKey, metadata: WorkerVersionMetadata);
-
-    pub fn has_recent_poller_for_build_id(
-        &self,
-        namespace_id: NamespaceId,
-        task_queue: &TaskQueueName,
-        build_id: &BuildId,
-        now: OffsetDateTime,
-        recent_window: time::Duration,
-    ) -> bool;
-}
-```
-
-`register` updates `last_seen_at` on every poll. The recent-poller query scans
-registered workers for the same namespace/task queue with matching
-`build_id`, `deployment == None`, and `now - last_seen_at <= recent_window`.
-Deployment-based pollers do not satisfy build-ID-only `CommitBuildId`
-validation.
+`WorkerRegistry` keeps the recent pollers of deployment versions only
+(`runtime-worker-versioning`, Requirement 1). It has no record of a worker that
+polls with a build ID and no deployment.
 
 ### Reachability Computer
 

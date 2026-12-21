@@ -1951,6 +1951,8 @@ pub struct WorkflowTaskFailedRequest {
     /// chain. Excluding all skips that walk, but when the base is current
     /// its termination can still flush child and options events for reapply
     /// (service/history/ndc/workflow_resetter.go:179-203,730-734,1038-1102 @ v1.32.0).
+    /// Empty for a [`ResetFork`](crate::ResetFork), which carries its events
+    /// with their original times.
     #[serde(default)]
     pub reset_reapply: Vec<HistoryEventKind>,
     /// Persisted History Size of the run this command applies to. Used only

@@ -977,7 +977,8 @@ signals from the whole surviving chain, so that reset semantics match `1.32.0`.
    and a second start, SHALL be skipped. THE reset SHALL never reapply a scheduled or a
    cancel-request event. A reapplied start SHALL give the operation the original event's
    time, from which start-to-close runs, and the handler's token, and SHALL make a
-   cancellation that waits for the start due. A reapplied outcome SHALL remove the
+   cancellation that waits for the start due. A start that names no token, reapplied or
+   live, SHALL leave the operation's token as it was. A reapplied outcome SHALL remove the
    operation and its cancellation. THE new events SHALL carry the reset's time and no
    links (`components/nexusoperations/events.go:28-371`,
    `components/nexusoperations/statemachine.go:298-421`,

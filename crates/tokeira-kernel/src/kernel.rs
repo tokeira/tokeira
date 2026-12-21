@@ -4154,14 +4154,26 @@ impl BasicKernel {
             reset.fail_inflight_activities(&mut builder)?;
         }
         if is_reset {
-            for (index, mut kind) in req.reset_reapply.into_iter().enumerate() {
+            // A fork gives each event with its own time.
+            let reapply: Vec<_> = match reset {
+                Some(fork) => fork
+                    .reapply
+                    .iter()
+                    .map(|event| (event.kind.clone(), event.happened_at))
+                    .collect(),
+                None => req
+                    .reset_reapply
+                    .into_iter()
+                    .map(|kind| (kind, req.now))
+                    .collect(),
+            };
+            for (mut kind, original_time) in reapply {
                 // Event numbers restart in each run. Also require the workflow
                 // ID so a later run cannot answer an unrelated copied start
                 // (service/history/ndc/workflow_resetter.go:1252-1346 @ v1.32.0).
                 if !reapply_child_event(&mut builder.state, &mut kind)? {
                     continue;
                 }
-                let original_time = reset.map_or(req.now, |fork| fork.reapply[index].happened_at);
                 if !reapply_nexus_event(&mut builder.state, &mut kind, original_time) {
                     continue;
                 }
@@ -6132,8 +6144,12 @@ fn accept_nexus_start(
     operation.last_attempt_complete_time = Some(at);
     operation.last_attempt_failure = None;
     operation.next_attempt_at = None;
-    // The cancel path sends the handler's token back and reads no history.
-    operation.operation_token = operation_token.to_owned();
+    // The cancel path sends the handler's token back and reads no history. A
+    // start without one leaves the token that is there
+    // (statemachine.go:369-374 @ v1.32.0).
+    if !operation_token.is_empty() {
+        operation.operation_token = operation_token.to_owned();
+    }
     // A cancellation requested before the start waited, unsent, for this
     // transition. Making it due here is what stops it from being lost.
     let cancellation = operation.cancellation.as_mut().filter(|cancellation| {

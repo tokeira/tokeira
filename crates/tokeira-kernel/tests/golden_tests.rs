@@ -12449,6 +12449,46 @@ fn nexus_operation_resolved_started() {
 }
 
 #[test]
+fn a_nexus_start_without_a_token_keeps_the_previous_one() {
+    let mut state = state_with_copied_nexus_operations();
+    let operation = state.pending_nexus_operations.get_mut("op-1").unwrap();
+    operation.operation_token = "previous".into();
+    let token = |transition: &Transition| {
+        let operation = &transition.next_state.pending_nexus_operations["op-1"];
+        assert!(operation.started);
+        operation.operation_token.clone()
+    };
+
+    for (sent, expected) in [("", "previous"), ("new", "new")] {
+        let mut event = nexus_started("op-1", 12);
+        if let HistoryEventKind::NexusOperationStarted {
+            operation_token, ..
+        } = &mut event
+        {
+            *operation_token = sent.into();
+        }
+        assert_eq!(token(&reset_reapplying(&state, vec![event])), expected);
+
+        let live = kernel()
+            .apply(
+                LoadedRun::Existing(state.clone()),
+                Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                    expected_attempt: None,
+                    operation_id: "op-1".into(),
+                    scheduled_event_id: 12,
+                    resolution: NexusResolution::Started {
+                        operation_token: sent.into(),
+                        links: Vec::new(),
+                    },
+                    now: now(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(token(&live), expected);
+    }
+}
+
+#[test]
 fn nexus_operation_resolved_started_duplicate() {
     let state = with_started_nexus_operation(
         with_pending_nexus_operation(make_open_state(), "op-1"),

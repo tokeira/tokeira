@@ -1,0 +1,5 @@
+kind: fixed
+body: A Nexus operation keeps its operation token when a later start event names none, so a cancellation still reaches the handler with it, as in v1.32.0.
+time: 2026-12-21T00:00:00+00:00
+custom:
+    Slice: e44463bc-6ff0-4a1a-9f09-39ae717b7024

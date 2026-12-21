@@ -129,11 +129,8 @@ impl BasicKernel {
             worker_identity: WorkerIdentity("history-service".into()),
             request: fork.request.request.clone(),
             now: fork.request.now,
-            reset_reapply: fork
-                .reapply
-                .iter()
-                .map(|event| event.kind.clone())
-                .collect(),
+            // The fork carries them, with their times.
+            reset_reapply: Vec::new(),
             history_size_bytes: fork.history_size_bytes,
             advice_policy: fork.advice_policy,
             terminate_reason: None,

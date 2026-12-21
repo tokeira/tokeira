@@ -102,11 +102,17 @@ The [design](design.md) names the test cases and the
     - DONE. The closed response retains both entries after intent retirement and restore. The abandoned child stays open and no child work returns.
   - _Requirements: 1.1–1.3, 2.1–2.7, 3.1–3.9, 4.4–4.9, 6.8_
 
-- [ ] 14. Checkpoint for delivery, compatibility and integration (1 h)
-  - The live DSQL run and 94 socket tests remain. Live coverage includes
+- [x] 14. Checkpoint for delivery, compatibility and integration (1 h)
+  - DONE. Workspace formatting, lint, compilation, doctests and documentation with warnings denied passed. Nextest reported 6,832 passed and 11 skipped. All socket tests passed. The following tests passed on live DSQL.
     - `external_live_local_retries_after_current_run_moves`, `external_live_peer_retries_after_current_run_moves` and `outbound_live_current_operation_serializes_external_delivery` for delivery and retry.
     - `dsql_history_event_external_tags_survive_reset`, `outbound_live_repeated_children_and_close_copy_use_tkw6` and `child_describe_live_folds_across_closing_batch_pages` for stored history, child state and Describe.
-    - `child_replacement_live_race_reselects_independent_incumbent`, `child_replacement_live_retry_after_deletion_and_child_close` and `child_replacement_live_takeover_fences_both_writes` for replacement.
+    - `child_replacement_live_race_reselects_independent_incumbent`, `child_replacement_live_retry_after_deletion_and_child_close`, `child_replacement_live_source_close_conflicts_with_guard_read` and `child_replacement_live_takeover_fences_both_writes` for replacement races.
+    - `child_replacement_live_all_or_nothing`, `child_replacement_live_duplicate` and `child_replacement_live_moved_pointer` for atomic replacement, retries and changes to the current run.
+    - `dsql_history_event_lookup_plan`, `dsql_history_event_read_from_batches_of_any_size`, `dsql_history_event_read_from_a_reset_successors_copied_batches` and `dsql_history_event_sequence_across_reset` for locating the transition that wrote an initiation.
+    - `outbound_live_child_start_refused_after_parent_close`, `outbound_live_child_start_survives_unrelated_parent_commit`, `outbound_live_close_at_pending_child_limit_commits` and `outbound_live_close_batch_expands_within_budget` for child starts and parent close.
+    - `child_release_live_intent_after_cancel_retires`, `child_release_live_survives_parent_deletion`, `outbound_live_owed_release_survives_parent_deletion` and `outbound_live_future_child_result_retains_deleted_parent` for first-task release and result delivery.
+    - `outbound_live_original_fences_and_retained_destination_proof`, `outbound_live_reset_conflict_preserves_all_participants` and `outbound_live_successor_reservation_and_interrupted_publication` for ownership checks, reset and successor publication.
+    - `outbound_live_concurrent_empty_database_preparation`, `outbound_live_marker_committed_before_insert` and `outbound_live_interrupted_large_legacy_cutover` for concurrent startup and recovery.
   - Compile, lint all targets and run nextest for kernel, storage, runtime, engine and edge. Verify the mandatory properties and local and remote delivery tests, including DSQL coverage in its supported environment.
   - _Requirements: 1.1–1.6, 2.1–2.7, 3.1–3.9, 4.1–4.11, 5.1–5.9, 6.1–6.10_
 

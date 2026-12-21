@@ -4,7 +4,7 @@
 
 The work lands after the Temporal 1.32 campaign merges into main, because it changes the runtime, storage and start
 path that the campaign also edits. It needs the `online-upgrades` machinery for its schema and for the transition on
-existing stores.
+existing stores. That machinery is the second stage of `online-upgrades`, so this work ships in a release after 1.32.
 
 In order:
 

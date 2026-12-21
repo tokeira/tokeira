@@ -38,7 +38,8 @@ Dependencies:
 
 - **`online-upgrades`** owns how an existing store reaches this design: applying the schema while the older release
   serves, the point after which no older release writes, and the online conversion of older rows. This spec defines
-  what is converted and what the new release does until the conversion completes (Requirement 14).
+  what is converted and what the new release does until the conversion completes (Requirement 14). That path starts with
+  the first upgrade after the Temporal 1.32 release, so this design ships in a release after that one.
 - **`bundle-lease-fence`** owns the lease protocol. This spec adds one lease statement, a directed takeover, and extends
   its TLA+ model with it.
 - **`dsql-derived-row-record`** owns the derived-kinds record on the same row. The deadline record follows its pattern:

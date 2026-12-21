@@ -350,6 +350,50 @@ pub(crate) fn external_event(signal: bool, child_only: bool) -> HistoryEvent {
     }
 }
 
+pub(crate) fn reason_event(child_workflow_only: bool) -> HistoryEvent {
+    HistoryEvent {
+        kind: tokeira_kernel::HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason {
+            workflow_task_completed_event_id: 4,
+            namespace_id: NamespaceId(Uuid::nil()),
+            namespace: None,
+            target_workflow_id: WorkflowId("x".into()),
+            target_run_id: None,
+            control: "c".into(),
+            child_workflow_only,
+            reason: "stop ✓".into(),
+        },
+        ..external_event(false, child_workflow_only)
+    }
+}
+
+#[test]
+fn external_cancel_reason_has_frozen_layouts() {
+    let mut layouts = Vec::new();
+    for flag in [false, true] {
+        let event = reason_event(flag);
+        assert!(requires_v3(&event));
+        let batch = [event];
+        let bytes = encode_history_events(&batch).unwrap();
+        assert_eq!(
+            postcard::take_from_bytes::<u32>(&bytes).unwrap().0,
+            HISTORY_BATCH_V3
+        );
+        assert_eq!(
+            history_batch_encoded_len(&batch).unwrap(),
+            bytes.len() as i64
+        );
+        assert_eq!(decode_history_events(RunKey::new(), &bytes).unwrap(), batch);
+        layouts.push(hex(&bytes));
+    }
+    assert_eq!(
+        layouts,
+        [
+            "b390ada205010ce41e010000000000000049081000000000000000000000000000000000000178000163000873746f7020e29c930000",
+            "b390ada205010ce41e010000000000000049081000000000000000000000000000000000000178000163010873746f7020e29c930000",
+        ]
+    );
+}
+
 #[test]
 fn external_initiations_have_frozen_layouts() {
     let mut layouts = Vec::new();

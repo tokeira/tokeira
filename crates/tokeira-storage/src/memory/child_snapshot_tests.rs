@@ -10,7 +10,7 @@ use super::{
     *,
 };
 use crate::codec::{
-    child_tests::{child, external_event, rows},
+    child_tests::{child, external_event, reason_event, rows},
     encode_workflow_state,
 };
 
@@ -379,5 +379,53 @@ async fn child_only_snapshot_has_frozen_bytes() {
             "01730000016300000ce41e010000000000000048081000000000000000000000000000000000",
             "000178000163000000000000000000000000000001d8a6ada20500"
         )
+    );
+}
+
+#[tokio::test]
+async fn external_cancel_reason_selects_snapshot_nine() {
+    let key = RunKey(Uuid::nil());
+    let mut layouts = Vec::new();
+    for audit in [false, true] {
+        let store = InMemoryStore::from_snapshot(&released_snapshot_8(key, false)).unwrap();
+        let mut inner = store.inner.lock().await;
+        if audit {
+            inner.transition_audit.get_mut(&key).unwrap()[0].history_events[0] =
+                reason_event(false);
+        } else {
+            inner.history.get_mut(&key).unwrap()[0] = reason_event(false);
+        }
+        drop(inner);
+        let bytes = store.snapshot().await.unwrap();
+        layouts.push(bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let restored = check_restore(&store, 9).await;
+        let image = restored.inner.lock().await;
+        let events = if audit {
+            &image.transition_audit[&key][0].history_events
+        } else {
+            &image.history[&key]
+        };
+        assert_eq!(events[0], reason_event(false));
+    }
+    assert_eq!(
+        layouts,
+        [
+            concat!(
+                "0900000000000000000000000000000000011000000000000000000000000000000000020ce4",
+                "1e01000000000000004908100000000000000000000000000000000000017800016300087374",
+                "6f7020e29c93000004e41e010000000000000029026f700e01650173016e0000000000011000",
+                "000000000000000000000000000000011000000000000000000000000000000000010202e41e",
+                "0100000000000000080102010000000000010100000000000004e41e01000000000000002902",
+                "6f700e01650173016e00000000000000000000000000000001d8a6ada20500",
+            ),
+            concat!(
+                "09000000000000000000000000000000000110000000000000000000000000000000000202e4",
+                "1e0100000000000000080102010000000000010100000000000004e41e010000000000000029",
+                "026f700e01650173016e00000000000110000000000000000000000000000000000110000000",
+                "0000000000000000000000000001020ce41e0100000000000000490810000000000000000000",
+                "00000000000000000178000163000873746f7020e29c93000004e41e01000000000000002902",
+                "6f700e01650173016e00000000000000000000000000000001d8a6ada20500",
+            ),
+        ]
     );
 }

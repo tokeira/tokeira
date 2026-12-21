@@ -130,10 +130,9 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         DeliveryPhase::ChildStart | DeliveryPhase::ChildReplace,
                         OperationKind::ChildStart,
                     ) => {
-                        // The transfer task holds the parent's workflow lock in
-                        // v1.31.0; replacing that same parent stays retryable until
-                        // it closes (service/history/transfer_queue_active_task_executor.go:774-778,
-                        // 1032-1054; service/history/workflow/cache/cache.go:318-348 @ v1.31.0).
+                        // Enforce the same self-replacement refusal on a peer.
+                        // Only a later discovery can decide whether the parent
+                        // still owes the start (service/history/transfer_queue_active_task_executor.go:824-842,866-886 @ v1.32.0).
                         ensure!(
                             reference.phase != DeliveryPhase::ChildReplace
                                 || target != source.run_key,
@@ -472,16 +471,23 @@ pub(super) fn external_command(
             target_workflow_id,
             target_run_id,
             ..
+        }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason {
+            namespace_id,
+            target_workflow_id,
+            target_run_id,
+            ..
         } if !signal => Ok((
             *namespace_id,
             target_workflow_id.clone(),
             *target_run_id,
             Command::Cancel(CancelRequest {
                 first_execution_run_id: None,
-                reason: format!(
-                    "cancel requested by external workflow {}",
-                    source.workflow_id.0
-                ),
+                // Both routes hydrate this exact initiation. Even an empty
+                // reason becomes the target's cause, independently of who sent it
+                // (service/history/transfer_queue_active_task_executor.go:1620-1635
+                // and service/history/historybuilder/event_factory.go:588-594 @ v1.32.0).
+                reason: event.kind.external_cancel_reason().to_owned(),
                 external_initiator: Some(ExternalWorkflowExecution {
                     namespace_id: source.namespace_id,
                     workflow_id: source.workflow_id.clone(),

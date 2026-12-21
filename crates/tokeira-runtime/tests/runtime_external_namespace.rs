@@ -214,6 +214,7 @@ fn signal(target: &WorkflowId, signal_name: &str) -> WorkflowCommand {
 /// A cancel command that names no namespace.
 fn cancel(target: &WorkflowId) -> WorkflowCommand {
     WorkflowCommand::RequestCancelExternalWorkflowExecution {
+        reason: String::new(),
         child_workflow_only: false,
         target_namespace_id: NamespaceId(Uuid::nil()),
         target_namespace: None,

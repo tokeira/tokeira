@@ -649,7 +649,8 @@ fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
             E::SignalExternalWorkflowExecutionFailed
         }
         HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. }
-        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly { .. } => {
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly { .. }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason { .. } => {
             E::RequestCancelExternalWorkflowExecutionInitiated
         }
         HistoryEventKind::ExternalWorkflowExecutionCancelRequested { .. } => {
@@ -1791,8 +1792,18 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             target_workflow_id,
             target_run_id,
             control,
+        }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason {
+            workflow_task_completed_event_id,
+            namespace_id,
+            namespace,
+            target_workflow_id,
+            target_run_id,
+            control,
+            ..
         } => Attributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(
             history::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
+                reason: event.kind.external_cancel_reason().to_owned(),
                 child_workflow_only: event.kind.child_workflow_only(),
                 workflow_task_completed_event_id: *workflow_task_completed_event_id,
                 namespace: namespace.clone().unwrap_or_default(),
@@ -1802,7 +1813,6 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                     run_id: opt_run_id(target_run_id),
                 }),
                 control: control.clone(),
-                ..Default::default()
             },
         ),
         HistoryEventKind::ExternalWorkflowExecutionCancelRequested {
@@ -5028,6 +5038,7 @@ mod tests {
         #[test]
         fn prop_cancel_external_control_field(
             child_only in any::<bool>(),
+            reason in prop_oneof![Just(String::new()), "cancel [a-z]{0,20} ✓"],
             control in "[a-z0-9]{0,20}",
             wid in arb_workflow_id(),
             rid in arb_opt_run_id(),
@@ -5037,7 +5048,16 @@ mod tests {
                 user_metadata: None,
                 event_id: 1,
                 happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
-                kind: if child_only { HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly {
+                kind: if !reason.is_empty() { HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason {
+                    workflow_task_completed_event_id: 4,
+                    namespace_id: NamespaceId(uuid::Uuid::nil()),
+                    namespace: None,
+                    target_workflow_id: wid,
+                    target_run_id: rid,
+                    control: control.clone(),
+                    child_workflow_only: child_only,
+                    reason: reason.clone(),
+                } } else if child_only { HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly {
                     workflow_task_completed_event_id: 4,
                     namespace_id: NamespaceId(uuid::Uuid::nil()),
                     namespace: None,
@@ -5058,6 +5078,7 @@ mod tests {
                 Attributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(
                     attrs,
                 ) => {
+                    prop_assert_eq!(&attrs.reason, &reason);
                     prop_assert_eq!(&attrs.control, &control);
                     prop_assert_eq!(attrs.child_workflow_only, child_only);
                 }

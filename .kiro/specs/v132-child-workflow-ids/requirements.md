@@ -64,7 +64,8 @@ covers the fields that select a child or travel with that selection.
 | Same command, queue, input, timeouts (4–8), control (10), retry, cron, header, memo, search attributes, build inheritance, priority, override (12–19) | Apply the normal field checks and defaults independently. A command error rejects the completion's effects. | Use only this command's attributes and its own inherited values when building its start and events. |
 | Failure and Started in `history/v1/message.proto:799-826` | Select by initiated ID. Verify the workflow ID. Ignore obsolete deliveries. | Failure names the initiation, type and cause. Started names the initiation, first run, type and header. |
 | Five terminal events in `history/v1/message.proto:827-895` | Check the initiation and chain. A mismatched outcome has no effect. | Name the initiation, its Started event and the final execution. Keep the terminal attributes for that event kind. |
-| Cancel and signal in `command/v1/message.proto:106-137` | Resolve namespace and workflow ID with optional run ID. Validate the target before delivery. Child-only is cancel field 5 or signal field 6, default false. | Keep each operation's own initiation, target and child-only value (`history/v1/message.proto:643-659,687-706`). Preserve cancel reason, signal name, input, header and control under their command contracts. |
+| Cancel and signal in `command/v1/message.proto:106-137` | Resolve namespace and workflow ID with optional run ID. Validate the target before delivery. Child-only is cancel field 5 or signal field 6, default false. | Keep each operation's own initiation, target and child-only value (`history/v1/message.proto:643-659,687-706`). Preserve signal name, input, header and control under their command contracts. |
+| External cancel reason, field 6 in `command/v1/message.proto:106-118` | Accept the string as supplied, including an empty string. | Record it in initiation field 6 and, on a new cancellation, target cause field 1 (`history/v1/message.proto:643-658,587-596`). |
 | Pending children in `workflow/v1/message.proto:381-388` | One row per pending initiation, as of close for a closed parent. | Return `workflow_id` (1), `run_id` (2, first run or empty string before Started), `workflow_type_name` (3), `initiated_id` (4) and `parent_close_policy` (5). Describe makes no writes. |
 
 ## Requirements
@@ -131,6 +132,14 @@ visible so that I can tell which execution a request affects.
 7. WHEN a parent closes at Current, THE kernel SHALL record a read-only list with the five fields for each pending initiation, or an empty list if none are pending.
 8. WHEN Describe selects a closed parent, THE server SHALL return exactly the entries pending at close, even after the children finish or the close intents retire.
 9. THE recovery, delivery, reset and parent close paths SHALL never consult the Describe copy for work or child identity.
+10. WHEN a workflow requests an external cancellation at Current, THE server SHALL record the command's exact reason on its initiation, including an empty string.
+11. WHEN local or peer delivery records a new cancellation request on the target at Current, THE server SHALL use that initiation's reason as the cause.
+
+For example, a cancel with reason `invoice paid` puts `invoice paid` in
+the sender's `reason` and the target's `cause`. A repeat leaves the first
+cause intact (`service/history/historybuilder/event_factory.go:588-594,623-635 @ v1.32.0`,
+`service/history/transfer_queue_active_task_executor.go:1620-1635 @ v1.32.0`,
+`service/history/api/requestcancelworkflow/api.go:73-85 @ v1.32.0`).
 
 ### Requirement 5: Replay and reset
 

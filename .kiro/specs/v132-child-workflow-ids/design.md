@@ -232,6 +232,16 @@ ordinary signal, but fails the child-only check.
    Replay and both delivery paths read the event by the external
    operation's initiation. Pending signal and cancel maps already carry
    these keys. Never infer the flag from pending children.
+   Keep the cancel reason with the same initiation. For example, for a
+   cancel with reason `invoice paid`, return that text in the sender's
+   history and use it as the target's `WorkflowExecutionCancelRequested`
+   cause. The receiving node reads the committed event on either route.
+   A reason absent from a stored initiation means the empty string at
+   Current. A closed target or a repeated cancellation adds no event
+   and cannot overwrite an earlier cause
+   (`service/history/historybuilder/event_factory.go:588-594,623-635 @ v1.32.0`,
+   `service/history/transfer_queue_active_task_executor.go:1620-1635 @ v1.32.0`,
+   `service/history/api/requestcancelworkflow/api.go:46-53,73-85 @ v1.32.0`).
 2. Resolve the target namespace, workflow ID and optional run ID.
    Preserve self-target rejection and check earlier delivery receipts.
    Recheck the selected execution at the destination. For an unpinned
@@ -563,17 +573,31 @@ cannot protect a second pending entry or the Describe copy. See
 `crates/tokeira-storage/src/codec.rs:39-77,312-319,424-443,625-667,692-768,1555-1578`
 and `crates/tokeira-storage/src/memory.rs:840-864,898-953,1031-1077,1184-1255,1420-1426`.
 
-The child map requires no change to persisted history. **External
-command flags** belong to their initiating events. Encode a true flag
-using append-only child-only variants of the two external initiations
-in the introducing release's TKH3 history repertoire. Keep existing
-event discriminants and payloads intact and interpret them as false.
+The child map requires no change to persisted history. External commands
+store the restriction and cancel reason in the initiating event. Postcard
+has no field boundary where a reader could detect an appended string.
+Use the existing TKH3 envelope with these append-only tags.
+
+| Event | Tag | Payload after the ordinary initiation fields |
+|---|---|---|
+| Child-only signal | `0x47` | None. The tag means true. |
+| Child-only cancel with empty reason | `0x48` | None. The tag means true. |
+| Cancel with a nonempty reason | `0x49` | The child-only boolean followed by the reason string. |
+
+An unrestricted signal or unrestricted cancel with no reason keeps its
+original tag and bytes. The target's cancellation event already has a
+string for the cause. No other event layout changes.
 Include the variants in `requires_v3`, history sizes, replay, outbound
 repair, both snapshot history copies and wire conversion. These
 commands are never buffered (`service/history/historybuilder/event_store.go:319-336 @ v1.32.0`).
-They require no new hot-state or pending-operation field. True selects
-the existing TKH3 and snapshot 9 capability independently of child
-state. A run requiring TKW6 takes precedence for snapshot 10.
+They require no new hot-state or pending-operation field. A true flag
+or a nonempty reason selects TKH3 for the batch and at least snapshot 9
+for either history copy. A run requiring TKW6 takes precedence for
+snapshot 10. Release 0.9.1 accepts only TKHB and TKH2 and rejects TKH3
+with `BlobFormatError` before reading any event. It accepts only snapshot
+8 and rejects 9 and 10 with `SnapshotError::VersionMismatch` before
+reading the body (`crates/tokeira-storage/src/codec.rs:107-111,694-704,791-814 @ v0.9.1`
+and `crates/tokeira-storage/src/memory.rs:879-889,1004 @ v0.9.1`).
 
 No SQL migration is needed. `run_operation` already conflicts on
 `(source_run_key, kind, initiating_event_id)`. Seeds, release records
@@ -611,7 +635,13 @@ including reset prefix replay, never reads it or revalidates admission
   `Reject::DuplicateChildWorkflowId` in
   `crates/tokeira-kernel/src/kernel.rs:6295-6297 @ v0.9.1`. Keep the
   previous external-command semantics, TKH2, TKW4 and previous
-  derivation. Omit the Describe copy when lowering a close, before
+  derivation. Lower tags `0x47`, `0x48` and `0x49` to the ordinary
+  unrestricted initiation, omitting the reason and keeping the target
+  and control. Use the released reason `cancel requested by external
+  workflow <sender workflow ID>` for the dispatch record and delivery
+  at that floor (`crates/tokeira-kernel/src/kernel.rs:6596 @ v0.9.1`,
+  `crates/tokeira-runtime/src/publisher/outbound/delivery.rs:475-479 @ v0.9.1`).
+  Omit the Describe copy when lowering a close, before
   deriving work or populating caches. If an incompatible
   input reaches a writer with a lagging cache, refresh the floor and
   retry off the lane. Refuse an impossible combination without writes.
@@ -715,10 +745,13 @@ rows stay identical and no retired operation or intent reappears. Vary
 only the copy and require identical derived work and reset behaviour.
 
 Explicit and current cancels and signals with either child-only value
-SHALL affect at most the selected execution. Each close intent can
+SHALL affect at most the selected execution. For any cancel reason,
+including empty and non-ASCII text, the initiation and the target's
+first cancellation cause SHALL agree with the command at Current.
+Exercise both routes and duplicate delivery. Each close intent can
 affect only its proven chain, including after redelivery.
 
-**Validates: Requirements 2.7, 4.1–4.9, 6.8**
+**Validates: Requirements 2.7, 4.1–4.11, 6.8**
 
 ### Property 6: Retry and upgrade safety
 

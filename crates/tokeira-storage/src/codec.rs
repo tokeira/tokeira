@@ -15,11 +15,10 @@
 //! TKHB and TKH2 use the frozen three-field event in `history_v2`. TKH3
 //! carries a true activity `use_workflow_build_id`, a worker stamp or nonzero
 //! redirect counter on either task start, nonzero routing revisions, command
-//! annotations, child-only external requests, Nexus cancellation failures,
-//! child overrides, true build
-//! inheritance flags and execution start builds or source stamps. One such
-//! event selects TKH3 for the whole batch. Other batches keep their TKH2
-//! bytes and History Size.
+//! annotations, child-only requests, external cancel reasons, Nexus cancellation
+//! failures, child overrides, true build inheritance flags and execution start
+//! builds or source stamps. One such event selects TKH3 for the whole batch.
+//! Other batches keep their TKH2 bytes and History Size.
 //!
 //! Expect TKH3 on most runs. The Go SDK defaults the flag on for same-queue
 //! activities and reports a build even when versioning is off
@@ -203,8 +202,8 @@ pub const PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5753;
 /// Pre-outbound envelope (`"TKW2"`), decoded as legacy until checked preparation.
 pub const PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5732;
 
-/// Shared envelope for worker versioning, command annotations, Nexus
-/// cancellation failures and child overrides (`"TKH3"`).
+/// One event outside the frozen TKH2 layout selects `"TKH3"` for the
+/// whole batch, including a child-only request or a nonempty cancel reason.
 pub const HISTORY_BATCH_V3: u32 = 0x544B_4833;
 
 /// Default envelope for batches that fit the frozen event layout (`"TKH2"`).
@@ -1453,6 +1452,7 @@ pub(crate) fn requires_v3(event: &HistoryEvent) -> bool {
         || matches!(
             event.kind,
             tokeira_kernel::HistoryEventKind::NexusOperationCanceledWithFailure { .. }
+                | tokeira_kernel::HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason { .. }
         )
         || event.kind.child_workflow_only()
         || event.kind.child_versioning_override().is_some()

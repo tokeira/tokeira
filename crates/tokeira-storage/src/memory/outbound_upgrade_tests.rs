@@ -321,10 +321,17 @@ proptest! {
 
 #[tokio::test]
 async fn repair_recognizes_child_only_external_initiations() {
-    for signal in [true, false] {
+    for (signal, mut event) in [
+        (true, crate::codec::child_tests::external_event(true, true)),
+        (
+            false,
+            crate::codec::child_tests::external_event(false, true),
+        ),
+        (false, crate::codec::child_tests::reason_event(false)),
+        (false, crate::codec::child_tests::reason_event(true)),
+    ] {
         let repo = InMemoryStore::default();
         let mut source = legacy_source(&repo, 0, false).await;
-        let mut event = crate::codec::child_tests::external_event(signal, true);
         event.event_id = source.last_event_id;
         repo.inner
             .lock()

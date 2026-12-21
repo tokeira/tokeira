@@ -6984,6 +6984,7 @@ fn a_nul_id_is_refused_after_its_command_last_check() {
         ))
     };
     let cancel = |workflow_id: &str| WorkflowCommand::RequestCancelExternalWorkflowExecution {
+        reason: String::new(),
         child_workflow_only: false,
         target_namespace_id: state.namespace_id,
         target_namespace: None,
@@ -8218,6 +8219,7 @@ fn pending_child_id_dispatches_each_start_and_confirms_independently() {
         vec![
             start_child("child-a"),
             WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                reason: String::new(),
                 child_workflow_only: false,
                 target_namespace_id: NamespaceId::new(),
                 target_namespace: None,
@@ -9653,6 +9655,7 @@ fn request_cancel_external_workflow_happy_path() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                    reason: String::new(),
                     child_workflow_only: false,
                     target_namespace_id: state.namespace_id,
                     target_namespace: None,
@@ -15508,14 +15511,15 @@ proptest::proptest! {
                     if starts.iter().any(|(wid, _, _)| wid == &target_workflow_id) {
                         refusal.get_or_insert(WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes);
                     }
-                    external.push((false, child_workflow_only));
+                    let reason = if policy == 0 { String::new() } else { format!("stop {name} ✓") };
+                    external.push((false, child_workflow_only, reason.clone()));
                     WorkflowCommand::RequestCancelExternalWorkflowExecution {
-                        child_workflow_only, target_namespace_id, target_namespace: None,
+                        reason, child_workflow_only, target_namespace_id, target_namespace: None,
                         target_workflow_id, target_run_id, control: "cancel".into(),
                     }
                 }
                 _ => {
-                    external.push((true, child_workflow_only));
+                    external.push((true, child_workflow_only, String::new()));
                     WorkflowCommand::SignalExternalWorkflowExecution {
                         child_workflow_only, target_namespace_id, target_namespace: None,
                         target_workflow_id, target_run_id, control: "signal".into(),
@@ -15539,7 +15543,7 @@ proptest::proptest! {
                 }
                 let signal = result.next_state.pending_external_signals.contains_key(&event.event_id);
                 if signal || result.next_state.pending_external_cancels.contains_key(&event.event_id) {
-                    actual_external.push((signal, event.kind.child_workflow_only()));
+                    actual_external.push((signal, event.kind.child_workflow_only(), event.kind.external_cancel_reason().to_owned()));
                 }
             }
             assert_eq!(actual_starts, starts);

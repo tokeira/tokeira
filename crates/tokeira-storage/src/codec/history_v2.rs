@@ -785,4 +785,15 @@ enum Kind {
         target_run_id: Option<RunId>,
         control: String,
     },
+    #[serde(skip)]
+    RequestCancelExternalWorkflowExecutionInitiatedWithReason {
+        workflow_task_completed_event_id: i64,
+        namespace_id: NamespaceId,
+        namespace: Option<String>,
+        target_workflow_id: WorkflowId,
+        target_run_id: Option<RunId>,
+        control: String,
+        child_workflow_only: bool,
+        reason: String,
+    },
 }

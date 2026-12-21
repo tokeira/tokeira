@@ -2681,6 +2681,9 @@ pub enum WorkflowCommand {
     },
     /// Request cancellation of an external workflow.
     RequestCancelExternalWorkflowExecution {
+        /// Copied to the initiating event and the cancellation cause on the target.
+        #[serde(default)]
+        reason: String,
         /// The destination must belong to the exact sending workflow and run.
         #[serde(default)]
         child_workflow_only: bool,

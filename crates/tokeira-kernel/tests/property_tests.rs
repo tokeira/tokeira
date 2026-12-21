@@ -428,6 +428,7 @@ fn bounded_workflow_command(
             control: format!("signal-{index}"),
         },
         _ => WorkflowCommand::RequestCancelExternalWorkflowExecution {
+            reason: String::new(),
             child_workflow_only: false,
             target_namespace_id: namespace_id,
             target_namespace: None,
@@ -1878,6 +1879,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                 }),
             (arb_small_string(), any::<bool>()).prop_map(|(target_workflow_id, with_run_id)| {
                 vec![WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                    reason: String::new(),
                     child_workflow_only: false,
                     target_namespace_id: NamespaceId::new(),
                     target_namespace: None,
@@ -5903,6 +5905,7 @@ proptest! {
         let expected = if named.is_some() { target_namespace_id } else { state.namespace_id };
         let command = if cancel {
             WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                reason: String::new(),
                 child_workflow_only: false,
                 target_namespace_id,
                 target_namespace: target_namespace.clone(),

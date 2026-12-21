@@ -1,5 +1,7 @@
 //! Direct service tests for explicit progress, stack isolation and teardown.
 
+mod child_ids;
+
 use super::*;
 use prost::Message;
 use std::{

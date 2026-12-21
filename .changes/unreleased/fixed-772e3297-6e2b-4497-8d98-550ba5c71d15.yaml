@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeWorkflowExecution returns all five fields for each pending child and preserves the list as it stood when the parent closed.
+time: 2026-12-21T00:50:30+00:00
+custom:
+    Slice: 772e3297-6e2b-4497-8d98-550ba5c71d15

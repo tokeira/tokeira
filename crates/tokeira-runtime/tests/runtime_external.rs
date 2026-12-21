@@ -138,6 +138,7 @@ async fn external_cancel_delivery_requests_cancel_on_target_and_resolves_origina
             worker_deployment_name: None,
             sticky: None,
             commands: vec![WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                reason: String::new(),
                 child_workflow_only: false,
                 target_namespace_id: namespace_id,
                 target_namespace: None,

@@ -1189,6 +1189,11 @@ async fn external_case(
             .unwrap(),
     );
     let target_run_id = [None, Some(old.run_id), Some(f.target.run_id)][pinned as usize];
+    let reason = if seed.is_multiple_of(2) {
+        ""
+    } else {
+        "stop ✓"
+    };
     let source = f
         .complete(
             &f.source,
@@ -1205,6 +1210,7 @@ async fn external_case(
                     control: "s".into(),
                 },
                 WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                    reason: reason.into(),
                     child_workflow_only: cancel_only,
                     target_namespace_id: f.target.namespace_id,
                     target_namespace: None,
@@ -1235,6 +1241,28 @@ async fn external_case(
     let closed_target = pinned == 1 || retry;
     let cancelled = !closed_target && (!cancel_only || parent == 1);
     assert_eq!(current.cancel_requested, cancelled);
+    let causes: Vec<_> = f
+        .repo
+        .read_history(target, 0, 64)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            HistoryEventKind::WorkflowExecutionCancelRequested {
+                reason,
+                external_initiated_event_id,
+                ..
+            } => Some((reason, external_initiated_event_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        causes,
+        cancelled
+            .then_some((reason.to_owned(), cid))
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
     let after_old = state(&f.repo, old.run_key).await;
     assert_eq!(after_old.last_event_id, closed.last_event_id);
     assert!(!after_old.cancel_requested);
@@ -1289,6 +1317,7 @@ async fn unpinned_cancel_rediscovers_a_successor_before_commit() {
             .complete(
                 &f.source,
                 vec![WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                    reason: String::new(),
                     child_workflow_only: false,
                     target_namespace_id: f.target.namespace_id,
                     target_namespace: None,

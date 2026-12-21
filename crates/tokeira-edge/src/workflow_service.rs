@@ -12979,6 +12979,7 @@ mod tests {
             priority: None,
         };
         let local_cancel = WorkflowCommand::RequestCancelExternalWorkflowExecution {
+            reason: String::new(),
             child_workflow_only: false,
             target_namespace_id: NamespaceId::new(),
             target_namespace: Some("source".into()),
@@ -15925,6 +15926,7 @@ mod tests {
         let mut request = scoped_workflow_completion(
             crate::task_token::encode(first.token, namespace_id)?,
             vec![WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                reason: String::new(),
                 child_workflow_only: false,
                 target_namespace_id: namespace_id,
                 target_namespace: Some("missing\0".into()),

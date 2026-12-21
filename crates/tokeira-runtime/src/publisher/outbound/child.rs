@@ -334,9 +334,10 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             }
             result
         };
-        // Closed workflow-ID reuse is distinct from a retry of this exact run.
-        // Only these documented statuses admit ALLOW_DUPLICATE_FAILED_ONLY
-        // (resolveWorkflowIDReusePolicy, service/history/api/workflow_id_dedup.go @ v1.31.0).
+        // Reuse depends on the current execution at delivery. The destination
+        // fences this choice at commit even if the parent has another pending
+        // start for the same ID (service/history/api/workflow_id_dedup.go:48-76,123-138
+        // and service/history/consts/const.go:129-136 @ v1.32.0).
         let expected_current = self
             .repo
             .find_latest_run(namespace_id, child_workflow_id)
@@ -362,11 +363,11 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 return confirm_started.await;
             }
             if existing.is_open() && reuse_policy == WorkflowIdReusePolicy::TerminateIfRunning {
-                // Temporal's start-child task retains the parent's lock while
-                // start tries to acquire the incumbent lock. Its BUSY_WORKFLOW
-                // refusal retries until the parent closes, then skips the child
-                // (service/history/transfer_queue_active_task_executor.go:774-837, 1032-1054;
-                // service/history/workflow/cache/cache.go:318-348 @ v1.31.0).
+                // A child replacing its own parent would contend for the lock
+                // held by the start task. Return the attempt to the driver so
+                // parent close can retire the start without terminating itself
+                // (service/history/transfer_queue_active_task_executor.go:824-830,866-886,1095-1123
+                // and service/history/workflow/cache/cache.go:333-355 @ v1.32.0).
                 anyhow::ensure!(
                     current != source.run_key,
                     "child start is waiting for its parent"

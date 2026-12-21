@@ -1446,19 +1446,26 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
                     control: "ctl".into(),
                 }
             }),
-        (arb_small_string(), any::<bool>(), any::<bool>()).prop_map(
-            |(target_workflow_id, child_workflow_only, pinned)| {
-                let target_namespace_id = tokeira_types::NamespaceId::new();
-                WorkflowCommand::RequestCancelExternalWorkflowExecution {
-                    child_workflow_only,
-                    target_namespace: Some(target_namespace_id.0.to_string()),
-                    target_namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
-                    target_workflow_id: tokeira_types::WorkflowId(target_workflow_id),
-                    target_run_id: pinned.then(tokeira_types::RunId::new),
-                    control: "ctl".into(),
+        (
+            arb_small_string(),
+            any::<bool>(),
+            any::<bool>(),
+            arb_small_string()
+        )
+            .prop_map(
+                |(target_workflow_id, child_workflow_only, pinned, reason)| {
+                    let target_namespace_id = tokeira_types::NamespaceId::new();
+                    WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                        reason,
+                        child_workflow_only,
+                        target_namespace: Some(target_namespace_id.0.to_string()),
+                        target_namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
+                        target_workflow_id: tokeira_types::WorkflowId(target_workflow_id),
+                        target_run_id: pinned.then(tokeira_types::RunId::new),
+                        control: "ctl".into(),
+                    }
                 }
-            }
-        ),
+            ),
         (
             arb_small_string(),
             arb_small_string(),

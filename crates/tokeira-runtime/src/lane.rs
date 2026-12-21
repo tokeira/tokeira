@@ -3520,7 +3520,8 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
             "SignalExternalWorkflowExecutionFailed"
         }
         HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. }
-        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly { .. } => {
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly { .. }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason { .. } => {
             "RequestCancelExternalWorkflowExecutionInitiated"
         }
         HistoryEventKind::ExternalWorkflowExecutionCancelRequested { .. } => {

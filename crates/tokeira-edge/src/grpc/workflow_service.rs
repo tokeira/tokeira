@@ -9139,6 +9139,168 @@ mod tests {
         );
     }
 
+    async fn described_task_queue(
+        grpc: &WorkflowServiceGrpc,
+        request: workflowservice::DescribeTaskQueueRequest,
+    ) -> workflowservice::DescribeTaskQueueResponse {
+        grpc.describe_task_queue(Request::new(request))
+            .await
+            .expect("describe should succeed")
+            .into_inner()
+    }
+
+    // A Nexus queue shares its name with a workflow and an activity queue, and
+    // each type lists its own pollers in both describe modes
+    // (service/matching/matching_engine.go:1438-1589,2742-2755 @ v1.32.0).
+    #[allow(deprecated)]
+    #[tokio::test(start_paused = true)]
+    async fn describe_lists_nexus_pollers_by_version_apart_from_the_other_types() {
+        let (grpc, _broker) = nexus_test_service(Arc::new(PollNoneRuntime));
+        let options = scoped_deployment_options();
+        for (identity, deployment_options) in
+            [("versioned", Some(options.clone())), ("unversioned", None)]
+        {
+            let mut poll = nexus_poll_request("5S");
+            poll.get_mut().identity = identity.to_owned();
+            poll.get_mut().deployment_options = deployment_options;
+            grpc.poll_nexus_task_queue(poll)
+                .await
+                .expect("an idle queue answers empty");
+        }
+        let nexus = tokeira_proto::enums::TaskQueueType::Nexus as i32;
+        let of_type = |task_queue_type| workflowservice::DescribeTaskQueueRequest {
+            namespace: "default".to_owned(),
+            task_queue: named_task_queue(Some("nexus-q")),
+            task_queue_type,
+            ..Default::default()
+        };
+
+        let pollers = described_task_queue(&grpc, of_type(nexus)).await.pollers;
+        let listed: Vec<_> = pollers
+            .iter()
+            .map(|poller| (poller.identity.as_str(), poller.deployment_options.as_ref()))
+            .collect();
+        assert_eq!(
+            listed,
+            [("unversioned", None), ("versioned", Some(&options))]
+        );
+        for poller in &pollers {
+            assert!(poller.last_access_time.is_some());
+            assert_eq!(poller.rate_per_second, 100_000.0);
+        }
+        for other in [
+            tokeira_proto::enums::TaskQueueType::Workflow,
+            tokeira_proto::enums::TaskQueueType::Activity,
+        ] {
+            let described = described_task_queue(&grpc, of_type(other as i32)).await;
+            assert!(described.pollers.is_empty(), "{other:?}");
+        }
+
+        let enhanced = |report_pollers, task_queue_types| {
+            let request = workflowservice::DescribeTaskQueueRequest {
+                api_mode: tokeira_proto::enums::DescribeTaskQueueMode::Enhanced as i32,
+                versions: Some(
+                    tokeira_proto::public::temporal::api::taskqueue::v1::TaskQueueVersionSelection {
+                        build_ids: vec!["deployment-a:build-a".into(), "deployment-a:idle".into()],
+                        unversioned: true,
+                        ..Default::default()
+                    },
+                ),
+                report_pollers,
+                task_queue_types,
+                ..of_type(0)
+            };
+            described_task_queue(&grpc, request)
+        };
+        let versions = enhanced(true, vec![nexus]).await.versions_info;
+        assert_eq!(versions.len(), 3);
+        for (version, expected) in [
+            ("", &pollers[..1]),
+            ("deployment-a:build-a", &pollers[1..]),
+            ("deployment-a:idle", &[]),
+        ] {
+            assert_eq!(versions[version].types_info.len(), 1);
+            assert_eq!(versions[version].types_info[&nexus].pollers, expected);
+        }
+        let unasked = enhanced(false, vec![nexus]).await.versions_info;
+        assert_eq!(unasked.len(), 3);
+        assert!(
+            unasked
+                .values()
+                .all(|version| version.types_info[&nexus].pollers.is_empty())
+        );
+        let default_types = enhanced(true, Vec::new()).await.versions_info;
+        assert!(
+            default_types
+                .values()
+                .all(|version| !version.types_info.contains_key(&nexus))
+        );
+    }
+
+    // Only an activity poll can send a rate. A sent 0 is kept, and a missing one
+    // reads as the default (service/matching/poller_history.go:73-78 @ v1.32.0).
+    #[tokio::test(start_paused = true)]
+    async fn describe_reports_the_rate_each_poller_sent() {
+        let grpc = worker_deployment_test_service();
+        for (identity, rate) in [
+            ("limited", Some(2.5)),
+            ("paused", Some(0.0)),
+            ("silent", None),
+        ] {
+            grpc.poll_activity_task_queue(with_grpc_timeout(
+                workflowservice::PollActivityTaskQueueRequest {
+                    namespace: "default".to_owned(),
+                    task_queue: named_task_queue(Some("rates")),
+                    identity: identity.to_owned(),
+                    task_queue_metadata: rate.map(|rate| {
+                        tokeira_proto::public::temporal::api::taskqueue::v1::TaskQueueMetadata {
+                            max_tasks_per_second: Some(rate),
+                        }
+                    }),
+                    ..Default::default()
+                },
+                "5S",
+            ))
+            .await
+            .expect("an idle queue answers empty");
+        }
+        grpc.poll_workflow_task_queue(with_grpc_timeout(
+            workflowservice::PollWorkflowTaskQueueRequest {
+                namespace: "default".to_owned(),
+                task_queue: named_task_queue(Some("rates")),
+                identity: "workflow".to_owned(),
+                ..Default::default()
+            },
+            "5S",
+        ))
+        .await
+        .expect("an idle queue answers empty");
+
+        for (task_queue_type, expected) in [
+            (
+                tokeira_proto::enums::TaskQueueType::Activity,
+                &[("limited", 2.5), ("paused", 0.0), ("silent", 100_000.0)][..],
+            ),
+            (
+                tokeira_proto::enums::TaskQueueType::Workflow,
+                &[("workflow", 100_000.0)][..],
+            ),
+        ] {
+            let request = workflowservice::DescribeTaskQueueRequest {
+                namespace: "default".to_owned(),
+                task_queue: named_task_queue(Some("rates")),
+                task_queue_type: task_queue_type as i32,
+                ..Default::default()
+            };
+            let pollers = described_task_queue(&grpc, request).await.pollers;
+            let rates: Vec<_> = pollers
+                .iter()
+                .map(|poller| (poller.identity.as_str(), poller.rate_per_second))
+                .collect();
+            assert_eq!(rates, expected);
+        }
+    }
+
     #[tokio::test]
     async fn describe_task_queue_lists_active_pollers() {
         let cache = Arc::new(InMemoryNamespaceCache::new());

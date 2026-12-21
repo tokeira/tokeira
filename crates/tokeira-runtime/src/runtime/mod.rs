@@ -85,7 +85,7 @@ use crate::{
         UpdateRegistry, UpdateResolution, UpdateTransportResolution, UpdateWaitPolicy,
     },
     wft_timeout::{WftTimeoutScannerConfig, WftTimeoutTrackingState, run_wft_timeout_scanner},
-    worker_registry::{WorkerRegistrationKey, WorkerRegistry, WorkerVersionMetadata},
+    worker_registry::WorkerRegistry,
     workflow_rules::{matching_pause_rule, pause_info_for_rule},
 };
 
@@ -1794,30 +1794,6 @@ where
 
     pub fn nexus_task_broker(&self) -> NexusTaskBroker {
         self.nexus_task_broker.clone()
-    }
-
-    pub fn register_worker(
-        &self,
-        worker_identity: WorkerIdentity,
-        namespace_id: NamespaceId,
-        task_queue: TaskQueueName,
-        task_kind: TaskKind,
-        deployment: Option<DeploymentId>,
-        build_id: Option<BuildId>,
-    ) {
-        self.worker_registry.register(
-            WorkerRegistrationKey {
-                worker_identity,
-                namespace_id,
-                task_queue,
-                task_kind,
-            },
-            WorkerVersionMetadata {
-                deployment,
-                build_id,
-                last_seen_at: Some(self.clock.now()),
-            },
-        );
     }
 
     pub fn worker_registry(&self) -> WorkerRegistry {

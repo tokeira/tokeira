@@ -602,6 +602,31 @@ and leave and whether a rate limit is holding them back.
     default describe reports 20 and the two deployment versions report 14 and 6
     (`service/matching/matching_engine.go:1615-1618,1631-1696,1744-1768`,
     `service/worker/workerdeployment/client.go:1746-1768,1780-1803 @ v1.32.0`).
+14. WHEN a describe reports the pollers of a type, THE response SHALL list the workers
+    that polled the queue for that type in the last five minutes and no others, for
+    workflow, activity and Nexus alike. A default describe SHALL list every version's
+    pollers together, and an enhanced one SHALL list each version's under its own entry
+    when `report_pollers` is set. A Nexus worker SHALL be listed even when registering
+    its version is then refused. For example, a Nexus worker of `orders:blue` waits on
+    queue `billing`. Describing `billing` for Nexus lists it with its deployment
+    options, and describing `billing` for workflow does not
+    (`service/matching/task_queue_partition_manager.go:832-835,1176-1196,1411-1450`,
+    `service/matching/matching_engine.go:1438-1589,2742-2755 @ v1.32.0`).
+15. THE `rate_per_second` of an activity poller SHALL be the `max_tasks_per_second` that
+    its latest poll sent, including 0. For an activity poll that sent none, and for
+    every workflow and Nexus poller, it SHALL be 100000
+    (`service/matching/poller_history.go:49-78`,
+    `service/matching/task_queue_partition_manager.go:59`,
+    `service/matching/matching_engine.go:705-712,981-989,2748-2754 @ v1.32.0`).
+16. WHEN a describe reports statistics of a Nexus queue, THE response SHALL give its add
+    and dispatch rates and its rate-limit flag under priority key 3, by the same rules
+    of versions and ramps as the other types. THE backlog count and age SHALL be zero,
+    because Nexus work goes straight to a poller and is never stored. The deployment
+    version describe SHALL report the same for the version's Nexus queues. For example,
+    two Nexus tasks arrive for `orders:blue` and a worker takes one. `orders:blue`
+    then reports an add rate twice its dispatch rate, with no backlog
+    (`service/matching/physical_task_queue_manager.go:617-624,663-705,963-990`,
+    `service/matching/matching_engine.go:1744-1768 @ v1.32.0`).
 
 ### Requirement 12: Statistics on non-root partitions
 

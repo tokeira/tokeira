@@ -42,8 +42,8 @@ use tokeira_storage::{
     WorkerDeploymentVersionKey, WorkerDeploymentVersionStatus,
 };
 use tokeira_types::{
-    BuildId as RuntimeBuildId, ControllerInstanceKey, DeploymentId, NamespaceId, Payload, TaskKind,
-    TaskQueueName,
+    BuildId as RuntimeBuildId, ControllerInstanceKey, DeploymentId, NamespaceId, Payload,
+    TaskQueueName, WorkerTaskClass,
 };
 
 use tokio::{
@@ -145,13 +145,15 @@ fn max_task_queue_families_per_version() -> usize {
         .unwrap_or(MAX_TASK_QUEUE_FAMILIES_PER_VERSION)
 }
 
+/// How long after a poll its worker still counts as one of the version's
+/// pollers.
 #[cfg(not(feature = "conformance"))]
-fn active_poller_window() -> Duration {
+pub(crate) fn active_poller_window() -> Duration {
     ACTIVE_POLLER_WINDOW
 }
 
 #[cfg(feature = "conformance")]
-fn active_poller_window() -> Duration {
+pub(crate) fn active_poller_window() -> Duration {
     crate::conformance::reads()
         .get_duration("matching.PollerHistoryTTL")
         .and_then(|value| Duration::try_from(value).ok())
@@ -797,8 +799,8 @@ impl DeploymentRegistry {
     /// Determine whether a pinned workflow query has no eligible worker.
     ///
     /// A drained version is blackholed only when its workflow task-queue
-    /// family has no recent workflow poller. Activity pollers and pollers on a
-    /// sibling task queue cannot answer the query. This is the observable
+    /// family has no recent workflow poller. Activity and Nexus pollers, and
+    /// pollers on a sibling task queue, cannot answer the query. This is the observable
     /// `checkQueryBlackholed` contract from
     /// `service/matching/task_queue_partition_manager.go @ v1.31.0`, derived
     /// here from Tokeira's durable deployment registry plus ephemeral poll
@@ -837,7 +839,7 @@ impl DeploymentRegistry {
                 &DeploymentId(deployment_name.to_string()),
                 &RuntimeBuildId(build_id.to_string()),
                 Some(task_queue),
-                Some(TaskKind::Workflow),
+                Some(WorkerTaskClass::Workflow),
                 self.clock.now(),
                 active_poller_window(),
             ))
@@ -4527,7 +4529,7 @@ mod tests {
     #[cfg(feature = "conformance")]
     use tokeira_conformance::OverrideValue;
 
-    use crate::{RuntimeShutdownHandle, WorkerRegistrationKey, WorkerVersionMetadata};
+    use crate::{RuntimeShutdownHandle, WorkerVersionQueue};
 
     use super::*;
 
@@ -4910,24 +4912,22 @@ mod tests {
                 .unwrap()
         );
 
-        for (worker, task_queue, task_kind) in [
-            ("activity", "queue-a", TaskKind::Activity),
-            ("other-queue", "queue-b", TaskKind::Workflow),
-        ] {
+        let poll = |worker: &str, task_queue: &str, task_class| {
             registry.worker_registry().register(
-                WorkerRegistrationKey {
-                    worker_identity: WorkerIdentity(worker.to_string()),
+                WorkerVersionQueue {
                     namespace_id,
                     task_queue: TaskQueueName(task_queue.to_string()),
-                    task_kind,
+                    task_class,
+                    deployment: DeploymentId("deployment-a".to_string()),
+                    build_id: RuntimeBuildId("build-a".to_string()),
                 },
-                WorkerVersionMetadata {
-                    deployment: Some(DeploymentId("deployment-a".to_string())),
-                    build_id: Some(RuntimeBuildId("build-a".to_string())),
-                    last_seen_at: Some(now),
-                },
+                WorkerIdentity(worker.to_string()),
+                now,
             );
-        }
+        };
+        poll("activity", "queue-a", WorkerTaskClass::Activity);
+        poll("nexus", "queue-a", WorkerTaskClass::Nexus);
+        poll("other-queue", "queue-b", WorkerTaskClass::Workflow);
         assert!(
             registry
                 .pinned_query_is_blackholed(namespace_id, &queue, "deployment-a", "build-a")
@@ -4935,19 +4935,7 @@ mod tests {
                 .unwrap()
         );
 
-        registry.worker_registry().register(
-            WorkerRegistrationKey {
-                worker_identity: WorkerIdentity("workflow".to_string()),
-                namespace_id,
-                task_queue: queue.clone(),
-                task_kind: TaskKind::Workflow,
-            },
-            WorkerVersionMetadata {
-                deployment: Some(DeploymentId("deployment-a".to_string())),
-                build_id: Some(RuntimeBuildId("build-a".to_string())),
-                last_seen_at: Some(now),
-            },
-        );
+        poll("workflow", "queue-a", WorkerTaskClass::Workflow);
         assert!(
             !registry
                 .pinned_query_is_blackholed(namespace_id, &queue, "deployment-a", "build-a")
@@ -9263,17 +9251,15 @@ mod tests {
             .unwrap();
 
         registry.worker_registry().register(
-            WorkerRegistrationKey {
-                worker_identity: WorkerIdentity("worker-a".to_string()),
+            WorkerVersionQueue {
                 namespace_id,
                 task_queue: TaskQueueName("queue-a".to_string()),
-                task_kind: TaskKind::Workflow,
+                task_class: WorkerTaskClass::Workflow,
+                deployment: DeploymentId("deployment-a".to_string()),
+                build_id: RuntimeBuildId("build-active".to_string()),
             },
-            WorkerVersionMetadata {
-                deployment: Some(DeploymentId("deployment-a".to_string())),
-                build_id: Some(RuntimeBuildId("build-active".to_string())),
-                last_seen_at: Some(OffsetDateTime::UNIX_EPOCH),
-            },
+            WorkerIdentity("worker-a".to_string()),
+            OffsetDateTime::UNIX_EPOCH,
         );
         let active = registry
             .delete_version(delete_version_cmd(
@@ -9286,6 +9272,53 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(active, RegistryError::FailedPrecondition(_)));
+    }
+
+    #[tokio::test]
+    async fn a_nexus_poller_holds_its_version_until_its_poll_is_old() {
+        let clock = Arc::new(AdjustableClock(Mutex::new(OffsetDateTime::UNIX_EPOCH)));
+        let registry = DeploymentRegistry::with_clock(
+            Arc::new(InMemoryStore::default()),
+            WorkerRegistry::default(),
+            clock.clone(),
+        );
+        let ns = NamespaceId::new();
+        registry
+            .register_polled_deployment(RegisterPolledDeployment {
+                namespace_id: ns,
+                deployment_name: DeploymentName("d".into()),
+                build_id: BuildId("b".into()),
+                task_queue: "q".into(),
+                task_queue_type: DeploymentTaskQueueType::Nexus,
+                identity: "worker".into(),
+            })
+            .await
+            .unwrap();
+        registry.worker_registry().register(
+            WorkerVersionQueue {
+                namespace_id: ns,
+                task_queue: TaskQueueName("q".into()),
+                task_class: WorkerTaskClass::Nexus,
+                deployment: DeploymentId("d".into()),
+                build_id: RuntimeBuildId("b".into()),
+            },
+            WorkerIdentity("worker".into()),
+            clock.now(),
+        );
+        let delete = || registry.delete_version(delete_version_cmd(ns, "d", Some("b"), "", false));
+
+        clock.advance(ACTIVE_POLLER_WINDOW);
+        let refused = delete().await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "worker deployment precondition failed: version 'd:b' cannot be deleted since it has active \
+             pollers"
+        );
+        clock.advance(Duration::NANOSECOND);
+        delete().await.unwrap();
+        let key = deployment_key(ns, "d");
+        let stored = registry.repository.load_deployment(&key).await.unwrap();
+        assert!(stored.unwrap().versions.is_empty());
     }
 
     #[tokio::test]

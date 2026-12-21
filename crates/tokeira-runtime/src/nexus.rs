@@ -3209,6 +3209,21 @@ impl NexusTaskBroker {
             .decide(now, recent_pollers, || false)
     }
 
+    /// Read each queue's add and dispatch rates, in the order given and at one
+    /// moment, so that a task counts on the same side for every version. A task
+    /// waiting for a poller isn't a backlog, so the counts stay zero
+    /// (service/matching/physical_task_queue_manager.go:617-624,663-705 @ v1.32.0).
+    pub(crate) async fn rates_by_priority(
+        &self,
+        queues: impl Iterator<Item = NexusQueueKey>,
+    ) -> Vec<crate::PriorityBacklogStats> {
+        let mut inner = self.inner.lock().await;
+        let now = tokio::time::Instant::now();
+        queues
+            .map(|queue| inner.scaling.snapshot(&queue, now))
+            .collect()
+    }
+
     /// Snapshot live exact-version Nexus backlog in deterministic queue order.
     ///
     /// This is advisory matching state. The queue sampler combines it with
@@ -3298,15 +3313,23 @@ impl NexusTaskBroker {
                     continue;
                 }
             }
-            match inner
-                .rate_limits
-                .inspect(&config_key, &effective, config.as_ref(), now)
-            {
-                DispatchEligibility::Blocked => return NexusTakeOutcome::Blocked,
-                DispatchEligibility::At(offset) => {
-                    return NexusTakeOutcome::WaitUntil(inner.rate_origin + offset);
-                }
-                DispatchEligibility::Ready => {}
+            let delayed =
+                match inner
+                    .rate_limits
+                    .inspect(&config_key, &effective, config.as_ref(), now)
+                {
+                    DispatchEligibility::Blocked => Some(NexusTakeOutcome::Blocked),
+                    DispatchEligibility::At(offset) => {
+                        Some(NexusTakeOutcome::WaitUntil(inner.rate_origin + offset))
+                    }
+                    DispatchEligibility::Ready => None,
+                };
+            if let Some(delayed) = delayed {
+                // A poll and a task are both here, and only the limit keeps them
+                // apart (service/matching/matcher_data.go:530-548 @ v1.32.0).
+                let at = tokio::time::Instant::now();
+                inner.scaling.queue(key, at).limited(at);
+                return delayed;
             }
             let mut task = inner
                 .ready
@@ -4735,7 +4758,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn nexus_zero_rate_blocks_and_live_unset_releases_ready_work() {
         let broker = NexusTaskBroker::default();
         let repository = Arc::new(tokeira_storage::InMemoryStore::default());
@@ -4800,6 +4823,10 @@ mod tests {
                 .await
                 .is_none()
         );
+        tokio::time::advance(tokio::time::Duration::from_secs(1)).await;
+        let queue = NexusQueueKey::unversioned(namespace_id, task_queue.clone());
+        let rates = broker.rates_by_priority(std::iter::once(queue)).await;
+        assert!(rates[0][&3].rate_limiting_active);
         store
             .apply(
                 key,

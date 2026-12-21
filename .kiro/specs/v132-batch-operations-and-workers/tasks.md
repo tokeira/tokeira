@@ -308,6 +308,22 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       covers empty queues and selection defaults. `describes_share_unpinned_work_once_per_version`
       compares the default and enhanced responses with deployment describes.
       The `fixed` fragment covers selection and backlog attribution.
+  - [x] 3.9e List Nexus pollers and report Nexus rates in both describe modes
+    - _Requirements: 11.14, 11.16_
+    - DONE. `describe_lists_nexus_pollers_by_version_apart_from_the_other_types`
+      covers both modes, `a_nexus_worker_shows_as_a_poller_even_when_its_version_is_refused`
+      the recording order, and
+      `nexus_rates_stay_with_the_version_that_did_the_work_and_show_no_backlog` the
+      statistics and the deployment version describe.
+      `a_waiting_nexus_worker_shows_on_its_version_and_keeps_it` runs the engine.
+  - [x] 3.9f Report the rate each poller sent
+    - _Requirements: 11.15_
+    - DONE. `describe_reports_the_rate_each_poller_sent` covers a limit, a zero and an
+      absent rate.
+  - [x] 3.9g Bound the runtime's recent pollers of a version
+    - _Requirements: 11.14_
+    - DONE. `bounds_never_change_whether_a_version_is_polled` compares the bounded
+      registry with a history of every poll.
   - [x] 3.9d Honour `matching.longPollExpirationInterval` in conformance builds
     - _Requirements: 15.4, 15.5_
     - DONE. Each task poll reads the queue's cap before jitter

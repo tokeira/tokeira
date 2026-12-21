@@ -510,6 +510,18 @@ where
             .map_err(registry_error_to_edge)
     }
 
+    async fn nexus_queue_stats_by_version(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: &TaskQueueName,
+        report_stats: bool,
+    ) -> EdgeResult<tokeira_runtime::TaskQueueVersionStats> {
+        self.runtime
+            .nexus_queue_stats_by_version(namespace_id, task_queue, report_stats)
+            .await
+            .map_err(registry_error_to_edge)
+    }
+
     async fn sticky_task_queue_backlog_stats_by_priority(
         &self,
         queue: &tokeira_types::QueueKey,

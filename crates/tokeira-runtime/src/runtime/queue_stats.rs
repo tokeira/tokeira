@@ -17,7 +17,7 @@ use tokeira_types::{
 
 use super::{TokeiraRuntime, add_dispatch_stat};
 use crate::{
-    PriorityBacklogStats, RegistryError, VersionView, aggregate_priority_stats,
+    NexusQueueKey, PriorityBacklogStats, RegistryError, VersionView, aggregate_priority_stats,
     discovery::PAGE_SIZE, format_external_version_string, merge_priority_stats,
 };
 
@@ -37,15 +37,26 @@ fn version_id(version: &WorkerDeploymentVersionKey) -> String {
     format_external_version_string(&version.deployment_name, &version.build_id)
 }
 
+fn task_queue_type(kind: TaskKind) -> DeploymentTaskQueueType {
+    match kind {
+        TaskKind::Workflow => DeploymentTaskQueueType::Workflow,
+        TaskKind::Activity => DeploymentTaskQueueType::Activity,
+    }
+}
+
 impl Versions {
-    fn for_queue(queue: &QueueKey, deployments: &[StoredWorkerDeployment]) -> Self {
+    /// The versions that polled `queue`'s name for `task_queue_type`, and how
+    /// that type's work is routed among them. The type is separate from the
+    /// queue's kind because the kind has no Nexus.
+    fn for_queue(
+        queue: &QueueKey,
+        task_queue_type: DeploymentTaskQueueType,
+        deployments: &[StoredWorkerDeployment],
+    ) -> Self {
         let membership = VersionTaskQueue {
             name: crate::deployment_registry::task_queue_family_name(&queue.task_queue.0)
                 .to_owned(),
-            task_queue_type: match queue.task_kind {
-                TaskKind::Workflow => DeploymentTaskQueueType::Workflow,
-                TaskKind::Activity => DeploymentTaskQueueType::Activity,
-            },
+            task_queue_type,
         };
         let mut versions = Self::default();
         versions.members.insert(
@@ -167,11 +178,40 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         queue: &QueueKey,
         report_stats: bool,
     ) -> Result<TaskQueueVersionStats, RegistryError> {
+        self.type_stats_by_version(queue, task_queue_type(queue.task_kind), report_stats)
+            .await
+    }
+
+    /// Observe all member versions of one Nexus queue. As above, a pollers-only
+    /// describe needs only the keys.
+    pub async fn nexus_queue_stats_by_version(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: &TaskQueueName,
+        report_stats: bool,
+    ) -> Result<TaskQueueVersionStats, RegistryError> {
+        let queue = QueueKey {
+            namespace_id,
+            task_queue: task_queue.clone(),
+            task_kind: TaskKind::Workflow,
+            deployment: None,
+            build_id: None,
+        };
+        self.type_stats_by_version(&queue, DeploymentTaskQueueType::Nexus, report_stats)
+            .await
+    }
+
+    async fn type_stats_by_version(
+        &self,
+        queue: &QueueKey,
+        task_queue_type: DeploymentTaskQueueType,
+        report_stats: bool,
+    ) -> Result<TaskQueueVersionStats, RegistryError> {
         let deployments = match self.deployment_registry() {
             Some(registry) => registry.stats_deployments(queue.namespace_id).await?,
             None => Default::default(),
         };
-        let versions = Versions::for_queue(queue, &deployments);
+        let versions = Versions::for_queue(queue, task_queue_type, &deployments);
         if !report_stats {
             return Ok(versions
                 .members
@@ -179,7 +219,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 .map(|id| (id, PriorityBacklogStats::new()))
                 .collect());
         }
-        Ok(self.version_stats(queue, &versions).await)
+        Ok(self.version_stats(queue, task_queue_type, &versions).await)
     }
 
     /// Fill the requested memberships from the same per-type statistics as
@@ -195,10 +235,13 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         let deployments = registry.stats_deployments(namespace_id).await?;
         let id = format_external_version_string(&view.deployment_name, &view.build_id);
         for membership in &mut view.task_queues {
-            let task_kind = match membership.task_queue.task_queue_type {
-                DeploymentTaskQueueType::Workflow => TaskKind::Workflow,
+            let task_queue_type = membership.task_queue.task_queue_type;
+            let task_kind = match task_queue_type {
                 DeploymentTaskQueueType::Activity => TaskKind::Activity,
-                _ => continue,
+                DeploymentTaskQueueType::Workflow | DeploymentTaskQueueType::Nexus => {
+                    TaskKind::Workflow
+                }
+                DeploymentTaskQueueType::Unspecified => continue,
             };
             let queue = QueueKey {
                 namespace_id,
@@ -207,9 +250,9 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 deployment: None,
                 build_id: None,
             };
-            let versions = Versions::for_queue(&queue, &deployments);
+            let versions = Versions::for_queue(&queue, task_queue_type, &deployments);
             let bands = self
-                .version_stats(&queue, &versions)
+                .version_stats(&queue, task_queue_type, &versions)
                 .await
                 .remove(&id)
                 .unwrap_or_default();
@@ -219,10 +262,33 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         Ok(())
     }
 
-    async fn version_stats(&self, queue: &QueueKey, versions: &Versions) -> TaskQueueVersionStats {
-        let mut stats = self.physical_stats(queue, &versions.members).await;
+    async fn version_stats(
+        &self,
+        queue: &QueueKey,
+        task_queue_type: DeploymentTaskQueueType,
+        versions: &Versions,
+    ) -> TaskQueueVersionStats {
+        let mut stats = if task_queue_type == DeploymentTaskQueueType::Nexus {
+            self.nexus_stats(&versions.members).await
+        } else {
+            self.physical_stats(queue, &versions.members).await
+        };
         versions.attribute(&mut stats);
         stats
+    }
+
+    // Nexus work goes straight to a waiting poller and is never stored, so its
+    // queues have rates and no backlog
+    // (service/matching/physical_task_queue_manager.go:617-624,663-705 @ v1.32.0).
+    async fn nexus_stats(&self, members: &BTreeMap<String, QueueKey>) -> TaskQueueVersionStats {
+        let queues = members.values().map(|member| NexusQueueKey {
+            namespace_id: member.namespace_id,
+            task_queue: member.task_queue.clone(),
+            deployment: member.deployment.clone(),
+            build_id: member.build_id.clone(),
+        });
+        let rates = self.nexus_task_broker.rates_by_priority(queues).await;
+        members.keys().cloned().zip(rates).collect()
     }
 
     /// Observe one physical source before assigning any unversioned shares.
@@ -433,7 +499,8 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
 mod tests {
     use super::*;
     use crate::{
-        BrokerBacklogStats, RegisterPolledDeployment, SetCurrent, SetRamping,
+        BrokerBacklogStats, DescribeVersion, NexusTaskRequest, RegisterPolledDeployment,
+        SetCurrent, SetRamping,
         discovery::tests::home,
         runtime::{
             activity_backlog_tests::{activity_queue, fixture},
@@ -444,6 +511,7 @@ mod tests {
     use std::sync::Arc;
     use tokeira_kernel::{WorkerDeploymentVersionRef, state::WorkflowVersioningInfo};
     use tokeira_storage::{BuildId as StoredBuildId, DeploymentName, InMemoryStore, WriteFence};
+    use tokeira_types::RunKey;
 
     #[test]
     fn ramp_to_unversioned_keeps_only_the_unassigned_remainder() {
@@ -613,7 +681,11 @@ mod tests {
                 config.ramping_version_percentage_changed_time
             );
         }
-        let versions = Versions::for_queue(&queue, &registry.stats_deployments(ns).await.unwrap());
+        let versions = Versions::for_queue(
+            &queue,
+            DeploymentTaskQueueType::Activity,
+            &registry.stats_deployments(ns).await.unwrap(),
+        );
         let source = BrokerBacklogStats {
             count: 20,
             ..Default::default()
@@ -622,6 +694,97 @@ mod tests {
         versions.attribute(&mut stats);
         assert_eq!(stats["b:c"][&2].count, 15);
         assert_eq!(stats["a:r"][&2].count, 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nexus_rates_stay_with_the_version_that_did_the_work_and_show_no_backlog() {
+        let store = Arc::new(InMemoryStore::with_shard_count(8));
+        let runtime = runtime(store.clone(), home(0)).with_worker_deployment_repository(store);
+        runtime.ready().await.unwrap();
+        let registry = runtime.deployment_registry().unwrap();
+        let namespace_id = NamespaceId::new();
+        let task_queue = TaskQueueName("nexus".into());
+        for (build, task_queue_type) in [
+            ("blue", DeploymentTaskQueueType::Nexus),
+            ("green", DeploymentTaskQueueType::Nexus),
+            ("red", DeploymentTaskQueueType::Workflow),
+        ] {
+            registry
+                .register_polled_deployment(RegisterPolledDeployment {
+                    namespace_id,
+                    deployment_name: DeploymentName("orders".into()),
+                    build_id: StoredBuildId(build.into()),
+                    task_queue: task_queue.0.clone(),
+                    task_queue_type,
+                    identity: build.into(),
+                })
+                .await
+                .unwrap();
+        }
+        let broker = runtime.nexus_task_broker();
+        let blue = NexusQueueKey {
+            deployment: Some(DeploymentId("orders".into())),
+            build_id: Some(BuildId("blue".into())),
+            ..NexusQueueKey::unversioned(namespace_id, task_queue.clone())
+        };
+        for scheduled_event_id in [5, 6] {
+            broker
+                .publish_workflow_versioned(
+                    blue.clone(),
+                    RunKey::new(),
+                    scheduled_event_id.to_string(),
+                    scheduled_event_id,
+                    Default::default(),
+                    NexusTaskRequest::CancelOperation {
+                        service: "service".into(),
+                        operation: "operation".into(),
+                        operation_id: scheduled_event_id.to_string(),
+                        operation_token: "token".into(),
+                    },
+                )
+                .await;
+        }
+        assert!(broker.poll_versioned(blue, Duration::ZERO).await.is_some());
+        tokio::time::advance(Duration::from_secs(1)).await;
+
+        let stats = runtime
+            .nexus_queue_stats_by_version(namespace_id, &task_queue, true)
+            .await
+            .unwrap();
+        let members = ["", "orders:blue", "orders:green"];
+        assert!(stats.keys().eq(members));
+        assert!(stats[""].is_empty() && stats["orders:green"].is_empty());
+        let bands = &stats["orders:blue"];
+        assert!(bands.keys().eq([&3]));
+        assert!(bands[&3].dispatch_rate > 0.0);
+        assert_eq!(bands[&3].add_rate, 2.0 * bands[&3].dispatch_rate);
+        assert_eq!(bands[&3].count, 0);
+        assert!(bands[&3].oldest_age.is_zero());
+
+        let mut view = registry
+            .describe_version(DescribeVersion {
+                namespace_id,
+                deployment_name: DeploymentName("orders".into()),
+                build_id: Some(StoredBuildId("blue".into())),
+                version: String::new(),
+                report_task_queue_stats: true,
+            })
+            .await
+            .unwrap();
+        runtime
+            .populate_version_stats(namespace_id, &mut view)
+            .await
+            .unwrap();
+        let described = view.task_queues[0].stats_by_priority_key.as_ref().unwrap();
+        assert!(described[&3].dispatch_rate > 0.0);
+
+        let keys = runtime
+            .nexus_queue_stats_by_version(namespace_id, &task_queue, false)
+            .await
+            .unwrap();
+        assert!(keys.keys().eq(members));
+        assert!(keys.values().all(BTreeMap::is_empty));
+        stop(&runtime).await;
     }
 
     #[tokio::test]

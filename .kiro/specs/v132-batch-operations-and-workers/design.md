@@ -377,6 +377,28 @@ and enhanced mode returns the selected totals
 (`service/matching/task_queue_partition_manager.go:1396-1477,1750-1822,1850-1863`,
 `service/matching/matching_engine.go:1687-1696,1744-1768 @ v1.32.0`).
 
+**Nexus statistics.** A Nexus queue finds its member versions and their shares the same
+way, from the membership recorded for the Nexus type. Its numbers come from the Nexus
+broker alone, which reads the rates of all member queues under one lock and stores no
+backlog. No dispatch row and no run is read. The Nexus take records a rate-limited match
+as the activity take does
+(`service/matching/physical_task_queue_manager.go:550-555,617-624,663-705 @ v1.32.0`).
+
+**Pollers by type.** The edge's poller history has one read. It selects by namespace,
+queue name and task queue type, and returns each poller with the version of its queue.
+All three polls record their worker after the deadline check and before they register
+the version. The Nexus poll therefore records its worker at the same point as the
+other two.
+
+**Recent pollers of a version.** The runtime's worker registry answers whether a version
+still has a poller, for the delete check and for queries pinned to a drained version. It
+keeps the same limits as the poller history: five minutes, and the 1,000 most recent
+identities of each queue. Neither question looks further back, and both ask only whether
+some poller is recent, which a full history still answers. The registry records only
+polls that name a version, of all three types
+(`service/matching/poller_history.go:12-14,30-51`,
+`service/worker/workerdeployment/version_activities.go:157-189 @ v1.32.0`).
+
 **Root partition.** The `DescribeTaskQueue` handler, when `report_stats` is set, parses the
 name with the `/_sys/<base>/<n>` form and refuses `n > 0` with the `1.32.0` text before
 reading the broker.

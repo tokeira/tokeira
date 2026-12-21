@@ -2033,15 +2033,17 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::DescribeNamespaceResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let edge_resp = if !req.namespace.is_empty() || req.id.is_empty() {
-            self.inner
-                .describe_namespace(&headers, &req.namespace)
-                .await?
-        } else {
-            self.inner
-                .describe_namespace_by_id(&headers, &req.id)
-                .await?
-        };
+        if req.namespace.is_empty() && req.id.is_empty() {
+            return Err(Status::invalid_argument(if req.weak_consistency {
+                "Namespace is not set on request."
+            } else {
+                "GetNamespace operation failed.  Both ID and Name are empty."
+            }));
+        }
+        let edge_resp = self
+            .inner
+            .describe_namespace_in_view(&headers, &req.namespace, &req.id, req.weak_consistency)
+            .await?;
         Ok(Response::new(translate::namespace_to_proto(
             edge_resp,
             self.standalone_activities_enabled(),
@@ -6507,6 +6509,13 @@ mod tests {
             .insert(namespace)
             .await
             .expect("default namespace should seed");
+        describe_service_for_cache(cache, claims)
+    }
+
+    fn describe_service_for_cache(
+        cache: Arc<dyn NamespaceCache>,
+        claims: Option<Claims>,
+    ) -> WorkflowServiceGrpc {
         let interceptors = match claims {
             Some(claims) => EdgeInterceptors::configured(
                 cache.clone(),
@@ -7115,6 +7124,85 @@ mod tests {
                 .is_none()
         );
         deletion.release.notify_one();
+    }
+
+    #[tokio::test]
+    async fn describe_namespace_reads_only_the_selected_view() {
+        let store = Arc::new(tokeira_storage::InMemoryStore::default());
+        let writer = crate::RepositoryBackedNamespaceCache::new(store.clone());
+        let reader = Arc::new(crate::RepositoryBackedNamespaceCache::new(store));
+        reader.hydrate().await.unwrap();
+        let grpc = describe_service_for_cache(reader.clone(), None);
+        let namespace = ResolvedNamespace::active("remote");
+        let id = namespace.namespace_id.0.to_string();
+        writer.create(namespace).await.unwrap();
+        for cached in [false, true] {
+            if cached {
+                reader.refresh_once().await.unwrap();
+            }
+            for weak in [false, true] {
+                for mut request in [describe_by_name("remote"), describe_by_id(&id)] {
+                    request.get_mut().weak_consistency = weak;
+                    let result = grpc.describe_namespace(request).await;
+                    if weak && !cached {
+                        assert_eq!(result.unwrap_err().code(), tonic::Code::NotFound);
+                    } else {
+                        let info = result.unwrap().into_inner().namespace_info.unwrap();
+                        assert_eq!(
+                            (info.name.as_str(), info.id.as_str()),
+                            ("remote", id.as_str())
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn describe_namespace_checks_both_keys_after_authorization() {
+        let grpc = describe_namespace_service(None, false).await;
+        let scoped = describe_namespace_service(Some(scoped_describe_claims()), false).await;
+        for weak in [false, true] {
+            for mut denied in [
+                describe_by_name("other"),
+                describe_by_id(DESCRIBE_NAMESPACE_ID),
+                describe_by_id(UNKNOWN_NAMESPACE_ID),
+            ] {
+                denied.get_mut().weak_consistency = weak;
+                if !denied.get_ref().namespace.is_empty() {
+                    denied.get_mut().id = DESCRIBE_NAMESPACE_ID.into();
+                }
+                assert_eq!(
+                    scoped.describe_namespace(denied).await.unwrap_err().code(),
+                    tonic::Code::PermissionDenied
+                );
+            }
+            let mut empty = describe_by_name("");
+            empty.get_mut().weak_consistency = weak;
+            let error = grpc.describe_namespace(empty).await.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                error.message(),
+                if weak {
+                    "Namespace is not set on request."
+                } else {
+                    "GetNamespace operation failed.  Both ID and Name are empty."
+                }
+            );
+            let mut both = describe_by_name("default");
+            both.get_mut().id = DESCRIBE_NAMESPACE_ID.into();
+            both.get_mut().weak_consistency = weak;
+            let error = grpc.describe_namespace(both).await.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                error.message(),
+                if weak {
+                    "GetNamespace operation failed. Both ID and Name specified in request."
+                } else {
+                    "GetNamespace operation failed.  Both ID and Name specified in request."
+                }
+            );
+        }
     }
 
     #[tokio::test]
@@ -10740,6 +10828,33 @@ mod tests {
         for pair in second_history.events.windows(2) {
             assert!(pair[0].event_id > pair[1].event_id);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn marked_nexus_poll_still_needs_a_deadline() {
+        let (grpc, _broker) = nexus_test_service(Arc::new(PollNoneRuntime));
+        let mut request = Request::new(workflowservice::PollNexusTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: named_task_queue(Some("nexus-q")),
+            identity: "worker".into(),
+            worker_heartbeat: vec![test_worker_heartbeat("nexus-worker")],
+            ..Default::default()
+        });
+        request
+            .metadata_mut()
+            .insert("x-tokeira-worker-registry-forwarded", "1".parse().unwrap());
+        let error = grpc.poll_nexus_task_queue(request).await.unwrap_err();
+        assert_eq!(error.message(), "Context timeout is not set.");
+        assert!(
+            grpc.inner
+                .heartbeat_store()
+                .get_worker(
+                    &tokeira_types::DEFAULT_NAMESPACE_ID,
+                    &WorkerInstanceKey("nexus-worker".into())
+                )
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

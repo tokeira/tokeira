@@ -3733,6 +3733,7 @@ pub(crate) mod tests {
         let started_at = OffsetDateTime::now_utc() - Duration::seconds(10);
 
         let both = WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: Some(Duration::seconds(1)),
@@ -3748,6 +3749,7 @@ pub(crate) mod tests {
         );
 
         let zero = WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: Some(Duration::ZERO),
@@ -3757,12 +3759,10 @@ pub(crate) mod tests {
             first_run_started_at: None,
             has_retry_policy: false,
         };
-        assert_eq!(
-            evaluate_workflow_timeout(&zero, zero.started_at),
-            Some(WorkflowTimeoutViolation::ExecutionTimeout)
-        );
+        assert_eq!(evaluate_workflow_timeout(&zero, zero.started_at), None);
 
         let none = WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: None,
@@ -3778,6 +3778,7 @@ pub(crate) mod tests {
         );
 
         let run_only = WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: None,
@@ -3793,6 +3794,7 @@ pub(crate) mod tests {
         );
 
         let exec_only = WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: Some(Duration::seconds(1)),
@@ -3808,6 +3810,7 @@ pub(crate) mod tests {
         );
 
         let not_elapsed = WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: Some(Duration::seconds(30)),
@@ -3974,6 +3977,7 @@ pub(crate) mod tests {
     fn workflow_timeout_tracking_state_crud() {
         let tracking = WorkflowTimeoutTrackingState::default();
         let entry = WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: Some(Duration::seconds(1)),
@@ -3998,12 +4002,13 @@ pub(crate) mod tests {
             chain_extra_secs in 0i64..40,
             use_chain_origin in any::<bool>(),
         ) {
-            let now = OffsetDateTime::now_utc();
+            let now = OffsetDateTime::UNIX_EPOCH;
             let started_at = now - Duration::seconds(elapsed_secs);
             let first_run_started_at = use_chain_origin.then(|| {
                 started_at - Duration::seconds(chain_extra_secs)
             });
             let entry = WorkflowTimeoutEntry {
+                recorded_execution_expiration: None,
                 run_key: RunKey::new(),
             shard_id: ShardId(0),
                 workflow_execution_timeout: exec_secs.map(Duration::seconds),
@@ -4018,14 +4023,13 @@ pub(crate) mod tests {
             let execution_origin =
                 entry.first_run_started_at.unwrap_or(entry.started_at);
             if let Some(exec) = entry.workflow_execution_timeout
-                && (now - execution_origin > exec
-                    || (exec.is_zero() && now >= execution_origin))
+                && exec.is_positive() && now - execution_origin > exec
                 {
                     prop_assert_eq!(result, Some(WorkflowTimeoutViolation::ExecutionTimeout));
                     return Ok(());
                 }
             if let Some(run) = entry.workflow_run_timeout
-                && (now - started_at > run || (run.is_zero() && now >= started_at)) {
+                && run.is_positive() && now - started_at > run {
                     prop_assert_eq!(result, Some(WorkflowTimeoutViolation::RunTimeout));
                     return Ok(());
                 }
@@ -4037,6 +4041,7 @@ pub(crate) mod tests {
         #[test]
         fn property_workflow_timeout_retry_state_derivation(has_retry_policy in any::<bool>()) {
             let entry = WorkflowTimeoutEntry {
+                recorded_execution_expiration: None,
                 run_key: RunKey::new(),
             shard_id: ShardId(0),
                 workflow_execution_timeout: Some(Duration::seconds(1)),
@@ -4472,6 +4477,7 @@ pub(crate) mod tests {
                 let tracking = WorkflowTimeoutTrackingState::default();
                 for index in 0..count {
                     tracking.insert(WorkflowTimeoutEntry {
+                        recorded_execution_expiration: None,
                         run_key: RunKey::new(),
             shard_id: ShardId(0),
                         workflow_execution_timeout: Some(Duration::seconds(1)),
@@ -4524,6 +4530,7 @@ pub(crate) mod tests {
                 let mut entries = Vec::new();
                 for _ in 0..count {
                     let entry = WorkflowTimeoutEntry {
+                        recorded_execution_expiration: None,
                         run_key: RunKey::new(),
             shard_id: ShardId(0),
                         workflow_execution_timeout: Some(Duration::seconds(1)),

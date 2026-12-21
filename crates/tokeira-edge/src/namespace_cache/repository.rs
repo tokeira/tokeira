@@ -164,6 +164,32 @@ impl RepositoryBackedNamespaceCache {
 
 #[async_trait]
 impl NamespaceCache for RepositoryBackedNamespaceCache {
+    async fn cached(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
+        // A rename publishes both indexes together. Hold the same read
+        // guard through both lookups so the returned name is the one checked.
+        let snapshot = self.snapshot.read().await;
+        Ok(snapshot
+            .by_name
+            .get(name)
+            .and_then(|id| snapshot.by_id.get(id))
+            .cloned()
+            .map(Into::into))
+    }
+
+    async fn cached_by_id(&self, namespace_id: &str) -> Result<Option<ResolvedNamespace>> {
+        let Ok(id) = Uuid::parse_str(namespace_id) else {
+            return Ok(None);
+        };
+        Ok(self
+            .snapshot
+            .read()
+            .await
+            .by_id
+            .get(&NamespaceId(id))
+            .cloned()
+            .map(Into::into))
+    }
+
     async fn get(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
         let generation = {
             let snapshot = self.snapshot.read().await;

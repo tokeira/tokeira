@@ -72,7 +72,8 @@ proptest! {
             let failure = Failure { message: "failed attempt".into(), failure_info: Some(FailureInfo::ApplicationFailureInfo(ApplicationFailureInfo { r#type: "retryable".into(), ..Default::default() })), ..Default::default() };
             let result = if empty { Payloads::default() } else { Payloads(vec![Payload::new(b"new result")]) };
             if kind >= 3 {
-                runtime.workflow_timeout_tracking().insert(WorkflowTimeoutEntry { run_key: start.run_key, shard_id: ShardId(0), workflow_execution_timeout: None, workflow_run_timeout: start.workflow_run_timeout, started_at: start.now, workflow_start_delay: None, first_run_started_at: None, has_retry_policy: start.retry_policy.is_some() });
+                runtime.workflow_timeout_tracking().insert(WorkflowTimeoutEntry {
+                    recorded_execution_expiration: None, run_key: start.run_key, shard_id: ShardId(0), workflow_execution_timeout: None, workflow_run_timeout: start.workflow_run_timeout, started_at: start.now, workflow_start_delay: None, first_run_started_at: None, has_retry_policy: start.retry_policy.is_some() });
                 tokio::time::advance(std::time::Duration::from_secs(1)).await;
                 let mut closed = false;
                 for _ in 0..10000 {

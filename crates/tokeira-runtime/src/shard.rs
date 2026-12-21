@@ -629,6 +629,7 @@ mod tests {
             for i in 0..count_a {
                 let rk = RunKey::new();
                 wts.insert(WorkflowTimeoutEntry {
+                    recorded_execution_expiration: None,
                     run_key: rk,
                     shard_id: shard_a,
                     workflow_execution_timeout: Some(
@@ -663,6 +664,7 @@ mod tests {
             for i in 0..count_b {
                 let rk = RunKey::new();
                 wts.insert(WorkflowTimeoutEntry {
+                    recorded_execution_expiration: None,
                     run_key: rk,
                     shard_id: shard_b,
                     workflow_execution_timeout: Some(
@@ -767,6 +769,7 @@ mod tests {
             for i in 0..count_a {
                 let rk = RunKey::new();
                 wts.insert(WorkflowTimeoutEntry {
+                    recorded_execution_expiration: None,
                     run_key: rk,
                     shard_id: shard_a,
                     workflow_execution_timeout: Some(
@@ -801,6 +804,7 @@ mod tests {
             for i in 0..count_b {
                 let rk = RunKey::new();
                 wts.insert(WorkflowTimeoutEntry {
+                    recorded_execution_expiration: None,
                     run_key: rk,
                     shard_id: shard_b,
                     workflow_execution_timeout: Some(

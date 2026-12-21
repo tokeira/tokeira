@@ -651,8 +651,36 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   - [x] 11.10 Return the selected run's original start time in Describe.
     - DONE. Continue-as-new, retry and cron report their own start time.
       A reset reports the copied event time after predecessor deletion.
-      Describe reads at most the selected run's first batch.
+      Workflow timing needs at most the selected run's first batch.
     - _Requirements: 28.22_
+
+- [x] 12. Align workflow details, client starts and namespace reads.
+  - [x] 12.1 Return the pending attempt's schedule, expiration and priority.
+    - DONE. Property 34 covers retry windows. Examples check both priority
+      fields and preserve schedule and expiration during pauses and edits.
+    - _Requirements: 29.1–29.3_
+  - [x] 12.2 Identify reset runs independently of their successors.
+    - DONE. Describe checks cover the fork, a second reset and a successor.
+    - _Requirements: 29.4_
+  - [x] 12.3 Carry client continuation fields into the start event.
+    - DONE. Checks read both messages from history and the first task and
+      exercise multi-operation admission and payload limits.
+    - _Requirements: 29.5_
+  - [x] 12.4 Select the namespace read path after authentication.
+    - DONE. Checks cover both keys, both views, cache misses and denials.
+    - _Requirements: 29.6, 29.7_
+  - [x] 12.5 Apply ordinary admission to every Nexus poll.
+    - DONE. A marked poll without a deadline fails admission.
+    - _Requirements: 29.8_
+  - [x] 12.6 Share execution expiration and ignore zero limits.
+    - DONE. Scanner and retry checks cover stored zeros and the rounded
+      deadline boundary with fixed clocks.
+    - _Requirements: 29.9, 29.10_
+  - [x] 12.7 Preserve activity retry expiration in the run.
+    - DONE. Property 34 checks control and retry sequences against the
+      scheduled event. Examples cover both edit directions, reset forks,
+      repository read counts, storage compatibility and snapshots.
+    - _Requirements: 29.2, 29.11, 29.12_
 
 ## Task Dependency Graph
 
@@ -677,7 +705,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "9.1": [], "9.2": ["9.1"], "9.3": ["9.2"],
   "10.1": ["9.3"], "10.2": ["10.1"],
   "11.1": ["10.2"], "11.2": ["11.1"], "11.3": ["11.1"], "11.4": ["11.2", "11.3"],
-  "11.5": ["11.4"], "11.6": ["11.5"], "11.7": ["11.6"], "11.8": ["11.7"], "11.9": ["11.8"], "11.10": ["11.9"]
+  "11.5": ["11.4"], "11.6": ["11.5"], "11.7": ["11.6"], "11.8": ["11.7"], "11.9": ["11.8"], "11.10": ["11.9"],
+  "12.1": ["11.10"], "12.2": ["11.10"], "12.3": ["11.8"],
+  "12.4": [], "12.5": [], "12.6": ["11.8"], "12.7": ["12.1", "12.2"]
 }
 ```
 

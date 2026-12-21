@@ -1616,6 +1616,61 @@ timeout shows only the execution timeout, even on a retry.
     `service/history/api/describeworkflow/api.go:101,147` and
     `service/history/workflow/mutable_state_impl.go:1956-1980 @ v1.32.0`).
 
+### Requirement 29: Workflow details, client starts and namespace reads
+
+**User Story:** As a workflow operator, I want to see when the current
+activity attempt is due and which run a reset created. For example, a
+retry scheduled for second 12 can still expire at second 30, measured
+from the first attempt at second 0.
+
+#### Acceptance Criteria
+
+1. WHEN an activity is pending, Describe SHALL give the current attempt's
+   schedule time, including during backoff. A pause keeps that time
+   until the activity is rescheduled.
+2. WHEN the scheduled event carries a retry policy and a positive
+   schedule-to-close timeout, Describe SHALL return the event time plus
+   that timeout as the retry expiration. Otherwise it SHALL omit the
+   expiration. Describe SHALL read no activity history for these values
+   (`service/history/workflow/activity.go:147-153` and
+   `service/history/workflow/mutable_state_impl.go:4274-4286 @ v1.32.0`).
+3. WHEN an activity has a priority, Describe SHALL return it both on the
+   pending activity and inside its options. Without one, both fields
+   SHALL be absent.
+4. WHEN a reset creates a run, Describe SHALL return that run's start
+   time as `last_reset_time`. A second reset has its own time. Ordinary
+   starts and continue-as-new, retry and cron successors SHALL omit it.
+5. WHEN a direct start or a start with an update includes `continued_failure`
+   or `last_completion_result`, history and the first workflow task SHALL
+   preserve each supplied field. Neither counts against the input and
+   memo size limit. Signal-with-start supplies neither field.
+6. WHEN a client describes a namespace by name or ID with weak consistency,
+   the server SHALL use only the local namespace registry. A miss returns
+   `NOT_FOUND`. A normal read can fetch a miss from persistence.
+7. WHEN a caller supplies both keys, the server SHALL return
+   `INVALID_ARGUMENT` after authorization. The consistency flag SHALL
+   preserve the namespace used for authorization.
+8. WHEN a client polls for a Nexus task, the server SHALL require the
+   ordinary poll deadline and permit even with a forwarding header.
+9. WHEN either stored workflow limit is zero, the scanner SHALL ignore
+   that limit. For example, a zero run limit and a finite execution
+   limit leave only the execution deadline in force.
+10. WHEN the execution deadline is available, the timeout scanner and
+    both retry checks SHALL use the same expiration as Describe. A retry
+    may start exactly at the deadline.
+11. WHEN an activity retries, pauses, resumes, changes or restores options,
+    or survives a workflow reset, the server SHALL preserve its original
+    retry expiration, including absence. For example, extending a timeout
+    from 30 to 60 seconds leaves a retry at second 31 outside the window.
+12. WHEN evaluating backoff for an unpaused activity, the server SHALL
+    reject a retry strictly after the original expiration. The
+    schedule-to-close timer SHALL use the current timeout. For example,
+    shortening 60 seconds to 30 permits a retry at second 60 if the timer
+    has not already resolved the activity
+    (`service/history/workflow/mutable_state_impl.go:6804-6841`,
+    `service/history/workflow/retry.go:108-111` and
+    `service/history/workflow/timer_sequence.go:334-363 @ v1.32.0`).
+
 ## Iteration and Feedback Notes
 
 - Replays on 2026-09-15 against the campaign head reproduced the baseline exactly for

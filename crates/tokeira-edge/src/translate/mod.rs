@@ -251,6 +251,10 @@ pub struct StartWorkflowExecutionRequest {
     pub workflow_type: String,
     pub task_queue: String,
     pub input: Payloads,
+    /// The client's prior failure, encoded as a Temporal Failure for event 1.
+    pub continued_failure: Option<Payload>,
+    /// Preserve the distinction between omitted and present empty results.
+    pub last_completion_result: Option<Payloads>,
     pub request_id: Option<String>,
     pub memo: Memo,
     pub search_attributes: SearchAttributes,
@@ -563,6 +567,47 @@ pub struct ExecutionConfigDescription {
     /// v1.31.0 reads this from the authoritative start event rather than mutable
     /// execution properties (`service/history/api/describeworkflow/api.go:98-110`).
     pub user_metadata: Option<UserMetadata>,
+}
+
+/// A single run image for Describe. Public resolver implementations can
+/// still supply a plain [`WorkflowExecutionDescription`]. A store resolver
+/// pairs each activity with its own deadline before releasing the run.
+#[derive(Debug)]
+pub struct ResolvedWorkflowExecution {
+    /// Workflow fields only. The pending activities live in `activities`.
+    pub workflow: WorkflowExecutionDescription,
+    /// The fork's own execution start, absent on all other runs.
+    pub last_reset_time: Option<OffsetDateTime>,
+    /// The scheduled event fixes each retry limit independently of current options.
+    pub activities: Vec<(PendingActivityDescription, Option<OffsetDateTime>)>,
+}
+
+impl ResolvedWorkflowExecution {
+    /// Callers of the original resolver API expect activities on the workflow.
+    pub fn into_description(mut self) -> WorkflowExecutionDescription {
+        self.workflow.pending_activities = self
+            .activities
+            .into_iter()
+            .map(|(activity, _)| activity)
+            .collect();
+        self.workflow
+    }
+}
+
+impl From<WorkflowExecutionDescription> for ResolvedWorkflowExecution {
+    fn from(mut workflow: WorkflowExecutionDescription) -> Self {
+        // A plain description has only the current options. Inferring a
+        // deadline from those can invent an expiration after an edit.
+        let activities = std::mem::take(&mut workflow.pending_activities)
+            .into_iter()
+            .map(|activity| (activity, None))
+            .collect();
+        Self {
+            workflow,
+            last_reset_time: None,
+            activities,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1496,11 +1541,6 @@ pub struct ExecuteMultiOperationRequest {
     /// ID policies (`service/history/api/multioperation/api.go:183-233`;
     /// `service/history/api/startworkflow/api.go:119-160 @ v1.32.0`).
     pub start_new_run_refusal: Option<String>,
-    /// Tokeira's own refusal of the start, of a field v1.32.0 does not check.
-    /// It is the start's error only where a run is about to be started, after
-    /// v1.32.0's checks of the start, the update's refusals and the ID
-    /// policies.
-    pub start_own_refusal: Option<String>,
 }
 
 /// Ordered Update-with-Start success payload: the start leg's

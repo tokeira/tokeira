@@ -3717,7 +3717,7 @@ pub(crate) fn track_committed_run(
     workflow_timeout_tracking: &crate::timeout::WorkflowTimeoutTrackingState,
     wft_timeout_tracking: &crate::wft_timeout::WftTimeoutTrackingState,
 ) {
-    if history_events.iter().any(|event| {
+    if let Some(start) = history_events.iter().find(|event| {
         matches!(
             event.kind,
             HistoryEventKind::WorkflowExecutionStarted { .. }
@@ -3732,6 +3732,8 @@ pub(crate) fn track_committed_run(
         // reply must not lose the deadline, and a caller resuming
         // after reacquisition must not replace recovered tracking.
         workflow_timeout_tracking.insert(crate::timeout::WorkflowTimeoutEntry {
+            recorded_execution_expiration: new_state
+                .execution_expiration(start.kind.recorded_execution_expiration()),
             run_key: new_state.run_key,
             shard_id,
             workflow_execution_timeout: new_state.workflow_execution_timeout,
@@ -7281,6 +7283,7 @@ mod tests {
             start_to_close_timeout: None,
             heartbeat_timeout: None,
             scheduled_at,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(scheduled_at),
             started_at: Some(scheduled_at),
             started_event_id: Some(8),

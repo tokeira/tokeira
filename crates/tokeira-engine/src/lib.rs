@@ -6055,19 +6055,20 @@ impl DescribeTiming {
         let execution_expiration = state.execution_expiration(
             start.and_then(|event| event.kind.recorded_execution_expiration()),
         );
-        let run_expiration = if let Some(limit) = state.workflow_run_timeout {
-            let delay = if state.has_reset_deadlines() {
-                time::Duration::ZERO
+        let run_expiration =
+            if let Some(limit) = state.workflow_run_timeout.filter(|d| d.is_positive()) {
+                let delay = if state.has_reset_deadlines() {
+                    time::Duration::ZERO
+                } else {
+                    state.workflow_start_delay.unwrap_or_default()
+                };
+                let end = deadline_after(state.started_at, limit.saturating_add(delay));
+                execution_expiration.map_or(end, |cap| end.min(cap))
             } else {
-                state.workflow_start_delay.unwrap_or_default()
+                // timestamppb.New(time.Time{}) is present at 0001-01-01 UTC.
+                time::OffsetDateTime::from_unix_timestamp(-62_135_596_800)
+                    .expect("Go zero time fits the protobuf timestamp range")
             };
-            let end = deadline_after(state.started_at, limit.saturating_add(delay));
-            execution_expiration.map_or(end, |cap| end.min(cap))
-        } else {
-            // timestamppb.New(time.Time{}) is present at 0001-01-01 UTC.
-            time::OffsetDateTime::from_unix_timestamp(-62_135_596_800)
-                .expect("Go zero time fits the protobuf timestamp range")
-        };
         Self {
             // Describe reports event 1 of the selected run, including the copied
             // time on a reset (service/history/api/describeworkflow/api.go:101,147
@@ -6097,7 +6098,6 @@ impl<R: RunRepository> StoreExecutionResolver<R> {
         if let (Some(execution), Some(run)) =
             (state.workflow_execution_timeout, state.workflow_run_timeout)
             && state.first_run_started_at.is_none()
-            && !state.has_reset_deadlines()
         {
             return Ok(DescribeTiming::from_state(
                 state,
@@ -6175,6 +6175,18 @@ where
         workflow_id: &str,
         run_id: Option<tokeira_types::RunId>,
     ) -> Result<Option<WorkflowExecutionDescription>> {
+        Ok(self
+            .describe_execution_details(namespace, workflow_id, run_id)
+            .await?
+            .map(tokeira_edge::translate::ResolvedWorkflowExecution::into_description))
+    }
+
+    async fn describe_execution_details(
+        &self,
+        namespace: &str,
+        workflow_id: &str,
+        run_id: Option<tokeira_types::RunId>,
+    ) -> Result<Option<tokeira_edge::translate::ResolvedWorkflowExecution>> {
         let Some(namespace) = self.namespaces.get(namespace).await? else {
             return Ok(None);
         };
@@ -6209,6 +6221,11 @@ where
                 let pending_children =
                     child_describe::pending_children(self.repo.as_ref(), &state).await?;
                 let timing = self.describe_timing(&state).await?;
+                // Only the fork retains the reset request. Successors can share
+                // its lineage but have a new start event of their own
+                // (service/history/api/describeworkflow/api.go:163-165 and
+                // service/history/workflow/mutable_state_impl.go:1110-1113,2929-2936 @ v1.32.0).
+                let last_reset_time = state.has_reset_deadlines().then_some(state.started_at);
                 // Use the same committed size as continue-as-new advice and
                 // visibility (service/history/api/describeworkflow/api.go:130 @ v1.32.0).
                 // Payload totals also come from the loaded state.
@@ -6237,59 +6254,12 @@ where
                 }
                 // The legacy IDs are independent of execution versioning info
                 // (service/history/api/describeworkflow/api.go:136-141 @ v1.32.0).
-                Ok(Some(WorkflowExecutionDescription {
-                    assigned_build_id,
-                    inherited_build_id: state.inherited_build_id,
-                    namespace: namespace.name.clone(),
-                    workflow_id: state.workflow_id.0,
-                    run_key: state.run_key,
-                    run_id: state.run_id,
-                    workflow_type: state.workflow_type.0,
-                    task_queue: state.task_queue.0.clone(),
-                    status: state.status,
-                    start_time: Some(state.started_at),
-                    close_time: state.closed_at,
-                    // v1.31.0 ExecutionTime = this run's StartTime + FirstWorkflowTaskBackoff
-                    // (mutable_state_impl.go:2859) — NOT the chain's first-run start. tokeira
-                    // carries that backoff (client start delay / workflow-retry backoff) as
-                    // `workflow_start_delay`; TestWorkflowRetry asserts start + backoff per attempt.
-                    execution_time: deadline_after(
-                        state.started_at,
-                        state.workflow_start_delay.unwrap_or_default(),
-                    ),
-                    execution_config: tokeira_edge::translate::ExecutionConfigDescription {
-                        task_queue: state.task_queue.0.clone(),
-                        workflow_execution_timeout: timing.execution,
-                        workflow_run_timeout: timing.run,
-                        default_workflow_task_timeout: state.workflow_task_timeout,
-                        // Describe returns start-event metadata verbatim, even after later
-                        // transitions (`describeworkflow/api.go:98-110 @ v1.31.0`). The kernel
-                        // summary is replayed from that event, so no history scan is needed here.
-                        user_metadata: state.user_metadata.map(|metadata| {
-                            tokeira_edge::translate::UserMetadata {
-                                summary: metadata.summary,
-                                details: metadata.details,
-                            }
-                        }),
-                    },
-                    history_length: state.last_event_id,
-                    history_size_bytes,
-                    state_transition_count: state.transition_seq.0 as i64,
-                    parent_namespace_id: state
-                        .parent_namespace_id
-                        .map(|namespace_id| namespace_id.0.to_string()),
-                    parent_workflow_id: state.parent_workflow_id.clone(),
-                    parent_run_id: state.parent_run_id,
-                    root_workflow_id: state.root_workflow_id.clone(),
-                    root_run_id: state.root_run_id,
-                    first_run_id: state.first_execution_run_id,
-                    memo: state.memo,
-                    search_attributes,
-                    pending_activities: state
-                        .activities
-                        .values()
-                        .map(
-                            |activity| tokeira_edge::translate::PendingActivityDescription {
+                let activities = state
+                    .activities
+                    .values()
+                    .map(|activity| {
+                        (
+                            tokeira_edge::translate::PendingActivityDescription {
                                 worker_versioning: activity.worker_versioning.clone(),
                                 current_attempt_scheduled_at: activity.current_attempt_scheduled_at,
                                 last_attempt_complete_time: activity.last_attempt_complete_time,
@@ -6353,8 +6323,59 @@ where
                                     }),
                                 },
                             },
+                            activity.retry_expiration(),
                         )
-                        .collect(),
+                    })
+                    .collect();
+                let workflow = WorkflowExecutionDescription {
+                    assigned_build_id,
+                    inherited_build_id: state.inherited_build_id,
+                    namespace: namespace.name.clone(),
+                    workflow_id: state.workflow_id.0,
+                    run_key: state.run_key,
+                    run_id: state.run_id,
+                    workflow_type: state.workflow_type.0,
+                    task_queue: state.task_queue.0.clone(),
+                    status: state.status,
+                    start_time: Some(state.started_at),
+                    close_time: state.closed_at,
+                    // v1.31.0 ExecutionTime = this run's StartTime + FirstWorkflowTaskBackoff
+                    // (mutable_state_impl.go:2859) — NOT the chain's first-run start. tokeira
+                    // carries that backoff (client start delay / workflow-retry backoff) as
+                    // `workflow_start_delay`; TestWorkflowRetry asserts start + backoff per attempt.
+                    execution_time: deadline_after(
+                        state.started_at,
+                        state.workflow_start_delay.unwrap_or_default(),
+                    ),
+                    execution_config: tokeira_edge::translate::ExecutionConfigDescription {
+                        task_queue: state.task_queue.0.clone(),
+                        workflow_execution_timeout: timing.execution,
+                        workflow_run_timeout: timing.run,
+                        default_workflow_task_timeout: state.workflow_task_timeout,
+                        // Describe returns start-event metadata verbatim, even after later
+                        // transitions (`describeworkflow/api.go:98-110 @ v1.31.0`). The kernel
+                        // summary is replayed from that event, so no history scan is needed here.
+                        user_metadata: state.user_metadata.map(|metadata| {
+                            tokeira_edge::translate::UserMetadata {
+                                summary: metadata.summary,
+                                details: metadata.details,
+                            }
+                        }),
+                    },
+                    history_length: state.last_event_id,
+                    history_size_bytes,
+                    state_transition_count: state.transition_seq.0 as i64,
+                    parent_namespace_id: state
+                        .parent_namespace_id
+                        .map(|namespace_id| namespace_id.0.to_string()),
+                    parent_workflow_id: state.parent_workflow_id.clone(),
+                    parent_run_id: state.parent_run_id,
+                    root_workflow_id: state.root_workflow_id.clone(),
+                    root_run_id: state.root_run_id,
+                    first_run_id: state.first_execution_run_id,
+                    memo: state.memo,
+                    search_attributes,
+                    pending_activities: Vec::new(),
                     pending_children,
                     pending_workflow_task: state.pending_workflow_task.as_ref().map(|task| {
                         tokeira_edge::translate::PendingWorkflowTaskDescription {
@@ -6395,6 +6416,11 @@ where
                     reset_run_id: state.reset_run_id,
                     external_payload_count,
                     external_payload_size_bytes,
+                };
+                Ok(Some(tokeira_edge::translate::ResolvedWorkflowExecution {
+                    workflow,
+                    last_reset_time,
+                    activities,
                 }))
             }
             LoadedRun::Absent => Err(anyhow!("resolved run missing from storage: {:?}", run_key)),

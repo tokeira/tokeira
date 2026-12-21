@@ -206,10 +206,11 @@ fn workflow_limit(timeout: Option<Duration>) -> Option<Duration> {
     timeout.filter(|limit| limit.is_positive())
 }
 
-// Round the sum, including ties into the next second. First-task delay
-// affects only the run. A child supplies its own transfer clock and timeout
-// (common/util.go:585-597 and service/history/transfer_queue_active_task_executor.go:1704-1706,1722-1738 @ v1.32.0).
-fn initial_execution_expiration(
+/// The first start and recovery round the sum to milliseconds, ties up.
+/// Only a positive limit creates a deadline. First-task delay affects only
+/// the run. A child uses its own transfer clock and timeout
+/// (common/util.go:585-597 and service/history/transfer_queue_active_task_executor.go:1704-1706,1722-1738 @ v1.32.0).
+pub fn initial_execution_expiration(
     start: OffsetDateTime,
     timeout: Option<Duration>,
 ) -> Option<OffsetDateTime> {
@@ -239,8 +240,11 @@ macro_rules! workflow_started {
 }
 
 impl WorkflowState {
-    /// The copied prefix keeps its start and delay. The reset request in
-    /// state identifies the fork even when the two clocks coincide.
+    /// True only on the run a reset created. Refresh the live windows from
+    /// that run's clock even when it coincides with the copied start. A
+    /// successor inherits the execution deadline without refreshing it
+    /// (service/history/workflow/mutable_state_impl.go:9081-9097,2800-2802
+    /// and service/history/workflow/retry.go:305-307 @ v1.32.0).
     pub fn has_reset_deadlines(&self) -> bool {
         self.outbound
             .as_ref()
@@ -1706,6 +1710,7 @@ impl BasicKernel {
                 .activities
                 .get_mut(&activity_id)
                 .expect("activity must exist");
+            activity.keep_retry_expiration();
             if req.restore_original_options {
                 let original = req.original_options.get(&activity_id).ok_or_else(|| {
                     Reject::InvalidActivityOptions(format!(
@@ -1945,6 +1950,7 @@ impl BasicKernel {
                 }
 
                 if let Some(original) = req.original_options.get(&activity_id) {
+                    activity.keep_retry_expiration();
                     activity.task_queue = original.task_queue.clone();
                     activity.schedule_to_close_timeout = original.schedule_to_close_timeout;
                     activity.schedule_to_start_timeout = original.schedule_to_start_timeout;
@@ -5275,6 +5281,7 @@ impl BasicKernel {
                         start_to_close_timeout: *start_to_close_timeout,
                         heartbeat_timeout: *heartbeat_timeout,
                         scheduled_at: event.happened_at,
+                        kept_retry_expiration: None,
                         current_attempt_scheduled_at: Some(event.happened_at),
                         started_at: None,
                         started_event_id: None,
@@ -6005,6 +6012,29 @@ fn legacy_start_redirect(
 }
 
 impl ActivityState {
+    /// The scheduled event fixes the retry limit for both Describe and backoff,
+    /// even when a later edit changes the schedule-to-close timer
+    /// (service/history/workflow/mutable_state_impl.go:4274-4286,6831-6841
+    /// and service/history/workflow/activity.go:147-153 @ v1.32.0).
+    pub fn retry_expiration(&self) -> Option<OffsetDateTime> {
+        self.kept_retry_expiration.unwrap_or_else(|| {
+            self.retry_policy.as_ref()?;
+            self.schedule_to_close_timeout
+                .filter(|timeout| timeout.is_positive())
+                .map(|timeout| deadline_after(self.scheduled_at, timeout))
+        })
+    }
+
+    // Capture before any edit or restore can replace the original inputs.
+    // A saved absence is final too: neither options path rewrites the limit
+    // (service/history/api/updateactivityoptions/api.go:280-298 and
+    // service/history/workflow/activity.go:315-342 @ v1.32.0).
+    fn keep_retry_expiration(&mut self) {
+        if self.kept_retry_expiration.is_none() {
+            self.kept_retry_expiration = Some(self.retry_expiration());
+        }
+    }
+
     // Control edits fence the old delivery. Its backlog build must not
     // leak into the replacement, even if the attempt number is unchanged:
     // v1.32.0's regenerated task reads a fresh directive
@@ -7032,6 +7062,7 @@ fn apply_workflow_command(
                 start_to_close_timeout,
                 heartbeat_timeout,
                 scheduled_at: builder.now,
+                kept_retry_expiration: None,
                 current_attempt_scheduled_at: Some(builder.now),
                 started_at: None,
                 started_event_id: None,

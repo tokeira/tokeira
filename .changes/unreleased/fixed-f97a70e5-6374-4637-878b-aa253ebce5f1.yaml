@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow recovery treats stored zero execution and run timeouts as unlimited.
+time: 2026-12-21T21:31:20+00:00
+custom:
+    Slice: f97a70e5-6374-4637-878b-aa253ebce5f1

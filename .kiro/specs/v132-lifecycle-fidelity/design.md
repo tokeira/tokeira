@@ -279,7 +279,7 @@ reports 10 because the fork copies event 1
 `service/history/workflow/mutable_state_impl.go:1956-1980,2929-2936` and
 `service/history/ndc/workflow_resetter.go:683-695 @ v1.32.0`).
 
-A fresh start with two positive limits needs only `WorkflowState`.
+For workflow timing, a fresh start with two positive limits needs only `WorkflowState`.
 The kernel uses the same instant for `started_at` and event 1. A reset
 replaces both state clocks, so even with two positive limits it needs
 one point read of event 1. All other runs share the existing event 1
@@ -334,6 +334,123 @@ continuation use 80.0006 seconds even after both earlier runs are deleted.
   (`service/history/ndc/workflow_resetter.go:316-324,539-554,683-695`,
   `service/history/ndc/resetter.go:107-134,212-214` and
   `service/history/workflow/mutable_state_impl.go:9081-9097 @ v1.32.0`).
+
+**Workflow timeout decisions.** A zero limit creates no timer. A first
+start uses the same millisecond rounding for the scanner as for history.
+A committed successor supplies its inherited expiration to the in-memory
+timer. Both retry checks use the selected run's start event, which they
+also need to construct a successor. An execution that expires at second
+10 admits a retry starting at second 10
+(`common/util.go:585-588`, `service/history/workflow/task_generator.go:157-176`,
+`service/history/timer_queue_active_task_executor.go:690-699` and
+`service/history/workflow/retry.go:108-111 @ v1.32.0`).
+
+A recovered successor can have only a chain anchor in the recovery
+index. The same instant can mean a first start rounded to milliseconds
+or a reset whose deadline keeps full precision
+(`service/history/workflow/mutable_state_impl.go:9085-9097 @ v1.32.0`).
+In that case the scanner uses the exact anchor plus the positive timeout.
+This keeps reset deadlines intact and keeps history reads out of scans.
+For an ordinary successor this can differ from the recorded deadline by
+up to half a millisecond.
+
+**Pending activities.** A retry at second 12 reports second 12 as its
+schedule time even during backoff. A pause blocks dispatch without
+clearing that time. When a stored paused attempt lacks a schedule, use
+the original time. Intermediate retry times cannot be reconstructed from
+history. Both priority fields copy the activity's own priority, including
+absence, regardless of the workflow's priority
+(`service/history/workflow/activity.go:67-71,100-105,147-159,199-209,245-275`
+and `service/history/workflow/mutable_state_impl.go:6804-6818 @ v1.32.0`).
+
+**Activity retries.** The scheduled event fixes the retry expiration for
+Describe and backoff. An activity scheduled at second 0 with a policy and
+a 30-second timeout expires for retries at second 30 even if an edit
+extends the timer to second 60. A retry due exactly at second 30 fits.
+Without a policy or a positive timeout at schedule time there is no
+expiration, even if an edit supplies the missing option
+(`service/history/workflow/mutable_state_impl.go:4232-4256,4274-4286,6831-6841`,
+`service/history/workflow/activity.go:147-153` and
+`service/history/workflow/retry.go:108-111 @ v1.32.0`).
+
+`ActivityState::retry_expiration` derives this value from the schedule
+until the first options edit, options restore or workflow reset. Before
+changing the inputs the kernel saves the result, including absence.
+Later changes keep it. Starts and retries also advance the delivery stamp,
+so the stamp cannot identify an edit. Describe uses the loaded run without
+reading activity history, regardless of how many activities have started
+(`service/history/api/updateactivityoptions/api.go:280-298`,
+`service/history/workflow/activity.go:67-75,315-342` and
+`service/history/ndc/workflow_resetter.go:639-647 @ v1.32.0`).
+
+Optional run section 16 stores only saved values, in activity ID order.
+Each entry contains the ID, schedule event ID and optional timestamp.
+The hot state and memory snapshot share this section and keep their
+positional layouts and versions. A reader that recognizes malformed data,
+duplicate or unordered IDs or a mismatched schedule refuses the run.
+Dropping a known limit could allow another attempt, and a reused ID must
+never inherit a previous activity's limit. Older readers skip the section
+and drop it on rewrite. Runs edited or reset before this release have no
+saved value and continue to derive the limit from their stored state.
+
+The schedule-to-close timer uses the current timeout and the first
+schedule time, which a workflow reset moves to the fork time. A timer
+that fires first can therefore end the activity before the retry limit.
+The scanner skips paused activities. A paused retry parks before backoff
+checks and unpause recreates timers without moving the retry limit
+(`service/history/workflow/timer_sequence.go:185-200,334-363`,
+`service/history/timer_queue_active_task_executor.go:248-264,297-320`,
+`service/history/workflow/mutable_state_impl.go:6787-6792,6804-6841` and
+`service/history/workflow/activity.go:267-276,380-425 @ v1.32.0`).
+
+Temporal hands matching the current schedule-to-start timeout and checks
+the stamp and pause state at dispatch
+(`service/history/transfer_queue_active_task_executor.go:254-284` and
+`service/history/timer_queue_active_task_executor.go:549-575,591-621 @ v1.32.0`).
+Tokeira also defers republication to the timeout scanner when either live
+schedule deadline is due. This avoids racing a terminal timeout with
+another offer. The saved retry limit never gates dispatch.
+
+**Reset identity.** Only the fork reports its execution start as
+`last_reset_time`. A second reset reports the second fork's start. Temporal
+compares the copied original run ID with the current ID. Successors get
+their own new ID in the start event. Tokeira propagates lineage across
+successors, so the persisted reset request on the fork makes the same
+distinction without reading ancestors
+(`service/history/api/describeworkflow/api.go:163-165`,
+`service/history/workflow/mutable_state_impl.go:1110-1113,2929-2936,3005`
+and `service/history/ndc/workflow_resetter.go:683-695 @ v1.32.0`).
+
+**Client starts.** Direct and multi-operation starts carry the failure
+and last result to event 1 and the first workflow task. The input and
+memo limit excludes both messages. Transport and history limits still
+apply. Signal-with-start has neither field
+(`service/frontend/workflow_handler.go:562-571,857-885`,
+`common/util.go:567-583`, `service/history/historybuilder/event_factory.go:64-66`,
+`service/history/api/create_workflow_util.go:230-259,310-318` and
+`service/history/api/signalwithstartworkflow/convert.go:17-43 @ v1.32.0`).
+A failure retry carries the new failure alone. A timeout retry and a
+failed cron run carry the new failure and the prior result. A successful
+cron run supplies its own result
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1466-1476,1506-1534`
+and `service/history/timer_queue_active_task_executor.go:750-761 @ v1.32.0`).
+
+**Namespace reads.** If another node creates a namespace, a weak read by
+name or ID returns `NOT_FOUND` until the local registry observes it. A
+normal read consults persistence directly. Both authorize the request
+name before either store is read. A lookup by ID has no name, so it needs
+cluster read access, and scoped workers cannot use it. A denied caller
+gets the same answer for a known and an unknown ID. Requests with both keys use the registry error
+for weak reads and the SQL error for normal reads, including the two
+spaces after the first sentence in the SQL message
+(`service/frontend/namespace_handler.go:325-335,350-365`,
+`common/namespace/nsregistry/registry.go:335-342,355-362,725-745` and
+`common/persistence/sql/metadata.go:83-91 @ v1.32.0`).
+
+**Nexus polling.** A worker registry forwarding header conveys no poll
+authority. Polls require a deadline and a permit. Registry forwarding
+uses the heartbeat RPC
+(`service/frontend/workflow_handler.go:6286-6295,6306-6329 @ v1.32.0`).
 
 **Stored starts and mixed releases.** Only a start with a recorded
 execution deadline uses `WorkflowExecutionStartedV3`. For example, an
@@ -1357,6 +1474,15 @@ the recorded deadline SHALL equal the nearest millisecond to the sum of
 the instant and the timeout alone. An omitted timeout has no deadline.
 
 **Validates: Requirements 28.17, 28.19**
+
+### Property 34: Pending activity schedule and expiration
+
+*For any* sequence of edits, restores, resets, pauses and retries, the
+attempt time follows the current schedule. The expiration used by Describe
+and backoff equals the one from the scheduled event. Only a policy and a
+positive timeout in that event supply a limit.
+
+**Validates: Requirements 29.1, 29.2, 29.11, 29.12**
 
 ## Error Handling
 

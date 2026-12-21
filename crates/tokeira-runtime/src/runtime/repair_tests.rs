@@ -276,6 +276,7 @@ async fn seed_activity_repair(repo: &Repo, count: usize) -> WorkflowState {
                 start_to_close_timeout: None,
                 heartbeat_timeout: None,
                 scheduled_at,
+                kept_retry_expiration: None,
                 current_attempt_scheduled_at: Some(scheduled_at + time::Duration::hours(1)),
                 started_at: None,
                 started_event_id: None,

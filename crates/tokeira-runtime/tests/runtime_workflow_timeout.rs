@@ -84,16 +84,18 @@ async fn execution_timeout_takes_precedence_when_both_expire() -> Result<()> {
     let mut runtime = make_runtime(store.clone());
     let namespace_id = NamespaceId::new();
 
-    let run_key = start_workflow(
-        &runtime,
-        start_request(
-            namespace_id,
-            WorkflowId("wf-both-timeout".into()),
-            Some(Duration::milliseconds(1)),
-            Some(Duration::milliseconds(1)),
-        ),
-    )
-    .await?;
+    // Equal durations give equal deadlines only on a millisecond boundary.
+    // An arbitrary wall clock can round execution past the run timeout
+    // (common/util.go:585-588 and service/history/workflow/mutable_state_impl.go:3070-3084 @ v1.32.0).
+    let mut request = start_request(
+        namespace_id,
+        WorkflowId("wf-both-timeout".into()),
+        Some(Duration::milliseconds(1)),
+        Some(Duration::milliseconds(1)),
+    );
+    request.now = OffsetDateTime::UNIX_EPOCH;
+    request.request.received_at = request.now;
+    let run_key = start_workflow(&runtime, request).await?;
 
     wait_for_run(&store, run_key, |_state, history| {
         let timeout_events: Vec<_> = history

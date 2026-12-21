@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow timeout scanning and retry decisions honor the execution deadline recorded at workflow start.
+time: 2026-12-21T21:31:20+00:00
+custom:
+    Slice: 4dd2a2e3-3813-4d81-993c-e80fd23d1c22

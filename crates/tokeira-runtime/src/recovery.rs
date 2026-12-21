@@ -354,6 +354,7 @@ where
                 }
                 if let Some(entry) = entries.workflow_timeout {
                     workflow_timeout_tracking.insert(WorkflowTimeoutEntry {
+                        recorded_execution_expiration: None,
                         run_key: entry.run_key,
                         shard_id,
                         workflow_execution_timeout: entry.workflow_execution_timeout,
@@ -1303,6 +1304,7 @@ mod tests {
                         start_to_close_timeout: None,
                         heartbeat_timeout: None,
                         scheduled_at: fixed_now(),
+                        kept_retry_expiration: None,
                         current_attempt_scheduled_at:
                             Some(OffsetDateTime::UNIX_EPOCH),
                         started_at: None,
@@ -1470,6 +1472,7 @@ mod tests {
                     start_to_close_timeout: None,
                     heartbeat_timeout: None,
                     scheduled_at: OffsetDateTime::UNIX_EPOCH - Duration::seconds(2),
+                    kept_retry_expiration: None,
                     current_attempt_scheduled_at: Some(OffsetDateTime::UNIX_EPOCH),
                     started_at: None,
                     started_event_id: None,
@@ -1811,6 +1814,7 @@ mod tests {
                         Duration::seconds(5),
                     ),
                     scheduled_at: fixed_now(),
+                    kept_retry_expiration: None,
                     current_attempt_scheduled_at: None,
                     started_at: Some(
                         fixed_now()
@@ -1959,6 +1963,7 @@ mod tests {
                 start_to_close_timeout: Some(Duration::hours(2)),
                 heartbeat_timeout: Some(Duration::seconds(10)),
                 scheduled_at: started_at - Duration::seconds(1),
+                kept_retry_expiration: None,
                 current_attempt_scheduled_at: Some(started_at - Duration::seconds(1)),
                 started_at: Some(started_at),
                 started_event_id: Some(8),
@@ -2051,6 +2056,7 @@ mod tests {
             start_to_close_timeout: None,
             heartbeat_timeout: None,
             scheduled_at: original,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(retry_dispatch),
             started_at: None,
             started_event_id: None,
@@ -2472,6 +2478,7 @@ mod tests {
             start_to_close_timeout: None,
             heartbeat_timeout: None,
             scheduled_at: fixed_now(),
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(OffsetDateTime::UNIX_EPOCH),
             started_at: None,
             started_event_id: None,

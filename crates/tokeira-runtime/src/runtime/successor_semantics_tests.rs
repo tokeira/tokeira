@@ -741,6 +741,7 @@ proptest! {
             runtime.complete_workflow_task(completion).await.unwrap();
             if kind >= 3 {
                 runtime.workflow_timeout_tracking.insert(crate::timeout::WorkflowTimeoutEntry {
+                    recorded_execution_expiration: None,
                     run_key: start.run_key, shard_id: ShardId(0), workflow_execution_timeout: start.workflow_execution_timeout,
                     workflow_run_timeout: start.workflow_run_timeout, started_at: start.now, workflow_start_delay: start.workflow_start_delay,
                     first_run_started_at: start.first_run_started_at, has_retry_policy: start.retry_policy.is_some(),
@@ -1386,13 +1387,22 @@ async fn workflow_failure_retry_at_expiration_starts_new_run() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn workflow_failure_retry_one_nanosecond_after_expiration_ends_chain() {
-    // Strictly later, even by one nanosecond, reports TIMEOUT
-    // (service/history/workflow/retry.go:109-110 @ v1.31.0).
+async fn workflow_failure_retry_rounds_expiration_up_to_next_start() {
     workflow_retry_window_outcome(
         false,
         retry_window_policy(),
-        Duration::seconds(12) - Duration::nanoseconds(1),
+        Duration::seconds(12) - Duration::NANOSECOND,
+        RetryState::InProgress,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn workflow_failure_retry_after_rounded_expiration_ends_chain() {
+    workflow_retry_window_outcome(
+        false,
+        retry_window_policy(),
+        Duration::seconds(12) - Duration::milliseconds(1),
         RetryState::Timeout,
     )
     .await;
@@ -1427,14 +1437,22 @@ async fn run_timeout_retry_at_expiration_starts_new_run() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn run_timeout_retry_one_nanosecond_after_expiration_ends_chain() {
-    // The timeout caller persists the helper's TIMEOUT result
-    // (service/history/timer_queue_active_task_executor.go:687-705,
-    // service/history/workflow/retry.go:109-110 @ v1.31.0).
+async fn run_timeout_retry_rounds_expiration_up_to_next_start() {
     workflow_retry_window_outcome(
         true,
         retry_window_policy(),
-        Duration::seconds(12) - Duration::nanoseconds(1),
+        Duration::seconds(12) - Duration::NANOSECOND,
+        RetryState::InProgress,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_timeout_retry_after_rounded_expiration_ends_chain() {
+    workflow_retry_window_outcome(
+        true,
+        retry_window_policy(),
+        Duration::seconds(12) - Duration::milliseconds(1),
         RetryState::Timeout,
     )
     .await;

@@ -40,6 +40,8 @@ async fn repository_calls_include_readthrough_and_negative_cache_expires() -> Re
             let namespace = ResolvedNamespace::active("created-remotely");
             let stored = namespace.to_stored()?;
             let id = stored.namespace_id.0.to_string();
+            assert!(cache.cached(&namespace.name).await?.is_none());
+            assert!(cache.cached_by_id(&id).await?.is_none());
             assert!(cache.get(&namespace.name).await?.is_none());
             assert!(cache.get_by_id(&id).await?.is_none());
             repository.create_namespace(stored).await?;
@@ -51,6 +53,8 @@ async fn repository_calls_include_readthrough_and_negative_cache_expires() -> Re
             tokio::time::advance(Duration::from_secs(1)).await;
             assert!(cache.get_by_id(&id).await?.is_some());
             assert!(cache.get(&namespace.name).await?.is_some());
+            assert!(cache.cached(&namespace.name).await?.is_some());
+            assert!(cache.cached_by_id(&id).await?.is_some());
             let calls = observed.0.lock().unwrap().clone();
             assert_eq!(
                 calls,

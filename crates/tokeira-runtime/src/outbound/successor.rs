@@ -214,6 +214,7 @@ impl<R: RunRepository + 'static> Recovery<R> {
                 .for_acquisition(attempt.acquisition.clone());
             if let Some(entry) = tokeira_storage::recovery_entries(state).workflow_timeout {
                 workflow.insert(crate::timeout::WorkflowTimeoutEntry {
+                    recorded_execution_expiration: None,
                     run_key: entry.run_key,
                     shard_id: token.home,
                     workflow_execution_timeout: entry.workflow_execution_timeout,

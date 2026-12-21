@@ -2282,15 +2282,33 @@ impl EdgeInterceptors {
         headers: &HeaderMap,
         namespace_id: &str,
     ) -> EdgeResult<(EdgeContext, ResolvedNamespace)> {
+        self.describe_namespace_by_id_in_view(headers, namespace_id, false)
+            .await
+    }
+
+    /// The same admission for either store: a denied caller learns nothing
+    /// from the choice, because neither store is read before the decision.
+    pub(crate) async fn describe_namespace_by_id_in_view(
+        &self,
+        headers: &HeaderMap,
+        namespace_id: &str,
+        weak: bool,
+    ) -> EdgeResult<(EdgeContext, ResolvedNamespace)> {
         let context = self
             .begin_worker_preflight(headers, None, Action::DescribeNamespace, false)
             .await?;
-        let namespace = self
-            .namespaces
-            .load_by_id(namespace_id)
-            .await
-            .map_err(EdgeError::from)?
-            .ok_or_else(|| EdgeError::NamespaceNotFound(namespace_id.to_owned()))?;
+        let namespace = if weak {
+            self.namespaces
+                .cached_by_id(namespace_id)
+                .await
+                .map_err(EdgeError::from)?
+        } else {
+            self.namespaces
+                .load_by_id(namespace_id)
+                .await
+                .map_err(EdgeError::from)?
+        }
+        .ok_or_else(|| EdgeError::NamespaceNotFound(namespace_id.to_owned()))?;
         Ok((context, namespace))
     }
 

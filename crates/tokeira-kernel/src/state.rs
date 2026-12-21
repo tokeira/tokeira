@@ -1367,8 +1367,13 @@ pub struct ActivityState {
     pub start_to_close_timeout: Option<Duration>,
     /// Maximum time between heartbeats.
     pub heartbeat_timeout: Option<Duration>,
-    /// When the activity was originally scheduled.
+    /// A workflow reset moves the schedule-to-close timer anchor to the fork.
     pub scheduled_at: OffsetDateTime,
+    /// The outer option stays empty while the schedule still determines the
+    /// retry window. A saved inner `None` prevents an edit from creating a
+    /// deadline. The run extension stores both cases outside the positional layout.
+    #[serde(skip)]
+    pub kept_retry_expiration: Option<Option<OffsetDateTime>>,
     /// When the currently pending attempt was scheduled.
     ///
     /// Temporal returns this separately from the original schedule time on
@@ -1429,8 +1434,8 @@ pub struct ActivityState {
     /// the run extension so positional activity records remain readable.
     #[serde(skip)]
     pub pause_request_id: String,
-    /// Monotonic stamp incremented on pause/unpause/option
-    /// changes to invalidate in-flight deliveries.
+    /// Fences stale deliveries across starts, retries and control changes.
+    /// A nonzero stamp alone says nothing about edits to the schedule.
     pub stamp: u64,
     /// Whether an explicit activity reset applies to the currently running
     /// incarnation. Heartbeat responses project this independently from
@@ -2907,6 +2912,7 @@ pub(crate) mod tests {
             start_to_close_timeout: Some(Duration::seconds(20)),
             heartbeat_timeout: None,
             scheduled_at: now(),
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(now()),
             started_at: None,
             started_event_id: None,

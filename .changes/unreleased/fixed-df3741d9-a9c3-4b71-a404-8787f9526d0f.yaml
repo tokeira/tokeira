@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeWorkflowExecution returns an activity’s priority both on the pending activity and in its options.
+time: 2026-12-21T21:31:20+00:00
+custom:
+    Slice: df3741d9-a9c3-4b71-a404-8787f9526d0f

@@ -957,6 +957,35 @@ pub(crate) fn atomic_cases(repo: &dyn RunRepository, runtime: &tokio::runtime::R
         .unwrap();
 }
 
+pub(crate) async fn retry_expiration_round_trip(repo: &dyn RunRepository) -> WorkflowState {
+    let run = RunKey::new();
+    let mut initial = fresh_transition(run);
+    for (id, event, expiration) in [
+        (
+            "a",
+            3,
+            Some(OffsetDateTime::UNIX_EPOCH + Duration::seconds(1_700_000_030)),
+        ),
+        ("b", 4, None),
+    ] {
+        let mut activity = pending_activity(id, event);
+        activity.kept_retry_expiration = Some(expiration);
+        initial.next_state.activities.insert(id.into(), activity);
+    }
+    let CommitResult::Applied { new_state } = repo
+        .commit_transition(run, initial, WriteFence::Unfenced)
+        .await
+        .unwrap()
+    else {
+        panic!("activity commit")
+    };
+    assert_eq!(
+        repo.load_run(run).await.unwrap(),
+        LoadedRun::Existing(new_state.clone())
+    );
+    new_state
+}
+
 #[test]
 fn memory_atomic_activity_rows() {
     let runtime = tokio::runtime::Builder::new_current_thread()

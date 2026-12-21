@@ -819,6 +819,8 @@ fn start_dto() -> tokeira_edge::translate::StartWorkflowExecutionRequest {
         on_conflict_options: None,
         priority: None,
         cron_schedule: None,
+        continued_failure: None,
+        last_completion_result: None,
         own_refusal: None,
         run_key: None,
         run_id: None,

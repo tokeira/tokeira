@@ -45,6 +45,28 @@ fn named(domain: &str, key: impl Into<String>) -> ResourceKey {
 }
 #[async_trait]
 impl<S: NamespaceCache + ?Sized> NamespaceCache for HookedControlPlane<S> {
+    async fn cached(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
+        let call = self.boundary.call(
+            "NamespaceCache",
+            "cached",
+            StoreAccess::Read,
+            vec![named("namespace-name", name)],
+        )?;
+        self.boundary
+            .observe(call, self.inner.cached(name), applied)
+            .await
+    }
+    async fn cached_by_id(&self, id: &str) -> Result<Option<ResolvedNamespace>> {
+        let call = self.boundary.call(
+            "NamespaceCache",
+            "cached_by_id",
+            StoreAccess::Read,
+            vec![named("namespace-id", id)],
+        )?;
+        self.boundary
+            .observe(call, self.inner.cached_by_id(id), applied)
+            .await
+    }
     async fn load(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
         let call = self.boundary.call(
             "NamespaceCache",

@@ -285,6 +285,15 @@ async fn reset_of_successor_keeps_history_after_deletion_and_refreshes_live_dead
     );
     assert_eq!(history(&stack, "w0").await, stamp(60, 1_000_000));
     assert_original_start(&stack, 10).await;
+    assert_eq!(
+        describe(&stack, "w0")
+            .await
+            .unwrap()
+            .workflow_extended_info
+            .unwrap()
+            .last_reset_time,
+        stamp(20, 600_000)
+    );
     for seconds in [22, 24] {
         let previous = run_id(&describe(&stack, "w0").await.unwrap());
         let pending = stack.workflow.poll_workflow_task_queue(worker_poll(
@@ -319,6 +328,15 @@ async fn reset_of_successor_keeps_history_after_deletion_and_refreshes_live_dead
         .await;
         assert_ne!(run_id(&describe(&stack, "w0").await.unwrap()), previous);
         assert_eq!(deadlines(&stack, "w0").await.0, stamp(80, 600_000));
+        assert_eq!(
+            describe(&stack, "w0")
+                .await
+                .unwrap()
+                .workflow_extended_info
+                .unwrap()
+                .last_reset_time,
+            None
+        );
         assert_eq!(
             history(&stack, "w0").await,
             stamp(80, 600_000),

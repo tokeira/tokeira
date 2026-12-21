@@ -2004,7 +2004,7 @@ where
         // still the failed event's RetryState (workflow_task_completed_handler.go:
         // 779-809 @ v1.31.0), not proof that the chain ends.
         let retry = if matches!(close, WorkflowCommand::FailWorkflow { .. }) {
-            self.retry_continuation_for_completion(&state, req)
+            self.retry_continuation_for_completion(&state, req, started.recorded_expiration)
         } else {
             None
         };
@@ -2078,6 +2078,7 @@ where
         &self,
         state: &WorkflowState,
         req: &WorkflowTaskCompletedRequest,
+        recorded_expiration: Option<time::OffsetDateTime>,
     ) -> Option<RetryContinuation> {
         let failure = req.commands.iter().find_map(|command| match command {
             WorkflowCommand::FailWorkflow { failure } => Some(failure.clone()),
@@ -2096,22 +2097,19 @@ where
                 retry_state: RetryState::MaximumAttemptsReached,
             });
         }
-        // The expiration is anchored on the first run's start, so it spans the
-        // whole chain. Equality permits retry (service/history/workflow/retry.go:109
-        // @ v1.31.0); checked addition keeps an overflowing next start after even
-        // the latest representable expiration instead of saturating into equality.
+        // Equality permits retry. Checked addition keeps overflow beyond
+        // even the last representable deadline (service/history/workflow/
+        // mutable_state_impl.go:1773-1782 and service/history/workflow/retry.go:108-111 @ v1.32.0).
         let backoff = retry_backoff(policy, state.attempt);
-        if let Some(execution_timeout) = state.workflow_execution_timeout {
-            let anchor = state.first_run_started_at.unwrap_or(state.started_at);
-            if req
+        if let Some(deadline) = state.execution_expiration(recorded_expiration)
+            && req
                 .now
                 .checked_add(backoff)
-                .is_none_or(|next| next > deadline_after(anchor, execution_timeout))
-            {
-                return Some(RetryContinuation::Terminal {
-                    retry_state: RetryState::Timeout,
-                });
-            }
+                .is_none_or(|next| next > deadline)
+        {
+            return Some(RetryContinuation::Terminal {
+                retry_state: RetryState::Timeout,
+            });
         }
         Some(RetryContinuation::Retry {
             new_run_id: RunId(self.identities.next_uuid()),

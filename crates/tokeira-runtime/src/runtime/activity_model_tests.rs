@@ -1238,11 +1238,8 @@ async fn model_paused_spent_budget_and_timer_suppression() {
             model::RetryDecision::Paused
         );
         f.fail(false, "retryable").await;
-        f.assert_parked(
-            before.activities[&f.token.activity_id].stamp,
-            worker_failure(),
-        )
-        .await;
+        f.assert_parked(&before.activities[&f.token.activity_id], worker_failure())
+            .await;
         discovery_tests::stop(&f.runtime).await;
     }
 }

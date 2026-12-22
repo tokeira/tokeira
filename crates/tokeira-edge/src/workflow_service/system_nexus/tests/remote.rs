@@ -5,7 +5,7 @@ use super::*;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use std::sync::{
     Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokeira_clock::Clock;
 use tokeira_kernel::{
@@ -21,8 +21,8 @@ use tokeira_runtime::{
 use tokeira_storage::{
     CommitResult, ExecutionHomeFence, InMemoryStore, LeaseRepository, RunRepository, WriteFence,
     test_hooks::{
-        StoreCall, StoreCompletion, StoreDecision, StoreFault, StoreHook, TaskKey, in_task,
-        repository::HookedRepository,
+        ResourceKey, StoreCall, StoreCompletion, StoreDecision, StoreFault, StoreHook, TaskKey,
+        in_task, repository::HookedRepository,
     },
 };
 use tokeira_types::{
@@ -1540,6 +1540,237 @@ async fn system_nexus_verification_read_error_keeps_the_attempt_pending() {
         receiver.shutdown_handle().begin_shutdown();
     });
     in_task(TaskKey::root("verify-system-reply"), scenario).await;
+}
+
+/// What happens to the winner, or to the delivery, between the store's refusal
+/// of a delivery's create and the delivery's first read of the winner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterRefusal {
+    Nothing,
+    WinnerCloses,
+    LeaseLost,
+}
+
+/// Commits another run of the target workflow just before a delivery's create
+/// reaches the store.
+#[derive(Debug)]
+struct LostCreate {
+    store: Arc<InMemoryStore>,
+    key: RunKey,
+    home: ShardId,
+    winner: Mutex<Vec<Transition>>,
+    close: Mutex<Option<Transition>>,
+    then: AfterRefusal,
+    acted: AtomicBool,
+}
+
+impl LostCreate {
+    /// Commits from a task of its own, as another caller would. A close committed
+    /// on top of the delivery's frames overflows an unoptimized test's stack.
+    async fn commit(&self, transition: Transition) {
+        let (store, key) = (self.store.clone(), self.key);
+        let fence = WriteFence::Lease(ExecutionHomeFence {
+            home: self.home,
+            owner: "source".into(),
+            epoch: ShardEpoch(1),
+        });
+        let result =
+            tokio::spawn(async move { store.commit_transition(key, transition, fence).await });
+        assert!(matches!(
+            result.await.unwrap().unwrap(),
+            CommitResult::Applied { .. }
+        ));
+    }
+}
+
+#[async_trait]
+impl StoreHook for LostCreate {
+    async fn before(&self, call: &StoreCall) -> StoreDecision {
+        if call.method == "commit_outbound_transition" && !call.declared_runs.is_empty() {
+            let winner = std::mem::take(&mut *self.winner.lock().unwrap());
+            for transition in winner {
+                self.commit(transition).await;
+            }
+        } else if call.method == "load_run"
+            && call.resources.contains(&ResourceKey::Run(self.key))
+            && !self.acted.swap(true, Ordering::SeqCst)
+        {
+            match self.then {
+                AfterRefusal::Nothing => {}
+                AfterRefusal::WinnerCloses => {
+                    let close = self.close.lock().unwrap().take().unwrap();
+                    self.commit(close).await;
+                }
+                AfterRefusal::LeaseLost => {
+                    self.store
+                        .relinquish_bundle(self.home, "source".into(), ShardEpoch(1))
+                        .await
+                        .unwrap();
+                    self.store
+                        .try_acquire_bundle(self.home, "replacement".into(), "replacement:1".into())
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        StoreDecision::Apply
+    }
+
+    fn after(&self, _: &StoreCall, _: &StoreCompletion) {}
+
+    fn synchronous(&self, _: &StoreCall, _: &StoreCompletion) {}
+}
+
+/// A run of `workflow` that records the operation's request ID: as its start's,
+/// or only as a later signal's.
+fn winning_run(workflow: &str, op: &PendingNexusOperation, signal_only: bool) -> Vec<Transition> {
+    let mut winner = vec![initial(
+        workflow,
+        (!signal_only).then_some(op.operation_id.as_str()),
+    )];
+    if signal_only {
+        let signal = KernelCommand::Signal(tokeira_kernel::SignalRequest {
+            signal_name: "signal".into(),
+            input: Payloads::default(),
+            header: None,
+            links: Vec::new(),
+            request: tokeira_types::RequestContext {
+                request_id: tokeira_types::RequestId(op.operation_id.clone()),
+                ..tokeira_types::RequestContext::unattributed(op.scheduled_at)
+            },
+            now: op.scheduled_at,
+        });
+        let started = LoadedRun::Existing(winner[0].next_state.clone());
+        winner.push(BasicKernel.apply(started, signal).unwrap());
+    }
+    winner
+}
+
+/// Terminates `run`.
+fn closing(run: &Transition) -> Transition {
+    let now = TestClock::new().now();
+    let close = KernelCommand::Terminate(tokeira_kernel::TerminateRequest {
+        first_execution_run_id: None,
+        reason: "closed".into(),
+        details: None,
+        identity: "client".into(),
+        links: Vec::new(),
+        request: tokeira_types::RequestContext::unattributed(now),
+        now,
+    });
+    BasicKernel
+        .apply(LoadedRun::Existing(run.next_state.clone()), close)
+        .unwrap()
+}
+
+/// A delivery whose create loses to a run that records the operation's request
+/// ID is answered from that run under every policy, open or closed, but only
+/// while it still holds its lease. A run that holds the ID as a signal's meets
+/// the policies
+/// (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:291-305`;
+/// `service/history/handler.go:1014-1042 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn system_nexus_lost_create_is_answered_from_the_recorded_run() {
+    for (conflict, signal_only, then) in [Conflict::UseExisting, Conflict::TerminateExisting]
+        .into_iter()
+        .flat_map(|conflict| {
+            [
+                (conflict, false, AfterRefusal::Nothing),
+                (conflict, false, AfterRefusal::WinnerCloses),
+                (conflict, false, AfterRefusal::LeaseLost),
+            ]
+        })
+        .chain([(Conflict::TerminateExisting, true, AfterRefusal::Nothing)])
+    {
+        let label = format!("{conflict:?} signal_only={signal_only} {then:?}");
+        let scenario = Box::pin(async {
+            let mut req = valid();
+            req.workflow_id_conflict_policy = conflict as i32;
+            let (store, caller, source, op) = seed(&req, pending(&req), Case::Deliver, false).await;
+            let winner = winning_run(&req.workflow_id, &op, signal_only);
+            let key = winner[0].next_state.run_key;
+            let run_id = winner[0].next_state.run_id;
+            let home_of_target = home(&req.workflow_id);
+            let hook = Arc::new(LostCreate {
+                store: store.clone(),
+                key,
+                home: home_of_target,
+                close: Mutex::new(winner.last().map(closing)),
+                winner: Mutex::new(winner),
+                then,
+                acted: AtomicBool::default(),
+            });
+            let (service, original, ..) = update_test_service().await.unwrap();
+            original.shutdown_handle().begin_shutdown();
+            let (sender, _handler) = node(
+                Arc::new(HookedRepository::new(store.as_ref().clone(), hook.clone())),
+                store.clone(),
+                service,
+                "source",
+                home(&caller),
+                Case::Deliver,
+            )
+            .await;
+            store
+                .try_acquire_bundle(home_of_target, "source".into(), "source:1".into())
+                .await
+                .unwrap();
+            sender
+                .recover_self_assigned_shard(home_of_target, ShardEpoch(1))
+                .await
+                .unwrap();
+            let mut pass = sender.manual_passes().outbound;
+            pass.run_once().await;
+            pass.join_in_flight().await;
+
+            assert!(hook.winner.lock().unwrap().is_empty(), "{label}");
+            assert!(hook.acted.load(Ordering::SeqCst), "{label}");
+            let LoadedRun::Existing(caller) = store.load_run(source).await.unwrap() else {
+                panic!("missing caller")
+            };
+            let LoadedRun::Existing(winner) = store.load_run(key).await.unwrap() else {
+                panic!("missing winner")
+            };
+            let latest = store
+                .find_latest_run(DEFAULT_NAMESPACE_ID, &WorkflowId(req.workflow_id.clone()))
+                .await
+                .unwrap();
+            let history = store.read_history_to_end(source, 0).await.unwrap();
+            if signal_only {
+                let response = recorded_completion(&history);
+                assert!(response.started, "{label}");
+                assert_ne!(latest, Some(key), "{label}");
+                assert_eq!(
+                    winner.status,
+                    tokeira_types::ExecutionStatus::Terminated,
+                    "{label}"
+                );
+            } else {
+                assert_eq!(latest, Some(key), "{label}");
+                assert_eq!(winner.signal_count, 1, "{label}");
+                assert_eq!(
+                    winner.status.is_open(),
+                    then != AfterRefusal::WinnerCloses,
+                    "{label}"
+                );
+                if then == AfterRefusal::LeaseLost {
+                    assert!(
+                        caller
+                            .pending_nexus_operations
+                            .contains_key(&op.operation_id),
+                        "{label}"
+                    );
+                } else {
+                    assert!(caller.pending_nexus_operations.is_empty(), "{label}");
+                    let response = recorded_completion(&history);
+                    assert!(!response.started, "{label}");
+                    assert_eq!(response.run_id, run_id.0.to_string(), "{label}");
+                }
+            }
+            sender.shutdown_handle().begin_shutdown();
+        });
+        in_task(TaskKey::root("lost-system-create"), scenario).await;
+    }
 }
 
 #[derive(Debug)]

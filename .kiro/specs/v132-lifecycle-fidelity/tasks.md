@@ -713,6 +713,15 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - DONE. Describe checks cover start and cancellation states and reasons
       and preserve the scheduled callback response.
     - _Requirements: 30.7_
+- [x] 25. Answer a lost signal-with-start from the winning run.
+  - [x] 25.1 Answer a signal-with-start whose create loses from the winning run.
+    - DONE. Property 26 covers three conflict policies, two reuse policies and
+      a winner that holds the ID in one of five ways or not at all, open or
+      closed and chained or not. The store's refusal carries no request IDs, as the
+      DSQL store's never does. Further checks cover a lost replacement and a
+      delivery to the system endpoint whose winner closes or whose lease is
+      lost.
+    - _Requirements: 21.3, 21.4_
 
 ## Task Dependency Graph
 
@@ -741,7 +750,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "12.1": ["11.10"], "12.2": ["11.10"], "12.3": ["11.8"],
   "12.4": [], "12.5": [], "12.6": ["11.8"], "12.7": ["12.1", "12.2"],
   "12.8": ["12.4"], "12.9": ["12.7"], "12.10": ["12.7"], "12.11": ["12.9"],
-  "13.1": [], "13.2": ["13.1"], "13.3": ["13.2"]
+  "13.1": [], "13.2": ["13.1"], "13.3": ["13.2"],
+  "25.1": ["1.30"]
 }
 ```
 

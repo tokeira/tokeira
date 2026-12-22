@@ -490,6 +490,18 @@ be describable when backlinks are enabled, so that `1.32.0` link semantics hold.
    `chasm/lib/workflow/workflow.go:290-303`;
    `service/history/api/describeworkflow/api.go:295-307 @ v1.32.0`).
 
+Signal request ids share the run's one `request_id_infos` map with the ids of starts
+and updates, and start deduplication passes over them (Requirement 21.1). `1.32.0`
+keeps two maps, which describe merges
+(`service/history/api/describeworkflow/api.go:173-182, 295-310 @ v1.32.0`). Describe
+answers the same from either, since the merge also reports the signal for an id that
+both maps hold. One case differs. When a signal repeats the id of an attached start or
+an update, the one map keeps only the signal's entry, so a later start with that id
+meets the policies, where `1.32.0` answers it from the run. Only a conformance build
+can turn the Backlinks_Override on, and it is off by default
+(`common/dynamicconfig/constants.go:3224-3231 @ v1.32.0`), so no production run stores
+a signal's entry.
+
 ### Requirement 6: Nil memo and search-attribute omission
 
 **User Story:** As an SDK user, I want a memo or search-attribute map whose values are
@@ -1217,15 +1229,32 @@ reused id never starts a second run.
    id `s1`, a retried start with `s1` answers `started = false` with the request-id
    link. A signal's entry stands aside: the run's start event then answers for the id
    that started it.
-3. Signal-with-start SHALL signal a running workflow and otherwise start a run,
-   without looking its request id up among a run's request ids, and SHALL answer
-   `started = true` only for the run it created
+3. Signal-with-start SHALL signal a running workflow and otherwise start a run. While
+   it chooses between them it SHALL NOT look its request id up among a run's request
+   ids, and it SHALL answer `started = true` only for the run it created
    (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:42-66,
    287-290 @ v1.32.0`). A signal whose request id the run already holds SHALL NOT be
    delivered again (`signal_with_start_workflow.go:333-339`;
    `service/history/api/create_workflow_util.go:76-77 @ v1.32.0`). For example, a
    retry of a signal-with-start whose first attempt started a run that is still
    running answers `started = false`, and the run's history holds one signal.
+4. WHEN a signal-with-start starts a run and another run of the workflow is created
+   first, THE call SHALL be answered from that other run IF the run records the call's
+   request id as criterion 1 says: `started = false`, with that run's id and first
+   execution run id, no signal delivered and no run started, under every conflict and
+   reuse policy and whether the other run is still open or has closed
+   (`signal_with_start_workflow.go:291-305 @ v1.32.0`). For example, two copies of one
+   signal-with-start with conflict policy `TERMINATE_EXISTING` arrive together and both
+   find no run: one starts a run, and the other answers `started = false` with that run
+   instead of terminating it. IF the other run does not record the id, or records it
+   only as a signal's, THEN the policies SHALL apply to that run, as `1.32.0`'s retry
+   of the whole call applies them (`service/history/handler.go:1014-1042 @ v1.32.0`).
+   A call that replaces a running workflow and finds it changed SHALL apply the
+   policies again, whatever the new current run records: `1.32.0` replaces a run by
+   updating it and compares request ids only when a create fails
+   (`signal_with_start_workflow.go:117-151, 175-205 @ v1.32.0`). THE same SHALL hold
+   for the signal-with-start that a Nexus operation on the system endpoint makes, but
+   only while the node that handles the delivery still owns the target workflow.
 
 ### Requirement 22: Reserved per-namespace task queues on the activity surfaces
 

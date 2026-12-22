@@ -251,6 +251,9 @@ struct OutboundMetadataRequest {
 struct SystemObservation {
     record: RequestRecord,
     proposed: RunKey,
+    /// This call's create lost to the recorded run, which then answers the call
+    /// even once it has closed.
+    lost_create: bool,
     submission: OutboundSubmission,
     reply: oneshot::Sender<Result<Option<RunId>>>,
 }
@@ -538,11 +541,13 @@ impl LaneHandle {
 
     /// Queue verification behind earlier commands on this run. The lane
     /// reads the image after dequeue so its own writes cannot consume the
-    /// observation's OCC budget. A closed target needs policy resolution.
+    /// observation's OCC budget. A closed target needs policy resolution,
+    /// unless `lost_create` says that this call's create lost to it.
     pub(crate) async fn observe_system_request(
         &self,
         record: RequestRecord,
         proposed: RunKey,
+        lost_create: bool,
         submission: OutboundSubmission,
     ) -> Result<Option<RunId>> {
         let (reply, received) = oneshot::channel();
@@ -550,6 +555,7 @@ impl LaneHandle {
             .enqueue(LaneItem::SystemObservation(Box::new(SystemObservation {
                 record,
                 proposed,
+                lost_create,
                 submission,
                 reply,
             })));
@@ -1456,6 +1462,7 @@ pub(crate) async fn verify_system_target<R: RunRepository + 'static>(
     owner: &Arc<RwLock<ShardOwner>>,
     record: &RequestRecord,
     proposed: RunKey,
+    lost_create: bool,
     submission: &OutboundSubmission,
     max_occ_retries: u32,
 ) -> Result<Option<RunId>> {
@@ -1478,7 +1485,11 @@ pub(crate) async fn verify_system_target<R: RunRepository + 'static>(
         // Only a retransmission can observe its own successful start after
         // close. A new invocation must apply reuse policy, even when this
         // attempt recorded the signal (service/history/api/workflow_id_dedup.go:48-76 @ v1.32.0).
+        // That holds for a run found closed at the start of the call. A create
+        // that lost to this run is answered from it whatever its status
+        // (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:291-305 @ v1.32.0).
         if !target.status.is_open()
+            && !lost_create
             && !(record.run_key == proposed
                 && crate::outbound::delivery::committed_by_attempt(record, submission.authority))
         {
@@ -1672,6 +1683,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                     shard_owner,
                     &request.record,
                     request.proposed,
+                    request.lost_create,
                     &request.submission,
                     config.max_occ_retries,
                 )

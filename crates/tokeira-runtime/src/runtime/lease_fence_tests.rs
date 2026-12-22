@@ -507,11 +507,53 @@ mod system_nexus {
         let (closed, observed, ()) = tokio::join!(
             biased;
             lane.submit(key, close),
-            lane.observe_system_request(record, RunKey::new(), submission),
+            lane.observe_system_request(record, RunKey::new(), false, submission),
             async { assert_eq!(lane.queued_depth(), 2); }
         );
         assert!(matches!(closed.unwrap(), CommitResult::Applied { .. }));
         assert_eq!(observed.unwrap(), None);
+        runtime.shutdown_handle().begin_shutdown();
+    }
+
+    /// A closed run answers only the call whose create lost to it
+    /// (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:291-305
+    /// @ v1.32.0), and still only while the delivery holds its lease.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_winner_answers_a_lost_create_under_the_lease() {
+        let (store, runtime, epoch, record, submission) = signaled_target().await;
+        let lane = runtime.pick_lane(record.run_key);
+        let close = Command::Terminate(tokeira_kernel::TerminateRequest {
+            first_execution_run_id: None,
+            reason: "closed".into(),
+            details: None,
+            identity: "client".into(),
+            links: Vec::new(),
+            request: request_context("close"),
+            now: OffsetDateTime::now_utc(),
+        });
+        assert!(matches!(
+            lane.submit(record.run_key, close).await.unwrap(),
+            CommitResult::Applied { .. }
+        ));
+        for (lost_create, expected) in [(false, None), (true, Some(record.run_id))] {
+            assert_eq!(
+                lane.observe_system_request(
+                    record.clone(),
+                    RunKey::new(),
+                    lost_create,
+                    submission.clone(),
+                )
+                .await
+                .unwrap(),
+                expected
+            );
+        }
+        take_over_behind_its_back(&store, epoch).await;
+        let error = lane
+            .observe_system_request(record, RunKey::new(), true, submission)
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::NotShardOwner>());
         runtime.shutdown_handle().begin_shutdown();
     }
 
@@ -533,6 +575,7 @@ mod system_nexus {
                 &runtime.shard_owner,
                 &record,
                 RunKey::new(),
+                false,
                 &submission,
                 runtime.pick_lane(key).max_occ_retries,
             ),
@@ -543,7 +586,7 @@ mod system_nexus {
         assert_eq!(
             runtime
                 .pick_lane(key)
-                .observe_system_request(record.clone(), RunKey::new(), submission.clone())
+                .observe_system_request(record.clone(), RunKey::new(), false, submission.clone())
                 .await
                 .unwrap(),
             first
@@ -551,7 +594,7 @@ mod system_nexus {
         take_over_behind_its_back(&store, epoch).await;
         let error = runtime
             .pick_lane(key)
-            .observe_system_request(record.clone(), RunKey::new(), submission)
+            .observe_system_request(record.clone(), RunKey::new(), false, submission)
             .await
             .unwrap_err();
         assert!(error.is::<crate::NotShardOwner>());

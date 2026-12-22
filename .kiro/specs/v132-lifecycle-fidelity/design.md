@@ -595,6 +595,17 @@ the run, as the request-id link in place of the start event's (Req 21.2).
 (`startworkflow/api.go:119-160, 182-221, 254-271, 338-359`,
 `multioperation/api.go:235-283, 354-367 @ v1.32.0`).
 
+A signal-with-start consults the map in one place only: when the store refuses its
+create because another run is current. `answer_from_create_winner`
+(`crates/tokeira-runtime/src/runtime/lifecycle.rs`) then loads that run and answers
+from it when `recorded_request` finds the id (Req 21.4). It reads the run, not the
+refusal, whose `request_ids` the DSQL store always leaves empty. A delivery to the
+system endpoint must also prove that its node still owns the target workflow. Its
+answer therefore goes back through `observe_system_request`
+(`crates/tokeira-runtime/src/lane.rs`), whose `lost_create` flag lets a run that has
+closed since answer. A refused replacement of a running workflow never consults the
+map.
+
 **A4. Links (Req 4, 5).** `grpc/translate.rs` gains two constructors mirroring
 `link_util.go`: `started_event_ref_link(ns, wf, run)` and
 `request_id_ref_link(ns, wf, run, request_id, event_type)`. Update response: by
@@ -1155,7 +1166,7 @@ starts at the original failure, so its twentieth cause can still keep text
 | `HistoryEventKind` (kernel) | `+ WorkflowExecutionUpdateAcceptedV2`, `+ WorkflowExecutionUpdateAdmittedV2`, `+ WorkflowExecutionUpdateCompletedV3`, appended; the earlier update variants are read and not written | `historybuilder/event_factory.go:432-474` |
 | `UpdateProtocolBody` (kernel command) | `Accepted` carries `accepted_request: Option<AdmittedUpdateRequest>`; `Completed` `+ identity` | `update.v1.Acceptance.accepted_request`, `update.v1.Response.meta` |
 | `MultiOperationError` (runtime) | `+ StartDeduped` | `StartOutcome` `StartDeduped` (`startworkflow/api.go:887-900`) |
-| Request-id info (runtime) | signal entries `{event_type: SIGNALED, event_id: Option, buffered: bool}` behind the override | `WorkflowExtendedInfo.request_id_infos` |
+| Request-id info (runtime) | signal entries `{event_type: SIGNALED, event_id: Option, buffered: bool}` behind the override, in the one map that holds start and update ids; start deduplication passes over them, where `1.32.0` keeps two maps that describe merges | `WorkflowExtendedInfo.request_id_infos`; `describeworkflow/api.go:173-182, 295-310` |
 | `BufferedAction` (runtime) | `+ manual: bool`; `handle_due_action` takes an `ActionOrigin` | `workflow.go:727, 750-753, 1376-1414` |
 | Schedule record (runtime) | resolved `catchup_window`; `state_size_bytes` derived at describe | `spec_processor.go:242-249`, `scheduler.go:745` |
 | Pause gate (edge consult site) | production `false`; conformance override `frontend.WorkflowPauseEnabled` | `constants.go:3634-3638` |
@@ -1443,9 +1454,14 @@ start request id, a start whose id has an entry other than a signal's is answere
 otherwise, including for the id that started the run once an update has replaced
 its entry; an id whose only entry is a signal's, or none, is a retry of the start
 when it is the id that started the run, and is otherwise left to the policies.
-Signal-with-start recognises only the run it is itself creating.
+*For any* conflict and reuse policy, a signal-with-start whose create loses to
+another run is answered `started = false` from that run, which it leaves unchanged,
+exactly when the run records the call's id other than as a signal's, whether the run
+is open or closed. For example, a run started by the same request id answers the call
+even after it completes under `REJECT_DUPLICATE`. In every other case
+signal-with-start recognises only the run it is itself creating.
 
-**Validates: Requirements 21.1, 21.2**
+**Validates: Requirements 21.1, 21.2, 21.3, 21.4**
 
 ### Property 27: Worker reply admission order
 

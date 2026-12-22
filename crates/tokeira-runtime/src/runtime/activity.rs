@@ -619,6 +619,12 @@ where
     /// the same "about to start" point as v1.31.0. The offer remains only a
     /// delivery premise; the subsequent start call still revalidates durable
     /// run state and commits atomically.
+    ///
+    /// Each call asks discovery to look at once, and withdraws the request when it
+    /// returns. A caller that polls again after a refused start must keep one
+    /// request for the whole poll, as [`Self::poll_activity_task_until_woken`]
+    /// does. Otherwise discovery offers the refused activity again with no time in
+    /// between.
     pub async fn poll_activity_task_offer(
         &self,
         queue: QueueKey,

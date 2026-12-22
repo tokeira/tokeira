@@ -626,7 +626,7 @@ the run sequence, and preserves logical-deletion/staged-publication semantics.
 | Publisher `EnqueueActivityTask` and delayed publication tasks | Install authoritative-time tracking; bounded local admission or `OfferActivityTask` push to a remote queue home, never a correctness dependency. Remove correctness dependence on spawned sleeps. |
 | Retry timer publication and `reconcile_due_activity_dispatches_once` | Owner eligibility/rule tracking, which pushes each attempt when due, plus queue-home discovery; remove the per-home dispatch range scan. |
 | `backlog.rs` grace scanner and drain worker | Stop and remove runtime delivery use for both task kinds. |
-| `reroute_waiting_activities` and edge `reroute_waiting_tasks` | Wake/coalesce demand for the family; keep any needed volatile rerouting, never drain durable copies. |
+| `reroute_waiting_activities` and edge `reroute_waiting_tasks` | Wake/coalesce demand for the family only when the listing changes the queue's routing; keep any needed volatile rerouting, never drain durable copies. |
 | `republish_activity_queue` | Bounded discovery wake/slice through the same range state; no repeated unpaginated head refill. |
 | Old queue/per-home activity listing methods | Retain only explicitly needed inspection/test adapters; remove runtime delivery callers. Adapt reads to checked row semantics and new indexes. |
 | Broker stats / worker-compute inspection | Preserve their existing bounded-observation meaning; do not equate an in-memory offer count to total durable backlog. |

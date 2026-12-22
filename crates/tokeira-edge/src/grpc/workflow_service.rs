@@ -11,6 +11,7 @@ use tokeira_kernel::deadline_after;
 use std::{collections::BTreeMap, sync::Arc};
 
 use prost::Message as _;
+use tokeira_proto::public::temporal::api::update::v1 as update;
 use tonic::{Request, Response, Status, codec::CompressionEncoding};
 use tracing::debug;
 
@@ -36,7 +37,7 @@ use tokeira_chasm_activity::ActivityStatus;
 use tokeira_proto::public::temporal::api::{activity::v1 as activity_v1, worker::v1 as worker_v1};
 
 use crate::{
-    Action, EdgeContext, RouteTarget,
+    Action, EdgeContext, EdgeError, EdgeResult, RouteTarget,
     chasm_activity::{defaulted_retry_policy, retry_policy_fields},
     grpc::{
         errors::{
@@ -51,7 +52,7 @@ use crate::{
     },
     text_admission::check_text,
     translate::{batch, nexus, schedule, worker_heartbeat},
-    workflow_service::{ActivityReplyToken, WorkerReply, WorkflowService},
+    workflow_service::{ActivityReplyToken, WorkerReply, WorkflowService, proto_conversion_error},
 };
 
 const DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED: &str =
@@ -321,7 +322,7 @@ impl WorkflowServiceGrpc {
         validate_sa_run_id(run_id)
     }
 
-    /// Missing IDs and an overlong identity precede any storage lookup.
+    /// Missing IDs and an overlong identity precede activity lookup after namespace admission.
     /// The response identity belongs to the event, so only its length matters
     /// (service/frontend/workflow_handler.go:1712-1731 @ v1.32.0).
     fn validate_activity_by_id(
@@ -329,22 +330,22 @@ impl WorkflowServiceGrpc {
         activity_id: &str,
         identity: Option<&str>,
         workflow_id: &str,
-    ) -> Result<(), Status> {
+    ) -> EdgeResult<()> {
         if activity_id.is_empty() {
-            return Err(Status::invalid_argument(
-                "ActivityId is not set on request.",
+            return Err(EdgeError::BadRequest(
+                "ActivityId is not set on request.".into(),
             ));
         }
         if let Some(identity) = identity {
-            translate::validate_identity_length(identity).map_err(proto_conversion_status)?;
+            translate::validate_identity_length(identity).map_err(proto_conversion_error)?;
         }
         if workflow_id.is_empty() && !self.standalone_activities_enabled() {
-            return Err(Status::invalid_argument(
-                "WorkflowId is not set on request.",
+            return Err(EdgeError::BadRequest(
+                "WorkflowId is not set on request.".into(),
             ));
         }
-        check_text("WorkflowId", workflow_id).map_err(Status::invalid_argument)?;
-        check_text("ActivityId", activity_id).map_err(Status::invalid_argument)?;
+        check_text("WorkflowId", workflow_id).map_err(EdgeError::BadRequest)?;
+        check_text("ActivityId", activity_id).map_err(EdgeError::BadRequest)?;
         Ok(())
     }
 
@@ -366,11 +367,6 @@ impl WorkflowServiceGrpc {
     /// handler (`service/frontend/fx.go:294-305`,
     /// `common/authorization/interceptor.go:160-184`,
     /// `common/rpc/interceptor/namespace_validator.go:202-217 @ v1.32.0`).
-    ///
-    /// No namespace can be registered without a name, so `begin` reports an
-    /// empty name as unknown. After authorization it must instead yield
-    /// `Namespace not set on request.` for these methods
-    /// (`common/rpc/interceptor/namespace_validator.go:35,315-320 @ v1.32.0`).
     async fn admit_namespace_request(
         &self,
         headers: &http::HeaderMap,
@@ -381,12 +377,44 @@ impl WorkflowServiceGrpc {
         self.inner
             .admit_request(headers, Some(namespace), action, is_long_poll)
             .await
-            .map_err(|error| match error {
-                crate::errors::EdgeError::NamespaceNotFound(name) if name.is_empty() => {
-                    Status::invalid_argument("Namespace not set on request.")
-                }
-                other => Status::from(other),
-            })
+            .map_err(Status::from)
+    }
+
+    /// Return the translated request, or its fault once the caller is admitted.
+    /// The success path belongs to the edge method. Repeating admission there
+    /// would verify credentials twice. A fault needs neither routing nor a poll permit.
+    async fn translated<T>(
+        &self,
+        headers: &http::HeaderMap,
+        namespace: &str,
+        action: Action,
+        result: Result<T, Status>,
+    ) -> Result<T, Status> {
+        let Err(fault) = result else { return result };
+        if action.worker_operation().is_some() {
+            self.inner
+                .admit_worker_request(headers, Some(namespace), action, false)
+                .await?;
+        } else {
+            self.inner
+                .admit_request(headers, Some(namespace), action, false)
+                .await?;
+        }
+        Err(fault)
+    }
+
+    // Even an unconditional handler refusal follows namespace admission
+    // (service/frontend/fx.go:294-305 and service/frontend/workflow_handler.go:3982-4009,7542-7544 @ v1.32.0).
+    async fn refuse_after_admission<T>(
+        &self,
+        headers: &http::HeaderMap,
+        namespace: &str,
+        action: Action,
+        refusal: Status,
+    ) -> Result<Response<T>, Status> {
+        self.admit_namespace_call(headers, namespace, action)
+            .await?;
+        Err(refusal)
     }
 
     // The disabled gate runs inside each handler, after authorization and
@@ -407,12 +435,6 @@ impl WorkflowServiceGrpc {
     }
 
     async fn resolve_namespace_id(&self, namespace: &str) -> Result<NamespaceId, Status> {
-        // An empty namespace is rejected InvalidArgument "Namespace is empty." before
-        // any lookup, matching v1.31.0's namespace registry
-        // (`common/namespace/nsregistry/registry.go:313 @ v1.31.0`;
-        // `standalone_activity_test.go:3964`). Without this the empty name falls
-        // through to a NotFound, the wrong status class.
-        validate_namespace_present(namespace)?;
         self.inner
             .resolve_namespace_id(namespace)
             .await
@@ -479,25 +501,17 @@ impl WorkflowServiceGrpc {
         Ok(())
     }
 
-    /// RespondActivityTaskFailedById's routing, as [`Self::fail_activity_task`]:
-    /// an empty workflow id names a standalone activity.
+    /// An oversized reply becomes a failure under the original admission.
+    /// Reauthorizing the converted request would ask about the wrong API.
     async fn fail_activity_task_by_id(
         &self,
-        headers: &http::HeaderMap,
+        context: EdgeContext,
         req: workflowservice::RespondActivityTaskFailedByIdRequest,
-    ) -> Result<(), Status> {
+    ) -> EdgeResult<()> {
         if let Some(bridge) = &self.chasm_activity
             && req.workflow_id.is_empty()
         {
-            self.inner
-                .admit_request(
-                    headers,
-                    Some(&req.namespace),
-                    Action::RespondActivityTaskFailedById,
-                    false,
-                )
-                .await?;
-            let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+            let namespace_id = context.namespace_id()?;
             let failure = req
                 .failure
                 .as_ref()
@@ -525,10 +539,10 @@ impl WorkflowServiceGrpc {
             return Ok(());
         }
         let edge_req = translate::respond_activity_failed_by_id_to_edge(req)
-            .map_err(proto_conversion_status)?;
+            .map_err(proto_conversion_error)?;
         let _edge_resp = self
             .inner
-            .respond_activity_task_failed_by_id(headers, edge_req)
+            .respond_activity_task_failed_by_id_admitted(context, edge_req)
             .await?;
         Ok(())
     }
@@ -596,13 +610,6 @@ pub(super) fn batch_translate_error_status(error: batch::BatchTranslateError) ->
 
 fn nexus_translate_error_status(error: nexus::NexusTranslateError) -> Status {
     Status::invalid_argument(error.to_string())
-}
-
-fn validate_namespace_present(namespace: &str) -> Result<(), Status> {
-    if namespace.is_empty() {
-        return Err(Status::invalid_argument("Namespace is empty."));
-    }
-    Ok(())
 }
 
 fn namespace_resolution_status(error: crate::errors::EdgeError) -> Status {
@@ -1064,10 +1071,9 @@ fn validate_sa_ids(
     Ok(())
 }
 
-/// Validate DescribeActivityExecution after the standalone-activity enable gate and
-/// before namespace admission. Temporal validates activity/run fields first, then
-/// resolves the namespace (`chasm/lib/activity/frontend.go:107-128` and
-/// `chasm/lib/activity/validator.go:273-297 @ v1.31.0`).
+/// The activity handler checks identifiers only after namespace admission
+/// and the feature gate (service/frontend/fx.go:294-305 and
+/// chasm/lib/activity/frontend.go:122-138 @ v1.32.0).
 fn validate_describe_activity_execution_admission(
     request: &workflowservice::DescribeActivityExecutionRequest,
     max_id_length: usize,
@@ -1079,19 +1085,18 @@ fn validate_describe_activity_execution_admission(
             "run id is required when long poll token is provided",
         ));
     }
-    validate_namespace_present(&request.namespace)
+    Ok(())
 }
 
-/// Validate PollActivityExecution in the v1.31.0 frontend order: request identifiers
-/// before namespace resolution (`chasm/lib/activity/frontend.go:137-156` and
-/// `chasm/lib/activity/validator.go:299-317 @ v1.31.0`).
+/// Polling uses the same admission order as description
+/// (chasm/lib/activity/frontend.go:151-166 @ v1.32.0).
 fn validate_poll_activity_execution_admission(
     request: &workflowservice::PollActivityExecutionRequest,
     max_id_length: usize,
 ) -> Result<(), Status> {
     validate_sa_activity_id(&request.activity_id, max_id_length)?;
     validate_sa_run_id(&request.run_id)?;
-    validate_namespace_present(&request.namespace)
+    Ok(())
 }
 
 /// Parse the caller's `grpc-timeout` header into a wait budget, if present. gRPC wire
@@ -1282,11 +1287,18 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::StartWorkflowExecutionRequest>,
     ) -> Result<Response<workflowservice::StartWorkflowExecutionResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::start_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::StartWorkflowExecution,
+                translate::start_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         debug!(workflow_id = %edge_req.workflow_id, workflow_type = %edge_req.workflow_type, "start_workflow_execution");
         // Retained for the response self-link (the request is consumed by the call below).
-        let namespace = edge_req.namespace.clone();
         let workflow_id = edge_req.workflow_id.clone();
         let edge_resp = self
             .inner
@@ -1305,9 +1317,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::SignalWorkflowExecutionRequest>,
     ) -> Result<Response<workflowservice::SignalWorkflowExecutionResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::signal_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
-        let namespace = edge_req.namespace.clone();
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::SignalWorkflowExecution,
+                translate::signal_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         let workflow_id = edge_req.workflow_id.clone();
         let edge_resp = self
             .inner
@@ -1336,7 +1355,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                     == tokeira_proto::enums::WorkerVersioningMode::Versioned as i32
             }),
         );
-        let mut edge_req = translate::poll_request_to_edge(req).map_err(proto_conversion_status)?;
+        let namespace = req.namespace.clone();
+        let mut edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::PollWorkflowTaskQueue,
+                translate::poll_request_to_edge(req).map_err(proto_conversion_status),
+            )
+            .await?;
         edge_req.caller_deadline = caller_deadline;
         debug!(task_queue = %edge_req.task_queue, "poll_workflow_task_queue");
         let edge_resp = tokeira_runtime::scope_worker_stamp(
@@ -1445,8 +1472,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::DescribeWorkflowExecutionRequest>,
     ) -> Result<Response<workflowservice::DescribeWorkflowExecutionResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::describe_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::DescribeWorkflowExecution,
+                translate::describe_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         debug!(workflow_id = %edge_req.workflow_id, "describe_workflow_execution");
         let edge_resp = self
             .inner
@@ -1494,7 +1529,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .map_err(proto_conversion_status)?;
         let edge_resp = self
             .inner
-            .list_workflow_executions(&headers, edge_req)
+            .list_workflow_executions(&headers, Action::ListWorkflowExecutions, edge_req)
             .await?;
         Ok(Response::new(translate::list_response_to_proto(edge_resp)))
     }
@@ -1523,8 +1558,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         // Retain the complete poll target before the standalone-activity fast
         // path. The edge then authenticates and authorizes the final target
         // before either CHASM or workflow-backed delivery can claim work.
-        let mut edge_req = translate::poll_activity_request_to_edge(req.clone())
-            .map_err(proto_conversion_status)?;
+        let mut edge_req = self
+            .translated(
+                &headers,
+                &req.namespace,
+                Action::PollActivityTaskQueue,
+                translate::poll_activity_request_to_edge(req.clone())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         edge_req.caller_deadline = caller_deadline;
         // The permit holds the poll's place under the emergency poll cap until this
         // handler returns, across the standalone pickup and the workflow-activity wait.
@@ -1822,8 +1864,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::TerminateWorkflowExecutionRequest>,
     ) -> Result<Response<workflowservice::TerminateWorkflowExecutionResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::terminate_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::TerminateWorkflowExecution,
+                translate::terminate_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         let _edge_resp = self
             .inner
             .terminate_workflow_execution(&headers, edge_req)
@@ -1836,8 +1886,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::RequestCancelWorkflowExecutionRequest>,
     ) -> Result<Response<workflowservice::RequestCancelWorkflowExecutionResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::cancel_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::RequestCancelWorkflowExecution,
+                translate::cancel_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         let _edge_resp = self
             .inner
             .request_cancel_workflow_execution(&headers, edge_req)
@@ -1855,8 +1913,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         // (v1.31.0 threads ctx straight through, queryworkflow/api.go). The
         // translate-layer default applies only when no deadline was sent.
         let caller_timeout = parse_grpc_timeout(request.metadata());
-        let mut edge_req = translate::query_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let mut edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::QueryWorkflow,
+                translate::query_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         if let Some(timeout) = caller_timeout {
             edge_req.timeout = timeout;
         }
@@ -1869,14 +1935,21 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::UpdateWorkflowExecutionRequest>,
     ) -> Result<Response<workflowservice::UpdateWorkflowExecutionResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::update_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::UpdateWorkflowExecution,
+                translate::update_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         debug!(
             update_id = %edge_req.update_id,
             update_name = %edge_req.update_name,
             "update_workflow_execution"
         );
-        let namespace = edge_req.namespace.clone();
         let request_id = edge_req.request_id.clone();
         let edge_resp = self
             .inner
@@ -1900,8 +1973,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::GetWorkflowExecutionHistoryResponse>, Status> {
         let caller_deadline = parse_grpc_deadline(request.metadata());
         let headers = metadata_to_header_map(request.metadata());
-        let mut edge_req = translate::get_history_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let mut edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::GetWorkflowExecutionHistory,
+                translate::get_history_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         edge_req.caller_deadline = caller_deadline;
         let filter_type = edge_req.history_event_filter_type;
         debug!(
@@ -1952,16 +2033,14 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::DescribeNamespaceResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let edge_resp = if !req.namespace.is_empty() {
+        let edge_resp = if !req.namespace.is_empty() || req.id.is_empty() {
             self.inner
                 .describe_namespace(&headers, &req.namespace)
                 .await?
-        } else if !req.id.is_empty() {
+        } else {
             self.inner
                 .describe_namespace_by_id(&headers, &req.id)
                 .await?
-        } else {
-            return Err(Status::invalid_argument("namespace or id is required"));
         };
         Ok(Response::new(translate::namespace_to_proto(
             edge_resp,
@@ -1984,8 +2063,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::UpdateNamespaceRequest>,
     ) -> Result<Response<workflowservice::UpdateNamespaceResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::update_namespace_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::UpdateNamespace,
+                translate::update_namespace_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         let edge_resp = self.inner.update_namespace(&headers, edge_req).await?;
         Ok(Response::new(
             translate::update_namespace_response_to_proto(
@@ -2096,8 +2183,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::GetWorkflowExecutionHistoryReverseRequest>,
     ) -> Result<Response<workflowservice::GetWorkflowExecutionHistoryReverseResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::get_history_reverse_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::GetWorkflowExecutionHistoryReverse,
+                translate::get_history_reverse_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         let edge_resp = self
             .inner
             .get_workflow_execution_history_reverse(&headers, edge_req)
@@ -2167,179 +2262,201 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::RecordActivityTaskHeartbeatByIdRequest>,
     ) -> Result<Response<workflowservice::RecordActivityTaskHeartbeatByIdResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let req = request.into_inner();
-        // The heartbeat has no identity check
-        // (service/frontend/workflow_handler.go:1472-1484 @ v1.31.0).
-        self.validate_activity_by_id(&req.activity_id, None, &req.workflow_id)?;
-        // `payload-admission-limits` criterion 2.7.
-        if payload_limits::blob_exceeds_limit(
-            payload_limits::encoded_size(req.details.as_ref()),
-            "RecordActivityTaskHeartbeatById",
-        ) {
-            self.fail_activity_task_by_id(
+        let namespace = request.get_ref().namespace.clone();
+        self.inner
+            .observe_namespace_call(
                 &headers,
-                workflowservice::RespondActivityTaskFailedByIdRequest {
-                    namespace: req.namespace,
-                    workflow_id: req.workflow_id,
-                    run_id: req.run_id,
-                    activity_id: req.activity_id,
-                    failure: Some(payload_limits::server_failure(
-                        payload_limits::HEARTBEAT_DETAILS_EXCEED_LIMIT,
-                    )),
-                    identity: req.identity,
-                    ..Default::default()
+                &namespace,
+                Action::RecordActivityTaskHeartbeatById,
+                |context| async move {
+                    let req = request.into_inner();
+                    // The heartbeat has no identity check
+                    // (service/frontend/workflow_handler.go:1510-1537 @ v1.32.0).
+                    self.validate_activity_by_id(&req.activity_id, None, &req.workflow_id)?;
+                    if payload_limits::blob_exceeds_limit(
+                        payload_limits::encoded_size(req.details.as_ref()),
+                        "RecordActivityTaskHeartbeatById",
+                    ) {
+                        self.fail_activity_task_by_id(
+                            context,
+                            workflowservice::RespondActivityTaskFailedByIdRequest {
+                                namespace: req.namespace,
+                                workflow_id: req.workflow_id,
+                                run_id: req.run_id,
+                                activity_id: req.activity_id,
+                                failure: Some(payload_limits::server_failure(
+                                    payload_limits::HEARTBEAT_DETAILS_EXCEED_LIMIT,
+                                )),
+                                identity: req.identity,
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                        return Ok(Response::new(
+                            workflowservice::RecordActivityTaskHeartbeatByIdResponse {
+                                cancel_requested: true,
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    // Empty workflow id discriminates a standalone activity, as on the other
+                    // by-id RPCs (`service/frontend/workflow_handler.go:1530-1539 @ v1.32.0`).
+                    let size = payload_limits::encoded_size(req.details.as_ref());
+                    if let Some(bridge) = &self.chasm_activity
+                        && req.workflow_id.is_empty()
+                    {
+                        let namespace_id = context.namespace_id()?;
+                        let details = req.details.map(|p| p.encode_to_vec()).unwrap_or_default();
+                        let cancel_requested = bridge
+                            .heartbeat_by_id(
+                                &namespace_id.0.to_string(),
+                                &req.activity_id,
+                                &req.run_id,
+                                details,
+                            )
+                            .await?;
+                        tokeira_runtime::record_activity_heartbeat(&req.namespace, size);
+                        return Ok(Response::new(
+                            workflowservice::RecordActivityTaskHeartbeatByIdResponse {
+                                cancel_requested,
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    let namespace = req.namespace.clone();
+                    let edge_req = translate::record_activity_heartbeat_by_id_to_edge(req)
+                        .map_err(proto_conversion_error)?;
+                    let edge_resp = self
+                        .inner
+                        .record_activity_task_heartbeat_by_id_admitted(context, edge_req)
+                        .await?;
+                    tokeira_runtime::record_activity_heartbeat(&namespace, size);
+                    Ok(Response::new(
+                        translate::record_activity_heartbeat_by_id_to_proto(edge_resp),
+                    ))
                 },
             )
-            .await?;
-            return Ok(Response::new(
-                workflowservice::RecordActivityTaskHeartbeatByIdResponse {
-                    cancel_requested: true,
-                    ..Default::default()
-                },
-            ));
-        }
-        // Empty workflow id discriminates a standalone activity, as on the other
-        // by-id RPCs (`workflow_handler.go:1671 @ v1.31.0`).
-        let size = payload_limits::encoded_size(req.details.as_ref());
-        if let Some(bridge) = &self.chasm_activity
-            && req.workflow_id.is_empty()
-        {
-            self.inner
-                .admit_request(
-                    &headers,
-                    Some(&req.namespace),
-                    Action::RecordActivityTaskHeartbeatById,
-                    false,
-                )
-                .await?;
-            let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-            let details = req.details.map(|p| p.encode_to_vec()).unwrap_or_default();
-            let cancel_requested = bridge
-                .heartbeat_by_id(
-                    &namespace_id.0.to_string(),
-                    &req.activity_id,
-                    &req.run_id,
-                    details,
-                )
-                .await?;
-            tokeira_runtime::record_activity_heartbeat(&req.namespace, size);
-            return Ok(Response::new(
-                workflowservice::RecordActivityTaskHeartbeatByIdResponse {
-                    cancel_requested,
-                    ..Default::default()
-                },
-            ));
-        }
-        let namespace = req.namespace.clone();
-        let edge_req = translate::record_activity_heartbeat_by_id_to_edge(req)
-            .map_err(proto_conversion_status)?;
-        let edge_resp = self
-            .inner
-            .record_activity_task_heartbeat_by_id(&headers, edge_req)
-            .await?;
-        tokeira_runtime::record_activity_heartbeat(&namespace, size);
-        Ok(Response::new(
-            translate::record_activity_heartbeat_by_id_to_proto(edge_resp),
-        ))
+            .await
+            .map_err(Status::from)
     }
     async fn respond_activity_task_completed_by_id(
         &self,
         request: Request<workflowservice::RespondActivityTaskCompletedByIdRequest>,
     ) -> Result<Response<workflowservice::RespondActivityTaskCompletedByIdResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let req = request.into_inner();
-        self.validate_activity_by_id(&req.activity_id, Some(&req.identity), &req.workflow_id)?;
-        // `payload-admission-limits` criterion 2.5.
-        if payload_limits::blob_exceeds_limit(
-            payload_limits::encoded_size(req.result.as_ref()),
-            "RespondActivityTaskCompletedById",
-        ) {
-            self.fail_activity_task_by_id(
+        let namespace = request.get_ref().namespace.clone();
+        self.inner
+            .observe_namespace_call(
                 &headers,
-                workflowservice::RespondActivityTaskFailedByIdRequest {
-                    namespace: req.namespace,
-                    workflow_id: req.workflow_id,
-                    run_id: req.run_id,
-                    activity_id: req.activity_id,
-                    failure: Some(payload_limits::server_failure(
-                        payload_limits::COMPLETE_RESULT_EXCEEDS_LIMIT,
-                    )),
-                    identity: req.identity,
-                    ..Default::default()
+                &namespace,
+                Action::RespondActivityTaskCompletedById,
+                |context| async move {
+                    let req = request.into_inner();
+                    self.validate_activity_by_id(
+                        &req.activity_id,
+                        Some(&req.identity),
+                        &req.workflow_id,
+                    )?;
+                    if payload_limits::blob_exceeds_limit(
+                        payload_limits::encoded_size(req.result.as_ref()),
+                        "RespondActivityTaskCompletedById",
+                    ) {
+                        self.fail_activity_task_by_id(
+                            context,
+                            workflowservice::RespondActivityTaskFailedByIdRequest {
+                                namespace: req.namespace,
+                                workflow_id: req.workflow_id,
+                                run_id: req.run_id,
+                                activity_id: req.activity_id,
+                                failure: Some(payload_limits::server_failure(
+                                    payload_limits::COMPLETE_RESULT_EXCEEDS_LIMIT,
+                                )),
+                                identity: req.identity,
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                        return Ok(Response::new(
+                            translate::respond_activity_completed_by_id_to_proto(),
+                        ));
+                    }
+                    // An empty workflow id on a by-id respond is v1.31.0's discriminator for a
+                    // standalone activity (`service/frontend/workflow_handler.go:1530-1539 @ v1.32.0` — empty
+                    // workflow_id ⇒ build a component-ref token). A present workflow id is a
+                    // workflow activity and falls through to the inner path unchanged.
+                    if let Some(bridge) = &self.chasm_activity
+                        && req.workflow_id.is_empty()
+                    {
+                        let namespace_id = context.namespace_id()?;
+                        let result = req.result.map(|p| p.encode_to_vec()).unwrap_or_default();
+                        bridge
+                            .complete_by_id(
+                                &namespace_id.0.to_string(),
+                                &req.activity_id,
+                                &req.run_id,
+                                result,
+                                req.identity,
+                            )
+                            .await?;
+                        return Ok(Response::new(
+                            translate::respond_activity_completed_by_id_to_proto(),
+                        ));
+                    }
+                    let edge_req = translate::respond_activity_completed_by_id_to_edge(req)
+                        .map_err(proto_conversion_error)?;
+                    let _edge_resp = self
+                        .inner
+                        .respond_activity_task_completed_by_id_admitted(context, edge_req)
+                        .await?;
+                    Ok(Response::new(
+                        translate::respond_activity_completed_by_id_to_proto(),
+                    ))
                 },
             )
-            .await?;
-            return Ok(Response::new(
-                translate::respond_activity_completed_by_id_to_proto(),
-            ));
-        }
-        // An empty workflow id on a by-id respond is v1.31.0's discriminator for a
-        // standalone activity (`workflow_handler.go:1671 @ v1.31.0` — empty
-        // workflow_id ⇒ build a component-ref token). A present workflow id is a
-        // workflow activity and falls through to the inner path unchanged.
-        if let Some(bridge) = &self.chasm_activity
-            && req.workflow_id.is_empty()
-        {
-            self.inner
-                .admit_request(
-                    &headers,
-                    Some(&req.namespace),
-                    Action::RespondActivityTaskCompletedById,
-                    false,
-                )
-                .await?;
-            let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-            let result = req.result.map(|p| p.encode_to_vec()).unwrap_or_default();
-            bridge
-                .complete_by_id(
-                    &namespace_id.0.to_string(),
-                    &req.activity_id,
-                    &req.run_id,
-                    result,
-                    req.identity,
-                )
-                .await?;
-            return Ok(Response::new(
-                translate::respond_activity_completed_by_id_to_proto(),
-            ));
-        }
-        let edge_req = translate::respond_activity_completed_by_id_to_edge(req)
-            .map_err(proto_conversion_status)?;
-        let _edge_resp = self
-            .inner
-            .respond_activity_task_completed_by_id(&headers, edge_req)
-            .await?;
-        Ok(Response::new(
-            translate::respond_activity_completed_by_id_to_proto(),
-        ))
+            .await
+            .map_err(Status::from)
     }
     async fn respond_activity_task_failed_by_id(
         &self,
         request: Request<workflowservice::RespondActivityTaskFailedByIdRequest>,
     ) -> Result<Response<workflowservice::RespondActivityTaskFailedByIdResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let mut req = request.into_inner();
-        // The call by ID accepts any kind of failure: only the call by task
-        // token requires an application failure
-        // (service/frontend/workflow_handler.go:1857-1962 @ v1.31.0).
-        self.validate_activity_by_id(&req.activity_id, Some(&req.identity), &req.workflow_id)?;
-        // `payload-admission-limits` criteria 2.6 and 2.8.
-        let failures = payload_limits::limit_activity_failure(
-            &mut req.last_heartbeat_details,
-            &mut req.failure,
-            "RespondActivityTaskFailedById",
-        );
-        let checkpoint = req
-            .last_heartbeat_details
-            .as_ref()
-            .map(|details| (req.namespace.clone(), details.encoded_len()));
-        self.fail_activity_task_by_id(&headers, req).await?;
-        if let Some((namespace, size)) = checkpoint {
-            tokeira_runtime::record_activity_heartbeat(&namespace, size);
-        }
-        Ok(Response::new(
-            workflowservice::RespondActivityTaskFailedByIdResponse { failures },
-        ))
+        let namespace = request.get_ref().namespace.clone();
+        self.inner
+            .observe_namespace_call(
+                &headers,
+                &namespace,
+                Action::RespondActivityTaskFailedById,
+                |context| async move {
+                    let mut req = request.into_inner();
+                    // The call by ID accepts any kind of failure: only the call by task
+                    // token requires an application failure
+                    // (service/frontend/workflow_handler.go:1851-1853,1917-1961 @ v1.32.0).
+                    self.validate_activity_by_id(
+                        &req.activity_id,
+                        Some(&req.identity),
+                        &req.workflow_id,
+                    )?;
+                    let failures = payload_limits::limit_activity_failure(
+                        &mut req.last_heartbeat_details,
+                        &mut req.failure,
+                        "RespondActivityTaskFailedById",
+                    );
+                    let checkpoint = req
+                        .last_heartbeat_details
+                        .as_ref()
+                        .map(|details| (req.namespace.clone(), details.encoded_len()));
+                    self.fail_activity_task_by_id(context, req).await?;
+                    if let Some((namespace, size)) = checkpoint {
+                        tokeira_runtime::record_activity_heartbeat(&namespace, size);
+                    }
+                    Ok(Response::new(
+                        workflowservice::RespondActivityTaskFailedByIdResponse { failures },
+                    ))
+                },
+            )
+            .await
+            .map_err(Status::from)
     }
     async fn respond_activity_task_canceled(
         &self,
@@ -2407,75 +2524,88 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::RespondActivityTaskCanceledByIdRequest>,
     ) -> Result<Response<workflowservice::RespondActivityTaskCanceledByIdResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let req = request.into_inner();
-        self.validate_activity_by_id(&req.activity_id, Some(&req.identity), &req.workflow_id)?;
-        // `payload-admission-limits` criterion 2.5.
-        if payload_limits::blob_exceeds_limit(
-            payload_limits::encoded_size(req.details.as_ref()),
-            "RespondActivityTaskCanceledById",
-        ) {
-            self.fail_activity_task_by_id(
+        let namespace = request.get_ref().namespace.clone();
+        self.inner
+            .observe_namespace_call(
                 &headers,
-                workflowservice::RespondActivityTaskFailedByIdRequest {
-                    namespace: req.namespace,
-                    workflow_id: req.workflow_id,
-                    run_id: req.run_id,
-                    activity_id: req.activity_id,
-                    failure: Some(payload_limits::server_failure(
-                        payload_limits::CANCEL_DETAILS_EXCEED_LIMIT,
-                    )),
-                    identity: req.identity,
-                    ..Default::default()
+                &namespace,
+                Action::RespondActivityTaskCanceledById,
+                |context| async move {
+                    let req = request.into_inner();
+                    self.validate_activity_by_id(
+                        &req.activity_id,
+                        Some(&req.identity),
+                        &req.workflow_id,
+                    )?;
+                    if payload_limits::blob_exceeds_limit(
+                        payload_limits::encoded_size(req.details.as_ref()),
+                        "RespondActivityTaskCanceledById",
+                    ) {
+                        self.fail_activity_task_by_id(
+                            context,
+                            workflowservice::RespondActivityTaskFailedByIdRequest {
+                                namespace: req.namespace,
+                                workflow_id: req.workflow_id,
+                                run_id: req.run_id,
+                                activity_id: req.activity_id,
+                                failure: Some(payload_limits::server_failure(
+                                    payload_limits::CANCEL_DETAILS_EXCEED_LIMIT,
+                                )),
+                                identity: req.identity,
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                        return Ok(Response::new(
+                            translate::respond_activity_canceled_by_id_to_proto(),
+                        ));
+                    }
+                    if let Some(bridge) = &self.chasm_activity
+                        && req.workflow_id.is_empty()
+                    {
+                        let namespace_id = context.namespace_id()?;
+                        let details = req.details.map(|p| p.encode_to_vec()).unwrap_or_default();
+                        bridge
+                            .cancel_by_id(
+                                &namespace_id.0.to_string(),
+                                &req.activity_id,
+                                &req.run_id,
+                                details,
+                            )
+                            .await?;
+                        return Ok(Response::new(
+                            translate::respond_activity_canceled_by_id_to_proto(),
+                        ));
+                    }
+                    let edge_req = translate::respond_activity_canceled_by_id_to_edge(req)
+                        .map_err(proto_conversion_error)?;
+                    let _edge_resp = self
+                        .inner
+                        .respond_activity_task_canceled_by_id_admitted(context, edge_req)
+                        .await?;
+                    Ok(Response::new(
+                        translate::respond_activity_canceled_by_id_to_proto(),
+                    ))
                 },
             )
-            .await?;
-            return Ok(Response::new(
-                translate::respond_activity_canceled_by_id_to_proto(),
-            ));
-        }
-        if let Some(bridge) = &self.chasm_activity
-            && req.workflow_id.is_empty()
-        {
-            self.inner
-                .admit_request(
-                    &headers,
-                    Some(&req.namespace),
-                    Action::RespondActivityTaskCanceledById,
-                    false,
-                )
-                .await?;
-            let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-            let details = req.details.map(|p| p.encode_to_vec()).unwrap_or_default();
-            bridge
-                .cancel_by_id(
-                    &namespace_id.0.to_string(),
-                    &req.activity_id,
-                    &req.run_id,
-                    details,
-                )
-                .await?;
-            return Ok(Response::new(
-                translate::respond_activity_canceled_by_id_to_proto(),
-            ));
-        }
-        let edge_req = translate::respond_activity_canceled_by_id_to_edge(req)
-            .map_err(proto_conversion_status)?;
-        let _edge_resp = self
-            .inner
-            .respond_activity_task_canceled_by_id(&headers, edge_req)
-            .await?;
-        Ok(Response::new(
-            translate::respond_activity_canceled_by_id_to_proto(),
-        ))
+            .await
+            .map_err(Status::from)
     }
     async fn signal_with_start_workflow_execution(
         &self,
         request: Request<workflowservice::SignalWithStartWorkflowExecutionRequest>,
     ) -> Result<Response<workflowservice::SignalWithStartWorkflowExecutionResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::signal_with_start_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
-        let namespace = edge_req.namespace.clone();
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::SignalWithStartWorkflowExecution,
+                translate::signal_with_start_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         let workflow_id = edge_req.workflow_id.clone();
         let edge_resp = self
             .inner
@@ -2490,8 +2620,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::ResetWorkflowExecutionRequest>,
     ) -> Result<Response<workflowservice::ResetWorkflowExecutionResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::reset_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::ResetWorkflowExecution,
+                translate::reset_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         let edge_resp = self
             .inner
             .reset_workflow_execution(&headers, edge_req)
@@ -2503,8 +2641,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::DeleteWorkflowExecutionRequest>,
     ) -> Result<Response<workflowservice::DeleteWorkflowExecutionResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::delete_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::DeleteWorkflowExecution,
+                translate::delete_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         self.inner
             .delete_workflow_execution(&headers, edge_req)
             .await?;
@@ -2517,11 +2663,19 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::ListOpenWorkflowExecutionsRequest>,
     ) -> Result<Response<workflowservice::ListOpenWorkflowExecutionsResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::list_open_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::ListOpenWorkflowExecutions,
+                translate::list_open_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         let edge_resp = self
             .inner
-            .list_workflow_executions(&headers, edge_req)
+            .list_workflow_executions(&headers, Action::ListOpenWorkflowExecutions, edge_req)
             .await?;
         Ok(Response::new(translate::list_open_response_to_proto(
             edge_resp,
@@ -2532,11 +2686,19 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::ListClosedWorkflowExecutionsRequest>,
     ) -> Result<Response<workflowservice::ListClosedWorkflowExecutionsResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::list_closed_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::ListClosedWorkflowExecutions,
+                translate::list_closed_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         let edge_resp = self
             .inner
-            .list_workflow_executions(&headers, edge_req)
+            .list_workflow_executions(&headers, Action::ListClosedWorkflowExecutions, edge_req)
             .await?;
         Ok(Response::new(translate::list_closed_response_to_proto(
             edge_resp,
@@ -2551,7 +2713,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .map_err(proto_conversion_status)?;
         let edge_resp = self
             .inner
-            .list_workflow_executions(&headers, edge_req)
+            .list_workflow_executions(&headers, Action::ListArchivedWorkflowExecutions, edge_req)
             .await?;
         Ok(Response::new(translate::list_archived_response_to_proto(
             edge_resp,
@@ -2566,7 +2728,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .map_err(proto_conversion_status)?;
         let edge_resp = self
             .inner
-            .list_workflow_executions(&headers, edge_req)
+            .list_workflow_executions(&headers, Action::ScanWorkflowExecutions, edge_req)
             .await?;
         Ok(Response::new(translate::scan_response_to_proto(edge_resp)))
     }
@@ -2645,8 +2807,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
         // service/frontend/workflow_handler.go:2964-2966 @ v1.31.0.
-        let (workflow_id, run_id) = translate::execution_to_edge(req.execution.as_ref())
-            .map_err(proto_conversion_status)?;
+        let (workflow_id, run_id) = self
+            .translated(
+                &headers,
+                &req.namespace,
+                Action::ResetStickyTaskQueue,
+                translate::execution_to_edge(req.execution.as_ref())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         self.inner
             .reset_sticky_task_queue(&headers, req.namespace, workflow_id, run_id)
             .await?;
@@ -2660,10 +2829,6 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::RecordWorkerHeartbeatResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        if req.namespace.is_empty() {
-            tokeira_runtime::metrics::record_worker_heartbeat_rejected("", "invalid_namespace");
-            return Err(Status::invalid_argument("namespace is required"));
-        }
         let context = self
             .inner
             .admit_worker_request(
@@ -2833,8 +2998,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::DescribeTaskQueueRequest>,
     ) -> Result<Response<workflowservice::DescribeTaskQueueResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::describe_task_queue_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::DescribeTaskQueue,
+                translate::describe_task_queue_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         let edge_resp = self.inner.describe_task_queue(&headers, edge_req).await?;
         Ok(Response::new(
             translate::describe_task_queue_response_to_proto(edge_resp),
@@ -2861,8 +3034,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::ListTaskQueuePartitionsRequest>,
     ) -> Result<Response<workflowservice::ListTaskQueuePartitionsResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::list_task_queue_partitions_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::ListTaskQueuePartitions,
+                translate::list_task_queue_partitions_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         let edge_resp = self
             .inner
             .list_task_queue_partitions(&headers, edge_req)
@@ -3138,122 +3319,192 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             next_page_token,
         )))
     }
-    // Worker Versioning V1 (version sets) and V2 (rules) are deprecated in
-    // v1.31.0 and their frontend gates (`frontend.workerVersioningDataAPIs`,
-    // `frontend.workerVersioningRuleAPIs`) default to off, so a stock server
-    // refuses all five RPCs before any namespace or field validation. tokeira
-    // has no dynamic config: the gates are permanently off and the rejection
-    // is the whole surface
-    // (.kiro/specs/worker-deployments/reference/v1-v2-conformance-decision.md).
+    // These gates run in the handler, after authorization and namespace
+    // validation. Both default to off (service/frontend/fx.go:294-305,
+    // service/frontend/workflow_handler.go:5522-5685 and
+    // common/dynamicconfig/constants.go:1159-1173 @ v1.32.0).
     async fn update_worker_build_id_compatibility(
         &self,
-        _request: Request<workflowservice::UpdateWorkerBuildIdCompatibilityRequest>,
+        request: Request<workflowservice::UpdateWorkerBuildIdCompatibilityRequest>,
     ) -> Result<Response<workflowservice::UpdateWorkerBuildIdCompatibilityResponse>, Status> {
-        Err(worker_versioning_v1_disabled_status())
+        self.refuse_after_admission(
+            &metadata_to_header_map(request.metadata()),
+            &request.get_ref().namespace,
+            Action::UpdateWorkerBuildIdCompatibility,
+            worker_versioning_v1_disabled_status(),
+        )
+        .await
     }
     async fn get_worker_build_id_compatibility(
         &self,
-        _request: Request<workflowservice::GetWorkerBuildIdCompatibilityRequest>,
+        request: Request<workflowservice::GetWorkerBuildIdCompatibilityRequest>,
     ) -> Result<Response<workflowservice::GetWorkerBuildIdCompatibilityResponse>, Status> {
-        Err(worker_versioning_v1_disabled_status())
+        self.refuse_after_admission(
+            &metadata_to_header_map(request.metadata()),
+            &request.get_ref().namespace,
+            Action::GetWorkerBuildIdCompatibility,
+            worker_versioning_v1_disabled_status(),
+        )
+        .await
     }
     async fn update_worker_versioning_rules(
         &self,
-        _request: Request<workflowservice::UpdateWorkerVersioningRulesRequest>,
+        request: Request<workflowservice::UpdateWorkerVersioningRulesRequest>,
     ) -> Result<Response<workflowservice::UpdateWorkerVersioningRulesResponse>, Status> {
-        Err(worker_versioning_v2_disabled_status())
+        self.refuse_after_admission(
+            &metadata_to_header_map(request.metadata()),
+            &request.get_ref().namespace,
+            Action::UpdateWorkerVersioningRules,
+            worker_versioning_v2_disabled_status(),
+        )
+        .await
     }
     async fn get_worker_versioning_rules(
         &self,
-        _request: Request<workflowservice::GetWorkerVersioningRulesRequest>,
+        request: Request<workflowservice::GetWorkerVersioningRulesRequest>,
     ) -> Result<Response<workflowservice::GetWorkerVersioningRulesResponse>, Status> {
-        Err(worker_versioning_v2_disabled_status())
+        self.refuse_after_admission(
+            &metadata_to_header_map(request.metadata()),
+            &request.get_ref().namespace,
+            Action::GetWorkerVersioningRules,
+            worker_versioning_v2_disabled_status(),
+        )
+        .await
     }
     async fn get_worker_task_reachability(
         &self,
-        _request: Request<workflowservice::GetWorkerTaskReachabilityRequest>,
+        request: Request<workflowservice::GetWorkerTaskReachabilityRequest>,
     ) -> Result<Response<workflowservice::GetWorkerTaskReachabilityResponse>, Status> {
         // Gated by the v0.1 data flag upstream but surfaces the v0.2 message
-        // (workflow_handler.go:5491-5493 @ v1.31.0).
-        Err(worker_versioning_v2_disabled_status())
+        // (service/frontend/workflow_handler.go:5683-5685 @ v1.32.0).
+        self.refuse_after_admission(
+            &metadata_to_header_map(request.metadata()),
+            &request.get_ref().namespace,
+            Action::GetWorkerTaskReachability,
+            worker_versioning_v2_disabled_status(),
+        )
+        .await
     }
     async fn describe_deployment(
         &self,
-        _request: Request<workflowservice::DescribeDeploymentRequest>,
+        request: Request<workflowservice::DescribeDeploymentRequest>,
     ) -> Result<Response<workflowservice::DescribeDeploymentResponse>, Status> {
-        Err(Status::unimplemented(DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED))
+        self.refuse_after_admission(
+            &metadata_to_header_map(request.metadata()),
+            &request.get_ref().namespace,
+            Action::DescribeDeployment,
+            Status::unimplemented(DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED),
+        )
+        .await
     }
     async fn list_deployments(
         &self,
-        _request: Request<workflowservice::ListDeploymentsRequest>,
+        request: Request<workflowservice::ListDeploymentsRequest>,
     ) -> Result<Response<workflowservice::ListDeploymentsResponse>, Status> {
-        Err(Status::unimplemented(DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED))
+        self.refuse_after_admission(
+            &metadata_to_header_map(request.metadata()),
+            &request.get_ref().namespace,
+            Action::ListDeployments,
+            Status::unimplemented(DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED),
+        )
+        .await
     }
     async fn get_deployment_reachability(
         &self,
-        _request: Request<workflowservice::GetDeploymentReachabilityRequest>,
+        request: Request<workflowservice::GetDeploymentReachabilityRequest>,
     ) -> Result<Response<workflowservice::GetDeploymentReachabilityResponse>, Status> {
-        Err(Status::unimplemented(DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED))
+        self.refuse_after_admission(
+            &metadata_to_header_map(request.metadata()),
+            &request.get_ref().namespace,
+            Action::GetDeploymentReachability,
+            Status::unimplemented(DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED),
+        )
+        .await
     }
     async fn get_current_deployment(
         &self,
-        _request: Request<workflowservice::GetCurrentDeploymentRequest>,
+        request: Request<workflowservice::GetCurrentDeploymentRequest>,
     ) -> Result<Response<workflowservice::GetCurrentDeploymentResponse>, Status> {
-        Err(Status::unimplemented(DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED))
+        self.refuse_after_admission(
+            &metadata_to_header_map(request.metadata()),
+            &request.get_ref().namespace,
+            Action::GetCurrentDeployment,
+            Status::unimplemented(DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED),
+        )
+        .await
     }
     async fn set_current_deployment(
         &self,
-        _request: Request<workflowservice::SetCurrentDeploymentRequest>,
+        request: Request<workflowservice::SetCurrentDeploymentRequest>,
     ) -> Result<Response<workflowservice::SetCurrentDeploymentResponse>, Status> {
-        Err(Status::unimplemented(DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED))
+        self.refuse_after_admission(
+            &metadata_to_header_map(request.metadata()),
+            &request.get_ref().namespace,
+            Action::SetCurrentDeployment,
+            Status::unimplemented(DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED),
+        )
+        .await
     }
     async fn poll_workflow_execution_update(
         &self,
         request: Request<workflowservice::PollWorkflowExecutionUpdateRequest>,
     ) -> Result<Response<workflowservice::PollWorkflowExecutionUpdateResponse>, Status> {
-        use tokeira_proto::public::temporal::api::update::v1 as update;
-
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-
-        let update_ref = req
-            .update_ref
-            .ok_or_else(|| Status::invalid_argument("update_ref is required"))?;
-        let execution = update_ref
-            .workflow_execution
-            .ok_or_else(|| Status::invalid_argument("update_ref.workflow_execution is required"))?;
-        let update_id = update_ref.update_id;
-        if update_id.is_empty() {
-            return Err(Status::invalid_argument("update_ref.update_id is required"));
-        }
-
-        check_text("WorkflowId", &execution.workflow_id).map_err(Status::invalid_argument)?;
-        check_text("RunId", &execution.run_id).map_err(Status::invalid_argument)?;
-        let wait_policy = match req
-            .wait_policy
-            .as_ref()
-            .map(|policy| policy.lifecycle_stage)
-        {
-            None | Some(0) => tokeira_runtime::UpdateWaitPolicy::Unspecified,
-            Some(1) => tokeira_runtime::UpdateWaitPolicy::Admitted,
-            Some(2) => tokeira_runtime::UpdateWaitPolicy::Accepted,
-            Some(3) => tokeira_runtime::UpdateWaitPolicy::Completed,
-            Some(_) => {
-                return Err(Status::invalid_argument(
-                    "invalid update wait lifecycle_stage",
-                ));
-            }
-        };
-
+        let namespace = &req.namespace;
         let result = self
             .inner
-            .poll_workflow_execution_update(
+            .observe_namespace_call(
                 &headers,
-                req.namespace.clone(),
-                execution.workflow_id.clone(),
-                execution.run_id.clone(),
-                update_id.clone(),
-                wait_policy,
+                namespace,
+                Action::PollWorkflowExecutionUpdate,
+                |context| async move {
+                    // A missing reference precedes the wait policy check
+                    // (service/frontend/workflow_handler.go:5489-5491 and
+                    // service/frontend/errors.go:75 @ v1.32.0).
+                    let update_ref = req.update_ref.ok_or_else(|| {
+                        EdgeError::BadRequest("UpdateRef is not set on request.".into())
+                    })?;
+                    let execution = update_ref.workflow_execution.ok_or_else(|| {
+                        EdgeError::BadRequest("update_ref.workflow_execution is required".into())
+                    })?;
+                    let update_id = update_ref.update_id;
+                    if update_id.is_empty() {
+                        return Err(EdgeError::BadRequest(
+                            "update_ref.update_id is required".into(),
+                        ));
+                    }
+
+                    check_text("WorkflowId", &execution.workflow_id)
+                        .map_err(EdgeError::BadRequest)?;
+                    check_text("RunId", &execution.run_id).map_err(EdgeError::BadRequest)?;
+                    let wait_policy = match req
+                        .wait_policy
+                        .as_ref()
+                        .map(|policy| policy.lifecycle_stage)
+                    {
+                        None | Some(0) => tokeira_runtime::UpdateWaitPolicy::Unspecified,
+                        Some(1) => tokeira_runtime::UpdateWaitPolicy::Admitted,
+                        Some(2) => tokeira_runtime::UpdateWaitPolicy::Accepted,
+                        Some(3) => tokeira_runtime::UpdateWaitPolicy::Completed,
+                        Some(_) => {
+                            return Err(EdgeError::BadRequest(
+                                "invalid update wait lifecycle_stage".into(),
+                            ));
+                        }
+                    };
+
+                    self.inner
+                        .poll_workflow_execution_update_admitted(
+                            context,
+                            namespace,
+                            execution.workflow_id,
+                            execution.run_id,
+                            update_id,
+                            wait_policy,
+                        )
+                        .await
+                },
             )
             .await?;
 
@@ -3334,8 +3585,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::StopBatchOperationRequest>,
     ) -> Result<Response<workflowservice::StopBatchOperationResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = batch::stop_batch_request_to_edge(request.into_inner())
-            .map_err(batch_translate_error_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::StopBatchOperation,
+                batch::stop_batch_request_to_edge(request.into_inner())
+                    .map_err(batch_translate_error_status),
+            )
+            .await?;
         self.inner.stop_batch_operation(&headers, edge_req).await?;
         Ok(Response::new(
             workflowservice::StopBatchOperationResponse::default(),
@@ -3346,8 +3605,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::DescribeBatchOperationRequest>,
     ) -> Result<Response<workflowservice::DescribeBatchOperationResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = batch::describe_batch_request_to_edge(request.into_inner())
-            .map_err(batch_translate_error_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::DescribeBatchOperation,
+                batch::describe_batch_request_to_edge(request.into_inner())
+                    .map_err(batch_translate_error_status),
+            )
+            .await?;
         let snapshot = self
             .inner
             .describe_batch_operation(&headers, edge_req)
@@ -3376,8 +3643,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::PollNexusTaskQueueResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let caller_deadline = parse_grpc_deadline(request.metadata());
-        let mut edge_req = nexus::poll_request_to_edge(request.into_inner())
-            .map_err(nexus_translate_error_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let mut edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::PollNexusTaskQueue,
+                nexus::poll_request_to_edge(request.into_inner())
+                    .map_err(nexus_translate_error_status),
+            )
+            .await?;
         edge_req.caller_deadline = caller_deadline;
         let edge_resp = self.inner.poll_nexus_task_queue(&headers, edge_req).await?;
         Ok(Response::new(match edge_resp {
@@ -3865,119 +4140,165 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::CreateWorkflowRuleRequest>,
     ) -> Result<Response<workflowservice::CreateWorkflowRuleResponse>, Status> {
-        if !crate::workflow_service::workflow_rule_crud_admitted(
-            crate::workflow_service::workflow_rules_enabled(),
-        ) {
-            return Err(Status::unimplemented(
-                "method CreateWorkflowRule not supported",
-            ));
-        }
         let headers = metadata_to_header_map(request.metadata());
-        let req = request.into_inner();
-        let spec = req
-            .spec
-            .ok_or_else(|| Status::invalid_argument("Rule Specification is not set."))?;
-        check_text("Workflow Rule Id", &spec.id).map_err(Status::invalid_argument)?;
-        if spec.id.is_empty() {
-            return Err(Status::invalid_argument("Workflow Rule ID is not set."));
-        }
-        // v1.31.0 accepts but does not act on force_scan or request_id in
-        // CreateWorkflowRule (`workflow_handler.go:6979-7022 @ v1.31.0`).
-        // Preserving that no-op contract is safer than making a future-looking
-        // field an admission failure.
-        let rule = self
-            .inner
-            .create_workflow_rule(&headers, req.namespace, spec, req.identity, req.description)
-            .await?;
-        Ok(Response::new(workflowservice::CreateWorkflowRuleResponse {
-            rule: Some(rule),
-            job_id: String::new(),
-        }))
+        let namespace = request.get_ref().namespace.clone();
+        self.inner
+            .observe_namespace_call(
+                &headers,
+                &namespace,
+                Action::CreateWorkflowRule,
+                |context| async move {
+                    if !crate::workflow_service::workflow_rule_crud_admitted(
+                        crate::workflow_service::workflow_rules_enabled(),
+                    ) {
+                        return Err(EdgeError::Unimplemented(
+                            "method CreateWorkflowRule not supported".into(),
+                        ));
+                    }
+                    let req = request.into_inner();
+                    let spec = req.spec.ok_or_else(|| {
+                        EdgeError::BadRequest("Rule Specification is not set.".into())
+                    })?;
+                    check_text("Workflow Rule Id", &spec.id).map_err(EdgeError::BadRequest)?;
+                    if spec.id.is_empty() {
+                        return Err(EdgeError::BadRequest("Workflow Rule ID is not set.".into()));
+                    }
+                    // Only the spec, identity, description and namespace reach creation
+                    // (service/frontend/workflow_handler.go:7278-7282 @ v1.32.0).
+                    let rule = self
+                        .inner
+                        .create_workflow_rule_admitted(context, spec, req.identity, req.description)
+                        .await?;
+                    Ok(Response::new(workflowservice::CreateWorkflowRuleResponse {
+                        rule: Some(rule),
+                        job_id: String::new(),
+                    }))
+                },
+            )
+            .await
+            .map_err(Status::from)
     }
 
     async fn describe_workflow_rule(
         &self,
         request: Request<workflowservice::DescribeWorkflowRuleRequest>,
     ) -> Result<Response<workflowservice::DescribeWorkflowRuleResponse>, Status> {
-        if !crate::workflow_service::workflow_rule_crud_admitted(
-            crate::workflow_service::workflow_rules_enabled(),
-        ) {
-            return Err(Status::unimplemented(
-                "method DescribeWorkflowRule not supported",
-            ));
-        }
         let headers = metadata_to_header_map(request.metadata());
-        let req = request.into_inner();
-        check_text("Workflow Rule Id", &req.rule_id).map_err(Status::invalid_argument)?;
-        if req.rule_id.is_empty() {
-            return Err(Status::invalid_argument("Workflow Rule ID is not set."));
-        }
-        let rule = self
-            .inner
-            .describe_workflow_rule(&headers, req.namespace, req.rule_id)
-            .await?;
-        Ok(Response::new(
-            workflowservice::DescribeWorkflowRuleResponse { rule: Some(rule) },
-        ))
+        let namespace = request.get_ref().namespace.clone();
+        self.inner
+            .observe_namespace_call(
+                &headers,
+                &namespace,
+                Action::DescribeWorkflowRule,
+                |context| async move {
+                    if !crate::workflow_service::workflow_rule_crud_admitted(
+                        crate::workflow_service::workflow_rules_enabled(),
+                    ) {
+                        return Err(EdgeError::Unimplemented(
+                            "method DescribeWorkflowRule not supported".into(),
+                        ));
+                    }
+                    let req = request.into_inner();
+                    check_text("Workflow Rule Id", &req.rule_id).map_err(EdgeError::BadRequest)?;
+                    if req.rule_id.is_empty() {
+                        return Err(EdgeError::BadRequest("Workflow Rule ID is not set.".into()));
+                    }
+                    let rule = self
+                        .inner
+                        .describe_workflow_rule_admitted(context, req.rule_id)
+                        .await?;
+                    Ok(Response::new(
+                        workflowservice::DescribeWorkflowRuleResponse { rule: Some(rule) },
+                    ))
+                },
+            )
+            .await
+            .map_err(Status::from)
     }
 
     async fn delete_workflow_rule(
         &self,
         request: Request<workflowservice::DeleteWorkflowRuleRequest>,
     ) -> Result<Response<workflowservice::DeleteWorkflowRuleResponse>, Status> {
-        if !crate::workflow_service::workflow_rule_crud_admitted(
-            crate::workflow_service::workflow_rules_enabled(),
-        ) {
-            return Err(Status::unimplemented(
-                "method DeleteWorkflowRule not supported",
-            ));
-        }
         let headers = metadata_to_header_map(request.metadata());
-        let req = request.into_inner();
-        check_text("Workflow Rule Id", &req.rule_id).map_err(Status::invalid_argument)?;
-        if req.rule_id.is_empty() {
-            return Err(Status::invalid_argument("Workflow Rule ID is not set."));
-        }
+        let namespace = request.get_ref().namespace.clone();
         self.inner
-            .delete_workflow_rule(&headers, req.namespace, req.rule_id)
-            .await?;
-        Ok(Response::new(
-            workflowservice::DeleteWorkflowRuleResponse {},
-        ))
+            .observe_namespace_call(
+                &headers,
+                &namespace,
+                Action::DeleteWorkflowRule,
+                |context| async move {
+                    if !crate::workflow_service::workflow_rule_crud_admitted(
+                        crate::workflow_service::workflow_rules_enabled(),
+                    ) {
+                        return Err(EdgeError::Unimplemented(
+                            "method DeleteWorkflowRule not supported".into(),
+                        ));
+                    }
+                    let req = request.into_inner();
+                    check_text("Workflow Rule Id", &req.rule_id).map_err(EdgeError::BadRequest)?;
+                    if req.rule_id.is_empty() {
+                        return Err(EdgeError::BadRequest("Workflow Rule ID is not set.".into()));
+                    }
+                    self.inner
+                        .delete_workflow_rule_admitted(context, req.rule_id)
+                        .await?;
+                    Ok(Response::new(
+                        workflowservice::DeleteWorkflowRuleResponse {},
+                    ))
+                },
+            )
+            .await
+            .map_err(Status::from)
     }
 
     async fn list_workflow_rules(
         &self,
         request: Request<workflowservice::ListWorkflowRulesRequest>,
     ) -> Result<Response<workflowservice::ListWorkflowRulesResponse>, Status> {
-        if !crate::workflow_service::workflow_rule_crud_admitted(
-            crate::workflow_service::workflow_rules_enabled(),
-        ) {
-            return Err(Status::unimplemented(
-                "method ListWorkflowRules not supported",
-            ));
-        }
         let headers = metadata_to_header_map(request.metadata());
-        let req = request.into_inner();
-        let rules = self
-            .inner
-            .list_workflow_rules(&headers, req.namespace)
-            .await?;
-        Ok(Response::new(workflowservice::ListWorkflowRulesResponse {
-            rules,
-            next_page_token: Vec::new(),
-        }))
+        self.inner
+            .observe_namespace_call(
+                &headers,
+                &request.get_ref().namespace,
+                Action::ListWorkflowRules,
+                |context| async move {
+                    if !crate::workflow_service::workflow_rule_crud_admitted(
+                        crate::workflow_service::workflow_rules_enabled(),
+                    ) {
+                        return Err(EdgeError::Unimplemented(
+                            "method ListWorkflowRules not supported".into(),
+                        ));
+                    }
+                    let rules = self.inner.list_workflow_rules_admitted(context).await?;
+                    Ok(Response::new(workflowservice::ListWorkflowRulesResponse {
+                        rules,
+                        next_page_token: Vec::new(),
+                    }))
+                },
+            )
+            .await
+            .map_err(Status::from)
     }
 
     async fn trigger_workflow_rule(
         &self,
-        _request: Request<workflowservice::TriggerWorkflowRuleRequest>,
+        request: Request<workflowservice::TriggerWorkflowRuleRequest>,
     ) -> Result<Response<workflowservice::TriggerWorkflowRuleResponse>, Status> {
-        // This is the target behavior, not an implementation backlog: the
-        // v1.31.0 frontend handler unconditionally returns this exact error.
-        Err(Status::unimplemented(
-            "method TriggerWorkflowRule not supported",
-        ))
+        let headers = metadata_to_header_map(request.metadata());
+        self.inner
+            .observe_namespace_call(
+                &headers,
+                &request.get_ref().namespace,
+                Action::TriggerWorkflowRule,
+                |_| async move {
+                    Err(EdgeError::Unimplemented(
+                        "method TriggerWorkflowRule not supported".into(),
+                    ))
+                },
+            )
+            .await
+            .map_err(Status::from)
     }
     // === End Workflow Rules block ===
 
@@ -4501,14 +4822,6 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::DescribeActivityExecutionRequest>,
     ) -> Result<Response<workflowservice::DescribeActivityExecutionResponse>, Status> {
-        if let Some(bridge) = &self.chasm_activity
-            && bridge.is_enabled()
-        {
-            validate_describe_activity_execution_admission(
-                request.get_ref(),
-                bridge.max_id_length(),
-            )?;
-        }
         let headers = metadata_to_header_map(request.metadata());
         self.inner
             .admit_request(
@@ -4518,6 +4831,14 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 !request.get_ref().long_poll_token.is_empty(),
             )
             .await?;
+        if let Some(bridge) = &self.chasm_activity
+            && bridge.is_enabled()
+        {
+            validate_describe_activity_execution_admission(
+                request.get_ref(),
+                bridge.max_id_length(),
+            )?;
+        }
         let Some(bridge) = &self.chasm_activity else {
             return Err(Status::unimplemented(
                 "describe_activity_execution is not implemented; tracked in spec activity-executions-first-class",
@@ -4601,11 +4922,6 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::PollActivityExecutionRequest>,
     ) -> Result<Response<workflowservice::PollActivityExecutionResponse>, Status> {
-        if let Some(bridge) = &self.chasm_activity
-            && bridge.is_enabled()
-        {
-            validate_poll_activity_execution_admission(request.get_ref(), bridge.max_id_length())?;
-        }
         let headers = metadata_to_header_map(request.metadata());
         self.inner
             .admit_request(
@@ -4615,6 +4931,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 true,
             )
             .await?;
+        if let Some(bridge) = &self.chasm_activity
+            && bridge.is_enabled()
+        {
+            validate_poll_activity_execution_admission(request.get_ref(), bridge.max_id_length())?;
+        }
         let Some(bridge) = &self.chasm_activity else {
             return Err(Status::unimplemented(
                 "poll_activity_execution is not implemented; tracked in spec activity-executions-first-class",
@@ -4642,17 +4963,29 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::ListActivityExecutionsRequest>,
     ) -> Result<Response<workflowservice::ListActivityExecutionsResponse>, Status> {
-        let Some(bridge) = &self.chasm_activity else {
-            return Err(Status::unimplemented(
-                "list_activity_executions is not implemented; tracked in spec activity-executions-first-class",
-            ));
-        };
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::list_activity_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
         let edge_resp = self
             .inner
-            .list_activity_executions(&headers, bridge, edge_req)
+            .observe_namespace_call(
+                &headers,
+                &namespace,
+                Action::ListActivityExecutions,
+                |context| async move {
+                    let Some(bridge) = &self.chasm_activity else {
+                        return Err(EdgeError::Unimplemented(
+                            "list_activity_executions is not implemented; \
+                             tracked in spec activity-executions-first-class"
+                                .into(),
+                        ));
+                    };
+                    let edge_req = translate::list_activity_request_to_edge(request.into_inner())
+                        .map_err(proto_conversion_error)?;
+                    self.inner
+                        .list_activity_executions_admitted(context, bridge, edge_req)
+                        .await
+                },
+            )
             .await?;
         Ok(Response::new(translate::list_activity_response_to_proto(
             edge_resp,
@@ -4663,15 +4996,27 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::CountActivityExecutionsRequest>,
     ) -> Result<Response<workflowservice::CountActivityExecutionsResponse>, Status> {
-        let Some(bridge) = &self.chasm_activity else {
-            return Err(Status::unimplemented(
-                "count_activity_executions is not implemented; tracked in spec activity-executions-first-class",
-            ));
-        };
         let headers = metadata_to_header_map(request.metadata());
+        let namespace = request.get_ref().namespace.clone();
         let edge_resp = self
             .inner
-            .count_activity_executions(&headers, bridge, request.into_inner())
+            .observe_namespace_call(
+                &headers,
+                &namespace,
+                Action::CountActivityExecutions,
+                |context| async move {
+                    let Some(bridge) = &self.chasm_activity else {
+                        return Err(EdgeError::Unimplemented(
+                            "count_activity_executions is not implemented; \
+                             tracked in spec activity-executions-first-class"
+                                .into(),
+                        ));
+                    };
+                    self.inner
+                        .count_activity_executions_admitted(context, bridge, request.into_inner())
+                        .await
+                },
+            )
             .await?;
         Ok(Response::new(translate::count_activity_response_to_proto(
             edge_resp,
@@ -4914,8 +5259,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::UpdateActivityOptionsRequest>,
     ) -> Result<Response<workflowservice::UpdateActivityOptionsResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::update_activity_options_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::UpdateActivityOptions,
+                translate::update_activity_options_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         let edge_resp = self
             .inner
             .update_activity_options(&headers, edge_req)
@@ -4929,9 +5282,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::UpdateWorkflowExecutionOptionsRequest>,
     ) -> Result<Response<workflowservice::UpdateWorkflowExecutionOptionsResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req =
-            translate::update_workflow_execution_options_request_to_edge(request.into_inner())
-                .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::UpdateWorkflowExecutionOptions,
+                translate::update_workflow_execution_options_request_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         let edge_resp = self
             .inner
             .update_workflow_execution_options(&headers, edge_req)
@@ -4945,8 +5305,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::PauseActivityRequest>,
     ) -> Result<Response<workflowservice::PauseActivityResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::pause_activity_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::PauseActivity,
+                translate::pause_activity_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         self.inner.pause_activity(&headers, edge_req).await?;
         Ok(Response::new(translate::pause_activity_to_proto()))
     }
@@ -4955,8 +5323,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::UnpauseActivityRequest>,
     ) -> Result<Response<workflowservice::UnpauseActivityResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::unpause_activity_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::UnpauseActivity,
+                translate::unpause_activity_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         self.inner.unpause_activity(&headers, edge_req).await?;
         Ok(Response::new(translate::unpause_activity_to_proto()))
     }
@@ -4965,8 +5341,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::ResetActivityRequest>,
     ) -> Result<Response<workflowservice::ResetActivityResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::reset_activity_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let namespace = request.get_ref().namespace.clone();
+        let edge_req = self
+            .translated(
+                &headers,
+                &namespace,
+                Action::ResetActivity,
+                translate::reset_activity_to_edge(request.into_inner())
+                    .map_err(proto_conversion_status),
+            )
+            .await?;
         self.inner.reset_activity(&headers, edge_req).await?;
         Ok(Response::new(translate::reset_activity_to_proto()))
     }
@@ -5033,7 +5417,7 @@ mod tests {
             EmptyVisibilityApi, ExecutionResolver, WorkflowMutationOutcome, WorkflowRuntimeApi,
         },
     };
-    use tokeira_auth::{AuthError, ClaimMapper, Claims, DefaultAuthorizer, WorkerScope};
+    use tokeira_auth::{AuthError, ClaimMapper, Claims, DefaultAuthorizer, Role, WorkerScope};
     use tokeira_kernel::{
         BasicKernel, Command, Kernel, LoadedRun, NexusResolution, SignalRequest, StartRequest,
     };
@@ -5988,7 +6372,7 @@ mod tests {
     }
 
     fn versioning_test_service() -> (WorkflowServiceGrpc, tokeira_runtime::InMemoryBroker) {
-        let cache = Arc::new(InMemoryNamespaceCache::new());
+        let cache = Arc::new(StaticNamespaceCache);
         let operator_api = Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001"));
         let broker = tokeira_runtime::InMemoryBroker::default();
         let service = WorkflowService::new_with_buffered_queries_and_history_wait_registry(
@@ -6514,6 +6898,17 @@ mod tests {
             error.message(),
             "Namespace has invalid state: Deprecated. Must be Registered."
         );
+        let malformed = grpc
+            .start_workflow_execution(Request::new(
+                workflowservice::StartWorkflowExecutionRequest {
+                    namespace: "metadata".to_owned(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(malformed.code(), error.code());
+        assert_eq!(malformed.message(), error.message());
         let detail = namespace_invalid_state_detail(&error);
         assert_eq!(detail.namespace, "metadata");
         assert_eq!(
@@ -6800,8 +7195,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordinary_describe_namespace_by_id_keeps_resolve_then_authorize() {
-        let ordinary = describe_namespace_service(None, false).await;
+    async fn ordinary_describe_namespace_by_id_requires_cluster_read_access() {
+        let limited = describe_namespace_service(
+            Some(Claims {
+                namespaces: [("default".into(), Role::READER)].into(),
+                ..Claims::default()
+            }),
+            false,
+        )
+        .await;
+        limited
+            .describe_namespace(describe_by_name("default"))
+            .await
+            .unwrap();
+        for id in [DESCRIBE_NAMESPACE_ID, UNKNOWN_NAMESPACE_ID] {
+            let status = limited
+                .describe_namespace(describe_by_id(id))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::PermissionDenied);
+            assert_eq!(status.message(), "Request unauthorized.");
+        }
+        let ordinary = describe_namespace_service(
+            Some(Claims {
+                system: Role::READER,
+                ..Claims::default()
+            }),
+            false,
+        )
+        .await;
 
         let found = ordinary
             .describe_namespace(describe_by_id(DESCRIBE_NAMESPACE_ID))
@@ -6923,44 +7345,20 @@ mod tests {
         WorkflowServiceGrpc::new(service)
     }
 
-    #[test]
-    fn describe_activity_execution_rejects_empty_namespace_before_lookup() {
-        let request = workflowservice::DescribeActivityExecutionRequest {
-            activity_id: "activity-a".to_owned(),
-            ..Default::default()
-        };
-        let error = validate_describe_activity_execution_admission(&request, 1_000)
-            .expect_err("empty namespace must be rejected");
-
-        assert_eq!(error.code(), tonic::Code::InvalidArgument);
-        assert_eq!(error.message(), "Namespace is empty.");
-
-        let error = validate_describe_activity_execution_admission(
-            &workflowservice::DescribeActivityExecutionRequest::default(),
-            1_000,
-        )
-        .expect_err("request validation must precede namespace lookup");
-        assert_eq!(error.message(), "activity ID is required");
-    }
-
-    #[test]
-    fn poll_activity_execution_rejects_empty_namespace_before_lookup() {
-        let request = workflowservice::PollActivityExecutionRequest {
-            activity_id: "activity-a".to_owned(),
-            ..Default::default()
-        };
-        let error = validate_poll_activity_execution_admission(&request, 1_000)
-            .expect_err("empty namespace must be rejected");
-
-        assert_eq!(error.code(), tonic::Code::InvalidArgument);
-        assert_eq!(error.message(), "Namespace is empty.");
-
-        let error = validate_poll_activity_execution_admission(
-            &workflowservice::PollActivityExecutionRequest::default(),
-            1_000,
-        )
-        .expect_err("request validation must precede namespace lookup");
-        assert_eq!(error.message(), "activity ID is required");
+    #[tokio::test]
+    async fn standalone_namespace_errors_precede_activity_id_checks() {
+        let grpc = standalone::visibility_service(Arc::new(EmptyVisibilityApi));
+        for status in [
+            grpc.describe_activity_execution(Request::new(Default::default()))
+                .await
+                .unwrap_err(),
+            grpc.poll_activity_execution(Request::new(Default::default()))
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(status.message(), "Namespace is empty.");
+        }
     }
 
     fn task_queue_config_test_service(
@@ -7239,7 +7637,10 @@ mod tests {
     fn nul_does_not_mask_activity_or_namespace_validation() {
         let (grpc, _) = versioning_test_service();
         let error = grpc.validate_activity_by_id("", None, "w\0").unwrap_err();
-        assert_eq!(error.message(), "ActivityId is not set on request.");
+        assert_eq!(
+            Status::from(error).message(),
+            "ActivityId is not set on request."
+        );
         grpc.validate_activity_by_id("a", Some("worker\0"), "w")
             .unwrap();
         assert_eq!(
@@ -7355,11 +7756,12 @@ mod tests {
         let (grpc, _broker) = versioning_test_service();
 
         let status = grpc
-            .trigger_workflow_rule(Request::new(
-                workflowservice::TriggerWorkflowRuleRequest::default(),
-            ))
+            .trigger_workflow_rule(Request::new(workflowservice::TriggerWorkflowRuleRequest {
+                namespace: "default".into(),
+                ..Default::default()
+            }))
             .await
-            .expect_err("v1.31.0 leaves TriggerWorkflowRule unimplemented");
+            .expect_err("service/frontend/workflow_handler.go:7542-7544 @ v1.32.0");
         assert_eq!(status.code(), tonic::Code::Unimplemented);
         assert_eq!(status.message(), "method TriggerWorkflowRule not supported");
     }
@@ -7425,13 +7827,12 @@ mod tests {
         (WorkflowServiceGrpc::new(service), nexus_broker)
     }
 
-    /// All five deprecated Worker Versioning RPCs answer exactly like a
-    /// default-config v1.31.0 server: PERMISSION_DENIED with the fixed
+    /// An admitted call to a deprecated Worker Versioning API gets the fixed
     /// "disabled on this namespace" messages, emitted before any request-field
     /// validation — the requests below name a registered namespace but omit
     /// the required task queue on purpose; upstream's gate check precedes
-    /// field validation inside the handler (workflow_handler.go:5330-5524,
-    /// errors.go:131-132 @ v1.31.0). The trailer carries exactly one
+    /// field validation inside the handler (service/frontend/workflow_handler.go:5522-5685,
+    /// service/frontend/errors.go:112-113 @ v1.32.0). The trailer carries exactly one
     /// `PermissionDeniedFailure{reason:""}` detail inside a `google.rpc.Status`
     /// wrapper, matching `serviceerror.NewPermissionDenied(message, "")`, and
     /// `GetWorkerTaskReachability` surfaces the v0.2 message (the upstream
@@ -7557,18 +7958,20 @@ mod tests {
         let (grpc, _broker) = versioning_test_service();
 
         let describe = grpc
-            .describe_deployment(Request::new(
-                workflowservice::DescribeDeploymentRequest::default(),
-            ))
+            .describe_deployment(Request::new(workflowservice::DescribeDeploymentRequest {
+                namespace: "default".into(),
+                ..Default::default()
+            }))
             .await
             .expect_err("deployment describe should be unsupported");
         assert_eq!(describe.code(), tonic::Code::Unimplemented);
         assert_eq!(describe.message(), DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED);
 
         let list = grpc
-            .list_deployments(Request::new(
-                workflowservice::ListDeploymentsRequest::default(),
-            ))
+            .list_deployments(Request::new(workflowservice::ListDeploymentsRequest {
+                namespace: "default".into(),
+                ..Default::default()
+            }))
             .await
             .expect_err("deployment list should be unsupported");
         assert_eq!(list.code(), tonic::Code::Unimplemented);
@@ -7576,7 +7979,10 @@ mod tests {
 
         let reachability = grpc
             .get_deployment_reachability(Request::new(
-                workflowservice::GetDeploymentReachabilityRequest::default(),
+                workflowservice::GetDeploymentReachabilityRequest {
+                    namespace: "default".into(),
+                    ..Default::default()
+                },
             ))
             .await
             .expect_err("deployment reachability should be unsupported");
@@ -7584,18 +7990,20 @@ mod tests {
         assert_eq!(reachability.message(), DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED);
 
         let current = grpc
-            .get_current_deployment(Request::new(
-                workflowservice::GetCurrentDeploymentRequest::default(),
-            ))
+            .get_current_deployment(Request::new(workflowservice::GetCurrentDeploymentRequest {
+                namespace: "default".into(),
+                ..Default::default()
+            }))
             .await
             .expect_err("current deployment should be unsupported");
         assert_eq!(current.code(), tonic::Code::Unimplemented);
         assert_eq!(current.message(), DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED);
 
         let set = grpc
-            .set_current_deployment(Request::new(
-                workflowservice::SetCurrentDeploymentRequest::default(),
-            ))
+            .set_current_deployment(Request::new(workflowservice::SetCurrentDeploymentRequest {
+                namespace: "default".into(),
+                ..Default::default()
+            }))
             .await
             .expect_err("set current deployment should be unsupported");
         assert_eq!(set.code(), tonic::Code::Unimplemented);
@@ -10353,6 +10761,7 @@ mod tests {
             .await
             .expect_err("empty namespace should fail");
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(error.message(), "Namespace is empty.");
     }
 
     // v1.31.0 refuses only an empty name, so a Nexus poll on a queue named with spaces
@@ -11220,7 +11629,7 @@ mod tests {
                     match namespace {
                         "" => {
                             prop_assert_eq!(error.code(), tonic::Code::InvalidArgument);
-                            prop_assert_eq!(error.message(), "Namespace not set on request.");
+                            prop_assert_eq!(error.message(), "Namespace is empty.");
                         }
                         "unknown" => {
                             prop_assert_eq!(error.code(), tonic::Code::NotFound);

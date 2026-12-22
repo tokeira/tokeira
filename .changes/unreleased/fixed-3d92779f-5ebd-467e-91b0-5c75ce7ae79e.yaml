@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow calls that require a namespace now report an empty name as invalid after authorization, before checking request fields.
+time: 2026-12-22T00:09:10+00:00
+custom:
+    Slice: 3d92779f-5ebd-467e-91b0-5c75ce7ae79e

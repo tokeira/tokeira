@@ -160,6 +160,9 @@ pub enum AuthzDecision {
 }
 
 pub trait Authorizer: Send + Sync {
+    /// Ordinary claims may skip resource checks only for policies that opt in.
+    fn worker_preflight_is_final(&self) -> bool { false }
+
     /// Ok(_) is a decision; Err(_) is an authorizer failure, exposed verbatim iff
     /// expose_authorizer_errors, else the generic deny.
     fn authorize(&self, claims: Option<&Claims>, target: &CallTarget) -> Result<AuthzDecision, AuthzError>;
@@ -212,20 +215,14 @@ pub struct CallTarget<'a> {
 
 ### Action classification (edge)
 
-`Action` grows the missing per-RPC variants (operator search-attribute trio, remote-cluster trio,
-Nexus-endpoint five, standalone-activity eight, `DescribeMutableState`, and the twenty-two
-Schedule, Worker Deployment and `UpdateTaskQueueConfig` calls) and gains a total function:
-
-```rust
-impl Action {
-    /// Faithful to common/api/metadata.go:70-201 @ v1.31.0. Every variant maps; no default arm.
-    pub fn classification(&self) -> CallClassification { /* per-RPC table */ }
-}
-```
-
-The table is unit-tested against the non-negotiable rows in Requirement 4.4. `OperatorRead`/
-`OperatorWrite` remain only where they genuinely coincide with upstream classes; call sites whose
-upstream class differs (e.g. `GetNexusEndpoint` = cluster/Admin) move to their new variants.
+Each WorkflowService and OperatorService method has one `Action` with its full
+wire name and its own permission. Sharing a query, converting a reply to a
+failure or refusing a disabled feature does not change that action. For example,
+`ListWorkflowRules` requires namespace read access and `DeleteWorkflowRule`
+requires namespace write access. Neither grants a scoped Worker operation
+(`common/api/metadata.go:116-120,141-145,162-166,180-184,195-206 @ v1.32.0`).
+A test compares both services in the public descriptor set with the action
+catalog in both directions and exercises each method over gRPC.
 
 Health-check membership is keyed on **exact full method names** upstream
 (`frontend_api.go:8-11 @ v1.31.0`), so the classification also carries an `is_health_check` bit
@@ -262,25 +259,64 @@ pub trait Authenticator: Send + Sync {
   (`grpc/errors.rs:382-405`). The legacy `Unauthorized → UNAUTHENTICATED` mapping stays only for
   any pre-existing non-auth users; the auth path never produces it
   (`interceptor.go:43-51,260-263 @ v1.31.0`).
-- **Coverage closure**: the six bridge-direct CHASM handlers —
-  `start`/`describe`/`poll`/`request_cancel`/`terminate`/`delete_activity_execution`
-  (`grpc/workflow_service.rs:2827-3181`; `list`/`count` already delegate to the begin-guarded
-  domain layer) — call `begin` with new standalone-activity actions (classification
-  `metadata.go:91-98 @ v1.31.0`, noting `PollActivityExecution` is ReadOnly); AdminService
-  `DescribeMutableState` (`grpc/admin_service.rs:39-77`) calls `begin` under cluster/Admin.
-  The Schedule, Worker Deployment and `UpdateTaskQueueConfig` handlers work on the namespace's
-  stores from the gRPC adapter itself, so they share one adapter helper that calls `begin` with
-  the handler's own action as its first step, ahead of every request check and store access —
-  the order of v1.31.0's interceptor chain, where authorization runs before the namespace state
-  check and the handler (`service/frontend/fx.go:256-290 @ v1.31.0`). The HTTP API transcodes
-  into the same handlers, so it needs no separate check. The helper turns `begin`'s not-found
-  for an empty name into `INVALID_ARGUMENT` `Namespace not set on request.`, which is what the
-  state check answers for these calls (`namespace_validator.go:306-311 @ v1.31.0`).
-- **Task-token namespace identity + enforcement** (Requirement 6). Today every token-bearing
-  handler authorizes with `namespace = None` before decoding the token
-  (`crates/tokeira-edge/src/workflow_service.rs:3437` pattern), and no tokeira token carries a
-  namespace (`tokens.rs:24-60`, `nexus.rs:582-586`) — so namespace-scoped roles could never
-  authorize an SDK request that omits `namespace`. The fix, per Requirement 6.4:
+- **Admission covers every public call.** The HTTP API uses the same handlers.
+  An adapter that checks fields itself admits the request first and passes
+  the context to the operation. For a translated request, `translated` admits
+  only the error path. A successful translation leaves admission to the edge
+  method. A translation fault cannot route or reserve a poll slot. The call's
+  span and counters cover admission and execution together for workflow rules,
+  by-ID activity replies, activity lists and counts, and update polls. An
+  oversized heartbeat converted to a failure keeps the heartbeat's admission
+  and metric labels. A receiving owner admits a forwarded request itself
+  (`service/frontend/fx.go:294-305` and
+  `common/authorization/interceptor.go:160-184 @ v1.32.0`).
+- **Worker policy.** Temporal gives the authorizer the request with the
+  method and namespace. Tokeira checks those first so a denied call cannot
+  disclose a translation error. A custom authorizer also receives the
+  normalized resource with the same claims, so it can deny a particular
+  queue. Only a policy that declares its first decision final may skip this
+  check for ordinary claims. The default role policy needs only the method
+  and namespace. Scoped Worker credentials always require the target check
+  (`common/authorization/interceptor.go:160-174` and
+  `common/authorization/default_authorizer.go:45-64 @ v1.32.0`).
+- **Namespace selectors.** Authorization sees only the supplied name. A
+  `DescribeNamespace` by ID uses an empty name so a reader limited to one
+  namespace must use its name. Both ordinary and scoped denials precede the
+  ID lookup. A cluster reader can still see a tombstone
+  (`common/authorization/default_authorizer.go:45-64` and
+  `common/rpc/interceptor/namespace_validator.go:267-273 @ v1.32.0`).
+- **Redirection.** Tokeira serves a single cluster and ignores `xdc-redirection`.
+  It always uses the default lookup order, so a caller cannot change which
+  namespace is checked by disabling cross-cluster forwarding. Temporal skips
+  redirection when this header is false. The default lookup returns
+  `Namespace is empty.` for an empty name. Local namespace management calls
+  reach state validation and return `Namespace not set on request.` when
+  neither selector is present (`common/rpc/interceptor/redirection.go:27,34-46,259-275,363-375`,
+  `common/rpc/interceptor/namespace.go:44-50`, `common/namespace/nsregistry/registry.go:327-330`
+  and `common/rpc/interceptor/namespace_validator.go:35,266-320 @ v1.32.0`).
+- **Remote clusters.** Tokeira has no peer replication or remote membership
+  registry. It requires cluster administration for both changes and returns
+  `UNIMPLEMENTED` so an operator cannot mistake a local write for a working
+  replication relationship. Temporal supports both operations
+  (`common/api/metadata.go:200-201`, `service/frontend/operator_handler.go:604-614,684-696 @ v1.32.0`).
+- **Search attributes.** Registration admits one map and validates every
+  name and type before the first write. For example, a reserved `WorkflowId`
+  beside a valid alias prevents both writes. Standard names cannot be
+  removed. The engine resolves `WorkflowId` as a system column and seeds
+  `BuildIds` as a predefined field. Neither appears in the custom catalog.
+  Existing custom attributes with other reserved names can still be listed,
+  searched and removed. These include names starting with `Temporal` outside
+  the standard catalog, `NamespaceId`, `Memo`, `MemoEncoding` and
+  `VisibilityTaskKey` (`service/frontend/operator_handler.go:149-160,443-459`
+  and `common/searchattribute/sadefs/constants.go:126-143,170-199,299-310 @ v1.32.0`).
+  Type zero is a known enum value. After requiring a namespace, SQL skips
+  existing aliases and finds no field of type `Unspecified` for a new one.
+  For example, a new alias of type zero beside a valid alias returns
+  `INVALID_ARGUMENT` and writes neither entry
+  (`service/frontend/operator_handler.go:153-160,261-264,277-318`,
+  `service/frontend/errors.go:98` and
+  `common/searchattribute/sadefs/constants.go:253-269,370-373 @ v1.32.0`).
+- **Task-token namespace identity and enforcement** (Requirement 6).
   - The edge owns a generic private `NamespacedTaskToken<T>` JSON envelope with
     `#[serde(default)] namespace_id: Option<NamespaceId>` plus `#[serde(flatten)] token: T` for
     `WorkflowTaskToken` and `ActivityTaskToken`. The internal token structs stay unchanged:
@@ -305,13 +341,16 @@ pub trait Authenticator: Send + Sync {
       via `NamespaceCache::get_by_id` **before** authentication (upstream back-fills at
       position 5, ahead of auth at 8; malformed token here → `INVALID_ARGUMENT` pre-auth),
       then authenticate → authorize against the resolved name → resolve namespace state;
-    - **non-empty request namespace**: authenticate → authorize that name → resolve; token
-      decode + the post-load check (`validate_task_token_namespace`) follow, under the
-      `enableTokenNamespaceEnforcement` accessor (constant `true`) — a mismatch of two present
-      identities (compared by stable ID) →
-      `INVALID_ARGUMENT` `Operation requested with a token from a different namespace.`
-      (`namespace_validator.go:38,226-250,348-357 @ v1.31.0`; upstream's mismatch check is
-      post-auth at position 13, so unauthorized callers get `PERMISSION_DENIED` first).
+    - **non-empty request namespace**: authorize and look up the supplied name.
+      An unknown name returns `NOT_FOUND` before the decoder runs. For a known
+      name, a matching token ID already identifies the resolved record.
+      Look up any other ID before comparing identities and checking state.
+      An unknown ID returns `NOT_FOUND` for the ID. For a standalone
+      activity, the outer task namespace is checked before the handler
+      uses the component reference
+      (`common/rpc/interceptor/redirection.go:259-275`,
+      `common/rpc/interceptor/namespace.go:44-50` and
+      `common/rpc/interceptor/namespace_validator.go:208-217,233-257,349-364 @ v1.32.0`).
 - **Cross-namespace command authorization** (Requirement 8): in the `RespondWorkflowTaskCompleted`
   path, when the (conformance-only) gate is on, collect
   `(target_namespace, api)` pairs from SignalExternal/StartChild/RequestCancelExternal commands,
@@ -523,7 +562,8 @@ request fields), the stamped principal derives only from server-side authenticat
 | Authorizer error, expose off | `PERMISSION_DENIED` | generic (`:250-257`) |
 | Authorizer error, expose on | verbatim | the authorizer's own error (`:253-256`) |
 | Token `iss` absent / matching no configured issuer | `PERMISSION_DENIED` | generic (Deviation 3 strictness; Requirement 3.2) |
-| Token/request namespace mismatch | `INVALID_ARGUMENT` | `Operation requested with a token from a different namespace.` (`namespace_validator.go:38 @ v1.31.0`) |
+| Token with unknown namespace ID | `NOT_FOUND` | `Namespace {id} is not found.` (`common/namespace/nsregistry/registry.go:865-876 @ v1.32.0`) |
+| Token for a different known namespace | `INVALID_ARGUMENT` | `Operation requested with a token from a different namespace.` (`common/rpc/interceptor/namespace_validator.go:39,355-364 @ v1.32.0`) |
 | `tokeira-aws-v1.` bearer failing URL validation (scheme/host/action/expiry) | `PERMISSION_DENIED` | generic; internal diagnostic logged (Requirement 11.2) |
 | STS error / unreachable / non-matching ARN grants | `PERMISSION_DENIED` | generic, fail-closed; never exposed regardless of `expose_authorizer_errors` (Requirement 11.3, 3.7) |
 | Invalid `[policy.authorization]` (missing issuer fields, duplicate name/issuer, malformed grant, empty glob, empty `aws_iam.grants`) | boot failure | `ValidationError::Field` naming the field (Requirement 1.3) |

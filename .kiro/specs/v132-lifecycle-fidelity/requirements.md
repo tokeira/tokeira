@@ -1330,25 +1330,29 @@ and `RespondNexusTaskFailed`
 #### Acceptance Criteria
 
 1. WHEN a reply names its namespace, THE edge SHALL check the name length,
-   authenticate and authorize the caller, read the task token and resolve the
-   named namespace in that order (`service/frontend/fx.go:294-305` and
-   `common/rpc/interceptor/namespace_validator.go:37-40,111-137,202-217,233-257 @ v1.32.0`).
-   For example, a `RespondActivityTaskCompleted` with a 1,001-byte name gets
-   `INVALID_ARGUMENT` with "Namespace length exceeds limit." without calling
-   the authorizer. With the name `payments`, a denied caller gets
-   `PERMISSION_DENIED` even with unreadable bytes. An allowed caller gets
-   `INVALID_ARGUMENT` with "Error deserializing task token." for those bytes
-   or "Task token not set on request." for an empty token, even if `payments`
-   does not exist (`common/rpc/interceptor/namespace_validator.go:324-353 @ v1.32.0`).
+   authenticate and authorize the caller, look up the supplied name, read the
+   token, check its namespace and validate namespace state in that order
+   (`service/frontend/fx.go:294-305`, `common/rpc/interceptor/redirection.go:259-275`,
+   `common/rpc/interceptor/namespace.go:44-50` and
+   `common/rpc/interceptor/namespace_validator.go:37-40,111-137,208-217,233-257,324-364 @ v1.32.0`).
+   For example, a 1,001-byte name returns `INVALID_ARGUMENT` without a decision.
+   A denied completion for `payments` returns `PERMISSION_DENIED`. If authorized
+   and `payments` exists, unreadable bytes return `Error deserializing task token.`
+   and an empty token returns `Task token not set on request.` An empty
+   outer namespace ID in a standalone activity or Nexus token returns
+   `Namespace not set on request.` An unknown ID returns `NOT_FOUND` for
+   that ID. Only a known ID can produce a namespace mismatch
+   (`common/rpc/interceptor/namespace_validator.go:35,324-364` and
+   `common/namespace/nsregistry/registry.go:347-352,785-809,865-876 @ v1.32.0`).
 2. WHEN the namespace is empty, THE edge SHALL read the token first and authorize
    against the namespace it identifies. An empty or unreadable token fails before
    authorization (`common/rpc/interceptor/namespace_validator.go:111-155,324-353 @ v1.32.0`).
-3. WHEN an authorized reply names an unknown namespace and the token identifies
-   an existing one, THE edge SHALL return `NOT_FOUND` for the supplied name.
-   Temporal authorizes against the supplied name and uses the token namespace
-   despite the failed name lookup (`common/authorization/interceptor.go:160-174`
-   and `common/rpc/interceptor/namespace_validator.go:233-257,355-364 @ v1.32.0`).
-   Tokeira refuses the reply so it can act only in the authorized namespace.
+3. WHEN an authorized reply names an unknown namespace, THE edge SHALL
+   return `NOT_FOUND` for that name before reading the token. For example, an
+   unknown `billing` returns `Namespace billing is not found.` with an empty,
+   unreadable or valid token, including a token issued for `payments`
+   (`common/rpc/interceptor/redirection.go:259-275,363-375` and
+   `common/rpc/interceptor/namespace.go:44-50 @ v1.32.0`).
 4. WHEN an oversized activity heartbeat, completion or cancellation becomes an
    activity failure, THE edge SHALL authorize the original API once before
    conversion. Temporal converts the request in the handler after authorization

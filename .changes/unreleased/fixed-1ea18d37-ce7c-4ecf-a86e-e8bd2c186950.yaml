@@ -1,0 +1,5 @@
+kind: fixed
+body: AddSearchAttributes rejects reserved names before writing. Existing custom attributes with reserved names outside the standard catalog can still be listed, searched and removed.
+time: 2026-12-22T00:09:10+00:00
+custom:
+    Slice: 1ea18d37-ce7c-4ecf-a86e-e8bd2c186950

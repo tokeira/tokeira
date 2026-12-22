@@ -2553,7 +2553,11 @@ async fn worker_task_token_errors_with_either_standalone_setting() {
                         (&h.grpc, "default", token_error),
                         (&h.grpc, "", token_error),
                         (&scoped, "", token_error),
-                        (&h.grpc, "missing", token_error),
+                        (
+                            &h.grpc,
+                            "missing",
+                            (tonic::Code::NotFound, "Namespace missing is not found."),
+                        ),
                     ] {
                         let error = service
                             .$method(Request::new(workflowservice::$request {

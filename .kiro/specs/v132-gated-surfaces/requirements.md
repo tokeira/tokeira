@@ -286,8 +286,9 @@ namespace state.
    WHEN allowed, THE edge SHALL resolve the namespace and check its state before
    checking the execution. For example, a poll without an execution in `missing`
    yields `NOT_FOUND` with `Namespace missing is not found.` An empty namespace
-   yields `INVALID_ARGUMENT` with `Namespace not set on request.`
-   (`common/rpc/interceptor/namespace_validator.go:35,202-217,315-320 @ v1.32.0`).
+   yields `INVALID_ARGUMENT` with `Namespace is empty.`
+   (`common/rpc/interceptor/redirection.go:259-275`, `common/rpc/interceptor/namespace.go:44-50`
+   and `common/namespace/nsregistry/registry.go:327-330 @ v1.32.0`).
 2. WHEN the namespace passes admission, THE edge SHALL check the execution.
    A missing execution yields `INVALID_ARGUMENT` with `Execution is not set on request.`
    An empty workflow ID yields `WorkflowId is not set on request.` A nonempty run
@@ -471,10 +472,11 @@ advertises, so that I size and page completions the same way.
    refusing the disabled command on gRPC and both HTTP bindings. For example,
    an update in the unknown namespace `missing` returns `NOT_FOUND` with
    `Namespace missing is not found.` An empty name returns `INVALID_ARGUMENT`
-   with `Namespace not set on request.`
+   with `Namespace is empty.`
    (`service/frontend/fx.go:294-305,1064-1071`,
    `service/frontend/http_api_server.go:397-399,440-447`,
-   `common/rpc/interceptor/namespace_validator.go:35,202-217,315-320 @ v1.32.0`).
+   `common/rpc/interceptor/redirection.go:259-275`, `common/rpc/interceptor/namespace.go:44-50`
+   and `common/namespace/nsregistry/registry.go:327-330 @ v1.32.0`).
 
 ### Requirement 9: Event-group markers stored and served
 

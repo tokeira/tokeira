@@ -208,7 +208,16 @@ async fn schedule_attributes_use_the_registered_type_and_preserve_update_presenc
 
 async fn create_schedule_examples(stack: &ManualStack) {
     register(stack, NAME, IndexedValueType::Text).await;
-    register(stack, "TemporalScheduleInfoJSON", IndexedValueType::Text).await;
+    stack
+        .visibility
+        .0
+        .register_attr(
+            tokeira_types::DEFAULT_NAMESPACE_ID,
+            "TemporalScheduleInfoJSON".into(),
+            tokeira_projection::SearchAttrType::Text,
+        )
+        .await
+        .unwrap();
     let payload = |data: &str| common::Payload {
         metadata: [("encoding".into(), b"json/plain".to_vec())].into(),
         data: data.as_bytes().to_vec(),

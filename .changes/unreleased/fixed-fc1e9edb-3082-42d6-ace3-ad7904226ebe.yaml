@@ -1,0 +1,5 @@
+kind: fixed
+body: Worker replies naming a known namespace return NOT_FOUND if the task token identifies an unknown namespace.
+time: 2026-12-22T01:04:18+00:00
+custom:
+    Slice: fc1e9edb-3082-42d6-ace3-ad7904226ebe

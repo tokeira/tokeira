@@ -539,10 +539,12 @@ Terminate and Delete require write access (`common/api/metadata.go:92-106 @ v1.3
 Both HTTP bindings for each method use the same handler. Delete has only gRPC
 (`proto/upstream/temporal/api/workflowservice/v1/service.proto:1711-1719,1745-1752,1771-1778,1791-1798,1811-1818,1846-1854,2024-2032,2041`).
 
-An authorized caller gets `INVALID_ARGUMENT` `"Namespace not set on request."`
+An authorized caller gets `INVALID_ARGUMENT` `"Namespace is empty."`
 for an empty name and `NOT_FOUND` for an unknown name. Only registered and
 deprecated namespaces pass the state check
-(`common/rpc/interceptor/namespace_validator.go:35,42-55,315-320,366-385 @ v1.32.0`).
+(`common/rpc/interceptor/redirection.go:259-275`, `common/rpc/interceptor/namespace.go:44-50`,
+`common/namespace/nsregistry/registry.go:327-330` and
+`common/rpc/interceptor/namespace_validator.go:42-55,366-385 @ v1.32.0`).
 The handler then returns `UNIMPLEMENTED` `"Standalone Nexus operation is disabled"`
 even for an invalid poll wait stage (`chasm/lib/nexusoperation/frontend.go:34,118-126,319-321`
 and `chasm/lib/nexusoperation/config.go:32-36 @ v1.32.0`). The advertised capability
@@ -1618,7 +1620,7 @@ rejected.
 | Invalid callback expression | Configuration validation error | Startup fails with the field and expression |
 | External start without a template | Retryable delivery error | No request or operation transition |
 | Standalone RPC denied by policy | authorization | `PERMISSION_DENIED` |
-| Authorized standalone RPC with empty or unknown namespace | namespace validation | `INVALID_ARGUMENT` "Namespace not set on request." or `NOT_FOUND`, respectively |
+| Authorized standalone RPC with empty or unknown namespace | namespace validation | `INVALID_ARGUMENT` "Namespace is empty." or `NOT_FOUND`, respectively |
 | Admitted standalone RPC | edge refusal | `UNIMPLEMENTED` "Standalone Nexus operation is disabled" |
 
 ## Remaining differences from `1.32.0`

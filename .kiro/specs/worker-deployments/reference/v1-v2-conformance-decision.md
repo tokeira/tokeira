@@ -28,15 +28,17 @@ Concretely, tokeira answers:
 | `GetWorkerVersioningRules` | same v0.2 message |
 | `GetWorkerTaskReachability` | the **v0.2** message (see the quirk below) |
 
-Each status carries a `temporal.api.errordetails.v1.PermissionDeniedFailure` detail with an
-empty `reason`, matching `serviceerror.NewPermissionDenied(message, "")`, and is emitted
-**before any field validation** — inside the handler, upstream checks the gate first, before
-task-queue normalization or request-field validation. (Namespace *existence* is a different
-layer upstream: the frontend's `NamespaceValidatorInterceptor` runs before every handler, so an
-empty namespace gets `INVALID_ARGUMENT: Namespace not set on request.` and an unregistered one
-gets `NOT_FOUND` before the gate is ever consulted. tokeira does not model that interceptor —
-a pre-existing, repo-wide surface difference on degenerate inputs, not specific to these RPCs —
-so tokeira returns the gate rejection for those inputs too.)
+Tokeira authorizes each method and checks its namespace before the handler
+refuses the call. For example, a denied caller gets `PERMISSION_DENIED` with
+`Request unauthorized.` An authorized caller gets `INVALID_ARGUMENT` with
+`Namespace is empty.` for an empty name and `NOT_FOUND` for an unknown name
+(`service/frontend/fx.go:294-305`, `common/rpc/interceptor/redirection.go:259-275`,
+`common/rpc/interceptor/namespace.go:44-50` and
+`common/namespace/nsregistry/registry.go:327-330 @ v1.32.0`).
+The disabled feature refusal precedes task queue and other handler checks.
+It carries a `temporal.api.errordetails.v1.PermissionDeniedFailure` detail
+with an empty `reason` (`service/frontend/workflow_handler.go:5522-5685`,
+`service/frontend/errors.go:112-113` and `common/dynamicconfig/constants.go:1159-1173 @ v1.32.0`).
 
 ## Why: the factual case
 
@@ -57,10 +59,7 @@ themselves declare the deprecation (`service/frontend/errors.go:131-132`). Withi
 the gate check runs immediately after the request-nil check and **before** the handler's
 namespace lookup, task-queue normalization, or any field validation — a call with an invalid
 task queue or missing fields on a registered namespace gets `PERMISSION_DENIED`, not
-`INVALID_ARGUMENT`. (Namespace existence is validated *earlier* by the frontend's
-`NamespaceValidatorInterceptor` — `service/frontend/fx.go:276`,
-`common/rpc/interceptor/namespace_validator.go:308-313` — so on stock an empty or unregistered
-namespace errors before the gate; see "What this decision does NOT exclude".)
+`INVALID_ARGUMENT`.
 
 **The quirk:** `GetWorkerTaskReachability` is gated by the **v0.1 data flag** but returns the
 **v0.2 error message** (`workflow_handler.go:5491-5493`). Field-level conformance reproduces

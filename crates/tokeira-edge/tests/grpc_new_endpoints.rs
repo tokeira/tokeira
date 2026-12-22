@@ -2113,17 +2113,13 @@ async fn describe_namespace_missing_returns_not_found() {
 }
 
 #[tokio::test]
-async fn register_namespace_name_rule_matches_v1_31_0() {
+async fn register_namespace_retains_the_local_empty_name_error() {
     let store = Arc::new(InMemoryStore::default());
     let grpc = build_grpc(store).await;
 
-    // v1.31.0 applies NO character-set restriction to namespace names — its
-    // registry tests use names with spaces, and the conformance corpus
-    // registers parenthesised subtest-derived names
-    // (namespace_handler.go @ v1.31.0). Only empty and over-length reject.
-    // Both refusals come before the request's own checks, so a global flag
-    // and a missing retention do not outrank them
-    // (common/rpc/interceptor/namespace_validator.go:34, 124-129, 273-279 @ v1.31.0).
+    // Registration skips redirection, so its empty-name error comes
+    // from state validation before handler checks (common/rpc/interceptor/redirection.go:34-46
+    // and common/rpc/interceptor/namespace_validator.go:35,280-286 @ v1.32.0).
     for (namespace, text) in [
         ("", "Namespace not set on request."),
         ("x".repeat(1001).as_str(), "Namespace length exceeds limit."),

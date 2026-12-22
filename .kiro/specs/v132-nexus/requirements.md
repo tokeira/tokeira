@@ -506,8 +506,9 @@ appears.
      for `default`, an unknown name and an empty name
      (`common/authorization/interceptor.go:44-51,322-328 @ v1.32.0`).
    - WHEN authorized, THE edge SHALL return `INVALID_ARGUMENT`
-     `"Namespace not set on request."` for an empty name and `NOT_FOUND` for an
-     unknown name (`common/rpc/interceptor/namespace_validator.go:35,315-320 @ v1.32.0`).
+     `"Namespace is empty."` for an empty name and `NOT_FOUND` for an
+     unknown name (`common/rpc/interceptor/redirection.go:259-275`, `common/rpc/interceptor/namespace.go:44-50`
+     and `common/namespace/nsregistry/registry.go:327-330 @ v1.32.0`).
    - WHEN authorization and namespace validation succeed, THE edge SHALL return
      `UNIMPLEMENTED` `"Standalone Nexus operation is disabled"` before checking
      operation fields, even for an empty operation ID

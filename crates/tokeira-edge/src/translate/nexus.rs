@@ -22,8 +22,6 @@ use tokeira_types::{Payload, Payloads, TaskQueueName};
 
 #[derive(Debug, Error)]
 pub enum NexusTranslateError {
-    #[error("missing required field: {0}")]
-    MissingField(&'static str),
     /// Matching returns the partition error verbatim to the poller.
     #[error("{0}")]
     Partition(String),
@@ -108,9 +106,6 @@ struct NexusFailureEnvelope {
 pub fn poll_request_to_edge(
     req: workflowservice::PollNexusTaskQueueRequest,
 ) -> Result<PollNexusTaskQueueRequest, NexusTranslateError> {
-    if req.namespace.trim().is_empty() {
-        return Err(NexusTranslateError::MissingField("namespace"));
-    }
     let task_queue_present = req.task_queue.is_some();
     let task_queue = req.task_queue.unwrap_or_default();
     crate::grpc::translate::validate_queue_partition(

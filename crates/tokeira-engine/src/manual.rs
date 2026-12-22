@@ -31,6 +31,10 @@ pub struct ManualStack {
     pub workflow: WorkflowServiceGrpc,
     /// Direct OperatorService implementation, sharing namespace and policy state.
     pub operator: OperatorServiceGrpc,
+    // Fixtures for existing reserved aliases must seed the registry directly.
+    // The public operator API rejects new registrations under those names.
+    #[cfg(test)]
+    pub(super) visibility: super::chasm_extensions::VisibilityQueryStore,
     /// Retained production pass state; no pass runs until explicitly called.
     pub passes: ManualPasses,
     /// Cancels on drop; explicit teardown or a retained observer joins tasks.

@@ -1,0 +1,5 @@
+kind: fixed
+body: Worker replies for an unknown namespace return NOT_FOUND before checking the task token. Replies without a name still use the token first.
+time: 2026-12-22T00:09:10+00:00
+custom:
+    Slice: 43e2065d-bf22-4077-ba01-865353ec6e31

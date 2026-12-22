@@ -49,7 +49,7 @@
 use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{
         Arc, RwLock as StdRwLock,
         atomic::{AtomicUsize, Ordering},
@@ -61,6 +61,7 @@ use time::OffsetDateTime;
 use tokeira_clock::{Clock, system_clock};
 use tokeira_storage::{
     DeliveryOrder, DispatchableActivityTask, DispatchableWorkflowTask, StoredRoutingConfig,
+    WorkerDeploymentVersionKey,
 };
 use tokeira_types::{
     LogicalTaskSeq, NamespaceId, QueueKey, RunKey, ShardId, TaskQueueName, WorkerComputeQueueKey,
@@ -299,7 +300,13 @@ struct ActivityBrokerState {
     rate_limits: DispatchRateLimits,
     /// Each queue's poller-scaling limiter and add/dispatch rates.
     scaling: ScalingBook<QueueKey>,
+    waiting_routes: WaitingRoutes<ActivityRouting>,
 }
+
+/// Everything in a listing that decides where an activity queue's tasks wait: the
+/// queue's own split, and the versions that serve it, which keep the activities
+/// of the runs that are pinned to them.
+pub(crate) type ActivityRouting = (StoredRoutingConfig, BTreeSet<WorkerDeploymentVersionKey>);
 
 #[cfg(test)]
 #[path = "broker/activity_queue_home_retirement_tests.rs"]
@@ -330,6 +337,7 @@ impl Default for ActivityBrokerState {
             rate_origin: Instant::now(),
             rate_limits: DispatchRateLimits::default(),
             scaling: ScalingBook::default(),
+            waiting_routes: WaitingRoutes::default(),
         }
     }
 }
@@ -1538,12 +1546,8 @@ impl InMemoryBroker {
         }
         inner
             .general_ready
-            .iter()
-            .filter(|(waiting, _)| {
-                waiting.task_queue == unversioned.task_queue
-                    && waiting.namespace_id == unversioned.namespace_id
-            })
-            .flat_map(|(_, ready)| ready.iter().cloned())
+            .of_every_version(queue)
+            .cloned()
             .collect()
     }
 
@@ -3594,117 +3598,83 @@ impl InMemoryActivityBroker {
             .collect()
     }
 
-    /// Snapshot live-ready unversioned activities for authoritative rerouting.
-    ///
-    /// The caller resolves each task outside the broker lock because routing
-    /// may read durable run and deployment state. The subsequent selective
-    /// rekey applies only identities still present, closing the race with a
-    /// concurrent poll or grace demotion without making broker state authoritative.
-    pub(crate) async fn unversioned_ready_tasks(
+    /// Every activity that waits on `queue`'s task queue, under any version, if
+    /// the registry's listing `sequence` changes the queue's `routing`, and `None`
+    /// if it doesn't. The caller settles each with [`Self::settle_waiting_task`].
+    pub(crate) async fn waiting_under_old_routing(
         &self,
-        target: &QueueKey,
-    ) -> Vec<DispatchableActivityTask> {
-        let source = QueueKey {
-            namespace_id: target.namespace_id,
-            task_queue: target.task_queue.clone(),
-            task_kind: target.task_kind,
-            deployment: None,
-            build_id: None,
-        };
-        self.inner
-            .lock()
-            .await
-            .ready
-            .get(&source)
-            .map(|ready| ready.iter().map(|entry| entry.task.clone()).collect())
-            .unwrap_or_default()
+        queue: &QueueKey,
+        sequence: u64,
+        routing: impl FnOnce() -> ActivityRouting,
+    ) -> Option<Vec<TimestampedActivityTask>> {
+        let unversioned = default_queue(queue);
+        let mut inner = self.inner.lock().await;
+        inner
+            .waiting_routes
+            .supersede(&unversioned, sequence, routing)
+            .then(|| inner.ready.of_every_version(queue).cloned().collect())
     }
 
-    /// Selectively rekey live-ready unversioned activities after routing was
-    /// re-derived from authoritative state.
-    ///
-    /// Timestamps and deduplication identities are preserved: this is only a
-    /// disposable queue-coordinate correction, not a new task publication.
-    pub(crate) async fn reroute_unversioned_ready_tasks(
+    /// [`InMemoryBroker::settle_waiting_task`] for an activity, which also takes
+    /// the `revision` of the listing's decision: the start compares it with the
+    /// run's own.
+    pub(crate) async fn settle_waiting_task(
         &self,
-        target: &QueueKey,
-        routes: &HashMap<(RunKey, String, u32), QueueKey>,
-    ) {
-        if routes.is_empty() {
-            return;
-        }
-        let source = QueueKey {
-            namespace_id: target.namespace_id,
-            task_queue: target.task_queue.clone(),
-            task_kind: target.task_kind,
-            deployment: None,
-            build_id: None,
-        };
+        waiting: &TimestampedActivityTask,
+        (to, revision): (QueueKey, i64),
+        sequence: u64,
+    ) -> bool {
+        let from = &waiting.task.queue;
+        let key = incarnation(&waiting.task);
         let mut inner = self.inner.lock().await;
-        let Some(mut ready) = inner.ready.remove(&source) else {
-            return;
-        };
-        let mut kept = OrderedReady::default();
-        let mut destinations = HashSet::new();
-        while let Some(mut entry) = ready.pop_front() {
-            let order = entry
-                .task
-                .order
-                .expect("broker publication assigns activity delivery order");
-            let identity = (
-                entry.task.run_key,
-                entry.task.activity_id.clone(),
-                entry.task.attempt,
-            );
-            if let Some(queue) = routes.get(&identity)
-                && inner
-                    .offers
-                    .reroute(&incarnation(&entry.task), entry.token, queue)
-            {
-                entry.task.queue = queue.clone();
-                destinations.insert(queue.clone());
-                inner
-                    .ready
-                    .entry(queue.clone())
-                    .or_default()
-                    .insert(order, entry);
-            } else {
-                kept.insert(order, entry);
-            }
+        if !inner.waiting_routes.decides(&default_queue(from), sequence) {
+            return false;
         }
-        if !kept.is_empty() {
-            inner.ready.insert(source.clone(), kept);
+        if to == *from && revision == waiting.task.dispatch_revision {
+            return true;
         }
-        Self::emit_queue_depth(&inner, &source);
-        let wakes: Vec<_> = destinations
-            .iter()
-            .map(|queue| {
-                Self::emit_queue_depth(&inner, queue);
-                let wake = inner.wakes.entry(queue.clone()).or_default().clone();
-                #[cfg(any(test, feature = "test-support"))]
-                {
-                    (queue.clone(), wake)
-                }
-                #[cfg(not(any(test, feature = "test-support")))]
-                {
-                    wake
-                }
+        let Some(mut entry) = inner.ready.get_mut(from).and_then(|ready| {
+            ready.remove_where(|entry| {
+                incarnation(&entry.task) == key && entry.token == waiting.token
             })
-            .collect();
-        drop(inner);
-        for wake in wakes {
-            #[cfg(any(test, feature = "test-support"))]
-            let (queue, wake) = wake;
-            tokeira_storage::notify_hint!(
-                self.hint_gate.as_ref(),
-                wake,
-                notify_waiters,
-                "activity_poller",
-                ResourceKey::Queue(queue.clone()),
-                vec![ResourceKey::Queue(queue)],
-                Rediscovery::Pass("DiscoveryPass::run_once".into()),
-            );
+        }) else {
+            return true;
+        };
+        let settled = inner.offers.reroute(&key, entry.token, &to);
+        if settled {
+            entry.task.queue = to.clone();
+            entry.task.dispatch_revision = revision;
+            entry.source = activity_source(&entry.task);
         }
+        let order = entry
+            .task
+            .order
+            .expect("broker publication assigns activity delivery order");
+        inner
+            .ready
+            .entry(entry.task.queue.clone())
+            .or_default()
+            .insert(order, entry);
+        if !settled || to == *from {
+            return true;
+        }
+        Self::emit_queue_depth(&inner, from);
+        Self::emit_queue_depth(&inner, &to);
+        let wake = inner.wakes.entry(to.clone()).or_default().clone();
+        drop(inner);
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            wake,
+            notify_waiters,
+            "activity_poller",
+            ResourceKey::Queue(to.clone()),
+            vec![
+                ResourceKey::Queue(to.clone()),
+                ResourceKey::Run(key.run_key)
+            ],
+            Rediscovery::Pass("DiscoveryPass::run_once".into()),
+        );
+        true
     }
 
     /// Take a specific activity out of the ready queue by run key and activity
@@ -4665,6 +4635,18 @@ mod tests {
         assert_eq!(drained[&3].add_rate, drained[&3].dispatch_rate);
     }
 
+    /// Take every activity that waits on `to`'s task queue there.
+    async fn move_waiting_activities(broker: &InMemoryActivityBroker, to: &QueueKey) {
+        let waiting = broker
+            .waiting_under_old_routing(to, 1, ActivityRouting::default)
+            .await
+            .expect("the first listing decides");
+        assert!(!waiting.is_empty());
+        for task in &waiting {
+            assert!(broker.settle_waiting_task(task, (to.clone(), 0), 1).await);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_delay_before_the_first_dispatch_marks_only_real_activity_bands() {
         let broker = InMemoryActivityBroker::default();
@@ -4675,11 +4657,8 @@ mod tests {
             ..source.clone()
         };
         let task = activity_task(source);
-        let identity = (task.run_key, task.activity_id.clone(), task.attempt);
         broker.publish_activity_task(task, None).await.unwrap();
-        broker
-            .reroute_unversioned_ready_tasks(&target, &HashMap::from([(identity, target.clone())]))
-            .await;
+        move_waiting_activities(&broker, &target).await;
         broker.observe_worker_rate_limit(&target).await;
         tokio::time::advance(Duration::from_secs(1)).await;
         let ready = broker.backlog_stats_by_priority(&target).await;
@@ -4708,14 +4687,11 @@ mod tests {
             ..source.clone()
         };
         let task = named_activity_task(&source, "activity", priority(3, "", 0.0));
-        let identity = (task.run_key, task.activity_id.clone(), task.attempt);
         broker
             .publish_activity_task(task, None)
             .await
             .expect("publish activity");
-        broker
-            .reroute_unversioned_ready_tasks(&target, &HashMap::from([(identity, target.clone())]))
-            .await;
+        move_waiting_activities(&broker, &target).await;
         assert!(
             broker
                 .poll_activity_task(&target, Duration::ZERO)
@@ -5938,17 +5914,11 @@ mod tests {
             ..unversioned_activity.clone()
         };
         let task = activity_task(unversioned_activity.clone());
-        let identity = (task.run_key, task.activity_id.clone(), task.attempt);
         activity_broker
             .publish_activity_task(task, None)
             .await
             .unwrap();
-        activity_broker
-            .reroute_unversioned_ready_tasks(
-                &versioned_activity,
-                &HashMap::from([(identity, versioned_activity.clone())]),
-            )
-            .await;
+        move_waiting_activities(&activity_broker, &versioned_activity).await;
 
         assert_eq!(
             activity_broker

@@ -335,8 +335,9 @@ built with `--features conformance`.
       cover a ramp's share, a promotion beside a ramp for workflow tasks and
       activities, and a change in every direction between unversioned
       workers and two versions that already wait. Runtime tests cover a task
-      offered under the old routing and a cached task.
-    - _Requirements: 16.18–16.20_
+      offered under the old routing, a cached task, a change that overtakes
+      another, and dependent and independent activities of pinned runs.
+    - _Requirements: 16.18–16.21_
   - [x] 4.7 Checkpoint: bar green; `TestDeploymentVersionSuite`,
     `TestVersioning3FunctionalSuite`, `TestVersioning3OneTimeOverrideFunctionalSuite`
     and `TestWorkerDeploymentSuite` clean or classified three times; Ledger rows

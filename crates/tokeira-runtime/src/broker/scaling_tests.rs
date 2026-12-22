@@ -106,19 +106,14 @@ impl Fixture {
                 }
             }
             Self::Activity(broker) => {
-                let waiting = broker.unversioned_ready_tasks(target).await;
-                let routes = waiting
-                    .into_iter()
-                    .map(|task| {
-                        (
-                            (task.run_key, task.activity_id, task.attempt),
-                            target.clone(),
-                        )
-                    })
-                    .collect();
-                broker
-                    .reroute_unversioned_ready_tasks(target, &routes)
-                    .await;
+                let waiting = broker
+                    .waiting_under_old_routing(target, 1, ActivityRouting::default)
+                    .await
+                    .expect("the first listing decides");
+                for task in waiting {
+                    let route = (target.clone(), task.task.dispatch_revision);
+                    broker.settle_waiting_task(&task, route, 1).await;
+                }
             }
         }
     }
@@ -337,15 +332,11 @@ async fn a_moved_workflow_task_counts_where_its_run_does_now() {
 async fn a_rerouted_activity_still_counts_on_the_default_queue() {
     let [_, fixture] = Fixture::both();
     let blue = fixture.queue(Some("blue"));
-    let run_key = fixture
+    fixture
         .publish(&fixture.queue(None), TaskSource::Default)
         .await;
     tokio::time::advance(PAST_THE_RATE_WINDOW).await;
-    let Fixture::Activity(broker) = &fixture else {
-        unreachable!("the second fixture is the activity broker");
-    };
-    let routes = HashMap::from([((run_key, "activity".to_owned(), 1), blue.clone())]);
-    broker.reroute_unversioned_ready_tasks(&blue, &routes).await;
+    fixture.promote(&blue).await;
     let matched = fixture.poll(&blue).await;
     assert_eq!(
         fixture

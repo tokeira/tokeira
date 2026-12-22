@@ -15,6 +15,7 @@ use tokeira_kernel::deadline_after;
 
 use super::*;
 use crate::{
+    deployment_registry::RoutingSnapshot,
     successor::{
         LegacyInheritance, SuccessorCause, SuccessorPlan, SuccessorStartedEvent, SuccessorTiming,
         load_started_event_inputs,
@@ -864,72 +865,85 @@ fn auto_upgrade_target(
     }
 }
 
-/// Re-derive an activity task's disposable queue from authoritative run and
-/// Worker Deployment state.
-///
-/// Pinned dependent activities remain on the workflow's pinned version. A
-/// pinned activity whose queue has no membership in that version is independent
-/// and follows the activity queue's own current/ramping routing, as do
-/// AUTO_UPGRADE activities. Temporal makes this choice when the task is added
-/// to matching, including when an activity retry timer fires
-/// (`service/matching/task_queue_partition_manager.go:2144-2165,2186-2209
-/// @ v1.32.0`). Tokeira performs the equivalent derivation immediately before
-/// broker publication so durable run state, rather than a stored broker target,
-/// remains authoritative.
+/// Re-derive an activity task's disposable queue and dispatch revision from
+/// authoritative run and Worker Deployment state, as matching does when it adds a
+/// task. That includes the task that an activity's retry timer adds, so durable
+/// run state decides and not a stored broker target.
 pub(crate) async fn route_activity_task_queue(
     registry: Option<&DeploymentRegistry>,
     state: &WorkflowState,
-    mut queue: QueueKey,
+    queue: QueueKey,
     fallback_revision: i64,
 ) -> Result<(QueueKey, i64)> {
-    // A legacy build directive bypasses deployment selection even on a
-    // queue with a current version. Independent activities still follow
-    // the queue's rules (service/matching/task_queue_partition_manager.go:2214-2229,2278-2305 @ v1.32.0).
-    if state.effective_behavior() == VersioningBehavior::Unspecified
-        && queue.deployment.is_none()
-        && queue.build_id.as_ref().is_some_and(|id| !id.0.is_empty())
-    {
+    if has_legacy_build(state, &queue) {
         return Ok((queue, 0));
     }
     let Some(registry) = registry else {
         return Ok((queue, fallback_revision));
     };
+    let listing = registry.routing_snapshot(state.namespace_id).await?;
+    Ok(routed_activity_queue(&listing, state, queue))
+}
 
-    let effective_deployment = state.effective_deployment();
-    if state.effective_behavior() == VersioningBehavior::Pinned
-        && let Some(version) = effective_deployment
-        && registry
-            .version_has_activity_task_queue(
-                state.namespace_id,
-                &queue.task_queue.0,
-                &version.deployment_name,
-                &version.build_id,
-            )
-            .await?
-    {
-        queue.deployment = Some(DeploymentId(version.deployment_name.clone()));
-        queue.build_id = Some(BuildId(version.build_id.clone()));
-        return Ok((queue, 0));
+/// A legacy build directive bypasses deployment selection even on a queue with a
+/// current version. Independent activities still follow the queue's rules
+/// (service/matching/task_queue_partition_manager.go:2214-2229,2278-2305 @ v1.32.0).
+fn has_legacy_build(state: &WorkflowState, queue: &QueueKey) -> bool {
+    state.effective_behavior() == VersioningBehavior::Unspecified
+        && queue.deployment.is_none()
+        && queue.build_id.as_ref().is_some_and(|id| !id.0.is_empty())
+}
+
+/// Where one listing sends an activity of `state` that is dispatched to `queue`,
+/// and the revision of that decision.
+///
+/// A pinned run's activity stays on the pin if that version serves the queue.
+/// Otherwise it is independent and follows the queue's own split, as an
+/// auto-upgrade run's activity does. A run whose own revision is ahead of the
+/// queue's keeps its version within the same deployment, so an activity can't
+/// take its run back to a version that the run has just left. The default queue
+/// has no revision.
+/// (service/matching/task_queue_partition_manager.go:2139,2156-2209,2214-2240,2355-2374
+/// and service/history/worker_versioning_util.go:213-225 @ v1.32.0)
+pub(crate) fn routed_activity_queue(
+    listing: &RoutingSnapshot,
+    state: &WorkflowState,
+    mut queue: QueueKey,
+) -> (QueueKey, i64) {
+    if has_legacy_build(state, &queue) {
+        return (queue, 0);
     }
-
-    let routing = registry
-        .activity_task_routing_config(state.namespace_id, &queue.task_queue.0)
-        .await?;
-    let (target, revision) = routing_config_target_with_revision(&routing, &state.workflow_id);
-    match target {
-        Some(version) => {
-            queue.deployment = Some(DeploymentId(version.deployment_name));
-            queue.build_id = Some(BuildId(version.build_id));
-        }
+    let behavior = state.effective_behavior();
+    let pin = state.effective_deployment().filter(|version| {
+        behavior == VersioningBehavior::Pinned
+            && listing.serves_activities(&queue.task_queue.0, version)
+    });
+    let (target, revision) = match pin {
+        Some(version) => (Some(version.clone()), 0),
         None => {
-            queue.deployment = None;
-            queue.build_id = None;
-            // Matching leaves the default queue's dispatch revision at zero
-            // (service/matching/task_queue_partition_manager.go:2139,2215,2263-2267 @ v1.32.0).
-            return Ok((queue, 0));
+            // An unversioned run's directive carries no revision.
+            let directive_revision = state
+                .versioning_info
+                .as_ref()
+                .filter(|_| behavior != VersioningBehavior::Unspecified)
+                .map_or(0, |info| info.revision_number);
+            let routing = listing.activity_routing(&queue.task_queue.0);
+            let target = auto_upgrade_target(&routing, state, directive_revision);
+            (target.deployment_version, target.revision_number)
         }
-    }
-    Ok((queue, revision))
+    };
+    let revision = if target.is_some() { revision } else { 0 };
+    let (deployment, build) = target
+        .map(|version| {
+            (
+                DeploymentId(version.deployment_name),
+                BuildId(version.build_id),
+            )
+        })
+        .unzip();
+    queue.deployment = deployment;
+    queue.build_id = build;
+    (queue, revision)
 }
 
 fn version_key_to_ref(version: &WorkerDeploymentVersionKey) -> WorkerDeploymentVersionRef {
@@ -2425,8 +2439,7 @@ where
         }
         let (routing, sequence) = (routing(), listing.sequence());
         let (repo, broker) = (self.repo.clone(), self.broker.clone());
-        let cancel = self.runtime_shutdown.cancellation_token();
-        let reroute = async move {
+        self.until_shutdown(async move {
             for offer in waiting {
                 let (queue, source) = match repo.load_run(offer.task.run_key).await {
                     Ok(LoadedRun::Existing(state)) => {
@@ -2450,15 +2463,20 @@ where
                     return;
                 }
             }
-        };
+        });
+        Ok(())
+    }
+
+    /// Run `work` in the background and drop it when this runtime stops.
+    pub(super) fn until_shutdown(&self, work: impl Future<Output = ()> + Send + 'static) {
+        let cancel = self.runtime_shutdown.cancellation_token();
         let _task = self.runtime_shutdown.spawn(async move {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => {}
-                () = reroute => {}
+                () = work => {}
             }
         });
-        Ok(())
     }
 
     /// Start an offer received from another queue home. The receiver authorizes

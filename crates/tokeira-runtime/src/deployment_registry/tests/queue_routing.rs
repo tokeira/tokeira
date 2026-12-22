@@ -297,10 +297,12 @@ async fn routing_cache_coalesces_all_types_including_empty_namespaces() {
     assert_eq!(activity.unwrap(), StoredRoutingConfig::default());
     assert!(nexus.unwrap().key.build_id.is_none());
     assert!(
-        !registry
-            .version_has_activity_task_queue(ns, "q", "d", "C")
+        registry
+            .routing_snapshot(ns)
             .await
             .unwrap()
+            .activity_versions("q")
+            .is_empty()
     );
     assert!(registry.stats_deployments(ns).await.unwrap().is_empty());
     assert_eq!(store.reads.load(Ordering::Relaxed), 0);

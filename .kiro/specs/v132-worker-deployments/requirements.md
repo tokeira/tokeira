@@ -958,13 +958,13 @@ so that traffic and pinned workflow notifications agree.
     `common/nexus/failure.go:415-422` and
     `common/nexus/nexusrpc/server.go:158-159 @ v1.32.0`).
 18. WHEN a queue's routing changes, THE runtime SHALL give each workflow
-    task that waits there, and each activity that waits there for unversioned
-    workers, to the version that the task now routes to: a pinned task to its
-    pin, any other task to the version selected for its workflow ID, or to
-    unversioned workers when the routing names no version. For example, when green ramps to 25% over 40 waiting unversioned
-    tasks, green receives those whose workflow IDs the ramp selects and
-    unversioned workers receive the rest. When blue then becomes current it
-    receives the rest and green keeps its share
+    task and each activity that waits there, under any version, to the version
+    that it now routes to: a pinned task to its pin, any other task to the
+    version selected for its workflow ID, or to unversioned workers when the
+    routing names no version. For example, when green ramps to 25% over 40
+    waiting unversioned tasks, green receives those whose workflow IDs the ramp
+    selects and unversioned workers receive the rest. When blue then becomes
+    current it receives the rest and green keeps its share
     (`service/matching/task_queue_partition_manager.go:889-950,2122-2267,2460-2487 @ v1.32.0`).
 19. WHEN a poll takes a workflow task that no longer routes to the poll's
     version, THE runtime SHALL keep the poll waiting. IF the poll's node owns
@@ -976,7 +976,7 @@ so that traffic and pinned workflow notifications agree.
     pinned. For example, a cached task on blue goes to green's workers once
     green is current, and stays with blue when current is unset
     (`service/matching/task_queue_partition_manager.go:2168-2172,2214-2224,2263-2267 @ v1.32.0`).
-20. WHEN moving waiting workflow tasks, THE runtime SHALL read each waiting
+20. WHEN moving waiting tasks, THE runtime SHALL read each waiting
     run at most once for each change of the queue's routing that a node
     observes, however many polls arrive, and SHALL NOT hold up polls, starts
     or the routing change while it reads. WHEN routing changes again before
@@ -984,6 +984,17 @@ so that traffic and pinned workflow notifications agree.
     later change and stop applying the earlier one after at most one more run
     read. For example, when a ramp goes from 25% to 50% while the first tasks
     are moving, every task that 50% selects goes to the ramp's workers at once.
+21. WHEN routing an activity of a pinned run, THE runtime SHALL keep it on the
+    pin if that version's workers have polled the activity's queue, and
+    otherwise route it as that queue's own current and ramping versions say. The
+    first poll of the pin on that queue changes the queue's routing. WHEN an
+    activity's run has a higher routing revision than the version that its
+    queue selects, and that version belongs to the run's own deployment, THE
+    runtime SHALL route the activity to the run's version with the run's
+    revision. For example, the activities of a run that has just moved to green
+    stay with green while their queue still names blue
+    (`service/history/worker_versioning_util.go:213-225` and
+    `service/matching/task_queue_partition_manager.go:2156-2240,2355-2374 @ v1.32.0`).
 
 ### Requirement 17: Worker Deployment conflict tokens
 

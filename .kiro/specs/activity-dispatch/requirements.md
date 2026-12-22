@@ -267,6 +267,18 @@ backlog size, so that rediscovery can replace volatile delivery state safely.
    accumulation of offers for that range.
 7. WHEN offers are admitted or selected, THE broker SHALL preserve existing
    activity priority, fairness, rate-limit and worker-shutdown policy.
+8. WHILE an activity's run is moving to another deployment version, THE runtime
+   SHALL make no offer of the activity. WHEN the move ends, THE runtime SHALL
+   offer it at once, and by its next discovery pass if that offer is lost. For
+   example, green's poll takes an activity of a run on blue and starts the run's
+   move to green: the activity comes back to the poll when green has completed
+   the run's workflow task, and not before
+   (`service/matching/matching_engine.go:1067-1083` and
+   `service/history/workflow/workflow_task_state_machine.go:1339-1405 @ v1.32.0`).
+9. WHEN an owner refuses a start and the poll waits on, THE runtime SHALL NOT
+   look for work for that poll sooner than for a poll that was never offered
+   any. An activity that stays refused is therefore offered at most once for
+   each discovery pass.
 
 ### Requirement 4: The execution owner starts each incarnation safely
 

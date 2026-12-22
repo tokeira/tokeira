@@ -75,18 +75,23 @@ impl<R: RunRepository + 'static> Fixture<R> {
     /// Have blue and green poll the queue for one kind of task.
     pub(super) async fn serve(&self, task_queue_type: DeploymentTaskQueueType) {
         for build in ["blue", "green"] {
-            self.registry
-                .register_polled_deployment(RegisterPolledDeployment {
-                    namespace_id: self.queue.namespace_id,
-                    deployment_name: DeploymentName(DEPLOYMENT.into()),
-                    build_id: tokeira_storage::BuildId(build.into()),
-                    task_queue: self.queue.task_queue.0.clone(),
-                    task_queue_type,
-                    identity: "worker".into(),
-                })
-                .await
-                .unwrap();
+            self.register(build, task_queue_type).await;
         }
+    }
+
+    /// Have `build` poll the queue for one kind of task.
+    pub(super) async fn register(&self, build: &str, task_queue_type: DeploymentTaskQueueType) {
+        self.registry
+            .register_polled_deployment(RegisterPolledDeployment {
+                namespace_id: self.queue.namespace_id,
+                deployment_name: DeploymentName(DEPLOYMENT.into()),
+                build_id: tokeira_storage::BuildId(build.into()),
+                task_queue: self.queue.task_queue.0.clone(),
+                task_queue_type,
+                identity: "worker".into(),
+            })
+            .await
+            .unwrap();
     }
 
     /// Make `build` current, or unversioned workers when `None`, and leave the
@@ -107,7 +112,7 @@ impl<R: RunRepository + 'static> Fixture<R> {
         self.load_routing().await;
     }
 
-    async fn set_ramp(&self, build: &str, percentage: f32) {
+    pub(super) async fn set_ramp(&self, build: &str, percentage: f32) {
         self.registry
             .set_ramping_version(SetRamping {
                 namespace_id: self.queue.namespace_id,

@@ -1,0 +1,5 @@
+kind: fixed
+body: Activities that already wait move to a newly current or ramping version at once instead of about five seconds later, and a ramp takes only its share of them.
+time: 2026-12-22T11:00:00+00:00
+custom:
+    Slice: a10a169d-99fc-4319-ae09-224ff169c4b6

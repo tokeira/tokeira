@@ -103,6 +103,8 @@ mod activity_deadline_tests;
 #[cfg(test)]
 mod activity_queue_home_delivery_exploration_tests;
 #[cfg(test)]
+mod activity_redirect_tests;
+#[cfg(test)]
 mod activity_retirement_tests;
 #[cfg(test)]
 mod activity_start_preservation_tests;
@@ -170,7 +172,8 @@ pub use workflow_task::{PreparedWorkflowStart, continue_as_new_advice_policy};
 
 pub(crate) use activity::{
     ActivityRetryDecision, ActivityRetryDeps, ActivityRetryOutcome, ActivityRetryTarget,
-    activity_dispatch_task, activity_retry_decision, commit_activity_retry,
+    activity_dispatch_task, activity_retry_decision,
+    activity_start_rejected_by_in_flight_transition, commit_activity_retry,
     evaluate_activity_eligibility,
 };
 

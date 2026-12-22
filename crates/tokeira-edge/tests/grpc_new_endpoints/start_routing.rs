@@ -12,10 +12,20 @@ use tokio::task::JoinHandle;
 
 const DEPLOYMENT: &str = "orders";
 const QUEUE: &str = "start-routing";
+/// A task queue that no deployment serves. The activities that its runs schedule
+/// on [`QUEUE`] are independent: they follow that queue's routing alone.
+const UNVERSIONED: &str = "unversioned";
 
 struct Fixture {
     grpc: WorkflowServiceGrpc,
     runtime: Arc<TokeiraRuntime<InMemoryStore>>,
+}
+
+fn activities_of(build: Option<&str>) -> QueueKey {
+    QueueKey {
+        task_kind: TaskKind::Activity,
+        ..queue_of(build)
+    }
 }
 
 fn queue_of(build: Option<&str>) -> QueueKey {
@@ -28,25 +38,44 @@ fn queue_of(build: Option<&str>) -> QueueKey {
     }
 }
 
-fn queue() -> tokeira_proto::taskqueue::TaskQueue {
+fn queue(name: &str) -> tokeira_proto::taskqueue::TaskQueue {
     tokeira_proto::taskqueue::TaskQueue {
-        name: QUEUE.into(),
+        name: name.into(),
         ..Default::default()
     }
 }
 
-fn poll_request(build: Option<&str>, timeout: &str) -> Request<PollWorkflowTaskQueueRequest> {
-    let mut request = Request::new(PollWorkflowTaskQueueRequest {
-        namespace: "default".into(),
-        task_queue: Some(queue()),
-        identity: "worker".into(),
-        deployment_options: build.map(|build| worker_deployment_options(DEPLOYMENT, build)),
-        ..Default::default()
-    });
+fn within<T>(message: T, timeout: &str) -> Request<T> {
+    let mut request = Request::new(message);
     request
         .metadata_mut()
         .insert("grpc-timeout", timeout.parse().expect("ASCII timeout"));
     request
+}
+
+fn poll_request(build: Option<&str>, timeout: &str) -> Request<PollWorkflowTaskQueueRequest> {
+    let message = PollWorkflowTaskQueueRequest {
+        namespace: "default".into(),
+        task_queue: Some(queue(QUEUE)),
+        identity: "worker".into(),
+        deployment_options: build.map(|build| worker_deployment_options(DEPLOYMENT, build)),
+        ..Default::default()
+    };
+    within(message, timeout)
+}
+
+fn activity_poll_request(
+    build: Option<&str>,
+    timeout: &str,
+) -> Request<workflowservice::PollActivityTaskQueueRequest> {
+    let message = workflowservice::PollActivityTaskQueueRequest {
+        namespace: "default".into(),
+        task_queue: Some(queue(QUEUE)),
+        identity: "worker".into(),
+        deployment_options: build.map(|build| worker_deployment_options(DEPLOYMENT, build)),
+        ..Default::default()
+    };
+    within(message, timeout)
 }
 
 impl Fixture {
@@ -118,6 +147,50 @@ impl Fixture {
             .map(|execution| execution.workflow_id)
     }
 
+    async fn park_activity(
+        &self,
+        build: Option<&str>,
+    ) -> JoinHandle<workflowservice::PollActivityTaskQueueResponse> {
+        let (grpc, request) = (self.grpc.clone(), activity_poll_request(build, "70S"));
+        let poll = tokio::spawn(async move {
+            grpc.poll_activity_task_queue(request)
+                .await
+                .expect("a waiting poll")
+                .into_inner()
+        });
+        let broker = self.runtime.activity_broker();
+        while !broker
+            .queues_with_waiters()
+            .await
+            .contains(&activities_of(build))
+        {
+            tokio::task::yield_now().await;
+        }
+        poll
+    }
+
+    async fn waiting_activities(&self, build: Option<&str>) -> usize {
+        let broker = self.runtime.activity_broker();
+        broker.backlog_stats(&activities_of(build)).await.count
+    }
+
+    /// The workflows whose activities `build` receives until a poll ends empty.
+    async fn poll_all_activities(&self, build: Option<&str>) -> BTreeSet<String> {
+        let mut taken = BTreeSet::new();
+        loop {
+            let task = self
+                .grpc
+                .poll_activity_task_queue(activity_poll_request(build, "5S"))
+                .await
+                .expect("poll")
+                .into_inner();
+            let Some(execution) = task.workflow_execution else {
+                return taken;
+            };
+            taken.insert(execution.workflow_id);
+        }
+    }
+
     async fn poll_all(&self, build: Option<&str>) -> BTreeSet<String> {
         let mut taken = BTreeSet::new();
         while let Some(workflow) = self.poll(build).await {
@@ -126,12 +199,15 @@ impl Fixture {
         taken
     }
 
-    /// Start `workflow` and have an unversioned worker schedule one activity.
-    async fn start_with_activity(&self, workflow: &str) {
-        self.start(workflow).await;
+    /// Start `workflow` on `on` and have an unversioned worker schedule one
+    /// activity on [`QUEUE`].
+    async fn start_with_activity(&self, workflow: &str, on: &str) {
+        self.start_on(workflow, on).await;
+        let mut request = poll_request(None, "5S");
+        request.get_mut().task_queue = Some(queue(on));
         let task = self
             .grpc
-            .poll_workflow_task_queue(poll_request(None, "5S"))
+            .poll_workflow_task_queue(request)
             .await
             .expect("poll")
             .into_inner();
@@ -150,7 +226,7 @@ impl Fixture {
                                     activity_type: Some(tokeira_proto::common::ActivityType {
                                         name: "activity".into(),
                                     }),
-                                    task_queue: Some(queue()),
+                                    task_queue: Some(queue(QUEUE)),
                                     start_to_close_timeout: Some(prost_types::Duration {
                                         seconds: 600,
                                         nanos: 0,
@@ -169,6 +245,10 @@ impl Fixture {
     }
 
     async fn start(&self, workflow: &str) {
+        self.start_on(workflow, QUEUE).await;
+    }
+
+    async fn start_on(&self, workflow: &str, on: &str) {
         self.grpc
             .start_workflow_execution(Request::new(
                 workflowservice::StartWorkflowExecutionRequest {
@@ -177,7 +257,7 @@ impl Fixture {
                     workflow_type: Some(tokeira_proto::common::WorkflowType {
                         name: "example".into(),
                     }),
-                    task_queue: Some(queue()),
+                    task_queue: Some(queue(on)),
                     request_id: format!("start-{workflow}"),
                     ..Default::default()
                 },
@@ -326,25 +406,66 @@ async fn a_promotion_leaves_a_concurrent_ramp_its_share_of_the_waiting_activitie
     let f = Fixture::new().await;
     let (all, ramped) = workflows();
     for workflow in &all {
-        f.start_with_activity(workflow).await;
+        f.start_with_activity(workflow, QUEUE).await;
     }
     f.set_ramp("green", 25.0).await;
     f.set_current("blue").await;
 
-    let waiting = async |build| {
-        let queue = QueueKey {
-            task_kind: TaskKind::Activity,
-            ..queue_of(build)
-        };
-        f.runtime
-            .activity_broker()
-            .backlog_stats(&queue)
-            .await
-            .count
-    };
-    while waiting(None).await > 0 {
+    while f.waiting_activities(None).await > 0 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(waiting(Some("green")).await, ramped.len());
-    assert_eq!(waiting(Some("blue")).await, all.len() - ramped.len());
+    assert_eq!(f.waiting_activities(Some("green")).await, ramped.len());
+    assert_eq!(
+        f.waiting_activities(Some("blue")).await,
+        all.len() - ramped.len()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_routing_change_takes_waiting_activities_to_the_workers_that_already_wait() {
+    let builds = [None, Some("blue"), Some("green")];
+    for from in builds {
+        for to in builds.into_iter().filter(|to| *to != from) {
+            let f = Fixture::new().await;
+            f.set_current(from.unwrap_or_default()).await;
+            f.start_with_activity("waiting", UNVERSIONED).await;
+            let new = f.park_activity(to).await;
+
+            let changed = tokio::time::Instant::now();
+            f.set_current(to.unwrap_or_default()).await;
+            let task = new.await.unwrap();
+            assert_eq!(
+                task.workflow_execution
+                    .map(|execution| execution.workflow_id)
+                    .as_deref(),
+                Some("waiting"),
+                "{from:?} to {to:?}"
+            );
+            assert!(changed.elapsed().is_zero(), "{from:?} to {to:?}");
+            assert!(f.poll_all_activities(from).await.is_empty());
+        }
+    }
+}
+
+// The activities that wait under a named version are shared out like those that
+// wait for unversioned workers.
+#[tokio::test(start_paused = true)]
+async fn a_ramping_version_takes_only_its_share_of_a_versions_waiting_activities() {
+    for ramp in [25.0, 100.0] {
+        let f = Fixture::new().await;
+        let (all, share) = workflows();
+        let ramped = if ramp < 100.0 { share } else { all.clone() };
+        f.set_current("blue").await;
+        for workflow in &all {
+            f.start_with_activity(workflow, UNVERSIONED).await;
+        }
+        f.set_ramp("green", ramp).await;
+        // They move with the change, before any worker polls.
+        for _ in 0..1_000 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(f.waiting_activities(Some("green")).await, ramped.len());
+        assert_eq!(f.poll_all_activities(Some("green")).await, ramped);
+        assert_eq!(f.poll_all_activities(Some("blue")).await, &all - &ramped);
+    }
 }

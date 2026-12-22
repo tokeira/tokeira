@@ -168,8 +168,12 @@ retain the last actually examined key, not the SQL page's end. Each pass's froze
 cutoff excludes future retries; a later head pass includes newly due rows and
 insertions behind the old position.
 
-Register demand before immediate broker take. A drop guard unregisters on every
-exit, including cancellation. Retain an idle registration/pass for 30 seconds to
+Register demand before immediate broker take. The first poll for a version wakes
+discovery; another beside it changes nothing that discovery would find. A drop
+guard unregisters on every exit, including cancellation, and a poll that waits on
+after a refused start keeps its demand until it has registered again. The poll is
+then never new to discovery, so a refused offer can't make it look again at once.
+Retain an idle registration/pass for 30 seconds to
 bridge long-poll renewals, with bounded LRU eviction of idle registrations. Active
 registrations consume finite permits; excess new ranges return `RESOURCE_EXHAUSTED`
 without evicting another active poll. The broker's queue-home generation cancels
@@ -738,7 +742,7 @@ Capacity pauses preserve the next unexamined candidate and SQL failures retry.
 at most one retained entry per acquisition, all named capacities hold, and dropping
 volatile state never deletes wanted rows or prevents rediscovery.
 
-**Validates: Requirements 3.1, 3.2, 3.3, 3.4, 3.6**
+**Validates: Requirements 3.1, 3.2, 3.3, 3.4, 3.6, 3.8, 3.9**
 
 ### Property 6: Acquisition-scoped volatile state
 

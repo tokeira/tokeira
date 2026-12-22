@@ -33,17 +33,19 @@ use tokeira_kernel::deadline_after;
 use super::*;
 use crate::{
     ActivityStartOutcome, ActivityTaskStartRequest,
+    activity_discovery::ActivityPollDemand,
+    activity_offers::incarnation,
     lane::{KernelRejected, LaneHandle},
     runtime::workflow_task::{
         ResolvedWorkflowTaskTarget, poller_deployment_version,
-        resolve_workflow_task_target_version, route_activity_task_queue,
+        resolve_workflow_task_target_version, routed_activity_queue,
     },
 };
 use tokeira_kernel::{
     ActivityStartMode, ActivityStartRequest, VersionTarget, limits::RunLimitExceeded,
 };
 use tokeira_observability::OutcomeLabel;
-use tokeira_types::{TaskKind, WorkerTaskClass, WorkerTaskOrigin};
+use tokeira_types::{WorkerTaskClass, WorkerTaskOrigin};
 use tracing::Instrument as _;
 
 #[derive(Clone, Debug)]
@@ -163,7 +165,12 @@ fn transition_for_polled_activity_task(
     (poller.as_ref() == workflow || ahead).then(|| VersionTarget::from_deployment(poller))
 }
 
-fn activity_start_rejected_by_in_flight_transition(state: &WorkflowState) -> bool {
+/// Whether the run is moving to another version. No activity of the run starts
+/// until a workflow task completes on that version; the completion then offers
+/// the pending activities again
+/// (service/history/api/recordactivitytaskstarted/api.go:198-240 and
+/// service/history/workflow/workflow_task_state_machine.go:1391-1405 @ v1.32.0).
+pub(crate) fn activity_start_rejected_by_in_flight_transition(state: &WorkflowState) -> bool {
     state
         .versioning_info
         .as_ref()
@@ -348,54 +355,74 @@ impl<R> TokeiraRuntime<R>
 where
     R: RunRepository + 'static,
 {
-    /// Re-evaluate unversioned activity backlog after a deployment version first
-    /// registers this activity task queue.
+    /// Have each activity that waits on `queue`'s task queue wait for the version
+    /// that its routing names now, if that routing has changed. This is
+    /// [`Self::reroute_waiting_workflow_tasks`] for activities, with the same
+    /// costs and the same rule for a change that a later one overtakes.
     ///
-    /// v1.31.0 reprocesses already-spooled tasks when deployment user data
-    /// changes, so an activity initially classified as independent can become
-    /// dependent on its pinned workflow version before dispatch
-    /// (`TestPinnedWorkflowWithLateActivityPoller`; task-queue user-data change
-    /// handling in `service/matching/task_queue_partition_manager.go @
-    /// v1.31.0`). Tokeira applies the observable behavior to its disposable
-    /// bounded live offers, re-deriving every candidate from
-    /// authoritative run and deployment state.
-    pub async fn reprocess_unversioned_activity_backlog(&self, target: &QueueKey) -> Result<()> {
-        self.activity_discovery
-            .wake_family(target, tokio::time::Instant::now());
+    /// The routing includes the versions that serve the queue: once a pinned
+    /// run's own version polls it, an activity that was independent belongs to
+    /// the pin (service/matching/task_queue_partition_manager.go:2156-2209,2460-2487
+    /// @ v1.32.0). A change also wakes discovery, for activities whose offers
+    /// have expired while no worker of their version polled.
+    pub async fn reroute_waiting_activities(&self, queue: &QueueKey) -> Result<()> {
         let Some(registry) = self.deployment_registry() else {
             return Ok(());
         };
-        let source = QueueKey {
-            namespace_id: target.namespace_id,
-            task_queue: target.task_queue.clone(),
-            task_kind: TaskKind::Activity,
-            deployment: None,
-            build_id: None,
-        };
-
-        let mut routes = std::collections::HashMap::new();
-        for task in self.activity_broker.unversioned_ready_tasks(target).await {
-            let LoadedRun::Existing(state) = self.repo.load_run(task.run_key).await? else {
-                continue;
-            };
-            let (queue, _) = route_activity_task_queue(
-                Some(&registry),
-                &state,
-                task.queue.clone(),
-                task.dispatch_revision,
-            )
+        let listing = registry
+            .routing_after_local_writes(queue.namespace_id)
             .await?;
-            if queue != source {
-                routes.insert(
-                    (task.run_key, task.activity_id.clone(), task.attempt),
-                    queue,
-                );
-            }
+        let name = &queue.task_queue.0;
+        let routing = || {
+            (
+                listing.activity_routing(name),
+                listing.activity_versions(name),
+            )
+        };
+        let Some(waiting) = self
+            .activity_broker
+            .waiting_under_old_routing(queue, listing.sequence(), routing)
+            .await
+        else {
+            return Ok(());
+        };
+        self.activity_discovery
+            .wake_family(queue, tokio::time::Instant::now());
+        if waiting.is_empty() {
+            return Ok(());
         }
-        self.activity_broker
-            .reroute_unversioned_ready_tasks(target, &routes)
-            .await;
-
+        let (repo, broker) = (self.repo.clone(), self.activity_broker.clone());
+        self.until_shutdown(async move {
+            for offer in waiting {
+                let task = &offer.task;
+                let route = match repo.load_run(task.run_key).await {
+                    // A replaced attempt is dispatched afresh, so its offer stays
+                    // where it is until a start refuses it or it expires.
+                    Ok(LoadedRun::Existing(state)) => state
+                        .activities
+                        .get(&task.activity_id)
+                        .map(|activity| activity_dispatch_task(task.run_key, &state, activity))
+                        .filter(|current| incarnation(current) == incarnation(task))
+                        .map(|current| routed_activity_queue(&listing, &state, current.queue)),
+                    Ok(LoadedRun::Absent) => None,
+                    Err(error) => {
+                        tracing::warn!(
+                            ?error,
+                            run_key = %task.run_key.0,
+                            "failed to reroute a waiting activity; discovery will"
+                        );
+                        None
+                    }
+                };
+                let route = route.unwrap_or_else(|| (task.queue.clone(), task.dispatch_revision));
+                if !broker
+                    .settle_waiting_task(&offer, route, listing.sequence())
+                    .await
+                {
+                    return;
+                }
+            }
+        });
         Ok(())
     }
 
@@ -464,6 +491,10 @@ where
     ) -> Result<Option<StartedActivityTask>> {
         tokio::pin!(wake);
         let mut deadline = tokio::time::Instant::now() + timeout_after;
+        // One demand lasts as long as the poll. A new demand has discovery look at
+        // once, so a poll that gave its demand up after each refused start would
+        // be offered the refused activity again with no time in between.
+        let mut demand = None;
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -471,6 +502,7 @@ where
             }
             let Some(offer) = self
                 .poll_activity_task_offer_until_woken(
+                    &mut demand,
                     queue.clone(),
                     worker_identity.clone(),
                     deadline - now,
@@ -594,6 +626,7 @@ where
         timeout_after: tokio::time::Duration,
     ) -> Result<Option<ActivityTaskOffer>> {
         self.poll_activity_task_offer_until_woken(
+            &mut None,
             queue,
             worker_identity,
             timeout_after,
@@ -602,8 +635,11 @@ where
         .await
     }
 
+    /// Wait for one offer. `demand` is the poll's standing request to discovery:
+    /// it moves to the queue's present home here, and ends when the caller drops it.
     async fn poll_activity_task_offer_until_woken(
         &self,
+        demand: &mut Option<ActivityPollDemand>,
         queue: QueueKey,
         worker_identity: WorkerIdentity,
         timeout_after: tokio::time::Duration,
@@ -613,11 +649,13 @@ where
         let home =
             crate::discovery::QueueHomeProvider::local_home(self.discovery.1.as_ref(), &queue)
                 .ok_or_else(|| anyhow::anyhow!("activity queue home is not active"))?;
-        let _demand = self.activity_discovery.register_poll(
+        // The new registration counts before the old one is released, so to
+        // discovery this is one poll that never went away.
+        *demand = Some(self.activity_discovery.register_poll(
             queue.clone(),
             home,
             tokio::time::Instant::now(),
-        )?;
+        )?);
         // A wake ends the wait because other work became pollable, not because
         // the poll timed out, so it records neither outcome.
         let mut woken = false;
@@ -3239,7 +3277,10 @@ pub(crate) mod tests {
         WorkflowRuleRecord, WorkflowRuleTrigger, WorkflowType,
     };
 
-    use crate::{RegisterPolledDeployment, SetCurrent};
+    use crate::{
+        RegisterPolledDeployment, SetCurrent,
+        runtime::{start_routing_tests::settle, workflow_task::route_activity_task_queue},
+    };
 
     use super::*;
 
@@ -3798,7 +3839,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn late_pinned_activity_poller_reprocesses_unversioned_ready_task() {
+    async fn a_late_poll_of_the_pin_takes_its_activity_from_unversioned_workers() {
         let repo = Arc::new(InMemoryStore::default());
         let runtime = TokeiraRuntime::new(
             repo.clone(),
@@ -3831,9 +3872,10 @@ pub(crate) mod tests {
             ..source.clone()
         };
         runtime
-            .reprocess_unversioned_activity_backlog(&target)
+            .reroute_waiting_activities(&target)
             .await
-            .expect("reprocess late activity membership");
+            .expect("reroute after a late activity membership");
+        settle().await;
 
         assert_eq!(
             runtime.activity_broker.backlog_stats(&source).await.count,
@@ -3868,7 +3910,10 @@ pub(crate) mod tests {
         let registry = runtime
             .deployment_registry()
             .expect("deployment registry configured");
-        let state = auto_upgrade_state("v1");
+        let mut state = auto_upgrade_state("v1");
+        // The run moved to v1 when the registry's first change made it current.
+        let info = state.versioning_info.as_mut().expect("a versioned run");
+        info.revision_number = 1;
         let namespace_id = state.namespace_id;
         for build_id in ["v1", "v2"] {
             register_activity_version(
@@ -3977,6 +4022,49 @@ pub(crate) mod tests {
                     "{queue:?}"
                 );
             }
+        }
+    }
+
+    // A run that has just moved to v2 at revision 10 sends its activities to v2,
+    // although the activity queue has only heard of v1 at a lower revision.
+    // Another deployment's routing decides for itself, and an unversioned queue
+    // always uses the default workers
+    // (service/matching/task_queue_partition_manager.go:2214-2240,2355-2374 @ v1.32.0).
+    #[tokio::test]
+    async fn an_activity_keeps_the_version_of_a_run_that_is_ahead_of_its_queue() {
+        for (deployment, current, own_revision, expected) in [
+            ("deployment", Some("v1"), 10, (Some("v2"), 10)),
+            ("deployment", Some("v1"), 0, (Some("v1"), 1)),
+            ("other", Some("v1"), 10, (Some("v1"), 1)),
+            ("deployment", None, 10, (None, 0)),
+        ] {
+            let repo = Arc::new(InMemoryStore::default());
+            let registry = quiet_runtime(repo.clone())
+                .with_worker_deployment_repository(repo)
+                .deployment_registry()
+                .expect("deployment registry configured");
+            let mut state = auto_upgrade_state("v2");
+            let info = state.versioning_info.as_mut().expect("a versioned run");
+            info.revision_number = own_revision;
+            let queue = QueueKey {
+                namespace_id: state.namespace_id,
+                ..activity_queue(None, None)
+            };
+            let (namespace_id, name) = (state.namespace_id, &queue.task_queue.0);
+            register_activity_version(&registry, namespace_id, deployment, "v1", name).await;
+            if let Some(build) = current {
+                set_current_activity_version(&registry, namespace_id, deployment, build).await;
+            }
+            let (routed, revision) =
+                route_activity_task_queue(Some(&registry), &state, queue, own_revision)
+                    .await
+                    .expect("route the activity");
+            let build = routed.build_id.as_ref().map(|build| build.0.as_str());
+            assert_eq!(
+                (build, revision),
+                expected,
+                "{deployment} at {own_revision}"
+            );
         }
     }
 

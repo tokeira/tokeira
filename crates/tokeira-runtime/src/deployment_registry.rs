@@ -684,6 +684,58 @@ impl RoutingSnapshot {
             .unwrap_or_default()
     }
 
+    /// Auto-upgrade and independent activities use this queue's own split.
+    /// service/matching/task_queue_partition_manager.go:2144-2165,2186-2196 @ v1.32.0
+    pub(crate) fn activity_routing(&self, queue: &str) -> StoredRoutingConfig {
+        self.routing(queue, DeploymentTaskQueueType::Activity)
+            .unwrap_or_default()
+    }
+
+    /// The versions whose workers have polled an activity queue. A pinned run
+    /// keeps its activities on its pin only if the pin is one of them; otherwise
+    /// they follow the queue's own split
+    /// (service/matching/task_queue_partition_manager.go:2144-2165 @ v1.32.0).
+    pub(crate) fn activity_versions(&self, queue: &str) -> BTreeSet<WorkerDeploymentVersionKey> {
+        let queue = VersionTaskQueue {
+            name: task_queue_family_name(queue).to_owned(),
+            task_queue_type: DeploymentTaskQueueType::Activity,
+        };
+        self.records
+            .iter()
+            .flat_map(|record| {
+                record
+                    .versions
+                    .iter()
+                    .filter(|(_, version)| version.polled_task_queues.contains(&queue))
+                    .map(|(build_id, _)| WorkerDeploymentVersionKey {
+                        deployment_name: record.name.clone(),
+                        build_id: build_id.clone(),
+                    })
+            })
+            .collect()
+    }
+
+    /// Whether `version` is one of [`Self::activity_versions`].
+    pub(crate) fn serves_activities(
+        &self,
+        queue: &str,
+        version: &tokeira_kernel::WorkerDeploymentVersionRef,
+    ) -> bool {
+        self.records
+            .iter()
+            .find(|record| record.name.0 == version.deployment_name)
+            .is_some_and(|record| {
+                serves_queue(
+                    record,
+                    &BuildId(version.build_id.clone()),
+                    &VersionTaskQueue {
+                        name: task_queue_family_name(queue).to_owned(),
+                        task_queue_type: DeploymentTaskQueueType::Activity,
+                    },
+                )
+            })
+    }
+
     fn routing(&self, queue: &str, kind: DeploymentTaskQueueType) -> Option<StoredRoutingConfig> {
         queue_routing(
             &self.records,
@@ -1778,8 +1830,10 @@ impl DeploymentRegistry {
         Some(snapshot.workflow_routing(task_queue))
     }
 
-    /// Auto-upgrade and independent activities use this queue's own split.
-    /// service/matching/task_queue_partition_manager.go:2144-2165,2186-2196 @ v1.32.0
+    /// [`RoutingSnapshot::activity_routing`] from the listing that an activity
+    /// queue may use now. Production routes from the listing itself, which also
+    /// says which versions serve the queue.
+    #[cfg(test)]
     pub(crate) async fn activity_task_routing_config(
         &self,
         namespace_id: NamespaceId,
@@ -1788,40 +1842,7 @@ impl DeploymentRegistry {
         Ok(self
             .routing_snapshot(namespace_id)
             .await?
-            .routing(task_queue, DeploymentTaskQueueType::Activity)
-            .unwrap_or_default())
-    }
-
-    /// Whether one concrete deployment version has polled an activity queue.
-    ///
-    /// A pinned workflow uses its pinned version only for dependent activities.
-    /// If this membership is absent, v1.31.0 ignores the pinned directive for
-    /// that activity and routes it through the activity queue's current version
-    /// (`service/matching/task_queue_partition_manager.go:getPhysicalQueuesForAdd
-    /// @ v1.31.0`).
-    pub(crate) async fn version_has_activity_task_queue(
-        &self,
-        namespace_id: NamespaceId,
-        task_queue: &str,
-        deployment_name: &str,
-        build_id: &str,
-    ) -> Result<bool, RegistryError> {
-        Ok(self
-            .routing_snapshot(namespace_id)
-            .await?
-            .records
-            .iter()
-            .find(|record| record.name.0 == deployment_name)
-            .is_some_and(|record| {
-                serves_queue(
-                    record,
-                    &BuildId(build_id.to_owned()),
-                    &VersionTaskQueue {
-                        name: task_queue_family_name(task_queue).to_string(),
-                        task_queue_type: DeploymentTaskQueueType::Activity,
-                    },
-                )
-            }))
+            .activity_routing(task_queue))
     }
 
     /// Load every version summary, failing if any controller cannot be read.

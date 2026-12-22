@@ -119,7 +119,7 @@ where
 {
     let rerouted = match queue.task_kind {
         TaskKind::Workflow => runtime.reroute_waiting_workflow_tasks(queue).await,
-        TaskKind::Activity => runtime.reprocess_unversioned_activity_backlog(queue).await,
+        TaskKind::Activity => runtime.reroute_waiting_activities(queue).await,
     };
     if let Err(error) = rerouted {
         // Poll admission remains available: the durable run/dispatch

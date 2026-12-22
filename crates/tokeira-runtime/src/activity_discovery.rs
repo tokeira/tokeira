@@ -475,9 +475,11 @@ impl ActivityDiscoveryRegistry {
                 running: false,
                 capacity_blocked: false,
             });
-        if entry.demands.is_empty() && !entry.running {
-            // Renewal preserves a partial pass, but a new poll need not wait
-            // out the idle period of an exhausted pass before rediscovery.
+        if !entry.demands.contains_key(&queue) && !entry.running {
+            // Renewal preserves a partial pass, but the first poll for a version
+            // need not wait out the idle period of an exhausted pass: that pass
+            // left this version's activities alone. A poll beside another for
+            // the same version changes nothing that discovery would find.
             entry.next_slice = now;
         }
         *entry.demands.entry(queue.clone()).or_default() += 1;

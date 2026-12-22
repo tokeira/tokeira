@@ -285,6 +285,16 @@ impl<T: Ready> ReadyQueues<T> {
         self.queues.values_mut()
     }
 
+    /// Every task on a queue of `queue`'s name, whichever version it waits for.
+    pub(super) fn of_every_version(&self, queue: &QueueKey) -> impl Iterator<Item = &T> {
+        self.names
+            .get(&name(queue))
+            .into_iter()
+            .flatten()
+            .filter_map(|named| self.queues.get(named))
+            .flat_map(OrderedReady::iter)
+    }
+
     /// The ready work that a poll on `queue` reads, by source: the default
     /// queue's, on every queue of this name, and `queue`'s own.
     ///

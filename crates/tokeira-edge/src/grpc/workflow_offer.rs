@@ -249,7 +249,10 @@ where
         let offer = request.uri().path() == OFFER_PATH;
         let outbound = request.uri().path() == OUTBOUND_PATH;
         let activity_start = request.uri().path() == super::activity_dispatch::START_PATH;
-        if !offer && !activity_offer && !outbound && !activity_start {
+        // Another node's question about pollers has an offer's credentials,
+        // deadline and share of the handlers.
+        let find = request.uri().path() == super::version_pollers::FIND_PATH;
+        if !offer && !activity_offer && !outbound && !activity_start && !find {
             return Box::pin(self.inner.call(request));
         }
         let start = tokio::time::Instant::now();
@@ -379,9 +382,10 @@ where
 
     fn call(&mut self, request: Request<Body>) -> Self::Future {
         let budget = match request.uri().path() {
-            OFFER_PATH | OUTBOUND_PATH | super::activity_dispatch::offer::OFFER_PATH => {
-                Some(MAX_OFFER_RESPONSE_BYTES)
-            }
+            OFFER_PATH
+            | OUTBOUND_PATH
+            | super::activity_dispatch::offer::OFFER_PATH
+            | super::version_pollers::FIND_PATH => Some(MAX_OFFER_RESPONSE_BYTES),
             super::activity_dispatch::START_PATH => Some(super::activity_dispatch::MAX_RESPONSE),
             _ => None,
         };
@@ -536,7 +540,8 @@ mod tests {
     use proptest::prelude::*;
     use tokeira_auth::peer::PeerMaterial;
     use tokeira_proto::internal::runtime::{
-        OfferRouting, OfferVersionDirective, StartWorkflowTaskRequest, StartWorkflowTaskResponse,
+        FindPolledBuildsRequest, FindPolledBuildsResponse, OfferRouting, OfferVersionDirective,
+        StartWorkflowTaskRequest, StartWorkflowTaskResponse,
         workflow_task_dispatch_server::{WorkflowTaskDispatch, WorkflowTaskDispatchServer},
     };
 
@@ -608,6 +613,13 @@ mod tests {
         ) -> Result<tonic::Response<OfferWorkflowTaskResponse>, Status> {
             validate_request(request.get_ref())?;
             Err(Status::unavailable("admission unavailable"))
+        }
+
+        async fn find_polled_builds(
+            &self,
+            _: tonic::Request<FindPolledBuildsRequest>,
+        ) -> Result<tonic::Response<FindPolledBuildsResponse>, Status> {
+            Ok(tonic::Response::new(FindPolledBuildsResponse::default()))
         }
 
         async fn start_workflow_task(

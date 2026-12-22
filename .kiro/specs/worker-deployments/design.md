@@ -124,7 +124,7 @@ flowchart LR
     Edge --> Adapter["WorkerDeploymentRuntimeApi<br/>(adapter)"]
     Adapter --> RtReg["runtime::deployment_registry<br/>(pure state machine + CAS)"]
     RtReg --> Store[("WorkerDeploymentRepository<br/>(tokeira-storage, durable)")]
-    RtReg --> Pollers["WorkerRegistry<br/>(poller-presence, live)"]
+    RtReg --> Pollers["WorkerRegistry of each queue's home<br/>(poller-presence, live)"]
     RtReg --> Outcome["DeploymentMutationOutcome / DeploymentView"]
     Outcome --> Translate["deployment DTO → proto<br/>(free functions)"]
     Translate --> Client
@@ -134,7 +134,7 @@ The edge handler validates inputs, resolves the namespace (`NOT_FOUND` if absent
 and calls the runtime adapter. The runtime loads the current registry record, runs
 the **pure** transition (CAS / precondition checks / state mutation), and persists via
 the repository's compare-and-swap write. Poller-presence checks read the live
-`WorkerRegistry`. The runtime returns a view DTO; the edge translates it to proto with
+`WorkerRegistry` of the home of each task queue. The runtime returns a view DTO; the edge translates it to proto with
 free functions.
 
 ### Routing-application path (Requirement 9, consumed by dispatch)

@@ -1,0 +1,387 @@
+//! A version whose workers poll another node, seen from the node that decides
+//! whether the version can go.
+
+use super::*;
+
+const DEPLOYMENT: &str = "d";
+
+/// The home of a version's queues, with the record of the polls it received.
+/// While `silent`, it gives no answer.
+#[derive(Debug)]
+struct OtherNode {
+    registry: DeploymentRegistry,
+    silent: AtomicBool,
+    asked: Mutex<Vec<(BTreeSet<String>, BTreeSet<String>)>>,
+    /// Registered and polled while the first question is on its way.
+    late: Mutex<Option<(RegisterPolledDeployment, WorkerTaskClass)>>,
+}
+
+#[async_trait::async_trait]
+impl PeerPollRecords for OtherNode {
+    async fn recently_polled(
+        &self,
+        namespace_id: NamespaceId,
+        deployment: &DeploymentName,
+        builds: &BTreeSet<BuildId>,
+        queues: &BTreeSet<String>,
+        workflow_only: bool,
+    ) -> PeerPolls {
+        self.asked.lock().unwrap().push((
+            builds.iter().map(|build| build.0.clone()).collect(),
+            queues.clone(),
+        ));
+        let polled = |build: &&BuildId| {
+            let now = self.registry.now();
+            let queues = queues.iter();
+            self.registry
+                .polled_here(namespace_id, deployment, build, queues, workflow_only, now)
+        };
+        let answer = if self.silent.load(Ordering::SeqCst) {
+            PeerPolls {
+                unanswered: queues.clone(),
+                ..Default::default()
+            }
+        } else {
+            PeerPolls {
+                polled: builds.iter().filter(polled).cloned().collect(),
+                ..Default::default()
+            }
+        };
+        let late = self.late.lock().unwrap().take();
+        if let Some((poll, kind)) = late {
+            let (build, queue) = (poll.build_id.0.clone(), poll.task_queue.clone());
+            self.registry
+                .register_polled_deployment(poll)
+                .await
+                .unwrap();
+            record_poll(&self.registry, namespace_id, &build, &queue, kind);
+        }
+        answer
+    }
+}
+
+struct Cluster {
+    ns: NamespaceId,
+    clock: Arc<AdjustableClock>,
+    store: Arc<InMemoryStore>,
+    /// Serves the request. No worker polls it.
+    serving: DeploymentRegistry,
+    home: Arc<OtherNode>,
+}
+
+impl Cluster {
+    fn new() -> Self {
+        let clock = Arc::new(AdjustableClock(Mutex::new(OffsetDateTime::UNIX_EPOCH)));
+        let store = Arc::new(InMemoryStore::default());
+        let node = || {
+            DeploymentRegistry::with_clock_and_repositories(
+                store.clone(),
+                store.clone(),
+                WorkerRegistry::default(),
+                clock.clone(),
+            )
+        };
+        let (serving, home) = (node(), node());
+        let home = Arc::new(OtherNode {
+            registry: home,
+            silent: AtomicBool::new(false),
+            asked: Mutex::default(),
+            late: Mutex::default(),
+        });
+        serving.set_peer_poll_records(home.clone());
+        Self {
+            ns: NamespaceId::new(),
+            clock,
+            store,
+            serving,
+            home,
+        }
+    }
+
+    fn registration(&self, build: &str, queue: &str) -> RegisterPolledDeployment {
+        register_polled_cmd(
+            self.ns,
+            DEPLOYMENT,
+            build,
+            queue,
+            DeploymentTaskQueueType::Workflow,
+        )
+    }
+
+    async fn delete(&self, build: &str) -> Result<(), RegistryError> {
+        self.serving
+            .delete_version(delete_version_cmd(
+                self.ns,
+                DEPLOYMENT,
+                Some(build),
+                "",
+                false,
+            ))
+            .await
+    }
+
+    async fn record(&self) -> StoredWorkerDeployment {
+        let key = deployment_key(self.ns, DEPLOYMENT);
+        self.store.load_deployment(&key).await.unwrap().unwrap()
+    }
+
+    /// Fill the deployment to its version limit, oldest first, with a queue each.
+    async fn fill(&self) {
+        let create = create_cmd(self.ns, DEPLOYMENT, "request");
+        self.serving.create_deployment(create).await.unwrap();
+        let mut record = self.record().await;
+        let expected = record.conflict_token;
+        for index in 0..MAX_VERSIONS_PER_DEPLOYMENT {
+            let mut version = stored_version(&format!("b{index}"));
+            version.create_time += Duration::seconds(i64::try_from(index).unwrap());
+            version.polled_task_queues.insert(VersionTaskQueue {
+                name: format!("q{index}"),
+                task_queue_type: DeploymentTaskQueueType::Workflow,
+            });
+            record.versions.insert(version.build_id.clone(), version);
+        }
+        self.store
+            .put_deployment(record, Some(expected))
+            .await
+            .unwrap();
+    }
+}
+
+fn record_poll(
+    node: &DeploymentRegistry,
+    ns: NamespaceId,
+    build: &str,
+    queue: &str,
+    kind: WorkerTaskClass,
+) {
+    node.worker_registry().register(
+        WorkerVersionQueue {
+            namespace_id: ns,
+            task_queue: TaskQueueName(queue.into()),
+            task_class: kind,
+            deployment: DeploymentId(DEPLOYMENT.into()),
+            build_id: RuntimeBuildId(build.into()),
+        },
+        WorkerIdentity("worker".into()),
+        node.now(),
+    );
+}
+
+fn names<const N: usize>(names: [&str; N]) -> BTreeSet<String> {
+    names.map(str::to_owned).into()
+}
+
+#[tokio::test]
+async fn a_version_polled_on_another_node_stays_until_its_last_poll_is_old() {
+    for (kind, queue_type) in [
+        (WorkerTaskClass::Workflow, DeploymentTaskQueueType::Workflow),
+        (WorkerTaskClass::Activity, DeploymentTaskQueueType::Activity),
+    ] {
+        let cluster = Cluster::new();
+        let mut poll = cluster.registration("b", "q");
+        poll.task_queue_type = queue_type;
+        let home = &cluster.home.registry;
+        home.register_polled_deployment(poll).await.unwrap();
+        record_poll(home, cluster.ns, "b", "q", kind);
+        let before = cluster.record().await;
+
+        cluster.clock.advance(ACTIVE_POLLER_WINDOW);
+        assert_eq!(
+            cluster.delete("b").await.unwrap_err().to_string(),
+            "worker deployment precondition failed: version 'd:b' cannot be deleted since it has active \
+             pollers"
+        );
+        assert_eq!(cluster.record().await, before);
+
+        cluster.clock.advance(Duration::NANOSECOND);
+        cluster.delete("b").await.unwrap();
+        assert!(cluster.record().await.versions.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_home_that_does_not_answer_refuses_the_delete_until_it_does() {
+    let cluster = Cluster::new();
+    let poll = cluster.registration("b", "q");
+    let home = &cluster.home.registry;
+    home.register_polled_deployment(poll).await.unwrap();
+    cluster.home.silent.store(true, Ordering::SeqCst);
+    let before = cluster.record().await;
+
+    let refused = cluster.delete("b").await.unwrap_err();
+    assert!(matches!(refused, RegistryError::PollersUnknown(_)));
+    assert_eq!(cluster.record().await, before);
+    assert_eq!(cluster.home.asked.lock().unwrap().len(), 1);
+
+    cluster.home.silent.store(false, Ordering::SeqCst);
+    cluster.delete("b").await.unwrap();
+}
+
+#[tokio::test]
+async fn only_a_version_that_could_go_is_asked_about() {
+    let cluster = Cluster::new();
+    for build in ["current", "draining", "managed"] {
+        let poll = cluster.registration(build, "q");
+        cluster
+            .serving
+            .register_polled_deployment(poll)
+            .await
+            .unwrap();
+    }
+    for current in ["draining", "current"] {
+        cluster
+            .serving
+            .set_current_version(set_current_cmd(cluster.ns, DEPLOYMENT, Some(current), None))
+            .await
+            .unwrap();
+    }
+    for (build, reason) in [
+        ("current", "is current or ramping"),
+        ("draining", "is draining"),
+    ] {
+        let error = cluster.delete(build).await.unwrap_err();
+        assert!(error.to_string().ends_with(reason), "{error}");
+    }
+    let manager = Some(NewManagerIdentity::ManagerIdentity("manager".into()));
+    cluster
+        .serving
+        .set_manager(set_manager_cmd(
+            cluster.ns,
+            DEPLOYMENT,
+            manager,
+            None,
+            "operator-a",
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        cluster.delete("managed").await.unwrap_err(),
+        RegistryError::FailedPrecondition(text) if text.contains("manager")
+    ));
+    assert!(cluster.home.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_poll_on_a_sticky_queue_does_not_hold_the_version() {
+    for on_home in [false, true] {
+        let cluster = Cluster::new();
+        let poll = cluster.registration("b", "q");
+        let home = &cluster.home.registry;
+        home.register_polled_deployment(poll).await.unwrap();
+        let node = if on_home { home } else { &cluster.serving };
+        record_poll(node, cluster.ns, "b", "sticky", WorkerTaskClass::Workflow);
+        cluster.delete("b").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_queue_added_while_the_home_is_asked_is_asked_about_too() {
+    let cluster = Cluster::new();
+    let poll = cluster.registration("b", "q");
+    let home = &cluster.home.registry;
+    home.register_polled_deployment(poll).await.unwrap();
+    let late = cluster.registration("b", "late");
+    *cluster.home.late.lock().unwrap() = Some((late, WorkerTaskClass::Workflow));
+
+    assert!(matches!(
+        cluster.delete("b").await.unwrap_err(),
+        RegistryError::FailedPrecondition(text) if text.ends_with("active pollers")
+    ));
+    assert_eq!(
+        *cluster.home.asked.lock().unwrap(),
+        [
+            (names(["b"]), names(["q"])),
+            (names(["b"]), names(["late", "q"])),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn eviction_passes_over_versions_that_are_or_may_be_polled_elsewhere() {
+    for add in ["create", "poll", "route"] {
+        let cluster = Cluster::new();
+        cluster.fill().await;
+        let home = &cluster.home.registry;
+        record_poll(home, cluster.ns, "b0", "q0", WorkerTaskClass::Workflow);
+        let result = |cluster: &Cluster| {
+            let (serving, ns) = (cluster.serving.clone(), cluster.ns);
+            let poll = cluster.registration("new", "q");
+            async move {
+                match add {
+                    "create" => {
+                        let create = create_version_cmd(ns, DEPLOYMENT, "new", "version-request");
+                        serving.create_version(create).await
+                    }
+                    "poll" => serving.register_polled_deployment(poll).await,
+                    _ => {
+                        let mut current = set_current_cmd(ns, DEPLOYMENT, Some("new"), None);
+                        current.allow_no_pollers = true;
+                        serving.set_current_version(current).await.map(drop)
+                    }
+                }
+            }
+        };
+
+        cluster.home.silent.store(true, Ordering::SeqCst);
+        let before = cluster.record().await;
+        let error = result(&cluster).await.unwrap_err();
+        assert!(
+            error.to_string().contains("maximum number of versions"),
+            "{error}"
+        );
+        assert_eq!(cluster.record().await, before);
+
+        cluster.home.silent.store(false, Ordering::SeqCst);
+        cluster.home.asked.lock().unwrap().clear();
+        result(&cluster).await.unwrap();
+        let after = cluster.record().await;
+        assert_eq!(after.versions.len(), MAX_VERSIONS_PER_DEPLOYMENT);
+        for (build, kept) in [("b0", true), ("b1", false), ("b2", true), ("new", true)] {
+            assert_eq!(
+                after.versions.contains_key(&BuildId(build.into())),
+                kept,
+                "{add} {build}"
+            );
+        }
+        // One question covers every version that could go.
+        let asked = cluster.home.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0.len(), MAX_VERSIONS_PER_DEPLOYMENT);
+    }
+}
+
+#[tokio::test]
+async fn a_query_pinned_to_a_drained_version_goes_on_unless_every_node_says_no() {
+    let cluster = Cluster::new();
+    let poll = cluster.registration("b", "q");
+    let home = &cluster.home.registry;
+    home.register_polled_deployment(poll).await.unwrap();
+    cluster
+        .serving
+        .apply_version_drainage(
+            cluster.ns,
+            DeploymentName(DEPLOYMENT.into()),
+            BuildId("b".into()),
+            VersionDrainageStatus::Drained,
+        )
+        .await
+        .unwrap();
+    let queue = TaskQueueName("q".into());
+    let refused = || async {
+        cluster
+            .serving
+            .pinned_query_is_blackholed(cluster.ns, &queue, DEPLOYMENT, "b")
+            .await
+            .unwrap()
+    };
+
+    assert!(refused().await);
+    // An activity worker can't answer a query.
+    record_poll(home, cluster.ns, "b", "q", WorkerTaskClass::Activity);
+    assert!(refused().await);
+    cluster.home.silent.store(true, Ordering::SeqCst);
+    assert!(!refused().await);
+    cluster.home.silent.store(false, Ordering::SeqCst);
+    record_poll(home, cluster.ns, "b", "q", WorkerTaskClass::Workflow);
+    assert!(!refused().await);
+}

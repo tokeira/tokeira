@@ -1,0 +1,5 @@
+kind: fixed
+body: A Worker Deployment Version whose workers poll another node can no longer be deleted, and a query pinned to such a drained version is answered.
+time: 2026-12-22T01:24:35+00:00
+custom:
+    Slice: f393422a-3466-4833-a2c4-d6e76e0660d1

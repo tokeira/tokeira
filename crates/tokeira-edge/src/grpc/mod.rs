@@ -14,6 +14,7 @@ pub(crate) mod worker_registry;
 pub mod workflow_service;
 
 pub mod outbound_delivery;
+pub mod version_pollers;
 pub mod workflow_dispatch;
 pub mod workflow_offer;
 

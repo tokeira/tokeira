@@ -25,7 +25,7 @@ use tokeira_kernel::{
     WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest, merge_priority,
 };
 use tokeira_storage::{
-    CommitResult, DeleteRunRequest, DeleteRunResult, DispatchableActivityTask,
+    CommitResult, DeleteRunRequest, DeleteRunResult, DeploymentName, DispatchableActivityTask,
     DispatchableWorkflowTask, LeaseOutcome, LeaseRepository, ProjectionRecord, RunRepository,
     WorkerDeploymentRepository,
 };
@@ -1534,6 +1534,46 @@ where
                 generation: home.generation,
                 cancel: home.cancel,
             })
+    }
+
+    /// Which of `builds` had a worker poll one of `queues` recently, as recorded
+    /// here. `None` unless this node is the active home of every queue, because
+    /// only a queue's home records its polls.
+    pub fn builds_polled_here(
+        &self,
+        namespace_id: NamespaceId,
+        deployment: &DeploymentName,
+        builds: &[tokeira_storage::BuildId],
+        queues: &[String],
+        workflow_only: bool,
+    ) -> Option<Vec<bool>> {
+        let registry = self.deployment_registry()?;
+        let homes = self.discovery.1.as_ref();
+        let is_home = |queue: &String| {
+            let queue = QueueKey {
+                namespace_id,
+                task_queue: TaskQueueName(queue.clone()),
+                task_kind: TaskKind::Workflow,
+                deployment: None,
+                build_id: None,
+            };
+            crate::discovery::QueueHomeProvider::local_home(homes, &queue).is_some()
+        };
+        let now = self.clock.now();
+        let polled = |build| {
+            registry.polled_here(
+                namespace_id,
+                deployment,
+                build,
+                queues.iter(),
+                workflow_only,
+                now,
+            )
+        };
+        queues
+            .iter()
+            .all(is_home)
+            .then(|| builds.iter().map(polled).collect())
     }
 
     /// Wait for seeded startup reconstruction. A failure leaves the home

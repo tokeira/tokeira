@@ -1241,7 +1241,9 @@ fn deployment_mutation_outcome<T>(
 
 pub(crate) fn registry_error_to_edge(error: RegistryError) -> EdgeError {
     match error {
-        RegistryError::RoutingUnavailable => EdgeError::ServiceUnavailable(error.to_string()),
+        RegistryError::RoutingUnavailable | RegistryError::PollersUnknown(_) => {
+            EdgeError::ServiceUnavailable(error.to_string())
+        }
         // The frontend passes through the matching call's deadline status.
         // service/frontend/workflow_handler.go:3398-3404 @ v1.32.0
         RegistryError::RoutingTimedOut => EdgeError::ForwardedStatus(Box::new(

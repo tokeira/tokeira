@@ -4258,6 +4258,16 @@
         "type_name": ""
       },
       {
+        "field": "build_ids",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+        "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
         "field": "build_info",
         "label": "LABEL_OPTIONAL",
         "message": "tokeira.compatibility.v1.GetCompatibilityResponse",
@@ -6691,6 +6701,16 @@
         "field": "deployment_name",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionRequest",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "deployment_name",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
         "number": 2,
         "oneof": null,
         "proto3_optional": false,
@@ -16350,6 +16370,16 @@
       {
         "field": "namespace_id",
         "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
+        "field": "namespace_id",
+        "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.OfferActivityTaskRequest",
         "number": 8,
         "oneof": null,
@@ -18645,6 +18675,16 @@
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_INT32",
+        "type_name": ""
+      },
+      {
+        "field": "polled",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsResponse",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT32",
         "type_name": ""
       },
       {
@@ -26788,6 +26828,16 @@
         "type_name": ""
       },
       {
+        "field": "task_queues",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+        "number": 4,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
         "field": "task_reachability",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.taskqueue.v1.TaskQueueVersionInfo",
@@ -30908,6 +30958,16 @@
         "type_name": ""
       },
       {
+        "field": "workflow_only",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+        "number": 5,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BOOL",
+        "type_name": ""
+      },
+      {
         "field": "workflow_pause",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.namespace.v1.NamespaceInfo.Capabilities",
@@ -32492,6 +32552,8 @@
       "tokeira.internal.controller.v1.ScaleInCandidate",
       "tokeira.internal.controller.v1.SubscribeRoutingRequest",
       "tokeira.internal.runtime.v1.ActivityStartOrigin",
+      "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+      "tokeira.internal.runtime.v1.FindPolledBuildsResponse",
       "tokeira.internal.runtime.v1.OfferActivityTaskRequest",
       "tokeira.internal.runtime.v1.OfferActivityTaskResponse",
       "tokeira.internal.runtime.v1.OfferPriority",
@@ -32607,6 +32669,14 @@
         "output": ".tokeira.internal.controller.v1.RoutingUpdate",
         "server_streaming": true,
         "service": "tokeira.internal.controller.v1.PlacementController"
+      },
+      {
+        "client_streaming": false,
+        "input": ".tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+        "method": "FindPolledBuilds",
+        "output": ".tokeira.internal.runtime.v1.FindPolledBuildsResponse",
+        "server_streaming": false,
+        "service": "tokeira.internal.runtime.v1.WorkflowTaskDispatch"
       },
       {
         "client_streaming": false,

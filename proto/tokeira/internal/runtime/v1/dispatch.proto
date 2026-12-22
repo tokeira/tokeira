@@ -4,10 +4,12 @@ package tokeira.internal.runtime.v1;
 import "google/protobuf/timestamp.proto";
 
 // Queue-home matching delegates the authoritative start to the execution owner.
-// Offers are disposable hints; neither method accepts arbitrary kernel commands.
+// Offers are disposable hints; no method accepts arbitrary kernel commands.
 service WorkflowTaskDispatch {
   rpc StartWorkflowTask(StartWorkflowTaskRequest) returns (StartWorkflowTaskResponse);
   rpc OfferWorkflowTask(OfferWorkflowTaskRequest) returns (OfferWorkflowTaskResponse);
+  // Reads the receiver's memory of recent polls and changes nothing.
+  rpc FindPolledBuilds(FindPolledBuildsRequest) returns (FindPolledBuildsResponse);
 }
 
 // Every enum rejects UNSPECIFIED and unknown values at the receiver.
@@ -130,4 +132,21 @@ message StartWorkflowTaskResponse {
   // Encoded temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
   // carrying only queries and messages with native protobuf byte fields.
   bytes decorations_proto = 2;
+}
+
+// Asks which builds of one deployment had a worker poll any of these queues
+// recently. Polls are recorded only on a queue's home, so a receiver that isn't
+// the home of every queue refuses instead of answering for some of them.
+message FindPolledBuildsRequest {
+  bytes namespace_id = 1;
+  string deployment_name = 2;
+  repeated string build_ids = 3;
+  repeated string task_queues = 4;
+  // Count only polls for workflow tasks, which alone can answer a query.
+  bool workflow_only = 5;
+}
+
+message FindPolledBuildsResponse {
+  // Positions in build_ids, so that long names cannot exceed the reply limit.
+  repeated uint32 polled = 1;
 }

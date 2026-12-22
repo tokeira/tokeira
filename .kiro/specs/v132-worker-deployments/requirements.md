@@ -594,6 +594,30 @@ each version started serving traffic and why a requested update failed.
     receives no traffic
     (`service/history/api/multioperation/api.go:344-374` and
     `service/worker/workerdeployment/workflow.go:869-888,946-965,1031-1049,1371-1406 @ v1.32.0`).
+11. WHEN only a version's pollers can still stop its deletion, THE registry
+    SHALL ask the home of each task queue registered for the version whether
+    a worker of the version polled it in the last five minutes. THE registry
+    SHALL ask all the homes at the same time and SHALL wait at most two
+    seconds for them. For example, a version whose workers all poll node A
+    cannot be deleted through node B
+    (`service/worker/workerdeployment/version_activities.go:156-187` and
+    `service/worker/workerdeployment/version_workflow.go:555-567,665-692 @ v1.32.0`).
+12. IF a home reports a poll, THEN THE registry SHALL refuse the deletion with
+    `FAILED_PRECONDITION`. IF a home does not answer and none reports a poll,
+    THEN THE registry SHALL refuse it with `UNAVAILABLE`. Both SHALL leave the
+    deployment as it was. A node that does not know the question, or that is
+    not the queue's home, counts as one that does not answer.
+13. WHEN the server deletes the oldest version to make room, THE registry
+    SHALL pass over a version that was polled or whose homes did not all
+    answer, and SHALL ask about all the versions that could go in one round
+    (`service/worker/workerdeployment/workflow.go:1574-1590 @ v1.32.0`).
+14. A poll on a sticky queue SHALL NOT stop the deletion of its version,
+    because a sticky queue is not one of the version's registered queues.
+15. WHEN a query is pinned to a drained version, THE runtime SHALL ask the
+    home of the workflow's task queue for polls of that version for workflow
+    tasks. THE runtime SHALL refuse the query as having no workers only if
+    that home answers that there were none
+    (`service/matching/task_queue_partition_manager.go:2418-2449 @ v1.32.0`).
 
 ### Requirement 11: Version compute status
 

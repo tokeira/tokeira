@@ -128,6 +128,29 @@ pub struct StartWorkflowTaskResponse {
     #[prost(bytes = "vec", tag = "2")]
     pub decorations_proto: ::prost::alloc::vec::Vec<u8>,
 }
+/// Asks which builds of one deployment had a worker poll any of these queues
+/// recently. Polls are recorded only on a queue's home, so a receiver that isn't
+/// the home of every queue refuses instead of answering for some of them.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FindPolledBuildsRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub deployment_name: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "3")]
+    pub build_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "4")]
+    pub task_queues: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Count only polls for workflow tasks, which alone can answer a query.
+    #[prost(bool, tag = "5")]
+    pub workflow_only: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FindPolledBuildsResponse {
+    /// Positions in build_ids, so that long names cannot exceed the reply limit.
+    #[prost(uint32, repeated, tag = "1")]
+    pub polled: ::prost::alloc::vec::Vec<u32>,
+}
 /// Every enum rejects UNSPECIFIED and unknown values at the receiver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -319,7 +342,7 @@ pub mod workflow_task_dispatch_client {
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
     /// Queue-home matching delegates the authoritative start to the execution owner.
-    /// Offers are disposable hints; neither method accepts arbitrary kernel commands.
+    /// Offers are disposable hints; no method accepts arbitrary kernel commands.
     #[derive(Debug, Clone)]
     pub struct WorkflowTaskDispatchClient<T> {
         inner: tonic::client::Grpc<T>,
@@ -458,6 +481,36 @@ pub mod workflow_task_dispatch_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Reads the receiver's memory of recent polls and changes nothing.
+        pub async fn find_polled_builds(
+            &mut self,
+            request: impl tonic::IntoRequest<super::FindPolledBuildsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::FindPolledBuildsResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/FindPolledBuilds",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "tokeira.internal.runtime.v1.WorkflowTaskDispatch",
+                        "FindPolledBuilds",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -487,9 +540,17 @@ pub mod workflow_task_dispatch_server {
             tonic::Response<super::OfferWorkflowTaskResponse>,
             tonic::Status,
         >;
+        /// Reads the receiver's memory of recent polls and changes nothing.
+        async fn find_polled_builds(
+            &self,
+            request: tonic::Request<super::FindPolledBuildsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::FindPolledBuildsResponse>,
+            tonic::Status,
+        >;
     }
     /// Queue-home matching delegates the authoritative start to the execution owner.
-    /// Offers are disposable hints; neither method accepts arbitrary kernel commands.
+    /// Offers are disposable hints; no method accepts arbitrary kernel commands.
     #[derive(Debug)]
     pub struct WorkflowTaskDispatchServer<T> {
         inner: Arc<T>,
@@ -650,6 +711,55 @@ pub mod workflow_task_dispatch_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = OfferWorkflowTaskSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/FindPolledBuilds" => {
+                    #[allow(non_camel_case_types)]
+                    struct FindPolledBuildsSvc<T: WorkflowTaskDispatch>(pub Arc<T>);
+                    impl<
+                        T: WorkflowTaskDispatch,
+                    > tonic::server::UnaryService<super::FindPolledBuildsRequest>
+                    for FindPolledBuildsSvc<T> {
+                        type Response = super::FindPolledBuildsResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::FindPolledBuildsRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as WorkflowTaskDispatch>::find_polled_builds(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = FindPolledBuildsSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

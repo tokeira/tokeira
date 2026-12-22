@@ -17,8 +17,8 @@ use http::HeaderMap;
 use prost::Message as _;
 use tokeira_proto::{
     internal::runtime::{
-        OfferWorkflowTaskRequest, OfferWorkflowTaskResponse, StartWorkflowTaskRequest,
-        StartWorkflowTaskResponse,
+        FindPolledBuildsRequest, FindPolledBuildsResponse, OfferWorkflowTaskRequest,
+        OfferWorkflowTaskResponse, StartWorkflowTaskRequest, StartWorkflowTaskResponse,
         workflow_task_dispatch_client::WorkflowTaskDispatchClient,
         workflow_task_dispatch_server::{WorkflowTaskDispatch, WorkflowTaskDispatchServer},
     },
@@ -449,6 +449,16 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
         Ok(Response::new(super::workflow_offer::delivery::response(
             outcome,
         )))
+    }
+
+    async fn find_polled_builds(
+        &self,
+        request: Request<FindPolledBuildsRequest>,
+    ) -> std::result::Result<Response<FindPolledBuildsResponse>, Status> {
+        if self.peer.is_none() {
+            return Err(Status::unimplemented("unknown method"));
+        }
+        super::version_pollers::answer(&self.runtime, request.into_inner()).map(Response::new)
     }
 
     async fn start_workflow_task(

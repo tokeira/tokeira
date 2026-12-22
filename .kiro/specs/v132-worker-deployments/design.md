@@ -463,6 +463,50 @@ then the token. Transfer needs no permission from the existing manager
 (`service/worker/workerdeployment/workflow.go:1163-1206,1250-1258,1284-1299`
 and `service/worker/workerdeployment/client.go:309-322,1102-1109 @ v1.32.0`).
 
+#### Pollers of a version on other nodes
+
+A poll is accepted only by the home of its task queue, and only that node
+records it, in memory. That holds for workflow, activity and Nexus polls and
+for sticky queues, whose names have homes of their own. The queues of one
+version can therefore have their polls on several nodes, while any node can
+serve a deletion.
+
+The node that serves it checks what the deployment's record can tell it
+first: the routing, the manager and the drainage. Then it reads its own
+record of polls, and asks the homes of the version's other queues. It finds
+them with the placement that also decides which node accepts a poll. The
+question is one internal call, `FindPolledBuilds`, with the credentials,
+limits and handlers of a workflow task offer. It reads memory and changes
+nothing. One request holds up to 12 KiB of queue names, so that the largest
+version needs a few requests to one home. All homes are asked at the same
+time, and together they have two seconds. Nothing is written when a worker
+polls, and nodes exchange nothing until a deletion needs it.
+
+No answer is not the same as no pollers. The deletion is refused with an
+error that can be retried, as Temporal fails one whose describe call failed
+(`service/worker/workerdeployment/version_workflow.go:665-692` and
+`service/worker/workerdeployment/client.go:1099-1112 @ v1.32.0`). Temporal
+retries the describe calls five times first and then returns `INTERNAL`.
+Tokeira returns `UNAVAILABLE` at once, which clients retry by themselves.
+
+The check runs inside the update that replaces the deployment's record, and
+that can't wait for another node. An update that needs an answer refuses and
+notes the question. The registry then asks, reads the record again and
+validates again. A queue that a worker added in the meantime is a new
+question. So a deletion is never decided on a record that has changed since.
+
+A node that has just become a queue's home knows of no polls until a worker
+polls it. A worker polls again when its long poll ends, which is within a
+minute or so, and at once when its connection to the old home breaks. In that
+time a version can be deleted although it has workers. Temporal has the same
+gap, because the history belongs to the loaded queue
+(`service/matching/poller_history.go:30-51 @ v1.32.0`). The version's next
+poll registers it again.
+
+A query pinned to a drained version has the same question for one queue. It
+runs on the home of the run, which need not be the home of the queue. Without
+an answer the query goes on, since a worker may be there to take it.
+
 #### Deployment conflict tokens
 
 A deployment token lets an operator detect another configuration change.

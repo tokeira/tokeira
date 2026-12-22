@@ -4757,7 +4757,13 @@ where
                     controller_endpoint.clone(),
                     peer.clone(),
                 );
+            let mut poll_records = tokeira_edge::grpc::version_pollers::RemotePollRecords::new(
+                routing_cache.clone(),
+                node_id,
+                peer.clone(),
+            );
             if let Some(connector) = &peer_connector {
+                poll_records = poll_records.with_peer_connector(connector.clone());
                 offer_sink = offer_sink.with_peer_connector(connector.clone());
                 activity_offer_sink = activity_offer_sink.with_peer_connector(connector.clone());
                 activity_starter = activity_starter.with_peer_connector(connector.clone());
@@ -4767,6 +4773,9 @@ where
             runtime.set_activity_offer_sink(Arc::new(activity_offer_sink));
             runtime.set_activity_task_starter(Arc::new(activity_starter));
             runtime.set_outbound_delivery_transport(Arc::new(outbound_delivery));
+            if let Some(registry) = runtime.deployment_registry() {
+                registry.set_peer_poll_records(Arc::new(poll_records));
+            }
         }
         Arc::new(CacheBackedRouter::new(routing_cache, node_id))
     } else {

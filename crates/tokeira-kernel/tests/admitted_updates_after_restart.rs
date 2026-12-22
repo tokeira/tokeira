@@ -1021,6 +1021,98 @@ fn a_message_that_no_worker_sends_is_refused_after_its_update_is_looked_up() {
     ));
 }
 
+/// History takes the messages that no command names after the command that closes
+/// the run. Nothing can be recorded then, so they change neither the history nor the
+/// run (`update/update.go:522-534 @ v1.32.0`).
+#[test]
+fn a_message_after_the_close_records_nothing() {
+    let admitted = BTreeSet::from(["admitted".to_string(), "second".to_string()]);
+    let mut state = with_task(
+        with_updates(open_state(), &admitted, &BTreeSet::new(), 1),
+        WorkflowTaskType::Normal,
+        true,
+    );
+    state.completed_updates.insert("completed".into());
+    let complete = |bodies: Vec<UpdateProtocolBody>, total_limit: usize| {
+        let mut commands = vec![WorkflowCommand::CompleteWorkflow {
+            result: Payloads::default(),
+        }];
+        commands.extend(
+            bodies
+                .into_iter()
+                .enumerate()
+                .map(|(index, body)| message(index, body)),
+        );
+        BasicKernel.apply(
+            LoadedRun::Existing(state.clone()),
+            completion(&state, commands, vec!["admitted".into()], total_limit),
+        )
+    };
+    let responded = |update_id: &str| UpdateProtocolBody::Completed {
+        update_id: update_id.into(),
+        result: Payloads::default(),
+        failure: None,
+        identity: String::new(),
+        meta_update_id: Some(update_id.into()),
+    };
+    let requestless = |update_id: &str| UpdateProtocolBody::Accepted {
+        update_id: update_id.into(),
+        accepted_request: None,
+        sequencing_event_id: 0,
+    };
+    let unsupported = |update_id: &str| UpdateProtocolBody::Unsupported {
+        update_id: update_id.into(),
+        message: "unsupported".into(),
+    };
+    let alone = complete(Vec::new(), 0).unwrap();
+    let both = complete(
+        vec![
+            accepted("admitted"),
+            responded("admitted"),
+            responded("accepted-0"),
+            requestless("second"),
+            unsupported("completed"),
+            accepted("unknown"),
+            responded("unknown"),
+            rejected("second"),
+        ],
+        0,
+    )
+    .unwrap();
+    assert_eq!(both.history_events, alone.history_events);
+    assert_eq!(both.next_state, alone.next_state);
+
+    // What v1.32.0 refuses before it asks whether events can still be added.
+    for unknown in [
+        requestless("unknown"),
+        responded("unknown"),
+        unsupported("unknown"),
+    ] {
+        assert!(matches!(
+            complete(vec![unknown.clone()], 0).unwrap_err(),
+            Reject::BadUpdateMessage {
+                not_found: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            complete(vec![unknown], 1).unwrap_err(),
+            Reject::UpdateLimitExceeded(_)
+        ));
+    }
+    let unreadable = UpdateProtocolBody::Unreadable {
+        update_id: Some("admitted".into()),
+        message: "unreadable".into(),
+    };
+    assert_eq!(
+        complete(vec![unreadable], 0).unwrap_err(),
+        Reject::BadUpdateMessage {
+            message: "unreadable".into(),
+            not_found: false,
+        }
+    );
+}
+
 /// The update's state is checked before the response's content: a response
 /// for an update the worker never accepted answers the state error, whatever
 /// its `meta` holds (`update/update.go:771-784 @ v1.32.0`).

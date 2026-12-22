@@ -4430,9 +4430,6 @@ pub(crate) fn translate_checked_completion(
     // namespace inherit it (workflow_task_completed_handler.go @ v1.31.0).
     let request_namespace = req.namespace.clone();
 
-    // Leftover messages can shift a close command. Keep measurements,
-    // annotations and pending validation beside their command until
-    // its final index is known.
     let mut commands = Vec::new();
     let mut stopped = false;
     for (index, mut cmd) in req.commands.into_iter().enumerate() {
@@ -4533,20 +4530,14 @@ pub(crate) fn translate_checked_completion(
         }
     }
 
-    // Messages not referenced by any PROTOCOL_MESSAGE command are still
-    // PROCESSED — the command is optional ordering sugar; v1.31.0 applies the
-    // leftovers in request order after the commands (`msgs.TakeRemaining`,
-    // workflow_task_completed_handler.go @ v1.31.0). The SDK routinely ships
-    // acceptance/rejection/response messages with ZERO commands. tokeira's
-    // kernel rejects commands after a close, and the corpus pins update
-    // events BEFORE the close event of the same completion
-    // (TestLastWorkflowTask_HasUpdateMessage: 5 UpdateAccepted,
-    // 6 WorkflowExecutionCompleted), so the leftovers splice in ahead of the
-    // first close command instead of strictly last.
+    // A message that no PROTOCOL_MESSAGE command names is still processed: a
+    // worker needs the command only to place the message among the others. History
+    // takes these messages after every command, a close included, in the order of
+    // the request. A worker that wants an update recorded before the run closes
+    // therefore names its messages ahead of the close.
     //
-    // A refused command stops history before the leftover messages, so they
-    // are not decoded: a malformed one cannot replace the refusal. One that is
-    // reached stops the messages after it
+    // A refused command stops history before these messages, so they are not
+    // decoded: a malformed one cannot replace the refusal
     // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:179-207 @ v1.32.0).
     if let Some(message) = receipt_refusal {
         commands.push((
@@ -4559,32 +4550,11 @@ pub(crate) fn translate_checked_completion(
             None,
         ));
     }
-    let mut leftover_commands = Vec::new();
     for id in message_order.iter().filter(|_| !stopped) {
         if let Some(msg) = messages_by_id.remove(id) {
             let sizes = protocol_message_sizes(msg.body.as_ref());
-            let command = protocol_message_command(msg);
-            let refused = is_refused(&command, None);
-            leftover_commands.push((command, sizes, None, None));
-            if refused {
-                break;
-            }
+            commands.push((protocol_message_command(msg), sizes, None, None));
         }
-    }
-    let close_at = commands
-        .iter()
-        .position(|(command, _, _, _)| {
-            matches!(
-                command.semantic_command(),
-                WorkflowCommand::CompleteWorkflow { .. }
-                    | WorkflowCommand::FailWorkflow { .. }
-                    | WorkflowCommand::CancelWorkflow { .. }
-                    | WorkflowCommand::ContinueAsNew { .. }
-            )
-        })
-        .unwrap_or(commands.len());
-    for (offset, command) in leftover_commands.into_iter().enumerate() {
-        commands.insert(close_at + offset, command);
     }
     let mut command_annotations = BTreeMap::new();
     let mut command_admission = BTreeMap::new();
@@ -6315,9 +6285,14 @@ pub fn namespace_to_proto(
             clusters: vec![replication_proto::ClusterReplicationConfig {
                 cluster_name: namespace.cluster_name,
             }],
-            state: 0,
+            // As registration leaves it (service/frontend/namespace_handler.go:206-210
+            // @ v1.32.0).
+            state: enums::ReplicationState::Normal as i32,
         }),
-        failover_version: 1,
+        // Only a global namespace has a version to fail over to, and a cluster
+        // without peers registers none (service/frontend/namespace_handler.go:230-233
+        // @ v1.32.0).
+        failover_version: 0,
         is_global_namespace: namespace.is_global,
         failover_history: Vec::new(),
         poller_group_infos: Vec::new(),
@@ -14118,7 +14093,12 @@ mod tests {
             false,
         );
 
+        // Only a global namespace has a failover version, and registration leaves
+        // every namespace in the normal replication state
+        // (service/frontend/namespace_handler.go:206-233 @ v1.32.0).
+        assert_eq!(proto.failover_version, 0);
         let replication = proto.replication_config.expect("replication");
+        assert_eq!(replication.state(), enums::ReplicationState::Normal);
         assert_eq!(replication.active_cluster_name, "local");
         assert_eq!(replication.clusters.len(), 1);
         assert_eq!(replication.clusters[0].cluster_name, "local");

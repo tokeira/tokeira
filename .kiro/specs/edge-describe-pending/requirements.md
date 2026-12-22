@@ -85,7 +85,7 @@ This is Feature 4 from the umbrella spec `edge-complete-implementation`. It has 
 
 1. WHEN the Edge_Layer builds a `DescribeNamespaceResponse`, THE Edge_Layer SHALL set `history_archival_state` to `ARCHIVAL_STATE_DISABLED` (proto enum value 1) and `visibility_archival_state` to `ARCHIVAL_STATE_DISABLED` (proto enum value 1), because Tokeira does not support archival.
 2. WHEN the Edge_Layer builds a `DescribeNamespaceResponse`, THE Edge_Layer SHALL populate `clusters` with at least one `ClusterReplicationConfig` entry containing the local cluster name (from `ClusterInfo.cluster_name`), rather than returning an empty list.
-3. WHEN the Edge_Layer builds a `DescribeNamespaceResponse`, THE Edge_Layer SHALL set `failover_version` to a non-zero default (e.g., 1) rather than hardcoding 0, because Tokeira is single-cluster and does not support failover.
+3. WHEN the Edge_Layer builds a `DescribeNamespaceResponse`, THE Edge_Layer SHALL set `failover_version` to 0 and the replication `state` to `REPLICATION_STATE_NORMAL`, as a namespace registered on a cluster without peers has them: only a global namespace has a failover version (`service/frontend/namespace_handler.go:206-233` and `common/constants.go:15-16 @ v1.32.0`). The replies to `ListNamespaces` and `UpdateNamespace` SHALL carry the same values.
 4. THE `NamespaceDescription` edge DTO SHALL carry fields for `description: String`, `owner_email: String`, and `custom_search_attribute_aliases: BTreeMap<String, String>` so that the proto translation layer can populate them from namespace configuration rather than hardcoding empty values.
 5. IF the namespace configuration does not provide `description` or `owner_email`, THE Edge_Layer SHALL use empty strings as defaults.
 

@@ -363,7 +363,7 @@ The table below maps every gap identified in `reference/proto-field-audit.md` to
 
 1. WHEN the Edge_Layer builds a `DescribeNamespaceResponse`, THE Edge_Layer SHALL populate `history_archival_state` and `visibility_archival_state` from the namespace's configuration rather than hardcoding them to defaults.
 2. IF Tokeira does not support archival, THEN THE Edge_Layer SHALL set archival state to `ARCHIVAL_STATE_DISABLED` and document archival as unsupported.
-3. WHEN the Edge_Layer builds a `DescribeNamespaceResponse`, THE Edge_Layer SHALL populate `clusters` and `failover_version` from the namespace's configuration rather than hardcoding them to empty/zero.
+3. WHEN the Edge_Layer builds a `DescribeNamespaceResponse`, THE Edge_Layer SHALL populate `clusters` from the namespace's configuration rather than leaving it empty, and SHALL answer the `failover_version` 0 of a namespace that isn't global.
 
 ### Requirement 4.5: Cluster info fields
 

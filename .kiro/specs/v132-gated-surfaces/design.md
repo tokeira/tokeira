@@ -230,9 +230,8 @@ no effect on the worker.
 ### Group C — event-group markers and the external-storage cause
 
 **Edge in.** The command translator keeps `Command.event_group_markers` for each
-command and hands the kernel its markers and metadata by final command index.
-For example, if a protocol message is inserted before the close command, the close
-command's annotations stay with it at its new index.
+command and hands the kernel its markers and metadata by command index. A protocol
+message that no command names follows the commands, so it moves none of them.
 
 **Kernel.** One domain type and two fields:
 

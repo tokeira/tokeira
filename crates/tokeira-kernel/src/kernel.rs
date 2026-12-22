@@ -2714,7 +2714,8 @@ impl BasicKernel {
         let mut eager = Vec::new();
         let mut closed = false;
         for (index, command) in req.commands.into_iter().enumerate() {
-            if closed {
+            // Only messages that no command names follow a close.
+            if closed && !matches!(command, WorkflowCommand::ProtocolMessage { .. }) {
                 return Err(Reject::CommandsAfterClose { index });
             }
             // An invalid command REJECTS the completion; the runtime then
@@ -8465,6 +8466,10 @@ fn apply_workflow_command(
                     &format!("Message type {} exceeds size limit.", message.type_name),
                 )?;
             }
+            if builder.state.closed_at.is_some() {
+                apply_message_after_close(builder, body, limits.total_updates)?;
+                return Ok(true);
+            }
             match body {
                 UpdateProtocolBody::Accepted {
                     update_id,
@@ -8806,6 +8811,73 @@ fn knows_update(state: &WorkflowState, id: &str) -> bool {
     state.pending_updates.contains_key(id)
         || state.admitted_updates.contains(id)
         || state.completed_updates.contains(id)
+}
+
+/// Take a message that follows the command that closed the run.
+///
+/// Nothing can be recorded any more. An acceptance or a response therefore aborts
+/// its update, whose caller gets the answer of any update that the run closed on. A
+/// rejection records nothing at any time, so it still counts. A message that can't
+/// be read, or for an update that the run doesn't know, fails the workflow task as
+/// it does before a close, and the close with it
+/// (`service/history/workflow/update/update.go:522-546`,
+/// `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:391-436
+/// @ v1.32.0`).
+fn apply_message_after_close(
+    builder: &mut TransitionBuilder,
+    body: UpdateProtocolBody,
+    total_updates: usize,
+) -> Result<(), Reject> {
+    let known = |builder: &TransitionBuilder, id: &str| {
+        builder.updates_at_close.contains(id) || knows_update(&builder.state, id)
+    };
+    match body {
+        UpdateProtocolBody::Accepted {
+            update_id,
+            accepted_request,
+            ..
+        } if !known(builder, &update_id) => {
+            builder.resurrect_update(total_updates)?;
+            if accepted_request.is_none() {
+                return Err(update_not_found(&update_id));
+            }
+            builder.updates_at_close.insert(update_id);
+        }
+        UpdateProtocolBody::Completed { update_id, .. }
+        | UpdateProtocolBody::ResponseWithoutOutcome { update_id, .. }
+        | UpdateProtocolBody::Unsupported { update_id, .. }
+            if !known(builder, &update_id) =>
+        {
+            builder.check_resurrection(total_updates)?;
+            return Err(update_not_found(&update_id));
+        }
+        UpdateProtocolBody::Rejected { update_id, .. } => {
+            if builder.state.completed_updates.contains(&update_id) {
+                return Err(completed_update_message(builder, &update_id, "Rejection"));
+            }
+            if !builder.updates_at_close.contains(&update_id) {
+                builder.resurrect_update(total_updates)?;
+            }
+        }
+        UpdateProtocolBody::Unreadable { update_id, message } => {
+            if let Some(id) = &update_id
+                && !known(builder, id)
+            {
+                builder.check_resurrection(total_updates)?;
+            }
+            return Err(Reject::BadUpdateMessage {
+                message,
+                not_found: false,
+            });
+        }
+        // A command names this one, and none follows a close.
+        UpdateProtocolBody::UnresolvedMessage { .. }
+        | UpdateProtocolBody::Accepted { .. }
+        | UpdateProtocolBody::Completed { .. }
+        | UpdateProtocolBody::ResponseWithoutOutcome { .. }
+        | UpdateProtocolBody::Unsupported { .. } => {}
+    }
+    Ok(())
 }
 
 // The run may change between the runtime's read and the lane attempt.
@@ -9357,6 +9429,9 @@ struct TransitionBuilder {
     /// update the run holds neither admitted nor accepted is checked
     /// (`signal-update-limits` criterion 2.13). Zero outside a completion.
     resurrection: UpdateSlots,
+    /// The updates that the run held when it closed. Its state holds none after
+    /// that, but a message in the same completion may still name one.
+    updates_at_close: std::collections::HashSet<String>,
     /// Scheduling also occurs in infallible finishing callbacks. Preserve the
     /// allocation failure until finish, which must never expose a partial copy.
     allocation_error: Option<Reject>,
@@ -9498,6 +9573,7 @@ impl TransitionBuilder {
             finishing_from: None,
             finishing_step: false,
             resurrection: UpdateSlots::default(),
+            updates_at_close: Default::default(),
             allocation_error: None,
             offers_in_matching,
             initiated_child_ids: Default::default(),
@@ -11170,8 +11246,10 @@ impl TransitionBuilder {
         self.state.pause_info = None;
         self.state.pending_external_signals.clear();
         self.state.pending_external_cancels.clear();
-        self.state.pending_updates.clear();
-        self.state.admitted_updates.clear();
+        self.updates_at_close = std::mem::take(&mut self.state.pending_updates)
+            .into_keys()
+            .chain(std::mem::take(&mut self.state.admitted_updates))
+            .collect();
         self.state.pending_nexus_operations.clear();
         // Buffered events that survive to a close are dropped, not flushed:
         // once the workflow finished they can never be delivered, and v1.31.0

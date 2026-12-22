@@ -265,7 +265,7 @@ The `InMemoryExecutionResolver` in `workflow_service.rs` stores pre-built descri
 
 ### Component 4: Namespace and cluster info cosmetic fixes
 
-**Problem:** `namespace_to_proto` hardcodes archival state to 0 (unspecified), clusters to empty, failover_version to 0. `cluster_info_to_proto` hardcodes `supported_clients` to empty, `version_info` to None, `history_shard_count` to 0.
+**Problem:** `namespace_to_proto` hardcodes archival state to 0 (unspecified), clusters to empty. `cluster_info_to_proto` hardcodes `supported_clients` to empty, `version_info` to None, `history_shard_count` to 0.
 
 **Design:**
 
@@ -309,9 +309,9 @@ pub fn namespace_to_proto(
             clusters: vec![replication_proto::ClusterReplicationConfig {
                 cluster_name: namespace.cluster_name,
             }],
-            state: 0,
+            state: enums::ReplicationState::Normal as i32,
         }),
-        failover_version: 1, // Single-cluster, no failover
+        failover_version: 0, // Only a global namespace has one
         is_global_namespace: namespace.is_global,
         failover_history: Vec::new(),
     }

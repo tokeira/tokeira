@@ -138,6 +138,20 @@ own request back is answered `Message type *update.Request not supported`
 (`service/history/workflow/update/registry.go:238-281` and
 `service/history/workflow/update/update.go:522-546 @ v1.32.0`).
 
+2.19 WHEN a completion carries a message that no command names THEN the system SHALL process it after every
+command, in the order of the request, also when one of the commands closes the run. Nothing can be recorded
+after a close. An acceptance, a response or a message of a type that no worker sends, for an update that the
+run knows or that the acceptance brings back, SHALL then record nothing and fail nothing. The caller of an
+update that was not yet accepted SHALL get the `NotFound` of an update aborted by a closing workflow, also
+when the run continues as new, and the caller of an accepted one SHALL get the failure outcome of an update
+that the run closed on. A rejection SHALL still reject. A message that can't be read, a response to an unknown
+update and the total update limit SHALL still fail the workflow task, and the close with it. For example, a
+worker that completes the workflow and sends an acceptance without a command for it gets no accepted event;
+to have one, it names the acceptance in a command ahead of the close
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:179-205`,
+`service/history/workflow/update/update.go:522-534` and
+`service/history/workflow/update/abort_reason.go:52-61 @ v1.32.0`).
+
 ### Unchanged Behavior (Regression Prevention)
 
 3.1 WHEN every command, message and query result of a completion is within its limits THEN the system SHALL CONTINUE TO handle the completion as today

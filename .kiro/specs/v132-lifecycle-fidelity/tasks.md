@@ -693,6 +693,27 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       for a policy-free activity with a retrying workflow.
     - _Requirements: 29.15, 29.16_
 
+  - [x] 12.11 Preserve retry exclusions and policy presence during updates.
+    - DONE. Kernel and wire checks cover replacement, child paths,
+      a restore response from the pre-commit read and a reset whose
+      scheduled event lacks the current policy.
+    - _Requirements: 29.14, 29.17, 29.18_
+- [x] 13. Hold deliveries to an unavailable destination.
+  - [x] 13.1 Bound the local breaker and test Property 35.
+    - DONE. A model checks admissions, clock steps, late outcomes and
+      indexes against a direct walk. Examples cover host bounds, isolation
+      after both operation tables fill and failure classification.
+    - _Requirements: 30.1–30.4, 30.6_
+  - [x] 13.2 Gate delivery and release lost worker probes.
+    - DONE. Checks cover recovery, timeout, closure, ownership loss, drain,
+      callback attempts, independent dispatch after a missed hint and the
+      descriptor cost of a thousand held starts.
+    - _Requirements: 30.2–30.6_
+  - [x] 13.3 Report local Nexus delivery state.
+    - DONE. Describe checks cover start and cancellation states and reasons
+      and preserve the scheduled callback response.
+    - _Requirements: 30.7_
+
 ## Task Dependency Graph
 
 ```json
@@ -719,7 +740,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "11.5": ["11.4"], "11.6": ["11.5"], "11.7": ["11.6"], "11.8": ["11.7"], "11.9": ["11.8"], "11.10": ["11.9"],
   "12.1": ["11.10"], "12.2": ["11.10"], "12.3": ["11.8"],
   "12.4": [], "12.5": [], "12.6": ["11.8"], "12.7": ["12.1", "12.2"],
-  "12.8": ["12.4"], "12.9": ["12.7"], "12.10": ["12.7"]
+  "12.8": ["12.4"], "12.9": ["12.7"], "12.10": ["12.7"], "12.11": ["12.9"],
+  "13.1": [], "13.2": ["13.1"], "13.3": ["13.2"]
 }
 ```
 

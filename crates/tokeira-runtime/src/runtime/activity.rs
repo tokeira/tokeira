@@ -1722,6 +1722,16 @@ where
         authority: crate::NexusDeliveryAuthority,
         result: crate::NexusWorkerResult,
     ) -> Result<bool> {
+        // Matching has consumed the route. The call outcome is independent
+        // of subsequent history conversion and OCC (components/nexusoperations/executors.go:339-343,797-801 @ v1.32.0).
+        let down = matches!(
+            &result,
+            crate::NexusWorkerResult::Start(tokeira_kernel::NexusResolution::AttemptFailed { .. })
+                | crate::NexusWorkerResult::Cancel(
+                    tokeira_kernel::NexusCancellationAttemptOutcome::RetryableFailure { .. }
+                )
+        );
+        authority.report_destination(down, self.clock.now());
         // Count a consumed reply even during a temporary lease lapse.
         // Only a valid acquisition can commit. On renewal the same
         // acquisition retries the stop without calling the handler.

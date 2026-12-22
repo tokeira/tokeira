@@ -24,6 +24,7 @@ use super::super::{
     external_handler_failure, handler_failure, terminal_nexus_failure,
 };
 use crate::{
+    circuit_breaker::{Destination, Permit},
     nexus::{
         EndpointTarget, NEXUS_MIN_REQUEST_TIMEOUT, NEXUS_REQUEST_TIMEOUT, NexusCancelResult,
         NexusDeliveryAuthority, NexusRequestOptions, NexusStartCallback, NexusStartResult,
@@ -133,6 +134,26 @@ fn transport_outcome(error: &anyhow::Error) -> &'static str {
     match error.downcast_ref::<NexusTransportError>() {
         Some(NexusTransportError::Deadline(_)) => "request-timeout",
         _ => "unknown-error",
+    }
+}
+
+// Classify the call itself, before translating the reply or committing
+// history. Operation results, size and token errors speak for a reachable
+// handler (components/nexusoperations/executors.go:339-343,797-801,1023-1047 @ v1.32.0).
+fn start_down(result: &Result<NexusStartResult>) -> bool {
+    match result {
+        Err(error) => !error.is::<NexusResponseError>(),
+        Ok(NexusStartResult::HandlerError { retryable, .. }) => *retryable,
+        Ok(_) => false,
+    }
+}
+
+fn cancel_down(result: &Result<NexusCancelResult>) -> bool {
+    match result {
+        Err(error) => !error.is::<NexusResponseError>(),
+        Ok(NexusCancelResult::HandlerError { retryable, .. }) => *retryable,
+        Ok(NexusCancelResult::UnexpectedResponse { .. }) => true,
+        Ok(NexusCancelResult::Succeeded) => false,
     }
 }
 
@@ -363,13 +384,27 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             // using the phase snapshot that existed before it committed.
             return Ok(());
         }
+        // Discovery learns the endpoint on the first source read. A held
+        // incarnation is recognized before the next slot or source read.
+        let permit = match acquisition.take_reservation() {
+            Some(permit) => permit,
+            None => self.nexus_broker.breakers.after_load(
+                &row,
+                Destination::nexus(
+                    source.namespace_id,
+                    &pending.endpoint,
+                    row.incarnation.key.kind == OperationKind::NexusCancel,
+                ),
+                now,
+            )?,
+        };
         match row.incarnation.key.kind {
             OperationKind::NexusStart => {
-                self.invoke_nexus_start(&row, &source, pending, &acquisition, owner)
+                self.invoke_nexus_start(&row, &source, pending, &acquisition, owner, permit)
                     .await
             }
             OperationKind::NexusCancel => {
-                self.invoke_nexus_cancel(&row, pending, &acquisition, owner)
+                self.invoke_nexus_cancel(&row, pending, &acquisition, owner, permit)
                     .await
             }
             _ => Err(RecoveryError::InvalidIdentity {
@@ -397,6 +432,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         // common/nexus/failure.go:231-250 @ v1.32.0).
         let row = &delivery.row;
         let now = delivery.deadline();
+        delivery.report_destination(true, now);
         let failure = failure_to_payload(&handler_failure("UPSTREAM_TIMEOUT", "upstream timeout"));
         let attempt = row.incarnation.attempt;
         let next_attempt_at = nexus_backoff_at(self.identities.as_ref(), attempt, now);
@@ -556,6 +592,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         pending: PendingNexusOperation,
         acquisition: &Attempt,
         owner: &Arc<RwLock<ShardOwner>>,
+        permit: Permit,
     ) -> Result<()> {
         let operation_id = pending.operation_id.clone();
         let endpoint_name = pending.endpoint.clone();
@@ -602,6 +639,10 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         // if the caller loses ownership before source_outcome can commit
         // (components/nexusoperations/executors.go:274-276,1118-1145 @ v1.32.0).
         let resolution = if endpoint_name == SYSTEM_NEXUS_ENDPOINT {
+            // System dispatch resolves service errors (including an unavailable
+            // peer) internally. None signal a down destination
+            // (components/nexusoperations/executors.go:1023-1028 @ v1.32.0).
+            permit.finish(false, self.clock.now());
             self.invoke_system(row, source.namespace_id, &pending, acquisition, owner)
                 .await?
         } else {
@@ -649,6 +690,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     if let Err(timeout_type) =
                         self.start_budget(row, &pending, self.clock.now()).await
                     {
+                        permit.finish(false, self.clock.now());
                         break 'start NexusResolution::TimedOut { timeout_type };
                     }
                     let mut headers = self.scheduled_headers(row, &pending).await?;
@@ -658,6 +700,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     let request = match self.start_budget(row, &pending, now).await {
                         Ok(request) => request,
                         Err(timeout_type) => {
+                            permit.finish(false, now);
                             break 'start NexusResolution::TimedOut { timeout_type };
                         }
                     };
@@ -680,6 +723,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                                 )
                                 .await;
                             let latency = started_at.elapsed();
+                            permit.finish(start_down(&start_result), self.clock.now());
                             let outcome = start_outcome(&start_result);
                             self.record_nexus_outbound_metric(
                                 originator_run_key,
@@ -721,6 +765,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                             if let Err(error) = http_headers(&timeouts.headers)
                                 .and_then(|_| validate_worker_content(&input))
                             {
+                                permit.finish(true, self.clock.now());
                                 let error = self.worker_request_error(&pending, false, error);
                                 self.record_nexus_outbound_metric(
                                     originator_run_key,
@@ -776,7 +821,8 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                                 now,
                                 timeouts.request,
                                 &pending,
-                            );
+                            )
+                            .with_breaker(permit);
                             self.nexus_broker
                                 .publish_recoverable_workflow(
                                     self.nexus_broker
@@ -797,10 +843,13 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 }
                 // Deletion between admission and delivery is terminal
                 // (components/nexusoperations/executors.go:174-191 @ v1.32.0).
-                None => terminal_nexus_failure(
-                    &pending,
-                    handler_failure("NOT_FOUND", "endpoint not registered"),
-                ),
+                None => {
+                    permit.finish(false, self.clock.now());
+                    terminal_nexus_failure(
+                        &pending,
+                        handler_failure("NOT_FOUND", "endpoint not registered"),
+                    )
+                }
             }
         };
 
@@ -822,6 +871,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         pending: PendingNexusOperation,
         acquisition: &Attempt,
         owner: &Arc<RwLock<ShardOwner>>,
+        permit: Permit,
     ) -> Result<()> {
         let operation_id = pending.operation_id.clone();
         let endpoint_name = pending.endpoint.clone();
@@ -849,6 +899,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             RecoveryError::Obsolete
         );
         let Some(config) = self.nexus_registry.resolve(&endpoint_name) else {
+            permit.finish(false, self.clock.now());
             // The cancellation records the handler failure directly
             // (components/nexusoperations/executors.go:694-709,864-871 @ v1.32.0).
             let failure = handler_failure("NOT_FOUND", "endpoint not registered");
@@ -883,6 +934,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 // A failed cancellation leaves the operation running. The
                 // operation timer or completion can still win the race
                 // (components/nexusoperations/executors.go:45-47,784-792,858-889,998-1006,1081-1089 @ v1.32.0).
+                permit.finish(false, self.clock.now());
                 tracing::debug!(%operation_id, ?timeout_type, "Nexus cancel below minimum request timeout");
                 self.record_nexus_outbound_metric(
                     originator_run_key,
@@ -926,6 +978,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     )
                     .await;
                 let latency = started_at.elapsed();
+                permit.finish(cancel_down(&result), self.clock.now());
                 let metric_outcome = match &result {
                     Ok(NexusCancelResult::Succeeded) => "successful".to_string(),
                     Ok(NexusCancelResult::HandlerError { error_type, .. }) => {
@@ -1001,6 +1054,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 let mut timeouts = timeouts;
                 cancel_headers(&mut timeouts.headers, &pending.operation_token);
                 if let Err(error) = http_headers(&timeouts.headers) {
+                    permit.finish(true, self.clock.now());
                     let error = self.worker_request_error(&pending, true, error);
                     self.record_nexus_outbound_metric(
                         originator_run_key,
@@ -1038,7 +1092,8 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     sent_at,
                     timeouts.request,
                     &pending,
-                );
+                )
+                .with_breaker(permit);
                 self.nexus_broker
                     .publish_recoverable_workflow(
                         self.nexus_broker
@@ -1142,6 +1197,76 @@ mod tests {
     use reqwest::{StatusCode, header::HeaderMap};
     use tokeira_kernel::{BasicKernel, Kernel, LoadedRun, NexusCompletionOutcome};
     use tokeira_proto::{conversions::common::payload_to_failure, failure::failure::FailureInfo};
+
+    #[test]
+    fn breaker_classifies_calls_independently_of_persistence() {
+        for retryable in [false, true] {
+            assert_eq!(
+                start_down(&Ok(NexusStartResult::HandlerError {
+                    error_type: "INTERNAL".into(),
+                    failure: None,
+                    retryable
+                })),
+                retryable
+            );
+            assert_eq!(
+                cancel_down(&Ok(NexusCancelResult::HandlerError {
+                    error_type: "INTERNAL".into(),
+                    failure: None,
+                    retryable
+                })),
+                retryable
+            );
+        }
+        for error in [
+            NexusResponseError::TooLarge,
+            NexusResponseError::InvalidToken(10000),
+        ] {
+            assert!(!start_down(&Err(error.into())));
+        }
+        for error in [
+            NexusResponseError::TooLarge,
+            NexusResponseError::InvalidToken(10000),
+        ] {
+            assert!(!cancel_down(&Err(error.into())));
+        }
+        assert!(!start_down(&Ok(NexusStartResult::SyncFailed {
+            failure: Default::default()
+        })));
+        assert!(!start_down(&Ok(NexusStartResult::SyncCanceled {
+            failure: Default::default()
+        })));
+        assert!(!cancel_down(&Ok(NexusCancelResult::Succeeded)));
+        assert!(cancel_down(&Ok(NexusCancelResult::UnexpectedResponse {
+            message: "unexpected".into()
+        })));
+        assert!(start_down(&Err(NexusTransportError::Deadline(
+            "timeout".into()
+        )
+        .into())));
+        assert!(cancel_down(&Err(NexusTransportError::Request(
+            "disconnected".into()
+        )
+        .into())));
+        for (delivery, down) in [
+            (Ok(CompletionDeliveryOutcome::Delivered), false),
+            (
+                Ok(CompletionDeliveryOutcome::NonRetryableError {
+                    detail: String::new(),
+                }),
+                false,
+            ),
+            (
+                Ok(CompletionDeliveryOutcome::RetryableError {
+                    detail: String::new(),
+                }),
+                true,
+            ),
+            (Err(anyhow::anyhow!("timeout")), true),
+        ] {
+            assert_eq!(crate::publisher::callback_down(&delivery), down);
+        }
+    }
 
     fn pending() -> PendingNexusOperation {
         PendingNexusOperation {

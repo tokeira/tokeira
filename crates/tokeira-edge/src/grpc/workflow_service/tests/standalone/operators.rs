@@ -67,6 +67,91 @@ async fn update_retry_policy(
 }
 
 #[tokio::test]
+async fn activity_retry_mask_returns_merged_policy_but_persists_only_numbers() -> Result<()> {
+    let (service, runtime, wf, run, token) =
+        crate::workflow_service::started_heartbeat_activity().await?;
+    let grpc = WorkflowServiceGrpc::new(service);
+    let execution = WorkflowExecution {
+        workflow_id: wf.0,
+        run_id: run.0.to_string(),
+    };
+    let target = Activity::Id(token.activity_id.clone());
+    let mut policy = RetryPolicy {
+        initial_interval: Some(prost_types::Duration {
+            seconds: 2,
+            nanos: 0,
+        }),
+        maximum_interval: Some(prost_types::Duration {
+            seconds: 20,
+            nanos: 0,
+        }),
+        maximum_attempts: 7,
+        backoff_coefficient: 3.0,
+        non_retryable_error_types: vec!["ignored".into()],
+    };
+    for path in [
+        "retry_policy",
+        "retryPolicy.initialInterval",
+        "retry_policy.maximum_interval",
+        "retryPolicy.maximumAttempts",
+        "retry_policy.backoff_coefficient",
+        "retry_policy.non_retryable_error_types",
+    ] {
+        match path {
+            "retryPolicy.initialInterval" => policy.initial_interval.as_mut().unwrap().seconds = 3,
+            "retry_policy.maximum_interval" => {
+                policy.maximum_interval.as_mut().unwrap().seconds = 30
+            }
+            "retryPolicy.maximumAttempts" => policy.maximum_attempts = 8,
+            "retry_policy.backoff_coefficient" => policy.backoff_coefficient = 4.0,
+            _ => {}
+        }
+        let answer = update_retry_policy(
+            &grpc,
+            &execution,
+            target.clone(),
+            false,
+            &[path],
+            policy.clone(),
+        )
+        .await?;
+        let mut expected = policy.clone();
+        if path != "retry_policy" {
+            expected.non_retryable_error_types.clear();
+        }
+        assert_eq!(answer, expected, "{path}");
+        let LoadedRun::Existing(state) = runtime.repo().load_run(token.run_key).await? else {
+            unreachable!()
+        };
+        let stored = state.activities[&token.activity_id]
+            .retry_policy
+            .as_ref()
+            .unwrap();
+        assert!(stored.non_retryable_error_types.is_empty(), "{path}");
+        assert_eq!(stored.maximum_attempts, policy.maximum_attempts as u32);
+    }
+    let restored = grpc
+        .update_activity_options(Request::new(UpdateActivityOptionsRequest {
+            namespace: "default".into(),
+            execution: Some(execution),
+            activity: Some(target),
+            restore_original: true,
+            ..Default::default()
+        }))
+        .await?
+        .into_inner()
+        .activity_options
+        .unwrap();
+    assert_eq!(restored.task_queue.unwrap().name, "activity-q");
+    assert_eq!(restored.heartbeat_timeout.unwrap().seconds, 20);
+    let original = restored.retry_policy.unwrap();
+    assert_eq!(original.initial_interval.unwrap().seconds, 1);
+    assert_eq!(original.maximum_attempts, 0);
+    assert_eq!(original.backoff_coefficient, 2.0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn retry_policy_replacement_depends_on_api_and_mask() -> Result<()> {
     let (service, runtime, wf, run, token) =
         crate::workflow_service::started_heartbeat_activity().await?;

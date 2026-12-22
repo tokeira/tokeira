@@ -81,7 +81,7 @@ pub(crate) struct Repo {
     pub(crate) timer_fixture: Mutex<Option<BTreeMap<ShardId, Vec<DueTimer>>>>,
     pub(crate) timer_deletes: Mutex<Vec<DueTimer>>,
     pub(crate) outbound_read: tokio::sync::Notify,
-    pub(super) history_reads: AtomicUsize,
+    pub(crate) history_reads: AtomicUsize,
     pub(crate) fail: Mutex<Option<Point>>,
     conflicts: AtomicUsize,
     repair_attempts: AtomicUsize,

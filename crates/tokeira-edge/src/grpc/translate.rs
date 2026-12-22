@@ -5494,6 +5494,10 @@ pub(crate) fn describe_response_to_proto_at(
     }
 }
 
+// Delivery uses callback.invoke and scheme plus host, while Describe checks
+// callbacks.Invocation and the full URL. A held callback therefore stays
+// scheduled (chasm/lib/callback/library.go:46-51, chasm/registrable_task.go:169-175,
+// service/history/api/describeworkflow/api.go:583-592,633-639 @ v1.32.0).
 fn workflow_callback_info_to_proto(callback: &KernelCompletionCallback) -> workflow::CallbackInfo {
     workflow::CallbackInfo {
         callback: Some(kernel_callback_to_proto(callback)),
@@ -5808,6 +5812,9 @@ fn pending_wft_to_proto(
 pub(crate) fn pending_nexus_operation_to_proto(
     op: &crate::translate::PendingNexusOperationDescription,
 ) -> workflow::PendingNexusOperationInfo {
+    // Only scheduled deliveries expose the host-local breaker. Start and
+    // cancellation have independent keys (service/history/api/describeworkflow/api.go:724-735,784-796 @ v1.32.0).
+    const BLOCKED: &str = "The circuit breaker is open.";
     let operation_token = op.operation_token.clone().unwrap_or_default();
     // A retry can be scheduled with a prior failure. Only the deadline
     // indicates backoff (components/nexusoperations/statemachine.go:259-288 @ v1.32.0).
@@ -5815,6 +5822,8 @@ pub(crate) fn pending_nexus_operation_to_proto(
         enums::PendingNexusOperationState::Started
     } else if op.next_attempt_at.is_some() {
         enums::PendingNexusOperationState::BackingOff
+    } else if op.blocked {
+        enums::PendingNexusOperationState::Blocked
     } else {
         enums::PendingNexusOperationState::Scheduled
     };
@@ -5826,6 +5835,11 @@ pub(crate) fn pending_nexus_operation_to_proto(
         schedule_to_close_timeout: op.schedule_to_close_timeout.map(to_proto_duration),
         scheduled_time: Some(to_proto_timestamp(op.scheduled_time)),
         state: state as i32,
+        blocked_reason: if state == enums::PendingNexusOperationState::Blocked {
+            BLOCKED.into()
+        } else {
+            String::new()
+        },
         attempt: op.attempt as i32,
         // Independent of the retry deadline, even after rescheduling
         // (service/history/api/describeworkflow/api.go:759-765 @ v1.32.0).
@@ -5840,6 +5854,11 @@ pub(crate) fn pending_nexus_operation_to_proto(
             let state = match cancellation.state {
                 tokeira_kernel::NexusOperationCancellationState::Unspecified => {
                     enums::NexusOperationCancellationState::Unspecified
+                }
+                tokeira_kernel::NexusOperationCancellationState::Scheduled
+                    if cancellation.blocked =>
+                {
+                    enums::NexusOperationCancellationState::Blocked
                 }
                 tokeira_kernel::NexusOperationCancellationState::Scheduled => {
                     enums::NexusOperationCancellationState::Scheduled
@@ -5857,6 +5876,11 @@ pub(crate) fn pending_nexus_operation_to_proto(
             workflow::NexusOperationCancellationInfo {
                 requested_time: cancellation.requested_time.map(to_proto_timestamp),
                 state: state as i32,
+                blocked_reason: if state == enums::NexusOperationCancellationState::Blocked {
+                    BLOCKED.into()
+                } else {
+                    String::new()
+                },
                 attempt: cancellation.attempt as i32,
                 last_attempt_complete_time: cancellation
                     .last_attempt_complete_time
@@ -5866,10 +5890,8 @@ pub(crate) fn pending_nexus_operation_to_proto(
                     .as_ref()
                     .map(payload_to_failure),
                 next_attempt_schedule_time: cancellation.next_attempt_at.map(to_proto_timestamp),
-                ..Default::default()
             }
         }),
-        ..Default::default()
     }
 }
 
@@ -11591,6 +11613,7 @@ mod tests {
         let scheduled = time::OffsetDateTime::UNIX_EPOCH;
         let next = scheduled + time::Duration::milliseconds(9850);
         let mut op = crate::translate::PendingNexusOperationDescription {
+            blocked: false,
             last_attempt_complete_time: Some(scheduled + time::Duration::seconds(9)),
             endpoint: "endpoint".into(),
             service: "service".into(),
@@ -11635,9 +11658,21 @@ mod tests {
             retry.last_attempt_complete_time,
             info.last_attempt_complete_time
         );
+        op.blocked = true;
+        let blocked = pending_nexus_operation_to_proto(&op);
+        assert_eq!(
+            blocked.state,
+            enums::PendingNexusOperationState::Blocked as i32
+        );
+        assert_eq!(blocked.blocked_reason, "The circuit breaker is open.");
         op.started = true;
         op.last_attempt_failure = None;
         let started = pending_nexus_operation_to_proto(&op);
+        assert_eq!(
+            started.state,
+            enums::PendingNexusOperationState::Started as i32
+        );
+        assert!(started.blocked_reason.is_empty());
         assert!(started.last_attempt_failure.is_none());
         assert_eq!(
             started.last_attempt_complete_time,
@@ -11649,6 +11684,63 @@ mod tests {
             pending_nexus_operation_to_proto(&op).last_attempt_complete_time,
             None
         );
+    }
+
+    #[test]
+    fn breaker_reports_only_scheduled_cancellations() {
+        let mut op = crate::translate::PendingNexusOperationDescription {
+            blocked: false,
+            last_attempt_complete_time: None,
+            endpoint: "endpoint".into(),
+            service: "service".into(),
+            operation: "operation".into(),
+            scheduled_time: time::OffsetDateTime::UNIX_EPOCH,
+            scheduled_event_id: 5,
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: None,
+            started: true,
+            operation_token: Some("token".into()),
+            attempt: 1,
+            last_attempt_failure: None,
+            next_attempt_at: None,
+            cancellation: Some(crate::translate::NexusOperationCancellationDescription {
+                blocked: false,
+                requested_time: None,
+                state: tokeira_kernel::NexusOperationCancellationState::Scheduled,
+                attempt: 0,
+                last_attempt_complete_time: None,
+                last_attempt_failure: None,
+                next_attempt_at: None,
+            }),
+        };
+        let scheduled = pending_nexus_operation_to_proto(&op)
+            .cancellation_info
+            .unwrap();
+        assert_eq!(
+            scheduled.state,
+            enums::NexusOperationCancellationState::Scheduled as i32
+        );
+        assert!(scheduled.blocked_reason.is_empty());
+        op.cancellation.as_mut().unwrap().blocked = true;
+        let blocked = pending_nexus_operation_to_proto(&op)
+            .cancellation_info
+            .unwrap();
+        assert_eq!(
+            blocked.state,
+            enums::NexusOperationCancellationState::Blocked as i32
+        );
+        assert_eq!(blocked.blocked_reason, "The circuit breaker is open.");
+        op.cancellation.as_mut().unwrap().state =
+            tokeira_kernel::NexusOperationCancellationState::BackingOff;
+        let retry = pending_nexus_operation_to_proto(&op)
+            .cancellation_info
+            .unwrap();
+        assert_eq!(
+            retry.state,
+            enums::NexusOperationCancellationState::BackingOff as i32
+        );
+        assert!(retry.blocked_reason.is_empty());
     }
 
     #[test]
@@ -11675,6 +11767,13 @@ mod tests {
         };
 
         let info = workflow_callback_info_to_proto(&callback);
+        let scheduled = workflow_callback_info_to_proto(&KernelCompletionCallback {
+            state: KernelCallbackState::Scheduled,
+            next_attempt_at: None,
+            ..callback
+        });
+        assert_eq!(scheduled.state, enums::CallbackState::Scheduled as i32);
+        assert!(scheduled.blocked_reason.is_empty());
 
         assert_eq!(info.state, enums::CallbackState::BackingOff as i32);
         assert_eq!(info.attempt, 2);

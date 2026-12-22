@@ -1,0 +1,5 @@
+kind: fixed
+body: Updating or restoring activity options keeps the current non-retryable error types and leaves retries disabled for an activity without a retry policy.
+time: 2026-12-22T00:36:23+00:00
+custom:
+    Slice: 4388eafb-01fe-4c36-b29a-1a5b30043396

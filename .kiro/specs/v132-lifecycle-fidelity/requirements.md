@@ -1683,6 +1683,52 @@ from the first attempt at second 0.
     SHALL end the activity with `RETRY_STATE_RETRY_POLICY_NOT_SET` even
     if the workflow has a retry policy.
 
+17. WHEN UpdateActivityOptions restores or replaces a policy, THE server
+    SHALL copy only the four numeric fields into an existing policy. It
+    SHALL keep current exclusions and leave retries disabled when the
+    activity has no policy.
+18. WHEN the mask names a child of `retry_policy`, THE server SHALL validate
+    the merged policy and apply only the selected numeric fields. THE
+    response SHALL include the merged options, including exclusions only
+    from a whole replacement or the original schedule on restore
+    (`common/activityoptions/merge.go:77-122` and
+    `service/history/api/updateactivityoptions/api.go:186-212,288-291,321,359-382 @ v1.32.0`).
+
+### Requirement 30: Hold deliveries to an unavailable destination
+
+**User Story** As an operator, I want repeated destination failures to pause
+delivery so that other endpoints keep receiving work and I can see which
+Nexus calls are waiting.
+
+#### Acceptance Criteria
+
+1. WHEN a destination has six consecutive failures on this host, THE
+   runtime SHALL withhold calls for 60 seconds. A success clears the
+   streak. Time alone SHALL NOT clear it.
+2. WHEN that interval has elapsed, THE runtime SHALL admit one probe.
+   Success SHALL close the breaker and failure SHALL reopen it for 60
+   seconds. A lost probe SHALL release admission. Outcomes from a prior
+   state or an evicted entry SHALL have no effect.
+3. THE runtime SHALL separate namespaces and distinguish starts, cancellations
+   and callbacks. Starts and cancellations use the endpoint name. Callback
+   URLs with the same scheme and host share a destination.
+4. WHEN a call fails, THE runtime SHALL count the failure according to
+   `components/nexusoperations/executors.go:1023-1047` or
+   `chasm/lib/callback/invocable_outbound.go:31-36 @ v1.32.0`.
+5. WHILE a delivery is withheld, THE runtime SHALL leave its attempt,
+   failure, backoff and history unchanged and keep operation deadlines
+   active. THE runtime SHALL count refusals without labeling callback hosts.
+6. WHILE a known operation waits, THE driver SHALL skip it before taking
+   a slot or reading the run. THE runtime SHALL bound destination memory,
+   admit new publications independently of the scan and resume held work
+   in bounded steps. IF a destination fills the available slots, THEN
+   the driver SHALL still admit eligible work for other destinations
+   within its usual scan and concurrency limits.
+7. WHEN a scheduled Nexus start or cancellation has an open or half-open
+   local breaker, Describe SHALL show `BLOCKED` and
+   `The circuit breaker is open.` Otherwise the stored state SHALL apply.
+   A scheduled callback SHALL remain `SCHEDULED` with no reason.
+
 ## Iteration and Feedback Notes
 
 - Replays on 2026-09-15 against the campaign head reproduced the baseline exactly for

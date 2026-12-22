@@ -427,6 +427,30 @@ is present on every public schedule. For an internal schedule without
 one, Tokeira leaves the retry fields alone
 (`service/history/workflow/activity.go:298-313,325-335 @ v1.32.0`).
 
+UpdateActivityOptions keeps the current retry exclusions and whether
+retries are enabled. For example, replacing a policy with one that excludes
+`InvalidAddress` returns that exclusion to the caller. If the current
+policy excludes `InvalidOrder`, retries still exclude `InvalidOrder`.
+Restore reads the schedule event before the transition and returns those
+options with the outcome. A failed read cannot leave a committed restore
+behind. Both operations write only the four numbers into an existing
+policy. An activity without a policy still ends on its first failure
+(`service/history/api/updateactivityoptions/api.go:64-89,186-212,274-298,321,340-382`
+and `service/history/workflow/mutable_state_impl.go:6770-6772 @ v1.32.0`).
+
+| Selected retry paths | Merge and response | Validation and storage |
+|---|---|---|
+| Whole policy | Use the supplied policy including exclusions | Require a policy. Copy the numbers into the existing policy. |
+| Initial interval, maximum interval, coefficient or maximum attempts | Start from the four current numbers. Replace the selected numbers. | Require a policy and validate the merged result before writing. |
+| Other child, including exclusions | Leave the numbers alone. | Validate the merged result. |
+| Parent and child | Apply the parent first. | Validate the result including the replacement exclusions. |
+| Restore | Use the schedule event. | Keep the current exclusions. |
+
+A missing source for a selected numeric field or whole policy returns
+`INVALID_ARGUMENT` with `RetryPolicy is not provided`
+(`common/activityoptions/merge.go:77-122`, `common/util/proto.go:50-65` and
+`service/history/api/updateactivityoptions/api.go:204-212 @ v1.32.0`).
+
 **Reset identity.** Only the fork reports its execution start as
 `last_reset_time`. A second reset reports the second fork's start. Temporal
 compares the copied original run ID with the current ID. Successors get
@@ -1507,6 +1531,131 @@ and backoff equals the one from the scheduled event. Only a policy and a
 positive timeout in that event supply a limit.
 
 **Validates: Requirements 29.1, 29.2, 29.11, 29.12**
+
+### Property 35: Outbound circuit breaker
+
+*For any* sequence of admissions, clock steps and results on a retained
+destination, the runtime admits the same calls as the default breaker.
+Only outcomes from the current generation count. In particular a reply
+from before the sixth failure cannot close an open breaker. The indexes
+for open deadlines, eviction and pending work SHALL agree with a walk
+of the entries after every change.
+
+**Validates: Requirements 30.1, 30.2, 30.3, 30.4, 30.6**
+
+## Outbound delivery and Describe
+
+A host pauses a destination after six consecutive failures. For example,
+if six starts to `payments` fail in one namespace, cancellations there and
+starts in another namespace still run. The broker shares the volatile
+breaker with all publishers on this host. A success clears the count.
+The first call strictly after 60 seconds is the only probe. Success closes
+the breaker and failure starts another interval. Each state change and
+each new entry gets a distinct generation so late results have no effect
+(`service/history/circuitbreakerpool/fx.go:21-51`,
+`common/dynamicconfig/constants.go:2378-2380`,
+`common/circuitbreaker/circuitbreaker.go:54-70` and `go.mod:49 @ v1.32.0`,
+sony/gobreaker v1.0.0 `gobreaker.go:147-166,189-194,277-345,364-378`).
+
+Tokeira measures the open interval with the runtime clock so that the
+driver and operation deadlines use the same time. A backward wall-clock
+step lengthens the interval by the size of the step. A forward step
+shortens it by as much. For example, a ten-second step forward halfway
+through leaves twenty seconds. No refusal holds work past that interval.
+One probe can then run while other calls wait for its result. Temporal
+uses Go's monotonic clock reading when available (sony/gobreaker v1.0.0
+`gobreaker.go:280,297,337-343,376` and Go 1.26.8
+`src/time/time.go:281-287,1170-1192,1347-1360`).
+
+| Delivery | Destination in the source namespace | Failure |
+|---|---|---|
+| Nexus invocation | Endpoint name | Retryable handler errors and other call errors, with the exceptions below |
+| Nexus cancellation | Endpoint name, independent of invocation | Same rule |
+| Workflow completion callback | Scheme and decoded host, including any explicit port | Retryable invocation outcome |
+
+Service errors, operation results including errors, terminal handler
+errors, processor failures, oversized bodies, invalid tokens and timeouts
+below the minimum clear the count. The synchronous system endpoint resolves
+processor and internal service failures locally and has no cancellation
+delivery. A worker reply and its request timeout share one permit. Losing
+ownership, draining, closing the run or expiring the operation frees the
+probe without fabricating a result. An unanswered worker request that
+reaches its own timeout counts as a retryable failure
+(`components/nexusoperations/tasks.go:19-22,94-96,167-177`,
+`components/nexusoperations/executors.go:339-343,797-801,1023-1047,1117-1145`,
+`chasm/lib/nexusoperation/config.go:38-40,60-65`,
+`chasm/lib/workflow/nexus_commands.go:38-45`,
+`chasm/lib/callback/statemachine.go:23-27,40-47` and
+`chasm/lib/callback/invocable_outbound.go:31-36 @ v1.32.0`).
+
+A refusal makes no write. Existing schedule-to-start and schedule-to-close
+deadlines still apply. Expiring a backoff independently restores scheduled
+state (`components/nexusoperations/statemachine.go:259-266,546-552 @ v1.32.0`).
+The counter `tokeira_runtime_outbound_circuit_breaker_blocked_total` labels
+only the kind of delivery (`service/history/queues/executable.go:950-981`
+and `common/metrics/metric_defs.go:1186 @ v1.32.0`).
+
+**Bounded memory.** Caller-selected hosts must not exhaust a node. Tokeira
+uses the outbound driver's 4,096 retry slots as the bound for remembered
+destinations. A clean idle entry disappears immediately. At capacity the
+least recently used idle closed entry goes first. Only an entirely open
+or half-open table evicts the oldest such entry. An evicted destination
+starts closed and can receive six more attempts. If all closed entries
+have calls in flight, a new destination can proceed without retaining a
+streak. This preserves active calls and keeps unrelated work moving.
+Ordered indexes identify the oldest idle or blocked destination and the
+next open deadline. Each held destination contributes at most one wakeup
+time, so changing a deadline does not visit every waiting operation.
+
+**Discovery and wakeup.** A commit publishes a fresh descriptor directly
+to the driver. The ordinary scan still recovers a lost publication. It may
+need one source read to learn an endpoint. The driver remembers up to
+4,096 fresh and 4,096 held descriptors by incarnation. A held descriptor
+uses the same page budget as a future retry. It occupies no connection
+or delivery slot and requires no further delivery read of the run or
+history. The independent timeout and callback recovery scans continue.
+A missing outbound state can cost the immediate hint. The publisher
+still wakes the scan and publishes every other dispatch in the commit.
+
+Only a delivery's own breaker can refuse it
+(`service/history/queues/executable.go:950-981 @ v1.32.0`). For example,
+a scan can deliver a start to `orders` even after `payments` fills every
+slot. When held descriptors fill the table, the driver records a 64-bit
+fingerprint of the whole incarnation and its open deadline. There are
+65,536 slots, one retry table for each of the 16 stream visits in a pass.
+The pairs cost up to 1 MiB. Indexes for expiry and closure add about
+6 MiB of keys and values, plus tree overhead. The expiry index also checks
+the full incarnation, so even a fingerprint collision cannot refuse
+another operation. An entry leaves on admission, closure or expiry.
+At capacity the earliest deadline goes first. A forgotten operation or
+one without a known deadline during a probe may need another run read
+when its page comes around, within the same page and concurrency limits.
+
+Temporal reschedules a refusal on a backoff from three seconds to five
+minutes (`common/util.go:84-86` and
+`service/history/queues/executable.go:950-964 @ v1.32.0`). Tokeira wakes
+at probe eligibility to avoid polling a known outage. A successful probe
+wakes the driver or callback scanner. Each turn uses the existing page,
+concurrency and scanner limits to avoid a burst.
+
+**Describe.** A scheduled start or cancellation reports `BLOCKED` with
+`The circuit breaker is open.` during the open interval and the probe
+(`service/history/api/describeworkflow/api.go:724-735,784-796 @ v1.32.0`).
+The source home delivers and answers Describe. `ensure_local` refuses
+a known remote route. A routing miss can fall back locally and an absent
+breaker means `SCHEDULED`. Reading creates no entry and sends no peer call.
+
+A scheduled callback stays `SCHEDULED` with an empty reason. For example,
+delivery to `https://example.org/a` uses `callback.invoke` and
+`https://example.org` by default. Workflow Describe checks
+`callbacks.Invocation` and the full URL, so it sees a closed breaker.
+Standalone activity Describe maps the scheduled state directly
+(`common/dynamicconfig/constants.go:3140-3143,3211-3215`,
+`chasm/callback.go:4`, `chasm/lib/callback/library.go:33-35,46-51`,
+`chasm/registrable_task.go:169-175,192-198`, `chasm/library.go:58-59`,
+`components/callbacks/tasks.go:12`,
+`service/history/api/describeworkflow/api.go:583-592,633-639` and
+`chasm/lib/activity/activity.go:1943-1974 @ v1.32.0`).
 
 ## Error Handling
 

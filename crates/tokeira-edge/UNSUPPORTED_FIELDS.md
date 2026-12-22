@@ -18,12 +18,6 @@ absent (`service/frontend/workflow_handler.go:6935-6942` and
 | `ScheduleSpec.calendar`, `cron_string` | Emits an explicit year range for an unrestricted year. The parser accepts some invalid ranges and lacks cron time zone prefixes, `@every` and `@midnight`. | Represents all years with an empty range list, validates ranges, extracts the zone, converts `@every` to an interval and accepts `@midnight` as daily (`service/worker/scheduler/calendar.go:241-269,334-336,410-417,453-469 @ v1.32.0`). |
 | `NewWorkflowExecutionInfo.versioning_override` | Rejects an action with an override. | Accepts the action and returns it on describe. The generated start request omits the override (`service/frontend/workflow_handler.go:3928-3984`, `service/worker/scheduler/workflow.go:1152-1159,1514-1533` and `chasm/lib/scheduler/invoker_tasks.go:673-696 @ v1.32.0`). |
 
-## DescribeWorkflowExecutionResponse
-
-| Field | Tokeira | Temporal server |
-|---|---|---|
-| `callbacks[]`, `pending_nexus_operations[]` and their `cancellation_info` — `state` and `blocked_reason` | Reports delivery and retry state without a circuit breaker check. The reason stays empty. | When a scheduled delivery's circuit breaker is outside the closed state, reports `BLOCKED` and `The circuit breaker is open.` (`service/history/api/describeworkflow/api.go:424-434,724-734,784-795 @ v1.32.0`). |
-
 ## Batch reset
 
 | Field | Tokeira | Temporal server |

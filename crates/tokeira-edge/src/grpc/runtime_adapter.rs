@@ -758,9 +758,12 @@ where
         &self,
         run_key: RunKey,
         req: UpdateActivitiesOptionsRequest,
-    ) -> Result<WorkflowMutationOutcome> {
-        let result = self.runtime.update_activity_options(run_key, req).await?;
-        commit_result_to_outcome(result)
+    ) -> Result<(
+        WorkflowMutationOutcome,
+        Option<tokeira_kernel::ActivityOriginalOptions>,
+    )> {
+        let (result, restored) = self.runtime.update_activity_options(run_key, req).await?;
+        Ok((commit_result_to_outcome(result)?, restored))
     }
 
     async fn terminate_workflow(

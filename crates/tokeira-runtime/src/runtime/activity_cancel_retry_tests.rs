@@ -1033,7 +1033,8 @@ async fn timeout_backoff_rule_uses_worker_failure_at_start() {
 
 async fn change_window(f: &Fixture, edited: i64, restore: bool) {
     let now = f.runtime.clock.now();
-    f.runtime
+    let (_, restored) = f
+        .runtime
         .update_activity_options(
             f.token.run_key,
             UpdateActivitiesOptionsRequest {
@@ -1055,6 +1056,10 @@ async fn change_window(f: &Fixture, edited: i64, restore: bool) {
         )
         .await
         .unwrap();
+    assert_eq!(restored.is_some(), restore);
+    if let Some(options) = restored {
+        assert_eq!(options.retry_policy, Some(policy()));
+    }
 }
 
 async fn restore_on_activity_reset(f: &Fixture) {
@@ -1205,10 +1210,12 @@ async fn retry_after_window_edit(
     } else {
         assert!(matches!(
             f.terminal_events().await.as_slice(),
-            [HistoryEventKind::ActivityTaskFailed {
-                retry_state: RetryState::Timeout,
-                ..
-            }]
+            [HistoryEventKind::ActivityTaskFailed { retry_state, .. }]
+                if *retry_state == if has_policy {
+                    RetryState::Timeout
+                } else {
+                    RetryState::RetryPolicyNotSet
+                }
         ));
     }
     discovery_tests::stop(&f.runtime).await;
@@ -1227,13 +1234,13 @@ async fn retry_window_edit_cannot_shorten_retries_before_the_timer_fires() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn retry_window_edit_cannot_add_an_absent_timeout() {
+async fn retry_window_edit_with_an_existing_policy_cannot_add_expiration() {
     retry_after_window_edit(None, 30, true, 40, true).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn retry_window_edit_cannot_add_expiration_with_a_new_policy() {
-    retry_after_window_edit(Some(30), 30, false, 40, true).await;
+async fn retry_window_edit_cannot_enable_retries_without_a_policy() {
+    retry_after_window_edit(Some(30), 30, false, 40, false).await;
 }
 
 async fn update_retry_options(f: &Fixture, coefficient: f64) {

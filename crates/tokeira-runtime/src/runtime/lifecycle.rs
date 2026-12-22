@@ -1965,15 +1965,18 @@ where
 
     /// Update options for every matching pending activity in one transition.
     ///
-    /// Schedule-event reads and retry-time recomputation happen here because
-    /// they require storage and backoff math. The kernel receives only the
-    /// resulting option snapshots and concrete eligibility timestamps
-    /// (`service/history/api/updateactivityoptions/api.go @ v1.31.0`).
+    /// A restore also returns the last selected schedule's options. Reading
+    /// them before submission keeps a history read failure from turning a
+    /// committed restore into an error response
+    /// (service/history/api/updateactivityoptions/api.go:64-89,340-382 @ v1.32.0).
     pub async fn update_activity_options(
         &self,
         run_key: RunKey,
         request: UpdateActivitiesOptionsRequest,
-    ) -> Result<CommitResult> {
+    ) -> Result<(
+        CommitResult,
+        Option<tokeira_kernel::ActivityOriginalOptions>,
+    )> {
         let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
             return Err(anyhow!("run not found while updating activity options"));
         };
@@ -2043,7 +2046,7 @@ where
                     heartbeat_timeout: request.heartbeat_timeout,
                     retry_policy: request.retry_policy,
                     priority: request.priority,
-                    original_options,
+                    original_options: original_options.clone(),
                     restore_original_options: request.restore_original_options,
                     reschedule_at: reschedule_at.clone(),
                     request: request.request,
@@ -2052,7 +2055,19 @@ where
             )
             .await?;
 
-        Ok(result)
+        // A selected activity can finish before the lane applies the
+        // command. Return the last one actually restored in ID order.
+        // Duplicate commits have no image, so use the resolved selection.
+        let restored = original_options
+            .into_iter()
+            .rev()
+            .find_map(|(id, options)| match &result {
+                CommitResult::Applied { new_state } if !new_state.activities.contains_key(&id) => {
+                    None
+                }
+                _ => Some(options),
+            });
+        Ok((result, restored))
     }
 
     /// Unpause matching activities and apply the optional reset controls.

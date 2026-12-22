@@ -3956,6 +3956,79 @@ fn reset_with_original_policy(policy: Option<RetryPolicy>) -> ResetActivityReque
 }
 
 #[test]
+fn reset_activity_keeps_current_policy_when_original_is_absent() {
+    let mut state = make_open_state_with_activity("a");
+    state.activities.get_mut("a").unwrap().retry_policy = Some(retry_policy());
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::ResetActivity(reset_with_original_policy(None)),
+        )
+        .unwrap();
+    assert_eq!(
+        transition.next_state.activities["a"].retry_policy,
+        Some(retry_policy())
+    );
+}
+
+#[test]
+fn update_activity_options_keeps_retry_exclusions_on_restore() {
+    assert_activity_policy_update(true, true);
+}
+
+#[test]
+fn update_activity_options_keeps_retry_exclusions_on_replacement() {
+    assert_activity_policy_update(false, true);
+}
+
+#[test]
+fn update_activity_options_cannot_enable_retries() {
+    assert_activity_policy_update(false, false);
+    assert_activity_policy_update(true, false);
+    let mut request = make_update_activity_options_request("a");
+    request.retry_policy.maximum_attempts = FieldChange::Set(1);
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(make_open_state_with_activity("a")),
+            Command::UpdateActivityOptions(request),
+        )
+        .unwrap();
+    assert!(transition.next_state.activities["a"].retry_policy.is_none());
+}
+
+fn assert_activity_policy_update(restore: bool, enabled: bool) {
+    let mut state = make_open_state_with_activity("a");
+    state.activities.get_mut("a").unwrap().retry_policy = enabled.then(|| RetryPolicy {
+        initial_interval: Duration::seconds(3),
+        maximum_interval: None,
+        maximum_attempts: 9,
+        backoff_coefficient: 1.5,
+        non_retryable_error_types: vec!["current".into()],
+    });
+    let mut request = make_update_activity_options_request("a");
+    if restore {
+        request.restore_original_options = true;
+        request.original_options =
+            reset_with_original_policy(Some(retry_policy())).original_options;
+    } else {
+        request.retry_policy.replacement = FieldChange::Set(Some(retry_policy()));
+    }
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::UpdateActivityOptions(request),
+        )
+        .unwrap();
+    assert_eq!(
+        transition.next_state.activities["a"].retry_policy,
+        enabled.then(|| RetryPolicy {
+            non_retryable_error_types: vec!["current".into()],
+            ..retry_policy()
+        })
+    );
+}
+
+#[test]
 fn reset_activity_preserves_absent_policy_on_an_internal_schedule() {
     let state = make_open_state_with_activity("a");
     let transition = kernel()

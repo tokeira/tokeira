@@ -786,6 +786,8 @@ pub struct PendingWorkflowTaskDescription {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingNexusOperationDescription {
+    /// This node's delivery breaker, sampled for Describe only.
+    pub blocked: bool,
     pub endpoint: String,
     pub service: String,
     pub operation: String,
@@ -814,6 +816,8 @@ pub struct PendingNexusOperationDescription {
 /// Describe projection for one pending Nexus operation's cancellation request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NexusOperationCancellationDescription {
+    /// This node's delivery breaker, sampled for Describe only.
+    pub blocked: bool,
     /// Time the first cancellation delivery became eligible.
     pub requested_time: Option<OffsetDateTime>,
     /// Durable cancellation lifecycle state.
@@ -843,6 +847,7 @@ pub fn describe_pending_nexus_operations(
         .pending_nexus_operations
         .values()
         .map(|operation| PendingNexusOperationDescription {
+            blocked: false,
             endpoint: operation.endpoint.clone(),
             service: operation.service.clone(),
             operation: operation.operation.clone(),
@@ -859,6 +864,7 @@ pub fn describe_pending_nexus_operations(
             next_attempt_at: operation.next_attempt_at,
             cancellation: operation.cancellation.as_ref().map(|cancellation| {
                 NexusOperationCancellationDescription {
+                    blocked: false,
                     requested_time: cancellation.requested_time,
                     state: cancellation.state,
                     attempt: cancellation.attempt,

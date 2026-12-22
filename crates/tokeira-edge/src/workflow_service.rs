@@ -1099,7 +1099,10 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         &self,
         run_key: RunKey,
         req: UpdateActivitiesOptionsRequest,
-    ) -> Result<WorkflowMutationOutcome> {
+    ) -> Result<(
+        WorkflowMutationOutcome,
+        Option<tokeira_kernel::ActivityOriginalOptions>,
+    )> {
         let _ = (run_key, req);
         Err(anyhow!("update_activity_options is not implemented"))
     }
@@ -3696,6 +3699,16 @@ impl WorkflowService {
                         })?;
                 self.delete_consumed_task_provenance(provenance, Action::RespondNexusTaskFailed)
                     .await;
+                let retryable = req
+                    .failure
+                    .as_ref()
+                    .map(crate::translate::nexus::nexus_handler_failure_retryable)
+                    .or_else(|| {
+                        req.error
+                            .as_ref()
+                            .map(crate::translate::nexus::legacy_nexus_handler_error_retryable)
+                    })
+                    .unwrap_or(true);
                 let route = match correlation {
                     NexusTaskCorrelation::Http { waiter_id, .. } => {
                         let _ = self.nexus_http_waiters.complete(
@@ -3712,16 +3725,6 @@ impl WorkflowService {
                         claim_epoch,
                         ..
                     } => {
-                        let retryable = req
-                            .failure
-                            .as_ref()
-                            .map(crate::translate::nexus::nexus_handler_failure_retryable)
-                            .or_else(|| {
-                                req.error.as_ref().map(
-                                    crate::translate::nexus::legacy_nexus_handler_error_retryable,
-                                )
-                            })
-                            .unwrap_or(true);
                         let _ = self.nexus_broker.complete_worker_compute(
                             action_id,
                             claim_epoch,
@@ -3778,6 +3781,11 @@ impl WorkflowService {
                             Ok(failure) => failure,
                             Err(error) => {
                                 if let Some(delivery) = authority {
+                                    // The handler returned a classified error before
+                                    // history rejected its body. The conversion retry
+                                    // cannot turn that call into a success
+                                    // (components/nexusoperations/executors.go:339-343,797-801 @ v1.32.0).
+                                    delivery.report_destination(retryable, self.clock().now());
                                     self.nexus_conversion_failed(
                                         delivery,
                                         run_key,
@@ -4672,7 +4680,7 @@ impl WorkflowService {
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
         let now = self.clock().now();
-        let outcome = self
+        let (outcome, _) = self
             .runtime
             .update_activity_options(
                 run_key,
@@ -7044,6 +7052,19 @@ impl WorkflowService {
                 // common/searchattribute/search_attirbute.go:31-43 and
                 // common/searchattribute/mapper.go:153-175 @ v1.32.0).
                 let description = &mut resolved.workflow;
+                // ensure_local selected the source home. A routing miss can
+                // also fall back here, where an unknown destination is closed.
+                let namespace = ctx.namespace_id()?;
+                for op in &mut description.pending_nexus_operations {
+                    op.blocked = self
+                        .nexus_broker
+                        .nexus_blocked(namespace, &op.endpoint, false);
+                    if let Some(cancel) = &mut op.cancellation {
+                        cancel.blocked =
+                            self.nexus_broker
+                                .nexus_blocked(namespace, &op.endpoint, true);
+                    }
+                }
                 let keys = crate::search_attribute_admission::mappable_keys(
                     description.search_attributes.0.keys(),
                 );
@@ -9773,7 +9794,7 @@ impl WorkflowService {
         req: UpdateActivityOptionsRequest,
     ) -> EdgeResult<UpdateActivityOptionsResponse> {
         let (req, ctx) = (&req, &ctx);
-        let (run_key, outcome) = self
+        let (run_key, (outcome, restored)) = self
             .with_run(
                 &req.namespace,
                 &req.workflow_id,
@@ -9789,14 +9810,26 @@ impl WorkflowService {
                 },
             )
             .await?;
-        let activity_options = self
-            .load_activity_options_for_target(
-                run_key,
-                &req.namespace,
-                &req.workflow_id,
-                &req.target,
-            )
-            .await?;
+        let activity_options = if req.restore_original {
+            // The scheduled policy in the response can differ from the one
+            // retained for retries (service/history/api/updateactivityoptions/api.go:288-291,359-382 @ v1.32.0).
+            let options = restored.ok_or_else(|| EdgeError::ActivityNotFound {
+                namespace: req.namespace.clone(),
+                workflow_id: req.workflow_id.clone(),
+                activity_id: activity_control_target(req.target.clone()).label(),
+            })?;
+            crate::translate::ActivityOptions {
+                task_queue: Some(options.task_queue.0),
+                schedule_to_close_timeout: options.schedule_to_close_timeout,
+                schedule_to_start_timeout: options.schedule_to_start_timeout,
+                start_to_close_timeout: options.start_to_close_timeout,
+                heartbeat_timeout: options.heartbeat_timeout,
+                retry_policy: options.retry_policy,
+                priority: options.priority.as_ref().map(kernel_priority_to_edge),
+            }
+        } else {
+            self.load_activity_options_for_target(run_key, req).await?
+        };
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(UpdateActivityOptionsResponse {
@@ -11025,10 +11058,10 @@ impl WorkflowService {
     async fn load_activity_options_for_target(
         &self,
         run_key: RunKey,
-        namespace: &str,
-        workflow_id: &str,
-        target: &ActivityTarget,
+        req: &UpdateActivityOptionsRequest,
     ) -> EdgeResult<crate::translate::ActivityOptions> {
+        let namespace = &req.namespace;
+        let workflow_id = &req.workflow_id;
         let loaded = self.repo.load_run(run_key).await.map_err(EdgeError::from)?;
         let tokeira_kernel::LoadedRun::Existing(state) = loaded else {
             return Err(EdgeError::WorkflowNotFound {
@@ -11038,7 +11071,7 @@ impl WorkflowService {
         };
         // Reuse the kernel's selector predicate/label so this response-builder
         // uses the same selector as the command.
-        let kernel_target = activity_control_target(target.clone());
+        let kernel_target = activity_control_target(req.target.clone());
         let activity = state
             .activities
             .values()
@@ -11048,21 +11081,29 @@ impl WorkflowService {
                 workflow_id: workflow_id.to_string(),
                 activity_id: kernel_target.label(),
             })?;
+        // Only a whole replacement supplies exclusions in a patch response
+        // (service/history/api/updateactivityoptions/api.go:186-201,288-291,321
+        // and common/activityoptions/merge.go:77-122 @ v1.32.0).
+        let options = req
+            .activity_options
+            .as_ref()
+            .expect("validated update options");
+        let patch = build_activity_retry_policy_patch(&req.update_mask, options)?;
+        let mut retry_policy = activity.retry_policy.clone();
+        if let Some(policy) = &mut retry_policy {
+            policy.non_retryable_error_types.clear();
+        }
+        patch
+            .apply_to(&mut retry_policy)
+            .map_err(|reason| EdgeError::BadRequest(reason.into()))?;
         Ok(crate::translate::ActivityOptions {
             task_queue: Some(activity.task_queue.0.clone()),
             schedule_to_close_timeout: activity.schedule_to_close_timeout,
             schedule_to_start_timeout: activity.schedule_to_start_timeout,
             start_to_close_timeout: activity.start_to_close_timeout,
             heartbeat_timeout: activity.heartbeat_timeout,
-            retry_policy: activity.retry_policy.clone(),
-            priority: activity
-                .priority
-                .as_ref()
-                .map(|priority| crate::translate::Priority {
-                    priority_key: priority.priority_key,
-                    fairness_key: priority.fairness_key.clone(),
-                    fairness_weight: priority.fairness_weight,
-                }),
+            retry_policy,
+            priority: activity.priority.as_ref().map(kernel_priority_to_edge),
         })
     }
 

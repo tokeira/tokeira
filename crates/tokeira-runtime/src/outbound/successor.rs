@@ -30,6 +30,9 @@ pub(crate) struct Recovery<R> {
 
 #[async_trait]
 impl<R: RunRepository + 'static> Executor for Recovery<R> {
+    fn breakers(&self) -> Option<&crate::circuit_breaker::Breakers> {
+        Some(&self.publisher.nexus_broker.breakers)
+    }
     fn wakeup(&self) -> Option<Arc<tokio::sync::Notify>> {
         Some(self.publisher.outbound_wake.clone())
     }

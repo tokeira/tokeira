@@ -1722,7 +1722,7 @@ impl BasicKernel {
                 activity.schedule_to_start_timeout = original.schedule_to_start_timeout;
                 activity.start_to_close_timeout = original.start_to_close_timeout;
                 activity.heartbeat_timeout = original.heartbeat_timeout;
-                activity.retry_policy = original.retry_policy.clone();
+                update_retry_numbers(&mut activity.retry_policy, original.retry_policy.as_ref());
                 activity.priority = original.priority.clone();
             } else {
                 match &req.task_queue {
@@ -1745,8 +1745,9 @@ impl BasicKernel {
                     &mut activity.heartbeat_timeout,
                     &req.heartbeat_timeout,
                 );
+                let mut merged = activity.retry_policy.clone();
                 req.retry_policy
-                    .apply_to(&mut activity.retry_policy)
+                    .apply_to(&mut merged)
                     .map_err(|reason| Reject::InvalidActivityOptions(reason.to_string()))?;
                 // Only the transition sees the policy in lane order. The runtime's
                 // backoff calculation can precede another update. Rejecting here
@@ -1754,10 +1755,11 @@ impl BasicKernel {
                 // (service/history/api/updateactivityoptions/api.go:157-168,204-212,
                 // service/history/api/update_workflow_util.go:70-74,112-114 @ v1.32.0).
                 if req.retry_policy.has_subpath()
-                    && let Some(policy) = &activity.retry_policy
+                    && let Some(policy) = &merged
                 {
                     validate_merged_activity_retry_policy(policy, &req.retry_policy)?;
                 }
+                update_retry_numbers(&mut activity.retry_policy, merged.as_ref());
                 req.priority.apply_to(&mut activity.priority);
             }
             // The merged options are validated as a schedule command's are, with
@@ -1956,19 +1958,10 @@ impl BasicKernel {
                     activity.schedule_to_start_timeout = original.schedule_to_start_timeout;
                     activity.start_to_close_timeout = original.start_to_close_timeout;
                     activity.heartbeat_timeout = original.heartbeat_timeout;
-                    // Retry exclusions belong to the current activity. Reset
-                    // restores only the four numeric fields. Public schedules
-                    // have a policy, but an internal one can lack it
-                    // (service/history/workflow/activity.go:325-335 and
-                    // service/history/api/command_attr_validator.go:99-101 @ v1.32.0).
-                    if let (Some(current), Some(original)) =
-                        (&mut activity.retry_policy, &original.retry_policy)
-                    {
-                        current.initial_interval = original.initial_interval;
-                        current.maximum_interval = original.maximum_interval;
-                        current.backoff_coefficient = original.backoff_coefficient;
-                        current.maximum_attempts = original.maximum_attempts;
-                    }
+                    update_retry_numbers(
+                        &mut activity.retry_policy,
+                        original.retry_policy.as_ref(),
+                    );
                     // Restoring options invalidates their timers separately
                     // from any scheduled-reset regeneration
                     // (`ResetActivity`, activity.go:326-343 @ v1.31.0).
@@ -6392,6 +6385,24 @@ fn matching_activity_ids(state: &WorkflowState, target: &ActivityControlTarget) 
         .filter(|activity| target.matches(activity))
         .map(|activity| activity.activity_id.clone())
         .collect()
+}
+
+// Both APIs write only the four numeric fields. A replacement can supply
+// exclusions for validation and the response, but cannot change the activity's
+// exclusions or enable retries. Internal schedules can lack a source policy
+// (service/history/api/updateactivityoptions/api.go:186-212,288-291,359-373,
+// service/history/workflow/activity.go:325-335 and
+// service/history/workflow/mutable_state_impl.go:6770-6772 @ v1.32.0).
+fn update_retry_numbers(
+    current: &mut Option<tokeira_types::RetryPolicy>,
+    source: Option<&tokeira_types::RetryPolicy>,
+) {
+    if let (Some(current), Some(source)) = (current, source) {
+        current.initial_interval = source.initial_interval;
+        current.maximum_interval = source.maximum_interval;
+        current.backoff_coefficient = source.backoff_coefficient;
+        current.maximum_attempts = source.maximum_attempts;
+    }
 }
 
 // Preserve the first failure and the single-attempt exemption in

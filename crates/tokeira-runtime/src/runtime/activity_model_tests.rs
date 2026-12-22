@@ -558,7 +558,11 @@ fn assert_timeout_failure(actual: &Failure, expected: &Failure) {
 async fn timeout_failure_case(case: usize, prior: u8, details: u8, bytes: Vec<u8>) {
     let (kind, outcome) = TIMEOUT_FAILURE_CASES[case];
     let started = matches!(kind, TimeoutType::StartToClose | TimeoutType::Heartbeat);
-    let mut f = Fixture::scheduled(Some(policy()), kind == TimeoutType::Heartbeat).await;
+    // Only a schedule without a policy can produce RetryPolicyNotSet.
+    // An options update cannot remove the policy after an earlier retry
+    // (service/history/api/updateactivityoptions/api.go:288-291 @ v1.32.0).
+    let mut f =
+        Fixture::scheduled((outcome != 3).then(policy), kind == TimeoutType::Heartbeat).await;
     let heartbeat = match details {
         0 => None,
         1 => Some(tokeira_proto::common::Payloads::default()),
@@ -776,8 +780,11 @@ async fn timeout_failure_case(case: usize, prior: u8, details: u8, bytes: Vec<u8
 
 #[tokio::test(start_paused = true)]
 async fn model_timeout_failure_table() {
-    for (case, (kind, _)) in TIMEOUT_FAILURE_CASES.iter().enumerate() {
+    for (case, (kind, outcome)) in TIMEOUT_FAILURE_CASES.iter().enumerate() {
         for prior in 0..3 {
+            if *outcome == 3 && prior != 0 {
+                continue;
+            }
             for details in 0..3 {
                 if prior == 0
                     && matches!(
@@ -1169,7 +1176,8 @@ proptest! {
     // Feature: conformance-harness, Property 10. Retained and terminal timeout failures preserve every observed field.
     #[test]
     fn model_timeout_failure_generated(case in 0usize..12, prior in 0u8..3, details in 0u8..3, bytes in prop::collection::vec(any::<u8>(), 0..32)) {
-        let kind = TIMEOUT_FAILURE_CASES[case].0;
+        let (kind, outcome) = TIMEOUT_FAILURE_CASES[case];
+        let prior = if outcome == 3 { 0 } else { prior };
         let details = if prior == 0 && matches!(kind, TimeoutType::ScheduleToStart | TimeoutType::ScheduleToClose) { 0 } else { details };
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(async {
             tokio::time::pause();

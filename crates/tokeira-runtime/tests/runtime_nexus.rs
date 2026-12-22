@@ -381,7 +381,12 @@ async fn unset_external_callback_retries_with_backoff_without_an_operation_attem
         },
         true,
     ));
-    let runtime = runtime_with_external_template(store.clone(), client.clone(), None);
+    let runtime = runtime_with_external_template(
+        store.clone(),
+        client.clone(),
+        None,
+        tokeira_clock::system_clock(),
+    );
     let ns = NamespaceId::new();
     let run = applied_state(
         &runtime
@@ -1209,17 +1214,33 @@ async fn stop_http_delivery(
         false,
     ));
     client.state.lock().unwrap().cancel_failure = Some(malformed);
-    let runtime = runtime_with_nexus(store.clone(), client.clone());
+    let clock = Arc::new(NexusClock(Mutex::new(
+        OffsetDateTime::now_utc() + time::Duration::SECOND,
+    )));
+    let runtime = if cancel {
+        runtime_with_external_template(
+            store.clone(),
+            client.clone(),
+            Some(CALLBACK_TEMPLATE),
+            clock.clone(),
+        )
+    } else {
+        runtime_with_nexus(store.clone(), client.clone())
+    };
     let mut request = start_request(ns, WorkflowId("http-conversion".into()), "start");
     request.run_key = RunKey::derive(ns, &request.workflow_id, request.run_id);
     let run = applied_state(&runtime.start_workflow(request).await?).run_key;
     let mut command = external_operation();
     if let WorkflowCommand::ScheduleNexusOperation {
         start_to_close_timeout,
+        schedule_to_close_timeout,
         ..
     } = &mut command
     {
         *start_to_close_timeout = None;
+        if cancel {
+            *schedule_to_close_timeout = None;
+        }
     }
     finish_task(&runtime, ns, vec![command]).await?;
     if cancel {
@@ -1248,6 +1269,12 @@ async fn stop_http_delivery(
         }
     };
     for expected in 1..=70 {
+        // The retryable cancel error counts even when its failure body
+        // cannot be converted. Each call after the sixth needs a probe
+        // (components/nexusoperations/executors.go:797-801 @ v1.32.0).
+        if cancel && expected > 6 {
+            *clock.0.lock().unwrap() += time::Duration::seconds(61);
+        }
         if expected > 10 {
             tokio::time::advance(std::time::Duration::from_secs(181)).await;
         }
@@ -1256,7 +1283,8 @@ async fn stop_http_delivery(
                 tokio::time::advance(std::time::Duration::from_millis(10)).await;
             }
         })
-        .await?;
+        .await
+        .unwrap_or_else(|_| panic!("expected call {expected}, received {}", calls()));
     }
     let log = tokio::time::timeout(NEXUS_TASK_WAIT, logs.recv())
         .await?
@@ -1918,6 +1946,9 @@ async fn nexus_schedule_to_start_times_out_via_scanner() -> Result<()> {
     Ok(())
 }
 
+const CALLBACK_TEMPLATE: &str =
+    "https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback?id={{.NamespaceID}}";
+
 fn runtime_with_nexus(
     store: Arc<InMemoryStore>,
     client: Arc<dyn NexusHttpClient>,
@@ -1925,9 +1956,8 @@ fn runtime_with_nexus(
     runtime_with_external_template(
         store,
         client,
-        Some(
-            "https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback?id={{.NamespaceID}}",
-        ),
+        Some(CALLBACK_TEMPLATE),
+        tokeira_clock::system_clock(),
     )
 }
 
@@ -1935,6 +1965,7 @@ fn runtime_with_external_template(
     store: Arc<InMemoryStore>,
     client: Arc<dyn NexusHttpClient>,
     template: Option<&str>,
+    clock: Arc<dyn tokeira_clock::Clock>,
 ) -> TokeiraRuntime<InMemoryStore> {
     TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
         store,
@@ -1966,7 +1997,7 @@ fn runtime_with_external_template(
         "127.0.0.1:0".into(),
         true,
         Some(Arc::new(CallbackNamespaces)),
-        tokeira_clock::system_clock(),
+        clock,
     )
 }
 

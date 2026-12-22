@@ -8,7 +8,7 @@ use tokeira_auth::{Authorizer, AuthzDecision, AuthzError, CallTarget, WorkerTarg
 use tokeira_proto::adminservice::{
     DescribeMutableStateRequest, admin_service_server::AdminService as _,
 };
-use tokeira_types::{DEFAULT_NAMESPACE_ID, ShardEpoch, WorkflowTaskToken};
+use tokeira_types::{ActivityTaskToken, DEFAULT_NAMESPACE_ID, ShardEpoch, WorkflowTaskToken};
 use tonic::Code;
 
 const ACTIONS: [Action; 9] = [
@@ -106,7 +106,7 @@ fn service(
     ))
 }
 
-fn workflow_token(run_key: RunKey) -> Vec<u8> {
+fn workflow_token(run_key: RunKey, namespace_id: NamespaceId) -> Vec<u8> {
     crate::task_token::encode(
         WorkflowTaskToken {
             run_key,
@@ -115,7 +115,7 @@ fn workflow_token(run_key: RunKey) -> Vec<u8> {
             attempt: 1,
             shard_epoch: ShardEpoch::ZERO,
         },
-        DEFAULT_NAMESPACE_ID,
+        namespace_id,
     )
     .unwrap()
 }
@@ -179,6 +179,77 @@ async fn standalone_task(h: &Harness, id: &str) -> Vec<u8> {
     let mut trace = Trace::default();
     h.start(id, &Uuid::new_v4().to_string(), &mut trace).await;
     h.poll(&mut trace, id).await
+}
+
+#[tokio::test]
+async fn named_workflow_and_activity_replies_reject_unknown_token_namespaces() {
+    let h = Harness::new();
+    let missing = NamespaceId::new();
+    let run_key = RunKey::new();
+    let activity = ActivityTaskToken {
+        run_key,
+        activity_id: "payment".into(),
+        schedule_event_id: 1,
+        attempt: 1,
+        shard_epoch: ShardEpoch::ZERO,
+    };
+    // The token ID must resolve before it can be compared with the name
+    // (common/rpc/interceptor/namespace_validator.go:233-249,349-364 @ v1.32.0).
+    for (action, token) in [
+        (
+            Action::RespondWorkflowTaskCompleted,
+            workflow_token(run_key, missing),
+        ),
+        (
+            Action::RespondActivityTaskCompleted,
+            crate::task_token::encode(activity, missing).unwrap(),
+        ),
+    ] {
+        let status = send(&h.grpc, action, "default", token, false)
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::NotFound, "{action:?}: {status}");
+        assert_eq!(
+            status.message(),
+            format!("Namespace {} is not found.", missing.0)
+        );
+    }
+}
+
+#[tokio::test]
+async fn named_standalone_reply_resolves_the_outer_token_namespace() {
+    let h = Harness::new();
+    let issued = standalone_task(&h, "payment").await;
+    for missing in [
+        Uuid::new_v4().to_string(),
+        "unregistered".into(),
+        String::new(),
+    ] {
+        let mut token = issued.clone();
+        // Override only the outer field, keeping the valid component reference
+        // (proto/internal/temporal/server/api/token/v1/message.proto:39-55 @ v1.32.0).
+        prost::encoding::string::encode(1, &missing, &mut token);
+        for action in [
+            Action::RecordActivityTaskHeartbeat,
+            Action::RespondActivityTaskCompleted,
+            Action::RespondActivityTaskFailed,
+            Action::RespondActivityTaskCanceled,
+        ] {
+            let status = send(&h.grpc, action, "default", token.clone(), false)
+                .await
+                .unwrap_err();
+            if missing.is_empty() {
+                assert_eq!(status.code(), Code::InvalidArgument);
+                assert_eq!(status.message(), "Namespace not set on request.");
+            } else {
+                assert_eq!(status.code(), Code::NotFound, "{action:?}: {status}");
+                assert_eq!(
+                    status.message(),
+                    format!("Namespace {missing} is not found.")
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -272,7 +343,7 @@ proptest! {
 async fn check_matrix(suffix: Vec<u8>, excess: usize, task_id: String, lookup: bool) {
     let h = Harness::new();
     let activity = standalone_task(&h, &task_id).await;
-    let workflow = workflow_token(RunKey::new());
+    let workflow = workflow_token(RunKey::new(), DEFAULT_NAMESPACE_ID);
     let query = format!("query-task:{}:{task_id}", DEFAULT_NAMESPACE_ID.0).into_bytes();
     let nexus = NexusTaskToken {
         namespace_id: DEFAULT_NAMESPACE_ID.0.to_string(),
@@ -328,10 +399,10 @@ async fn check_matrix(suffix: Vec<u8>, excess: usize, task_id: String, lookup: b
                         Some((Code::InvalidArgument, "Namespace length exceeds limit."))
                     } else if deny && target.is_some() {
                         Some((Code::PermissionDenied, "Request unauthorized."))
-                    } else if let Some(message) = token_error {
-                        Some((Code::InvalidArgument, message))
                     } else if name == "missing" {
                         Some((Code::NotFound, "Namespace missing is not found."))
+                    } else if let Some(message) = token_error {
+                        Some((Code::InvalidArgument, message))
                     } else {
                         match action {
                             Action::RecordActivityTaskHeartbeat
@@ -399,7 +470,14 @@ async fn workflow_reply_local_fallback_reuses_admission() {
             Action::RespondWorkflowTaskCompleted,
             Action::RespondWorkflowTaskFailed,
         ] {
-            let result = send(&grpc, action, "", workflow_token(key), false).await;
+            let result = send(
+                &grpc,
+                action,
+                "",
+                workflow_token(key, DEFAULT_NAMESPACE_ID),
+                false,
+            )
+            .await;
             if action == Action::RespondWorkflowTaskCompleted {
                 result.unwrap();
             } else {
@@ -551,7 +629,7 @@ async fn direct_and_forwarded_replies_require_their_own_admission() {
     let request = WorkflowServiceGrpc::forwarded_workflow_reply(Request::new(
         workflowservice::RespondWorkflowTaskCompletedRequest {
             namespace: "default".into(),
-            task_token: workflow_token(RunKey::new()),
+            task_token: workflow_token(RunKey::new(), DEFAULT_NAMESPACE_ID),
             ..Default::default()
         },
     ));
@@ -561,4 +639,89 @@ async fn direct_and_forwarded_replies_require_their_own_admission() {
         .unwrap_err();
     assert_eq!(denied.code(), Code::PermissionDenied);
     policy.check(Action::RespondWorkflowTaskCompleted, Some("default"));
+}
+
+#[tokio::test]
+async fn by_id_replies_keep_one_decision_when_converted_to_failure() {
+    let h = Harness::new();
+    let policy = Arc::new(Policy::default());
+    let grpc = service(
+        policy.clone(),
+        Arc::new(LocalOnlyRouter),
+        Arc::new(PollNoneRuntime),
+        Arc::new(tokeira_storage::InMemoryStore::default()),
+    )
+    .with_chasm_activity(h.bridge.clone());
+    for (action, expected) in [
+        (
+            Action::RecordActivityTaskHeartbeatById,
+            "Heartbeat details exceed size limit.",
+        ),
+        (
+            Action::RespondActivityTaskCompletedById,
+            "Complete result exceeds size limit.",
+        ),
+        (
+            Action::RespondActivityTaskCanceledById,
+            "Cancel details exceed size limit.",
+        ),
+    ] {
+        let id = action.as_str();
+        let run_id = Uuid::new_v4().to_string();
+        let mut trace = Trace::default();
+        h.start(id, &run_id, &mut trace).await;
+        h.poll(&mut trace, id).await;
+        let heartbeat = |details| {
+            Request::new(workflowservice::RecordActivityTaskHeartbeatByIdRequest {
+                namespace: "default".into(),
+                activity_id: id.into(),
+                run_id: run_id.clone(),
+                details,
+                ..Default::default()
+            })
+        };
+        grpc.record_activity_task_heartbeat_by_id(heartbeat(None))
+            .await
+            .unwrap();
+        policy.check(Action::RecordActivityTaskHeartbeatById, Some("default"));
+        match action {
+            Action::RecordActivityTaskHeartbeatById => {
+                let response = grpc
+                    .record_activity_task_heartbeat_by_id(heartbeat(Some(oversized_payloads())))
+                    .await
+                    .unwrap();
+                assert!(response.into_inner().cancel_requested);
+            }
+            Action::RespondActivityTaskCompletedById => {
+                grpc.respond_activity_task_completed_by_id(Request::new(
+                    workflowservice::RespondActivityTaskCompletedByIdRequest {
+                        namespace: "default".into(),
+                        activity_id: id.into(),
+                        run_id: run_id.clone(),
+                        result: Some(oversized_payloads()),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap();
+            }
+            Action::RespondActivityTaskCanceledById => {
+                grpc.respond_activity_task_canceled_by_id(Request::new(
+                    workflowservice::RespondActivityTaskCanceledByIdRequest {
+                        namespace: "default".into(),
+                        activity_id: id.into(),
+                        run_id: run_id.clone(),
+                        details: Some(oversized_payloads()),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        policy.check(action, Some("default"));
+        let failure = standalone_failure(&h, id, &run_id).await;
+        assert!(is_server_failure(&failure, expected));
+    }
 }

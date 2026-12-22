@@ -1,32 +1,26 @@
 //! Answer a public Temporal API call whose deadline passes with a deadline error.
 //!
-//! A gRPC caller states how long a call may take in the `grpc-timeout` header. When
-//! that time runs out before the handler answers, v1.32.0's gRPC server ends the call
-//! and the caller's error is `DEADLINE_EXCEEDED` with the message
-//! `context deadline exceeded`: that is the status grpc-go writes for a call whose
-//! deadline has already passed (`internal/transport/http2_server.go:588-593` in
-//! google.golang.org/grpc v1.83.2, the module v1.32.0 builds against), and the status
-//! a handler's context error becomes (`status.FromContextError`,
-//! `status/status.go:151-157`, same module). Callers tell the two outcomes apart:
-//! Temporal's own tests accept a deadline error where they refuse a cancellation
-//! (`common.IsContextDeadlineExceededErr`, `common/util.go:324-328 @ v1.32.0`).
+//! The `grpc-timeout` header sets the time available to the server.
+//! For a call already past its deadline, the gRPC server used by Temporal
+//! v1.32.0 writes `DEADLINE_EXCEEDED` with `context deadline exceeded`.
+//! The same status maps a handler's context deadline error
+//! (`internal/transport/http2_server.go:588-593` and `status/status.go:151-157`
+//! in google.golang.org/grpc v1.83.2).
 //!
-//! tonic's server has its own timer for the same header, and when it fires the caller
-//! reads `CANCELLED` `Timeout expired`. This layer sits inside that timer and answers
-//! first. tonic builds its timer after it has called the service it wraps, and polls
-//! that service before its timer, so a timer built in this layer's `call` is never the
-//! later of the two and its answer is the one the caller reads. That holds only while
-//! this layer is the outermost one a server is given: a layer outside it that defers
-//! the call would let tonic's timer be built first.
+//! This layer must remain outermost. tonic builds its timer after calling
+//! the wrapped service and polls that service before its own timer. Building
+//! our timer in `call` makes it expire no later than tonic's, so this layer
+//! can return the deadline status before tonic returns `CANCELLED`.
 //!
 //! Only unary calls of the public Temporal API (`/temporal.api.…`) over gRPC are
 //! covered. Tokeira's node-to-node services keep tonic's answer, because their callers
 //! treat a cancelled offer and an expired one differently, and so do gRPC-Web and the
 //! HTTP API, whose deadline answers are not gRPC statuses.
 //!
-//! One difference from v1.32.0 remains. When the deadline passes while a handler runs,
-//! grpc-go resets the stream (`http2_server.go:602-609`) and a caller whose own timer
-//! has not fired yet reads the reset; Tokeira always sends the status.
+//! Tokeira always sends `DEADLINE_EXCEEDED` to give callers a consistent
+//! deadline error. When a deadline passes while a handler runs, v1.32.0's
+//! server also resets the stream (`internal/transport/http2_server.go:602-609`
+//! in google.golang.org/grpc v1.83.2). The reset races the handler's status.
 
 use std::{
     future::Future,

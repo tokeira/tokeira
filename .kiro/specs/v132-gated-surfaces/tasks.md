@@ -89,6 +89,16 @@ test task. Corpus checkpoints run the named suites on
       passed (1 / 0 / 0) and the fast-forward and propagation suites passed
       empty (0 / 0 / 0 each). The registry excludes 13, 10 and 12 tests
       respectively (Ledger rows 11.52, 12.58 and 13.59).
+  - [x] 1.12 Decode older time-skipping settings on every admission path.
+    - _Requirements: 1.1–1.7, 3.1–3.5_
+    - DONE. Only `TimeSkippingConfig` has a generator mapping. Tests check
+      both descriptors, all four layouts and raw gRPC refusals for outer
+      and nested wire mismatches.
+  - [x] 1.13 Property test: Property 7 — time-skipping wire compatibility.
+    - _Requirements: 1.6, 1.7, 3.5_
+    - DONE. Generated values and field sequences check encoding, length,
+      merging, skipped fields at both levels and truncation against the
+      wire contract.
 
 - [x] 2. Group B — completion pagination, capabilities, worker config
   - DONE. The completion, namespace capability and worker config tests passed.

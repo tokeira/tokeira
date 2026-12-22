@@ -88,10 +88,9 @@ but the kernel owns no cache, registry, connection, or background process.
 
 ### Non-goals
 
-- **The deprecated build-id v1 surface** (`UpdateWorkerBuildIdCompatibility`,
-  `GetWorkerBuildIdCompatibility`, assignment/redirect rule RPCs) stays under its
-  existing handlers and the existing `VersioningRuleStore`
-  (`crates/tokeira-runtime/src/versioning.rs`). This spec adds no v1 behaviour.
+- **Deprecated Worker Versioning APIs** follow the default refusals in
+  [edge-worker-versioning-transport](../edge-worker-versioning-transport/design.md).
+  No assignment or redirect rules participate in Deployment routing.
 - **`describe_worker` / `list_workers`** are worker-observability RPCs that currently
   share the `deferred_unary!("worker-deployments")` block but are NOT deployment
   RPCs. This spec re-points them to their owning observability feature and does not
@@ -416,16 +415,18 @@ Task-queue capacity counts distinct task-queue family names. Adding a second typ
 an existing family is allowed at the limit; adding a new family rejects before status,
 task-queue, or conflict-token mutation (`version_workflow.go:625-642 @ v1.31.0`).
 
-The runtime keeps deletion liveness separate from the edge's diagnostic poller history.
-Poll admission creates an exact `WorkerRegistry` registration guard. Normal completion
-disarms the guard and leaves the latest observation eligible for the configured history
-window; cancellation drops the guard and removes that exact live observation, so a
-stopped worker cannot fence version deletion. `DescribeTaskQueue` continues to retain
-bounded diagnostic history and aggregates identities from Tokeira's physical
-Deployment-Version queues into the public task-queue-family view. This preserves the
-observable v1.31.0 distinction between shutdown removal and recent poller history
-without importing a matching-service architecture (`matching_engine.go:1194-1206` and
-`task_queue_partition_manager.go:601, 617-621 @ v1.31.0`).
+Cancelling a poll leaves its admission observation in `WorkerRegistry`. For example,
+if a worker disconnects during a poll, its Version still has a recent poller for
+deletion checks until the observation ages out. The edge's separate `PollerRegistry`
+also keeps the admission time for `DescribeTaskQueue`. A normal poll result refreshes
+that history, while a disconnect does not (`service/matching/task_queue_partition_manager.go:832-856`
+and `service/matching/poller_history.go:30-47 @ v1.32.0`).
+
+When explicit worker shutdown cancels outstanding polls, Tokeira removes the
+worker's observations from both registries across the task-queue family.
+Temporal distinguishes cancelling one outstanding poll from removing the worker
+from poller history (`service/matching/matching_engine.go:1211-1219,1243-1248,1412-1428`
+and `service/matching/task_queue_partition_manager.go:1197-1207 @ v1.32.0`).
 
 #### Due drainage recomputation
 
@@ -1429,7 +1430,7 @@ the storage round-trip (Property 17) lives in `crates/tokeira-storage` alongside
 existing preservation/round-trip property tests; the per-run replay round-trip
 (Property 18) and projection fidelity (Property 14) live in `crates/tokeira-kernel`
 and `crates/tokeira-edge` respectively. Use the workspace-standard `proptest`
-(matching `crates/tokeira-runtime/src/versioning.rs` and
+(matching `crates/tokeira-runtime/src/worker_registry.rs` and
 `crates/tokeira-storage/src/preservation_property_tests.rs`); do not hand-roll
 property infrastructure.
 

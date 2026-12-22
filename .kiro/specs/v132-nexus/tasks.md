@@ -327,6 +327,18 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
   - [x] 6.16 Bound each discovery pass and share follow-on reads across ticks and wakes.
     - _Requirements: 14.27_
     - DONE. Paused-time tests cover wake bursts, skipped work, stopped starts, partial rotations and the 128-descriptor limit across sixteen visits.
+  - [x] 6.17 Match endpoint validation, HTTP diagnostics, content fields and protobuf result decoding.
+    - _Requirements: 14.19, 14.29–14.35_
+    - DONE. Tests cover missing schemes, malformed escapes, escaped hosts,
+      HTTP/1 and HTTP/2 statuses on all three calls and content header
+      replacement. Result and callback tests cover unknown and mismatched
+      fields, metadata, references, malformed wire data and both limits.
+  - [x] 6.18 Check endpoint URLs at admission and dispatch, field numbers and HTTP/1 reasons.
+    - _Requirements: 14.31, 14.34–14.36_
+    - DONE. Tests cover URL admission and check that starts and cancellations
+      back off without connecting for `http://`, `https://` and an invalid
+      port. They also cover field number limits in messages, maps and
+      skipped groups. The status contract accounts for discarded reason bytes.
 
 - [x] 7. Keep a Nexus delivery stopped through recovery
   - DONE. Only the pending record carries the stop. Discovery shares its follow-on allowance between ticks and wakes.

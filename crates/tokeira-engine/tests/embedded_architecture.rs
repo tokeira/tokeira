@@ -202,7 +202,7 @@ fn workspace_resolves_one_grpc_and_http_stack() {
     }
     assert_eq!(
         versions_of(&packages, "aurora-dsql-sqlx-connector"),
-        ["0.2.2"]
+        ["0.2.3"]
     );
 }
 

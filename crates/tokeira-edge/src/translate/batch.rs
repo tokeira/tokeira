@@ -624,9 +624,6 @@ pub fn start_batch_request_to_edge(
 pub fn stop_batch_request_to_edge(
     req: workflowservice::StopBatchOperationRequest,
 ) -> Result<StopBatchOperationRequest, BatchTranslateError> {
-    if req.namespace.trim().is_empty() {
-        return Err(BatchTranslateError::MissingField("namespace"));
-    }
     if req.job_id.trim().is_empty() {
         return Err(BatchTranslateError::MissingField("job_id"));
     }
@@ -641,9 +638,6 @@ pub fn stop_batch_request_to_edge(
 pub fn describe_batch_request_to_edge(
     req: workflowservice::DescribeBatchOperationRequest,
 ) -> Result<DescribeBatchOperationRequest, BatchTranslateError> {
-    if req.namespace.trim().is_empty() {
-        return Err(BatchTranslateError::MissingField("namespace"));
-    }
     if req.job_id.trim().is_empty() {
         return Err(BatchTranslateError::MissingField("job_id"));
     }
@@ -656,9 +650,6 @@ pub fn describe_batch_request_to_edge(
 pub fn list_batch_request_to_edge(
     req: workflowservice::ListBatchOperationsRequest,
 ) -> Result<ListBatchOperationsRequest, BatchTranslateError> {
-    if req.namespace.trim().is_empty() {
-        return Err(BatchTranslateError::MissingField("namespace"));
-    }
     Ok(ListBatchOperationsRequest {
         namespace: req.namespace,
         // The frontend replaces a page size of zero, below zero, or above

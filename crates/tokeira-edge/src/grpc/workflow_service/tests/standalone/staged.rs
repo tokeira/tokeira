@@ -145,9 +145,22 @@ async fn component_started_activity_is_listed_by_attribute_and_describes_metadat
         .into_inner();
     assert_eq!(listed.executions.len(), 1);
     assert_eq!(listed.executions[0].activity_id, "child");
+    let mut projected = attributes.clone();
+    projected.indexed_fields.insert(
+        "TemporalNamespaceDivision".into(),
+        Payload {
+            metadata: [
+                ("encoding".into(), b"json/plain".to_vec()),
+                ("type".into(), b"Keyword".to_vec()),
+            ]
+            .into(),
+            data: br#""3332429922""#.to_vec(),
+            ..Default::default()
+        },
+    );
     assert_eq!(
         listed.executions[0].search_attributes.as_ref(),
-        Some(&attributes)
+        Some(&projected)
     );
     let described = h
         .grpc
@@ -162,5 +175,7 @@ async fn component_started_activity_is_listed_by_attribute_and_describes_metadat
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(described.info.unwrap().user_metadata, Some(metadata));
+    let info = described.info.unwrap();
+    assert_eq!(info.user_metadata, Some(metadata));
+    assert_eq!(info.search_attributes, Some(attributes));
 }

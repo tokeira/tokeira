@@ -152,7 +152,10 @@ impl LiveCount {
 
 **Location:** `crates/tokeira-storage/src/dsql/connection_factory.rs` (new file)
 
-Creates raw `PgConnection` instances via IAM-authenticated TCP/TLS. Each call signs a fresh IAM token for that connection alone; tokens are never cached.
+The factory opens a raw `PgConnection` with a fresh IAM token and verifies the
+certificate and hostname. SQLx follows the [outbound TLS policy](../dsql-connector-sqlx-09/design.md#outbound-tls).
+For example, a cluster that selects X25519 gets the same certificate checks as
+one that selects X25519MLKEM768.
 
 The AWS credentials that sign the tokens are shared by every connect. The factory builds the default credentials chain once and keeps the credentials it returns until five minutes before they expire, then fetches new ones; one connect fetches while concurrent connects wait for its result. The connector would otherwise build a new credentials chain for each connection, and its token signer asks the provider directly rather than through the SDK's credential cache, so every connect would fetch credentials from the ECS credentials endpoint or STS at up to the cluster's connection rate. With the credentials cached, signing a token is a local SigV4 computation, so a token per connection costs no network call.
 

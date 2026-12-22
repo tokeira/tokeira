@@ -279,7 +279,7 @@ pub struct StartWorkflowExecutionRequest {
     /// Time-skipping configuration. If not set, time skipping is disabled.
     #[prost(message, optional, tag = "29")]
     pub time_skipping_config: ::core::option::Option<
-        super::super::common::v1::TimeSkippingConfig,
+        crate::time_skipping::TimeSkippingConfig,
     >,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1306,7 +1306,7 @@ pub struct SignalWithStartWorkflowExecutionRequest {
     /// Time-skipping configuration. If not set, time skipping is disabled.
     #[prost(message, optional, tag = "27")]
     pub time_skipping_config: ::core::option::Option<
-        super::super::common::v1::TimeSkippingConfig,
+        crate::time_skipping::TimeSkippingConfig,
     >,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

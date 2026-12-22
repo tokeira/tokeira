@@ -56,6 +56,9 @@ mod command_validation;
 #[path = "keyword_list_presence.rs"]
 mod keyword_list_presence;
 
+#[path = "time_skipping.rs"]
+mod time_skipping;
+
 const TIME_SKIPPING: &str = "The Time-Skipping feature is not enabled for namespace.";
 const QUEUE: &str = "validation";
 #[cfg(feature = "test-support")]
@@ -2375,7 +2378,7 @@ async fn namespace_admission_precedes_malformed_requests() {
                         Code::FailedPrecondition,
                         "Namespace has invalid state: Deleted. Must be Registered or Deprecated.",
                     ),
-                    "" => (Code::InvalidArgument, "Namespace not set on request."),
+                    "" => (Code::InvalidArgument, "Namespace is empty."),
                     _ => (Code::InvalidArgument, request_error),
                 };
                 assert_eq!(
@@ -2557,7 +2560,7 @@ proptest! {
         fast_forward_id in prop_oneof![Just(String::new()), Just(" ".into()), any::<String>()],
     ) {
         let expected = if namespace.is_empty() {
-            (Code::InvalidArgument, "Namespace not set on request.")
+            (Code::InvalidArgument, "Namespace is empty.")
         } else if namespace == "missing" {
             (Code::NotFound, "Namespace missing is not found.")
         } else if !present {

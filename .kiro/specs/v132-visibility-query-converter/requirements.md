@@ -516,13 +516,29 @@ Temporal tooling that uses divisions behaves the same.
      `a` and `b`; `GROUP BY TemporalNamespaceDivision` → groups `[""] → 1`, `["d"] → 1`.
 4. THE Workflow_Endpoints SHALL keep their forced workflow-archetype scope; a division
    condition SHALL narrow it and SHALL NOT widen it.
-5. ON an Activity_Endpoint, THE Division_Field SHALL compare against the activity
-   archetype's id written as a decimal string, as the stored division of a CHASM
-   execution is in `1.32.0` (`converter.go:206-215 @ v1.32.0`;
-   `chasm/visibility_manager.go:78-82 @ v1.32.0`), and THE endpoint SHALL keep its forced
-   activity-archetype scope.
+5. WHEN an Activity_Endpoint filters on the Division_Field, THE endpoint
+   SHALL compare the keyword `3332429922` for a standalone activity and keep
+   its activity scope. For example, with one activity,
+   `TemporalNamespaceDivision = '3332429922'` lists it and counts one.
+   `TemporalNamespaceDivision = '356119067'` lists nothing and counts zero
+   (`chasm/lib/activity/library.go:27-35`, `chasm/registrable_component.go:205-207`,
+   `service/history/visibility_queue_task_executor.go:482-486` and
+   `common/persistence/visibility/store/query/converter.go:104-115,129-135,201-223,507-509 @ v1.32.0`).
 6. THE legacy open and closed list translations SHALL carry no division condition of
    their own; Criterion 2 applies to them as to any Public_Query.
+7. WHEN `CountActivityExecutions` groups by the Division_Field, THE response
+   SHALL use the same keyword as the filter. For example, two standalone
+   activities give one bucket keyed by `3332429922` with count two
+   (`chasm/lib/activity/frontend.go:246-264` and
+   `common/persistence/visibility/store/query/converter.go:83-91 @ v1.32.0`).
+8. WHEN listing a standalone activity, THE endpoint SHALL include
+   `TemporalNamespaceDivision` as the keyword `3332429922` in its search
+   attributes. For example, a start with only `ComponentId = 'parent'`
+   shows both fields in the list and only `ComponentId` in Describe
+   (`common/persistence/visibility/visibility_manager_impl.go:197-199,239-240,272-282`,
+   `common/searchattribute/sadefs/constants.go:375-385`,
+   `chasm/lib/activity/frontend.go:208-214` and
+   `chasm/lib/activity/activity.go:199-203,1837-1839,1874 @ v1.32.0`).
 
 ### Requirement 9: The embedder component query keeps its contract
 

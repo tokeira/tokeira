@@ -244,6 +244,14 @@ impl AuthzError {
 
 /// Decide whether authenticated claims may invoke a target method.
 pub trait Authorizer: Send + Sync {
+    /// Return true only if an ordinary Worker's API and namespace determine
+    /// access to every resource. By default the edge submits the normalized
+    /// queue or other target too, using the same authenticated claims.
+    /// Scoped Workers always require the resource check.
+    fn worker_preflight_is_final(&self) -> bool {
+        false
+    }
+
     /// Return an intentional decision or an authorizer implementation failure.
     fn authorize(
         &self,
@@ -257,6 +265,12 @@ pub trait Authorizer: Send + Sync {
 pub struct DefaultAuthorizer;
 
 impl Authorizer for DefaultAuthorizer {
+    fn worker_preflight_is_final(&self) -> bool {
+        // The built-in role check uses only method metadata and namespace
+        // (common/authorization/default_authorizer.go:45-64 @ v1.32.0).
+        true
+    }
+
     fn authorize(
         &self,
         claims: Option<&Claims>,

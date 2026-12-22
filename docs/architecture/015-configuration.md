@@ -98,6 +98,12 @@ Examples:
 
 This class exists because the system cannot infer environment identity on its own.
 
+On outbound TLS 1.3 connections, `tokeirad` and `tkr` offer hybrid post-quantum
+key exchange (`X25519MLKEM768`) first. This includes DSQL, AWS service calls,
+Nexus HTTPS requests and HTTPS trace exports. A peer can select a classical
+exchange such as X25519. Certificate and hostname checks still apply. No
+configuration is needed.
+
 ### 2. Security and policy
 
 This captures **rules**, not mechanics.

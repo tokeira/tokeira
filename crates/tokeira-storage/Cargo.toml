@@ -19,7 +19,7 @@ exclude = ["AGENTS.md", "CLAUDE.md", "proptest-regressions"]
 anyhow.workspace = true
 async-channel = { version = "2.3", optional = true }
 async-trait.workspace = true
-aurora-dsql-sqlx-connector = { version = "=0.2.2", optional = true }
+aurora-dsql-sqlx-connector = { version = "=0.2.3", optional = true }
 aws-config = { version = "1", features = ["behavior-version-latest"], optional = true }
 aws-sdk-dynamodb = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 aws-sdk-servicequotas = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
@@ -32,7 +32,9 @@ rand = { version = "0.8", optional = true }
 rustix = { version = "1", features = ["process"], optional = true }
 serde.workspace = true
 sha2.workspace = true
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "time", "uuid"], optional = true }
+# SQLx 0.9 selects ring if any user enables the tls-rustls alias,
+# even alongside aws-lc-rs. Keep the connector and all direct users aligned.
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "time", "uuid"], optional = true }
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
@@ -69,6 +71,12 @@ sha2.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+aws-lc-rs = "1"
+simple_asn1 = "0.6"
+tokio-rustls = "0.26"
+pem = "3"
+sqlx-core = { version = "0.9", default-features = false }
+webpki-roots = "1"
 metrics-util.workspace = true
 proptest = "1"
 toml.workspace = true

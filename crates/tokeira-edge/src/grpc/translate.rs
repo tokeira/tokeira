@@ -918,7 +918,7 @@ fn parse_callback_rules(json: &str) -> Option<Vec<CallbackAddressRule>> {
 }
 
 #[path = "callback_url.rs"]
-mod callback_url;
+pub(crate) mod callback_url;
 
 fn wildcard_host_matches(pattern: &str, host: impl AsRef<[u8]>) -> bool {
     let pattern = pattern.as_bytes();

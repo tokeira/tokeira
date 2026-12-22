@@ -12,10 +12,24 @@ use tokeira_types::RunId;
 use super::{attributes::ROWS_PER_STATEMENT, bounded_apply_tests::Live, tests::live_image, *};
 use crate::{
     MAX_PAGE_SIZE, NAMESPACE_DIVISION, QuerySurface, VisibilityQueryService, compile_query,
+    query_service::tests::grouping::{ACTIVITY, check_activity_division},
     visibility_api::{
         CountWorkflowExecutionsRequest, ListWorkflowExecutionsRequest, VisibilityApi,
     },
 };
+
+#[tokio::test]
+async fn dsql_activity_division_is_the_public_keyword() -> Result<()> {
+    let Some(live) = Live::connect().await? else {
+        return Ok(());
+    };
+    let mut image = live.image(RunKey(Uuid::new_v4()), 1, vec![]);
+    image.context.archetype_id = ACTIVITY;
+    live.visibility.apply(&image, 0).await?;
+    let service = VisibilityQueryService::new(live.visibility.clone());
+    check_activity_division(&service, live.namespace_id).await;
+    live.finish().await
+}
 
 #[tokio::test]
 async fn dsql_removal_hides_cells_and_restoring_the_definition_recovers_them() -> Result<()> {

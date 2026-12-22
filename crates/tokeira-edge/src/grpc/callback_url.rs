@@ -1,19 +1,23 @@
-//! Parse only the URL components used by callback admission. The policy sees
+//! Parse URLs for Nexus endpoint and callback admission. The policy sees
 //! Go's decoded Host and prints URL.String() on refusal, while delivery keeps
 //! the caller's original URL (chasm/lib/callback/config.go:100-149 @ v1.32.0).
 //! The Go sources below are from Go 1.26.8 (go.mod:3 @ v1.32.0).
 
 use tokeira_runtime::go_quote::{go_quote, go_quote_bytes};
 
+/// Only callback address policy needs the decoded host and display URL.
+/// Endpoint admission checks the scheme even for relative references.
 #[derive(Debug)]
-pub(super) struct CallbackUrl {
-    pub(super) scheme: String,
+pub(crate) struct CallbackUrl {
+    pub(crate) scheme: String,
     // A percent escape can decode to an arbitrary byte, even in a UTF-8 URL.
     pub(super) host: Vec<u8>,
     pub(super) display: String,
 }
 
-pub(super) fn parse(raw: &str) -> Result<CallbackUrl, String> {
+/// Return Go's parse diagnostic before applying endpoint or callback policy
+/// (service/frontend/nexus_endpoint_client.go:351-362 and chasm/lib/callback/config.go:105-111 @ v1.32.0).
+pub(crate) fn parse(raw: &str) -> Result<CallbackUrl, String> {
     // Go quotes only the part being parsed. A fragment error alone includes
     // the fragment in the input (net/url/url.go:40,399-412).
     let (base, fragment) = raw.split_once('#').unwrap_or((raw, ""));

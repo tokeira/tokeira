@@ -539,10 +539,12 @@ Terminate and Delete require write access (`common/api/metadata.go:92-106 @ v1.3
 Both HTTP bindings for each method use the same handler. Delete has only gRPC
 (`proto/upstream/temporal/api/workflowservice/v1/service.proto:1711-1719,1745-1752,1771-1778,1791-1798,1811-1818,1846-1854,2024-2032,2041`).
 
-An authorized caller gets `INVALID_ARGUMENT` `"Namespace not set on request."`
+An authorized caller gets `INVALID_ARGUMENT` `"Namespace is empty."`
 for an empty name and `NOT_FOUND` for an unknown name. Only registered and
 deprecated namespaces pass the state check
-(`common/rpc/interceptor/namespace_validator.go:35,42-55,315-320,366-385 @ v1.32.0`).
+(`common/rpc/interceptor/redirection.go:259-275`, `common/rpc/interceptor/namespace.go:44-50`,
+`common/namespace/nsregistry/registry.go:327-330` and
+`common/rpc/interceptor/namespace_validator.go:42-55,366-385 @ v1.32.0`).
 The handler then returns `UNIMPLEMENTED` `"Standalone Nexus operation is disabled"`
 even for an invalid poll wait stage (`chasm/lib/nexusoperation/frontend.go:34,118-126,319-321`
 and `chasm/lib/nexusoperation/config.go:32-36 @ v1.32.0`). The advertised capability
@@ -726,6 +728,125 @@ Once response headers arrive, a body read failure keeps the underlying
 cause without the POST prefix. For example, a cancellation can report
 `unexpected EOF` (`common/nexus/nexusrpc/client.go:323-327,404-412`
 and `common/nexus/nexusrpc/handle.go:34-43 @ v1.32.0`).
+
+**Endpoint and callback URLs.** Endpoint creation and update check the URL
+after its length and before its scheme. Both use the callback URL parser.
+For example, a password containing `%zz` fails parsing before any request
+can be sent. The admission error quotes the input as Go does. The POST
+failure formatter handles valid destinations, including passwords masked
+as `***`, and decodes the original host before escaping it. This keeps the
+host's letter case and explicit port while printing `%c3%a4` as `%C3%A4`
+(`service/frontend/nexus_endpoint_client.go:90-92,119-121,351-362`,
+`chasm/lib/callback/config.go:105-111 @ v1.32.0` and Go 1.26.8
+`net/url/url.go:512-545,636-639,831-837`).
+A relative reference parses with an empty scheme. For example, `//h/x`
+fails the scheme check before the dispatch client can request a base URL.
+
+**Dispatch URLs.** Creation and update keep the supplied URL when it
+parses with an HTTP or HTTPS scheme. For example, `http://`, `https://`
+and `http://h:99999` pass validation
+(`service/frontend/nexus_endpoint_client.go:351-362 @ v1.32.0`,
+Go 1.26.8 `net/url/url.go:486-496,629-639,762-774`). At dispatch Tokeira
+records a retryable call error for these addresses. The publisher schedules
+a later attempt for that start or cancellation. Other endpoints keep
+their own schedules. Temporal's retry paths for call errors are in
+`components/nexusoperations/executors.go:561-576,861-895 @ v1.32.0`.
+
+**Decision on an empty host.** Tokeira sends no start or cancellation
+request for `http://` or `https://`. The client returns
+`invalid nexus endpoint url: empty host` before connecting. For service
+`billing` and operation `op`, Temporal joins the service and operation to
+`http://` and posts to `http://billing/op`. Cancellation uses
+`http://billing/op/cancel` (`common/nexus/nexusrpc/client.go:258-264,265,286`
+and `common/nexus/nexusrpc/handle.go:25-26,34 @ v1.32.0`). Go joins an
+empty path into a relative path, writes it directly after `//` and
+parses the resulting string as a request URL (Go 1.26.8
+`net/url/url.go:486-496,816-842,1228-1251` and `net/http/request.go:902-921`).
+The workflow supplies the service name in its command
+(`components/nexusoperations/workflow/commands.go:220-227 @ v1.32.0`).
+Using it as the host would let the workflow choose which host the server
+contacts, including a private address or a metadata service.
+
+**Decision on port errors.** Tokeira reports the HTTP client's parse
+error, for example `invalid nexus endpoint url: invalid port number`.
+For `http://h:99999` Go builds a request for `h:99999` and a direct dial
+fails the port range check (Go 1.26.8 `net/lookup.go:430-432`,
+`components/nexusoperations/executors.go:1081-1087 @ v1.32.0`). Tokeira
+cannot build that request. Reporting the local error avoids guessing
+the transport or proxy diagnostic and echoing credentials from an
+unparsed URL.
+
+**Unexpected HTTP status.** Starts, cancellations and callbacks use one
+formatter. For example, a bare HTTP/1 `599` gives `"599"`, while HTTP/2
+gives `"599 "`. The engine reads Hyper's HTTP/1 reason extension before
+the runtime consumes the response. An empty phrase leaves only the number.
+Hyper omits the extension for a canonical HTTP/1 phrase. HTTP/2 has no
+reason on the wire, so the formatter always inserts a space followed by
+Go's status text, including `Request Entity Too Large` for 413. The status
+code and typed failure still decide retry behavior
+(`common/nexus/nexusrpc/client.go:98-134,375-376,425-452`,
+`common/nexus/nexusrpc/handle.go:39-46` and
+`common/nexus/nexusrpc/completion.go:81-86 @ v1.32.0`,
+Go 1.26.8 `net/http/response.go:168-175`, `net/http/h2_bundle.go:9695`,
+`net/http/status.go:81-210` and Hyper 1.10.1
+`src/proto/h1/role.rs:1041-1050,1147-1149`).
+
+**Decision on HTTP/1 reasons.** Tokeira quotes the bare code when the
+reason contains bytes above 0x7F or a space after the code introduces
+an empty reason. For example, it quotes `502 Gütter` and `502 ` as
+`"502"`. Go preserves the status text, including the trailing space
+(Go 1.26.8 `net/http/response.go:168-175`,
+`common/nexus/nexusrpc/client.go:449-450 @ v1.32.0`). The HTTP parser
+returns an empty reason in both cases (httparse 1.10.1
+`src/lib.rs:839-883`). Recovering the text would require parsing the
+raw status line below Hyper.
+
+**Protobuf results.** The shared body reader skips a field whose wire
+type differs from its declaration. For example, `10 01 12 01 78` yields
+data `x`. Field 1 holds metadata entries, field 2 holds bytes and field 3
+appends external references. The last data value or map entry for a key
+wins. Map keys must be UTF-8. The reader validates unknown fields too.
+An explicit stack matches each end marker to its start and allows 10,000
+nested groups inside the outer unknown group. Go starts that group at
+depth 10,000 and rejects a negative remaining depth. A field numbered
+2^29 is invalid at the top level and in a map entry. Inside a skipped
+group the reader accepts it because the tag parser allows numbers
+through 2^31 − 1 (protobuf-go v1.36.11 `internal/impl/decode.go:153-159`,
+`internal/impl/codec_map.go:130-137` and
+`encoding/protowire/wire.go:130-149,168-177,525-531`). Malformed data ends
+the attempt before a result is delivered
+(`proto/upstream/temporal/api/common/v1/message.proto:33-44`,
+`common/nexus/payload_serializer.go:58-63 @ v1.32.0`, protobuf-go v1.36.11
+`internal/impl/decode.go:136-230`, `internal/impl/codec_map.go:115-170`,
+`internal/impl/codec_gen.go:5052-5064,5410-5413` and
+`encoding/protowire/wire.go:28,113-158`).
+
+**Decision on unknown bytes.** Go retains unknown fields in the message.
+Tokeira discards them after checking the raw body against the transport
+limit. This keeps unknown bytes from bypassing the limit without changing
+the stored payload format. For example, an unknown field alone can fill
+the body even though the decoded payload has no known fields
+(`components/nexusoperations/response_size_limiter.go:44-53` and
+`components/nexusoperations/executors.go:308-315 @ v1.32.0`,
+protobuf-go v1.36.11 `internal/impl/decode.go:216-229`).
+
+**Decision on duplicate content fields.** Tokeira keeps the last valid
+spelling in bytewise key order, so `type=a` wins over `Type=b` for every
+delivery. Temporal's `Header.Set` keeps the last entry in Go map iteration
+order, which may vary. The ordered metadata map makes retries reproducible
+without choosing a new ordering. Body length still controls framing and
+each Nexus link remains a separate field
+(`common/nexus/nexusrpc/server.go:73-83` and
+`common/nexus/nexusrpc/api.go:65-69 @ v1.32.0`).
+
+**HTTPS key exchange.** Operations and completion callbacks use the
+[outbound TLS policy](../dsql-connector-sqlx-09/design.md#outbound-tls).
+For example, a TLS 1.3 endpoint that accepts only X25519MLKEM768 can
+serve a cancellation, and a callback endpoint that accepts only X25519
+can receive a completion. The Nexus client supplies its own aws-lc-rs
+configuration so embedding applications need no process-wide change.
+It verifies the hostname and chain against WebPKI and system roots and
+offers HTTP/2 and HTTP/1.1.
 
 **Decision on transport diagnostics.** Use Go's cause text for deadlines,
 refused connections, unknown hosts, certificate trust failures, handshake
@@ -1499,7 +1620,7 @@ rejected.
 | Invalid callback expression | Configuration validation error | Startup fails with the field and expression |
 | External start without a template | Retryable delivery error | No request or operation transition |
 | Standalone RPC denied by policy | authorization | `PERMISSION_DENIED` |
-| Authorized standalone RPC with empty or unknown namespace | namespace validation | `INVALID_ARGUMENT` "Namespace not set on request." or `NOT_FOUND`, respectively |
+| Authorized standalone RPC with empty or unknown namespace | namespace validation | `INVALID_ARGUMENT` "Namespace is empty." or `NOT_FOUND`, respectively |
 | Admitted standalone RPC | edge refusal | `UNIMPLEMENTED` "Standalone Nexus operation is disabled" |
 
 ## Remaining differences from `1.32.0`

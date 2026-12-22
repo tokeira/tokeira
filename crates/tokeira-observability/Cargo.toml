@@ -21,7 +21,10 @@ hyper-util.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 opentelemetry.workspace = true
-opentelemetry-otlp.workspace = true
+# reqwest-rustls enables TLS but selects no HTTP client. The batch worker
+# exports on a dedicated thread outside Tokio (opentelemetry_sdk 0.31.0,
+# src/trace/span_processor.rs:316-319,507).
+opentelemetry-otlp = { workspace = true, features = ["reqwest-blocking-client"] }
 opentelemetry_sdk.workspace = true
 serde.workspace = true
 serde_json.workspace = true

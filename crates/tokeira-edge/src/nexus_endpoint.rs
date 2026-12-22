@@ -581,14 +581,12 @@ pub(crate) fn validate_task_queue(task_queue: &str, max_length: usize) -> Result
     Ok(())
 }
 
-/// Mirror of the External-target URL checks in `validateUpsertSpec @ v1.31.0`:
-/// empty → "empty target URL"; over-length → limit; unparseable → "invalid target
-/// URL: parse …"; scheme ∉ {http, https} → scheme error. Parsing uses the real
-/// `url` crate (WHATWG) rather than a bespoke parser: the dispatch HTTP client
-/// re-parses this same string, so validating with a spec-compliant parser keeps
-/// admission and use in agreement (no parser differential / SSRF-via-scheme-confusion
-/// bypass). The error-message envelope mimics Go's `url.Error` shape so the corpus's
-/// "invalid target URL: parse" prefix matches, but the *decision* is the parser's.
+/// Admission checks syntax and scheme (service/frontend/nexus_endpoint_client.go:351-362
+/// @ v1.32.0). Joining a service to `http://` makes it the host in Go
+/// (common/nexus/nexusrpc/client.go:258-264 and common/nexus/nexusrpc/handle.go:25
+/// @ v1.32.0, Go 1.26.8 net/url/url.go:823-842,1233-1251). Tokeira backs off
+/// before connecting so a workflow cannot select the server's destination
+/// through its service name.
 fn validate_external_url(url: &str, max_length: usize) -> Result<(), String> {
     if url.is_empty() {
         return Err("empty target URL".to_owned());
@@ -596,19 +594,15 @@ fn validate_external_url(url: &str, max_length: usize) -> Result<(), String> {
     if url.len() > max_length {
         return Err(format!("target URL length exceeds limit of {max_length}"));
     }
-    match url::Url::parse(url) {
-        Err(err) => Err(format!("invalid target URL: parse {url:?}: {err}")),
-        Ok(parsed) => {
-            let scheme = parsed.scheme();
-            if scheme != "http" && scheme != "https" {
-                Err(format!(
-                    "invalid target URL scheme: {scheme:?}, expected http or https"
-                ))
-            } else {
-                Ok(())
-            }
-        }
+    let scheme = crate::grpc::translate::callback_url::parse(url)
+        .map_err(|err| format!("invalid target URL: {err}"))?
+        .scheme;
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "invalid target URL scheme: {scheme:?}, expected http or https"
+        ));
     }
+    Ok(())
 }
 
 /// Join accumulated validation issues into one `INVALID_ARGUMENT`
@@ -815,6 +809,75 @@ mod tests {
             ),
             other => panic!("expected FailedPrecondition, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn external_url_rejects_bad_password_escapes_before_dispatch() {
+        let admin = admin(&[]);
+        let err = create(&admin, external_spec("ep", "https://user:p%zz@h"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            expect_bad_request(err),
+            r#"invalid target URL: parse "https://user:p%zz@h": invalid URL escape "%zz""#
+        );
+        create(&admin, external_spec("ep", "https://ex%c3%a4mple.test/x"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn external_url_accepts_empty_host_at_creation() {
+        let admin = admin(&[]);
+        let spec = external_spec("ep", "http://");
+        let endpoint = create(&admin, spec.clone()).await.unwrap();
+        assert_eq!(endpoint.spec, Some(spec));
+    }
+
+    #[tokio::test]
+    async fn external_url_accepts_out_of_range_port_at_update() {
+        let admin = admin(&[]);
+        let other = create(&admin, external_spec("other", "https://other"))
+            .await
+            .unwrap();
+        let created = create(&admin, external_spec("ep", "http://h"))
+            .await
+            .unwrap();
+        let spec = external_spec("ep", "http://h:99999");
+        let updated = admin
+            .update(operatorservice::UpdateNexusEndpointRequest {
+                id: created.id,
+                version: created.version,
+                spec: Some(spec.clone()),
+            })
+            .await
+            .unwrap()
+            .endpoint
+            .unwrap();
+        assert_eq!(updated.spec, Some(spec));
+        let unchanged = admin
+            .get(operatorservice::GetNexusEndpointRequest {
+                id: other.id.clone(),
+            })
+            .await
+            .unwrap()
+            .endpoint
+            .unwrap();
+        assert_eq!(other, unchanged);
+    }
+
+    #[tokio::test]
+    async fn external_url_reports_missing_scheme() {
+        let admin = admin(&[]);
+        let mut errors = Vec::new();
+        for url in ["foo", "//h/x"] {
+            let err = create(&admin, external_spec("ep", url)).await.unwrap_err();
+            errors.push(expect_bad_request(err));
+        }
+        assert_eq!(
+            errors,
+            [r#"invalid target URL scheme: "", expected http or https"#; 2]
+        );
     }
 
     #[tokio::test]

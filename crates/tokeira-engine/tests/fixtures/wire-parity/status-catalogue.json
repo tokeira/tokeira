@@ -98,21 +98,21 @@
     },
     "poll_empty_namespace": {
       "host-listener": {
-        "code": 5,
-        "details_base64": "CAUSGE5hbWVzcGFjZSAgaXMgbm90IGZvdW5kLhpLCkl0eXBlLmdvb2dsZWFwaXMuY29tL3RlbXBvcmFsLmFwaS5lcnJvcmRldGFpbHMudjEuTmFtZXNwYWNlTm90Rm91bmRGYWlsdXJl",
-        "message": "Namespace  is not found.",
+        "code": 3,
+        "details_base64": "",
+        "message": "Namespace is empty.",
         "metadata": {}
       },
       "in-process": {
-        "code": 5,
-        "details_base64": "CAUSGE5hbWVzcGFjZSAgaXMgbm90IGZvdW5kLhpLCkl0eXBlLmdvb2dsZWFwaXMuY29tL3RlbXBvcmFsLmFwaS5lcnJvcmRldGFpbHMudjEuTmFtZXNwYWNlTm90Rm91bmRGYWlsdXJl",
-        "message": "Namespace  is not found.",
+        "code": 3,
+        "details_base64": "",
+        "message": "Namespace is empty.",
         "metadata": {}
       },
       "public-listener": {
-        "code": 5,
-        "details_base64": "CAUSGE5hbWVzcGFjZSAgaXMgbm90IGZvdW5kLhpLCkl0eXBlLmdvb2dsZWFwaXMuY29tL3RlbXBvcmFsLmFwaS5lcnJvcmRldGFpbHMudjEuTmFtZXNwYWNlTm90Rm91bmRGYWlsdXJl",
-        "message": "Namespace  is not found.",
+        "code": 3,
+        "details_base64": "",
+        "message": "Namespace is empty.",
         "metadata": {
           "access-control-allow-origin": "*",
           "access-control-expose-headers": "*",

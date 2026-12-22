@@ -1,0 +1,5 @@
+kind: fixed
+body: PollWorkflowExecutionUpdate reports a missing update reference with the same message as Temporal.
+time: 2026-12-22T00:09:10+00:00
+custom:
+    Slice: aec59328-eb79-4f36-96c5-4da6f83f8947

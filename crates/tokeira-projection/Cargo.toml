@@ -22,7 +22,7 @@ metrics.workspace = true
 ordered-float = "4"
 serde.workspace = true
 serde_json = "1"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "time", "uuid"], optional = true }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "time", "uuid"], optional = true }
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
@@ -44,7 +44,7 @@ dsql-integration = ["dsql", "tokeira-storage/dsql-integration"]
 [dev-dependencies]
 # The projector tests hold retry deadlines fixed across passes.
 tokio = { workspace = true, features = ["test-util"] }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "time", "uuid"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "time", "uuid"] }
 tokeira-storage = { path = "../tokeira-storage", features = ["test-support"] }
 metrics-util.workspace = true
 proptest = "1"

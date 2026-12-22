@@ -316,6 +316,31 @@ wrong: `InvalidField='foo' OR TaskQueue='q1'` would then match workers on `q1`, 
 `1.32.0` matches none. The parse step keeps refusing what `1.32.0` refuses before
 evaluation: malformed syntax, with the text `malformed query: <reason>`.
 
+**Worker SQL diagnostics.** List and count validate the entire statement
+before evaluating a worker. For example, `NOT ` followed by 199 opening
+parentheses reaches the nesting limit at position 231. The shared SQL parser
+counts bytes after trimming and including `select * from table1 where `.
+An all-whitespace input becomes an empty statement and fails at position 1.
+Punctuation has no nearby token. A prefix `NOT` contributes `near 'not'`.
+The parser checks syntax before statement depth, so depth alone has no
+position. Matching wraps parser errors with `malformed query: ` and gives
+a parsed `LIMIT` its own unsupported-clause error
+(`service/matching/workers/worker_query_engine.go:169-205,238-259 @ v1.32.0`,
+`github.com/temporalio/sqlparser` v0.1.0 `token.go:434-441`, `sql.go:22-28,6215-6220`
+and `ast.go:44-67,113-129`).
+
+**Worker selection.** List and count use the parsed `WHERE` expression.
+For example, `TaskQueue='q' OR HostName='a' + 'b'` selects workers on `q`.
+The parser skips comments and keeps each `CASE` expression and both bounds
+of `BETWEEN` inside their operand. An iterative walk emits a forward jump
+over the right side of each `AND` or `OR`. Parentheses preserve the parsed
+order. The edge compiles one step per operand, so an unsupported comparison
+or prefix `NOT` fails only when a worker reaches it. That failure ends
+evaluation for that worker, even if a later alternative would match
+(`service/matching/workers/worker_query_engine.go:208-259,302-312` and
+`service/matching/workers/registry_impl.go:413-425 @ v1.32.0`,
+`github.com/temporalio/sqlparser` v0.1.0 `token.go:420-430,517-535`).
+
 **Environment.** No code change; a property test pins the round trip through the
 lossless image.
 

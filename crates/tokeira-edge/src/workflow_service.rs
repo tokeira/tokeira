@@ -1689,22 +1689,6 @@ impl WorkerReply<ActivityReplyToken<'_>> {
     }
 }
 
-fn validate_nexus_task_token(context: &EdgeContext, token: &NexusTaskToken) -> EdgeResult<()> {
-    if token.task_queue.is_empty() || token.task_id.is_empty() {
-        return Err(EdgeError::BadRequest("Invalid TaskToken.".to_string()));
-    }
-    if token.namespace_id.is_empty() {
-        return Err(EdgeError::BadRequest(
-            "Namespace not set on request.".to_string(),
-        ));
-    }
-
-    let namespace_id = Uuid::parse_str(&token.namespace_id)
-        .map(tokeira_types::NamespaceId)
-        .map_err(|_| EdgeError::BadRequest("Invalid TaskToken.".to_owned()))?;
-    crate::interceptors::validate_task_token_namespace(context, Some(namespace_id))
-}
-
 // The namespace interceptor distinguishes missing bytes from unreadable ones
 // independently of the codec, including the separate query token format
 // (common/rpc/interceptor/namespace_validator.go:38-40,324-353 @ v1.32.0).
@@ -1719,6 +1703,21 @@ fn decode_worker_task_token<T>(
     }
     decode(task_token)
         .ok_or_else(|| EdgeError::BadRequest("Error deserializing task token.".to_owned()))
+}
+
+// Temporal looks up a nonempty outer ID before comparing namespaces.
+// A non-UUID cannot identify any entry in Tokeira's registry. The
+// component reference, if any, belongs to the activity handler
+// (common/rpc/interceptor/namespace_validator.go:324-363 @ v1.32.0).
+fn named_reply_namespace_id(id: &str) -> EdgeResult<tokeira_types::NamespaceId> {
+    if id.is_empty() {
+        return Err(EdgeError::BadRequest(
+            "Namespace not set on request.".into(),
+        ));
+    }
+    Uuid::parse_str(id)
+        .map(tokeira_types::NamespaceId)
+        .map_err(|_| EdgeError::NamespaceNotFound(id.to_owned()))
 }
 
 fn decode_nexus_task_token(task_token: &[u8]) -> EdgeResult<NexusTaskToken> {
@@ -2054,6 +2053,28 @@ impl WorkflowService {
                     reason: None,
                 }
             })
+    }
+
+    /// Start the span and counters before admission. Both direct callers
+    /// and gRPC adapters use this boundary so a denied request and an
+    /// oversized reply converted to a failure keep the original method.
+    pub(crate) async fn observe_namespace_call<T, F>(
+        &self,
+        headers: &HeaderMap,
+        namespace: &str,
+        action: Action,
+        handler: impl FnOnce(EdgeContext) -> F,
+    ) -> EdgeResult<T>
+    where
+        F: Future<Output = EdgeResult<T>>,
+    {
+        self.observe_edge_call(headers, action.as_str(), Some(namespace), None, async {
+            let context = self
+                .admit_request(headers, Some(namespace), action, false)
+                .await?;
+            handler(context).await
+        })
+        .await
     }
 
     async fn observe_edge_call<T, F>(
@@ -2867,7 +2888,6 @@ impl WorkflowService {
                 |(_, id)| Ok(*id),
             )
             .await?;
-        crate::interceptors::validate_task_token_namespace(&context, token_namespace_id)?;
         // Scoped credentials also need an exact resource decision. Keep it
         // with the admission so a route lookup cannot repeat the store read.
         let provenance = self
@@ -2931,18 +2951,14 @@ impl WorkflowService {
             if let Some(bridge) = bridge
                 && let Some(token) = StandaloneToken::from_worker_reply(bytes)
             {
-                // For a supplied name the bridge checks the outer ID exactly
-                // as issued, separately from the component reference.
                 let id = if namespace.is_empty() {
-                    Some(
-                        Uuid::parse_str(token.namespace_id())
-                            .map(tokeira_types::NamespaceId)
-                            .map_err(|_| EdgeError::BadRequest("Invalid TaskToken.".into()))?,
-                    )
+                    Uuid::parse_str(token.namespace_id())
+                        .map(tokeira_types::NamespaceId)
+                        .map_err(|_| EdgeError::BadRequest("Invalid TaskToken.".into()))?
                 } else {
-                    None
+                    named_reply_namespace_id(token.namespace_id())?
                 };
-                return Ok((ActivityReplyToken::Standalone(bridge, token), id));
+                return Ok((ActivityReplyToken::Standalone(bridge, token), Some(id)));
             }
             let (token, id) = decode_json_task_token(bytes)?;
             Ok((ActivityReplyToken::Workflow(token), id))
@@ -3035,6 +3051,9 @@ impl WorkflowService {
                 action,
                 || decode_nexus_task_token(task_token),
                 |token| {
+                    if !request_namespace.is_empty() || token.namespace_id.is_empty() {
+                        return named_reply_namespace_id(&token.namespace_id).map(Some);
+                    }
                     Uuid::parse_str(&token.namespace_id)
                         .map(|id| Some(tokeira_types::NamespaceId(id)))
                         .map_err(|_| EdgeError::BadRequest("Invalid TaskToken.".to_owned()))
@@ -3048,7 +3067,9 @@ impl WorkflowService {
         if let Some(response) = response {
             validate_nexus_completed_response_token(response)?;
         }
-        validate_nexus_task_token(&context, &token)?;
+        if token.task_queue.is_empty() || token.task_id.is_empty() {
+            return Err(EdgeError::BadRequest("Invalid TaskToken.".to_string()));
+        }
         let provenance = self
             .authorize_scoped_task_token(&context, action, task_token)
             .await?;
@@ -3946,30 +3967,29 @@ impl WorkflowService {
         identity: String,
         description: String,
     ) -> EdgeResult<WorkflowRule> {
-        let namespace_label = namespace.clone();
-        self.observe_edge_call(
-            headers,
-            "create_workflow_rule",
-            Some(namespace_label.as_str()),
-            None,
-            async move {
-                let ctx = self
-                    .interceptors
-                    .begin(headers, Some(&namespace), Action::WorkflowRulesWrite, false)
-                    .await?;
-                self.workflow_rules
-                    .create(
-                        ctx.namespace_id()?,
-                        spec,
-                        identity,
-                        description,
-                        self.clock().now(),
-                    )
-                    .await
-                    .map_err(workflow_rule_error_to_edge)
-            },
-        )
+        self.observe_namespace_call(headers, &namespace, Action::CreateWorkflowRule, |ctx| {
+            self.create_workflow_rule_admitted(ctx, spec, identity, description)
+        })
         .await
+    }
+
+    pub(crate) async fn create_workflow_rule_admitted(
+        &self,
+        ctx: EdgeContext,
+        spec: WorkflowRuleSpec,
+        identity: String,
+        description: String,
+    ) -> EdgeResult<WorkflowRule> {
+        self.workflow_rules
+            .create(
+                ctx.namespace_id()?,
+                spec,
+                identity,
+                description,
+                self.clock().now(),
+            )
+            .await
+            .map_err(workflow_rule_error_to_edge)
     }
 
     /// Read one namespace workflow rule after authorization.
@@ -3979,24 +3999,21 @@ impl WorkflowService {
         namespace: String,
         rule_id: String,
     ) -> EdgeResult<WorkflowRule> {
-        let namespace_label = namespace.clone();
-        self.observe_edge_call(
-            headers,
-            "describe_workflow_rule",
-            Some(namespace_label.as_str()),
-            None,
-            async move {
-                let ctx = self
-                    .interceptors
-                    .begin(headers, Some(&namespace), Action::WorkflowRulesRead, false)
-                    .await?;
-                self.workflow_rules
-                    .describe(ctx.namespace_id()?, &rule_id)
-                    .await
-                    .map_err(workflow_rule_error_to_edge)
-            },
-        )
+        self.observe_namespace_call(headers, &namespace, Action::DescribeWorkflowRule, |ctx| {
+            self.describe_workflow_rule_admitted(ctx, rule_id)
+        })
         .await
+    }
+
+    pub(crate) async fn describe_workflow_rule_admitted(
+        &self,
+        ctx: EdgeContext,
+        rule_id: String,
+    ) -> EdgeResult<WorkflowRule> {
+        self.workflow_rules
+            .describe(ctx.namespace_id()?, &rule_id)
+            .await
+            .map_err(workflow_rule_error_to_edge)
     }
 
     /// Delete one namespace workflow rule after authorization.
@@ -4006,24 +4023,21 @@ impl WorkflowService {
         namespace: String,
         rule_id: String,
     ) -> EdgeResult<()> {
-        let namespace_label = namespace.clone();
-        self.observe_edge_call(
-            headers,
-            "delete_workflow_rule",
-            Some(namespace_label.as_str()),
-            None,
-            async move {
-                let ctx = self
-                    .interceptors
-                    .begin(headers, Some(&namespace), Action::WorkflowRulesWrite, false)
-                    .await?;
-                self.workflow_rules
-                    .delete(ctx.namespace_id()?, &rule_id)
-                    .await
-                    .map_err(workflow_rule_error_to_edge)
-            },
-        )
+        self.observe_namespace_call(headers, &namespace, Action::DeleteWorkflowRule, |ctx| {
+            self.delete_workflow_rule_admitted(ctx, rule_id)
+        })
         .await
+    }
+
+    pub(crate) async fn delete_workflow_rule_admitted(
+        &self,
+        ctx: EdgeContext,
+        rule_id: String,
+    ) -> EdgeResult<()> {
+        self.workflow_rules
+            .delete(ctx.namespace_id()?, &rule_id)
+            .await
+            .map_err(workflow_rule_error_to_edge)
     }
 
     /// List active namespace workflow rules after authorization.
@@ -4032,24 +4046,20 @@ impl WorkflowService {
         headers: &HeaderMap,
         namespace: String,
     ) -> EdgeResult<Vec<WorkflowRule>> {
-        let namespace_label = namespace.clone();
-        self.observe_edge_call(
-            headers,
-            "list_workflow_rules",
-            Some(namespace_label.as_str()),
-            None,
-            async move {
-                let ctx = self
-                    .interceptors
-                    .begin(headers, Some(&namespace), Action::WorkflowRulesRead, false)
-                    .await?;
-                self.workflow_rules
-                    .list(ctx.namespace_id()?)
-                    .await
-                    .map_err(workflow_rule_error_to_edge)
-            },
-        )
+        self.observe_namespace_call(headers, &namespace, Action::ListWorkflowRules, |ctx| {
+            self.list_workflow_rules_admitted(ctx)
+        })
         .await
+    }
+
+    pub(crate) async fn list_workflow_rules_admitted(
+        &self,
+        ctx: EdgeContext,
+    ) -> EdgeResult<Vec<WorkflowRule>> {
+        self.workflow_rules
+            .list(ctx.namespace_id()?)
+            .await
+            .map_err(workflow_rule_error_to_edge)
     }
 
     /// Admit an already translated batch under the same policy as a wire request.
@@ -7062,26 +7072,23 @@ impl WorkflowService {
         .await
     }
 
-    pub async fn list_workflow_executions(
+    /// Authorize the original visibility method even when it uses the shared query.
+    pub(crate) async fn list_workflow_executions(
         &self,
         headers: &HeaderMap,
+        action: Action,
         mut req: ListWorkflowExecutionsRequest,
     ) -> EdgeResult<ListWorkflowExecutionsResponse> {
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
             headers,
-            "list_workflow_executions",
+            action.as_str(),
             Some(namespace_label.as_str()),
             None,
             async move {
                 let ctx = self
                     .interceptors
-                    .begin(
-                        headers,
-                        Some(&req.namespace),
-                        Action::ListWorkflowExecutions,
-                        false,
-                    )
+                    .begin(headers, Some(&req.namespace), action, false)
                     .await?;
 
                 req.namespace = ctx.namespace_id()?.0.to_string();
@@ -7132,39 +7139,29 @@ impl WorkflowService {
         &self,
         headers: &HeaderMap,
         bridge: &ActivityBridge,
+        req: ListActivityExecutionsRequest,
+    ) -> EdgeResult<ListActivityExecutionsResponse> {
+        let namespace = req.namespace.clone();
+        self.observe_namespace_call(headers, &namespace, Action::ListActivityExecutions, |ctx| {
+            self.list_activity_executions_admitted(ctx, bridge, req)
+        })
+        .await
+    }
+
+    pub(crate) async fn list_activity_executions_admitted(
+        &self,
+        ctx: EdgeContext,
+        bridge: &ActivityBridge,
         mut req: ListActivityExecutionsRequest,
     ) -> EdgeResult<ListActivityExecutionsResponse> {
-        let namespace_label = req.namespace.clone();
-        self.observe_edge_call(
-            headers,
-            "list_activity_executions",
-            Some(namespace_label.as_str()),
-            None,
-            async move {
-                let ctx = self
-                    .interceptors
-                    .begin(
-                        headers,
-                        Some(&req.namespace),
-                        Action::ListActivityExecutions,
-                        false,
-                    )
-                    .await?;
-
-                req.namespace = ctx.namespace_id()?.0.to_string();
-                bridge.ensure_enabled()?;
-                self.visibility
-                    .list_activities(bridge.archetype_id(), req)
-                    .await
-                    .map_err(|error| {
-                        EdgeError::visibility_read(
-                            error,
-                            "ListWorkflowExecutions operation failed.",
-                        )
-                    })
-            },
-        )
-        .await
+        req.namespace = ctx.namespace_id()?.0.to_string();
+        bridge.ensure_enabled()?;
+        self.visibility
+            .list_activities(bridge.archetype_id(), req)
+            .await
+            .map_err(|error| {
+                EdgeError::visibility_read(error, "ListWorkflowExecutions operation failed.")
+            })
     }
 
     /// Count standalone-activity executions, scoped to the activity archetype.
@@ -7174,42 +7171,38 @@ impl WorkflowService {
         bridge: &ActivityBridge,
         req: tokeira_proto::workflowservice::CountActivityExecutionsRequest,
     ) -> EdgeResult<CountActivityExecutionsResponse> {
-        let namespace_label = req.namespace.clone();
-        self.observe_edge_call(
+        let namespace = req.namespace.clone();
+        self.observe_namespace_call(
             headers,
-            "count_activity_executions",
-            Some(namespace_label.as_str()),
-            None,
-            async move {
-                let ctx = self
-                    .interceptors
-                    .begin(
-                        headers,
-                        Some(&req.namespace),
-                        Action::CountActivityExecutions,
-                        false,
-                    )
-                    .await?;
-
-                let namespace = ctx.namespace_id()?.0.to_string();
-                bridge.ensure_enabled()?;
-                // Even an invalid GROUP BY must not mask an admission or switch
-                // error (chasm/lib/activity/frontend.go:238-250 @ v1.32.0).
-                let mut req = crate::grpc::translate::count_activity_request_to_edge(req)
-                    .map_err(|error| EdgeError::BadRequest(error.to_string()))?;
-                req.namespace = namespace;
-                self.visibility
-                    .count_activities(bridge.archetype_id(), req)
-                    .await
-                    .map_err(|error| {
-                        EdgeError::visibility_read(
-                            error,
-                            "CountChasmExecutions operation failed. Query failed",
-                        )
-                    })
-            },
+            &namespace,
+            Action::CountActivityExecutions,
+            |ctx| self.count_activity_executions_admitted(ctx, bridge, req),
         )
         .await
+    }
+
+    pub(crate) async fn count_activity_executions_admitted(
+        &self,
+        ctx: EdgeContext,
+        bridge: &ActivityBridge,
+        req: tokeira_proto::workflowservice::CountActivityExecutionsRequest,
+    ) -> EdgeResult<CountActivityExecutionsResponse> {
+        let namespace = ctx.namespace_id()?.0.to_string();
+        bridge.ensure_enabled()?;
+        // Even an invalid GROUP BY must not mask an admission or switch
+        // error (chasm/lib/activity/frontend.go:238-250 @ v1.32.0).
+        let mut req = crate::grpc::translate::count_activity_request_to_edge(req)
+            .map_err(|error| EdgeError::BadRequest(error.to_string()))?;
+        req.namespace = namespace;
+        self.visibility
+            .count_activities(bridge.archetype_id(), req)
+            .await
+            .map_err(|error| {
+                EdgeError::visibility_read(
+                    error,
+                    "CountChasmExecutions operation failed. Query failed",
+                )
+            })
     }
 
     pub async fn get_cluster_info(&self, headers: &HeaderMap) -> EdgeResult<ClusterInfo> {
@@ -7361,11 +7354,6 @@ impl WorkflowService {
         namespace_id: &str,
     ) -> EdgeResult<NamespaceDescription> {
         self.observe_edge_call(headers, "describe_namespace", None, None, async move {
-            // Ordinary identities keep resolve-then-authorize because their
-            // role decision is name-scoped (the namespace-validator ordering
-            // shared with task-token back-fill in v1.31.0). A scoped credential
-            // is denied before the ID is resolved, so its denial never
-            // discloses whether the ID exists.
             let (_ctx, namespace) = self
                 .interceptors
                 .begin_describe_namespace_by_id(headers, namespace_id)
@@ -9515,54 +9503,46 @@ impl WorkflowService {
         headers: &HeaderMap,
         req: RecordActivityTaskHeartbeatByIdRequest,
     ) -> EdgeResult<RecordActivityTaskHeartbeatByIdResponse> {
-        let namespace_label = req.namespace.clone();
-        self.observe_edge_call(
+        let namespace = req.namespace.clone();
+        self.observe_namespace_call(
             headers,
-            "record_activity_task_heartbeat_by_id",
-            Some(namespace_label.as_str()),
-            None,
-            async move {
-                let _ctx = self
-                    .interceptors
-                    .begin(
-                        headers,
-                        Some(&req.namespace),
-                        Action::RecordActivityTaskHeartbeatById,
-                        false,
-                    )
-                    .await?;
-                let run_key = self
-                    .resolve_execution_run_key(
-                        &req.namespace,
-                        &req.workflow_id,
-                        req.run_id.as_deref(),
-                    )
-                    .await?;
-                let outcome = self
-                    .runtime
-                    .record_activity_heartbeat_by_id(
-                        run_key,
-                        &req.activity_id,
-                        req.details,
-                        worker_identity_from_request(req.identity),
-                    )
-                    .await
-                    .map_err(|error| {
-                        self.map_by_id_activity_error(
-                            error,
-                            &req.namespace,
-                            &req.workflow_id,
-                            &req.activity_id,
-                        )
-                    })?;
-                Ok(RecordActivityTaskHeartbeatByIdResponse {
-                    cancel_requested: outcome.cancel_requested,
-                    activity_paused: outcome.activity_paused,
-                    activity_reset: outcome.activity_reset,
-                })
-            },
+            &namespace,
+            Action::RecordActivityTaskHeartbeatById,
+            |ctx| self.record_activity_task_heartbeat_by_id_admitted(ctx, req),
         )
         .await
+    }
+
+    pub(crate) async fn record_activity_task_heartbeat_by_id_admitted(
+        &self,
+        _ctx: EdgeContext,
+        req: RecordActivityTaskHeartbeatByIdRequest,
+    ) -> EdgeResult<RecordActivityTaskHeartbeatByIdResponse> {
+        let run_key = self
+            .resolve_execution_run_key(&req.namespace, &req.workflow_id, req.run_id.as_deref())
+            .await?;
+        let outcome = self
+            .runtime
+            .record_activity_heartbeat_by_id(
+                run_key,
+                &req.activity_id,
+                req.details,
+                worker_identity_from_request(req.identity),
+            )
+            .await
+            .map_err(|error| {
+                self.map_by_id_activity_error(
+                    error,
+                    &req.namespace,
+                    &req.workflow_id,
+                    &req.activity_id,
+                )
+            })?;
+        Ok(RecordActivityTaskHeartbeatByIdResponse {
+            cancel_requested: outcome.cancel_requested,
+            activity_paused: outcome.activity_paused,
+            activity_reset: outcome.activity_reset,
+        })
     }
 
     pub async fn respond_activity_task_completed_by_id(
@@ -9570,55 +9550,46 @@ impl WorkflowService {
         headers: &HeaderMap,
         req: RespondActivityTaskCompletedByIdRequest,
     ) -> EdgeResult<RespondActivityTaskCompletedByIdResponse> {
-        let namespace_label = req.namespace.clone();
-        self.observe_edge_call(
+        let namespace = req.namespace.clone();
+        self.observe_namespace_call(
             headers,
-            "respond_activity_task_completed_by_id",
-            Some(namespace_label.as_str()),
-            None,
-            async move {
-                let ctx = self
-                    .interceptors
-                    .begin(
-                        headers,
-                        Some(&req.namespace),
-                        Action::RespondActivityTaskCompletedById,
-                        false,
-                    )
-                    .await?;
-                let request =
-                    activity_control_request_context(&ctx, &req.identity, ctx.received_at);
-                let run_key = self
-                    .resolve_execution_run_key(
-                        &req.namespace,
-                        &req.workflow_id,
-                        req.run_id.as_deref(),
-                    )
-                    .await?;
-                let outcome = self
-                    .runtime
-                    .complete_activity_task_by_id(
-                        run_key,
-                        &req.activity_id,
-                        req.result,
-                        worker_identity_from_request(req.identity),
-                        request,
-                    )
-                    .await
-                    .map_err(|error| {
-                        self.map_by_id_activity_error(
-                            error,
-                            &req.namespace,
-                            &req.workflow_id,
-                            &req.activity_id,
-                        )
-                    })?;
-                self.notify_history_run_key(run_key, outcome.last_event_id)
-                    .await;
-                Ok(RespondActivityTaskCompletedByIdResponse)
-            },
+            &namespace,
+            Action::RespondActivityTaskCompletedById,
+            |ctx| self.respond_activity_task_completed_by_id_admitted(ctx, req),
         )
         .await
+    }
+
+    pub(crate) async fn respond_activity_task_completed_by_id_admitted(
+        &self,
+        ctx: EdgeContext,
+        req: RespondActivityTaskCompletedByIdRequest,
+    ) -> EdgeResult<RespondActivityTaskCompletedByIdResponse> {
+        let request = activity_control_request_context(&ctx, &req.identity, ctx.received_at);
+        let run_key = self
+            .resolve_execution_run_key(&req.namespace, &req.workflow_id, req.run_id.as_deref())
+            .await?;
+        let outcome = self
+            .runtime
+            .complete_activity_task_by_id(
+                run_key,
+                &req.activity_id,
+                req.result,
+                worker_identity_from_request(req.identity),
+                request,
+            )
+            .await
+            .map_err(|error| {
+                self.map_by_id_activity_error(
+                    error,
+                    &req.namespace,
+                    &req.workflow_id,
+                    &req.activity_id,
+                )
+            })?;
+        self.notify_history_run_key(run_key, outcome.last_event_id)
+            .await;
+        Ok(RespondActivityTaskCompletedByIdResponse)
     }
 
     pub async fn respond_activity_task_failed_by_id(
@@ -9626,59 +9597,50 @@ impl WorkflowService {
         headers: &HeaderMap,
         req: RespondActivityTaskFailedByIdRequest,
     ) -> EdgeResult<RespondActivityTaskFailedByIdResponse> {
-        let namespace_label = req.namespace.clone();
-        self.observe_edge_call(
+        let namespace = req.namespace.clone();
+        self.observe_namespace_call(
             headers,
-            "respond_activity_task_failed_by_id",
-            Some(namespace_label.as_str()),
-            None,
-            async move {
-                let ctx = self
-                    .interceptors
-                    .begin(
-                        headers,
-                        Some(&req.namespace),
-                        Action::RespondActivityTaskFailedById,
-                        false,
-                    )
-                    .await?;
-                let request =
-                    activity_control_request_context(&ctx, &req.identity, ctx.received_at);
-                let run_key = self
-                    .resolve_execution_run_key(
-                        &req.namespace,
-                        &req.workflow_id,
-                        req.run_id.as_deref(),
-                    )
-                    .await?;
-                self.runtime
-                    .fail_activity_task_by_id(
-                        run_key,
-                        &req.activity_id,
-                        req.failure,
-                        req.failure_classification,
-                        req.last_heartbeat_details,
-                        worker_identity_from_request(req.identity),
-                        request,
-                    )
-                    .await
-                    .map_err(|error| {
-                        self.map_by_id_activity_error(
-                            error,
-                            &req.namespace,
-                            &req.workflow_id,
-                            &req.activity_id,
-                        )
-                    })?;
-                self.notify_history_run_key(
-                    run_key,
-                    read_last_event_id(self.repo.as_ref(), run_key).await?,
-                )
-                .await;
-                Ok(RespondActivityTaskFailedByIdResponse)
-            },
+            &namespace,
+            Action::RespondActivityTaskFailedById,
+            |ctx| self.respond_activity_task_failed_by_id_admitted(ctx, req),
         )
         .await
+    }
+
+    pub(crate) async fn respond_activity_task_failed_by_id_admitted(
+        &self,
+        ctx: EdgeContext,
+        req: RespondActivityTaskFailedByIdRequest,
+    ) -> EdgeResult<RespondActivityTaskFailedByIdResponse> {
+        let request = activity_control_request_context(&ctx, &req.identity, ctx.received_at);
+        let run_key = self
+            .resolve_execution_run_key(&req.namespace, &req.workflow_id, req.run_id.as_deref())
+            .await?;
+        self.runtime
+            .fail_activity_task_by_id(
+                run_key,
+                &req.activity_id,
+                req.failure,
+                req.failure_classification,
+                req.last_heartbeat_details,
+                worker_identity_from_request(req.identity),
+                request,
+            )
+            .await
+            .map_err(|error| {
+                self.map_by_id_activity_error(
+                    error,
+                    &req.namespace,
+                    &req.workflow_id,
+                    &req.activity_id,
+                )
+            })?;
+        self.notify_history_run_key(
+            run_key,
+            read_last_event_id(self.repo.as_ref(), run_key).await?,
+        )
+        .await;
+        Ok(RespondActivityTaskFailedByIdResponse)
     }
 
     pub async fn respond_activity_task_canceled_by_id(
@@ -9686,55 +9648,46 @@ impl WorkflowService {
         headers: &HeaderMap,
         req: RespondActivityTaskCanceledByIdRequest,
     ) -> EdgeResult<RespondActivityTaskCanceledByIdResponse> {
-        let namespace_label = req.namespace.clone();
-        self.observe_edge_call(
+        let namespace = req.namespace.clone();
+        self.observe_namespace_call(
             headers,
-            "respond_activity_task_canceled_by_id",
-            Some(namespace_label.as_str()),
-            None,
-            async move {
-                let ctx = self
-                    .interceptors
-                    .begin(
-                        headers,
-                        Some(&req.namespace),
-                        Action::RespondActivityTaskCanceledById,
-                        false,
-                    )
-                    .await?;
-                let request =
-                    activity_control_request_context(&ctx, &req.identity, ctx.received_at);
-                let run_key = self
-                    .resolve_execution_run_key(
-                        &req.namespace,
-                        &req.workflow_id,
-                        req.run_id.as_deref(),
-                    )
-                    .await?;
-                let outcome = self
-                    .runtime
-                    .cancel_activity_task_by_id(
-                        run_key,
-                        &req.activity_id,
-                        req.details,
-                        worker_identity_from_request(req.identity),
-                        request,
-                    )
-                    .await
-                    .map_err(|error| {
-                        self.map_by_id_activity_error(
-                            error,
-                            &req.namespace,
-                            &req.workflow_id,
-                            &req.activity_id,
-                        )
-                    })?;
-                self.notify_history_run_key(run_key, outcome.last_event_id)
-                    .await;
-                Ok(RespondActivityTaskCanceledByIdResponse)
-            },
+            &namespace,
+            Action::RespondActivityTaskCanceledById,
+            |ctx| self.respond_activity_task_canceled_by_id_admitted(ctx, req),
         )
         .await
+    }
+
+    pub(crate) async fn respond_activity_task_canceled_by_id_admitted(
+        &self,
+        ctx: EdgeContext,
+        req: RespondActivityTaskCanceledByIdRequest,
+    ) -> EdgeResult<RespondActivityTaskCanceledByIdResponse> {
+        let request = activity_control_request_context(&ctx, &req.identity, ctx.received_at);
+        let run_key = self
+            .resolve_execution_run_key(&req.namespace, &req.workflow_id, req.run_id.as_deref())
+            .await?;
+        let outcome = self
+            .runtime
+            .cancel_activity_task_by_id(
+                run_key,
+                &req.activity_id,
+                req.details,
+                worker_identity_from_request(req.identity),
+                request,
+            )
+            .await
+            .map_err(|error| {
+                self.map_by_id_activity_error(
+                    error,
+                    &req.namespace,
+                    &req.workflow_id,
+                    &req.activity_id,
+                )
+            })?;
+        self.notify_history_run_key(run_key, outcome.last_event_id)
+            .await;
+        Ok(RespondActivityTaskCanceledByIdResponse)
     }
 
     pub async fn update_activity_options(
@@ -10417,13 +10370,6 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                // The last of the frontend's checks of an update, made before
-                // anything is looked up
-                // (service/frontend/workflow_handler.go:5207, 5277-5279;
-                // errors.go:128 @ v1.31.0).
-                if req.wait_policy == crate::translate::UpdateWaitPolicyDto::Admitted {
-                    return Err(update_admitted_wait_not_supported());
-                }
                 let ctx = self
                     .interceptors
                     .begin(
@@ -10433,6 +10379,13 @@ impl WorkflowService {
                         false,
                     )
                     .await?;
+
+                // The handler checks the wait stage after namespace admission
+                // and before loading a run (service/frontend/fx.go:294-305 and
+                // service/frontend/workflow_handler.go:5469-5471 @ v1.32.0).
+                if req.wait_policy == crate::translate::UpdateWaitPolicyDto::Admitted {
+                    return Err(update_admitted_wait_not_supported());
+                }
 
                 ensure_local(
                     self.router
@@ -10579,54 +10532,61 @@ impl WorkflowService {
         update_id: String,
         wait_policy: UpdateWaitPolicy,
     ) -> EdgeResult<UpdateLifecycleSnapshot> {
-        let namespace_label = namespace.clone();
-        self.observe_edge_call(
+        self.observe_namespace_call(
             headers,
-            "poll_workflow_execution_update",
-            Some(namespace_label.as_str()),
-            None,
-            async move {
-                let ctx = self
-                    .interceptors
-                    .begin(
-                        headers,
-                        Some(&namespace),
-                        Action::PollWorkflowExecutionUpdate,
-                        false,
-                    )
-                    .await?;
-
-                ensure_local(
-                    self.router
-                        .route_workflow(ctx.namespace_id()?, &workflow_id)
-                        .await?,
-                )?;
-
-                let state = self
-                    .read_selected_run(
-                        &namespace,
-                        &workflow_id,
-                        Some(run_id_str.as_str()).filter(|value| !value.is_empty()),
-                    )
-                    .await?;
-                let execution = ExecutionRef {
-                    namespace_id: ctx.namespace_id()?,
-                    workflow_id: tokeira_types::WorkflowId(workflow_id.clone()),
-                    run_id: Some(state.run_id),
-                };
-
-                self.runtime
-                    .poll_workflow_update(
-                        execution,
-                        update_id,
-                        wait_policy,
-                        std::time::Duration::from_secs(60),
-                    )
-                    .await
-                    .map_err(|error| map_update_lifecycle_error(error, &namespace, &workflow_id))
+            &namespace,
+            Action::PollWorkflowExecutionUpdate,
+            |ctx| {
+                self.poll_workflow_execution_update_admitted(
+                    ctx,
+                    &namespace,
+                    workflow_id,
+                    run_id_str,
+                    update_id,
+                    wait_policy,
+                )
             },
         )
         .await
+    }
+
+    pub(crate) async fn poll_workflow_execution_update_admitted(
+        &self,
+        ctx: EdgeContext,
+        namespace: &str,
+        workflow_id: String,
+        run_id_str: String,
+        update_id: String,
+        wait_policy: UpdateWaitPolicy,
+    ) -> EdgeResult<UpdateLifecycleSnapshot> {
+        ensure_local(
+            self.router
+                .route_workflow(ctx.namespace_id()?, &workflow_id)
+                .await?,
+        )?;
+
+        let state = self
+            .read_selected_run(
+                namespace,
+                &workflow_id,
+                Some(run_id_str.as_str()).filter(|value| !value.is_empty()),
+            )
+            .await?;
+        let execution = ExecutionRef {
+            namespace_id: ctx.namespace_id()?,
+            workflow_id: tokeira_types::WorkflowId(workflow_id.clone()),
+            run_id: Some(state.run_id),
+        };
+
+        self.runtime
+            .poll_workflow_update(
+                execution,
+                update_id,
+                wait_policy,
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .map_err(|error| map_update_lifecycle_error(error, namespace, &workflow_id))
     }
 
     // ── History ──
@@ -12388,7 +12348,9 @@ fn wire_command_target(
 }
 
 /// The gRPC status `proto_conversion_status` gives the same error.
-fn proto_conversion_error(error: ProtoConversionError) -> EdgeError {
+/// Preserve the translator's gRPC code when admission and translation
+/// share an edge call and its error counter.
+pub(crate) fn proto_conversion_error(error: ProtoConversionError) -> EdgeError {
     match error {
         ProtoConversionError::Unimplemented(message) => EdgeError::Unimplemented(message),
         ProtoConversionError::Internal(message) => EdgeError::Internal(message),

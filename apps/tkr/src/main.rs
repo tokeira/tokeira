@@ -67,6 +67,12 @@ use deployment_dir::{DeploymentResolver, load_context, load_record_context};
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    // Library-built HTTPS clients (including Dagger downloads)
+    // capture the provider at construction. Without a process default,
+    // reqwest 0.12.28 falls back to ring (src/async_impl/client.rs:755-765).
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("main installs the TLS provider before constructing any clients");
     let cli = Cli::parse();
     let json = cli.json;
     match run(cli).await {

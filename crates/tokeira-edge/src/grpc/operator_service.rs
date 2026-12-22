@@ -16,8 +16,10 @@ use tokeira_proto::{
 use tonic::codec::CompressionEncoding;
 
 use crate::{
+    errors::{EdgeError, EdgeResult},
     grpc::metadata::metadata_to_header_map,
-    operator_service::{DeleteNamespaceRequest, OperatorService, SearchAttributeDefinition},
+    interceptors::Action,
+    operator_service::OperatorService,
 };
 
 #[derive(Clone, Debug)]
@@ -122,21 +124,15 @@ impl OperatorServiceGrpcApi for OperatorServiceGrpc {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
 
-        // Each registration commits independently. Check every name before
-        // the first write so a bad later key cannot leave a partial request.
-        for name in req.search_attributes.keys() {
-            crate::text_admission::check_text("SearchAttributeName", name)
-                .map_err(Status::invalid_argument)?;
-        }
-        for (name, attr_type) in req.search_attributes {
-            let attr = SearchAttributeDefinition {
-                name,
-                attr_type: indexed_value_type_to_edge(attr_type)?,
-            };
-            self.inner
-                .upsert_search_attribute(&headers, &req.namespace, attr)
-                .await?;
-        }
+        // Keep the iterator lazy so even an invalid first name is checked
+        // only after admission (service/frontend/fx.go:297-305 @ v1.32.0).
+        let attributes = req.search_attributes.into_iter().map(|(name, value)| {
+            crate::operator_service::validate_search_attribute_name(&name)?;
+            Ok((name, indexed_value_type_to_edge(value)?))
+        });
+        self.inner
+            .add_search_attributes(&headers, &req.namespace, attributes)
+            .await?;
 
         Ok(Response::new(
             operatorservice::AddSearchAttributesResponse {},
@@ -197,29 +193,29 @@ impl OperatorServiceGrpcApi for OperatorServiceGrpc {
     ) -> Result<Response<operatorservice::DeleteNamespaceResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_delete_delay = req
-            .namespace_delete_delay
-            .map(|duration| {
-                if duration.seconds < 0 || !(0..1_000_000_000).contains(&duration.nanos) {
-                    return Err(Status::invalid_argument(
-                        "namespace_delete_delay must be a non-negative protobuf duration",
-                    ));
-                }
-                Ok(std::time::Duration::new(
-                    duration.seconds as u64,
-                    duration.nanos as u32,
-                ))
-            })
-            .transpose()?;
+        let delay = || {
+            req.namespace_delete_delay
+                .map(|duration| {
+                    if duration.seconds < 0 || !(0..1_000_000_000).contains(&duration.nanos) {
+                        return Err(EdgeError::BadRequest(
+                            "namespace_delete_delay must be a non-negative protobuf duration"
+                                .into(),
+                        ));
+                    }
+                    Ok(std::time::Duration::new(
+                        duration.seconds as u64,
+                        duration.nanos as u32,
+                    ))
+                })
+                .transpose()
+        };
         let response = self
             .inner
-            .delete_namespace(
+            .delete_namespace_with_delay(
                 &headers,
-                DeleteNamespaceRequest {
-                    namespace: (!req.namespace.is_empty()).then_some(req.namespace),
-                    namespace_id: (!req.namespace_id.is_empty()).then_some(req.namespace_id),
-                    namespace_delete_delay,
-                },
+                (!req.namespace.is_empty()).then_some(req.namespace.as_str()),
+                (!req.namespace_id.is_empty()).then_some(req.namespace_id.as_str()),
+                delay,
             )
             .await?;
         Ok(Response::new(operatorservice::DeleteNamespaceResponse {
@@ -229,15 +225,27 @@ impl OperatorServiceGrpcApi for OperatorServiceGrpc {
 
     async fn add_or_update_remote_cluster(
         &self,
-        _request: Request<operatorservice::AddOrUpdateRemoteClusterRequest>,
+        request: Request<operatorservice::AddOrUpdateRemoteClusterRequest>,
     ) -> Result<Response<operatorservice::AddOrUpdateRemoteClusterResponse>, Status> {
+        self.inner
+            .admit_remote_cluster(
+                &metadata_to_header_map(request.metadata()),
+                Action::AddOrUpdateRemoteCluster,
+            )
+            .await?;
         Err(Status::unimplemented("add_or_update_remote_cluster"))
     }
 
     async fn remove_remote_cluster(
         &self,
-        _request: Request<operatorservice::RemoveRemoteClusterRequest>,
+        request: Request<operatorservice::RemoveRemoteClusterRequest>,
     ) -> Result<Response<operatorservice::RemoveRemoteClusterResponse>, Status> {
+        self.inner
+            .admit_remote_cluster(
+                &metadata_to_header_map(request.metadata()),
+                Action::RemoveRemoteCluster,
+            )
+            .await?;
         Err(Status::unimplemented("remove_remote_cluster"))
     }
 
@@ -321,14 +329,14 @@ fn indexed_value_type_from_projection(value: SearchAttrType) -> IndexedValueType
     }
 }
 
-fn indexed_value_type_to_edge(value: i32) -> Result<String, Status> {
+fn indexed_value_type_to_edge(value: i32) -> EdgeResult<Option<String>> {
     let value = IndexedValueType::try_from(value)
-        .map_err(|_| Status::invalid_argument(format!("unknown IndexedValueType: {value}")))?;
+        .map_err(|_| EdgeError::BadRequest(format!("Unknown search attribute type: {value}.")))?;
 
     let name = match value {
-        IndexedValueType::Unspecified => {
-            return Err(Status::invalid_argument("unspecified IndexedValueType"));
-        }
+        // Zero is a known enum. SQL allocation handles it after the namespace
+        // check (service/frontend/operator_handler.go:153-160,261-264,277-305 @ v1.32.0).
+        IndexedValueType::Unspecified => return Ok(None),
         IndexedValueType::Keyword => "keyword",
         IndexedValueType::KeywordList => "keyword_list",
         IndexedValueType::Int => "int",
@@ -338,7 +346,7 @@ fn indexed_value_type_to_edge(value: i32) -> Result<String, Status> {
         IndexedValueType::Text => "text",
     };
 
-    Ok(name.to_string())
+    Ok(Some(name.to_string()))
 }
 
 fn indexed_value_type_from_edge(value: &str) -> Result<IndexedValueType, Status> {

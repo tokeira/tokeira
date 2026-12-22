@@ -60,8 +60,9 @@ both as stored-format changes under the umbrella's shared rule for stored histor
   `The Time-Skipping feature is not enabled for namespace.`
   (`service/frontend/errors.go:118 @ v1.32.0`).
 - **Present_Config**: a `temporal.api.common.v1.TimeSkippingConfig` field that is set
-  on the wire, including an empty message. `1.32.0` tests only for a non-nil message
-  (`workflow_handler.go:709-715 @ v1.32.0`).
+  on the wire, even when it is empty or every field inside it is skipped.
+  Temporal checks only for a non-nil message
+  (`service/frontend/workflow_handler.go:709-715 @ v1.32.0`).
 - **Pagination_Gate**: `history.enableWorkflowTaskCompletionPagination`, default
   `false` (`constants.go:1808-1813 @ v1.32.0`).
 - **Paginated_Completion**: a `RespondWorkflowTaskCompletedRequest` with
@@ -112,7 +113,8 @@ its default dynamic configuration:
 
 ## Evidence From Current Code
 
-- **Time-skipping configs.** `refuse_time_skipping` in
+- **Time-skipping configs.** `crates/tokeira-proto/src/time_skipping.rs` preserves
+  presence across client versions. `refuse_time_skipping` in
   `crates/tokeira-edge/src/grpc/translate.rs` rejects any present config, even
   `{}`. The batch translator in `crates/tokeira-edge/src/translate/batch.rs`
   applies this check after batch validation and before per-target checks.
@@ -249,6 +251,24 @@ Tokeira and on Temporal.
    normal checks without a time-skipping refusal.
 5. THE edge SHALL NOT return `INVALID_ARGUMENT` with `missing required field:
    <Message>.time_skipping_config` on any path.
+6. WHEN a well-formed field has a different wire type inside
+   `TimeSkippingConfig` or its `FastForwardConfig`, THE decoder SHALL skip
+   that field and preserve the enclosing messages and other fields.
+   For example, a valid start with `12 02 08 01` receives
+   Time_Skipping_Refusal. API v1.63.0–v1.63.4 encodes a one-second
+   `fast_forward` duration this way. In the v1.63.5–v1.64.6 layout the
+   seconds varint is skipped and the fast-forward message is present.
+   API v1.62.8–v1.62.11 can send a bool at tag 2 and both that layout
+   and v1.62.12–v1.62.14 can send a duration at tag 4. Both fields are
+   skipped at the outer level (`workflow/v1/message.pb.go:2208,2316` in
+   API v1.62.8 and `:2307` in v1.62.12,
+   `proto/upstream/temporal/api/common/v1/message.proto:421-464`,
+   protobuf-go v1.36.11 `internal/impl/decode.go:176-230` and
+   `service/frontend/workflow_handler.go:699-715 @ v1.32.0`).
+7. WHEN the wire types match, THE decoder SHALL keep the last scalar value
+   and merge repeated fast-forward messages. THE encoder SHALL produce the
+   same bytes and length as the generated bindings. IF a field is truncated,
+   THEN THE decoder SHALL reject it even when skipping it.
 
 ### Requirement 2: `PollWorkflowExecutionTimeSkipping`
 
@@ -266,8 +286,9 @@ namespace state.
    WHEN allowed, THE edge SHALL resolve the namespace and check its state before
    checking the execution. For example, a poll without an execution in `missing`
    yields `NOT_FOUND` with `Namespace missing is not found.` An empty namespace
-   yields `INVALID_ARGUMENT` with `Namespace not set on request.`
-   (`common/rpc/interceptor/namespace_validator.go:35,202-217,315-320 @ v1.32.0`).
+   yields `INVALID_ARGUMENT` with `Namespace is empty.`
+   (`common/rpc/interceptor/redirection.go:259-275`, `common/rpc/interceptor/namespace.go:44-50`
+   and `common/namespace/nsregistry/registry.go:327-330 @ v1.32.0`).
 2. WHEN the namespace passes admission, THE edge SHALL check the execution.
    A missing execution yields `INVALID_ARGUMENT` with `Execution is not set on request.`
    An empty workflow ID yields `WorkflowId is not set on request.` A nonempty run
@@ -315,6 +336,12 @@ refused the same way, so that no path accepts a config the stock server refuses.
    `.kiro/specs/v132-batch-operations-and-workers/requirements.md`.
 4. WHEN none of these carries a Present_Config, THE edge SHALL apply the call's
    normal checks without a time-skipping refusal.
+5. WHEN an options update, post-reset operation or batch carries a config
+   whose fields are all skipped, THE edge SHALL apply the same checks in
+   the same order as for an empty config. For example, an options update
+   with only a duration at tag 4 receives Time_Skipping_Refusal if its mask
+   is valid and `INVALID_ARGUMENT` if its mask is missing
+   (`service/frontend/workflow_handler.go:705-715,2414-2423,5828-5849,7082-7098 @ v1.32.0`).
 
 ### Requirement 4: Options mask paths under `time_skipping_config`
 
@@ -445,10 +472,11 @@ advertises, so that I size and page completions the same way.
    refusing the disabled command on gRPC and both HTTP bindings. For example,
    an update in the unknown namespace `missing` returns `NOT_FOUND` with
    `Namespace missing is not found.` An empty name returns `INVALID_ARGUMENT`
-   with `Namespace not set on request.`
+   with `Namespace is empty.`
    (`service/frontend/fx.go:294-305,1064-1071`,
    `service/frontend/http_api_server.go:397-399,440-447`,
-   `common/rpc/interceptor/namespace_validator.go:35,202-217,315-320 @ v1.32.0`).
+   `common/rpc/interceptor/redirection.go:259-275`, `common/rpc/interceptor/namespace.go:44-50`
+   and `common/namespace/nsregistry/registry.go:327-330 @ v1.32.0`).
 
 ### Requirement 9: Event-group markers stored and served
 

@@ -15,7 +15,10 @@
 
 mod failure;
 mod media_type;
+mod payload;
 mod post_url;
+mod status;
+mod tls;
 pub use failure::{
     InvalidNexusCompletion, NexusWorkerFailureError, admit_nexus_completion_failure,
     nexus_completion_cause,
@@ -31,6 +34,7 @@ use post_url::SEGMENT;
 use prost::Message as _;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
+use status::ResponseStatus;
 use std::collections::BTreeMap;
 #[cfg(feature = "test-support")]
 use std::sync::{
@@ -40,6 +44,7 @@ use std::sync::{
 use time::Duration;
 use tokeira_kernel::{Link, LinkWorkflowEventReference};
 use tokeira_types::{Payload, Payloads};
+use tonic::codegen::http;
 use url::Url;
 
 use crate::{
@@ -271,7 +276,7 @@ fn manual_http() -> reqwest::Client {
         .get_or_init(|| {
             // Native roots can require a keychain read. Reuse that setup, but never
             // retain idle connections whose driver belongs to a previous runtime.
-            let http = reqwest::Client::builder()
+            let http = tls::builder()
                 .pool_max_idle_per_host(0)
                 .build()
                 .expect("manual Nexus HTTP client construction");
@@ -295,6 +300,7 @@ pub fn manual_http_client_build_count() -> usize {
 #[derive(Debug)]
 pub struct HttpNexusClient {
     http: reqwest::Client,
+    reason_phrase: fn(&http::Extensions) -> Option<&[u8]>,
 }
 
 impl Default for HttpNexusClient {
@@ -309,18 +315,36 @@ impl HttpNexusClient {
     pub fn for_manual_stack() -> Self {
         Self {
             http: manual_http(),
+            reason_phrase: |_| None,
         }
     }
 
+    /// Use a pooled client. The engine supplies the HTTP/1 extension
+    /// reader through [`Self::with_reason_phrase`].
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: tls::builder()
+                .build()
+                .expect("Nexus HTTP client construction"),
+            reason_phrase: |_| None,
         }
+    }
+
+    /// Preserve the HTTP/1 reason available to the transport on start and
+    /// cancellation errors. The parser supplies an empty reason for bytes
+    /// above 0x7F (httparse 1.10.1 src/lib.rs:839-883), so only the code
+    /// survives. An absent extension leaves the canonical reason.
+    pub fn with_reason_phrase(mut self, read: fn(&http::Extensions) -> Option<&[u8]>) -> Self {
+        self.reason_phrase = read;
+        self
     }
 
     #[cfg(test)]
     pub fn with_client(http: reqwest::Client) -> Self {
-        Self { http }
+        Self {
+            http,
+            reason_phrase: |_| None,
+        }
     }
 }
 
@@ -388,11 +412,19 @@ impl HttpNexusClient {
             .await
             .map_err(|e| failed(transport_error(&url, e)))?;
 
-        let status = response.status();
-        let headers = response.headers().clone();
-        let bytes = read_response_body_limited(response, &url).await?;
-        start_response(status, &headers, &bytes)
+        read_start_response(response, &url, self.reason_phrase).await
     }
+}
+
+async fn read_start_response(
+    mut response: reqwest::Response,
+    url: &Url,
+    reason_phrase: fn(&http::Extensions) -> Option<&[u8]>,
+) -> Result<NexusStartResult> {
+    let status = ResponseStatus::read(&response, reason_phrase);
+    let headers = std::mem::take(response.headers_mut());
+    let bytes = read_response_body_limited(response, url).await?;
+    start_response(status, &headers, &bytes)
 }
 
 fn decode_percent_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -431,10 +463,11 @@ fn unexpected(message: String, headers: &HeaderMap, body: &[u8]) -> String {
 // (common/nexus/nexusrpc/client.go:89-134,425-462 and
 // common/nexus/nexusrpc/failure_converter.go:27-40,133-156 @ v1.32.0).
 pub(crate) fn handler_response(
-    status: reqwest::StatusCode,
+    status: impl Into<ResponseStatus>,
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<(String, Option<NexusHttpFailureBody>, bool)> {
+    let status = status.into();
     let failure = response_json(headers)
         .then(|| NexusHttpFailureBody::from_http(body).ok())
         .flatten();
@@ -463,17 +496,17 @@ pub(crate) fn handler_response(
             return Ok((kind, failure, retryable));
         }
     }
-    let Some(default) = mapped_handler_error_retryable(status.as_u16()) else {
+    let Some(default) = mapped_handler_error_retryable(status.code.as_u16()) else {
         bail!(
             "{}",
             unexpected(
-                format!("unexpected response status: \"{status}\""),
+                format!("unexpected response status: {}", status.quoted()),
                 headers,
                 body
             )
         );
     };
-    let kind = handler_error_type_for_status(status.as_u16());
+    let kind = handler_error_type_for_status(status.code.as_u16());
     let retry_override = headers
         .get(HEADER_RETRYABLE)
         .and_then(|value| value.to_str().ok())
@@ -496,10 +529,11 @@ pub(crate) fn handler_response(
 }
 
 pub(crate) fn start_response(
-    status: reqwest::StatusCode,
+    status: impl Into<ResponseStatus>,
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<NexusStartResult> {
+    let status = status.into();
     // Link parsing precedes status classification, so even a 400 with
     // malformed links is an unexpected response
     // (common/nexus/nexusrpc/client.go:291-306,330-376,414-423 @ v1.32.0).
@@ -515,7 +549,7 @@ pub(crate) fn start_response(
             unexpected(format!("invalid links header: [{values}]"), headers, body)
         )
     })?;
-    match status.as_u16() {
+    match status.code.as_u16() {
         200 => {
             let result = body_to_payloads(body, &nexus_content_headers(headers))?;
             ensure_successful_payload_size(&result)?;
@@ -698,25 +732,33 @@ impl NexusHttpClient for HttpNexusClient {
             .await
             .map_err(|e| failed(transport_error(&url, e)))?;
 
-        let status = response.status();
-        let headers = response.headers().clone();
-        // Even a 202 is acknowledged only after the body has been read
-        // (common/nexus/nexusrpc/handle.go:39-48 @ v1.32.0).
-        let body = read_response_body_limited(response, &url).await?;
-        if status.as_u16() == 202 {
-            return Ok(NexusCancelResult::Succeeded);
-        }
-        Ok(match handler_response(status, &headers, &body) {
-            Ok((error_type, failure, retryable)) => NexusCancelResult::HandlerError {
-                error_type,
-                failure,
-                retryable,
-            },
-            Err(error) => NexusCancelResult::UnexpectedResponse {
-                message: error.to_string(),
-            },
-        })
+        read_cancel_response(response, &url, self.reason_phrase).await
     }
+}
+
+async fn read_cancel_response(
+    mut response: reqwest::Response,
+    url: &Url,
+    reason_phrase: fn(&http::Extensions) -> Option<&[u8]>,
+) -> Result<NexusCancelResult> {
+    let status = ResponseStatus::read(&response, reason_phrase);
+    let headers = std::mem::take(response.headers_mut());
+    // Even a 202 is acknowledged only after the body has been read
+    // (common/nexus/nexusrpc/handle.go:39-48 @ v1.32.0).
+    let body = read_response_body_limited(response, url).await?;
+    if status.code.as_u16() == 202 {
+        return Ok(NexusCancelResult::Succeeded);
+    }
+    Ok(match handler_response(status, &headers, &body) {
+        Ok((error_type, failure, retryable)) => NexusCancelResult::HandlerError {
+            error_type,
+            failure,
+            retryable,
+        },
+        Err(error) => NexusCancelResult::UnexpectedResponse {
+            message: error.to_string(),
+        },
+    })
 }
 
 /// reqwest-backed [`NexusCompletionClient`]. Like [`HttpNexusClient`] the inner
@@ -725,6 +767,7 @@ impl NexusHttpClient for HttpNexusClient {
 #[derive(Debug)]
 pub struct HttpNexusCompletionClient {
     http: reqwest::Client,
+    reason_phrase: fn(&http::Extensions) -> Option<&[u8]>,
 }
 
 impl Default for HttpNexusCompletionClient {
@@ -739,18 +782,35 @@ impl HttpNexusCompletionClient {
     pub fn for_manual_stack() -> Self {
         Self {
             http: manual_http(),
+            reason_phrase: |_| None,
         }
     }
 
+    /// Use a pooled client. The engine supplies the HTTP/1 extension
+    /// reader through [`Self::with_reason_phrase`].
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: tls::builder()
+                .build()
+                .expect("Nexus HTTP client construction"),
+            reason_phrase: |_| None,
         }
+    }
+
+    /// Read a noncanonical HTTP/1 reason from the transport's response
+    /// extensions. An empty phrase is distinct from an absent extension,
+    /// which leaves the standard phrase in effect.
+    pub fn with_reason_phrase(mut self, read: fn(&http::Extensions) -> Option<&[u8]>) -> Self {
+        self.reason_phrase = read;
+        self
     }
 
     #[cfg(test)]
     pub fn with_client(http: reqwest::Client) -> Self {
-        Self { http }
+        Self {
+            http,
+            reason_phrase: |_| None,
+        }
     }
 }
 
@@ -860,16 +920,20 @@ impl NexusCompletionClient for HttpNexusCompletionClient {
             }
         };
 
-        Ok(completion_response(response).await)
+        Ok(completion_response(response, self.reason_phrase).await)
     }
 }
 
-async fn completion_response(mut response: reqwest::Response) -> CompletionDeliveryOutcome {
-    let status = response.status();
-    if status.is_success() {
+async fn completion_response(
+    mut response: reqwest::Response,
+    reason_phrase: fn(&http::Extensions) -> Option<&[u8]>,
+) -> CompletionDeliveryOutcome {
+    if response.status().is_success() {
         return CompletionDeliveryOutcome::Delivered;
     }
 
+    // The bounded reader consumes the response, including its extensions.
+    let status = ResponseStatus::read(&response, reason_phrase);
     let headers = std::mem::take(response.headers_mut());
     let target = response.url().clone();
     let body = match read_response_body_limited(response, &target).await {
@@ -1163,10 +1227,10 @@ async fn read_response_body_limited(mut response: reqwest::Response, url: &Url) 
     Ok(body)
 }
 
-/// Enforce the per-event blob limit on the client-visible protobuf payload rather
-/// than its raw HTTP bytes. Content-type metadata contributes to protobuf size, which
-/// is why a response just below the raw 2 MiB cap can still fail in v1.31.0
-/// (`components/nexusoperations/executors.go:313-316 @ v1.31.0`).
+// The raw limit already includes any unknown fields on a protobuf body.
+// Other media types can gain metadata in conversion, so the resulting
+// event must also fit (components/nexusoperations/response_size_limiter.go:49-52
+// and components/nexusoperations/executors.go:308-315 @ v1.32.0).
 fn ensure_successful_payload_size(result: &Payloads) -> Result<()> {
     if result.0.iter().any(|payload| {
         tokeira_proto::conversions::common::payload_from_domain(payload).encoded_len()
@@ -1202,8 +1266,9 @@ pub fn body_to_payloads(body: &[u8], content: &NexusContentHeaders) -> Result<Pa
     ]))
 }
 
-/// Decode one bounded Nexus body. The edge needs the wire message to
-/// check its encoded size before dispatch, including metadata and references
+/// Decode a Nexus body, checking the raw protobuf size before discarding
+/// unknown fields. The edge also checks the converted size including
+/// metadata and references before dispatch
 /// (service/frontend/nexus_handler.go:438-445 @ v1.32.0).
 pub fn nexus_body_to_payload(
     body: &[u8],
@@ -1233,22 +1298,16 @@ pub fn nexus_body_to_payload(
             None => unknown(headers),
             Some((media_type, params)) => match media_type.as_str() {
                 "application/x-temporal-payload" => {
-                    // Keep this outside NexusResponseError: only size and token
-                    // limits are terminal. Go distinguishes invalid string keys
-                    // from broken wire data (common/persistence/serialization/serializer.go:362-364
-                    // @ v1.32.0, protobuf-go v1.36.11 internal/impl/codec_field.go:19,
-                    // decode.go:19 and internal/errors/errors.go:26-38).
-                    return tokeira_proto::common::Payload::decode(body).map_err(|error| {
-                        // prost 0.14.3 keeps DecodeErrorKind private (src/error.rs:106,157-159).
-                        let reason = if error
-                            .to_string()
-                            .ends_with("invalid string value: data is not UTF-8 encoded")
-                        {
-                            "string field contains invalid UTF-8"
-                        } else {
-                            "proto: cannot parse invalid wire-format data"
-                        };
-                        anyhow!("error deserializing using Proto3 encoding: {reason}")
+                    // The wire body includes unknown fields which the domain
+                    // payload cannot retain. Apply the existing transport bound
+                    // before skipping them, including on embedded deliveries
+                    // (common/nexus/payload_serializer.go:58-63 @ v1.32.0 and
+                    // protobuf-go v1.36.11 internal/impl/decode.go:216-229).
+                    if body.len() > NEXUS_PAYLOAD_SIZE_LIMIT {
+                        return Err(NexusResponseError::TooLarge.into());
+                    }
+                    return payload::decode(body).map_err(|error| {
+                        anyhow!("error deserializing using Proto3 encoding: {error}")
                     });
                 }
                 "application/json" if params.is_empty() => with_encoding("json/plain"),
@@ -1591,7 +1650,6 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
-    use tonic::codegen::http;
 
     // The exact `Nexus-Link` header value Temporal's
     // `ConvertLinkWorkflowEventToNexusLink` produces for the SyncCompletion test's
@@ -1912,6 +1970,139 @@ mod tests {
         let mut map = reqwest::header::HeaderMap::new();
         map.append(HEADER_LINK, header.parse().unwrap());
         assert!(parse_response_links(&map).unwrap().is_empty());
+    }
+
+    #[test]
+    fn temporal_body_skips_mismatched_data() {
+        assert_eq!(temporal_body(&[0x10, 1]).unwrap(), Default::default());
+    }
+
+    #[test]
+    fn temporal_body_skips_mismatched_metadata() {
+        assert_eq!(temporal_body(&[0x08, 1]).unwrap(), Default::default());
+    }
+
+    fn temporal_body(bytes: &[u8]) -> Result<tokeira_proto::common::Payload> {
+        nexus_body_to_payload(
+            bytes,
+            &nexus_content_type_header(Some("application/x-temporal-payload")),
+        )
+    }
+
+    #[test]
+    fn temporal_body_keeps_known_fields_around_unknown_fields() {
+        let bytes = [
+            0x20, 0xff, 1, 0x12, 1, b'x', 0x21, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 6, 0x0a, 1, b'k',
+            0x12, 1, 1, 0x22, 1, 0xff, 0x0a, 10, 8, 0, 10, 1, b'k', 16, 1, 18, 1, 0xff, 0x25, 0, 0,
+            0, 0, 0x12, 2, b'o', b'k', 0x18, 1, 0x1a, 6, 8, 2, 10, 0, 8, 3, 0x23, 0x12, 1, 0, 0x24,
+            0x1a, 2, 8, 4,
+        ];
+        let payload = temporal_body(&bytes).unwrap();
+        assert_eq!(payload.metadata, BTreeMap::from([("k".into(), vec![0xff])]));
+        assert_eq!(payload.data, b"ok");
+        assert_eq!(
+            payload
+                .external_payloads
+                .iter()
+                .map(|p| p.size_bytes)
+                .collect::<Vec<_>>(),
+            [3, 4]
+        );
+    }
+
+    #[test]
+    fn temporal_body_limits_field_numbers_except_in_skipped_groups() {
+        // 2^29 with wire type 0 fits ConsumeTag inside a skipped group.
+        // Message and map decoders additionally enforce MaxValidNumber
+        // (protobuf-go v1.36.11 internal/impl/decode.go:153-159,
+        // internal/impl/codec_map.go:130-137, encoding/protowire/wire.go:130-149,525-531).
+        let field = [0x80, 0x80, 0x80, 0x80, 0x10, 1];
+        assert!(temporal_body(&field).is_err());
+        let mut entry = vec![0x0a, 6];
+        entry.extend(field);
+        assert!(temporal_body(&entry).is_err());
+        let mut skipped = vec![0x23];
+        skipped.extend(field);
+        skipped.extend([0x24, 0x12, 1, b'x']);
+        assert_eq!(temporal_body(&skipped).unwrap().data, b"x");
+    }
+
+    #[test]
+    fn temporal_body_bounds_unknown_group_nesting() {
+        let groups = |nested: usize| {
+            let mut bytes = vec![0x23; nested + 1];
+            bytes.extend(std::iter::repeat_n(0x24, nested + 1));
+            bytes.extend([0x12, 1, 7]);
+            bytes
+        };
+        assert!(temporal_body(&groups(10_001)).is_err());
+        assert_eq!(temporal_body(&groups(10_000)).unwrap().data, [7]);
+    }
+
+    #[test]
+    fn temporal_body_rejects_damaged_wire_and_invalid_map_keys() {
+        for bytes in [
+            &[0][..],
+            &[0x80],
+            &[0x80, 0x80, 0x80, 0x80, 0x10, 0],
+            &[0xff; 10],
+            &[0x26],
+            &[0x27],
+            &[0x20, 0x80],
+            &[0x21, 0],
+            &[0x25, 0],
+            &[0x12, 2, 1],
+            &[0x0a, 1, 0x12],
+            &[0x1a, 1, 8],
+            &[0x23],
+            &[0x24],
+            &[0x23, 0x2c],
+            &[0x23, 0x2b, 0x24, 0x2c],
+            &[0x23, 0, 0x24],
+            &[0x10],
+        ] {
+            assert_eq!(
+                temporal_body(bytes).unwrap_err().to_string(),
+                "error deserializing using Proto3 encoding: proto: cannot parse invalid wire-format data",
+                "{bytes:?}"
+            );
+        }
+        assert_eq!(
+            temporal_body(&[8, 1, 10, 3, 10, 1, 0xff])
+                .unwrap_err()
+                .to_string(),
+            "error deserializing using Proto3 encoding: string field contains invalid UTF-8"
+        );
+        assert!(
+            temporal_body(&[8, 1, 10, 3, 10, 1, b'k'])
+                .unwrap()
+                .metadata
+                .contains_key("k")
+        );
+    }
+
+    #[test]
+    fn temporal_body_counts_skipped_bytes_against_limit() {
+        let mut bytes = vec![0x22, 0xfc, 0xff, 0x7f];
+        bytes.resize(NEXUS_PAYLOAD_SIZE_LIMIT, 0);
+        assert_eq!(temporal_body(&bytes).unwrap(), Default::default());
+        bytes.extend([0x20, 1]);
+        assert!(temporal_body(&bytes).is_err());
+    }
+
+    #[test]
+    fn sync_result_with_mismatched_wire_type_completes() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            "application/x-temporal-payload".parse().unwrap(),
+        );
+        let NexusStartResult::SyncCompleted { result, .. } =
+            start_response(reqwest::StatusCode::OK, &headers, &[8, 1, 0x12, 1, b'x']).unwrap()
+        else {
+            panic!("expected a completed result")
+        };
+        assert_eq!(result.0[0].data, b"x");
     }
 
     #[test]
@@ -2814,6 +3005,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn callback_errors_quote_http2_status() {
+        let mut errors = Vec::new();
+        for code in [599, 413, 414, 416] {
+            let response = http::Response::builder()
+                .status(code)
+                .version(http::Version::HTTP_2)
+                .body(Vec::<u8>::new())
+                .unwrap();
+            let CompletionDeliveryOutcome::RetryableError { detail } =
+                completion_response(response.into(), |_| None).await
+            else {
+                panic!("expected a retryable error")
+            };
+            errors.push(detail);
+        }
+        assert_eq!(
+            errors,
+            [
+                r#"unexpected response status: "599 ""#,
+                r#"unexpected response status: "413 Request Entity Too Large""#,
+                r#"unexpected response status: "414 Request URI Too Long""#,
+                r#"unexpected response status: "416 Requested Range Not Satisfiable""#,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn operation_errors_quote_http1_and_http2_status() {
+        fn read(ext: &http::Extensions) -> Option<&[u8]> {
+            ext.get::<&[u8]>().copied()
+        }
+
+        let url = Url::parse("https://example.test/").unwrap();
+        let mut errors = Vec::new();
+        for (version, code) in [
+            (http::Version::HTTP_11, 502),
+            (http::Version::HTTP_2, 413),
+            (http::Version::HTTP_2, 599),
+        ] {
+            let response = || {
+                http::Response::builder()
+                    .status(code)
+                    .version(version)
+                    .extension(&b"Upstream Broke"[..])
+                    .body(Vec::<u8>::new())
+                    .unwrap()
+                    .into()
+            };
+            let start = read_start_response(response(), &url, read)
+                .await
+                .unwrap_err();
+            let NexusCancelResult::UnexpectedResponse { message } =
+                read_cancel_response(response(), &url, read).await.unwrap()
+            else {
+                panic!("expected an unexpected response")
+            };
+            errors.push(start.to_string());
+            errors.push(message);
+        }
+        assert_eq!(
+            errors,
+            [
+                r#"unexpected response status: "502 Upstream Broke""#,
+                r#"unexpected response status: "502 Upstream Broke""#,
+                r#"unexpected response status: "413 Request Entity Too Large""#,
+                r#"unexpected response status: "413 Request Entity Too Large""#,
+                r#"unexpected response status: "599 ""#,
+                r#"unexpected response status: "599 ""#,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_errors_quote_the_received_status() {
+        for (code, phrase, expected) in [
+            (
+                502,
+                "Upstream Broke",
+                r#"unexpected response status: "502 Upstream Broke""#,
+            ),
+            (599, "", r#"unexpected response status: "599""#),
+            (
+                502,
+                r#"bad "reply""#,
+                r#"unexpected response status: "502 bad \"reply\"""#,
+            ),
+        ] {
+            let response = http::Response::builder()
+                .status(code)
+                .extension(phrase.as_bytes())
+                .body(Vec::<u8>::new())
+                .unwrap();
+            assert_eq!(
+                completion_response(response.into(), |ext| ext.get::<&[u8]>().copied()).await,
+                CompletionDeliveryOutcome::RetryableError {
+                    detail: expected.into()
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn oversized_callback_errors_use_status_and_retry_header() {
         for (code, header, retryable, expected) in [
             (400, None, false, "handler error (BAD_REQUEST)"),
@@ -2838,7 +3131,7 @@ mod tests {
             let response = response.body(body).unwrap();
             let detail = expected.to_owned();
             assert_eq!(
-                completion_response(response.into()).await,
+                completion_response(response.into(), |_| None).await,
                 if retryable {
                     CompletionDeliveryOutcome::RetryableError { detail }
                 } else {
@@ -2859,7 +3152,7 @@ mod tests {
             .body(body)
             .unwrap();
         assert_eq!(
-            completion_response(response.into()).await,
+            completion_response(response.into(), |_| None).await,
             CompletionDeliveryOutcome::RetryableError {
                 detail: "handler error (INTERNAL): try later".into(),
             }

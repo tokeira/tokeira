@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeNamespace by ID requires cluster read access. Readers limited to one namespace must use its name instead.
+time: 2026-12-22T00:09:10+00:00
+custom:
+    Slice: 52ac1b87-6994-435e-b301-f65549435355

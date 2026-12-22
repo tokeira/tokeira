@@ -1,5 +1,5 @@
 kind: fixed
-body: Nexus POST errors preserve host spelling, explicit ports and empty paths, mask passwords and name the local frontend for embedded callbacks.
+body: Nexus callback transport errors begin with Post "<url>" instead of nexus completion request failed and name the local frontend for embedded callbacks.
 time: 2026-12-16T11:47:54+00:00
 custom:
     Slice: afd67f5f-943f-45cd-89bc-d3fb0aab8a56

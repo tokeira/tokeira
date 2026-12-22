@@ -351,11 +351,21 @@ client error handling and retry classification behave identically.
 
 #### Acceptance Criteria
 
-1. THE `begin` pipeline SHALL authorize against the **namespace name** before resolving namespace
-   existence, so an unauthorized caller cannot distinguish existing from non-existing namespaces
-   (upstream chain: authorization at position 8, namespace state validation at 13 —
-   `service/frontend/fx.go:256-290 @ v1.31.0`; today's `begin` resolves first,
-   `crates/tokeira-edge/src/interceptors.rs:260-296`).
+1. THE edge SHALL check namespace length, authenticate, authorize the full method
+   against the request's namespace name, resolve the name where required, check
+   the task token and namespace state, then apply handler checks, in that order.
+   A reply without a namespace first takes its name from the token (Requirement 6).
+   For example, a denied start for an unknown namespace returns `PERMISSION_DENIED`
+   even if the workflow ID is empty
+   (`service/frontend/fx.go:285-305`, `common/authorization/interceptor.go:160-184`,
+   `common/rpc/interceptor/redirection.go:259-275` and
+   `common/rpc/interceptor/namespace_validator.go:111-155,202-217,233-257 @ v1.32.0`).
+   WHEN `DescribeNamespace` supplies only an ID, THE edge SHALL authorize the empty
+   name before loading the record. A reader for `payments` can describe it by name.
+   By ID the same reader gets `PERMISSION_DENIED` for both known and unknown IDs.
+   A cluster reader can use either selector
+   (`common/authorization/default_authorizer.go:45-64` and
+   `common/rpc/interceptor/namespace_validator.go:267-273 @ v1.32.0`).
 2. EVERY authn/authz failure SHALL map to gRPC `PERMISSION_DENIED` with message
    `Request unauthorized.` and a `temporal.api.errordetails.v1.PermissionDeniedFailure` detail —
    never `UNAUTHENTICATED` (upstream `errUnauthorized`, `interceptor.go:43-51 @ v1.31.0`;
@@ -369,43 +379,36 @@ client error handling and retry classification behave identically.
    - for an **authorizer** error: the authorizer's error verbatim iff
      `expose_authorizer_errors` is true, else the generic deny
      (`interceptor.go:250-257 @ v1.31.0`).
-4. THE begin chokepoint SHALL cover the currently-bypassing public surfaces:
-   - the six standalone-activity CHASM handlers that go bridge-direct — `start`/`describe`/
-     `poll`/`request_cancel`/`terminate`/`delete_activity_execution`
-     (`crates/tokeira-edge/src/grpc/workflow_service.rs:2827-3181`; `list`/`count` already
-     delegate to the begin-guarded domain layer) — calling `begin` with their per-RPC actions
-     (classification per `metadata.go:91-98 @ v1.31.0`);
-   - AdminService `DescribeMutableState` (`crates/tokeira-edge/src/grpc/admin_service.rs:39-77`)
-     calling `begin` under the cluster/Admin blanket;
-   - the twenty-two WorkflowService calls that act on a namespace's schedules, Worker
-     Deployments or task-queue configuration straight from the gRPC adapter
-     (`crates/tokeira-edge/src/grpc/workflow_service.rs`), reached over both gRPC and the HTTP
-     API: the eight Schedule calls (`CreateSchedule`, `DescribeSchedule`, `UpdateSchedule`,
-     `PatchSchedule`, `ListScheduleMatchingTimes`, `DeleteSchedule`, `ListSchedules`,
-     `CountSchedules`), the thirteen Worker Deployment calls (`CreateWorkerDeployment`,
-     `DescribeWorkerDeployment`, `ListWorkerDeployments`, `DeleteWorkerDeployment`,
-     `SetWorkerDeploymentCurrentVersion`, `SetWorkerDeploymentRampingVersion`,
-     `SetWorkerDeploymentManager`, `CreateWorkerDeploymentVersion`,
-     `DescribeWorkerDeploymentVersion`, `DeleteWorkerDeploymentVersion`,
-     `UpdateWorkerDeploymentVersionMetadata`, `UpdateWorkerDeploymentVersionComputeConfig`,
-     `ValidateWorkerDeploymentVersionComputeConfig`) and `UpdateTaskQueueConfig`. Each SHALL call
-     `begin` with its own per-RPC action, so the authorizer sees the call's own API name, before
-     the call validates its request or reads or writes anything (classification per
-     `metadata.go:125-175 @ v1.31.0`). An empty namespace on these calls is refused only after
-     authorization, with `INVALID_ARGUMENT` `Namespace not set on request.`
-     (`common/rpc/interceptor/namespace_validator.go:306-311 @ v1.31.0`).
-   The Nexus completion callback listener keeps its token-based auth (out of scope here; owned
-   by the Nexus specs).
+4. THE edge SHALL admit every public WorkflowService and OperatorService call
+   under its own full method name before returning a request error or a fixed
+   refusal, including calls from the HTTP API. For example, a denied
+   `GetWorkerVersioningRules` returns `Request unauthorized.` even when the
+   feature is disabled. AdminService `DescribeMutableState` requires cluster
+   administration. The Nexus completion callback uses its own token
+   (`common/api/metadata.go:92-206`, `common/authorization/interceptor.go:44-51,160-184,322-329`
+   and `service/frontend/workflow_handler.go:5637-5646 @ v1.32.0`).
+   WHEN admission requires a name, THE edge SHALL reject an empty name after
+   authorization with `INVALID_ARGUMENT` and `Namespace is empty.` For namespace
+   registration, update, deprecation, description or deletion with no selector,
+   the message is `Namespace not set on request.` The three operator search
+   attribute calls accept an omitted name at admission
+   (`common/rpc/interceptor/redirection.go:34-46,259-275`,
+   `common/rpc/interceptor/namespace.go:44-50`,
+   `common/namespace/nsregistry/registry.go:327-330` and
+   `common/rpc/interceptor/namespace_validator.go:35,266-320 @ v1.32.0`).
 5. THE authorization metrics SHALL be emitted: an authorization latency timer on every call, a
    counter for authorizer errors, a counter for denials
    (`service_authorization_latency`, `service_errors_authorize_failed`,
    `service_errors_unauthorized` — `interceptor.go:247-259`,
    `common/metrics/metric_defs.go:666-672 @ v1.31.0`), following tokeira's edge metrics
    conventions.
-6. AUTHENTICATION and authorization SHALL be evaluated once at request admission; token
-   time-based claims are not re-checked while a long poll is parked (upstream runs the
-   interceptor once per RPC — `interceptor.go:126-182 @ v1.31.0`; a JWT expiring mid-poll does
-   not abort the poll).
+6. WHEN a call arrives, THE edge SHALL authenticate once and ask the authorizer
+   about the method and namespace once. A Worker policy that needs a resource
+   also checks the normalized target with those same claims before work begins.
+   For example, a custom policy can allow a poll in `payments` and deny its
+   queue. Claims are never refreshed while the poll waits
+   (`common/authorization/interceptor.go:129-184` and
+   `common/authorization/default_authorizer.go:45-64 @ v1.32.0`).
 
 ### Requirement 6: Token-namespace enforcement
 
@@ -414,11 +417,13 @@ unusable against another, so that a leaked token's blast radius is bounded.
 
 #### Acceptance Criteria
 
-1. WHEN a request carries both a namespace and a task token whose namespace resolves differently,
-   THE edge SHALL reject with `INVALID_ARGUMENT` and message
+1. WHEN the supplied name resolves, THE edge SHALL resolve the token's
+   namespace ID before comparing identities and checking namespace state.
+   An unknown ID returns `NOT_FOUND` with `Namespace {id} is not found.`
+   A different registered ID returns `INVALID_ARGUMENT` with
    `Operation requested with a token from a different namespace.`
-   (`namespace_validator.go:38,348-357 @ v1.31.0`), with the token's namespace taking priority
-   for handler execution when they match (`namespace_validator.go:226-250 @ v1.31.0`).
+   (`common/rpc/interceptor/namespace_validator.go:39,208-217,233-257,349-364` and
+   `common/namespace/nsregistry/registry.go:347-352,785-809,865-876 @ v1.32.0`).
 2. THE gate SHALL be the behaviour constant `frontend.enableTokenNamespaceEnforcement = true`,
    overridable only through the conformance registry (Requirement 9)
    (`constants.go:832-836 @ v1.31.0` — default `true`).
@@ -457,13 +462,13 @@ unusable against another, so that a leaked token's blast radius is bounded.
        `namespace_validator.go:104-148`, `fx.go:256-290 @ v1.31.0`; a malformed token on this
        branch errors `INVALID_ARGUMENT` pre-auth, matching that precedence), then authenticate →
        authorize against the resolved name → resolve namespace state;
-     - *non-empty request namespace*: authenticate and authorize **that name first**; token
-       decode and mismatch validation follow post-authorization (upstream's mismatch check runs
-       in `StateValidationIntercept` at position 13, after auth at 8 — an *unauthorized* caller
-       with disagreeing namespaces receives `PERMISSION_DENIED`, never the mismatch error);
-   - **mismatch**: when both identities are present and disagree, the 6.1 rejection applies —
-     compared by stable ID, mirroring upstream's registry-id comparison
-     (`namespace_validator.go:348-357 @ v1.31.0`).
+     - *non-empty request namespace*: authorize that name and resolve it before
+       reading the token. For example, an allowed reply for an unknown `billing`
+       returns `NOT_FOUND` even with an empty token. For a known name, resolve
+       the token's stable namespace ID before comparing it and checking state
+       (`service/frontend/fx.go:294-305`, `common/rpc/interceptor/redirection.go:259-275`,
+       `common/rpc/interceptor/namespace.go:44-50` and
+       `common/rpc/interceptor/namespace_validator.go:208-217,233-257,324-364 @ v1.32.0`).
 
 ### Requirement 7: Principal Attribution
 

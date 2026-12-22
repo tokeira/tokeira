@@ -506,8 +506,9 @@ appears.
      for `default`, an unknown name and an empty name
      (`common/authorization/interceptor.go:44-51,322-328 @ v1.32.0`).
    - WHEN authorized, THE edge SHALL return `INVALID_ARGUMENT`
-     `"Namespace not set on request."` for an empty name and `NOT_FOUND` for an
-     unknown name (`common/rpc/interceptor/namespace_validator.go:35,315-320 @ v1.32.0`).
+     `"Namespace is empty."` for an empty name and `NOT_FOUND` for an
+     unknown name (`common/rpc/interceptor/redirection.go:259-275`, `common/rpc/interceptor/namespace.go:44-50`
+     and `common/namespace/nsregistry/registry.go:327-330 @ v1.32.0`).
    - WHEN authorization and namespace validation succeed, THE edge SHALL return
      `UNIMPLEMENTED` `"Standalone Nexus operation is disabled"` before checking
      operation fields, even for an empty operation ID
@@ -1078,6 +1079,74 @@ that retries cannot give a handler more time than the operation has left.
     (`service/matching/matching_engine.go:2710-2717`,
     `service/frontend/nexus_handler.go:702-709` and
     `components/nexusoperations/executors.go:897-916 @ v1.32.0`).
+29. WHEN an external endpoint URL has a malformed password escape, THE
+    frontend SHALL refuse creation and update with `INVALID_ARGUMENT` and
+    the URL parser's diagnostic. For example, `https://user:p%zz@h` gives
+    `invalid target URL: parse "https://user:p%zz@h": invalid URL escape "%zz"`
+    (`service/frontend/nexus_endpoint_client.go:90-92,119-121,351-373`,
+    `common/rpc/request_issues.go:27-32 @ v1.32.0` and Go 1.26.8
+    `net/url/url.go:40,67-71,106-123,512-545`).
+30. WHEN reporting a POST failure, THE caller SHALL escape the decoded
+    host. For example, `https://ex%c3%a4mple.test/x` appears as
+    `https://ex%C3%A4mple.test/x` (Go 1.26.8 `net/url/url.go:636-639,831-837`
+    and `net/http/client.go:622-638,1047-1054`).
+31. WHEN a start, cancellation or callback reports an unexpected HTTP
+    status, THE caller SHALL quote the status for that HTTP version.
+    HTTP/1 keeps the reason the HTTP parser supplies. For example,
+    `502 Upstream Broke` gives `unexpected response status: "502 Upstream Broke"`.
+    IF the reason contains a byte above 0x7F or is empty after a trailing
+    space, THEN THE caller SHALL quote only the code, as for a bare status.
+    For example, `502 Gütter` and `502 ` both give
+    `unexpected response status: "502"`. The parser discards the distinction
+    (httparse 1.10.1 `src/lib.rs:839-883`). HTTP/2 uses the
+    number, a space and Go's status text. Examples include
+    `unexpected response status: "599 "` and
+    `unexpected response status: "413 Request Entity Too Large"`
+    (`common/nexus/nexusrpc/completion.go:81-86`,
+    `common/nexus/nexusrpc/handle.go:39-46` and
+    `common/nexus/nexusrpc/client.go:98-103,375-376,425-452 @ v1.32.0`,
+    Go 1.26.8 `net/http/response.go:168-175`, `net/http/h2_bundle.go:9695`
+    and `net/http/status.go:81-210`).
+32. WHEN synchronous result metadata contains case variants of the same
+    content field, THE listener SHALL send one value for that field.
+    For example, `Type=b` and `type=a` give one `Content-Type` header
+    (`common/nexus/nexusrpc/server.go:73-83` and
+    `common/nexus/nexusrpc/api.go:65-69 @ v1.32.0`).
+33. WHEN an external endpoint URL parses without a scheme, THE frontend
+    SHALL refuse creation and update with `INVALID_ARGUMENT`. For example,
+    `foo` and `//h/x` both give
+    `invalid target URL scheme: "", expected http or https`
+    (`service/frontend/nexus_endpoint_client.go:351-362 @ v1.32.0`).
+34. WHEN a synchronous result or a successful callback carries
+    `application/x-temporal-payload`, THE reader SHALL accept fields of
+    the declared wire type and skip unknown fields and other wire types.
+    For example, `10 01` and `08 01` each decode to an empty payload.
+    Skipped bytes count toward the raw body limit
+    (`common/nexus/payload_serializer.go:58-63 @ v1.32.0`,
+    protobuf-go v1.36.11 `internal/impl/decode.go:136-230`).
+35. IF a payload has a truncated field, an invalid tag, an unmatched
+    end marker, excessive nesting or a metadata key outside UTF-8, THEN
+    THE caller SHALL retry a synchronous result and THE callback handler
+    SHALL return HTTP 400 with `invalid result content`. For example,
+    `12 02 01` lacks the second data byte
+    (`components/nexusoperations/executors.go:561-576,1233-1237` and
+    `service/frontend/nexus_completion_http_handler.go:219-224 @ v1.32.0`,
+    protobuf-go v1.36.11 `encoding/protowire/wire.go:113-158` and
+    `internal/impl/codec_gen.go:5052-5064`).
+36. WHEN a nonempty external URL within the length limit parses with
+    scheme `http` or `https`, THE frontend SHALL accept the URL on creation
+    and update. For example, `http://` and `http://h:99999` pass validation
+    (`service/frontend/nexus_endpoint_client.go:351-362 @ v1.32.0`).
+    WHEN a start or cancellation targets `http://`, `https://` or a port
+    outside the transport's range, THE runtime SHALL record a retryable
+    call error and schedule backoff without contacting any host.
+    For example, Tokeira sends no request for service `billing` at `http://`.
+    This deliberately keeps the workflow's service name from choosing
+    the host. Temporal joins that name into the URL and posts to
+    `http://billing/op` for operation `op`
+    (`common/nexus/nexusrpc/client.go:258-265,286-289` and
+    `common/nexus/nexusrpc/handle.go:25-26,34 @ v1.32.0`,
+    Go 1.26.8 `net/url/url.go:823-842,1233-1251`).
 
 ### Requirement 15: Stop delivery when history cannot record the answer
 

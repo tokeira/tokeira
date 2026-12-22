@@ -79,13 +79,6 @@ Codex slice.
   `internal/protojson/json/encode.go:91-98` in go.temporal.io/api v1.63.5).
   The [HTTP gateway](../edge-http-api-gateway/design.md) keeps that payload
   canonical so the response is valid JSON and retains every metadata byte.
-- **Worker reply authorization.** Tokeira refuses an unknown supplied name so
-  the reply can act only in the namespace the caller was authorized to use.
-  Temporal authorizes the supplied name and uses the token namespace if the
-  name lookup fails (`common/authorization/interceptor.go:160-174` and
-  `common/rpc/interceptor/namespace_validator.go:233-257,355-364 @ v1.32.0`).
-  For example, an allowed completion naming an unknown `billing` with a valid
-  `payments` token gets `NOT_FOUND` for `billing` in Tokeira.
 
 ## Architecture
 
@@ -784,10 +777,17 @@ the caller
 `common/rpc/interceptor/namespace_validator.go:37,111-137` and
 `service/frontend/nexus_operation_http_handler.go:131-143 @ v1.32.0`).
 
-For a named reply, `begin_worker_reply` runs the token decoder after authorization
-and before namespace lookup. For an omitted name it decodes first and uses
-`begin_worker_with_task_token_backfill` to find the name to check and authorize
-(`common/rpc/interceptor/namespace_validator.go:111-200,233-257,324-353 @ v1.32.0`).
+For a named reply, `begin_worker_reply` authorizes and resolves the supplied
+name before decoding the token. An unknown name returns `NOT_FOUND` even with
+unreadable bytes. A token with an unknown namespace ID returns `NOT_FOUND`
+for that ID. A token for another known namespace returns the mismatch error.
+Both checks precede namespace state. For a standalone activity the outer
+task namespace is checked independently of the component reference.
+For an omitted name the decoder runs first and
+`begin_worker_with_task_token_backfill` finds the name to authorize
+(`service/frontend/fx.go:294-305`, `common/rpc/interceptor/redirection.go:259-275`,
+`common/rpc/interceptor/namespace.go:44-50` and
+`common/rpc/interceptor/namespace_validator.go:111-200,208-217,233-257,324-364 @ v1.32.0`).
 Activity replies use the workflow or standalone activity decoder. Query replies
 use the query waiter key and Nexus replies use the Nexus decoder.
 
@@ -1141,7 +1141,11 @@ Signal-with-start recognises only the run it is itself creating.
 an empty, unreadable or valid token and an allowing or denying authorizer, the
 first error follows Requirement 25. The length check precedes authentication
 and authorization. An overlong name skips both, as does an omitted name
-with an empty or unreadable token. An unknown supplied name is refused.
+with an empty or unreadable token. An authorized reply for an unknown name
+returns `NOT_FOUND` before token decoding, including for an empty or unreadable
+token. For a known name, an unknown token namespace ID returns `NOT_FOUND`,
+a different known ID returns `INVALID_ARGUMENT`, and either error precedes
+a namespace state error.
 Each node authorizes the original API at most once, including after routing,
 local fallback and conversion to failure.
 

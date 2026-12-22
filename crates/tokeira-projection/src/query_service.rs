@@ -349,7 +349,20 @@ fn map_summary(row: crate::types::ExecutionRow) -> WorkflowExecutionSummary {
     }
 }
 
-fn map_activity_summary(row: crate::types::ExecutionRow) -> ActivityExecutionSummary {
+fn map_activity_summary(mut row: crate::types::ExecutionRow) -> ActivityExecutionSummary {
+    // The visibility writer overrides a supplied division. Only numbered
+    // CHASM fields are split out of the list's public map. Do this on the
+    // reply so Describe still reads the original attributes
+    // (service/history/visibility_queue_task_executor.go:482-486,
+    // common/persistence/visibility/visibility_manager_impl.go:272-282,
+    // common/searchattribute/sadefs/constants.go:375-385 and
+    // chasm/lib/activity/frontend.go:208-214 @ v1.32.0).
+    if row.archetype_id == crate::STORED_ACTIVITY_ARCHETYPE {
+        row.search_attributes.0.insert(
+            crate::NAMESPACE_DIVISION.to_owned(),
+            tokeira_types::SearchAttrValue::Keyword(crate::ACTIVITY_DIVISION.to_owned()),
+        );
+    }
     ActivityExecutionSummary {
         namespace: row.namespace_id.0.to_string(),
         // Generic business identity / execution type carry the activity id / type.
@@ -367,14 +380,12 @@ fn map_activity_summary(row: crate::types::ExecutionRow) -> ActivityExecutionSum
         state_transition_count: row.transition_count,
         state_size_bytes: row.history_size_bytes,
         execution_duration: row.execution_duration,
-        // The row carries the custom attributes that selected it. Returning that
-        // full image matches v1.31.0 and lets clients inspect the matched value.
         search_attributes: row.search_attributes,
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         memory::InMemoryVisibilityStore, sink::ProjectionSink, store::VisibilityStore,
@@ -388,7 +399,7 @@ mod tests {
     };
     use uuid::Uuid;
 
-    mod grouping;
+    pub(crate) mod grouping;
 
     #[tokio::test]
     async fn search_attribute_types_reports_types_and_the_first_unregistered_key() {

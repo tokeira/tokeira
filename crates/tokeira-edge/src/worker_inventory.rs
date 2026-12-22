@@ -57,29 +57,22 @@ enum Field {
 }
 
 impl Field {
-    fn parse(input: &str) -> Result<Self, Status> {
-        let input = input.trim();
-        let name = match input.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
-            Some(name) if !name.is_empty() && !name.contains('`') => name,
-            _ if is_identifier(input) => input,
-            _ => return Err(malformed("expected a field name")),
-        };
+    fn parse(name: &str) -> Self {
         match name {
-            "WorkerInstanceKey" => Ok(Self::WorkerInstanceKey),
-            "WorkerIdentity" => Ok(Self::WorkerIdentity),
-            "HostName" => Ok(Self::HostName),
-            "TaskQueue" => Ok(Self::TaskQueue),
-            "DeploymentName" => Ok(Self::DeploymentName),
-            "BuildId" => Ok(Self::BuildId),
-            "SdkName" => Ok(Self::SdkName),
-            "SdkVersion" => Ok(Self::SdkVersion),
-            "StartTime" => Ok(Self::StartTime),
-            "HeartbeatTime" => Ok(Self::HeartbeatTime),
+            "WorkerInstanceKey" => Self::WorkerInstanceKey,
+            "WorkerIdentity" => Self::WorkerIdentity,
+            "HostName" => Self::HostName,
+            "TaskQueue" => Self::TaskQueue,
+            "DeploymentName" => Self::DeploymentName,
+            "BuildId" => Self::BuildId,
+            "SdkName" => Self::SdkName,
+            "SdkVersion" => Self::SdkVersion,
+            "StartTime" => Self::StartTime,
+            "HeartbeatTime" => Self::HeartbeatTime,
             // The SQL tokenizer lowercases unquoted keywords such as Status
             // (service/matching/workers/worker_query_engine.go:25-28,134-139 @ v1.32.0).
-            "WorkerStatus" | "status" => Ok(Self::WorkerStatus),
-            _ if input.eq_ignore_ascii_case("status") => Ok(Self::WorkerStatus),
-            other => Ok(Self::Unknown(other.to_owned())),
+            "WorkerStatus" | "status" => Self::WorkerStatus,
+            other => Self::Unknown(other.to_owned()),
         }
     }
 
@@ -322,17 +315,6 @@ fn worker_status_name(status: i32) -> String {
     }
 }
 
-fn malformed(reason: &str) -> Status {
-    Status::invalid_argument(format!("malformed query: {reason}"))
-}
-
-fn is_identifier(input: &str) -> bool {
-    input.starts_with(|c: char| c.is_alphabetic() || c == '_')
-        && input
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,14 +410,101 @@ mod tests {
         let nested = |n| format!("{}TaskQueue='q'{}", "(".repeat(n), ")".repeat(n));
         let filter = Filter::parse(&nested(199)).unwrap();
         assert_eq!(filter.matches(&heartbeat("a", "q")), Some(true));
-        for query in [nested(200), format!("NOT {}", nested(199))] {
+        for (query, suffix) in [
+            (nested(200), "228"),
+            (format!("{}X", "NOT ".repeat(200)), "827 near 'not'"),
+            (format!("NOT {}", nested(199)), "231"),
+            (format!("{}not X", "(".repeat(199)), "230 near 'not'"),
+            (format!("{}X IN ('a')", "(".repeat(199)), "233"),
+        ] {
             let error = Filter::parse(&query).unwrap_err();
             assert_eq!(error.code(), tonic::Code::InvalidArgument);
             assert_eq!(
                 error.message(),
-                "malformed query: max nesting level reached"
+                format!("malformed query: max nesting level reached at position {suffix}")
             );
         }
+    }
+
+    #[test]
+    fn worker_query_syntax_errors_name_the_position_and_token() {
+        for (query, suffix) in [
+            ("   ", "1"),
+            ("TaskQueue =", "39"),
+            ("TaskQueue IS wrong", "46 near 'wrong'"),
+            ("TaskQueue='oops", "43 near 'oops'"),
+            ("X BETWEEN 1 OR 2", "42 near 'or'"),
+            ("a = )", "33"),
+            ("(a", "30"),
+            ("a b", "31 near 'b'"),
+            ("X NOT foo", "37 near 'foo'"),
+            ("TaskQueue='q' ORDER BY", "50"),
+            ("TaskQueue='q' ORDER bad", "51 near 'bad'"),
+            ("X IN ()", "35"),
+            ("TaskQueue=1 AND", "43"),
+        ] {
+            let error = select_workers(Vec::new(), query, false).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                error.message(),
+                format!("malformed query: syntax error at position {suffix}"),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_query_skips_line_comments() {
+        let worker = heartbeat("a", "q");
+        assert_eq!(
+            Filter::parse("TaskQueue = 'q' -- note")
+                .unwrap()
+                .matches(&worker),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn worker_query_skips_block_comments() {
+        let worker = heartbeat("a", "q");
+        for query in ["TaskQueue = 'q' /* c */", "TaskQueue/* OR */=/* AND */'q'"] {
+            assert_eq!(Filter::parse(query).unwrap().matches(&worker), Some(true));
+        }
+    }
+
+    fn assert_worker_short_circuit(operand: &str) {
+        let workers = vec![heartbeat("a", "q"), heartbeat("b", "other")];
+        let query = format!("TaskQueue = 'q' OR {operand}");
+        assert_eq!(
+            filter_workers(workers.clone(), &query).unwrap(),
+            [workers[0].clone()]
+        );
+        let query = format!("(TaskQueue = 'q' AND ({operand})) OR TaskQueue = 'other'");
+        let filter = Filter::parse(&query).unwrap();
+        assert_eq!(filter.matches(&workers[0]), None);
+        assert_eq!(filter.matches(&workers[1]), Some(true));
+    }
+
+    #[test]
+    fn worker_query_short_circuits_function() {
+        assert_worker_short_circuit("LENGTH(HostName) = 1");
+    }
+
+    #[test]
+    fn worker_query_short_circuits_arithmetic() {
+        assert_worker_short_circuit("HostName = 'a' + 'b'");
+    }
+
+    #[test]
+    fn worker_query_short_circuits_between() {
+        assert_worker_short_circuit("StartTime BETWEEN 0 + 1 AND 2");
+    }
+
+    #[test]
+    fn worker_query_short_circuits_case() {
+        assert_worker_short_circuit(
+            "CASE WHEN HostName IS NULL OR TaskQueue = 'q' THEN 1 ELSE 0 END = 1",
+        );
     }
 
     #[test]

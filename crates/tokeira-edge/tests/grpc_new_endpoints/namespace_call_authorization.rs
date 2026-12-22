@@ -29,6 +29,9 @@ use tokeira_storage::StoredWorkerDeployment;
 use tokeira_types::DEFAULT_NAMESPACE_ID;
 use tower::ServiceExt as _;
 
+#[path = "authorization_order.rs"]
+mod authorization_order;
+
 const NAMESPACE: &str = "default";
 const IDENTITY: &str = "operator";
 const DEPLOYMENT: &str = "deployment-a";
@@ -63,6 +66,10 @@ impl RecordingAuthorizer {
 }
 
 impl Authorizer for RecordingAuthorizer {
+    fn worker_preflight_is_final(&self) -> bool {
+        DefaultAuthorizer.worker_preflight_is_final()
+    }
+
     fn authorize(
         &self,
         claims: Option<&Claims>,
@@ -191,7 +198,7 @@ impl AdmissionProbe {
         let reads = std::mem::take(&mut *self.reads.lock().unwrap());
         assert_eq!(
             reads,
-            Vec::from_iter(allowed.then_some(namespace)),
+            Vec::from_iter((allowed && !namespace.is_empty()).then_some(namespace)),
             "{method}"
         );
     }
@@ -209,12 +216,20 @@ impl NamespaceCache for AdmissionProbe {
         Ok(match name {
             NAMESPACE => Some(ResolvedNamespace::default()),
             "deleted" => Some(ResolvedNamespace {
-                name: name.into(),
                 state: tokeira_storage::NamespaceState::Deleted,
-                ..ResolvedNamespace::default()
+                ..ResolvedNamespace::active(name)
             }),
             _ => None,
         })
+    }
+
+    async fn get_by_id(&self, id: &str) -> Result<Option<ResolvedNamespace>> {
+        self.load_by_id(id).await
+    }
+
+    async fn load_by_id(&self, id: &str) -> Result<Option<ResolvedNamespace>> {
+        self.reads.lock().unwrap().push(id.to_owned());
+        Ok((id == DEFAULT_NAMESPACE_ID.0.to_string()).then(ResolvedNamespace::default))
     }
 
     async fn list_all(&self) -> Result<Vec<ResolvedNamespace>> {
@@ -240,7 +255,7 @@ async fn worker_config_requires_namespace_admission_before_the_disabled_command(
                         (Code::InvalidArgument, "Namespace length exceeds limit.")
                     }
                     _ if !allow => (Code::PermissionDenied, DENIED),
-                    "" => (Code::InvalidArgument, "Namespace not set on request."),
+                    "" => (Code::InvalidArgument, "Namespace is empty."),
                     "missing" => (Code::NotFound, "Namespace missing is not found."),
                     "deleted" => (
                         Code::FailedPrecondition,
@@ -307,7 +322,7 @@ async fn standalone_nexus_requires_namespace_admission_before_refusal() {
                         (Code::InvalidArgument, "Namespace length exceeds limit.")
                     }
                     _ if !allow || authorization.is_some() => (Code::PermissionDenied, DENIED),
-                    "" => (Code::InvalidArgument, "Namespace not set on request."),
+                    "" => (Code::InvalidArgument, "Namespace is empty."),
                     "missing" => (Code::NotFound, "Namespace missing is not found."),
                     "deleted" => (
                         Code::FailedPrecondition,
@@ -1102,7 +1117,7 @@ async fn namespace_store_calls_check_the_namespace_after_authorization() {
             Mode::Allow,
             "",
             Code::InvalidArgument,
-            "Namespace not set on request.",
+            "Namespace is empty.",
         ),
         (Mode::Deny, "missing", Code::PermissionDenied, DENIED),
         (

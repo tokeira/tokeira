@@ -10,7 +10,7 @@ use super::*;
 use crate::seed_predefined_search_attributes;
 
 const NS: NamespaceId = NamespaceId(Uuid::from_u128(42));
-const ACTIVITY: ArchetypeId = ArchetypeId(17);
+pub(crate) const ACTIVITY: ArchetypeId = ArchetypeId(356_119_067);
 const DIVISION: &str = "TemporalNamespaceDivision";
 const LOW: &str = "TemporalLowCardinalityKeyword02";
 // API short names in enum order (proto/upstream/temporal/api/enums/v1/workflow.proto:72-83).
@@ -465,7 +465,7 @@ async fn status_counts_subtract_divided_runs_and_use_api_names() {
 async fn activity_division_is_the_decimal_archetype_keyword() {
     let svc = service(&[Run {
         status: 0,
-        division: Some("17"),
+        division: Some("3332429922"),
         keyword: "x",
     }])
     .await;
@@ -486,31 +486,57 @@ async fn activity_division_is_the_decimal_archetype_keyword() {
             count: 1
         }]
     );
+    check_activity_division(&svc, NS).await;
+}
+
+pub(crate) async fn check_activity_division(svc: &dyn VisibilityApi, namespace: NamespaceId) {
+    // farm.Fingerprint32("activity.activity") from go-farm 3414d57e47da
+    // (chasm/lib/activity/library.go:27-35 and chasm/registrable_component.go:205-207 @ v1.32.0).
     for (predicate, expected) in [
+        ("TemporalNamespaceDivision = '3332429922'", 1),
+        ("TemporalNamespaceDivision = '356119067'", 0),
         ("", 1),
-        ("NamespaceDivision = '17'", 1),
         ("NamespaceDivision IS NULL", 0),
-        ("NamespaceDivision IN ('017', 'activity')", 0),
-        ("NamespaceDivision STARTS_WITH '1'", 1),
-        ("TemporalNamespaceDivision BETWEEN '1' AND '2'", 1),
+        ("NamespaceDivision IN ('03332429922', 'activity')", 0),
+        ("NamespaceDivision IN ('3332429922', 'other')", 1),
+        ("NamespaceDivision != '356119067'", 1),
+        ("NamespaceDivision != '3332429922'", 0),
+        ("NamespaceDivision NOT IN ('356119067', '3332429922')", 0),
+        ("NamespaceDivision NOT IN ('356119067', 'other')", 1),
+        ("NamespaceDivision STARTS_WITH '333'", 1),
+        ("NamespaceDivision NOT STARTS_WITH '356'", 1),
+        ("NamespaceDivision < '34'", 1),
+        ("TemporalNamespaceDivision BETWEEN '33' AND '34'", 1),
+        ("TemporalNamespaceDivision BETWEEN '35' AND '36'", 0),
     ] {
         let query = format!("{predicate} GROUP BY TemporalNamespaceDivision");
         let response = svc
             .count_activities(
                 ACTIVITY,
                 CountActivityExecutionsRequest {
-                    namespace: NS.0.to_string(),
-                    query: Some(query.clone()),
+                    namespace: namespace.0.to_string(),
+                    query: Some(query),
                 },
             )
             .await
             .unwrap();
+        let plain = svc
+            .count_activities(
+                ACTIVITY,
+                CountActivityExecutionsRequest {
+                    namespace: namespace.0.to_string(),
+                    query: Some(predicate.into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(plain.total_count, expected, "{predicate}");
         let listed = svc
             .list_activities(
                 ACTIVITY,
                 ListActivityExecutionsRequest {
-                    namespace: NS.0.to_string(),
-                    query: Some(query),
+                    namespace: namespace.0.to_string(),
+                    query: Some(predicate.into()),
                     page_size: 10,
                     next_page_token: None,
                 },
@@ -521,9 +547,13 @@ async fn activity_division_is_the_decimal_archetype_keyword() {
         assert_eq!(response.total_count, expected, "{predicate}");
         if expected == 1 {
             assert_eq!(
+                listed.executions[0].search_attributes.0.get(DIVISION),
+                Some(&SearchAttrValue::Keyword("3332429922".into()))
+            );
+            assert_eq!(
                 response.groups,
                 [GroupCount {
-                    value: "17".into(),
+                    value: "3332429922".into(),
                     count: 1
                 }]
             );

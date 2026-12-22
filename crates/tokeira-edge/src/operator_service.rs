@@ -169,10 +169,13 @@ enum NamespaceSelector<'a> {
     Id(&'a str),
 }
 
-fn namespace_selector(req: &DeleteNamespaceRequest) -> EdgeResult<NamespaceSelector<'_>> {
-    match (&req.namespace, &req.namespace_id) {
+fn namespace_selector<'a>(
+    name: Option<&'a str>,
+    id: Option<&'a str>,
+) -> EdgeResult<NamespaceSelector<'a>> {
+    match (name, id) {
         (None, None) => Err(EdgeError::BadRequest(
-            "namespace or namespace ID is required".to_owned(),
+            "Namespace not set on request.".to_owned(),
         )),
         (Some(_), Some(_)) => Err(EdgeError::BadRequest(
             "Only one of namespace name or Id should be set on request.".to_owned(),
@@ -180,6 +183,31 @@ fn namespace_selector(req: &DeleteNamespaceRequest) -> EdgeResult<NamespaceSelec
         (Some(name), None) => Ok(NamespaceSelector::Name(name)),
         (None, Some(namespace_id)) => Ok(NamespaceSelector::Id(namespace_id)),
     }
+}
+
+/// Only registration reserves names. Applying this to reads or removals
+/// would strand existing aliases.
+pub(crate) fn validate_search_attribute_name(name: &str) -> EdgeResult<()> {
+    crate::text_admission::check_text("SearchAttributeName", name)
+        .map_err(EdgeError::BadRequest)?;
+    // The standard catalog covers the system and predefined tables.
+    // The prefix and internal fields are also unavailable as aliases
+    // (common/searchattribute/sadefs/constants.go:126-143,170-199,299-310
+    // and service/frontend/errors.go:82,85 @ v1.32.0).
+    if name.starts_with("Temporal")
+        || matches!(
+            name,
+            "NamespaceId" | "MemoEncoding" | "Memo" | "VisibilityTaskKey"
+        )
+        || STANDARD_SEARCH_ATTRIBUTES
+            .iter()
+            .any(|attr| attr.name == name)
+    {
+        return Err(EdgeError::BadRequest(format!(
+            "Search attribute {name} is reserved by system."
+        )));
+    }
+    Ok(())
 }
 
 /// The name a deleted namespace takes: its name with `-deleted-` and a prefix of
@@ -493,18 +521,30 @@ impl OperatorService {
         headers: &HeaderMap,
         req: DeleteNamespaceRequest,
     ) -> EdgeResult<DeleteNamespaceResponse> {
-        let _ctx = self
-            .interceptors
-            .begin(
-                headers,
-                req.namespace.as_deref(),
-                Action::DeleteNamespace,
-                false,
-            )
-            .await?;
-        let config = self.namespace_deletion()?.clone();
+        self.delete_namespace_with_delay(
+            headers,
+            req.namespace.as_deref(),
+            req.namespace_id.as_deref(),
+            || Ok(req.namespace_delete_delay),
+        )
+        .await
+    }
 
-        let mut namespace = match namespace_selector(&req)? {
+    /// The wire delay belongs to the handler. Even a malformed duration must
+    /// follow authorization and selector lookup (common/rpc/interceptor/namespace_validator.go:287-300 @ v1.32.0).
+    pub(crate) async fn delete_namespace_with_delay(
+        &self,
+        headers: &HeaderMap,
+        name: Option<&str>,
+        id: Option<&str>,
+        delay: impl FnOnce() -> EdgeResult<Option<Duration>>,
+    ) -> EdgeResult<DeleteNamespaceResponse> {
+        self.interceptors
+            .begin(headers, name, Action::DeleteNamespace, false)
+            .await?;
+        let selector = namespace_selector(name, id)?;
+        let config = self.namespace_deletion()?.clone();
+        let mut namespace = match selector {
             NamespaceSelector::Name(name) => config
                 .namespaces
                 .load(name)
@@ -519,6 +559,7 @@ impl OperatorService {
                 .ok_or_else(|| EdgeError::NamespaceNotFound(namespace_id.to_owned()))?,
         };
 
+        let delay = delay()?;
         if namespace.name == "temporal-system" {
             return Err(EdgeError::FailedPrecondition(
                 "unable to delete system namespace".to_owned(),
@@ -552,7 +593,7 @@ impl OperatorService {
         // Always a new deletion: a repeat restarts the reclaim with this
         // request's delay and no deadline yet.
         namespace.deletion = Some(NamespaceDeletion {
-            delay: time::Duration::try_from(namespace_delete_delay(req.namespace_delete_delay))
+            delay: time::Duration::try_from(namespace_delete_delay(delay))
                 .unwrap_or(time::Duration::MAX),
             remove_after: None,
         });
@@ -648,21 +689,97 @@ impl OperatorService {
             .map_err(EdgeError::from)
     }
 
+    /// Register one typed definition under the same admission policy as a wire map.
     pub async fn upsert_search_attribute(
         &self,
         headers: &HeaderMap,
         namespace: &str,
         attr: SearchAttributeDefinition,
     ) -> EdgeResult<()> {
-        let _ctx = self
-            .interceptors
-            .begin(headers, Some(namespace), Action::AddSearchAttributes, false)
-            .await?;
+        self.add_search_attributes(
+            headers,
+            namespace,
+            std::iter::once_with(|| {
+                validate_search_attribute_name(&attr.name)?;
+                Ok((attr.name, Some(attr.attr_type)))
+            }),
+        )
+        .await
+    }
 
-        self.api
-            .upsert_search_attribute(namespace, attr)
-            .await
-            .map_err(EdgeError::from)
+    /// Admit the entire map once. Delay wire conversion until admission and
+    /// collect all definitions before committing any individual registration
+    /// (service/frontend/operator_handler.go:149-160,261-264 @ v1.32.0).
+    pub(crate) async fn add_search_attributes(
+        &self,
+        headers: &HeaderMap,
+        namespace: &str,
+        attributes: impl Iterator<Item = EdgeResult<(String, Option<String>)>>,
+    ) -> EdgeResult<()> {
+        let ctx = self
+            .interceptors
+            .begin(
+                headers,
+                (!namespace.is_empty()).then_some(namespace),
+                Action::AddSearchAttributes,
+                false,
+            )
+            .await?;
+        let definitions = attributes.collect::<EdgeResult<Vec<_>>>()?;
+        if definitions.is_empty() {
+            return Err(EdgeError::BadRequest(
+                "SearchAttributes are not set on request.".into(),
+            ));
+        }
+        if namespace.is_empty() {
+            return Err(EdgeError::BadRequest(
+                "Namespace is not set on request.".into(),
+            ));
+        }
+        // SQL skips existing aliases even if the requested type differs.
+        // Resolve the whole map before writing so iteration order cannot
+        // leave a partial registration when a new alias has no matching
+        // field (service/frontend/operator_handler.go:277-318,
+        // common/searchattribute/sadefs/constants.go:253-269,370-373 and
+        // service/frontend/errors.go:98 @ v1.32.0).
+        let namespace_id = ctx.namespace_id()?;
+        let mut pending = Vec::new();
+        for (name, kind) in definitions {
+            if self
+                .api
+                .has_custom_attribute(namespace, namespace_id, &name)
+                .await?
+            {
+                tracing::warn!(namespace, alias = %name, "search attribute already exists");
+                continue;
+            }
+            let Some(attr_type) = kind else {
+                return Err(EdgeError::BadRequest(
+                    "Unable to create search attributes: cannot have more than 0 search attribute of type Unspecified.".into(),
+                ));
+            };
+            pending.push(SearchAttributeDefinition { name, attr_type });
+        }
+        for definition in pending {
+            self.api
+                .upsert_search_attribute(namespace, definition)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Single-cluster deployments have no remote membership to change.
+    /// Cluster administration permission still precedes the refusal
+    /// (common/api/metadata.go:200-201 @ v1.32.0).
+    pub(crate) async fn admit_remote_cluster(
+        &self,
+        headers: &HeaderMap,
+        action: Action,
+    ) -> EdgeResult<()> {
+        self.interceptors
+            .begin(headers, None, action, false)
+            .await?;
+        Ok(())
     }
 
     /// Authorize the operator RPC separately from WorkflowService discovery.
@@ -708,18 +825,19 @@ impl OperatorService {
             if unique.contains(&name) {
                 continue;
             }
-            // An alias may itself be called Bool01. Unknown names have no
-            // mapping to delete and succeed, including a retry after success
+            // Standard names never identify custom aliases. A predefined
+            // field like BuildIds shares the registry with custom fields.
+            // A SQL slot like Bool01 can itself be an alias
             // (service/frontend/operator_handler.go:443-459 @ v1.32.0).
-            if STANDARD_SEARCH_ATTRIBUTES
+            let protected = STANDARD_SEARCH_ATTRIBUTES
                 .iter()
                 .any(|attr| attr.name == name)
                 || (sql_field(&name)
                     && !self
                         .api
                         .has_custom_attribute(namespace, namespace_id, &name)
-                        .await?)
-            {
+                        .await?);
+            if protected {
                 return Err(EdgeError::BadRequest(format!(
                     "Unable to remove non-custom search attributes: {name}."
                 )));
@@ -911,7 +1029,7 @@ mod tests {
                 namespace_delete_delay: None,
             };
             prop_assert_eq!(
-                namespace_selector(&request).is_ok(),
+                namespace_selector(request.namespace.as_deref(), request.namespace_id.as_deref()).is_ok(),
                 request.namespace.is_some() ^ request.namespace_id.is_some()
             );
         }

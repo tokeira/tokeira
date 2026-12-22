@@ -444,6 +444,120 @@ pub fn validate_batch_query_syntax(query: &str) -> Result<(), String> {
         .map_err(|error| error.0)
 }
 
+/// The WHERE expression in evaluation order. Each operand produces one
+/// result or fails for the current worker. A jump retains that result.
+#[derive(Debug)]
+pub enum WorkerQueryStep {
+    /// Jump to the first step after the right operand on the given truth value.
+    Skip { on: bool, end: usize },
+    /// Column name, SQL operator and printed SQL literal, including quotes.
+    Compare(String, &'static str, String),
+    /// Column name, printed lower and upper bounds and whether NOT BETWEEN applies.
+    Between(String, String, String, bool),
+    /// Column name and whether IS NOT NULL applies.
+    IsNull(String, bool),
+    /// A valid expression that raises an evaluation error only if reached.
+    Failed,
+}
+
+// Matching requires a column on the left and SQLVal on the right.
+// Keep the printed spelling because ExtractStringValue strips just the
+// outer quotes (service/matching/workers/worker_query_engine.go:261-321,345-365
+// and common/sqlquery/query.go:19-40 @ v1.32.0).
+fn worker_leaf(expr: &Expr) -> WorkerQueryStep {
+    match expr {
+        Expr::Comparison { left, op, right }
+            if let Value::Column(field) = left.as_ref()
+                && matches!(
+                    right.as_ref(),
+                    Value::Str(_) | Value::Int(_) | Value::Float(_) | Value::Literal { .. }
+                ) =>
+        {
+            WorkerQueryStep::Compare(field.name.clone(), op.as_sql(), right.to_sql())
+        }
+        Expr::Range {
+            left,
+            from,
+            to,
+            negated,
+        } if let Value::Column(field) = left.as_ref() => {
+            WorkerQueryStep::Between(field.name.clone(), from.to_sql(), to.to_sql(), *negated)
+        }
+        Expr::Is { left, suffix }
+            if let Value::Column(field) = left.as_ref()
+                && matches!(suffix, IsSuffix::Null | IsSuffix::NotNull) =>
+        {
+            WorkerQueryStep::IsNull(field.name.clone(), *suffix == IsSuffix::NotNull)
+        }
+        _ => WorkerQueryStep::Failed,
+    }
+}
+
+fn worker_steps(filter: &Expr) -> Vec<WorkerQueryStep> {
+    enum Visit<'a> {
+        Eval(&'a Expr),
+        Right(bool, &'a Expr),
+        Finish(bool, usize),
+    }
+    // Use the parsed tree so a CASE branch or the AND inside BETWEEN
+    // never splits an operand. Prefix NOT is itself an evaluation error,
+    // even when its child would succeed. Only a reached error drops a worker
+    // (service/matching/workers/worker_query_engine.go:208-259 and
+    // service/matching/workers/registry_impl.go:413-425 @ v1.32.0).
+    let mut pending = vec![Visit::Eval(filter)];
+    let mut steps = Vec::new();
+    while let Some(visit) = pending.pop() {
+        match visit {
+            Visit::Eval(Expr::Paren(inner)) => pending.push(Visit::Eval(inner)),
+            Visit::Eval(expr @ (Expr::And(left, right) | Expr::Or(left, right))) => {
+                pending.push(Visit::Right(matches!(expr, Expr::Or(..)), right));
+                pending.push(Visit::Eval(left));
+            }
+            Visit::Eval(leaf) => steps.push(worker_leaf(leaf)),
+            Visit::Right(on, right) => {
+                pending.push(Visit::Finish(on, steps.len()));
+                steps.push(WorkerQueryStep::Skip { on, end: 0 });
+                pending.push(Visit::Eval(right));
+            }
+            Visit::Finish(on, index) => {
+                steps[index] = WorkerQueryStep::Skip {
+                    on,
+                    end: steps.len(),
+                };
+            }
+        }
+    }
+    steps
+}
+
+/// Compile a trimmed worker filter with the statement prefix used by matching.
+/// Unlike the batch prefix, `table1` adds a byte to every diagnostic. A blank
+/// filter passed to the parser has no prefix at all. Only the caller knows
+/// whether an empty query bypasses parsing entirely
+/// (service/matching/workers/worker_query_engine.go:169-205 @ v1.32.0).
+pub fn parse_worker_query(query: &str) -> Result<Vec<WorkerQueryStep>, String> {
+    let offset = if query.is_empty() {
+        0
+    } else {
+        SELECT_PREFIX_LEN + WHERE_PREFIX_LEN
+    };
+    let statement = parse_statement(query, offset, true)
+        .map_err(|error| format!("malformed query: {error}"))?;
+    match statement {
+        Statement::Union { .. } => Err(
+            "operation is not supported: statement must be 'select' not *sqlparser.Union".into(),
+        ),
+        Statement::Select(query) if query.has_limit => {
+            Err("operation is not supported: 'limit' clause".into())
+        }
+        Statement::Select(query) => query
+            .filter
+            .as_deref()
+            .map(worker_steps)
+            .ok_or_else(|| "operation is not supported: 'where' clause is missing".into()),
+    }
+}
+
 enum Statement {
     Select(ParsedQuery),
     Union { first_union_end: usize },

@@ -4253,7 +4253,8 @@ where
     } else {
         HttpNexusClient::for_manual_stack
     };
-    let nexus_http_client: Arc<dyn tokeira_runtime::NexusHttpClient> = Arc::new(new_http());
+    let nexus_http_client: Arc<dyn tokeira_runtime::NexusHttpClient> =
+        Arc::new(new_http().with_reason_phrase(nexus_http_transport::reason_phrase));
 
     // The runtime owns execution orchestration, scanners, brokers, and all
     // run-local in-memory coordination such as buffered consistent queries.
@@ -4314,6 +4315,8 @@ where
     } else {
         HttpNexusCompletionClient::for_manual_stack
     };
+    let new_http_completion =
+        || new_http_completion().with_reason_phrase(nexus_http_transport::reason_phrase);
     let (
         nexus_callback_listener,
         in_process_nexus_client,
@@ -5225,6 +5228,10 @@ where
                 Box::new(manual::ManualStack {
                     workflow: workflow_grpc.clone(),
                     operator: operator_grpc.clone(),
+                    #[cfg(test)]
+                    visibility: chasm_extensions::VisibilityQueryStore(Arc::new(
+                        visibility_query_store.clone(),
+                    )),
                     passes,
                     tasks: manual::TaskOwner::new(runtime_tasks.clone()),
                     start_limit: start_limit.clone(),
@@ -6344,6 +6351,105 @@ mod tests {
     // tests below; importing them here (not at crate scope) keeps the lib build clean.
     use tokeira_runtime::{EndpointTarget, NexusEndpointConfig, WorkflowTaskReportedProblem};
     use tokeira_types::SearchAttrValue;
+
+    #[derive(Default)]
+    struct OperatorNamespaces(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl NamespaceCache for OperatorNamespaces {
+        async fn get(&self, name: &str) -> Result<Option<tokeira_edge::ResolvedNamespace>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok((name == "default").then(tokeira_edge::ResolvedNamespace::default))
+        }
+
+        async fn list_all(&self) -> Result<Vec<tokeira_edge::ResolvedNamespace>> {
+            panic!("unexpected namespace scan")
+        }
+
+        async fn insert(&self, _: tokeira_edge::ResolvedNamespace) -> Result<()> {
+            panic!("unexpected namespace write")
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_aliases_remain_queryable_and_standard_fields_are_protected() -> Result<()> {
+        let store = InMemoryVisibilityStore::default();
+        let namespaces = Arc::new(OperatorNamespaces::default());
+        let api = Arc::new(VisibilityRegistryOperatorApi::new(
+            InMemoryOperatorApi::new("local", "test"),
+            store.clone(),
+            namespaces.clone(),
+        ));
+        let operator = OperatorService::new(
+            api.clone(),
+            Arc::new(EdgeInterceptors::permissive(namespaces.clone())),
+        );
+        let id = tokeira_types::DEFAULT_NAMESPACE_ID;
+        api.seed_predefined_search_attributes(id).await?;
+        let seeded = store.resolve_attr(id, "BuildIds").await?.unwrap();
+        assert!(store.resolve_attr(id, "WorkflowId").await?.is_none());
+        for (name, kind) in [
+            ("BuildIds", "keyword_list"),
+            ("WorkflowId", "keyword"),
+            ("TemporalLegacyAlias", "keyword"),
+        ] {
+            api.upsert_search_attribute(
+                "default",
+                SearchAttributeDefinition {
+                    name: name.into(),
+                    attr_type: kind.into(),
+                },
+            )
+            .await?;
+        }
+        let headers = http::HeaderMap::new();
+        let listed = operator
+            .list_search_attributes(&headers, Some("default"))
+            .await?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "TemporalLegacyAlias");
+        tokeira_projection::compile_query(
+            Some("TemporalLegacyAlias = 'paid'"),
+            id,
+            &store,
+            tokeira_projection::QuerySurface::Workflow,
+        )
+        .await?;
+        operator
+            .remove_search_attributes(&headers, "default", vec!["TemporalLegacyAlias".into()])
+            .await?;
+        assert!(
+            api.list_search_attributes(Some("default"))
+                .await?
+                .is_empty()
+        );
+        assert!(
+            store
+                .resolve_attr(id, "TemporalLegacyAlias")
+                .await?
+                .is_none()
+        );
+
+        for name in ["BuildIds", "WorkflowId"] {
+            namespaces.0.store(0, std::sync::atomic::Ordering::Relaxed);
+            let err = operator
+                .remove_search_attributes(&headers, "default", vec![name.into()])
+                .await
+                .unwrap_err();
+            assert!(matches!(err, tokeira_edge::EdgeError::BadRequest(message)
+                if message == format!("Unable to remove non-custom search attributes: {name}.")));
+            assert_eq!(
+                namespaces.0.load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "only admission needs the namespace"
+            );
+        }
+        assert_eq!(
+            store.resolve_attr(id, "BuildIds").await?.unwrap().attr_id,
+            seeded.attr_id
+        );
+        Ok(())
+    }
 
     #[test]
     fn loopback_callback_accepts_http_dates_and_rejects_invalid_start_time() {

@@ -424,6 +424,20 @@ connection, and checks `SELECT 1`. It does not provision a cluster or change sch
 it does not use either URL gate above. It proves the connector path that the URL-gated
 suites bypass.
 
+To see the key exchange selected by the cluster, set the same endpoint and Region
+and run the ignored TLS probe. Use the full endpoint hostname so certificate
+verification covers the same name the client sends to DSQL.
+
+```bash
+cargo nextest run -p tokeira-storage --features dsql-integration --locked --profile dsql-live \
+  --run-ignored only --no-capture -E 'test(dsql_live_tls_key_exchange)'
+```
+
+The probe sends a PostgreSQL SSL request and verifies the TLS certificate and
+hostname. It stops before authentication. A result of `X25519MLKEM768` means
+the peer chose hybrid post-quantum key exchange. A classical result such as
+`X25519` also passes.
+
 ## Reservoir load
 
 `dsql_reservoir_live` drives reservoirs through the production `ConnectionFactory` with the

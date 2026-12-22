@@ -388,9 +388,10 @@ post-wake AWS observation names another endpoint.
 The production startup connection phase accepts the existing `DsqlControlPlane` and
 `LifecycleEnvironment` seams plus a private connector function. Production passes
 `DsqlStore::connect_embedded`; offline tests capture its auth/pool arguments. The
-current pinned connector, `aurora-dsql-sqlx-connector` 0.2.2, preserves full hostnames in
+connector, `aurora-dsql-sqlx-connector` 0.2.3, preserves full hostnames in
 `src/config.rs::resolve_host`, signs that host in `authenticated_pg_options`, and
-enforces `VerifyFull` in `build_connect_options`. No connector change is required.
+enforces `VerifyFull` in `build_connect_options`. The [outbound TLS policy](../dsql-connector-sqlx-09/design.md#outbound-tls)
+also applies to private endpoints.
 The [AWS PrivateLink guide](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/privatelink-managing-clusters.html)
 defines the separate database hostname; the host supplies the API-returned
 `clusterVpcEndpoint` and provisions connectivity. Source/offline evidence does not

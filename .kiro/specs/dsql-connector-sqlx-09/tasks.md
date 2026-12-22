@@ -176,6 +176,12 @@
     Public storage items retain their names and shapes over SQLx 0.9 types, apart from
     the specified removal of the unreachable OccRetry error variant.
 
+- [x] 9. Offer hybrid TLS key exchange on DSQL connections
+  - _Requirements: 1.1, 1.2, 4.7, 4.8_
+  - **DONE** Connector 0.2.3 and all SQLx users select aws-lc-rs. Local tests
+    cover hybrid and classical handshakes. The ignored live probe reports
+    the exchange selected by the cluster.
+
 ## Task Dependency Graph
 
 ```json
@@ -189,7 +195,8 @@
     { "id": 5, "tasks": ["4.1", "4.2", "4.3"] },
     { "id": 6, "tasks": ["5.1", "5.2", "5.3", "5.4", "5.5", "6.1", "6.2", "7.1", "7.2"] },
     { "id": 7, "tasks": ["6.3", "6.4"] },
-    { "id": 8, "tasks": ["8"] }
+    { "id": 8, "tasks": ["8"] },
+    { "id": 9, "tasks": ["9"] }
   ]
 }
 ```

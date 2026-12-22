@@ -46,7 +46,7 @@ The embedded engine's reservoirs follow the managed embedded DSQL specification,
 
 1. THE Connection_Factory SHALL create raw `PgConnection` instances using `aurora_dsql_sqlx_connector` IAM authentication without instantiating or acquiring from a sqlx PgPool.
 2. WHEN the Connection_Factory creates a connection, THE Connection_Factory SHALL generate a fresh IAM token for that specific connection attempt.
-3. THE Connection_Factory SHALL establish TCP/TLS connections directly to the DSQL endpoint specified in the operator-provided configuration.
+3. THE Connection_Factory SHALL establish TCP/TLS connections directly to the configured DSQL endpoint with `verify-full`. For TLS 1.3 it offers `X25519MLKEM768` first. A peer that supports only X25519 can still connect.
 4. IF the Connection_Factory fails to create a connection, THEN THE Connection_Factory SHALL return a typed error whose kind is one of `config`, `token`, `connection`, `database`, `refused` or `timeout`.
 5. WHEN DSQL refuses a connection because the cluster's connection rate is exceeded (SQLSTATE `53400`) or the cluster is at its connection limit (SQLSTATE `53300`), THE Connection_Factory SHALL report the `refused` kind, whichever error type the connector wraps the refusal in.
 6. IF a connection attempt has not completed within `CONNECT_TIMEOUT` (30 seconds), THEN THE Connection_Factory SHALL abandon it and report the `timeout` kind.

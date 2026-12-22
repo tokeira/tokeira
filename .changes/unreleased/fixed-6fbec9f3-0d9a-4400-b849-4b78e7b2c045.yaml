@@ -1,0 +1,5 @@
+kind: fixed
+body: A worker's sticky queue is no longer listed among the task queues of its Worker Deployment Version, and no longer counts toward the version's limit of 100 task queues.
+time: 2026-12-22T15:15:00+00:00
+custom:
+    Slice: 6fbec9f3-0d9a-4400-b849-4b78e7b2c045

@@ -3264,7 +3264,10 @@ impl WorkflowService {
                             namespace_id,
                             deployment_name: DeploymentName(version.deployment_name.clone()),
                             build_id: tokeira_storage::BuildId(version.build_id.clone()),
-                            task_queue: req.task_queue.clone(),
+                            task_queue: registered_queue(
+                                &req.task_queue,
+                                req.normal_task_queue.as_deref(),
+                            ),
                             task_queue_type: DeploymentTaskQueueType::Nexus,
                             identity: req.worker_identity.clone(),
                         },
@@ -5962,7 +5965,10 @@ impl WorkflowService {
                             namespace_id: ctx.namespace_id()?,
                             deployment_name: DeploymentName(deployment.0.clone()),
                             build_id: tokeira_storage::BuildId(build_id.0.clone()),
-                            task_queue: req.task_queue.clone(),
+                            task_queue: registered_queue(
+                                &req.task_queue,
+                                req.normal_task_queue.as_deref(),
+                            ),
                             task_queue_type: DeploymentTaskQueueType::Workflow,
                             identity: req.worker_identity.clone(),
                         },
@@ -12155,6 +12161,16 @@ fn update_admitted_wait_not_supported() -> EdgeError {
 struct PinnedReactivation {
     version: tokeira_kernel::WorkerDeploymentVersionRef,
     reactivation: VersionReactivation,
+}
+
+/// The task queue that a poll registers for its version. A sticky queue belongs
+/// to the normal task queue that its poll names. Every worker process has a sticky
+/// queue of its own, so registering those would list them with the version's task
+/// queues and use up its limit of them
+/// (`service/matching/physical_task_queue_manager.go:820-822` and
+/// `common/tqid/task_queue_id.go:300-302 @ v1.32.0`).
+fn registered_queue(polled: &str, normal: Option<&str>) -> String {
+    normal.unwrap_or(polled).to_owned()
 }
 
 // The lock wait shares matching's jittered, buffered deadline even without

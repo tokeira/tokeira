@@ -613,8 +613,13 @@ each version started serving traffic and why a requested update failed.
     SHALL pass over a version that was polled or whose homes did not all
     answer, and SHALL ask about all the versions that could go in one round
     (`service/worker/workerdeployment/workflow.go:1574-1590 @ v1.32.0`).
-14. A poll on a sticky queue SHALL NOT stop the deletion of its version,
-    because a sticky queue is not one of the version's registered queues.
+14. A poll on a sticky queue SHALL register its version for the normal task
+    queue that the poll names, and never for the sticky queue. For example, a
+    version with 200 workers, each with its own sticky queue, has one workflow
+    task queue. A poll on a sticky queue SHALL NOT stop the deletion of its
+    version, because only polls of a registered queue count
+    (`service/matching/physical_task_queue_manager.go:820-822` and
+    `common/tqid/task_queue_id.go:300-302 @ v1.32.0`).
 15. WHEN a query is pinned to a drained version, THE runtime SHALL ask the
     home of the workflow's task queue for polls of that version for workflow
     tasks. THE runtime SHALL refuse the query as having no workers only if

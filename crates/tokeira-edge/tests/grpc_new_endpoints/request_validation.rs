@@ -3163,6 +3163,41 @@ fn deployment_poll(build: &str, queue: &str) -> Request<PollWorkflowTaskQueueReq
     })
 }
 
+/// A worker's sticky queue counts as the normal task queue that it belongs to, so
+/// it isn't one of the version's task queues and takes no place among them.
+#[tokio::test(start_paused = true)]
+async fn a_sticky_poll_registers_its_normal_task_queue() {
+    let sticky_poll = |build: &str| {
+        let mut poll = deployment_poll(build, "one-workers-cache");
+        let queue = poll.get_mut().task_queue.as_mut().unwrap();
+        queue.kind = enums::TaskQueueKind::Sticky as i32;
+        queue.normal_name = QUEUE.into();
+        poll
+    };
+    let normal = VersionTaskQueue {
+        name: QUEUE.into(),
+        task_queue_type: DeploymentTaskQueueType::Workflow,
+    };
+
+    // The version already has as many task queues as it may have.
+    let (grpc, store, key) = full_deployment().await;
+    let full = store.load_deployment(&key).await.unwrap().unwrap();
+    grpc.poll_workflow_task_queue(sticky_poll("b2"))
+        .await
+        .unwrap();
+    let polled = store.load_deployment(&key).await.unwrap().unwrap();
+    assert_eq!(polled.versions, full.versions);
+
+    // A worker's sticky poll can arrive before its poll of the normal queue.
+    let (grpc, store) = deployment_queues().await;
+    grpc.poll_workflow_task_queue(sticky_poll("b3"))
+        .await
+        .unwrap();
+    let record = store.load_deployment(&key).await.unwrap().unwrap();
+    let registered = &record.versions[&BuildId("b3".into())].polled_task_queues;
+    assert_eq!(registered.iter().collect::<Vec<_>>(), [&normal]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn first_poll_reports_version_and_task_queue_limits() {
     let (grpc, store, key) = full_deployment().await;

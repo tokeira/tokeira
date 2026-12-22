@@ -30,6 +30,7 @@ use tokeira_proto::{
         versioning_override::{Override, PinnedOverride, PinnedOverrideBehavior},
     },
     workflowservice::{
+        DeleteWorkerDeploymentVersionRequest, DeleteWorkerDeploymentVersionResponse,
         DescribeTaskQueueRequest, DescribeTaskQueueResponse,
         DescribeWorkerDeploymentVersionRequest, DescribeWorkerDeploymentVersionResponse,
         PollActivityTaskQueueRequest, PollActivityTaskQueueResponse, PollNexusTaskQueueRequest,
@@ -465,7 +466,8 @@ async fn enhanced_describe_selects_versions_and_types_even_without_tasks() -> Re
         ..Default::default()
     });
     let activity = TaskQueueType::Activity as i32;
-    req.task_queue_types = vec![activity];
+    let nexus = TaskQueueType::Nexus as i32;
+    req.task_queue_types = vec![activity, nexus];
     for report in [false, true] {
         req.report_stats = report;
         let response: DescribeTaskQueueResponse =
@@ -476,13 +478,110 @@ async fn enhanced_describe_selects_versions_and_types_even_without_tasks() -> Re
         for id in ["", "orders:blue"] {
             let version = &response.versions_info[id];
             assert_eq!(version.task_reachability, 0);
-            assert_eq!(version.types_info.len(), 1);
-            let stats = version.types_info[&activity].stats.as_ref();
-            assert_eq!(
-                stats.map(|s| s.approximate_backlog_count),
-                report.then_some(0)
-            );
+            assert_eq!(version.types_info.len(), 2);
+            for kind in [activity, nexus] {
+                let stats = version.types_info[&kind].stats.as_ref();
+                assert_eq!(
+                    stats.map(|s| s.approximate_backlog_count),
+                    report.then_some(0)
+                );
+            }
         }
+    }
+    engine.shutdown().await?;
+    Ok(())
+}
+
+// Reads the deprecated enhanced fields, which are the only per-version pollers.
+#[allow(deprecated)]
+#[tokio::test]
+async fn a_waiting_nexus_worker_shows_on_its_version_and_keeps_it() -> Result<()> {
+    let engine = start_engine(None).await?;
+    let endpoint = engine.endpoint();
+    let options = WorkerDeploymentOptions {
+        deployment_name: "orders".into(),
+        build_id: "blue".into(),
+        worker_versioning_mode: WorkerVersioningMode::Versioned as i32,
+    };
+    let poll = PollNexusTaskQueueRequest {
+        namespace: NAMESPACE.into(),
+        task_queue: task_queue("nexus"),
+        identity: "worker".into(),
+        deployment_options: Some(options.clone()),
+        ..Default::default()
+    };
+    let nexus = TaskQueueType::Nexus as i32;
+    let describes = async {
+        let version = loop {
+            match version_queues(&endpoint, "blue", true).await {
+                Ok(info) if !info.version_task_queues.is_empty() => break info,
+                Err(error) if error.code() != Code::NotFound => return Err(error.into()),
+                _ => tokio::task::yield_now().await,
+            }
+        };
+        assert_eq!(version.version_task_queues.len(), 1);
+        assert_eq!(version.version_task_queues[0].r#type, nexus);
+        assert!(version.version_task_queues[0].stats.is_some());
+
+        let basic = DescribeTaskQueueRequest {
+            namespace: NAMESPACE.into(),
+            task_queue: task_queue("nexus"),
+            task_queue_type: nexus,
+            report_stats: true,
+            ..Default::default()
+        };
+        let default: DescribeTaskQueueResponse =
+            try_call(&endpoint, "DescribeTaskQueue", basic.clone()).await?;
+        assert_eq!(default.pollers.len(), 1);
+        assert_eq!(default.pollers[0].identity, "worker");
+        assert_eq!(default.pollers[0].deployment_options, Some(options));
+        assert_eq!(default.stats.unwrap().approximate_backlog_count, 0);
+
+        let enhanced: DescribeTaskQueueResponse = try_call(
+            &endpoint,
+            "DescribeTaskQueue",
+            DescribeTaskQueueRequest {
+                api_mode: DescribeTaskQueueMode::Enhanced as i32,
+                versions: Some(TaskQueueVersionSelection {
+                    build_ids: vec!["orders.blue".into()],
+                    unversioned: true,
+                    ..Default::default()
+                }),
+                report_pollers: true,
+                task_queue_types: vec![nexus],
+                ..basic
+            },
+        )
+        .await?;
+        assert_eq!(enhanced.versions_info.len(), 2);
+        assert!(
+            enhanced.versions_info[""].types_info[&nexus]
+                .pollers
+                .is_empty()
+        );
+        assert_eq!(
+            enhanced.versions_info["orders:blue"].types_info[&nexus].pollers,
+            default.pollers
+        );
+
+        let refused = try_call::<_, DeleteWorkerDeploymentVersionResponse>(
+            &endpoint,
+            "DeleteWorkerDeploymentVersion",
+            DeleteWorkerDeploymentVersionRequest {
+                namespace: NAMESPACE.into(),
+                deployment_version: Some(deployment_version("blue")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+        assert!(refused.message().contains("active pollers"), "{refused:?}");
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = try_call::<_, PollNexusTaskQueueResponse>(&endpoint, "PollNexusTaskQueue", poll) => bail!("poll finished before the describes: {result:?}"),
+        result = tokio::time::timeout(STEP, describes) => result??,
     }
     engine.shutdown().await?;
     Ok(())

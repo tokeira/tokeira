@@ -147,8 +147,8 @@ These semantics are verified against `service/frontend/workflow_handler.go`,
 
 #### Acceptance Criteria
 
-1. WHEN a DescribeTaskQueue request is received, THE WorkflowServiceGrpc SHALL return one poller entry per worker identity observed on the specified task queue during the preceding five minutes.
-2. WHEN no worker identity has been observed on the specified task queue during the preceding five minutes, THE WorkflowServiceGrpc SHALL return an empty pollers list.
+1. WHEN a DescribeTaskQueue request is received, THE WorkflowServiceGrpc SHALL return one poller entry per worker identity observed polling the specified task queue for the requested type (workflow, activity or Nexus) during the preceding five minutes. An identity that polls for two deployment versions has one entry for each.
+2. WHEN no worker identity has been observed polling the specified task queue for the requested type during the preceding five minutes, THE WorkflowServiceGrpc SHALL return an empty pollers list.
 3. THE WorkflowServiceGrpc SHALL pass the request through Edge_Interceptors for authorization before returning the response.
 4. WHEN the same worker identity polls repeatedly, THE WorkflowServiceGrpc SHALL return one entry whose last_access_time reflects its latest poll observation.
 5. WHEN a poll returns a task or reaches its long-poll deadline, THE Edge_Layer SHALL refresh that identity's last_access_time at poll completion.

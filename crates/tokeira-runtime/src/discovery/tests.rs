@@ -470,7 +470,7 @@ async fn broker_retains_taken_identity_and_keeps_speculative_delivery_separate()
         .expire_offers(Instant::now() + Duration::from_secs(6))
         .await;
     broker
-        .publish_speculative_workflow_task(task.clone(), None)
+        .publish_speculative_workflow_task(task.clone(), TaskSource::Default, None)
         .await;
     broker
         .expire_offers(Instant::now() + Duration::from_secs(60))

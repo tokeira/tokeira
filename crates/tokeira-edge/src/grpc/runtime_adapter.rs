@@ -280,14 +280,21 @@ where
     async fn workflow_poller_scaling_decision(
         &self,
         queue: &tokeira_types::QueueKey,
+        normal_queue: Option<&tokeira_types::QueueKey>,
         matched: &tokeira_runtime::PollMatch,
         poll_started: tokio::time::Instant,
         recent_pollers: usize,
         sticky: bool,
     ) -> Option<i32> {
         self.runtime
-            .broker()
-            .poller_scaling_decision(queue, matched, poll_started, recent_pollers, sticky)
+            .workflow_poller_scaling_decision(
+                queue,
+                normal_queue,
+                matched,
+                poll_started,
+                recent_pollers,
+                sticky,
+            )
             .await
     }
 
@@ -466,8 +473,7 @@ where
         recent_pollers: usize,
     ) -> Option<i32> {
         self.runtime
-            .activity_broker()
-            .poller_scaling_decision(queue, matched, poll_started, recent_pollers)
+            .activity_poller_scaling_decision(queue, matched, poll_started, recent_pollers)
             .await
     }
 
@@ -506,6 +512,18 @@ where
     ) -> EdgeResult<tokeira_runtime::TaskQueueVersionStats> {
         self.runtime
             .task_queue_stats_by_version(queue, report_stats)
+            .await
+            .map_err(registry_error_to_edge)
+    }
+
+    async fn nexus_queue_stats_by_version(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: &TaskQueueName,
+        report_stats: bool,
+    ) -> EdgeResult<tokeira_runtime::TaskQueueVersionStats> {
+        self.runtime
+            .nexus_queue_stats_by_version(namespace_id, task_queue, report_stats)
             .await
             .map_err(registry_error_to_edge)
     }

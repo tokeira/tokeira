@@ -24,6 +24,7 @@ use crate::{
     broker::InMemoryBroker,
     deployment_registry::DeploymentRegistry,
     discovery::{PlacementQueueHomes, QueueHomeProvider},
+    poller_scaling::TaskSource,
     runtime::workflow_task::{
         directive_target_with_revision, resolve_workflow_task_target_version, use_ramping_version,
     },
@@ -179,6 +180,28 @@ impl WorkflowOfferDirective {
             use_ramping_version: use_ramping_version(state),
         }
     }
+
+    /// Whose statistics the run's workflow task belongs to while it waits. It
+    /// has a queue of its own when its dispatch row names a deployment
+    /// (`exact`), when the run is pinned to one or when it has a legacy build
+    /// (service/matching/task_queue_partition_manager.go:2122-2265 @ v1.32.0).
+    pub(crate) fn task_source(&self, exact: bool) -> TaskSource {
+        let pinned = self.behavior == VersioningBehavior::Pinned && self.deployment.is_some();
+        let legacy = self
+            .assigned_build_id
+            .as_ref()
+            .is_some_and(|build_id| !build_id.0.is_empty());
+        if exact || pinned || legacy {
+            TaskSource::Own
+        } else {
+            TaskSource::Default
+        }
+    }
+}
+
+/// [`WorkflowOfferDirective::task_source`] from the run's own state.
+pub(crate) fn workflow_task_source(state: &WorkflowState) -> TaskSource {
+    WorkflowOfferDirective::from_state(state).task_source(state.deployment.is_some())
 }
 
 /// Dispatch-row envelope plus the source operands needed for live sticky checks.
@@ -436,10 +459,12 @@ impl<R: RunRepository + 'static> WorkflowDelivery<R> {
         if let Some(reason) = unavailable {
             return Ok(WorkflowOfferOutcome::StickyUnavailable(reason));
         }
+        let exact = matches!(offer.hint.routing, WorkflowDispatchRouting::Exact { .. });
         let result = self
             .broker
             .admit_workflow_offer_at_home(
                 offer.hint.task.clone(),
+                offer.directive.task_source(exact),
                 source,
                 Some(offer.hint.scheduled_at),
                 None,

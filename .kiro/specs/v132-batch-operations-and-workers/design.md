@@ -377,9 +377,87 @@ and enhanced mode returns the selected totals
 (`service/matching/task_queue_partition_manager.go:1396-1477,1750-1822,1850-1863`,
 `service/matching/matching_engine.go:1687-1696,1744-1768 @ v1.32.0`).
 
+**Nexus statistics.** A Nexus queue finds its member versions and their shares the same
+way, from the membership recorded for the Nexus type. Its numbers come from the Nexus
+broker alone, which reads the rates of all member queues under one lock and stores no
+backlog. No dispatch row and no run is read. The Nexus take records a rate-limited match
+as the activity take does
+(`service/matching/physical_task_queue_manager.go:550-555,617-624,663-705 @ v1.32.0`).
+
+**Poller scaling.** The shares of a decision come from the same functions as a
+describe's. `Versions` divides the default queue's bands, and `polled_stats` returns the
+entry of the polled version. A describe counts durable rows. A decision may not read
+storage, so its counts come from the ready offers that this node holds. A node holds only
+part of a large backlog, so its count can be lower. That can change a decision only where
+the default queue or a legacy build keeps a remainder, because rounding up can leave
+nothing of a small count. A queue has one normal partition here, and a poll that names
+another is refused, so every decision may use the rates, which `1.32.0` leaves to the root
+partition.
+
+Each ready task carries its source, `Default` or `Own`, which is set once at admission
+from the run's routing. Moving a ready task to another version's queue changes its queue
+and not its source. A directive between nodes already carries what the source depends on,
+so the peer message has no field for it. A sticky queue has only a default queue, so
+everything on it is `Default`.
+
+| Task | Source |
+|---|---|
+| Pinned workflow task, or one whose dispatch row names a deployment | `Own` |
+| Workflow task that a legacy build directive routes | `Own` |
+| Activity on a deployment's or build's queue with no dispatch revision | `Own` |
+| Any other task | `Default` |
+
+`ReadyQueues` in `crates/tokeira-runtime/src/broker/ready.rs` holds the ready tasks of one
+tier and keeps their counts and creation times by source and priority. All changes to a
+queue go through it, so the counts can't miss one. It also finds the queues that share a
+name, because the default queue's tasks are spread over the versions they were routed to.
+A take therefore samples the backlog without walking the tasks. It does so under the lock
+of the take, so a slow start or another poll can't change what the match saw. Only a poll
+that will get a decision samples.
+
+The broker charges the polled queue's budget and copies the rates of the default and
+polled queues under one lock, and then releases it. The routing is looked up after that,
+from the deployments that the node last read for the namespace. The lookup never loads
+them, never waits for a load and doesn't keep them cached
+(`service/matching/task_queue_partition_manager.go:864-886,1356-1477 @ v1.32.0`).
+
+A start that looks for a waiting poller passes over sticky polls on a queue of the same
+name and leaves them waiting in order, because a sticky poll takes only its own worker's
+work (`service/matching/task_queue_partition_manager.go:739-760 @ v1.32.0`).
+
+**Pollers by type.** The edge's poller history has one read. It selects by namespace,
+queue name and task queue type, and returns each poller with the version of its queue.
+All three polls record their worker after the deadline check and before they register
+the version. The Nexus poll therefore records its worker at the same point as the
+other two.
+
+The history keeps the `deployment_options` and `worker_version_capabilities` of each
+worker's latest poll as they were sent, and a describe copies them out. They don't have to
+match the queue: an unversioned worker with options is on the default queue, and a sticky
+queue holds the workers of every version. Validation reads the same two fields
+(`service/matching/poller_history.go:60-71 @ v1.32.0`).
+
+**Recent pollers of a version.** The runtime's worker registry answers whether a version
+still has a poller, for the delete check and for queries pinned to a drained version. It
+keeps the same limits as the poller history: five minutes, and the 1,000 most recent
+identities of each queue. Neither question looks further back, and both ask only whether
+some poller is recent, which a full history still answers. The registry records only
+polls that name a version, of all three types
+(`service/matching/poller_history.go:12-14,30-51`,
+`service/worker/workerdeployment/version_activities.go:157-189 @ v1.32.0`).
+
 **Root partition.** The `DescribeTaskQueue` handler, when `report_stats` is set, parses the
 name with the `/_sys/<base>/<n>` form and refuses `n > 0` with the `1.32.0` text before
 reading the broker.
+
+**Order of describe checks.** The translator checks the queue's name, then the number of
+build IDs in a reachability request, then the kind of queue. The name checks are those of a
+workflow start without the rule on internal names, and only an enhanced describe refuses a
+`/_sys/` name. An enhanced describe answers for a whole queue, so it then refuses the
+sticky kind and what `tqid.PartitionFromProto` can't parse. A default describe goes on to
+the partition and worker-commands checks. An enhanced describe has already refused every
+`/_sys/` name, so the frontend's own text for a partition that isn't the root is never sent
+(`service/frontend/workflow_handler.go:3364-3396 @ v1.32.0`).
 
 **Worker-commands queues.** One edge function mirrors `tqid.PartitionFromProto`'s
 worker-commands branch (`common/tqid/task_queue_id.go:186-194 @ v1.32.0`): a non-root
@@ -519,17 +597,37 @@ remainder after subtracting only assigned shares. Each source contributes once.
 
 **Validates: Requirements 11.11, 11.12, 11.13**
 
+### Property 10b: The counts equal a recount of the ready tasks
+
+*For any* sequence of inserts, takes, claims, expiries and promotions over queues of two
+names, the sample for each queue SHALL equal one computed from the ready tasks: per
+source and priority, the count and the oldest age. A default count covers every queue of
+the name, and an own count covers the one queue.
+
+**Validates: Requirements 11a.3, 11a.4**
+
+### Property 10c: A poll's statistics are the ones a describe shows for its version
+
+*For any* bands of the default queue and of a version's own queue, and any current and
+ramping targets and percentage, the statistics of a poll SHALL equal the entry that a
+describe computes for the polled version from the same bands. For a legacy build they
+SHALL be its own bands less the shares given to versions, with a floor of zero.
+
+**Validates: Requirements 11a.2, 11a.7**
+
 ### Property 11: Refusals on partition names and worker-commands queues
 
 *For any* task queue name and kind, a stats describe on `/_sys/<base>/<n>` with `n > 0`
-returns the root-partition text and every other name does not; a workflow or activity
+returns the root-partition text and every other name does not; an enhanced describe
+returns the reserved-prefix text for any partition name, and otherwise the sticky or
+invalid-partition text by kind, whatever type it asks for; a workflow or activity
 poll, or a workflow, activity or unspecified-type describe, of kind `WORKER_COMMANDS`
 returns the non-zero-partition text for a partition `n > 0` and otherwise the
 worker-commands text naming its Go short task type and base name; a Nexus poll of kind
 `WORKER_COMMANDS` returns the non-zero-partition text for `n > 0` and is admitted on the
 root partition; and every other kind does not.
 
-**Validates: Requirements 12.1, 12.2, 14.1–14.5**
+**Validates: Requirements 12.1–12.4, 14.1–14.5**
 
 ## Error Handling
 
@@ -542,8 +640,12 @@ root partition; and every other kind does not.
 | Bad visibility query | `INVALID_ARGUMENT` | `invalid visibility query: <error>` |
 | Malformed worker query | `INVALID_ARGUMENT` | `malformed query: <reason>` |
 | Stats on a non-root partition | `INVALID_ARGUMENT` | `DescribeTaskQueue stats are only supported for the root partition` |
-| Workflow, activity or Nexus poll, or describe, on a worker-commands partition `n > 0` | `INVALID_ARGUMENT` | `worker-commands partitions cannot have non-zero partition ID. base name: <base>` |
-| Workflow/activity poll or describe on a worker-commands queue | `INVALID_ARGUMENT` | `worker-commands partitions must have nexus task type, got: <Workflow\|Activity>. base name: <name>` |
+| Describe with `report_task_reachability` and more than five build IDs | `INVALID_ARGUMENT` | `Too many build ids queried at once with ReportTaskReachability==true, limit: 5` |
+| Enhanced describe of any `/_sys/` name | `INVALID_ARGUMENT` | `task queue name cannot start with reserved prefix /_sys/` |
+| Enhanced describe of a sticky queue | `INVALID_ARGUMENT` | `Enhanced DescribeTaskQueue is not valid for a sticky queue, use api_mode=UNSPECIFIED or a normal queue.` |
+| Enhanced describe of a worker-commands queue, or of a queue that isn't sticky and has a normal name | `INVALID_ARGUMENT` | `Task Queue Partition invalid, use a different Task Queue or Task Queue Type` |
+| Workflow, activity or Nexus poll, or default describe, on a worker-commands partition `n > 0` | `INVALID_ARGUMENT` | `worker-commands partitions cannot have non-zero partition ID. base name: <base>` |
+| Workflow/activity poll or default describe on a worker-commands queue | `INVALID_ARGUMENT` | `worker-commands partitions must have nexus task type, got: <Workflow\|Activity>. base name: <name>` |
 | Malformed `target_executions` type | `INVALID_ARGUMENT` | uses Go short names: `... has type Activity, but operation <go type> requires Workflow` |
 | Unsupported worker-query form | `INVALID_ARGUMENT` | `operation is not supported: <reason>` |
 

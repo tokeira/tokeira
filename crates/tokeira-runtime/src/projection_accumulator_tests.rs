@@ -246,6 +246,7 @@ async fn projection_accumulator_runtime_reset_commits_from_materialized_state() 
                 new_run_id,
                 reapply_exclude_signal: false,
                 reapply_exclude_update: false,
+                reapply_exclude_nexus: false,
                 reapply_exclude_all: false,
                 post_reset_versioning_overrides: Vec::new(),
                 expected_current_run_key: None,

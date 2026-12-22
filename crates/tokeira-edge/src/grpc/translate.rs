@@ -77,9 +77,9 @@ pub(crate) use tokeira_runtime::MAX_ID_LENGTH_LIMIT;
 use tokeira_runtime::{
     ComputeConfigScalingGroupUpdate, CreateDeployment, CreateVersion, DeleteDeployment,
     DeleteVersion, DeploymentPage, DeploymentView, DescribeVersion, ListDeployments,
-    NewManagerIdentity, ScheduleError, SetCurrent, SetCurrentOutcome, SetManager,
-    SetManagerOutcome, SetRamping, SetRampingOutcome, UpdateComputeConfig, UpdateMetadata,
-    ValidateComputeConfig, VersionMetadataView, VersionView, cron_initial_backoff,
+    NewManagerIdentity, ResetReapplyExclusions, ScheduleError, SetCurrent, SetCurrentOutcome,
+    SetManager, SetManagerOutcome, SetRamping, SetRampingOutcome, UpdateComputeConfig,
+    UpdateMetadata, ValidateComputeConfig, VersionMetadataView, VersionView, cron_initial_backoff,
     go_quote::go_quote, retry::ActivityFailure,
 };
 use tokeira_storage::{
@@ -2288,10 +2288,6 @@ pub fn poll_request_to_edge(
     let task_queue = req.task_queue.clone().unwrap_or_default();
     validate_queue_partition(&task_queue, enums::TaskQueueType::Workflow as i32, false)
         .map_err(ProtoConversionError::InvalidArgument)?;
-    let versioning = poll_versioning_metadata(
-        req.deployment_options.is_some(),
-        req.worker_version_capabilities.as_ref(),
-    );
 
     let scoped_versioned = req.deployment_options.as_ref().is_some_and(|options| {
         enums::WorkerVersioningMode::try_from(options.worker_versioning_mode).ok()
@@ -2342,7 +2338,10 @@ pub fn poll_request_to_edge(
         worker_instance_key: req.worker_instance_key,
         worker_control_task_queue: req.worker_control_task_queue,
         scoped_versioned,
-        versioning,
+        versioning: crate::translate::PollVersioning {
+            deployment_options: req.deployment_options,
+            worker_version_capabilities: req.worker_version_capabilities,
+        },
         deployment,
         build_id,
         sticky_run: None,
@@ -2381,11 +2380,11 @@ fn versioning_behavior_from_proto(value: i32) -> Result<VersioningBehavior, Prot
 /// Poll admission must check the original capabilities even if VERSIONED
 /// options take precedence for routing.
 pub(crate) fn poll_versioning_metadata(
-    options_present: bool,
-    capabilities: Option<&proto_common::WorkerVersionCapabilities>,
+    versioning: &crate::translate::PollVersioning,
 ) -> WorkerVersioningMetadata {
+    let capabilities = versioning.worker_version_capabilities.as_ref();
     WorkerVersioningMetadata {
-        options_present,
+        options_present: versioning.deployment_options.is_some(),
         use_versioning: capabilities.is_some_and(|caps| caps.use_versioning),
         legacy_build_id_len: capabilities.map_or(0, |caps| caps.build_id.len()),
     }
@@ -2415,6 +2414,9 @@ pub(super) fn worker_stamp(stamp: proto_common::WorkerVersionStamp) -> WorkerVer
 // Legacy stamps and capabilities have a separate limit.workerBuildIdSize
 // budget (common/dynamicconfig/constants.go:500-506 @ v1.32.0).
 pub(super) const WORKER_BUILD_ID_SIZE_LIMIT: usize = 255;
+
+// limit.reachabilityQueryBuildIds (common/dynamicconfig/constants.go:581-586 @ v1.32.0).
+const REACHABILITY_BUILD_ID_LIMIT: usize = 5;
 
 /// The first fault wins even when options supersede the legacy route.
 /// Pass the pair only for VERSIONED options, retaining empty fields
@@ -3339,12 +3341,27 @@ pub(crate) fn validate_identity_length(identity: &str) -> Result<(), ProtoConver
 pub(crate) fn validate_user_task_queue(
     task_queue: Option<&taskqueue_proto::TaskQueue>,
 ) -> Result<&taskqueue_proto::TaskQueue, ProtoConversionError> {
+    let task_queue = validate_named_task_queue(task_queue, true)?;
+    reject_internal_per_ns_task_queue(&task_queue.name)?;
+    Ok(task_queue)
+}
+
+/// Check the names of a queue argument. `root` also refuses the name of a
+/// single partition (common/tqid/task_queue_validator.go:18-65,87-149 @ v1.32.0).
+fn validate_named_task_queue(
+    task_queue: Option<&taskqueue_proto::TaskQueue>,
+    root: bool,
+) -> Result<&taskqueue_proto::TaskQueue, ProtoConversionError> {
     let task_queue = task_queue.ok_or_else(|| invalid_argument("taskQueue is not set"))?;
     if task_queue.name.is_empty() {
         return Err(invalid_argument("missing task queue name"));
     }
-    crate::nexus_endpoint::validate_task_queue(&task_queue.name, MAX_ID_LENGTH_LIMIT)
-        .map_err(ProtoConversionError::InvalidArgument)?;
+    if root {
+        crate::nexus_endpoint::validate_task_queue(&task_queue.name, MAX_ID_LENGTH_LIMIT)
+            .map_err(ProtoConversionError::InvalidArgument)?;
+    } else if exceeds_id_length_limit(&task_queue.name) {
+        return Err(invalid_argument("taskQueue length exceeds limit"));
+    }
     if task_queue.kind == enums::TaskQueueKind::Sticky as i32
         && !task_queue.normal_name.is_empty()
         && exceeds_id_length_limit(&task_queue.normal_name)
@@ -3355,8 +3372,30 @@ pub(crate) fn validate_user_task_queue(
     }
     check_text("TaskQueue", &task_queue.normal_name)
         .map_err(ProtoConversionError::InvalidArgument)?;
-    reject_internal_per_ns_task_queue(&task_queue.name)?;
     Ok(task_queue)
+}
+
+/// Enhanced mode describes a whole queue, so it takes no sticky queue and no
+/// single partition. The name check refuses every partition name first, and
+/// v1.32.0's own text for one can't be reached
+/// (service/frontend/workflow_handler.go:3364-3396,
+/// common/tqid/task_queue_id.go:167-199 and service/frontend/errors.go:58-60 @ v1.32.0).
+fn validate_enhanced_describe_queue(
+    task_queue: &taskqueue_proto::TaskQueue,
+) -> Result<(), ProtoConversionError> {
+    if task_queue.kind == enums::TaskQueueKind::Sticky as i32 {
+        return Err(invalid_argument(
+            "Enhanced DescribeTaskQueue is not valid for a sticky queue, use api_mode=UNSPECIFIED or a normal queue.",
+        ));
+    }
+    if task_queue.kind == enums::TaskQueueKind::WorkerCommands as i32
+        || !task_queue.normal_name.is_empty()
+    {
+        return Err(invalid_argument(
+            "Task Queue Partition invalid, use a different Task Queue or Task Queue Type",
+        ));
+    }
+    Ok(())
 }
 
 /// Pair a start's search attributes with the outcome of the checks v1.31.0
@@ -6344,29 +6383,39 @@ pub fn get_history_reverse_response_to_proto(
 pub fn describe_task_queue_request_to_edge(
     req: workflowservice::DescribeTaskQueueRequest,
 ) -> Result<EdgeDescribeTaskQueueRequest, ProtoConversionError> {
-    let task_queue = req
-        .task_queue
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "DescribeTaskQueueRequest.task_queue",
-        ))?;
-
+    let enhanced = req.api_mode == enums::DescribeTaskQueueMode::Enhanced as i32;
     // Enhanced mode uses workflow for the matching request regardless
     // of the types selected for reporting (service/frontend/workflow_handler.go:3373-3379 @ v1.32.0).
-    let task_type = if req.task_queue_type == enums::TaskQueueType::Unspecified as i32
-        || req.api_mode == enums::DescribeTaskQueueMode::Enhanced as i32
-    {
+    let task_type = if enhanced || req.task_queue_type == enums::TaskQueueType::Unspecified as i32 {
         enums::TaskQueueType::Workflow as i32
     } else {
         req.task_queue_type
     };
-    validate_queue_partition(task_queue, task_type, req.report_stats)
-        .map_err(ProtoConversionError::InvalidArgument)?;
+    let task_queue = validate_named_task_queue(req.task_queue.as_ref(), enhanced)?;
+    // Both modes check this between the name and the kind of queue. It counts
+    // the build IDs as sent, repeats included
+    // (service/frontend/workflow_handler.go:3364-3396 @ v1.32.0).
+    if req.report_task_reachability
+        && req
+            .versions
+            .as_ref()
+            .is_some_and(|versions| versions.build_ids.len() > REACHABILITY_BUILD_ID_LIMIT)
+    {
+        return Err(ProtoConversionError::InvalidArgument(format!(
+            "Too many build ids queried at once with ReportTaskReachability==true, limit: {REACHABILITY_BUILD_ID_LIMIT}"
+        )));
+    }
+    if enhanced {
+        validate_enhanced_describe_queue(task_queue)?;
+    } else {
+        validate_queue_partition(task_queue, task_type, req.report_stats)
+            .map_err(ProtoConversionError::InvalidArgument)?;
+    }
 
     // An omitted selector requests the default build (unversioned without
     // assignment rules). An explicit empty selector selects nothing
     // (service/matching/matching_engine.go:1451-1454,1795-1805 @ v1.32.0).
-    let enhanced = (req.api_mode == enums::DescribeTaskQueueMode::Enhanced as i32).then(|| {
+    let enhanced = enhanced.then(|| {
         let mut selection =
             req.versions
                 .unwrap_or_else(|| taskqueue_proto::TaskQueueVersionSelection {
@@ -6466,9 +6515,8 @@ fn task_queue_partition_to_proto(
     }
 }
 
-// Deployment-aware pollers populate deployment_options; legacy worker-version
-// capabilities remain unset. Queue statistics are also exposed through the
-// deprecated task_queue_status backlog hint for older SDK readers.
+// Queue statistics are also exposed through the deprecated task_queue_status
+// backlog hint for older SDK readers.
 #[allow(deprecated)]
 pub fn describe_task_queue_response_to_proto(
     resp: EdgeDescribeTaskQueueResponse,
@@ -6538,14 +6586,8 @@ fn poller_to_proto(poller: crate::translate::PollerInfo) -> taskqueue_proto::Pol
         last_access_time: poller.last_access_time.map(to_proto_timestamp),
         identity: poller.identity,
         rate_per_second: poller.rate_per_second,
-        worker_version_capabilities: None,
-        deployment_options: poller.deployment.zip(poller.build_id).map(
-            |(deployment_name, build_id)| deployment_proto::WorkerDeploymentOptions {
-                deployment_name,
-                build_id,
-                worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
-            },
-        ),
+        worker_version_capabilities: poller.versioning.worker_version_capabilities,
+        deployment_options: poller.versioning.deployment_options,
     }
 }
 
@@ -6706,7 +6748,7 @@ pub fn reset_request_to_edge(
     // The frontend checks the reapply type after the execution and before
     // inspecting any post-reset operation, even when there are none
     // (service/frontend/workflow_handler.go:2405-2414 @ v1.32.0, :2395-2402 @ v1.31.0).
-    let (reapply_exclude_signal, reapply_exclude_update, reapply_exclude_all) =
+    let reapply_exclusions =
         reset_reapply_exclusions(req.reset_reapply_type, &req.reset_reapply_exclude_types)
             .map_err(ProtoConversionError::Internal)?;
 
@@ -6723,14 +6765,12 @@ pub fn reset_request_to_edge(
         reason: req.reason,
         workflow_task_finish_event_id: req.workflow_task_finish_event_id,
         request_id: non_empty(req.request_id),
-        reapply_exclude_signal,
-        reapply_exclude_update,
-        reapply_exclude_all,
+        reapply_exclusions,
         post_reset_versioning_overrides,
     })
 }
 
-/// Return `(exclude_signal, exclude_update, exclude_all)` or the reset's INTERNAL message.
+/// Return what a reset leaves out of its reapply, or its INTERNAL message.
 /// Only UNSPECIFIED defaults to ALL_ELIGIBLE. Using the generated getter
 /// would also default unknown wire values before the frontend can refuse them
 /// (common/enums/defaults.go:65-69, service/frontend/workflow_handler.go:2409-2412,
@@ -6738,7 +6778,7 @@ pub fn reset_request_to_edge(
 pub(crate) fn reset_reapply_exclusions(
     reapply_type: i32,
     exclude_types: &[i32],
-) -> Result<(bool, bool, bool), String> {
+) -> Result<ResetReapplyExclusions, String> {
     let reapply = enums::ResetReapplyType::try_from(reapply_type)
         .map_err(|_| format!("unknown reset reapply type: {reapply_type}"))?;
     let (exclude_signal, exclude_update) = match reapply {
@@ -6751,16 +6791,23 @@ pub(crate) fn reset_reapply_exclusions(
     let excluded = |kind: enums::ResetReapplyExcludeType| exclude_types.contains(&(kind as i32));
     let exclude_signal = exclude_signal || excluded(enums::ResetReapplyExcludeType::Signal);
     let exclude_update = exclude_update || excluded(enums::ResetReapplyExcludeType::Update);
-    // NONE excludes only signals and updates. Skipping the history walk
-    // requires every type, including the deprecated CANCEL_REQUEST
+    let exclude_nexus = excluded(enums::ResetReapplyExcludeType::Nexus);
+    // NONE excludes only signals and updates, so Nexus events need the exclude
+    // list. Skipping the history walk requires every type, including the
+    // deprecated CANCEL_REQUEST
     // (service/history/api/resetworkflow/api.go:233-259 @ v1.32.0,
     // service/history/ndc/workflow_resetter.go:730-734,1380-1391 @ v1.32.0).
     #[allow(deprecated)]
     let exclude_all = exclude_signal
         && exclude_update
-        && excluded(enums::ResetReapplyExcludeType::Nexus)
+        && exclude_nexus
         && excluded(enums::ResetReapplyExcludeType::CancelRequest);
-    Ok((exclude_signal, exclude_update, exclude_all))
+    Ok(ResetReapplyExclusions {
+        signal: exclude_signal,
+        update: exclude_update,
+        nexus: exclude_nexus,
+        all: exclude_all,
+    })
 }
 
 /// The first present config is enough to refuse a direct or batch reset.
@@ -8899,10 +8946,6 @@ pub fn poll_activity_request_to_edge(
     let task_queue = req.task_queue.clone().unwrap_or_default();
     validate_queue_partition(&task_queue, enums::TaskQueueType::Activity as i32, false)
         .map_err(ProtoConversionError::InvalidArgument)?;
-    let versioning = poll_versioning_metadata(
-        req.deployment_options.is_some(),
-        req.worker_version_capabilities.as_ref(),
-    );
 
     let scoped_versioned = req.deployment_options.as_ref().is_some_and(|options| {
         enums::WorkerVersioningMode::try_from(options.worker_versioning_mode).ok()
@@ -8949,7 +8992,10 @@ pub fn poll_activity_request_to_edge(
         worker_instance_key: req.worker_instance_key,
         worker_control_task_queue: req.worker_control_task_queue,
         scoped_versioned,
-        versioning,
+        versioning: crate::translate::PollVersioning {
+            deployment_options: req.deployment_options,
+            worker_version_capabilities: req.worker_version_capabilities,
+        },
         deployment,
         build_id,
         worker_rate_limit: req
@@ -11054,6 +11100,16 @@ mod tests {
         ) {
             let name = partition.map_or_else(|| base.clone(), |n| format!("/_sys/{base}/{n}"));
             let queue = taskqueue::TaskQueue { name, kind, ..Default::default() };
+            // An enhanced describe takes a whole normal queue only, whatever type it reports.
+            let refused_by_enhanced = if partition.is_some() {
+                Some("task queue name cannot start with reserved prefix /_sys/".to_owned())
+            } else {
+                match kind {
+                    2 => Some("Enhanced DescribeTaskQueue is not valid for a sticky queue, use api_mode=UNSPECIFIED or a normal queue.".to_owned()),
+                    3 => Some("Task Queue Partition invalid, use a different Task Queue or Task Queue Type".to_owned()),
+                    _ => None,
+                }
+            };
             let expected = |ty: i32, stats: bool| {
                 if kind == 3 {
                     if partition.is_some() {
@@ -11083,8 +11139,155 @@ mod tests {
             prop_assert_eq!(workflow.err().map(|e| e.to_string()), expected(1, false));
             prop_assert_eq!(activity.err().map(|e| e.to_string()), expected(2, false));
             prop_assert_eq!(nexus.err().map(|e| e.to_string()), expected(3, false));
-            prop_assert_eq!(describe.err().map(|e| e.to_string()), expected(if enhanced { 1 } else { task_type }, report_stats));
+            prop_assert_eq!(
+                describe.err().map(|e| e.to_string()),
+                if enhanced { refused_by_enhanced } else { expected(task_type, report_stats) }
+            );
         }
+    }
+
+    // The name comes first, then the sticky kind, then what no partition can be
+    // (service/frontend/workflow_handler.go:3364-3396 and
+    // common/tqid/task_queue_id.go:167-199 @ v1.32.0).
+    #[test]
+    fn enhanced_describe_checks_the_name_before_the_kind() {
+        let queue = |name: &str, kind: enums::TaskQueueKind, normal_name: &str| {
+            Some(taskqueue::TaskQueue {
+                name: name.to_owned(),
+                kind: kind as i32,
+                normal_name: normal_name.to_owned(),
+            })
+        };
+        let sticky = "Enhanced DescribeTaskQueue is not valid for a sticky queue, use api_mode=UNSPECIFIED or a normal queue.";
+        let invalid = "Task Queue Partition invalid, use a different Task Queue or Task Queue Type";
+        let reserved = "task queue name cannot start with reserved prefix /_sys/";
+        let too_long = "taskQueue length exceeds limit";
+        let long = "q".repeat(1001);
+        for (task_queue, expected) in [
+            (None, Some("taskQueue is not set")),
+            (
+                queue("", enums::TaskQueueKind::Sticky, "q"),
+                Some("missing task queue name"),
+            ),
+            (
+                queue(&long, enums::TaskQueueKind::Sticky, "q"),
+                Some(too_long),
+            ),
+            (
+                queue("/_sys/q/1", enums::TaskQueueKind::Sticky, "q"),
+                Some(reserved),
+            ),
+            (
+                queue("/_sys/q/0", enums::TaskQueueKind::Normal, ""),
+                Some(reserved),
+            ),
+            (
+                queue("s", enums::TaskQueueKind::Sticky, &long),
+                Some(too_long),
+            ),
+            (queue("s", enums::TaskQueueKind::Sticky, ""), Some(sticky)),
+            (queue("s", enums::TaskQueueKind::Sticky, "q"), Some(sticky)),
+            (
+                queue("q", enums::TaskQueueKind::Normal, "other"),
+                Some(invalid),
+            ),
+            (
+                queue("q", enums::TaskQueueKind::WorkerCommands, ""),
+                Some(invalid),
+            ),
+            (queue("q", enums::TaskQueueKind::Unspecified, ""), None),
+            (queue("q", enums::TaskQueueKind::Normal, ""), None),
+            // Only a start refuses this internal name.
+            (
+                queue("temporal-sys-per-ns-tq", enums::TaskQueueKind::Normal, ""),
+                None,
+            ),
+        ] {
+            let error =
+                describe_task_queue_request_to_edge(workflowservice::DescribeTaskQueueRequest {
+                    task_queue: task_queue.clone(),
+                    api_mode: enums::DescribeTaskQueueMode::Enhanced as i32,
+                    ..Default::default()
+                })
+                .err();
+            assert_eq!(
+                error.map(|error| error.to_string()).as_deref(),
+                expected,
+                "{task_queue:?}"
+            );
+        }
+    }
+
+    // The limit on build IDs comes after the name and before the kind, in both
+    // modes (service/frontend/workflow_handler.go:3364-3396 @ v1.32.0).
+    #[test]
+    fn describe_limits_the_build_ids_of_a_reachability_request() {
+        let limit =
+            "Too many build ids queried at once with ReportTaskReachability==true, limit: 5";
+        let reserved = "task queue name cannot start with reserved prefix /_sys/";
+        let stats = "DescribeTaskQueue stats are only supported for the root partition";
+        let long = "q".repeat(1001);
+        let six = ["a", "b", "c", "d", "e", "f"].as_slice();
+        let five = &six[..5];
+        for (name, kind, build_ids, reachability, default, enhanced) in [
+            ("q", 1, six, true, Some(limit), Some(limit)),
+            ("q", 1, ["a"; 6].as_slice(), true, Some(limit), Some(limit)),
+            ("q", 1, five, true, None, None),
+            ("q", 1, six, false, None, None),
+            ("sticky", 2, six, true, Some(limit), Some(limit)),
+            ("commands", 3, six, true, Some(limit), Some(limit)),
+            ("/_sys/q/1", 1, six, true, Some(limit), Some(reserved)),
+            ("/_sys/q/1", 1, five, true, Some(stats), Some(reserved)),
+            (
+                "",
+                1,
+                six,
+                true,
+                Some("missing task queue name"),
+                Some("missing task queue name"),
+            ),
+            (
+                &long,
+                1,
+                six,
+                true,
+                Some("taskQueue length exceeds limit"),
+                Some("taskQueue length exceeds limit"),
+            ),
+        ] {
+            for (api_mode, expected) in [
+                (enums::DescribeTaskQueueMode::Unspecified, default),
+                (enums::DescribeTaskQueueMode::Enhanced, enhanced),
+            ] {
+                let error = describe_task_queue_request_to_edge(
+                    workflowservice::DescribeTaskQueueRequest {
+                        task_queue: Some(taskqueue::TaskQueue {
+                            name: name.to_owned(),
+                            kind,
+                            ..Default::default()
+                        }),
+                        api_mode: api_mode as i32,
+                        report_stats: true,
+                        report_task_reachability: reachability,
+                        // The unversioned queue isn't a build ID.
+                        versions: Some(taskqueue::TaskQueueVersionSelection {
+                            build_ids: build_ids.iter().map(ToString::to_string).collect(),
+                            unversioned: true,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .err();
+                assert_eq!(
+                    error.map(|error| error.to_string()).as_deref(),
+                    expected,
+                    "{name} {kind} {build_ids:?} {reachability} {api_mode:?}"
+                );
+            }
+        }
+        let unset = describe_task_queue_request_to_edge(Default::default()).unwrap_err();
+        assert_eq!(unset.to_string(), "taskQueue is not set");
     }
 
     #[test]
@@ -13143,7 +13346,7 @@ mod tests {
         .expect("translation stages validation until after authentication");
         assert!(workflow.is_sticky);
         assert_eq!(workflow.normal_task_queue, None);
-        assert!(workflow.versioning.options_present);
+        assert!(workflow.versioning.deployment_options.is_some());
 
         let activity =
             poll_activity_request_to_edge(workflowservice::PollActivityTaskQueueRequest {
@@ -13160,7 +13363,12 @@ mod tests {
             .expect("translation stages validation until after authentication");
         assert!(activity.is_sticky);
         assert_eq!(activity.normal_task_queue, None);
-        assert!(activity.versioning.use_versioning);
+        assert!(
+            activity
+                .versioning
+                .worker_version_capabilities
+                .is_some_and(|capabilities| capabilities.use_versioning)
+        );
     }
 
     #[test]

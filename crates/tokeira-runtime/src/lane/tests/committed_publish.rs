@@ -353,6 +353,54 @@ async fn lane_publish_routes_an_activity_task_from_committed_state() {
     assert_eq!((lane_runnable, reload_runnable), (true, true));
 }
 
+// An auto-upgrade task waits on the current version's queue and still belongs
+// to the default queue's statistics. A pinned one belongs to its version's.
+#[tokio::test(start_paused = true)]
+async fn a_published_workflow_task_keeps_whose_statistics_it_belongs_to() {
+    for behavior in [VersioningBehavior::AutoUpgrade, VersioningBehavior::Pinned] {
+        for speculative in [false, true] {
+            let (mut state, registry) = versioned_run().await;
+            state.versioning_info.as_mut().unwrap().behavior = behavior;
+            let run_key = state.run_key;
+            let queue = QueueKey {
+                namespace_id: state.namespace_id,
+                task_queue: state.task_queue.clone(),
+                task_kind: TaskKind::Workflow,
+                deployment: None,
+                build_id: None,
+            };
+            let repo = MockRepo::new(LoadedRun::Existing(state), Vec::new());
+            let (publisher, brokers) = publisher(&repo, &registry);
+            let op = DispatchOp::EnqueueWorkflowTask {
+                queue: queue.clone(),
+                logical_seq: LogicalTaskSeq::ONE,
+                sticky_preferred: None,
+                normal_task_queue: None,
+                speculative,
+                priority: None,
+            };
+            publisher.publish(run_key, ShardId(0), &[op]).await.unwrap();
+            let (polled, matched) = crate::scope_poll_match(
+                None,
+                brokers.workflow.poll_workflow_task(
+                    &routed(queue),
+                    &WorkerIdentity(STICKY_WORKER.to_string()),
+                    StdDuration::ZERO,
+                ),
+            )
+            .await;
+            assert!(polled.unwrap().is_some());
+            let backlog = matched.unwrap().backlog;
+            let pinned = usize::from(behavior == VersioningBehavior::Pinned);
+            assert_eq!(
+                (backlog.default.total().0, backlog.own.total().0),
+                (1 - pinned, pinned),
+                "{behavior:?} {speculative}"
+            );
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PublicationClock(OffsetDateTime);
 impl Clock for PublicationClock {

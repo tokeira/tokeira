@@ -335,6 +335,19 @@ pub struct SignalWorkflowExecutionResponse {
     pub request_id: String,
 }
 
+/// The version fields of a worker's poll, as sent. Validation needs both,
+/// because a worker with deployment options can also send a legacy build.
+/// A describe returns both, even for a worker that isn't versioned
+/// (service/matching/poller_history.go:60-71 and
+/// service/matching/matching_engine.go:705-712,981-989,2748-2754 @ v1.32.0).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PollVersioning {
+    pub deployment_options:
+        Option<tokeira_proto::public::temporal::api::deployment::v1::WorkerDeploymentOptions>,
+    pub worker_version_capabilities:
+        Option<tokeira_proto::public::temporal::api::common::v1::WorkerVersionCapabilities>,
+}
+
 /// Inputs to versioning validation that the selected route cannot reconstruct.
 /// Even a worker using deployment options can also send a legacy build.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -370,7 +383,7 @@ pub struct PollWorkflowTaskQueueRequest {
     /// fields below, but cannot prove scoped Worker authority.
     pub scoped_versioned: bool,
     /// Retained until the poll target has been authorized.
-    pub versioning: WorkerVersioningMetadata,
+    pub versioning: PollVersioning,
     pub deployment: Option<DeploymentId>,
     pub build_id: Option<BuildId>,
     pub sticky_run: Option<RunKey>,
@@ -1001,7 +1014,7 @@ pub struct PollActivityTaskQueueRequest {
     /// True only for explicit `WorkerDeploymentOptions` in VERSIONED mode.
     pub scoped_versioned: bool,
     /// Retained until the poll target has been authorized.
-    pub versioning: WorkerVersioningMetadata,
+    pub versioning: PollVersioning,
     /// Worker Deployment selected by the poller's versioning options.
     pub deployment: Option<DeploymentId>,
     /// Build within `deployment` selected by the poller's versioning options.
@@ -1398,15 +1411,10 @@ pub struct ResetWorkflowExecutionRequest {
     pub reason: String,
     pub workflow_task_finish_event_id: i64,
     pub request_id: Option<String>,
-    /// Post-fork reapply exclusion, computed from the proto's `reset_reapply_type`
+    /// Post-fork reapply exclusions, computed from the proto's `reset_reapply_type`
     /// and `reset_reapply_exclude_types`
     /// (service/history/api/resetworkflow/api.go:233-259 @ v1.32.0).
-    pub reapply_exclude_signal: bool,
-    pub reapply_exclude_update: bool,
-    /// Skip the base's tail and later runs. A current base's termination
-    /// batch still participates in reapply
-    /// (service/history/ndc/workflow_resetter.go:179-203,730-734 @ v1.32.0).
-    pub reapply_exclude_all: bool,
+    pub reapply_exclusions: tokeira_runtime::ResetReapplyExclusions,
     /// Ordered options updates applied to the forked run before its first new WFT.
     pub post_reset_versioning_overrides: Vec<VersioningOverrideChange>,
 }
@@ -1628,10 +1636,7 @@ pub struct PollerInfo {
     pub identity: String,
     pub last_access_time: Option<OffsetDateTime>,
     pub rate_per_second: f64,
-    /// Deployment name reported by a versioned worker poll.
-    pub deployment: Option<String>,
-    /// Build ID reported by a versioned worker poll.
-    pub build_id: Option<String>,
+    pub versioning: PollVersioning,
 }
 
 #[derive(Clone, Debug, PartialEq)]

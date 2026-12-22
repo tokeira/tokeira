@@ -41,7 +41,8 @@ structures.
   `CountWorkers` and the query evaluation rule.
 - The task-queue work recorded at Ledger Tier 4.29 implements live backlog statistics,
   queue and fairness-key rate limits and poller scaling; this spec adds rates, the
-  rate-limiting flag, per-version statistics and the root-partition rule.
+  rate-limiting flag, per-version statistics, a scaling decision that follows them and
+  the root-partition rule.
 - `v132-standalone-activities` owns the activity batch operations
   (`TerminateActivitiesOperation`, `DeleteActivitiesOperation`,
   `CancelActivitiesOperation`), which are a Stock_Rejection at `1.32.0`.
@@ -602,20 +603,143 @@ and leave and whether a rate limit is holding them back.
     default describe reports 20 and the two deployment versions report 14 and 6
     (`service/matching/matching_engine.go:1615-1618,1631-1696,1744-1768`,
     `service/worker/workerdeployment/client.go:1746-1768,1780-1803 @ v1.32.0`).
+14. WHEN a describe reports the pollers of a type, THE response SHALL list the workers
+    that polled the queue for that type in the last five minutes and no others, for
+    workflow, activity and Nexus alike. A default describe SHALL list every version's
+    pollers together, and an enhanced one SHALL list each version's under its own entry
+    when `report_pollers` is set. A Nexus worker SHALL be listed even when registering
+    its version is then refused. For example, a Nexus worker of `orders:blue` waits on
+    queue `billing`. Describing `billing` for Nexus lists it with its deployment
+    options, and describing `billing` for workflow does not
+    (`service/matching/task_queue_partition_manager.go:832-835,1176-1196,1411-1450`,
+    `service/matching/matching_engine.go:1438-1589,2742-2755 @ v1.32.0`).
+15. THE `rate_per_second` of an activity poller SHALL be the `max_tasks_per_second` that
+    its latest poll sent, including 0. For an activity poll that sent none, and for
+    every workflow and Nexus poller, it SHALL be 100000
+    (`service/matching/poller_history.go:49-78`,
+    `service/matching/task_queue_partition_manager.go:59`,
+    `service/matching/matching_engine.go:705-712,981-989,2748-2754 @ v1.32.0`).
+    THE `deployment_options` and `worker_version_capabilities` of every poller SHALL be
+    those of its latest poll, unchanged, and absent when it sent none. For example, a
+    worker that opts out of versioning sends mode `UNVERSIONED` with deployment `orders`
+    and build `blue`. It is listed with those options, among the pollers of the default
+    queue (`service/matching/poller_history.go:60-71 @ v1.32.0`).
+16. WHEN a describe reports statistics of a Nexus queue, THE response SHALL give its add
+    and dispatch rates and its rate-limit flag under priority key 3, by the same rules
+    of versions and ramps as the other types. THE backlog count and age SHALL be zero,
+    because Nexus work goes straight to a poller and is never stored. The deployment
+    version describe SHALL report the same for the version's Nexus queues. For example,
+    two Nexus tasks arrive for `orders:blue` and a worker takes one. `orders:blue`
+    then reports an add rate twice its dispatch rate, with no backlog
+    (`service/matching/physical_task_queue_manager.go:617-624,663-705,963-990`,
+    `service/matching/matching_engine.go:1744-1768 @ v1.32.0`).
 
-### Requirement 12: Statistics on non-root partitions
+### Requirement 11a: Poller scaling decisions
 
-**User Story:** As an SDK user, I want a statistics request on a partition name refused
-as the targeted release refuses it.
+**User Story:** As a worker owner, I want the server to ask for more pollers only when
+my version of the worker has work waiting.
 
 #### Acceptance Criteria
 
-1. WHEN `DescribeTaskQueue` has `report_stats` and the task queue name is a non-root
-   partition name `/_sys/<base>/<n>` with `n` > 0, THE call SHALL fail with
+1. WHEN a poll gets a task, THE answer's poller scaling decision SHALL follow the first
+   of these rules that applies
+   (`service/matching/physical_task_queue_manager.go:880-942`,
+   `common/dynamicconfig/constants.go:1539-1562 @ v1.32.0`):
+   - The poll waited one second or more. The decision is one poller fewer.
+   - The polled queue has used its budget of ten decisions a second for each recent
+     poller. There is no decision.
+   - The version's statistics have a task older than 200 ms. The decision is one poller
+     more.
+   - The version's statistics have an add rate above 1.2 times the dispatch rate. The
+     decision is one poller more.
+   - There is no decision.
+
+   v1.32.0 skips the rate rule on a normal partition that isn't the root, which sees only
+   part of the queue's work (`service/matching/physical_task_queue_manager.go:924-929
+   @ v1.32.0`). That case can't arise in Tokeira. A queue has one partition, the root, and
+   both servers refuse a poll that names another
+   (`common/tqid/task_queue_validator.go:44-65,144-146 @ v1.32.0`).
+2. THE version's statistics SHALL be its own queue's, plus its share of the default
+   queue's by the rules of 11.11 and 11.12. THE default queue SHALL keep what those
+   shares leave. For example, a task that isn't pinned waits for two seconds. With
+   `orders:blue` current and no ramp, a poll of `orders:blue` is told to add a poller
+   and an unversioned poll is not, whichever of them takes the task. With a 30% ramp to
+   `orders:green`, polls of both versions are told to add one
+   (`service/matching/task_queue_partition_manager.go:864-886,1384-1477 @ v1.32.0`).
+3. THE backlog SHALL be what waited when the poll was matched. THE task that the poll
+   took SHALL be part of it, unless the poll was already waiting when the task arrived.
+   A task's age SHALL run from when it could first be dispatched, so an activity that is
+   offered again keeps its age (`service/matching/pri_task_reader.go:139-153`,
+   `service/matching/task_queue_partition_manager.go:848-851 @ v1.32.0`).
+4. THE queue that a task counts on SHALL be decided when the task is offered, and SHALL
+   stay the same when the task moves to another version's pollers. A pinned task counts
+   on its version's queue, and a pinned activity does so only where that version polls.
+   A task with a legacy build counts on that build's queue. Every other task counts on
+   the default queue
+   (`service/matching/task_queue_partition_manager.go:2122-2265 @ v1.32.0`).
+5. THE rates SHALL count an add on the queue that the task was routed to at the time,
+   and a dispatch on the queue that was polled. For example, four tasks arrive before
+   `orders:blue` becomes current. Their adds count in the rates of `orders:blue`
+   afterwards, as part of the default queue's
+   (`service/matching/physical_task_queue_manager.go:532,607-624,722 @ v1.32.0`).
+6. WHEN the poll is on a sticky queue, THE statistics SHALL be the sticky queue's,
+   divided by the routing of the normal queue that the poll names. With a current
+   version and no ramp, nothing is left and the poll is never told to add a poller.
+   With no current and no ramping version, or with no normal queue named, the sticky
+   queue keeps all of its work (`service/matching/user_data_manager.go:277-290`,
+   `service/matching/task_queue_partition_manager.go:1396-1409 @ v1.32.0`).
+7. WHEN the poll is on the queue of a legacy build that belongs to no deployment, THE
+   statistics SHALL be that queue's own, less the shares that the default queue gives to
+   versions (`service/matching/physical_task_queue_key.go:162-170`,
+   `service/matching/task_queue_partition_manager.go:1434-1465 @ v1.32.0`).
+8. WHEN the poll is a Nexus poll, THE decision SHALL use the rates alone, divided in the
+   same way, because Nexus work has no backlog
+   (`service/matching/physical_task_queue_manager.go:617-624 @ v1.32.0`).
+9. THE decision SHALL read no storage and SHALL wait for no read. It uses the routing
+   that the node holds, even past its refresh time. A node that holds none divides
+   nothing.
+
+### Requirement 12: Describes of partitions and sticky queues
+
+**User Story:** As an SDK user, I want a describe that needs a whole queue refused on a
+partition or a sticky queue, as the targeted release refuses it.
+
+#### Acceptance Criteria
+
+1. WHEN a default `DescribeTaskQueue` has `report_stats` and the task queue name is a
+   non-root partition name `/_sys/<base>/<n>` with `n` > 0, THE call SHALL fail with
    `INVALID_ARGUMENT` "DescribeTaskQueue stats are only supported for the root partition"
    (`service/matching/matching_engine.go:1607-1610 @ v1.32.0`;
    `tests/task_queue_stats_test.go:109-125`).
 2. WHEN the same request omits `report_stats`, THE call SHALL succeed.
+3. WHEN one of these rules applies to the task queue of an enhanced `DescribeTaskQueue`,
+   THE call SHALL fail with `INVALID_ARGUMENT` and the text of the first that applies,
+   with or without `report_stats`
+   (`service/frontend/workflow_handler.go:3364-3396`,
+   `service/frontend/errors.go:58-60`, `common/tqid/task_queue_validator.go:87-150`,
+   `common/tqid/task_queue_id.go:167-199 @ v1.32.0`):
+   - There is no task queue: "taskQueue is not set".
+   - The name is empty: "missing task queue name".
+   - The name is over 1,000 bytes: "taskQueue length exceeds limit".
+   - The name starts with `/_sys/`, as every partition name does: "task queue name
+     cannot start with reserved prefix /_sys/".
+   - The kind is sticky and the normal name is over 1,000 bytes: "taskQueue length
+     exceeds limit".
+   - The request is over the limit of 12.5, with its text.
+   - The kind is sticky: "Enhanced DescribeTaskQueue is not valid for a sticky queue,
+     use api_mode=UNSPECIFIED or a normal queue."
+   - The kind is worker-commands, or a queue that isn't sticky has a normal name: "Task
+     Queue Partition invalid, use a different Task Queue or Task Queue Type".
+4. WHEN a default `DescribeTaskQueue` names a sticky queue, THE call SHALL succeed and
+   list its pollers.
+5. WHEN `DescribeTaskQueue` has `report_task_reachability` and more than five
+   `versions.build_ids`, THE call SHALL fail with `INVALID_ARGUMENT` "Too many build ids
+   queried at once with ReportTaskReachability==true, limit: 5". Repeated IDs count, and
+   `unversioned` doesn't. Both modes check the queue's name first and make every other
+   check afterwards. The name checks of a default describe are those of 12.3 without the
+   reserved prefix. For example, a request with six build IDs for a sticky queue gets
+   this text in both modes (`service/frontend/workflow_handler.go:3364-3396`,
+   `common/dynamicconfig/constants.go:581-586 @ v1.32.0`).
 
 ### Requirement 13: Poller auto-enroll capability
 
@@ -653,9 +777,10 @@ queue refused, as the targeted release refuses it.
    SHALL fail with `INVALID_ARGUMENT` "worker-commands partitions cannot have non-zero
    partition ID. base name: <base>"; this check runs before the task-type check
    (`task_queue_id.go:186-189 @ v1.32.0`).
-3. WHEN `DescribeTaskQueue` names a task queue of kind `TASK_QUEUE_KIND_WORKER_COMMANDS`
-   with `task_queue_type` workflow, activity or unspecified (which the frontend treats as
-   workflow), THE call SHALL fail with the texts of criteria 1 and 2
+3. WHEN a default `DescribeTaskQueue` names a task queue of kind
+   `TASK_QUEUE_KIND_WORKER_COMMANDS` with `task_queue_type` workflow, activity or
+   unspecified (which the frontend treats as workflow), THE call SHALL fail with the
+   texts of criteria 1 and 2
    (`service/frontend/workflow_handler.go:3373-3375`;
    `client/matching/client_gen.go:199-202`; `matching_engine.go:1593-1596 @ v1.32.0`).
 4. WHEN `PollNexusTaskQueue` names a task queue of kind

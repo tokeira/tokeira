@@ -23,10 +23,10 @@ use tokeira_runtime::{
     AdmittedUpdateRequest, BatchOperationEntry, BatchOperationParams, BatchOperationState,
     BatchOperationStore, BatchOperationType, BatchProgressCounters, BatchResetTarget,
     BufferedQueryRegistry, DeleteWorkflowRequest, InMemoryBroker, JobId, LaneConfig, QueryResult,
-    ResetWorkflowResult, ScheduleStore, SignalWithStartResult, StartWorkflowResult,
-    TimerScannerConfig, TokeiraRuntime, UpdateLifecycleSnapshot, UpdateTransportResolution,
-    UpdateWaitPolicy, WorkerRegistry, WorkflowDeletion, WorkflowExecutionRef,
-    WorkflowTimeoutScannerConfig,
+    ResetReapplyExclusions, ResetWorkflowResult, ScheduleStore, SignalWithStartResult,
+    StartWorkflowResult, TimerScannerConfig, TokeiraRuntime, UpdateLifecycleSnapshot,
+    UpdateTransportResolution, UpdateWaitPolicy, WorkerRegistry, WorkflowDeletion,
+    WorkflowExecutionRef, WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{InMemoryStore, ProjectionContext, ProjectionRecord};
 use tokeira_types::{
@@ -59,8 +59,7 @@ enum RecordedCall {
         reason: String,
         post_reset_versioning_overrides: Vec<tokeira_kernel::VersioningOverrideChange>,
         request_id: String,
-        reapply_exclude_signal: bool,
-        reapply_exclude_update: bool,
+        reapply_exclusions: ResetReapplyExclusions,
     },
 }
 
@@ -314,8 +313,12 @@ impl WorkflowRuntimeApi for RecordingRuntime {
             reason: req.reason,
             post_reset_versioning_overrides: req.post_reset_versioning_overrides,
             request_id: req.request.request_id.0,
-            reapply_exclude_signal: req.reapply_exclude_signal,
-            reapply_exclude_update: req.reapply_exclude_update,
+            reapply_exclusions: ResetReapplyExclusions {
+                signal: req.reapply_exclude_signal,
+                update: req.reapply_exclude_update,
+                nexus: req.reapply_exclude_nexus,
+                all: req.reapply_exclude_all,
+            },
         })
         .await;
         Ok(ResetWorkflowResult {
@@ -1127,6 +1130,11 @@ async fn run_batch_operation_dispatches_delete_and_reset() {
 
     let reset_job = JobId("job-reset".to_string());
     let reset_token = tokio_util::sync::CancellationToken::new();
+    let excluded = ResetReapplyExclusions {
+        signal: true,
+        nexus: true,
+        ..Default::default()
+    };
     delete_store
         .create(BatchOperationEntry {
             job_id: reset_job.clone(),
@@ -1142,7 +1150,7 @@ async fn run_batch_operation_dispatches_delete_and_reset() {
                     ),
                     checks_membership: false,
                 }]),
-                reapply_exclusions: Ok((true, false, false)),
+                reapply_exclusions: Ok(excluded),
             },
             state: BatchOperationState::Running,
             start_time: time::OffsetDateTime::now_utc(),
@@ -1200,22 +1208,17 @@ async fn run_batch_operation_dispatches_delete_and_reset() {
         .filter_map(|call| match call {
             RecordedCall::Reset {
                 request_id,
-                reapply_exclude_signal,
-                reapply_exclude_update,
+                reapply_exclusions,
                 ..
-            } => Some((
-                request_id.clone(),
-                *reapply_exclude_signal,
-                *reapply_exclude_update,
-            )),
+            } => Some((request_id.clone(), *reapply_exclusions)),
             _ => None,
         })
         .collect();
     assert_eq!(
         resets,
         [
-            (expected_request_id.clone(), true, false),
-            (expected_request_id, true, false),
+            (expected_request_id.clone(), excluded),
+            (expected_request_id, excluded),
         ]
     );
 }
@@ -1255,7 +1258,7 @@ async fn batch_reset_fails_each_workflow_on_a_refused_post_reset_operation() {
         target: BatchResetTarget::FirstWorkflowTask,
         reason: "reset reason".to_string(),
         post_reset_overrides: Err("must provide version if override is pinned.".to_string()),
-        reapply_exclusions: Ok((false, false, false)),
+        reapply_exclusions: Ok(ResetReapplyExclusions::default()),
     })
     .await;
 }

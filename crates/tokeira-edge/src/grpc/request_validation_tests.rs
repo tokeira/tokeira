@@ -3487,7 +3487,7 @@ proptest! {
                 ..Default::default()
             },
         ).unwrap();
-        for (metadata, scope, name, build) in [
+        for (versioning, scope, name, build) in [
             (
                 wf.versioning,
                 wf.scoped_versioned,
@@ -3508,7 +3508,7 @@ proptest! {
             ),
         ] {
             let error = crate::workflow_service::validate_poll_versioning(
-                metadata, false, None, scope, name, build,
+                &versioning, false, None, scope, name, build,
             ).err().map(tonic::Status::from);
             prop_assert_eq!(error.as_ref().map(tonic::Status::message), expected);
             if let Some(error) = error {

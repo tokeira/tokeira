@@ -31,9 +31,10 @@
 - [x] 4.6 Update `cluster_info_to_proto` in `crates/tokeira-edge/src/grpc/translate.rs` to populate `supported_clients` from `ClusterInfo`, set `version_info` with server version, and set `history_shard_count` from `ClusterInfo.shard_count`
 - [x] 4.7 Fix all compilation errors from the new fields on `NamespaceDescription` and `ClusterInfo` — update all construction sites in tests and application code
 
-## Task 5: DescribeTaskQueue documentation
+## Task 5: DescribeTaskQueue version fields
 
-- [x] 5.1 Add documentation comments to `describe_task_queue_response_to_proto` in `crates/tokeira-edge/src/grpc/translate.rs` explaining that `worker_version_capabilities` and `versions_info` are intentionally unsupported, referencing Feature 5 (edge-worker-versioning-transport)
+- [x] 5.1 Return the version fields of each poller and `versions_info`
+  - DONE by tasks 3.9c and 3.9l of `v132-batch-operations-and-workers`.
 
 ## Task 6: Property-based tests for pending entity proto translation
 

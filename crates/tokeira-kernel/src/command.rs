@@ -933,6 +933,12 @@ pub struct ResetRequest {
     /// Exclude updates from the post-fork event reapply.
     #[serde(default)]
     pub reapply_exclude_update: bool,
+    /// Exclude Nexus operation events from the post-fork event reapply. Only
+    /// the exclude list sets it: the deprecated `NONE` and `SIGNAL` reapply
+    /// types keep Nexus events
+    /// (service/history/api/resetworkflow/api.go:233-259 @ v1.32.0).
+    #[serde(default)]
+    pub reapply_exclude_nexus: bool,
     /// Excluding every type skips the base's tail and all later runs. If the
     /// base is current, child events and options updates flushed by termination
     /// are still eligible for reapply
@@ -1945,6 +1951,8 @@ pub struct WorkflowTaskFailedRequest {
     /// chain. Excluding all skips that walk, but when the base is current
     /// its termination can still flush child and options events for reapply
     /// (service/history/ndc/workflow_resetter.go:179-203,730-734,1038-1102 @ v1.32.0).
+    /// Empty for a [`ResetFork`](crate::ResetFork), which carries its events
+    /// with their original times.
     #[serde(default)]
     pub reset_reapply: Vec<HistoryEventKind>,
     /// Persisted History Size of the run this command applies to. Used only

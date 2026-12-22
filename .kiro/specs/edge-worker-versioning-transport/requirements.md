@@ -32,7 +32,7 @@ The kernel stays pure. Rule evaluation happens in the edge/runtime layer when co
 - **DeploymentId**: Identifier grouping a set of workers into a deployment, used together with BuildId for versioned task routing.
 - **Reachability**: The computed state of a Build ID — REACHABLE (may get new work via assignment rules or redirect chains) or unreachable (empty reachability list; not referenced by any rule; open-workflow-based classification deferred to DSQL storage spec).
 - **WorkflowState**: The `tokeira_kernel::state::WorkflowState` struct that holds durable summary state for a workflow run, including `deployment` and `build_id`.
-- **WorkerRegistry**: The `tokeira_runtime::worker_registry::WorkerRegistry` that tracks active worker version metadata and last-seen times per (identity, namespace, task_queue), and can answer recent-poller queries by build ID.
+- **WorkerRegistry**: The `tokeira_runtime::worker_registry::WorkerRegistry` that keeps the recent pollers of each deployment version, by queue and type of task, and answers whether a version has one. It records no poll without a deployment (`runtime-worker-versioning`, Requirement 1).
 - **Upstream_Proto**: The Temporal API protobuf definitions at version 1.43.0.
 
 ## Requirements

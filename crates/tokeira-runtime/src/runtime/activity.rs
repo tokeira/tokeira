@@ -3899,6 +3899,73 @@ pub(crate) mod tests {
         assert!(after_revision > before_revision);
     }
 
+    // A pinned activity belongs to its version's statistics only where that
+    // version polls. Elsewhere it is routed, and counted, as unpinned
+    // (service/matching/task_queue_partition_manager.go:2186-2239 @ v1.32.0).
+    #[tokio::test]
+    async fn a_pinned_activity_counts_for_its_version_only_where_it_polls() {
+        for pinned_version_polls in [false, true] {
+            for current in [None, Some("current")] {
+                let repo = Arc::new(InMemoryStore::default());
+                let registry = DeploymentRegistry::new(repo, Default::default());
+                let state = pinned_state();
+                let namespace_id = state.namespace_id;
+                let register = async |build_id| {
+                    register_activity_version(
+                        &registry,
+                        namespace_id,
+                        "deployment",
+                        build_id,
+                        "activity-task-queue",
+                    )
+                    .await;
+                };
+                if pinned_version_polls {
+                    register("pinned").await;
+                }
+                if let Some(current) = current {
+                    register(current).await;
+                    set_current_activity_version(&registry, namespace_id, "deployment", current)
+                        .await;
+                }
+                let source = QueueKey {
+                    namespace_id,
+                    ..activity_queue(None, None)
+                };
+                let (queue, dispatch_revision) =
+                    route_activity_task_queue(Some(&registry), &state, source, 0)
+                        .await
+                        .unwrap();
+                let broker = InMemoryActivityBroker::default();
+                let task = DispatchableActivityTask {
+                    run_key: state.run_key,
+                    queue: queue.clone(),
+                    activity_id: "activity".into(),
+                    schedule_event_id: 5,
+                    attempt: 1,
+                    stamp: 0,
+                    dispatch_revision,
+                    priority: None,
+                    order: None,
+                };
+                broker.publish_activity_task(task, None).await.unwrap();
+                let (polled, matched) = crate::scope_poll_match(
+                    None,
+                    broker.poll_activity_task(&queue, tokio::time::Duration::ZERO),
+                )
+                .await;
+                assert!(polled.unwrap().is_some());
+                let backlog = matched.unwrap().backlog;
+                let own = usize::from(pinned_version_polls);
+                assert_eq!(
+                    (backlog.default.total().0, backlog.own.total().0),
+                    (1 - own, own),
+                    "{queue:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn an_activity_on_the_effective_deployment_never_requests_a_transition() {
         for (state, name, build) in [

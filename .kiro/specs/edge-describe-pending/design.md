@@ -9,7 +9,7 @@ The work is organized into five components:
 2. Proto translation — map pending DTOs to proto `PendingActivityInfo`, `PendingChildExecutionInfo`, `PendingWorkflowTaskInfo`
 3. ExecutionResolver implementations — extract pending data from `WorkflowState` when building descriptions
 4. Namespace and cluster info cosmetic fixes — set archival to disabled, populate clusters, version info, shard count
-5. DescribeTaskQueue documentation — explicit comments on unsupported versioning fields
+5. DescribeTaskQueue version fields — owned by `v132-batch-operations-and-workers`
 
 The kernel is not modified. All data already exists in `WorkflowState` — the changes are purely in the edge layer and the `ExecutionResolver` implementations that bridge runtime state to edge DTOs.
 
@@ -402,50 +402,9 @@ pub fn new(cluster_name: impl Into<String>) -> Self {
 - `crates/tokeira-edge/src/operator_service.rs` — add fields to `ClusterInfo`, update `InMemoryOperatorApi::new`
 - `crates/tokeira-edge/src/workflow_service.rs` — update `namespace_to_description` helper
 
-### Component 5: DescribeTaskQueue documentation
+### Component 5: DescribeTaskQueue version fields
 
-**Problem:** `describe_task_queue_response_to_proto` silently sets `worker_version_capabilities: None` and `versions_info: Default::default()` without explaining why.
-
-**Design:**
-
-Add explicit documentation comments:
-
-```rust
-pub fn describe_task_queue_response_to_proto(
-    resp: EdgeDescribeTaskQueueResponse,
-) -> workflowservice::DescribeTaskQueueResponse {
-    workflowservice::DescribeTaskQueueResponse {
-        pollers: resp
-            .pollers
-            .into_iter()
-            .map(|poller| {
-                tokeira_proto::public::temporal::api::taskqueue::v1::PollerInfo {
-                    last_access_time: poller.last_access_time.map(to_proto_timestamp),
-                    identity: poller.identity,
-                    rate_per_second: poller.rate_per_second,
-                    // Tokeira does not yet support worker versioning capabilities
-                    // on pollers. This field will be populated when worker versioning
-                    // transport is implemented (Feature 5: edge-worker-versioning-transport).
-                    worker_version_capabilities: None,
-                }
-            })
-            .collect(),
-        task_queue_status: resp.backlog_count_hint.map(|backlog_count_hint| {
-            tokeira_proto::public::temporal::api::taskqueue::v1::TaskQueueStatus {
-                backlog_count_hint,
-                ..Default::default()
-            }
-        }),
-        // Tokeira does not yet support task queue versioning info.
-        // This field will be populated when worker versioning transport
-        // is implemented (Feature 5: edge-worker-versioning-transport).
-        versions_info: Default::default(),
-    }
-}
-```
-
-**Files changed:**
-- `crates/tokeira-edge/src/grpc/translate.rs` — add documentation comments to `describe_task_queue_response_to_proto`
+The poller history keeps the version fields that each worker sent, and `poller_to_proto` returns them. Enhanced mode fills `versions_info`. The [task-queue design](../v132-batch-operations-and-workers/design.md) covers both.
 
 ## Data Models
 

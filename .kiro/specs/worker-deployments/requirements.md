@@ -548,7 +548,11 @@ deployment.
 11. IF `DeleteWorkerDeploymentVersion` targets a Version that is Current or Ramping, THEN
     THE Edge SHALL return `FAILED_PRECONDITION`.
 12. IF `DeleteWorkerDeploymentVersion` targets a Version with active pollers, THEN THE
-    Edge SHALL return `FAILED_PRECONDITION`.
+    Edge SHALL return `FAILED_PRECONDITION`. A workflow, an activity and a Nexus poll
+    each make their worker an active poller for the five minutes after the poll. For
+    example, a Version whose only worker polls for Nexus tasks cannot be deleted until
+    five minutes after that worker's last poll
+    (`service/worker/workerdeployment/version_activities.go:157-189 @ v1.32.0`).
 13. IF `DeleteWorkerDeploymentVersion` targets a Version that is still draining AND
     `skip_drainage` is false, THEN THE Edge SHALL return `FAILED_PRECONDITION`; WHEN
     `skip_drainage` is true, THE Edge SHALL bypass the drainage precondition.

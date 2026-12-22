@@ -1,11 +1,12 @@
 use proptest::prelude::*;
 use time::OffsetDateTime;
 use tokeira_kernel::{
-    AdmittedUpdateRequest, HistoryEvent, HistoryEventKind, UpdateAdmittedOrigin, UpdateEventOutcome,
+    AdmittedUpdateRequest, HistoryEvent, HistoryEventKind, NexusTimeoutType, UpdateAdmittedOrigin,
+    UpdateEventOutcome,
 };
 use tokeira_types::{Payload, Payloads};
 
-use crate::lane::collect_reset_reapply;
+use crate::{ResetReapplyExclusions, lane::collect_reset_reapply};
 
 fn request(update_id: &str, extra: &[u8]) -> AdmittedUpdateRequest {
     AdmittedUpdateRequest {
@@ -117,7 +118,11 @@ proptest! {
                 .filter_map(|(kind, _)| kind)
                 .collect()
         };
-        prop_assert_eq!(collect_reset_reapply(&base, fork, false, exclude_update), expected);
+        let exclusions = ResetReapplyExclusions {
+            update: exclude_update,
+            ..Default::default()
+        };
+        prop_assert_eq!(collect_reset_reapply(&base, fork, exclusions), expected);
     }
 }
 
@@ -144,8 +149,116 @@ fn excluding_signals_and_updates_keeps_child_events() {
     };
     let base = history(vec![signaled.clone(), failed.clone()]);
     assert_eq!(
-        collect_reset_reapply(&base, 0, false, false),
+        collect_reset_reapply(&base, 0, ResetReapplyExclusions::default()),
         vec![signaled, failed.clone()]
     );
-    assert_eq!(collect_reset_reapply(&base, 0, true, true), vec![failed]);
+    let none = ResetReapplyExclusions {
+        signal: true,
+        update: true,
+        ..Default::default()
+    };
+    assert_eq!(collect_reset_reapply(&base, 0, none), vec![failed]);
+}
+
+// The start and every outcome are reapplied unless Nexus is excluded. The
+// schedule and the cancel-request events never are
+// (components/nexusoperations/events.go @ v1.32.0).
+#[test]
+fn only_the_nexus_exclusion_drops_what_a_handler_did() {
+    let operation_id = String::from("request");
+    let failure = Payload::new(b"failure".to_vec());
+    let reapplied = vec![
+        HistoryEventKind::NexusOperationStarted {
+            operation_id: operation_id.clone(),
+            scheduled_event_id: 1,
+            operation_token: "token".into(),
+            links: Vec::new(),
+        },
+        HistoryEventKind::NexusOperationCompleted {
+            operation_id: operation_id.clone(),
+            scheduled_event_id: 1,
+            result: Payloads::default(),
+            links: Vec::new(),
+        },
+        HistoryEventKind::NexusOperationFailed {
+            operation_id: operation_id.clone(),
+            scheduled_event_id: 1,
+            failure: failure.clone(),
+        },
+        HistoryEventKind::NexusOperationCanceled {
+            operation_id: operation_id.clone(),
+            scheduled_event_id: 1,
+            endpoint: "endpoint".into(),
+            service: "service".into(),
+            operation: "operation".into(),
+            operation_token: "token".into(),
+        },
+        HistoryEventKind::NexusOperationCanceledWithFailure {
+            operation_id: operation_id.clone(),
+            scheduled_event_id: 1,
+            failure: failure.clone(),
+        },
+        HistoryEventKind::NexusOperationTimedOut {
+            operation_id: operation_id.clone(),
+            scheduled_event_id: 1,
+            endpoint: "endpoint".into(),
+            service: "service".into(),
+            operation: "operation".into(),
+            operation_token: "token".into(),
+            timeout_type: NexusTimeoutType::ScheduleToClose,
+        },
+    ];
+    let mut kinds = vec![
+        HistoryEventKind::NexusOperationScheduled {
+            workflow_task_completed_event_id: 1,
+            operation_id,
+            endpoint: "endpoint".into(),
+            endpoint_id: "endpoint-id".into(),
+            service: "service".into(),
+            operation: "operation".into(),
+            input: Payloads::default(),
+            nexus_header: Default::default(),
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: None,
+        },
+        HistoryEventKind::NexusOperationCancelRequested {
+            scheduled_event_id: 1,
+            workflow_task_completed_event_id: 1,
+        },
+        HistoryEventKind::NexusOperationCancelRequestCompleted {
+            requested_event_id: 2,
+            scheduled_event_id: 1,
+        },
+        HistoryEventKind::NexusOperationCancelRequestFailed {
+            requested_event_id: 2,
+            scheduled_event_id: 1,
+            failure,
+        },
+    ];
+    kinds.extend(reapplied.clone());
+    let base = history(kinds);
+    let signals_and_updates = ResetReapplyExclusions {
+        signal: true,
+        update: true,
+        ..Default::default()
+    };
+    for kept in [ResetReapplyExclusions::default(), signals_and_updates] {
+        assert_eq!(collect_reset_reapply(&base, 0, kept), reapplied);
+    }
+    let nexus = ResetReapplyExclusions {
+        nexus: true,
+        ..Default::default()
+    };
+    let all = ResetReapplyExclusions {
+        all: true,
+        ..Default::default()
+    };
+    for dropped in [nexus, all] {
+        assert_eq!(collect_reset_reapply(&base, 0, dropped), []);
+    }
+    assert_eq!(
+        collect_reset_reapply(&base, 5, ResetReapplyExclusions::default()),
+        reapplied[1..]
+    );
 }

@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeTaskQueue refuses a reachability request for more than five build IDs, and a task queue whose name is empty or too long.
+time: 2026-12-22T00:00:00+00:00
+custom:
+    Slice: 89adf62b-70e0-4500-a121-33dc98cabc05

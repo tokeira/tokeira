@@ -275,7 +275,7 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       `worker_commands_and_partition_errors_reach_the_caller_verbatim` pins the wire errors.
   - [x] 3.7 Property test: Property 11 — refusals on partition names and worker-commands queues
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 11: refusals on partition names and worker-commands queues`
-    - _Requirements: 12.1, 12.2, 14.1–14.5_
+    - _Requirements: 12.1–12.4, 14.1–14.5_
     - DONE. `property_partition_and_worker_commands_refusals` covers partition
       and task type precedence, including Nexus and enhanced describes.
   - [x] 3.8 Poller groups and auto-enroll stay stock
@@ -308,6 +308,57 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       covers empty queues and selection defaults. `describes_share_unpinned_work_once_per_version`
       compares the default and enhanced responses with deployment describes.
       The `fixed` fragment covers selection and backlog attribution.
+  - [x] 3.9e List Nexus pollers and report Nexus rates in both describe modes
+    - _Requirements: 11.14, 11.16_
+    - DONE. `describe_lists_nexus_pollers_by_version_apart_from_the_other_types`
+      covers both modes, `a_nexus_worker_shows_as_a_poller_even_when_its_version_is_refused`
+      the recording order, and
+      `nexus_rates_stay_with_the_version_that_did_the_work_and_show_no_backlog` the
+      statistics and the deployment version describe.
+      `a_waiting_nexus_worker_shows_on_its_version_and_keeps_it` runs the engine.
+  - [x] 3.9f Report the rate each poller sent
+    - _Requirements: 11.15_
+    - DONE. `describe_reports_the_rate_each_poller_sent` covers a limit, a zero and an
+      absent rate.
+  - [x] 3.9g Bound the runtime's recent pollers of a version
+    - _Requirements: 11.14_
+    - DONE. `bounds_never_change_whether_a_version_is_polled` compares the bounded
+      registry with a history of every poll.
+  - [x] 3.9h Decide poller scaling from the polled version's share
+    - _Requirements: 11a.1–11a.9_
+    - DONE. `aged_unpinned_work_counts_for_the_current_version_alone`,
+      `a_ramp_divides_the_aged_backlog`, `a_version_outside_routing_counts_only_its_pinned_work`
+      and `adds_from_before_a_promotion_count_for_the_current_version` run on workflow and
+      activity queues. `every_delivery_keeps_whose_statistics_a_task_belongs_to`,
+      `a_published_workflow_task_keeps_whose_statistics_it_belongs_to` and
+      `a_pinned_activity_counts_for_its_version_only_where_it_polls` cover each way in.
+      `a_decision_follows_the_routing_of_the_queue_it_is_for` covers sticky queues, and
+      `nexus_scaling_divides_rates_by_the_routing_held_and_reads_none` counts the
+      repository's reads with the routing absent, loaded and out of date.
+  - [x] 3.9i Property test for the counts of ready tasks
+    - Tag: `// Feature: v132-batch-operations-and-workers, Property 10b: the counts equal a recount of the ready tasks`
+    - _Requirements: 11a.3, 11a.4_
+    - DONE. `counts_follow_every_way_in_and_out` recounts every queue after each step.
+  - [x] 3.9j Property test for a poll's statistics
+    - Tag: `// Feature: v132-batch-operations-and-workers, Property 10c: a poll's statistics are the ones a describe shows for its version`
+    - _Requirements: 11a.2, 11a.7_
+    - DONE. `a_poll_reads_the_statistics_that_a_describe_shows` compares both on random
+      bands and routing.
+  - [x] 3.9k Refuse an enhanced describe of a sticky queue or a partition
+    - _Requirements: 12.3, 12.4_
+    - DONE. `enhanced_describe_checks_the_name_before_the_kind` covers each text and their
+      order. Property 11 covers both modes over names, kinds and types, and
+      `describe_sticky_task_queue_keeps_the_pollers_deployment_options` shows that the
+      default mode still answers for a sticky queue.
+  - [x] 3.9l List each poller with the version fields it sent
+    - _Requirements: 11.15_
+    - DONE. `describe_returns_the_version_fields_each_worker_sent` polls all three types
+      as versioned, unversioned, unspecified, legacy and opted-out workers, after a first
+      poll that sends nothing.
+  - [x] 3.9m Limit the build IDs of a reachability request
+    - _Requirements: 12.3, 12.5_
+    - DONE. `describe_limits_the_build_ids_of_a_reachability_request` checks both modes
+      against names, kinds, repeated IDs and the unversioned queue.
   - [x] 3.9d Honour `matching.longPollExpirationInterval` in conformance builds
     - _Requirements: 15.4, 15.5_
     - DONE. Each task poll reads the queue's cap before jitter

@@ -494,7 +494,7 @@ proptest! {
             let state = store.load_run(task.run_key).await.unwrap();
             assert_eq!(runtime.republish_queue(queue.clone(), 64).await.unwrap(), 1);
             for _ in 0..copies {
-                if speculative { runtime.broker.publish_speculative_workflow_task(task.clone(), None).await; }
+                if speculative { runtime.broker.publish_speculative_workflow_task(task.clone(), crate::TaskSource::Default, None).await; }
                 else { runtime.broker.publish_workflow_task(task.clone(), None).await; }
             }
             let stats = runtime.task_queue_backlog_stats_by_priority(&queue).await;

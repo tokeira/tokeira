@@ -3606,8 +3606,8 @@ fn close_continues_into_successor(history_events: &[HistoryEvent]) -> bool {
     })
 }
 
-/// Select eligible reapply events from a captured lineage segment. The caller
-/// retains attribution alongside these kinds; this selection performs no I/O.
+/// Select eligible reapply events from a captured lineage segment. This
+/// selection performs no I/O.
 /// The reset coordinator limits the history walk. Child events and options
 /// updates remain eligible in the current base's termination batch even
 /// when the walk skips the entire tail
@@ -3615,9 +3615,11 @@ fn close_continues_into_successor(history_events: &[HistoryEvent]) -> bool {
 pub(crate) fn collect_reset_reapply(
     base_history: &[HistoryEvent],
     fork_event_id: i64,
-    exclude_signal: bool,
-    exclude_update: bool,
+    exclusions: crate::ResetReapplyExclusions,
 ) -> Vec<HistoryEventKind> {
+    let exclude_signal = exclusions.signal || exclusions.all;
+    let exclude_update = exclusions.update || exclusions.all;
+    let exclude_nexus = exclusions.nexus || exclusions.all;
     base_history
         .iter()
         .filter(|event| event.event_id > fork_event_id)
@@ -3677,6 +3679,21 @@ pub(crate) fn collect_reset_reapply(
             | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 { .. }
             | HistoryEventKind::ChildWorkflowExecutionTimedOut { .. }
             | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 { .. } => Some(event.kind.clone()),
+            // What the handler did is reapplied, and the kernel matches each
+            // event to a copied operation. Scheduled and the three
+            // cancel-request events never are
+            // (components/nexusoperations/events.go:32-35,55-58,89-92,124-127,
+            // 151-156,182-187,214-219,245-250,275-280 @ v1.32.0).
+            HistoryEventKind::NexusOperationStarted { .. }
+            | HistoryEventKind::NexusOperationCompleted { .. }
+            | HistoryEventKind::NexusOperationFailed { .. }
+            | HistoryEventKind::NexusOperationCanceled { .. }
+            | HistoryEventKind::NexusOperationCanceledWithFailure { .. }
+            | HistoryEventKind::NexusOperationTimedOut { .. }
+                if !exclude_nexus =>
+            {
+                Some(event.kind.clone())
+            }
             _ => None,
         })
         .collect()

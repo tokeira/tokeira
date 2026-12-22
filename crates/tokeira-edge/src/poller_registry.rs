@@ -25,13 +25,21 @@ use std::{
 
 use time::{Duration, OffsetDateTime};
 use tokeira_runtime::NexusQueueKey;
-use tokeira_types::{BuildId, DeploymentId, QueueKey, WorkerIdentity};
+use tokeira_storage::DeploymentTaskQueueType;
+use tokeira_types::{NamespaceId, QueueKey, TaskKind, TaskQueueName, WorkerIdentity};
+
+use crate::translate::PollVersioning;
 
 const POLLER_HISTORY_TTL: Duration = Duration::minutes(5);
 // Matching bounds each physical history independently, even when a queue
 // sees a fresh identity on every poll (service/matching/poller_history.go:12-14,30-43
 // and service/matching/physical_task_queue_manager.go:170 @ v1.32.0).
 const MAX_POLLERS: usize = 1_000;
+// What a poll that sends no rate reports. Only an activity poll can send one:
+// matching drops the queue metadata of the other two types
+// (service/matching/task_queue_partition_manager.go:59, poller_history.go:73-78
+// and matching_engine.go:705-712,981-989,2748-2754 @ v1.32.0).
+const DEFAULT_RATE_PER_SECOND: f64 = 100_000.0;
 
 #[cfg(not(feature = "conformance"))]
 fn poller_history_ttl() -> Duration {
@@ -47,25 +55,63 @@ fn poller_history_ttl() -> Duration {
 }
 
 /// One worker identity recently observed polling a task queue.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ActivePoller {
     /// SDK-reported worker identity, used as the registry's deduplication key.
     pub identity: WorkerIdentity,
     /// Latest poll-admission or non-cancelled poll-end observation.
     pub last_accessed_at: OffsetDateTime,
-    /// Deployment reported with this physical poll, when the worker is versioned.
-    pub deployment: Option<DeploymentId>,
-    /// Build ID reported with this physical poll, when the worker is versioned.
-    pub build_id: Option<BuildId>,
+    /// The version fields of the latest poll, as sent. The queue alone decides
+    /// which version this worker is listed under.
+    pub versioning: PollVersioning,
+    /// Tasks per second the worker asked to be limited to.
+    pub rate_per_second: f64,
 }
 
-// Nexus uses the same physical-queue history for scaling but must never
-// appear among workflow or activity pollers with the same queue name
+// A name has a separate queue for each of its three types
 // (service/matching/matching_engine.go:2742-2755 @ v1.32.0).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum PollerQueue {
     Task(QueueKey),
     Nexus(NexusQueueKey),
+}
+
+impl PollerQueue {
+    fn belongs_to(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: &TaskQueueName,
+        task_queue_type: DeploymentTaskQueueType,
+    ) -> bool {
+        let (ns, name, ty) = match self {
+            Self::Task(queue) => (
+                queue.namespace_id,
+                &queue.task_queue,
+                match queue.task_kind {
+                    TaskKind::Workflow => DeploymentTaskQueueType::Workflow,
+                    TaskKind::Activity => DeploymentTaskQueueType::Activity,
+                },
+            ),
+            Self::Nexus(queue) => (
+                queue.namespace_id,
+                &queue.task_queue,
+                DeploymentTaskQueueType::Nexus,
+            ),
+        };
+        ns == namespace_id && name == task_queue && ty == task_queue_type
+    }
+
+    /// `deployment:build`, or empty for the unversioned queue.
+    fn version_id(&self) -> String {
+        let (deployment, build) = match self {
+            Self::Task(queue) => (&queue.deployment, &queue.build_id),
+            Self::Nexus(queue) => (&queue.deployment, &queue.build_id),
+        };
+        match (deployment, build) {
+            (Some(deployment), Some(build)) => format!("{}:{}", deployment.0, build.0),
+            _ => String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -134,26 +180,21 @@ impl PollerRegistryState {
 
     fn pollers_at(
         &mut self,
-        queue: &QueueKey,
+        namespace_id: NamespaceId,
+        task_queue: &TaskQueueName,
+        task_queue_type: DeploymentTaskQueueType,
         now: OffsetDateTime,
         history_ttl: Duration,
     ) -> Vec<(String, ActivePoller)> {
         self.prune(now, now.saturating_sub(history_ttl));
         let mut recent = Vec::new();
-        for (registered, entries) in &self.pollers {
-            // The version selected by Describe is the physical queue's. A
-            // sticky worker's own deployment belongs only in its PollerInfo
-            // (service/matching/task_queue_partition_manager.go:749-756,1420-1436
-            // and service/matching/poller_history.go:60-66 @ v1.32.0).
-            if let PollerQueue::Task(key) = registered
-                && key.namespace_id == queue.namespace_id
-                && key.task_queue == queue.task_queue
-                && key.task_kind == queue.task_kind
-            {
-                let id = match (&key.deployment, &key.build_id) {
-                    (Some(deployment), Some(build)) => format!("{}:{}", deployment.0, build.0),
-                    _ => String::new(),
-                };
+        for (queue, entries) in &self.pollers {
+            if queue.belongs_to(namespace_id, task_queue, task_queue_type) {
+                // The version selected by Describe is the physical queue's. A
+                // sticky worker's own deployment belongs only in its PollerInfo
+                // (service/matching/task_queue_partition_manager.go:749-756,1420-1436
+                // and service/matching/poller_history.go:60-66 @ v1.32.0).
+                let id = queue.version_id();
                 recent.extend(entries.iter().map(|poller| (id.clone(), poller.clone())));
             }
         }
@@ -165,8 +206,8 @@ impl PollerRegistryState {
 
     fn remove_worker(
         &mut self,
-        namespace_id: tokeira_types::NamespaceId,
-        task_queue: &tokeira_types::TaskQueueName,
+        namespace_id: NamespaceId,
+        task_queue: &TaskQueueName,
         identity: &WorkerIdentity,
     ) {
         self.pollers.retain(|queue, entries| {
@@ -203,36 +244,34 @@ impl PollerRegistry {
         self.state.lock().expect("poller registry poisoned")
     }
 
-    /// Record a poll start and return a finalizer for non-cancelled completion.
+    /// Record the start of a workflow or activity poll and return a finalizer
+    /// for non-cancelled completion.
     ///
     /// Call [`PollerGuard::completed`] after the poll future resolves, including
     /// the long-poll timeout case. Dropping the guard without completing it is
     /// the cancellation path and intentionally leaves the admission timestamp.
-    pub fn register(
-        &self,
-        queue: QueueKey,
-        identity: WorkerIdentity,
-        observed_at: OffsetDateTime,
-    ) -> PollerGuard {
-        self.register_task(queue, identity, observed_at, false)
-    }
-
+    ///
     /// Sticky polls share one physical history across deployments. Preserve
     /// the options for both observations, including the completion refresh
     /// (service/matching/task_queue_partition_manager.go:749-756,832-835,853-857
     /// and service/matching/poller_history.go:60-66 @ v1.32.0).
+    ///
+    /// `rate_per_second` is the limit an activity worker sent, if it sent one.
+    /// A sent 0 asks for no tasks, so it isn't replaced by the default.
     pub(crate) fn register_task(
         &self,
         mut queue: QueueKey,
         identity: WorkerIdentity,
         observed_at: OffsetDateTime,
         sticky: bool,
+        rate_per_second: Option<f64>,
+        versioning: PollVersioning,
     ) -> PollerGuard {
         let poller = ActivePoller {
             identity,
             last_accessed_at: observed_at,
-            deployment: queue.deployment.clone(),
-            build_id: queue.build_id.clone(),
+            versioning,
+            rate_per_second: rate_per_second.unwrap_or(DEFAULT_RATE_PER_SECOND),
         };
         if sticky {
             queue.deployment = None;
@@ -247,12 +286,13 @@ impl PollerRegistry {
         queue: NexusQueueKey,
         identity: WorkerIdentity,
         observed_at: OffsetDateTime,
+        versioning: PollVersioning,
     ) -> PollerGuard {
         let poller = ActivePoller {
             identity,
             last_accessed_at: observed_at,
-            deployment: queue.deployment.clone(),
-            build_id: queue.build_id.clone(),
+            versioning,
+            rate_per_second: DEFAULT_RATE_PER_SECOND,
         };
         self.register_queue(PollerQueue::Nexus(queue), poller)
     }
@@ -267,8 +307,14 @@ impl PollerRegistry {
     }
 
     /// Each recent identity appears once per physical queue of the requested type.
-    pub fn pollers(&self, queue: &QueueKey, now: OffsetDateTime) -> Vec<ActivePoller> {
-        self.pollers_by_version(queue, now)
+    pub fn pollers(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: &TaskQueueName,
+        task_queue_type: DeploymentTaskQueueType,
+        now: OffsetDateTime,
+    ) -> Vec<ActivePoller> {
+        self.pollers_by_version(namespace_id, task_queue, task_queue_type, now)
             .into_iter()
             .map(|(_, poller)| poller)
             .collect()
@@ -277,22 +323,47 @@ impl PollerRegistry {
     /// Enhanced Describe selects by physical version even for sticky workers.
     pub(crate) fn pollers_by_version(
         &self,
-        queue: &QueueKey,
+        namespace_id: NamespaceId,
+        task_queue: &TaskQueueName,
+        task_queue_type: DeploymentTaskQueueType,
         now: OffsetDateTime,
     ) -> Vec<(String, ActivePoller)> {
-        self.state().pollers_at(queue, now, poller_history_ttl())
+        self.state().pollers_at(
+            namespace_id,
+            task_queue,
+            task_queue_type,
+            now,
+            poller_history_ttl(),
+        )
     }
 
     /// Eagerly remove one worker identity from every physical version and task
     /// kind in a task-queue family after worker shutdown.
     pub fn remove_worker(
         &self,
-        namespace_id: tokeira_types::NamespaceId,
-        task_queue: &tokeira_types::TaskQueueName,
+        namespace_id: NamespaceId,
+        task_queue: &TaskQueueName,
         identity: &WorkerIdentity,
     ) {
         self.state()
             .remove_worker(namespace_id, task_queue, identity);
+    }
+
+    #[cfg(test)]
+    fn register(
+        &self,
+        queue: QueueKey,
+        identity: WorkerIdentity,
+        observed_at: OffsetDateTime,
+    ) -> PollerGuard {
+        self.register_task(
+            queue,
+            identity,
+            observed_at,
+            false,
+            None,
+            Default::default(),
+        )
     }
 
     #[cfg(test)]
@@ -302,7 +373,11 @@ impl PollerRegistry {
 
     #[cfg(test)]
     fn pollers_at(&self, queue: &QueueKey, now: OffsetDateTime) -> Vec<ActivePoller> {
-        self.pollers(queue, now)
+        let task_queue_type = match queue.task_kind {
+            TaskKind::Workflow => DeploymentTaskQueueType::Workflow,
+            TaskKind::Activity => DeploymentTaskQueueType::Activity,
+        };
+        self.pollers(queue.namespace_id, &queue.task_queue, task_queue_type, now)
     }
 }
 
@@ -361,12 +436,13 @@ mod tests {
     use proptest::prelude::*;
     use time::{Duration, OffsetDateTime};
     use tokeira_runtime::NexusQueueKey;
+    use tokeira_storage::DeploymentTaskQueueType;
     use tokeira_types::{
         BuildId, DeploymentId, NamespaceId, QueueKey, TaskKind, TaskQueueName, WorkerIdentity,
     };
     use uuid::Uuid;
 
-    use super::{MAX_POLLERS, POLLER_HISTORY_TTL, PollerQueue, PollerRegistry};
+    use super::{ActivePoller, MAX_POLLERS, POLLER_HISTORY_TTL, PollerQueue, PollerRegistry};
 
     fn queue() -> QueueKey {
         QueueKey {
@@ -389,7 +465,7 @@ mod tests {
         registry.record_at(queue.clone(), WorkerIdentity("0".into()), now);
         let newest = registry.register(queue.clone(), WorkerIdentity("newest".into()), now);
         assert_eq!(newest.recent_count(now), 1_000);
-        let pollers = registry.pollers(&queue, now);
+        let pollers = registry.pollers_at(&queue, now);
         assert_eq!(pollers.len(), 1_000);
         assert!(pollers.iter().any(|p| p.identity.0 == "0"));
         assert!(!pollers.iter().any(|p| p.identity.0 == "1"));
@@ -402,7 +478,12 @@ mod tests {
         let queue = queue();
         let now = OffsetDateTime::UNIX_EPOCH;
         let key = NexusQueueKey::unversioned(queue.namespace_id, queue.task_queue.clone());
-        drop(registry.register_nexus(key.clone(), WorkerIdentity("idle".into()), now));
+        drop(registry.register_nexus(
+            key.clone(),
+            WorkerIdentity("idle".into()),
+            now,
+            Default::default(),
+        ));
         registry.record_at(
             queue.clone(),
             WorkerIdentity("first".into()),
@@ -440,6 +521,8 @@ mod tests {
                 WorkerIdentity(build.into()),
                 now,
                 true,
+                None,
+                Default::default(),
             )
         };
         let blue = poll("blue");
@@ -454,21 +537,167 @@ mod tests {
         let queue = queue();
         let now = OffsetDateTime::UNIX_EPOCH + Duration::hours(1);
         let key = NexusQueueKey::unversioned(queue.namespace_id, queue.task_queue.clone());
-        let poll = registry.register_nexus(key.clone(), WorkerIdentity("one".into()), now);
+        let poll = registry.register_nexus(
+            key.clone(),
+            WorkerIdentity("one".into()),
+            now,
+            Default::default(),
+        );
         for worker in ["one", "two", ""] {
             registry
-                .register_nexus(key.clone(), WorkerIdentity(worker.into()), now)
+                .register_nexus(
+                    key.clone(),
+                    WorkerIdentity(worker.into()),
+                    now,
+                    Default::default(),
+                )
                 .completed(now);
         }
         let mut other = key;
         other.deployment = Some(DeploymentId("orders".into()));
         other.build_id = Some(BuildId("blue".into()));
         registry
-            .register_nexus(other, WorkerIdentity("three".into()), now)
+            .register_nexus(
+                other,
+                WorkerIdentity("three".into()),
+                now,
+                Default::default(),
+            )
             .completed(now);
         assert_eq!(poll.recent_count(now), 2);
         assert!(registry.pollers_at(&queue, now).is_empty());
         assert_eq!(poll.recent_count(now + POLLER_HISTORY_TTL), 0);
+    }
+
+    fn nexus_key(version: Option<&str>) -> NexusQueueKey {
+        NexusQueueKey {
+            deployment: version.map(|_| DeploymentId("orders".into())),
+            build_id: version.map(|build| BuildId(build.into())),
+            ..NexusQueueKey::unversioned(queue().namespace_id, queue().task_queue)
+        }
+    }
+
+    fn nexus_pollers(registry: &PollerRegistry, now: OffsetDateTime) -> Vec<(String, String)> {
+        registry
+            .pollers_by_version(
+                queue().namespace_id,
+                &queue().task_queue,
+                DeploymentTaskQueueType::Nexus,
+                now,
+            )
+            .into_iter()
+            .map(|(version, poller)| (version, poller.identity.0))
+            .collect()
+    }
+
+    #[test]
+    fn nexus_pollers_are_listed_by_version_and_never_with_the_other_types() {
+        let registry = PollerRegistry::default();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        for (version, worker) in [(Some("green"), "b"), (Some("blue"), "b"), (None, "a")] {
+            drop(registry.register_nexus(
+                nexus_key(version),
+                WorkerIdentity(worker.into()),
+                now,
+                Default::default(),
+            ));
+        }
+        let activity = QueueKey {
+            task_kind: TaskKind::Activity,
+            ..queue()
+        };
+        registry.record_at(queue(), WorkerIdentity("workflow".into()), now);
+        registry.record_at(activity.clone(), WorkerIdentity("activity".into()), now);
+
+        let listed = [("", "a"), ("orders:blue", "b"), ("orders:green", "b")]
+            .map(|(version, worker)| (version.to_owned(), worker.to_owned()));
+        assert_eq!(nexus_pollers(&registry, now), listed);
+        for (queue, worker) in [(queue(), "workflow"), (activity, "activity")] {
+            let pollers = registry.pollers_at(&queue, now);
+            assert_eq!(pollers.len(), 1);
+            assert_eq!(pollers[0].identity.0, worker);
+        }
+    }
+
+    #[test]
+    fn nexus_history_expires_and_holds_a_thousand_workers() {
+        let registry = PollerRegistry::default();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        for i in 0..=MAX_POLLERS {
+            drop(registry.register_nexus(
+                nexus_key(None),
+                WorkerIdentity(i.to_string()),
+                now,
+                Default::default(),
+            ));
+        }
+        let pollers = nexus_pollers(&registry, now);
+        assert_eq!(pollers.len(), MAX_POLLERS);
+        assert!(!pollers.iter().any(|(_, worker)| worker == "0"));
+        let last = now + POLLER_HISTORY_TTL - Duration::NANOSECOND;
+        assert_eq!(nexus_pollers(&registry, last).len(), MAX_POLLERS);
+        assert!(nexus_pollers(&registry, now + POLLER_HISTORY_TTL).is_empty());
+    }
+
+    #[test]
+    fn a_shut_down_worker_leaves_the_nexus_history() {
+        let registry = PollerRegistry::default();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let poll = |worker: &str| {
+            registry.register_nexus(
+                nexus_key(Some("blue")),
+                WorkerIdentity(worker.into()),
+                now,
+                Default::default(),
+            )
+        };
+        let (removed, cancelled, kept) = (poll("removed"), poll("cancelled"), poll("kept"));
+        drop(removed);
+        registry.remove_worker(
+            queue().namespace_id,
+            &queue().task_queue,
+            &WorkerIdentity("removed".into()),
+        );
+        cancelled.cancelled();
+        kept.completed(now);
+        let kept = [("orders:blue".to_owned(), "kept".to_owned())];
+        assert_eq!(nexus_pollers(&registry, now), kept);
+    }
+
+    #[test]
+    fn a_poller_reports_the_rate_it_sent_or_the_default() {
+        let registry = PollerRegistry::default();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        for (worker, rate) in [
+            ("limited", Some(2.5)),
+            ("paused", Some(0.0)),
+            ("silent", None),
+        ] {
+            registry
+                .register_task(
+                    queue(),
+                    WorkerIdentity(worker.into()),
+                    now,
+                    false,
+                    rate,
+                    Default::default(),
+                )
+                .completed(now);
+        }
+        let rates = |pollers: Vec<ActivePoller>| {
+            pollers
+                .into_iter()
+                .map(|poller| (poller.identity.0, poller.rate_per_second))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rates(registry.pollers_at(&queue(), now)),
+            [
+                ("limited".to_owned(), 2.5),
+                ("paused".to_owned(), 0.0),
+                ("silent".to_owned(), 100_000.0)
+            ]
+        );
     }
 
     #[test]
@@ -562,13 +791,28 @@ mod tests {
         newer_physical_queue.build_id = Some(BuildId("build-b".to_string()));
         registry.record_at(newer_physical_queue, identity, latest);
 
-        let pollers = registry.pollers_at(&root_queue, latest + Duration::seconds(1));
-        assert_eq!(pollers.len(), 2);
-        assert!(pollers.iter().all(|poller| poller.identity.0 == "worker"));
-        assert_eq!(pollers[0].build_id.as_ref().unwrap().0, "build-a");
-        assert_eq!(pollers[0].last_accessed_at, first);
-        assert_eq!(pollers[1].build_id.as_ref().unwrap().0, "build-b");
-        assert_eq!(pollers[1].last_accessed_at, latest);
+        let pollers = registry.pollers_by_version(
+            root_queue.namespace_id,
+            &root_queue.task_queue,
+            DeploymentTaskQueueType::Workflow,
+            latest + Duration::seconds(1),
+        );
+        assert!(
+            pollers
+                .iter()
+                .all(|(_, poller)| poller.identity.0 == "worker")
+        );
+        let seen: Vec<_> = pollers
+            .iter()
+            .map(|(version, poller)| (version.as_str(), poller.last_accessed_at))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("deployment-a:build-a", first),
+                ("deployment-a:build-b", latest)
+            ]
+        );
     }
 
     #[test]

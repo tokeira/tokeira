@@ -73,11 +73,11 @@ pub enum BatchOperationParams {
         /// each reset the batcher sends fails
         /// (`service/worker/batcher/activities.go:739-750 @ v1.32.0`).
         post_reset_overrides: Result<Vec<BatchPostResetOverride>, String>,
-        /// Each reset's `(exclude_signal, exclude_update, exclude_all)` or its INTERNAL
-        /// refusal. The batcher forwards the selected reapply type to each
-        /// reset, so an unknown value fails the item after target resolution
+        /// What each reset leaves out of its reapply, or its INTERNAL refusal.
+        /// The batcher forwards the selected reapply type to each reset, so an
+        /// unknown value fails the item after target resolution
         /// (service/worker/batcher/activities.go:718-750 @ v1.32.0).
-        reapply_exclusions: Result<(bool, bool, bool), String>,
+        reapply_exclusions: Result<ResetReapplyExclusions, String>,
     },
     /// Workflow-execution options mutation carried by a batch.
     UpdateWorkflowExecutionOptions {
@@ -130,6 +130,25 @@ pub enum BatchOperationParams {
         /// Fully validated patch, without per-run request context.
         patch: BatchActivityOptionsPatch,
     },
+}
+
+/// The kinds of event a reset doesn't reapply to its new run
+/// (`GetResetReapplyExcludeTypes`,
+/// service/history/api/resetworkflow/api.go:233-259 @ v1.32.0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResetReapplyExclusions {
+    /// Leave signals out.
+    pub signal: bool,
+    /// Leave updates out.
+    pub update: bool,
+    /// Leave Nexus operation events out.
+    pub nexus: bool,
+    /// Every type is excluded, so the reset reads neither the rest of the base
+    /// nor any later run. Events flushed when it terminates the current run are
+    /// still read
+    /// (service/history/ndc/workflow_resetter.go:179-203,730-734,1380-1391
+    /// @ v1.32.0).
+    pub all: bool,
 }
 
 /// One post-reset override a batch reset applies to each reset run.

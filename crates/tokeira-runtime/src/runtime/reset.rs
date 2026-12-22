@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::ensure;
-use tokeira_kernel::{Kernel, ReplayContext, ResetFork, ResetRequest};
+use tokeira_kernel::{Kernel, ReappliedEvent, ReplayContext, ResetFork, ResetRequest};
 use tokeira_proto::{
     conversions::common::{failure_to_payload, payloads_from_domain},
     public::temporal::api::failure::v1 as failure_proto,
@@ -158,6 +158,12 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         {
             participants.push(reset_participant(current.clone(), &request, true, false)?);
         }
+        let exclusions = crate::ResetReapplyExclusions {
+            signal: request.reapply_exclude_signal,
+            update: request.reapply_exclude_update,
+            nexus: request.reapply_exclude_nexus,
+            all: request.reapply_exclude_all,
+        };
         let mut reapply = Vec::new();
         let mut history = base_history;
         let mut seen = BTreeSet::new();
@@ -185,14 +191,12 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 let kinds = crate::lane::collect_reset_reapply(
                     std::slice::from_ref(&attributed.event),
                     after,
-                    request.reapply_exclude_signal || request.reapply_exclude_all,
-                    request.reapply_exclude_update || request.reapply_exclude_all,
+                    exclusions,
                 );
-                reapply.extend(
-                    kinds
-                        .into_iter()
-                        .map(|kind| (kind, attributed.principal.clone())),
-                );
+                reapply.extend(kinds.into_iter().map(|kind| ReappliedEvent {
+                    kind,
+                    happened_at: attributed.event.happened_at,
+                }));
             }
             // The history includes the requested fork event for validation.
             // If the caller picked the continue-as-new event itself, do not
@@ -544,7 +548,7 @@ mod tests {
             state.reset_run_id = match redirect { 1 => Some(state.run_id), 2 => Some(RunId::new()), _ => None };
             let reset = ResetRequest {
                 fork_event_id: 3, new_run_id: RunId::new(), reapply_exclude_signal: false,
-                reapply_exclude_update: false, reapply_exclude_all: false, post_reset_versioning_overrides: Vec::new(),
+                reapply_exclude_update: false, reapply_exclude_nexus: false, reapply_exclude_all: false, post_reset_versioning_overrides: Vec::new(),
                 expected_current_run_key: Some(state.run_key), reason: "reset".into(),
                 request: RequestContext::unattributed(start.now), now: start.now,
             };

@@ -60,11 +60,10 @@ use tokeira_runtime::{
     TaskQueueConfigKind, TaskQueueConfigStore, TaskQueueConfigStoreError, TaskQueueVersioningView,
     UpdateActivitiesOptionsRequest, UpdateComputeConfig, UpdateLifecycleError,
     UpdateLifecycleSnapshot, UpdateMetadata, UpdateTransportResolution, UpdateWaitPolicy,
-    ValidateComputeConfig, VersionMetadataView, VersionReactivation, VersionView,
-    WorkerRegistrationKey, WorkerRegistry, WorkerVersionMetadata, WorkflowActivation,
-    WorkflowDeletion, WorkflowDeletionNotFound, WorkflowExecution, WorkflowExecutionStatus,
-    decide_overlap, schedule_backfill_times, schedule_workflow_id,
-    scheduled_workflow_search_attributes,
+    ValidateComputeConfig, VersionMetadataView, VersionReactivation, VersionView, WorkerRegistry,
+    WorkerVersionQueue, WorkflowActivation, WorkflowDeletion, WorkflowDeletionNotFound,
+    WorkflowExecution, WorkflowExecutionStatus, decide_overlap, schedule_backfill_times,
+    schedule_workflow_id, scheduled_workflow_search_attributes,
 };
 use tokeira_storage::{
     AttributedHistoryEvent, ConflictToken, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
@@ -74,7 +73,7 @@ use tokeira_storage::{
 use tokeira_types::{
     ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, ExecutionStatus, HeartbeatStore,
     Payload, Payloads, QueueKey, RequestContext, RequestId, RunId, RunKey, TaskKind, TaskQueueName,
-    WorkerIdentity, WorkerInstanceKey, WorkflowId,
+    WorkerIdentity, WorkerInstanceKey, WorkerTaskClass, WorkflowId,
 };
 use uuid::Uuid;
 
@@ -189,13 +188,8 @@ pub(crate) struct BatchResetItem<'a> {
     pub(crate) reason: String,
     /// The id the runtime deduplicates this reset by.
     pub(crate) request_id: String,
-    /// Whether the reset leaves signals out of its reapply.
-    pub(crate) reapply_exclude_signal: bool,
-    /// Whether the reset leaves updates out of its reapply.
-    pub(crate) reapply_exclude_update: bool,
-    /// Whether all types are excluded, skipping the tail and later runs
-    /// (service/history/ndc/workflow_resetter.go:730-734,1380-1391 @ v1.32.0).
-    pub(crate) reapply_exclude_all: bool,
+    /// What the reset leaves out of its reapply.
+    pub(crate) reapply_exclusions: tokeira_runtime::ResetReapplyExclusions,
     /// The batch's post-reset overrides, in request order.
     pub(crate) post_reset_overrides: &'a [tokeira_runtime::BatchPostResetOverride],
 }
@@ -738,9 +732,13 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     /// start time. Only recent identities on this physical queue affect the
     /// decision budget (service/matching/matching_engine.go:3014-3019 and
     /// service/matching/physical_task_queue_manager.go:892-910 @ v1.32.0).
+    ///
+    /// `normal_queue` is the queue that a sticky poll names as its normal one,
+    /// whose routing the sticky queue follows.
     async fn workflow_poller_scaling_decision(
         &self,
         _queue: &tokeira_types::QueueKey,
+        _normal_queue: Option<&tokeira_types::QueueKey>,
         _matched: &tokeira_runtime::PollMatch,
         _poll_started: tokio::time::Instant,
         _recent_pollers: usize,
@@ -957,6 +955,17 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
             BTreeMap::new()
         };
         Ok(BTreeMap::from([(String::new(), bands)]))
+    }
+
+    /// The same for a Nexus queue, whose work never waits as a backlog, so only
+    /// its rates are set.
+    async fn nexus_queue_stats_by_version(
+        &self,
+        _namespace_id: tokeira_types::NamespaceId,
+        _task_queue: &TaskQueueName,
+        _report_stats: bool,
+    ) -> EdgeResult<tokeira_runtime::TaskQueueVersionStats> {
+        Ok(BTreeMap::from([(String::new(), BTreeMap::new())]))
     }
 
     /// Snapshot a directly addressed sticky workflow queue by priority band.
@@ -2381,11 +2390,15 @@ impl WorkflowService {
         &self,
         namespace_id: tokeira_types::NamespaceId,
         task_queue: &str,
-        task_kind: TaskKind,
+        task_class: WorkerTaskClass,
         worker_identity: &str,
         deployment: Option<&DeploymentId>,
         build_id: Option<&BuildId>,
     ) {
+        // The registry answers only for versions.
+        let (Some(deployment), Some(build_id)) = (deployment, build_id) else {
+            return;
+        };
         // This bounded observation precedes durable Deployment-Version registration:
         // v1.31.0 updates the selected physical queue's poller history before
         // `ensureRegisteredInDeploymentVersion` runs, so a query submitted as the
@@ -2395,18 +2408,16 @@ impl WorkflowService {
         // rejection may consequently leave only this expiring, non-durable
         // observation; it never admits the poll into runtime delivery.
         self.worker_registry.register(
-            WorkerRegistrationKey {
-                worker_identity: WorkerIdentity(worker_identity.to_string()),
+            WorkerVersionQueue {
                 namespace_id,
                 task_queue: TaskQueueName(task_queue.to_string()),
-                task_kind,
+                task_class,
+                deployment: deployment.clone(),
+                build_id: build_id.clone(),
             },
-            WorkerVersionMetadata {
-                deployment: deployment.cloned(),
-                build_id: build_id.cloned(),
-                last_seen_at: Some(self.clock().now()),
-            },
-        )
+            WorkerIdentity(worker_identity.to_string()),
+            self.clock().now(),
+        );
     }
 
     pub fn heartbeat_store(&self) -> Arc<dyn HeartbeatStore> {
@@ -3156,7 +3167,7 @@ impl WorkflowService {
                     return Ok(None);
                 }
                 validate_poll_versioning(
-                    req.versioning,
+                    &req.versioning,
                     req.is_sticky,
                     req.normal_task_queue.as_deref(),
                     req.scoped_versioned,
@@ -3211,6 +3222,29 @@ impl WorkflowService {
                     return Ok(None);
                 };
 
+                let (_, task_queue) =
+                    crate::translate::nexus::broker_queue(context.namespace_id()?, &req.task_queue);
+                let queue_key =
+                    NexusQueueKey::from_version(namespace_id, task_queue, req.deployment.as_ref());
+                let identity = WorkerIdentity(req.worker_identity.clone());
+                // The worker counts as polling even when its version is then
+                // refused (service/matching/task_queue_partition_manager.go:832-835
+                // and service/matching/physical_task_queue_manager.go:499-510 @ v1.32.0).
+                let poller = self.poller_registry.register_nexus(
+                    queue_key.clone(),
+                    identity.clone(),
+                    self.clock().now(),
+                    req.versioning.clone(),
+                );
+                self.record_worker_poll(
+                    namespace_id,
+                    &req.task_queue,
+                    WorkerTaskClass::Nexus,
+                    &req.worker_identity,
+                    queue_key.deployment.as_ref(),
+                    queue_key.build_id.as_ref(),
+                );
+
                 // Nexus polls participate in the same Deployment-Version membership
                 // contract as workflow/activity polls. Registration precedes the long
                 // wait, so even an empty timeout records Nexus queue membership
@@ -3234,16 +3268,6 @@ impl WorkflowService {
                     )
                     .await?;
                 }
-                let (_, task_queue) =
-                    crate::translate::nexus::broker_queue(context.namespace_id()?, &req.task_queue);
-                let queue_key =
-                    NexusQueueKey::from_version(namespace_id, task_queue, req.deployment.as_ref());
-                let identity = WorkerIdentity(req.worker_identity.clone());
-                let poller = self.poller_registry.register_nexus(
-                    queue_key.clone(),
-                    identity.clone(),
-                    self.clock().now(),
-                );
                 let poll_started = tokio::time::Instant::now();
                 let (task, matched) = tokeira_runtime::scope_poll_match(
                     None,
@@ -4428,9 +4452,7 @@ impl WorkflowService {
             fork_event_id,
             reason,
             request_id,
-            reapply_exclude_signal,
-            reapply_exclude_update,
-            reapply_exclude_all,
+            reapply_exclusions,
             post_reset_overrides,
         } = item;
         ensure_local(
@@ -4472,9 +4494,10 @@ impl WorkflowService {
                 ResetRequest {
                     fork_event_id,
                     new_run_id,
-                    reapply_exclude_signal,
-                    reapply_exclude_update,
-                    reapply_exclude_all,
+                    reapply_exclude_signal: reapply_exclusions.signal,
+                    reapply_exclude_update: reapply_exclusions.update,
+                    reapply_exclude_nexus: reapply_exclusions.nexus,
+                    reapply_exclude_all: reapply_exclusions.all,
                     post_reset_versioning_overrides,
                     // The runtime reads the current pointer when it admits the reset.
                     expected_current_run_key: None,
@@ -5852,7 +5875,7 @@ impl WorkflowService {
                 // (service/frontend/workflow_handler.go:1071-1097 @ v1.32.0).
                 check_worker_identity(&req.worker_identity)?;
                 validate_poll_versioning(
-                    req.versioning,
+                    &req.versioning,
                     req.is_sticky,
                     req.normal_task_queue.as_deref(),
                     req.scoped_versioned,
@@ -5916,11 +5939,13 @@ impl WorkflowService {
                     WorkerIdentity(req.worker_identity.clone()),
                     self.clock().now(),
                     req.is_sticky,
+                    None,
+                    req.versioning.clone(),
                 );
                 self.record_worker_poll(
                     namespace_id,
                     &req.task_queue,
-                    TaskKind::Workflow,
+                    WorkerTaskClass::Workflow,
                     &req.worker_identity,
                     req.deployment.as_ref(),
                     req.build_id.as_ref(),
@@ -5961,6 +5986,7 @@ impl WorkflowService {
                 let rewait = || self.long_polls.task_poll_wait(caller_deadline, poll_cap());
                 let internal = to_internal::poll_request(req, &ctx)?;
                 let scaling_queue = internal.queue.clone();
+                let scaling_normal_queue = internal.normal_queue.clone();
                 // Include time spent waiting for matching, excluding the later
                 // start commit (service/matching/task_queue_partition_manager.go:848-851 @ v1.32.0).
                 let poll_started = tokio::time::Instant::now();
@@ -6003,6 +6029,7 @@ impl WorkflowService {
                     self.runtime
                         .workflow_poller_scaling_decision(
                             &scaling_queue,
+                            scaling_normal_queue.as_ref(),
                             &matched,
                             poll_started,
                             recent_pollers,
@@ -7564,6 +7591,36 @@ impl WorkflowService {
         .await
     }
 
+    /// Statistics of one type of `queue`, which a name has three of.
+    async fn queue_stats_by_version(
+        &self,
+        queue: &tokeira_types::QueueKey,
+        task_queue_type: DeploymentTaskQueueType,
+        report_stats: bool,
+    ) -> EdgeResult<tokeira_runtime::TaskQueueVersionStats> {
+        let task_kind = match task_queue_type {
+            DeploymentTaskQueueType::Nexus => {
+                return self
+                    .runtime
+                    .nexus_queue_stats_by_version(
+                        queue.namespace_id,
+                        &queue.task_queue,
+                        report_stats,
+                    )
+                    .await;
+            }
+            DeploymentTaskQueueType::Activity => TaskKind::Activity,
+            _ => TaskKind::Workflow,
+        };
+        let queue = tokeira_types::QueueKey {
+            task_kind,
+            ..queue.clone()
+        };
+        self.runtime
+            .task_queue_stats_by_version(&queue, report_stats)
+            .await
+    }
+
     async fn enhanced_task_queue_info(
         &self,
         queue: &tokeira_types::QueueKey,
@@ -7577,25 +7634,23 @@ impl WorkflowService {
             return Ok(versions);
         }
         for kind in selection.task_queue_types {
-            let task_kind = match TaskQueueType::try_from(kind) {
-                Ok(TaskQueueType::Workflow) => TaskKind::Workflow,
-                Ok(TaskQueueType::Activity) => TaskKind::Activity,
+            let task_queue_type = match TaskQueueType::try_from(kind) {
+                Ok(TaskQueueType::Workflow) => DeploymentTaskQueueType::Workflow,
+                Ok(TaskQueueType::Activity) => DeploymentTaskQueueType::Activity,
+                Ok(TaskQueueType::Nexus) => DeploymentTaskQueueType::Nexus,
                 _ => continue,
             };
-            let physical = tokeira_types::QueueKey {
-                task_kind,
-                ..queue.clone()
-            };
             let mut sources = self
-                .runtime
-                .task_queue_stats_by_version(&physical, report_stats)
+                .queue_stats_by_version(queue, task_queue_type, report_stats)
                 .await?;
             let mut pollers = BTreeMap::<String, Vec<_>>::new();
             if selection.report_pollers {
-                for (id, poller) in self
-                    .poller_registry
-                    .pollers_by_version(&physical, self.clock().now())
-                {
+                for (id, poller) in self.poller_registry.pollers_by_version(
+                    queue.namespace_id,
+                    &queue.task_queue,
+                    task_queue_type,
+                    self.clock().now(),
+                ) {
                     pollers
                         .entry(id)
                         .or_default()
@@ -7736,29 +7791,25 @@ impl WorkflowService {
                     .unwrap_or_default();
 
                 let (stats, stats_by_priority_key) = if req.report_stats {
-                    let bands = if req.task_queue_type == DeploymentTaskQueueType::Nexus {
-                        // Nexus uses synchronous handout and has no workflow backlog.
-                        // service/matching/task_queue_partition_manager.go:1118-1154 @ v1.32.0
-                        BTreeMap::new()
-                    } else if req.sticky {
-                        self.runtime
-                            .sticky_task_queue_backlog_stats_by_priority(&queue)
-                            .await
-                    } else {
-                        // Matching totals every adjusted source exactly once,
-                        // including inactive builds with pinned tasks
-                        // (service/matching/matching_engine.go:1631-1696 @ v1.32.0).
-                        let mut bands = BTreeMap::new();
-                        for source in self
-                            .runtime
-                            .task_queue_stats_by_version(&queue, true)
-                            .await?
-                            .into_values()
-                        {
-                            tokeira_runtime::merge_priority_stats(&mut bands, source);
-                        }
-                        bands
-                    };
+                    let bands =
+                        if req.sticky && req.task_queue_type != DeploymentTaskQueueType::Nexus {
+                            self.runtime
+                                .sticky_task_queue_backlog_stats_by_priority(&queue)
+                                .await
+                        } else {
+                            // Matching totals every adjusted source exactly once,
+                            // including inactive builds with pinned tasks
+                            // (service/matching/matching_engine.go:1631-1696 @ v1.32.0).
+                            let mut bands = BTreeMap::new();
+                            for source in self
+                                .queue_stats_by_version(&queue, req.task_queue_type, true)
+                                .await?
+                                .into_values()
+                            {
+                                tokeira_runtime::merge_priority_stats(&mut bands, source);
+                            }
+                            bands
+                        };
                     let total = tokeira_runtime::aggregate_priority_stats(&bands);
                     (
                         Some(crate::translate::TaskQueueStatsDto::from(total)),
@@ -7774,15 +7825,17 @@ impl WorkflowService {
                 let versioning_info = versioning_view.map(task_queue_versioning_view_to_edge);
 
                 Ok(DescribeTaskQueueResponse {
-                    pollers: if req.task_queue_type == DeploymentTaskQueueType::Nexus {
-                        Vec::new()
-                    } else {
-                        self.poller_registry
-                            .pollers(&queue, self.clock().now())
-                            .into_iter()
-                            .map(active_poller_to_edge)
-                            .collect()
-                    },
+                    pollers: self
+                        .poller_registry
+                        .pollers(
+                            namespace_id,
+                            &queue.task_queue,
+                            req.task_queue_type,
+                            self.clock().now(),
+                        )
+                        .into_iter()
+                        .map(active_poller_to_edge)
+                        .collect(),
                     backlog_count_hint: req
                         .include_status
                         .then_some(stats.map_or(0, |value| value.approximate_backlog_count)),
@@ -8737,7 +8790,7 @@ impl WorkflowService {
         )?;
         check_worker_identity(&req.worker_identity)?;
         validate_poll_versioning(
-            req.versioning,
+            &req.versioning,
             req.is_sticky,
             req.normal_task_queue.as_deref(),
             req.scoped_versioned,
@@ -8872,15 +8925,18 @@ impl WorkflowService {
                     req.deployment.clone(),
                     req.build_id.clone(),
                 );
-                let poller = self.poller_registry.register(
+                let poller = self.poller_registry.register_task(
                     poller_queue,
                     WorkerIdentity(req.worker_identity.clone()),
                     self.clock().now(),
+                    false,
+                    req.worker_rate_limit,
+                    req.versioning.clone(),
                 );
                 self.record_worker_poll(
                     namespace_id,
                     &req.task_queue,
-                    TaskKind::Activity,
+                    WorkerTaskClass::Activity,
                     &req.worker_identity,
                     req.deployment.as_ref(),
                     req.build_id.as_ref(),
@@ -11419,7 +11475,7 @@ fn validate_poll_task_queue(
 /// learn queue details from malformed options. Legacy routes can carry a
 /// deployment too, but only explicit VERSIONED options require the pair.
 pub(crate) fn validate_poll_versioning(
-    metadata: crate::translate::WorkerVersioningMetadata,
+    versioning: &crate::translate::PollVersioning,
     is_sticky: bool,
     normal_name: Option<&str>,
     scoped_versioned: bool,
@@ -11429,7 +11485,7 @@ pub(crate) fn validate_poll_versioning(
     let name = deployment_name.unwrap_or_default();
     let build = build_id.unwrap_or_default();
     crate::grpc::translate::validate_versioning_info(
-        metadata,
+        crate::grpc::translate::poll_versioning_metadata(versioning),
         is_sticky && normal_name.is_none_or(str::is_empty),
         scoped_versioned.then_some((name, build)),
     )
@@ -12512,9 +12568,8 @@ fn active_poller_to_edge(poller: ActivePoller) -> crate::translate::PollerInfo {
     crate::translate::PollerInfo {
         identity: poller.identity.0,
         last_access_time: Some(poller.last_accessed_at),
-        rate_per_second: 0.0,
-        deployment: poller.deployment.map(|deployment| deployment.0),
-        build_id: poller.build_id.map(|build_id| build_id.0),
+        rate_per_second: poller.rate_per_second,
+        versioning: poller.versioning,
     }
 }
 
@@ -12750,8 +12805,7 @@ mod tests {
     };
     use tokeira_runtime::{
         InMemoryBroker, LaneConfig, TaskQueueConfigEntry, TaskQueueConfigKind, TimerScannerConfig,
-        TokeiraRuntime, UpdateLifecycleStage, UpdateWaitPolicy, WorkerRegistrationKey,
-        WorkflowTimeoutScannerConfig,
+        TokeiraRuntime, UpdateLifecycleStage, UpdateWaitPolicy, WorkflowTimeoutScannerConfig,
     };
     use tokeira_storage::{
         CommitResult, InMemoryStore, ProvenancePut, RunRepository, WorkerTaskProvenance,
@@ -17541,8 +17595,8 @@ mod tests {
                     worker_instance_key: "worker-instance-a".to_owned(),
                     worker_control_task_queue: "worker-control-a".to_owned(),
                     scoped_versioned: true,
-                    versioning: crate::translate::WorkerVersioningMetadata {
-                        options_present: true,
+                    versioning: crate::translate::PollVersioning {
+                        deployment_options: Some(Default::default()),
                         ..Default::default()
                     },
                     deployment: workflow_queue.deployment.clone(),
@@ -17879,29 +17933,36 @@ mod tests {
         let deployment = DeploymentId("deployment-a".to_string());
         let build_id = BuildId("build-a".to_string());
         let observed_after = OffsetDateTime::now_utc();
+        let polled = |task_class| {
+            service
+                .worker_registry()
+                .has_recent_poller_for_deployment_version_on_task_queue(
+                    namespace_id,
+                    &deployment,
+                    &build_id,
+                    Some(&TaskQueueName("queue-a".to_string())),
+                    Some(task_class),
+                    observed_after,
+                    Duration::ZERO,
+                )
+        };
 
-        service.record_worker_poll(
-            tokeira_types::DEFAULT_NAMESPACE_ID,
-            "queue-a",
-            TaskKind::Workflow,
-            "worker-a",
-            Some(&deployment),
-            Some(&build_id),
-        );
-
-        let metadata = service.worker_registry().lookup(&WorkerRegistrationKey {
-            worker_identity: WorkerIdentity("worker-a".to_string()),
-            namespace_id,
-            task_queue: TaskQueueName("queue-a".to_string()),
-            task_kind: TaskKind::Workflow,
-        });
-        assert_eq!(metadata.deployment, Some(deployment));
-        assert_eq!(metadata.build_id, Some(build_id));
-        assert!(
-            metadata
-                .last_seen_at
-                .is_some_and(|seen| seen >= observed_after)
-        );
+        for task_class in [
+            WorkerTaskClass::Workflow,
+            WorkerTaskClass::Activity,
+            WorkerTaskClass::Nexus,
+        ] {
+            assert!(!polled(task_class));
+            service.record_worker_poll(
+                namespace_id,
+                "queue-a",
+                task_class,
+                "worker-a",
+                Some(&deployment),
+                Some(&build_id),
+            );
+            assert!(polled(task_class));
+        }
         Ok(())
     }
 

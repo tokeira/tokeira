@@ -256,6 +256,106 @@ async fn sticky_receiver_splits_a_forced_unversioned_ramp() {
     }
 }
 
+// service/matching/task_queue_partition_manager.go:2122-2265 @ v1.32.0
+#[tokio::test(start_paused = true)]
+async fn every_delivery_keeps_whose_statistics_a_task_belongs_to() {
+    let versioning = |behavior| {
+        Some(tokeira_kernel::WorkflowVersioningInfo {
+            behavior,
+            deployment_version: Some(WorkerDeploymentVersionRef {
+                deployment_name: "deploy".into(),
+                build_id: "v1".into(),
+            }),
+            ..Default::default()
+        })
+    };
+    let cases: [(&str, TaskSource, &dyn Fn(&mut WorkflowState)); 6] = [
+        ("unversioned", TaskSource::Default, &|_| {}),
+        ("auto-upgrade", TaskSource::Default, &|state| {
+            state.versioning_info = versioning(VersioningBehavior::AutoUpgrade);
+        }),
+        ("pinned", TaskSource::Own, &|state| {
+            state.versioning_info = versioning(VersioningBehavior::Pinned);
+        }),
+        ("exact", TaskSource::Own, &|state| {
+            state.deployment = Some(DeploymentId("deploy".into()));
+            state.build_id = Some(BuildId("v1".into()));
+        }),
+        ("legacy build", TaskSource::Own, &|state| {
+            state.build_id = Some(BuildId("1.0".into()));
+            state.inherited_build_id = state.build_id.clone();
+        }),
+        // Its first task still follows the queue's rules, and there are none.
+        ("unstarted legacy build", TaskSource::Default, &|state| {
+            state.build_id = Some(BuildId("1.0".into()));
+        }),
+    ];
+    for (index, (case, expected, change)) in cases.into_iter().enumerate() {
+        let repo = Arc::new(InMemoryStore::with_shard_count(8));
+        let clock = clock();
+        let normal = queue(index as u32);
+        let mut item = crate::discovery::tests::transition(&normal, index);
+        let state = &mut item.next_state;
+        state.pending_workflow_task.as_mut().unwrap().scheduled_at = clock.now();
+        change(state);
+        assert_eq!(workflow_task_source(state), expected, "{case}");
+        let execution = tokeira_types::execution_home_bundle(
+            state.namespace_id.0.as_bytes(),
+            state.workflow_id.0.as_bytes(),
+            8,
+        );
+        let row = derive_workflow_dispatch(state, execution).unwrap();
+        let mut offer = WorkflowOffer::from_state(state, execution)
+            .unwrap()
+            .unwrap();
+        repo.commit_transition(state.run_key, item, WriteFence::Unfenced)
+            .await
+            .unwrap();
+        let node = node(
+            repo.clone(),
+            &(0..8).map(ShardId).collect::<Vec<_>>(),
+            clock,
+        );
+        // Version v1 is current, so unpinned work waits on its queue too.
+        registry(&node, &normal, false).await;
+        let discovered = crate::discovery::WorkflowSource {
+            repo,
+            registry: node.registry.clone(),
+        }
+        .resolve(&row)
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(discovered.1, expected, "{case}");
+        // A sender routes the offer before it goes to its home.
+        offer.hint.task.queue = discovered.0.queue.clone();
+        let destination = node.destination(&offer.hint.task.queue);
+        assert_eq!(
+            node.receive(&offer, destination, OfferSource::Pushed)
+                .await
+                .unwrap(),
+            WorkflowOfferOutcome::Admitted
+        );
+        let (polled, matched) = crate::scope_poll_match(
+            None,
+            node.broker.poll_workflow_task(
+                &discovered.0.queue,
+                &WorkerIdentity("worker".into()),
+                Duration::ZERO,
+            ),
+        )
+        .await;
+        assert!(polled.unwrap().is_some(), "{case}");
+        let mut backlog = matched.unwrap().backlog;
+        assert_eq!(backlog.of(expected).total().0, 1, "{case}");
+        assert_eq!(
+            backlog.default.total().0 + backlog.own.total().0,
+            1,
+            "{case}"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
 
@@ -547,7 +647,7 @@ proptest! {
                     _ => {
                         let acquisition = delivery.homes.local_home(&normal).unwrap();
                         let mut reservation = delivery.broker.reserve_offers(&acquisition, 1).await;
-                        prop_assert_eq!(delivery.broker.publish_discovered_at_home(offer.hint.task.clone(), offer.hint.scheduled_at, &mut reservation, Some(offer.hint.execution_home)).await, OfferAdmission::Admitted);
+                        prop_assert_eq!(delivery.broker.publish_discovered_at_home(offer.hint.task.clone(), TaskSource::Default, offer.hint.scheduled_at, &mut reservation, Some(offer.hint.execution_home)).await, OfferAdmission::Admitted);
                     }
                 }
                 let result = delivery.broker.poll_workflow_task(&normal, &WorkerIdentity("worker".into()), Duration::ZERO).await.unwrap().unwrap();

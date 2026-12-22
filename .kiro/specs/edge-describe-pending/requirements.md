@@ -4,11 +4,13 @@
 
 This spec addresses the operational response completeness gaps identified in `../edge-complete-implementation/reference/proto-field-audit.md` §2 — the `DescribeWorkflowExecution`, `DescribeNamespace`, `GetClusterInfo`, and `DescribeTaskQueue` responses that return hardcoded empty/zero values instead of real data. The Temporal UI and operational tooling depend on these fields for workflow inspection, namespace configuration display, and cluster health monitoring.
 
-This is Feature 4 from the umbrella spec `edge-complete-implementation`. It has no dependencies on other features and is the lowest priority among the field fidelity gaps. The work divides into two categories:
+This is Feature 4 from the umbrella spec `edge-complete-implementation`. It has no dependencies on other features and is the lowest priority among the field fidelity gaps. The work divides into three categories:
 
 1. **Pending entity extraction** (Requirements 1–3): The main work. `DescribeWorkflowExecutionResponse` is missing `pending_activities`, `pending_children`, and `pending_workflow_task`. The kernel's `WorkflowState` already carries `activities: BTreeMap<String, ActivityState>`, `children: BTreeMap<WorkflowId, ChildWorkflowState>`, and `pending_workflow_task: Option<PendingWorkflowTask>`. The data exists — it needs to be threaded through the `ExecutionResolver` → edge DTO → proto translation pipeline.
 
-2. **Cosmetic defaults** (Requirements 4–6): `DescribeNamespaceResponse`, `GetClusterInfoResponse`, and `DescribeTaskQueueResponse` hardcode empty/zero values where sensible defaults or configuration-derived values should appear. Tokeira is single-cluster with no archival support — the fix is to set explicit disabled/default values rather than ambiguous zeros.
+2. **Cosmetic defaults** (Requirements 4–5): `DescribeNamespaceResponse` and `GetClusterInfoResponse` hardcode empty/zero values where sensible defaults or configuration-derived values should appear. Tokeira is single-cluster with no archival support — the fix is to set explicit disabled/default values rather than ambiguous zeros.
+
+3. **Version fields** (Requirement 6): `DescribeTaskQueueResponse` shows the version fields of each worker. `v132-batch-operations-and-workers` owns their rules.
 
 ## Glossary
 
@@ -99,12 +101,11 @@ This is Feature 4 from the umbrella spec `edge-complete-implementation`. It has 
 4. THE `ClusterInfo` struct SHALL carry a `shard_count: i32` field so that the proto translation layer can populate `history_shard_count`.
 5. THE `ClusterInfo` struct SHALL carry a `supported_clients: BTreeMap<String, String>` field so that the proto translation layer can populate the `supported_clients` map.
 
-### Requirement 6: DescribeTaskQueueResponse — worker versioning documentation
+### Requirement 6: DescribeTaskQueueResponse — version fields
 
-**User Story:** As a Tokeira operator, I want `DescribeTaskQueueResponse` to clearly indicate that worker versioning capabilities are not yet supported, so that operational tooling does not misinterpret absent fields as errors.
+**User Story:** As a Tokeira operator, I want `DescribeTaskQueueResponse` to show the version that each worker polled with, so that I can see which workers run which build.
 
 #### Acceptance Criteria
 
-1. WHEN the Edge_Layer builds a `DescribeTaskQueueResponse`, THE Edge_Layer SHALL continue to set `worker_version_capabilities` to `None` on each `PollerInfo` entry, because Tokeira does not yet support worker versioning capabilities on pollers.
-2. WHEN the Edge_Layer builds a `DescribeTaskQueueResponse`, THE Edge_Layer SHALL continue to set `versions_info` to the default empty value, because Tokeira does not yet support task queue versioning info.
-3. THE codebase SHALL include a documentation comment on the `describe_task_queue_response_to_proto` function noting that `worker_version_capabilities` and `versions_info` are intentionally unsupported, replacing the current silent `None`/`Default::default()` with an explicit comment explaining the omission.
+1. WHEN the Edge_Layer builds a `DescribeTaskQueueResponse`, THE Edge_Layer SHALL set `worker_version_capabilities` and `deployment_options` on each `PollerInfo` entry as `v132-batch-operations-and-workers` 11.15 requires.
+2. WHEN the request is in enhanced mode, THE Edge_Layer SHALL set `versions_info` as `v132-batch-operations-and-workers` 11.9 requires. In the default mode it SHALL be empty.

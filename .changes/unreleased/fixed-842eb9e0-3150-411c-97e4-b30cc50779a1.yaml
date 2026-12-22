@@ -1,0 +1,5 @@
+kind: fixed
+body: Poller scaling hints follow each version's share of the queue, as DescribeTaskQueue reports it. An unversioned worker gets no hint for work that goes to a version.
+time: 2026-12-21T00:00:00+00:00
+custom:
+    Slice: 842eb9e0-3150-411c-97e4-b30cc50779a1

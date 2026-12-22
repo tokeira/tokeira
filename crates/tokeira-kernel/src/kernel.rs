@@ -86,7 +86,7 @@ pub fn deadline_before(anchor: OffsetDateTime, duration: Duration) -> OffsetDate
 
 #[path = "reset.rs"]
 mod reset;
-pub use reset::ResetFork;
+pub use reset::{ReappliedEvent, ResetFork};
 
 /// Pinned schedule-to-start timeout for a SPECULATIVE workflow task dispatched
 /// on the normal task queue — v1.31.0's `SpeculativeWorkflowTaskScheduleToStart
@@ -3505,46 +3505,12 @@ impl BasicKernel {
                     operation_token: operation_token.clone(),
                     links,
                 });
-                if let Some(current) = builder
-                    .state
-                    .pending_nexus_operations
-                    .get_mut(&pending.operation_id)
-                {
-                    current.started = true;
-                    // Async acceptance completes an attempt even when the prior
-                    // failure is still visible (components/nexusoperations/statemachine.go:91-95,364-368 @ v1.32.0).
-                    current.attempt = current.attempt.saturating_add(1);
-                    current.last_attempt_complete_time = Some(builder.now);
-                    current.last_attempt_failure = None;
-                    current.next_attempt_at = None;
-                    // Anchor start-to-close at acceptance time; the scanner reads
-                    // this to fire start-to-close (`statemachine.go:159-167 @ v1.31.0`).
-                    current.started_at = Some(builder.now);
-                    // Retain the handler's async token so cancel/get re-send it verbatim
-                    // (v1.31.0 keeps it in the NexusOperation mutable state, not only the
-                    // event); the runtime cancel path reads it off this projection.
-                    current.operation_token = operation_token;
-                }
-                // A cancel requested before StartOperation completed is deliberately
-                // retained in UNSPECIFIED state with no dispatch. Starting the parent
-                // operation makes it eligible atomically with recording the started
-                // event, eliminating the lost-cancel race
-                // (`Operation.Cancel` + `TransitionStarted`,
-                // components/nexusoperations/statemachine.go:360-449 @ v1.31.0).
+                let accepted_at = builder.now;
                 let cancellation_to_dispatch = builder
                     .state
                     .pending_nexus_operations
                     .get_mut(&pending.operation_id)
-                    .and_then(|current| current.cancellation.as_mut())
-                    .and_then(|cancellation| {
-                        (cancellation.state == NexusOperationCancellationState::Unspecified).then(
-                            || {
-                                cancellation.state = NexusOperationCancellationState::Scheduled;
-                                cancellation.requested_time = Some(builder.now);
-                                cancellation.requested_event_id
-                            },
-                        )
-                    });
+                    .and_then(|current| accept_nexus_start(current, &operation_token, accepted_at));
                 if let Some(requested_event_id) = cancellation_to_dispatch {
                     builder.dispatch_ops.push(DispatchOp::CancelNexusOperation {
                         scheduled_event_id: pending.scheduled_event_id,
@@ -3716,13 +3682,9 @@ impl BasicKernel {
                     endpoint: pending.endpoint.clone(),
                     service: pending.service.clone(),
                     operation: pending.operation.clone(),
-                    // v1.31.0 carries the async token only once started; tokeira
-                    // uses the operation id as that token (`NexusResolution::Started`).
-                    operation_token: if pending.started {
-                        pending.operation_id.clone()
-                    } else {
-                        String::new()
-                    },
+                    // The handler's own token, empty before a start is accepted
+                    // (components/nexusoperations/executors.go:944-960 @ v1.32.0).
+                    operation_token: pending.operation_token.clone(),
                     timeout_type,
                 });
                 builder
@@ -4192,11 +4154,27 @@ impl BasicKernel {
             reset.fail_inflight_activities(&mut builder)?;
         }
         if is_reset {
-            for (index, mut kind) in req.reset_reapply.into_iter().enumerate() {
+            // A fork gives each event with its own time.
+            let reapply: Vec<_> = match reset {
+                Some(fork) => fork
+                    .reapply
+                    .iter()
+                    .map(|event| (event.kind.clone(), event.happened_at))
+                    .collect(),
+                None => req
+                    .reset_reapply
+                    .into_iter()
+                    .map(|kind| (kind, req.now))
+                    .collect(),
+            };
+            for (mut kind, original_time) in reapply {
                 // Event numbers restart in each run. Also require the workflow
                 // ID so a later run cannot answer an unrelated copied start
                 // (service/history/ndc/workflow_resetter.go:1252-1346 @ v1.32.0).
                 if !reapply_child_event(&mut builder.state, &mut kind)? {
+                    continue;
+                }
+                if !reapply_nexus_event(&mut builder.state, &mut kind, original_time) {
                     continue;
                 }
                 match &kind {
@@ -4309,12 +4287,7 @@ impl BasicKernel {
                     } => Some((*initiated_event_id, *child_run_id)),
                     _ => None,
                 };
-                let principal = builder.principal.clone();
-                if let Some(reset) = reset {
-                    builder.principal = reset.reapply[index].1.clone();
-                }
                 let event_id = builder.emit(kind);
-                builder.principal = principal;
                 if let Some(request) = &admitted_request {
                     attach_update_request_id(
                         &mut builder.state,
@@ -5452,22 +5425,10 @@ impl BasicKernel {
                 ..
             } => {
                 if let Some(operation) = state.pending_nexus_operations.get_mut(operation_id) {
-                    operation.started = true;
-                    // Anchor the start-to-close deadline at the started event's
-                    // time so replay reconstructs the same deadline the live
-                    // path set (`statemachine.go:159-167 @ v1.31.0`).
-                    operation.started_at = Some(event.happened_at);
-                    operation.last_attempt_complete_time = Some(event.happened_at);
-                    operation.attempt = operation.attempt.saturating_add(1);
-                    // Rebuild the handler async token from the event so a replayed op can
-                    // still round-trip it on cancel.
-                    operation.operation_token = operation_token.clone();
-                    if let Some(cancellation) = operation.cancellation.as_mut()
-                        && cancellation.state == NexusOperationCancellationState::Unspecified
-                    {
-                        cancellation.state = NexusOperationCancellationState::Scheduled;
-                        cancellation.requested_time = Some(event.happened_at);
-                    }
+                    // The event's time gives a replay the deadlines the live
+                    // path set. The cancellation, if any, is dispatched from
+                    // the rebuilt state.
+                    accept_nexus_start(operation, operation_token, event.happened_at);
                 }
             }
             HistoryEventKind::NexusOperationCompleted { operation_id, .. }
@@ -6076,6 +6037,127 @@ fn reapply_child_event(
     };
     state.children.remove(&initiated);
     Ok(true)
+}
+
+/// Apply a reapplied Nexus event to the operation it names, and report whether
+/// the reset run records it. Other events pass through.
+///
+/// The scheduled event ID finds the operation, and the request ID keeps a later
+/// run of the chain from answering a copied operation at the same position. An
+/// event for any other operation, or a second start, is skipped and the reset
+/// goes on (`findOperationNode`, components/nexusoperations/events.go:327-359,
+/// and `cherryPickHSMEvent`, service/history/ndc/workflow_resetter.go:1153-1183
+/// @ v1.32.0).
+///
+/// `happened_at` is the original event's time, which the operation keeps. The
+/// event itself is written at the reset's time, so the two differ on purpose: a
+/// start-to-close timeout counts from the real start, and one that has passed
+/// fires at once.
+fn reapply_nexus_event(
+    state: &mut WorkflowState,
+    kind: &mut HistoryEventKind,
+    happened_at: OffsetDateTime,
+) -> bool {
+    let (operation_id, scheduled_event_id) = match kind {
+        HistoryEventKind::NexusOperationStarted {
+            operation_id,
+            scheduled_event_id,
+            operation_token,
+            links,
+        } => {
+            let Some(operation) =
+                state
+                    .pending_nexus_operations
+                    .get_mut(operation_id)
+                    .filter(|operation| {
+                        operation.scheduled_event_id == *scheduled_event_id && !operation.started
+                    })
+            else {
+                return false;
+            };
+            accept_nexus_start(operation, operation_token, happened_at);
+            // Only the attributes are copied, and links sit outside them
+            // (service/history/ndc/workflow_resetter.go:1125-1127 @ v1.32.0).
+            links.clear();
+            return true;
+        }
+        HistoryEventKind::NexusOperationCompleted {
+            operation_id,
+            scheduled_event_id,
+            links,
+            ..
+        } => {
+            links.clear();
+            (operation_id, scheduled_event_id)
+        }
+        HistoryEventKind::NexusOperationFailed {
+            operation_id,
+            scheduled_event_id,
+            ..
+        }
+        | HistoryEventKind::NexusOperationCanceled {
+            operation_id,
+            scheduled_event_id,
+            ..
+        }
+        | HistoryEventKind::NexusOperationCanceledWithFailure {
+            operation_id,
+            scheduled_event_id,
+            ..
+        }
+        | HistoryEventKind::NexusOperationTimedOut {
+            operation_id,
+            scheduled_event_id,
+            ..
+        } => (operation_id, scheduled_event_id),
+        _ => return true,
+    };
+    // An outcome is valid with or without a start before it, and takes the
+    // operation's cancellation with it
+    // (components/nexusoperations/statemachine.go:298-354,409-421 @ v1.32.0).
+    let pending = state
+        .pending_nexus_operations
+        .get(operation_id)
+        .is_some_and(|operation| operation.scheduled_event_id == *scheduled_event_id);
+    if pending {
+        state.pending_nexus_operations.remove(operation_id);
+    }
+    pending
+}
+
+/// Record that the handler accepted an asynchronous start at `at`. A
+/// cancellation requested before the start becomes due at the same time, and
+/// its requested event ID is returned
+/// (`TransitionStarted`, components/nexusoperations/statemachine.go:364-402
+/// @ v1.32.0).
+fn accept_nexus_start(
+    operation: &mut PendingNexusOperation,
+    operation_token: &str,
+    at: OffsetDateTime,
+) -> Option<i64> {
+    operation.started = true;
+    // Start-to-close runs from here (statemachine.go:161-170 @ v1.32.0).
+    operation.started_at = Some(at);
+    // Async acceptance completes an attempt even when the prior failure is
+    // still visible (statemachine.go:91-95 @ v1.32.0).
+    operation.attempt = operation.attempt.saturating_add(1);
+    operation.last_attempt_complete_time = Some(at);
+    operation.last_attempt_failure = None;
+    operation.next_attempt_at = None;
+    // The cancel path sends the handler's token back and reads no history. A
+    // start without one leaves the token that is there
+    // (statemachine.go:369-374 @ v1.32.0).
+    if !operation_token.is_empty() {
+        operation.operation_token = operation_token.to_owned();
+    }
+    // A cancellation requested before the start waited, unsent, for this
+    // transition. Making it due here is what stops it from being lost.
+    let cancellation = operation.cancellation.as_mut().filter(|cancellation| {
+        cancellation.state == NexusOperationCancellationState::Unspecified
+    })?;
+    cancellation.state = NexusOperationCancellationState::Scheduled;
+    cancellation.requested_time = Some(at);
+    Some(cancellation.requested_event_id)
 }
 
 fn pending_child<'a>(

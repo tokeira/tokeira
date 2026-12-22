@@ -1,0 +1,5 @@
+kind: fixed
+body: A worker deployment version whose workers only poll for Nexus tasks can no longer be deleted while those workers are active.
+time: 2026-12-21T00:00:00+00:00
+custom:
+    Slice: ff5bddc7-0af4-4f78-ac1b-f6d01c0319d0

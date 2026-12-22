@@ -7,7 +7,7 @@ proptest! {
 
     // Feature: outbound-dispatch-recovery, Property 13: Reset retry preserves request and semantic order
     #[test]
-    fn reset_orders_complete_suffix_and_preserves_reapply_principal(started in any::<bool>(), signals in 1usize..8, seed in any::<u64>()) {
+    fn reset_orders_complete_suffix_and_stamps_the_resetter(started in any::<bool>(), signals in 1usize..8, seed in any::<u64>()) {
         let now = fixed_now();
         let reset_at = now + Duration::hours(1);
         let mut state = with_pending_wft(with_activity(with_activity(make_open_state(now), "waiting"), "running"), 5, started.then_some(19), 1);
@@ -15,18 +15,17 @@ proptest! {
         activity.started_event_id = Some(17);
         activity.started_at = Some(now);
         activity.started_identity = Some(WorkerIdentity("activity-worker".into()));
-        let origin = EventPrincipal { principal_type: "jwt".into(), name: format!("origin-{seed}") };
-        let caller = EventPrincipal { principal_type: "jwt".into(), name: "reset-caller".into() };
-        let reapply = (0..signals).map(|index| (HistoryEventKind::WorkflowExecutionSignaled {
+        let caller = EventPrincipal { principal_type: "jwt".into(), name: format!("reset-caller-{seed}") };
+        let reapply = (0..signals).map(|index| tokeira_kernel::ReappliedEvent { kind: HistoryEventKind::WorkflowExecutionSignaled {
             signal_name: format!("signal-{index}"), input: Payloads::default(), header: None, links: Vec::new(),
             request_id: format!("signal-request-{index}"), identity: Some("sender".into()),
-        }, Some(origin.clone()))).collect();
+        }, happened_at: now }).collect();
         let mut context = RequestContext::unattributed(reset_at);
         context.request_id = RequestId(format!("reset-{seed}")); context.principal = Some(caller.clone());
         let fork = tokeira_kernel::ResetFork {
             base_run_id: RunId::new(), request: ResetRequest {
                 fork_event_id: state.last_event_id + 1, new_run_id: state.run_id,
-                reapply_exclude_signal: false, reapply_exclude_update: false, reapply_exclude_all: false,
+                reapply_exclude_signal: false, reapply_exclude_update: false, reapply_exclude_nexus: false, reapply_exclude_all: false,
                 post_reset_versioning_overrides: vec![VersioningOverrideChange::Set(VersioningOverride::AutoUpgrade), VersioningOverrideChange::Clear],
                 expected_current_run_key: None, reason: "reason".into(), request: context.clone(), now: reset_at,
             }, reapply, workflow_task_failure: Payload::new("fork"),
@@ -41,12 +40,12 @@ proptest! {
         prop_assert!(matches!(events[failure_index + 1].kind, HistoryEventKind::ActivityTaskFailed { retry_state: RetryState::NonRetryableFailure, .. }), "expected reset event order");
         for index in 0..signals {
             prop_assert!(matches!(events[failure_index + 2 + index].kind, HistoryEventKind::WorkflowExecutionSignaled { .. }), "expected reset event order");
-            prop_assert_eq!(&transition.event_principals[failure_index + 2 + index], &Some(origin.clone()));
+            prop_assert_eq!(events[failure_index + 2 + index].happened_at, reset_at);
         }
         prop_assert!(matches!(events[events.len() - 3].kind, HistoryEventKind::WorkflowExecutionOptionsUpdated { .. }), "expected reset event order");
         prop_assert!(matches!(events[events.len() - 2].kind, HistoryEventKind::WorkflowExecutionOptionsUpdated { .. }), "expected reset event order");
         prop_assert!(matches!(events.last().unwrap().kind, HistoryEventKind::WorkflowTaskScheduled { attempt: 1, .. }), "expected reset event order");
-        prop_assert_eq!(&transition.event_principals[events.len() - 2], &Some(caller));
+        prop_assert!(transition.event_principals.iter().all(|stamped| stamped.as_ref() == Some(&caller)), "the resetter wrote every event");
         let state = &transition.next_state;
         prop_assert!(!state.activities.contains_key("running"));
         prop_assert_eq!(state.activities["waiting"].scheduled_at, reset_at);

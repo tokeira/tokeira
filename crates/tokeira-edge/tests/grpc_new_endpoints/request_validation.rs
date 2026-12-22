@@ -3408,6 +3408,48 @@ async fn registration_deadline_releases_the_queue_and_other_failures_are_unavail
     assert!(error.details().is_empty());
 }
 
+// The worker is recorded before its version is registered, as for the other two
+// polls (service/matching/task_queue_partition_manager.go:832-835 and
+// service/matching/physical_task_queue_manager.go:499-510 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn a_nexus_worker_shows_as_a_poller_even_when_its_version_is_refused() {
+    let (grpc, writes) = deployment_queues_observed(false).await;
+    writes.fail_registration.store(true, Ordering::Relaxed);
+    let options = worker_deployment_options("d", "new");
+    let error = grpc
+        .poll_nexus_task_queue(worker_poll(workflowservice::PollNexusTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: Some(TaskQueue {
+                name: QUEUE.into(),
+                ..Default::default()
+            }),
+            identity: "worker".into(),
+            deployment_options: Some(options.clone()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+
+    let pollers = grpc
+        .describe_task_queue(Request::new(workflowservice::DescribeTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: Some(TaskQueue {
+                name: QUEUE.into(),
+                ..Default::default()
+            }),
+            task_queue_type: tokeira_proto::enums::TaskQueueType::Nexus as i32,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .pollers;
+    assert_eq!(pollers.len(), 1);
+    assert_eq!(pollers[0].identity, "worker");
+    assert_eq!(pollers[0].deployment_options, Some(options));
+}
+
 async fn deployment_queues_observed(stall: bool) -> (WorkflowServiceGrpc, Arc<DeploymentWrites>) {
     let store = Arc::new(InMemoryStore::default());
     let registry = tokeira_runtime::DeploymentRegistry::new(store.clone(), Default::default());

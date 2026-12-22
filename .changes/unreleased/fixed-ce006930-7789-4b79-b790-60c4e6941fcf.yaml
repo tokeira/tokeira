@@ -1,0 +1,5 @@
+kind: fixed
+body: The timeout failure of a started Nexus operation now carries the handler's operation token in place of the operation's request ID.
+time: 2026-12-21T00:00:00+00:00
+custom:
+    Slice: ce006930-7789-4b79-b790-60c4e6941fcf

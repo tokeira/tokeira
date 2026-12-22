@@ -60,16 +60,20 @@ doesn't change (AGENTS.md §2). No system workflow is involved: every record her
 - **Lease**: a shard's row in `shard_lease`: owner, epoch and expiry. A fleet node's writes to a run fail once the epoch
   has moved (`bundle-lease-fence`). The autoscaler holds one lease of its own to elect a leader, which covers no run.
 - **Marked lease**: a lease that records the data version of the node that took it, in a way that 0.9.x can't undo.
-- **Places free**: how many more shards a new node can recover now, out of the ten that it recovers at once. A place is
-  taken from the moment a shard is about to be offered until the node says that the shard serves or that the take
-  failed.
+- **Places free**: how many more shards a new node can recover now, out of the ten that it recovers at once, or out of
+  one while its last take is a failed one. A place is taken from the moment a shard is about to be offered until the
+  node names the outcome of that offer.
+- **Failing shard**: a shard, marked or not, whose last take failed and which no node, old or new, has served since. A
+  take fails when the node can't get the lease or can't finish the recovery. A take that is refused because another node
+  holds the shard, or that a drain or a stop refuses or ends, hasn't failed.
 - **Moved shard, moved run**: a shard whose lease is marked, and a run on it.
 - **The move**: the time from the first marked lease to the last.
 - **Schema ledger**: the `schema_version` and `schema_compatibility` rows that every release checks when it starts.
 - **Prepared migration**: one whose table, column or index exists, and which the ledger doesn't show yet.
 - **State section**: an optional, tagged part of a run's stored state. A reader skips a tag it doesn't know.
 - **Refusing envelope**: a version tag on stored bytes that makes an older release refuse all of them.
-- **Finished**: said of an upgrade when every shard has moved and no old node has been heard from for 60 seconds.
+- **Finished**: said of an upgrade when every shard has moved, none is free or failing, and no old node has been heard
+  from for 60 seconds.
 - **Ownership claim**: the row of `tokeira_control_lease` that a process running alone holds: `tokeirad-owner` for a
   `tokeirad`, `embedded-owner` for an embedded engine (`single-node-claim`, `managed-embedded-dsql`).
 - **Marked claim**: an ownership claim in a form that 0.9.x reads as held by another process, always.
@@ -97,14 +101,18 @@ Outside the documented order:
 | New nodes are started while a process running alone serves the store | They take no shard, report not ready and name that process. It keeps serving |
 | An old node stays connected to a controller of the older release | Its shards don't move, and it goes on serving them. After a minute the new nodes name the shards and the node |
 | An old node is stopped before its shards have moved | Its shards wait as they do after a crash: until its leases lapse, 30 seconds after its last renewal, then a take and a sweep |
+| One new node can't recover shards, for example because its host can't reach DSQL | It gets one shard at a time. Each that fails goes to another new node, so that shard is silent for one failed try more, and for 30 seconds more if the node can't release the lease. If the node worked before it began to fail, up to ten shards that were given up or taken for it wait like that once |
+| No new node can recover a certain shard | That shard answers nothing until its data or the release is repaired. No other shard is asked for, so the rest stay where they are and are served. After a minute the new nodes name the shard, the last node that tried and the error. If 1.32 can't recover any shard of the store, that is one shard for each new node |
 | A new node is lost or stopped during the move | Up to ten shards that were given up or taken for it wait for places on the other new nodes, about one more sweep. If it was lost, those that it had taken wait for its leases to lapse first |
 | A 1.32 controller's host is lost during the move | Up to ten shards for each new node connected to it may have been given up already. They wait until those nodes have noticed and connected to another controller, about 15 to 20 seconds if the controllers' address leads to one by then, and then for their own move. No other shard is asked for in that time |
 | The last new node is lost during the move | The shards that have moved wait for another new node. Old nodes can never take them |
 | A 0.9.x process running alone is started or is waiting when the first shard moves | It refuses. A `tokeirad` that was already waiting for its claim does so after at most 80 seconds |
 
-While no node and no controller is lost or stopped, a shard is silent for its own move only. A new node recovers up to
-ten shards side by side, and an old node is asked for a shard only when a new node has a place for it. Until then the
-shard stays where it is and is served. A loss or a stop in the middle can make shards wait as the table says.
+While no node and no controller is lost or stopped, a shard is silent for its own move only. A new node recovers one
+shard first, and then up to ten side by side. An old node is asked for a shard only when a new node has a place for it.
+Until then the shard stays where it is and is served. A loss, a stop or a failed take in the middle can make shards wait
+as the table says. The first shard of each node goes alone, which makes the move about one sweep longer and no shard
+more silent.
 
 Until the upgrade is finished, 1.32 also refuses a few calls with an answer that clients retry (Requirement 12.6). A
 fleet's upgrade is finished about a minute after its last old node has gone, so old nodes that are left running keep
@@ -171,6 +179,12 @@ tip". All of it comes from reading code, except the times, which come from live 
   `crates/tokeira-runtime/src/membership.rs`), and a take doesn't look at it. That is safe today because the loop
   handles one directive after the other. A draining node refuses starts, signals and the like for the shards it has
   (`crates/tokeira-runtime/src/runtime/commit.rs`), and nothing asks it for a shard again.
+- **A failed take costs a node its place in the fleet.** It ends the node's stream (`apply_desired_placement`,
+  `crates/tokeira-runtime/src/membership.rs`), and the controller stops offering shards to a node without one. If the
+  stream stayed, the same node would be picked again: placement takes the shard's number modulo the number of nodes
+  (`compute_desired_placement`, `crates/tokeira-controller/src/placement.rs` at `a721223f`).
+- **A failed recovery doesn't release the lease.** The node forgets the shard and stops renewing (`AcquisitionCleanup`,
+  `crates/tokeira-runtime/src/runtime/membership.rs`), so the shard waits 30 seconds for the lease to lapse.
 - **With `controller-silent-node`, a lease row with an owner counts as owned** until it has stood unchanged for 30
   seconds, whatever its expiry says (`LapseWatch`, `crates/tokeira-controller/src/placement.rs` at `a721223f`).
 - **Writes to a run are fenced.** Each reads its lease row `FOR KEY SHARE` and checks owner and epoch (`FENCE_READ`,
@@ -400,11 +414,13 @@ another.
    NOT go back.
 7. THE controller SHALL ask each old node that it hears to give up a shard only when the shard's next owner has a place
    free, whichever controller hears that next owner. Only the places of a node that was heard from in the last 10
-   seconds SHALL count. WHILE any shard has been free for more than 2 seconds, THE controller SHALL ask for no other.
+   seconds SHALL count. FOR a new node that hasn't recovered a shard since it started, THE controller SHALL ask for one
+   shard at a time. WHILE any shard is failing, or has been free for more than 2 seconds, THE controller SHALL ask for
+   no other.
 8. WHEN a shard is given up or its lease lapses during the move, THE controller that hears its next owner SHALL offer it
    to that node within 250 milliseconds. IF the shard is still free after 2 seconds, THEN every controller SHALL offer
    it to a new node of its own with a place free. At any other time, THE controller SHALL offer a shard that was given
-   up on its next pass.
+   up on its next pass. When a take has failed, Requirements 5.17 and 5.18 come before this.
 9. IF an old node is stopped or lost while it owns shards, THEN THE controller SHALL offer them to new nodes once their
    leases have lapsed, as `controller-silent-node` requires for any lost node.
 10. WHEN a node of 1.32 or later is offered shards, in an upgrade or at any other time, THE node SHALL take and recover
@@ -412,19 +428,30 @@ another.
     heartbeats. WHEN the node is told to drain or to stop, THE node SHALL say so in its heartbeats, refuse every offer
     that hasn't started and every later one, end or await the takes under way, and release every shard that they took.
     THE node SHALL NOT report that it is safe to terminate while a take is under way.
-11. IF a take fails or is refused, THEN THE node SHALL drop that offer, keep its stream, and name the shard in a
-    heartbeat at once.
+11. WHEN a take ends, THE node SHALL name the shard and the outcome in a heartbeat at once: it serves, it failed and
+    with what error, or it was refused. THE node SHALL do so for every offer, even if it has lost the shard again since,
+    and SHALL keep its stream. IF a take fails after the node got the lease, THEN THE node SHALL release the lease at
+    once.
 12. WHEN a node's stream ends for any reason but the node's own stop, with an error or without one, THE 1.32 node SHALL
-    connect again. THE wait before that SHALL start from its shortest after a stream that worked.
+    connect again. THE wait before that SHALL start from its shortest after a stream that worked. Takes under way SHALL
+    go on meanwhile, and their outcomes SHALL be named on the next stream.
 13. THE 1.32 controller SHALL end a node's stream only with an error status, when it stops as well, because a 0.9.1 node
     that sees a stream end without one never connects again.
 14. BEFORE a controller offers a shard during the move, THE controller SHALL commit that the place is taken. It SHALL
-    give the place back only when the node says that the shard serves or that the take failed, and never because one
-    heartbeat doesn't name the shard. WHEN a node's stream ends, or the node says that it drains or stops, THE
-    controller SHALL record that the node has no place, at once.
+    give the place back only when the node names the outcome of the offer, and never because one heartbeat doesn't name
+    the shard. WHEN a node's stream ends, or the node says that it drains or stops, THE controller SHALL record that the
+    node has no place, at once.
 15. WHILE a node of 1.32 or later is connected to a controller, THE node SHALL ping the membership connection and the
     routing connection after 5 seconds without traffic, and SHALL take 10 seconds without an answer as the end of the
     stream.
+16. WHEN a take fails, in an upgrade or at any other time, THE controller that hears the node SHALL record the failure
+    in the store, with the node, the time and the error, in the transaction that gives the place back. WHEN the shard
+    serves, THE controller SHALL delete its failures.
+17. WHILE a shard is failing, THE controllers SHALL offer it to a node that has a place free and hasn't failed it in the
+    last 30 seconds. IF every node with a place free has, THEN THE controllers SHALL offer it to the one that failed it
+    longest ago, and not before 5 seconds have passed since its last failure on any node.
+18. WHILE a node's last take is a failed one, THE controllers SHALL give that node one shard at a time, in an upgrade or
+    at any other time, and other free shards to the other nodes.
 
 ### Requirement 6: A new node takes nothing from an older controller
 
@@ -473,9 +500,13 @@ I know when to act without running a command.
    end of a process running alone, or the shards that haven't moved.
 3. THE process SHALL log when it prepares the schema, when it passes the point of no return, when every shard has moved,
    and when the upgrade is finished.
-4. WHEN every shard has moved, THE log SHALL say that the old nodes can be removed.
+4. WHEN every shard has moved and none is free or failing, THE readiness answer and THE log SHALL say that the old nodes
+   can be removed. Neither SHALL say that every shard has moved before that.
 5. WHEN no shard has moved for a minute while some haven't, THE readiness answer and a log line SHALL name the shards
    left and their owners, and say of each owner whether a controller of the new release hears it.
+6. WHEN a shard, moved or not, has been free or failing for a minute and the upgrade isn't finished, THE readiness
+   answer and a log line SHALL name it, with the last node whose take of it failed and the error, or say that no take of
+   it has failed.
 
 ### Requirement 9: Old nodes can read moved runs
 
@@ -539,14 +570,14 @@ that one write from a new node can't stop the old ones.
 #### Acceptance Criteria
 
 1. THE upgrade of a fleet SHALL be finished when both of these hold: every shard's lease is marked with the new data
-   version, and no controller has heard from an old node for 60 seconds.
+   version and no shard is free or failing, and no controller has heard from an old node for 60 seconds.
 2. ONLY a controller that has itself been running for at least 180 seconds SHALL judge the second fact. That covers a
    stop timeout of up to 120 seconds, after which a platform kills a 0.9.x controller, and the 30 seconds that its nodes
    may take to connect to another. THE upgrade documentation SHALL give the 120 seconds as the longest stop timeout for
    the older controllers, say what a longer one can cost, and have the operator start the new nodes only when the last
    older controller has ended.
-3. THE upgrade of a process running alone SHALL be finished when it holds the ownership claim and every shard's lease is
-   marked.
+3. THE upgrade of a process running alone SHALL be finished when it holds the ownership claim, every shard's lease is
+   marked, and every shard answers.
 4. WHEN the upgrade is finished, THE release SHALL record that once, in a row guarded by compare-and-swap, and SHALL
    never withdraw it.
 5. WHILE the upgrade isn't finished, THE 1.32 release SHALL write namespace documents in version 1.

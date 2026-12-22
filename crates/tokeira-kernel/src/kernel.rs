@@ -53,7 +53,8 @@ use crate::{
     state::{
         ActivityPauseInfo, ActivityState, AutoResetPoint, ChildWorkflowState,
         DEFAULT_HISTORY_MAX_AUTO_RESET_POINTS, EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
-        EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+        EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED, EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+        EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
         EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED, Link, LoadedRun, NexusOperationCancellation,
         NexusOperationCancellationState, ParentClosePolicy, PauseInfo, PendingExternalCancel,
         PendingExternalSignal, PendingNexusOperation, PendingUpdate, PendingWorkflowTask,
@@ -1440,9 +1441,17 @@ impl BasicKernel {
             return TransitionBuilder::new(state, req.now, req.request.principal.clone()).finish();
         }
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
-        builder.request_dedupe_ops.push(RequestDedupeOp {
-            request_id: req.request.request_id.clone(),
-        });
+        // `cancel_requested` answers a repeat, so a client's cancellation needs no
+        // request record. With one, a cancellation whose ID an earlier signal used
+        // would be answered as a repeat and never asked of the run. Another run's
+        // cancellation carries the ID of its own delivery, and the record proves
+        // to the sender that this run took it (`external_provenance`,
+        // `crates/tokeira-runtime/src/publisher/outbound/external.rs`).
+        if req.external_initiator.is_some() {
+            builder.request_dedupe_ops.push(RequestDedupeOp {
+                request_id: req.request.request_id.clone(),
+            });
+        }
         let kind = HistoryEventKind::WorkflowExecutionCancelRequested {
             reason: req.reason,
             external_workflow_execution: req.external_initiator,
@@ -1568,10 +1577,11 @@ impl BasicKernel {
             return Err(Reject::AlreadyPaused);
         }
 
+        // No request record: the status and the pause's own ID, above, answer a
+        // repeat. A client can use one ID for a pause, for the next one, or for a
+        // signal before it, and each pause of a running workflow counts
+        // (service/history/api/pauseworkflow/api.go:59-69 @ v1.32.0).
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
-        builder.request_dedupe_ops.push(RequestDedupeOp {
-            request_id: req.request.request_id.clone(),
-        });
         builder.append_external(HistoryEventKind::WorkflowExecutionPaused {
             identity: req.identity.clone(),
             reason: req.reason.clone(),
@@ -1611,10 +1621,9 @@ impl BasicKernel {
             return Err(Reject::NotPaused);
         }
 
+        // No request record, as for a pause: only the status decides
+        // (service/history/api/unpauseworkflow/api.go:59-61 @ v1.32.0).
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
-        builder.request_dedupe_ops.push(RequestDedupeOp {
-            request_id: req.request.request_id.clone(),
-        });
         builder.append_external(HistoryEventKind::WorkflowExecutionUnpaused {
             identity: req.identity,
             reason: req.reason,
@@ -2098,6 +2107,20 @@ impl BasicKernel {
         req: UpdateExecutionOptionsRequest,
     ) -> Result<Transition, Reject> {
         let state = expect_open(loaded)?;
+        // Two copies of a start can both choose to attach before either has. The
+        // run's own map tells the second that its ID is there, for a start or an
+        // update (service/history/api/startworkflow/api.go:338-359 @ v1.32.0). The
+        // workflow's request record can't, because a signal that used the ID holds
+        // the same record, and the start would be answered without attaching. This
+        // comes before the limit, whose last place the first copy may have taken.
+        if req.attached_request_id.as_ref().is_some_and(|id| {
+            state
+                .request_id_infos
+                .get(id)
+                .is_some_and(|info| info.event_type != EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)
+        }) {
+            return Ok(TransitionBuilder::new(state, req.now, None).finish_noop());
+        }
         if let Some(limit) = req.completion_callback_limit {
             let existing = state.completion_callbacks.len();
             // The total must be checked against the state loaded inside the
@@ -2136,9 +2159,6 @@ impl BasicKernel {
             return Ok(TransitionBuilder::new(state, req.now, None).finish_noop());
         }
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
-        builder.request_dedupe_ops.push(RequestDedupeOp {
-            request_id: req.request.request_id.clone(),
-        });
         // Captured before the emit moves it; an attached request id (set when a
         // UseExisting start attaches to this run) authors this options-updated
         // event and must appear in request_id_infos (Req 5.3).
@@ -4469,23 +4489,18 @@ impl BasicKernel {
                     child.child_run_id = Some(child_run_id);
                     child.started_event_id = Some(event_id);
                 }
+                // Request ids attached to mutable state follow the reset in
+                // v1.31.0, so the new run answers a retry of the start that
+                // attached this one, and the start doesn't attach again.
                 if let Some(attached_request_id) = attached_request_id {
                     builder.state.request_id_infos.insert(
-                        attached_request_id.clone(),
+                        attached_request_id,
                         RequestIdInfo {
                             event_id,
                             event_type: EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
                             buffered: false,
                         },
                     );
-                    // Re-point the workflow-scoped dedupe record at the
-                    // successor: request ids attached to mutable state follow
-                    // the reset in v1.31.0, so a retried UseExisting start with
-                    // this request id must dedupe against the successor (no new
-                    // options-updated event) rather than re-attach.
-                    builder.request_dedupe_ops.push(RequestDedupeOp {
-                        request_id: tokeira_types::RequestId(attached_request_id),
-                    });
                 }
             }
         }

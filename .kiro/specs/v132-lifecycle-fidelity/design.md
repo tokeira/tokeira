@@ -630,8 +630,12 @@ nothing and is refused only for an open run.
 
 A signal is a repeat only if an earlier signal of its run carried its request id (Req
 21.7). The stores keep one `request_dedupe` record for each request id of a workflow,
-whatever kind of request used it. So when a store answers `Duplicate` to a signal, or the
-run refuses it, `run_applied_signal` (`crates/tokeira-runtime/src/signal_limits.rs`) finds
+whatever kind of request used it. A client's cancellation, a pause, an unpause and an
+attached start write none: the run's state knows their repeats (Req 21.8), and a record
+would answer such a request as a repeat of a signal with the same id. A cancellation from
+another run does write one, because that run looks for it as proof that its delivery
+arrived. Release 0.9.1 wrote a record for all of them, and its records stay. So when a
+store answers `Duplicate` to a signal, or the run refuses it, `run_applied_signal` (`crates/tokeira-runtime/src/signal_limits.rs`) finds
 out whose record that is, outside the run's lane. The record names a transition. A signal's
 event is written in that transition or, while a worker holds a workflow task, buffered; and
 whatever ends the task writes the buffer in the same commit, before any other batch. The
@@ -1691,6 +1695,18 @@ submissions, for a lost answer, and for a commit that lands while the run is ask
 history of 51,200 events the answer costs at most 21 reads.
 
 **Validates: Requirements 21.7**
+
+### Property 40: A request is carried out whatever else used its request id
+
+*For any* run that holds a request id for its start, an attached start, an update, a
+cancellation or a signal, in any combination or not at all, a cancellation, a pause, an
+unpause and a start that attaches with that id are carried out, unless the run's own state
+says that they are repeats. A repeat changes nothing, and the signal with that id is still
+delivered exactly once. This also holds while a worker holds a workflow task, for two
+copies of a start that arrive together, for one id used for every pause and unpause, and
+for a start that attached to the base run of a reset.
+
+**Validates: Requirements 21.8**
 
 ## Outbound delivery and Describe
 

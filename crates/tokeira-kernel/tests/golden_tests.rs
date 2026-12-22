@@ -1911,7 +1911,7 @@ fn cancel_with_no_pending_wft() {
         transition.history_events[1].kind,
         HistoryEventKind::WorkflowTaskScheduled { .. }
     ));
-    assert_eq!(transition.request_dedupe_ops.len(), 1);
+    assert!(transition.request_dedupe_ops.is_empty());
     assert_eq!(transition.activity_ops.len(), 0);
     assert_eq!(transition.timer_ops.len(), 0);
     assert_eq!(transition.dispatch_ops.len(), 1);
@@ -1935,7 +1935,7 @@ fn cancel_with_pending_wft() {
         transition.history_events[0].kind,
         HistoryEventKind::WorkflowExecutionCancelRequested { .. }
     ));
-    assert_eq!(transition.request_dedupe_ops.len(), 1);
+    assert!(transition.request_dedupe_ops.is_empty());
     assert!(transition.dispatch_ops.is_empty());
     assert_eq!(transition.activity_ops.len(), 0);
     assert_eq!(transition.timer_ops.len(), 0);
@@ -11019,7 +11019,7 @@ fn update_execution_options_happy_path() {
     expected_callback.registration_time = Some(req.now);
     let expected_callbacks = vec![expected_callback];
 
-    assert_eq!(transition.request_dedupe_ops.len(), 1);
+    assert!(transition.request_dedupe_ops.is_empty());
     assert!(matches!(
         &transition.history_events[0].kind,
         HistoryEventKind::WorkflowExecutionOptionsUpdated {

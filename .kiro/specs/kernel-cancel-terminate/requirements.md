@@ -11,7 +11,7 @@ Feature 3 adds two top-level kernel commands (Cancel and Terminate) and three wo
 - **Cancel** is cooperative (two-phase): the kernel records the request and schedules a WFT so the workflow code can decide how to handle it. The run stays open.
 - **Terminate** is unconditional: the kernel closes the run immediately with `ExecutionStatus::Terminated`, deletes its open timers, keeps its pending activities, and does NOT schedule a WFT.
 
-Both Cancel and Terminate are external API commands that carry `RequestContext` and emit `RequestDedupeOp`. Cancel follows the same WFT coalescing pattern as Signal (schedule WFT if none pending). Terminate follows the same close mechanics as CompleteWorkflow/FailWorkflow: the run's open timers are deleted and its pending activities are kept (Requirement 3.2).
+Both Cancel and Terminate are external API commands that carry `RequestContext`. Terminate, and a Cancel that another run sent, emit `RequestDedupeOp`. Cancel follows the same WFT coalescing pattern as Signal (schedule WFT if none pending). Terminate follows the same close mechanics as CompleteWorkflow/FailWorkflow: the run's open timers are deleted and its pending activities are kept (Requirement 3.2).
 
 The three workflow commands are issued by workflow code within `WorkflowTaskCompleted`:
 - **CancelWorkflow** is a terminal command that closes the run with `ExecutionStatus::Cancelled` after the workflow has performed cleanup.
@@ -134,7 +134,7 @@ The three workflow commands are issued by workflow code within `WorkflowTaskComp
 
 #### Acceptance Criteria
 
-1. WHEN a Cancel command is received for an open run, THE Kernel SHALL emit a RequestDedupeOp for the request ID.
+1. WHEN a Cancel command from another run (`external_workflow_execution` present) is received for an open run, THE Kernel SHALL emit a RequestDedupeOp for the request ID, as the sender's proof of delivery. WHEN a client's Cancel command is received, THE Kernel SHALL emit none: whether a cancellation was already requested answers a repeat (`service/history/api/requestcancelworkflow/api.go:73-81 @ v1.32.0`).
 2. WHEN a Cancel command is received, THE Kernel SHALL emit a WorkflowExecutionCancelRequested event carrying the reason, the external_workflow_execution (if present), and the request_id.
 3. WHEN a Cancel command is received and no WFT is pending, THE Kernel SHALL schedule a workflow task.
 4. WHEN a Cancel command is received and a WFT is already pending, THE Kernel SHALL NOT schedule a second workflow task.
@@ -288,7 +288,7 @@ The three workflow commands are issued by workflow code within `WorkflowTaskComp
 
 1. WHEN a Cancel command is received, THE BasicKernel::apply match arm SHALL delegate to an `apply_cancel` method.
 2. WHEN a Terminate command is received, THE BasicKernel::apply match arm SHALL delegate to an `apply_terminate` method.
-3. THE `apply_cancel` method SHALL follow the same pattern as `apply_signal`: call `expect_open`, construct a TransitionBuilder, emit dedupe op, emit event, conditionally schedule WFT, and call `finish`.
+3. THE `apply_cancel` method SHALL follow the same pattern as `apply_signal`: call `expect_open`, construct a TransitionBuilder, emit another run's dedupe op, emit event, conditionally schedule WFT, and call `finish`.
 4. THE `apply_terminate` method SHALL follow the same pattern as existing apply methods: call `expect_open`, construct a TransitionBuilder, emit dedupe op, emit event, call `close`, clean up entities, and call `finish`.
 
 ### Requirement 8.2: Workflow Command Dispatch for Feature 3
@@ -410,11 +410,11 @@ The three workflow commands are issued by workflow code within `WorkflowTaskComp
 
 ### Requirement 10.3: Cancel Emits Request Dedupe Property
 
-**User Story:** As a Tokeira developer, I want a property test verifying that Cancel always emits a RequestDedupeOp, so that idempotent handling is guaranteed.
+**User Story:** As a Tokeira developer, I want a property test verifying that only another run's Cancel emits a RequestDedupeOp, so that a delivery is provable and a client's cancellation is never taken for another request's repeat.
 
 #### Acceptance Criteria
 
-1. FOR ALL valid Cancel transitions, THE request_dedupe_ops SHALL contain exactly one RequestDedupeOp with the request_id from the CancelRequest.
+1. FOR ALL valid Cancel transitions, THE request_dedupe_ops SHALL contain exactly one RequestDedupeOp with the request_id from the CancelRequest IF the CancelRequest names an external initiator, and SHALL be empty otherwise.
 
 ### Requirement 10.4: Terminate Closes the Run Property
 
@@ -494,7 +494,7 @@ The three workflow commands are issued by workflow code within `WorkflowTaskComp
 
 #### Acceptance Criteria
 
-1. WHEN a Cancel command is applied to an open run with no pending WFT, THE test SHALL assert the exact Transition including: one WorkflowExecutionCancelRequested event with correct reason, external_workflow_execution, and request_id; one WorkflowTaskScheduled event; next_state with status Running, a pending WFT, and unchanged activities/timers; one RequestDedupeOp; one DispatchOp::EnqueueWorkflowTask; empty activity_ops, timer_ops, and projection_ops.
+1. WHEN a Cancel command is applied to an open run with no pending WFT, THE test SHALL assert the exact Transition including: one WorkflowExecutionCancelRequested event with correct reason, external_workflow_execution, and request_id; one WorkflowTaskScheduled event; next_state with status Running, a pending WFT, and unchanged activities/timers; one DispatchOp::EnqueueWorkflowTask; empty request_dedupe_ops, activity_ops, timer_ops, and projection_ops.
 
 ### Requirement 11.2: Cancel with Pending WFT (Coalescing) Golden Test
 
@@ -502,7 +502,7 @@ The three workflow commands are issued by workflow code within `WorkflowTaskComp
 
 #### Acceptance Criteria
 
-1. WHEN a Cancel command is applied to an open run with a pending WFT, THE test SHALL assert the exact Transition including: one WorkflowExecutionCancelRequested event; NO WorkflowTaskScheduled event; next_state with the same pending WFT as input; one RequestDedupeOp; empty dispatch_ops, activity_ops, timer_ops, and projection_ops.
+1. WHEN a Cancel command is applied to an open run with a pending WFT, THE test SHALL assert the exact Transition including: one WorkflowExecutionCancelRequested event; NO WorkflowTaskScheduled event; next_state with the same pending WFT as input; empty request_dedupe_ops, dispatch_ops, activity_ops, timer_ops, and projection_ops.
 
 ### Requirement 11.3: Cancel with External Initiator Golden Test
 

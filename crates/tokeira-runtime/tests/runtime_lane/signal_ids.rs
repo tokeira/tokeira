@@ -11,14 +11,15 @@ use super::{
     *,
 };
 use tokeira_kernel::{
-    BasicKernel, CancelRequest, Command, FieldChange, Kernel, SignalWithStartRequest,
-    UpdateExecutionOptionsRequest, VersioningOverrideChange, WorkflowIdReusePolicy,
+    BasicKernel, CancelRequest, Command, FieldChange, Kernel, RequestDedupeOp,
+    SignalWithStartRequest, UpdateExecutionOptionsRequest, VersioningOverrideChange,
+    WorkflowIdReusePolicy,
 };
 use tokeira_runtime::{KernelRejected, SignalWithStartResult};
 
 /// How the signal reaches the run.
 #[derive(Clone, Copy, Debug)]
-enum Route {
+pub(super) enum Route {
     Signal,
     SignalWithStart,
 }
@@ -27,23 +28,48 @@ const ROUTES: [Route; 2] = [Route::Signal, Route::SignalWithStart];
 
 /// The request for which the run already holds the signal's ID.
 #[derive(Clone, Copy, Debug)]
-enum Held {
+pub(super) enum Held {
     Start,
-    /// A start that attached to the run.
+    /// A start that attached to the run on a node of 0.9.1.
     Attached,
     Update,
+    /// A cancellation that a node of 0.9.1 took.
     Cancel,
     Nothing,
 }
 
-fn context(id: &str, now: OffsetDateTime) -> RequestContext {
+pub(super) fn context(id: &str, now: OffsetDateTime) -> RequestContext {
     RequestContext {
         request_id: RequestId(id.into()),
         ..RequestContext::unattributed(now)
     }
 }
 
-/// What a start that attaches to the run commits under the start's own ID.
+/// Commit `command` with a request record of `id`, as a node of 0.9.1 does for an
+/// attached start and for a cancellation.
+async fn commit_recorded(
+    store: &InMemoryStore,
+    key: RunKey,
+    command: Command,
+    id: &str,
+) -> Result<()> {
+    let mut transition = BasicKernel
+        .apply(store.load_run(key).await?, command)
+        .expect("the run takes the command");
+    let record = RequestDedupeOp {
+        request_id: RequestId(id.into()),
+    };
+    if !transition.request_dedupe_ops.contains(&record) {
+        transition.request_dedupe_ops.push(record);
+    }
+    let result = store
+        .commit_transition(key, transition, WriteFence::Unfenced)
+        .await?;
+    applied_state(&result);
+    Ok(())
+}
+
+/// What a start that attaches to the run commits.
 fn attach(id: &str, now: OffsetDateTime) -> Command {
     Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
         priority: FieldChange::Unchanged,
@@ -85,12 +111,12 @@ async fn held_run(
         }),
         Held::Start | Held::Update | Held::Nothing => return Ok(run_key),
     };
-    commit(store, store.load_run(run_key).await?, command).await?;
+    commit_recorded(store, run_key, command, ID).await?;
     Ok(run_key)
 }
 
 /// A repository, its store, and a run that holds [`ID`] for `held`.
-async fn setup(
+pub(super) async fn setup(
     held: Held,
 ) -> Result<(
     Arc<ExplorationRepo>,
@@ -128,7 +154,7 @@ async fn send_id(
 
 /// Send the signal of `call` and return whether the run took it as new. A
 /// signal-with-start doesn't say.
-async fn send(
+pub(super) async fn send(
     caller: &TokeiraRuntime<ExplorationRepo>,
     call: &SignalWithStartRequest,
     route: Route,
@@ -158,7 +184,7 @@ fn is_closed_refusal(error: &anyhow::Error) -> bool {
 }
 
 /// How often the run holds the signal, written or buffered.
-async fn signals(store: &InMemoryStore, key: RunKey) -> Result<usize> {
+pub(super) async fn signals(store: &InMemoryStore, key: RunKey) -> Result<usize> {
     let is_signal = |kind: &HistoryEventKind| {
         matches!(kind, HistoryEventKind::WorkflowExecutionSignaled { request_id, .. }
             if request_id == ID)
@@ -325,8 +351,8 @@ async fn a_long_history_costs_a_signal_few_reads() -> Result<()> {
     for holder in 0..HOLDERS {
         let room = LONGEST - 2 * HOLDERS - existing(&store, key).await?.last_event_id;
         own.push(lengthen(&store, key, room / (HOLDERS - holder)).await?);
-        let run = store.load_run(key).await?;
-        commit(&store, run, attach(&format!("held-{holder}"), call.now)).await?;
+        let id = format!("held-{holder}");
+        commit_recorded(&store, key, attach(&id, call.now), &id).await?;
     }
     let length = existing(&store, key).await?.last_event_id;
     assert!((LONGEST - 2 * HOLDERS..=LONGEST - HOLDERS).contains(&length));
@@ -367,8 +393,7 @@ async fn a_commit_during_the_check_costs_a_long_history_no_more_reads() -> Resul
     for before in ["history_event_sequence", "read_history_batch"] {
         let (repo, store, call, key) = setup(Held::Nothing).await?;
         lengthen(&store, key, LONGEST / 3).await?;
-        let run = store.load_run(key).await?;
-        commit(&store, run, attach(ID, call.now)).await?;
+        commit_recorded(&store, key, attach(ID, call.now), ID).await?;
         lengthen(&store, key, LONGEST / 2).await?;
         let caller = runtime(repo.clone());
         let racing = store.clone();

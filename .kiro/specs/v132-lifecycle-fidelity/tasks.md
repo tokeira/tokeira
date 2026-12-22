@@ -751,6 +751,14 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       to the system endpoint, and the reads of a history of 51,200 events. The DSQL
       store's batch read needs an ephemeral cluster and has not run.
     - _Requirements: 21.7_
+  - [x] 25.6 Carry out a cancellation, pause, unpause or attached start whose request id
+    its run holds for another request.
+    - DONE. Property 40 runs the four requests against a run that holds the id in one of
+      four ways or not at all, with and without a signal, written or buffered. The kernel
+      checks that an attached start is a repeat only of a start's or an update's id, also
+      at the callback limit. Further checks cover two copies of a start that race, one id
+      for every pause and unpause, and a reset run.
+    - _Requirements: 21.8_
 
 ## Task Dependency Graph
 
@@ -781,7 +789,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "12.8": ["12.4"], "12.9": ["12.7"], "12.10": ["12.7"], "12.11": ["12.9"],
   "13.1": [], "13.2": ["13.1"], "13.3": ["13.2"],
   "25.1": ["1.30"], "25.2": ["1.29"], "25.3": ["25.1"],
-  "25.4": ["25.1"], "25.5": ["25.1"]
+  "25.4": ["25.1"], "25.5": ["25.1"], "25.6": ["25.5"]
 }
 ```
 

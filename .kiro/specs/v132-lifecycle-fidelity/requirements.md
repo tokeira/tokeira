@@ -1333,6 +1333,24 @@ reused id never starts a second run.
    take at most 21 reads for a run with 51,200 events, the most that a run can have. The
    exception is a repeat sent to a closed run whose id a later run of the workflow has
    used: it reads the closed run's history.
+8. WHEN a cancellation, a pause, an unpause or a start that attaches to a running
+   workflow carries a request id that the run holds for a request of another kind, such
+   as a signal, THE run SHALL carry it out. The run's own state alone SHALL decide what
+   is a repeat, as in `1.32.0`: a cancellation is one IF one was already requested; a
+   pause is one IF the workflow is paused under the same id; an unpause of a workflow
+   that isn't paused fails; and a start is answered as criterion 2 says IF the run
+   records its id for a start or an update
+   (`service/history/api/requestcancelworkflow/api.go:73-81`;
+   `service/history/api/pauseworkflow/api.go:59-69`;
+   `service/history/api/unpauseworkflow/api.go:59-61`;
+   `service/history/api/startworkflow/api.go:338-359, 707-740 @ v1.32.0`). For example,
+   a client signals a workflow with request id `r1` and then starts it with `r1`,
+   `USE_EXISTING` and a completion callback: the callback is attached, and a retry of
+   the start attaches it no second time. A client that uses one id for each pause and
+   unpause pauses the workflow every time. A start that attaches its links but not its id
+   leaves the run nothing to know it by, so each copy of it attaches them.
+   Two copies of a start that attaches its id SHALL attach once, also when they arrive
+   together, where `1.32.0` can attach both.
 
 ### Requirement 22: Reserved per-namespace task queues on the activity surfaces
 

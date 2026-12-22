@@ -47,6 +47,8 @@ use super::{applied_state, queue, retryable_app_failure, start_request};
 mod lost_creates;
 #[path = "replacements.rs"]
 mod replacements;
+#[path = "reused_ids.rs"]
+mod reused_ids;
 #[path = "signal_ids.rs"]
 mod signal_ids;
 

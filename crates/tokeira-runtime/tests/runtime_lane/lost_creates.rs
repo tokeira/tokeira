@@ -313,7 +313,7 @@ fn expected(
 }
 
 /// `loser` as a plain start.
-fn as_start(loser: &SignalWithStartRequest) -> StartRequest {
+pub(super) fn as_start(loser: &SignalWithStartRequest) -> StartRequest {
     let mut start = start_request(loser.namespace_id, loser.workflow_id.clone(), ID);
     start.run_id = loser.run_id;
     start.run_key = loser.run_key;

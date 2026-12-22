@@ -242,6 +242,104 @@ async fn reset_run_signal_backlinks(enabled: bool) {
     assert_eq!(recorded, if enabled { signals } else { Vec::new() });
 }
 
+/// A reset with the request ID `reset` that reapplies everything after the fork.
+fn reset_request(
+    fork_event_id: i64,
+    new_run_id: RunId,
+    now: OffsetDateTime,
+) -> tokeira_kernel::ResetRequest {
+    tokeira_kernel::ResetRequest {
+        fork_event_id,
+        new_run_id,
+        reapply_exclude_signal: false,
+        reapply_exclude_update: false,
+        reapply_exclude_nexus: false,
+        reapply_exclude_all: false,
+        post_reset_versioning_overrides: Vec::new(),
+        expected_current_run_key: None,
+        reason: "reset".into(),
+        request: RequestContext {
+            request_id: RequestId("reset".into()),
+            ..RequestContext::unattributed(now)
+        },
+        now,
+    }
+}
+
+/// The ID of a start that attached to the base run follows a reset, so the new run
+/// answers the start's retry. It still takes a signal with that ID.
+#[tokio::test]
+async fn reset_run_answers_a_start_that_attached_to_its_base() {
+    let repo = Arc::new(InMemoryStore::default());
+    let runtime = deletion_runtime(repo.clone());
+    let mut start = deletion_start_request();
+    start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
+    let now = start.now;
+    let mut attaching = start.clone();
+    attaching.run_id = RunId::new();
+    attaching.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, attaching.run_id);
+    attaching.request.request_id = RequestId("attached".into());
+    attaching.conflict_policy = tokeira_kernel::WorkflowIdConflictPolicy::UseExisting;
+    attaching.on_conflict_options = Some(tokeira_kernel::OnConflictOptions {
+        attach_request_id: true,
+        ..Default::default()
+    });
+    let state = commit_command(&repo, LoadedRun::Absent, Command::Start(start), false).await;
+    let state = complete_commands(&repo, state, Vec::new(), false).await;
+    let answer = Box::pin(runtime.start_workflow_with_policy(attaching.clone()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(answer, StartWorkflowResult::UsedExisting { run_key, .. } if run_key == state.run_key),
+        "{answer:?}"
+    );
+    let workflow = |run_id| ExecutionRef {
+        namespace_id: state.namespace_id,
+        workflow_id: state.workflow_id.clone(),
+        run_id,
+    };
+    let new_run_id = RunId::new();
+    Box::pin(runtime.reset_workflow(
+        workflow(Some(state.run_id)),
+        reset_request(state.last_event_id - 1, new_run_id, now),
+    ))
+    .await
+    .unwrap();
+
+    let key = RunKey::derive(state.namespace_id, &state.workflow_id, new_run_id);
+    let retried = Box::pin(runtime.start_workflow_with_policy(attaching))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            retried,
+            StartWorkflowResult::Deduped { run_key, started_by_request: false, .. } if run_key == key
+        ),
+        "{retried:?}"
+    );
+    let attached = repo
+        .read_history(key, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                HistoryEventKind::WorkflowExecutionOptionsUpdated { .. }
+            )
+        })
+        .count();
+    assert_eq!(attached, 1);
+    let Command::Signal(request) = signal("attached", now) else {
+        unreachable!()
+    };
+    let signaled = runtime
+        .signal_workflow(workflow(None), request)
+        .await
+        .unwrap();
+    assert!(matches!(signaled, CommitResult::Applied { .. }));
+}
+
 /// v1.32.0 adds an ID to a run's set only when the run takes a signal or starts
 /// with one, so a reset run holds neither its reset's ID nor those of the signals it
 /// copied (`service/history/api/signalworkflow/api.go:87-89`;
@@ -268,22 +366,7 @@ async fn reset_run_takes_a_signal_with_its_resets_or_a_copied_signals_request_id
     let new_run_id = RunId::new();
     Box::pin(runtime.reset_workflow(
         workflow(Some(state.run_id)),
-        tokeira_kernel::ResetRequest {
-            fork_event_id: state.last_event_id - 1,
-            new_run_id,
-            reapply_exclude_signal: false,
-            reapply_exclude_update: false,
-            reapply_exclude_nexus: false,
-            reapply_exclude_all: false,
-            post_reset_versioning_overrides: Vec::new(),
-            expected_current_run_key: None,
-            reason: "reset".into(),
-            request: RequestContext {
-                request_id: RequestId("reset".into()),
-                ..RequestContext::unattributed(now)
-            },
-            now,
-        },
+        reset_request(state.last_event_id - 1, new_run_id, now),
     ))
     .await
     .unwrap();

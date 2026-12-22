@@ -24,7 +24,7 @@
 ## Task 4: Namespace and cluster info cosmetic fixes
 
 - [x] 4.1 Add `description: String`, `owner_email: String`, `cluster_name: String`, and `custom_search_attribute_aliases: BTreeMap<String, String>` fields to `NamespaceDescription` in `crates/tokeira-edge/src/translate/mod.rs`
-- [x] 4.2 Update `namespace_to_proto` in `crates/tokeira-edge/src/grpc/translate.rs` to set `history_archival_state` and `visibility_archival_state` to `ArchivalState::Disabled` (1), populate `clusters` with a single entry using `namespace.cluster_name`, set `failover_version` to 1, and use `namespace.description`, `namespace.owner_email`, `namespace.custom_search_attribute_aliases`
+- [x] 4.2 Update `namespace_to_proto` in `crates/tokeira-edge/src/grpc/translate.rs` to set `history_archival_state` and `visibility_archival_state` to `ArchivalState::Disabled` (1), populate `clusters` with a single entry using `namespace.cluster_name`, set `failover_version` to 0 and the replication `state` to `REPLICATION_STATE_NORMAL`, and use `namespace.description`, `namespace.owner_email`, `namespace.custom_search_attribute_aliases`
 - [x] 4.3 Update `namespace_to_description` helper in `crates/tokeira-edge/src/workflow_service.rs` to populate the new `NamespaceDescription` fields with defaults (empty strings for description/owner_email, "local" for cluster_name, empty map for aliases)
 - [x] 4.4 Add `shard_count: i32` and `store: String` fields to `ClusterInfo` in `crates/tokeira-edge/src/operator_service.rs`
 - [x] 4.5 Fill `ClusterInfo` from the node's configuration in `operator_catalog` in `crates/tokeira-engine/src/lib.rs`

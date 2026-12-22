@@ -66,8 +66,9 @@ without relying on a versioning rule.
 4. WHEN another node is the home of the sticky queue, THE edge SHALL tell
    that home, which SHALL then offer the queue's tasks to the worker no
    longer. The next workflow task for the queue SHALL go to the normal
-   queue at once, and one that already waits in the sticky queue SHALL
-   follow within about two seconds. Neither SHALL wait for its
+   queue at once. One that already waits in the sticky queue SHALL follow
+   within about two seconds, or some seconds later when more than 64 such
+   tasks wait in its shard. Neither SHALL wait for its
    schedule-to-start timeout. For example, a worker polls node A and is
    shut down through node B. It gets no further task, and another worker
    on the normal queue takes the next one. v1.32.0 unloads the sticky

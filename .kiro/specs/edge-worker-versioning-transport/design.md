@@ -57,8 +57,11 @@ storage, and repeating it changes nothing.
 
 The home then answers the next offer to the sticky queue with
 "unavailable", so the task goes to the normal queue at once. A task that
-already waits in the sticky queue is offered again by the sweep that runs
-every second. It gets the same answer and moves too. If the home has just
+already waits in the sticky queue is offered again by the sweep. It gets
+the same answer and moves too, within about two seconds. A pass of the
+sweep starts a second after the last one ended, reads up to 64 waiting
+tasks of one shard and leaves out those scheduled less than a second ago.
+A shard with more waiting tasks needs more passes. If the home has just
 lost the queue, the queue's new home has seen no poll of the worker, so
 the call needn't find it.
 

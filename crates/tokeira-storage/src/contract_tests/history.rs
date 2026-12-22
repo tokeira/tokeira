@@ -138,6 +138,11 @@ pub(crate) async fn case(backend: &impl ContractBackend, case: HistoryCase) -> R
             "absent event",
         )?;
         equal(
+            &backend.repo().read_history_batch(scope.key(1), 1).await?,
+            &Vec::new(),
+            "absent batch",
+        )?;
+        equal(
             &observe(backend, &scope).await?,
             &before,
             "read-only history",

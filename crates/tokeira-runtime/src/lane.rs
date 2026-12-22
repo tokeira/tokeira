@@ -776,6 +776,9 @@ pub(crate) enum WorkflowCheck {
     /// The run that a start's caller saw as the workflow's current one. It joins
     /// the start's transition, and the store compares it in the commit.
     Create(CurrentRunSeen),
+    /// The ID to record a signal under, once its own request ID has proved to be
+    /// another request's in this run (`crate::signal_limits::signal_record_id`).
+    SignalRecord(tokeira_types::RequestId),
     /// Only inferred pins depend on a particular pre-merge run image.
     /// An eligible request can reactivate the committed target even if the
     /// mask selects only priority.
@@ -822,6 +825,7 @@ impl WorkflowCheck {
             }
             // No loaded image answers this: the current run is another run's.
             Self::Create(_)
+            | Self::SignalRecord(_)
             | Self::Options {
                 inferred_at: None, ..
             } => Ok(()),
@@ -3070,8 +3074,17 @@ where
         // The store checks the commit's growth against these limits and writes
         // nothing of a commit over one (`run-growth-limits`).
         transition.growth_limits = Some(crate::run_growth::run_growth_limits());
-        if let Some(WorkflowCheck::Create(seen)) = workflow_check {
-            transition.current_run_seen = Some(*seen);
+        match workflow_check {
+            Some(WorkflowCheck::Create(seen)) => transition.current_run_seen = Some(*seen),
+            // The store looks for this record in the commit's own transaction, so
+            // of two copies of the signal only one is applied. Nothing about the
+            // run is read again when another commit comes between.
+            Some(WorkflowCheck::SignalRecord(id)) => {
+                for op in &mut transition.request_dedupe_ops {
+                    op.request_id = id.clone();
+                }
+            }
+            _ => {}
         }
         transition_span.record("tokeira.run_id", transition.next_state.run_id.0.to_string());
         transition_span.record(

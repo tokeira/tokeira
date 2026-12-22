@@ -541,6 +541,14 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
         self.inner.read_history_event(run_key, event_id).await
     }
 
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        self.inner.read_history_batch(run_key, event_id).await
+    }
+
     async fn lookup_request_dedupe(
         &self,
         execution: &ExecutionRef,

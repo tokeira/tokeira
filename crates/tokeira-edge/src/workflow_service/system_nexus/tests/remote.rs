@@ -1317,6 +1317,82 @@ async fn system_nexus_repeat_validates_use_existing() {
     }
 }
 
+/// Another request of a client has used the operation's ID for the run: the plain
+/// start that created it, or a cancellation. The operation still signals the run,
+/// once, and proves its own commit. A repeat of the operation is a duplicate
+/// (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:319-343`;
+/// `service/history/workflow/mutable_state_impl.go:2511-2530 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn system_nexus_signals_a_run_that_holds_its_id_for_another_request() {
+    for local in [true, false] {
+        for cancels in [false, true] {
+            let mut req = valid();
+            req.workflow_id_conflict_policy = Conflict::UseExisting as i32;
+            let case = prepare(&req, pending(&req), Case::Repeat(1), false, 0, local).await;
+            let id = case.op.operation_id.clone();
+            let now = case.op.scheduled_at;
+            let start_id = if cancels { "client" } else { id.as_str() };
+            let start = StartWorkflowExecutionRequest {
+                namespace: "default".into(),
+                workflow_id: req.workflow_id.clone(),
+                workflow_type: req.workflow_type.clone(),
+                task_queue: req.task_queue.clone(),
+                request_id: start_id.into(),
+                ..Default::default()
+            };
+            let start = start_request(
+                translate::start_request_to_edge(start).unwrap(),
+                &edge_context(start_id, now),
+                now,
+            )
+            .unwrap();
+            let key = start.run_key;
+            let execution = tokeira_types::ExecutionRef {
+                namespace_id: start.namespace_id,
+                workflow_id: start.workflow_id.clone(),
+                run_id: None,
+            };
+            let started = case.receiver.start_workflow(start).await.unwrap();
+            assert!(matches!(started, CommitResult::Applied { .. }));
+            if cancels {
+                let cancel = tokeira_kernel::CancelRequest {
+                    first_execution_run_id: None,
+                    reason: "stop".into(),
+                    external_initiator: None,
+                    external_initiated_event_id: 0,
+                    links: Vec::new(),
+                    request: tokeira_types::RequestContext {
+                        request_id: tokeira_types::RequestId(id.clone()),
+                        ..tokeira_types::RequestContext::unattributed(now)
+                    },
+                    now,
+                };
+                let cancelled = case.receiver.cancel_workflow(execution, cancel).await;
+                assert!(matches!(cancelled.unwrap(), CommitResult::Applied { .. }));
+            }
+
+            let mut passes = case.sender.manual_passes();
+            let mut answers = Vec::new();
+            for _ in 0..2 {
+                answers.push(completed(case.invoke(&mut passes.outbound).await));
+                let history = case.store.read_history_to_end(key, 0).await.unwrap();
+                let signals = history
+                    .iter()
+                    .filter(|event| {
+                        matches!(&event.kind, HistoryEventKind::WorkflowExecutionSignaled { request_id, .. }
+                            if *request_id == id)
+                    })
+                    .count();
+                assert_eq!(signals, 1, "local={local} cancels={cancels}");
+                assert_eq!(case.latest().await, Some(key));
+            }
+            assert!(!answers[0].started);
+            assert_eq!(answers[0], answers[1]);
+            case.shutdown();
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn system_nexus_minimum_precedes_delivery() {
     let recorder = DebuggingRecorder::new();

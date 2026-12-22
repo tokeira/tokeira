@@ -19,7 +19,7 @@ use tokeira_runtime::{
 use tokeira_types::{ShardEpoch, WorkflowTaskToken};
 
 /// The request ID of the call that loses its create.
-const ID: &str = "losing-call";
+pub(super) const ID: &str = "losing-call";
 
 /// A call that starts a run under the workflow ID policies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +43,7 @@ enum Closes {
 
 /// How the winning run holds [`ID`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Holding {
+pub(super) enum Holding {
     Start,
     SignalWithStart,
     Attached,
@@ -62,7 +62,11 @@ async fn image(store: &InMemoryStore, key: RunKey) -> Result<Image> {
     ))
 }
 
-async fn commit(store: &InMemoryStore, loaded: LoadedRun, command: Command) -> Result<LoadedRun> {
+pub(super) async fn commit(
+    store: &InMemoryStore,
+    loaded: LoadedRun,
+    command: Command,
+) -> Result<LoadedRun> {
     let mut transition = BasicKernel
         .apply(loaded, command.clone())
         .expect("the winner's command must apply");
@@ -102,7 +106,7 @@ fn attach(now: OffsetDateTime) -> Command {
     })
 }
 
-fn start_task(run: &LoadedRun, now: OffsetDateTime) -> Command {
+pub(super) fn start_task(run: &LoadedRun, now: OffsetDateTime) -> Command {
     let LoadedRun::Existing(state) = run else {
         panic!("the winner has started")
     };
@@ -128,6 +132,25 @@ fn start_task(run: &LoadedRun, now: OffsetDateTime) -> Command {
 }
 
 fn accept_update(run: &LoadedRun, now: OffsetDateTime) -> Command {
+    let accept = WorkflowCommand::ProtocolMessage {
+        message_id: "accept".into(),
+        body: UpdateProtocolBody::Accepted {
+            update_id: "update".into(),
+            accepted_request: Some(AdmittedUpdateRequest {
+                request_id: ID.into(),
+                ..AdmittedUpdateRequest::new("update", "handler", Payloads::default())
+            }),
+            sequencing_event_id: 1,
+        },
+    };
+    complete_task(run, vec![accept], now)
+}
+
+pub(super) fn complete_task(
+    run: &LoadedRun,
+    commands: Vec<WorkflowCommand>,
+    now: OffsetDateTime,
+) -> Command {
     let LoadedRun::Existing(state) = run else {
         panic!("the winner has started")
     };
@@ -154,17 +177,7 @@ fn accept_update(run: &LoadedRun, now: OffsetDateTime) -> Command {
         deployment_version: None,
         worker_deployment_name: None,
         sticky: None,
-        commands: vec![WorkflowCommand::ProtocolMessage {
-            message_id: "accept".into(),
-            body: UpdateProtocolBody::Accepted {
-                update_id: "update".into(),
-                accepted_request: Some(AdmittedUpdateRequest {
-                    request_id: ID.into(),
-                    ..AdmittedUpdateRequest::new("update", "handler", Payloads::default())
-                }),
-                sequencing_event_id: 1,
-            },
-        }],
+        commands,
         eager_activities: Default::default(),
         inline_workflow_task: None,
         heartbeat: Default::default(),
@@ -178,7 +191,7 @@ fn accept_update(run: &LoadedRun, now: OffsetDateTime) -> Command {
     })
 }
 
-fn terminate(now: OffsetDateTime) -> Command {
+pub(super) fn terminate(now: OffsetDateTime) -> Command {
     Command::Terminate(TerminateRequest {
         first_execution_run_id: None,
         reason: "closed".into(),
@@ -194,7 +207,7 @@ fn terminate(now: OffsetDateTime) -> Command {
 }
 
 /// Start the run that beats `loser`, holding [`ID`] as `holding` says.
-async fn commit_winner(
+pub(super) async fn commit_winner(
     store: InMemoryStore,
     loser: SignalWithStartRequest,
     run_id: RunId,
@@ -407,7 +420,7 @@ async fn make(
 }
 
 /// The call that loses its creates.
-fn losing_call(
+pub(super) fn losing_call(
     conflict: WorkflowIdConflictPolicy,
     reuse: WorkflowIdReusePolicy,
 ) -> SignalWithStartRequest {

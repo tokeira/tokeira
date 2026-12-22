@@ -1283,9 +1283,13 @@ impl BasicKernel {
         // buffered below: idempotency of `SignalWorkflowExecution` is anchored
         // to the request id at durable acceptance, not to the signal's
         // eventual history position (spec: kernel-event-buffering Req 2.1.3).
-        builder.request_dedupe_ops.push(RequestDedupeOp {
-            request_id: req.request.request_id.clone(),
-        });
+        // v1.32.0 keeps no ID for a signal without one, so none is a repeat
+        // (`service/history/api/signalworkflow/api.go:45, 87-89 @ v1.32.0`).
+        if !req.request.request_id.0.is_empty() {
+            builder.request_dedupe_ops.push(RequestDedupeOp {
+                request_id: req.request.request_id.clone(),
+            });
+        }
 
         let kind = HistoryEventKind::WorkflowExecutionSignaled {
             signal_name: req.signal_name,
@@ -9825,6 +9829,9 @@ impl TransitionBuilder {
     /// or the child's initiated id).
     /// A buffered `WorkflowExecutionOptionsUpdated` flips its `RequestIdInfo`
     /// from `buffered:true, event_id:0` to the real id here (`TestBufferedEvents`).
+    /// The runtime relies on the transition that ends the task to write the buffer:
+    /// it looks for a signal's event in the first batch from its request record on
+    /// (`record_is_a_signals`, `crates/tokeira-runtime/src/signal_limits.rs`).
     fn flush_buffered(&mut self) -> usize {
         let buffered = std::mem::take(&mut self.state.buffered_events);
         let count = buffered.len();

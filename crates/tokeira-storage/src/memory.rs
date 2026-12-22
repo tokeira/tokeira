@@ -2414,6 +2414,33 @@ impl RunRepository for InMemoryStore {
         Ok(event)
     }
 
+    #[tracing::instrument(name = "storage.read_history_batch", skip(self), fields(run_key = %run_key.0, event_id))]
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<tokeira_kernel::HistoryEvent>> {
+        let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(run_key);
+        let batch = store
+            .history_sequences
+            .get(&run_key)
+            .and_then(|index| index.range(..=event_id).next_back())
+            .filter(|(_, (last, _))| event_id <= *last);
+        let events = match (batch, store.history.get(&run_key)) {
+            (Some((first, (last, _))), Some(history)) => {
+                // A run's history is held in event-id order.
+                let from = history.partition_point(|event| event.event_id < *first);
+                let to = history.partition_point(|event| event.event_id <= *last);
+                history[from..to].to_vec()
+            }
+            _ => Vec::new(),
+        };
+        storage_metrics::record_storage_operation("read_history_batch", "success");
+        Ok(events)
+    }
+
     #[tracing::instrument(name = "storage.read_attributed_history", skip(self), fields(run_key = %run_key.0, after_event_id, limit))]
     async fn read_attributed_history(
         &self,

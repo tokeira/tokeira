@@ -872,6 +872,14 @@ impl RunRepository for Repo {
         self.inner.history_event_sequence(run_key, event_id).await
     }
 
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        self.inner.read_history_batch(run_key, event_id).await
+    }
+
     async fn read_history(
         &self,
         run_key: RunKey,

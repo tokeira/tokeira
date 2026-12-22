@@ -1251,8 +1251,8 @@ reused id never starts a second run.
    it chooses between them it SHALL NOT look its request id up among a run's request
    ids, and it SHALL answer `started = true` only for the run it created
    (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:42-66,
-   287-290 @ v1.32.0`). A signal whose request id the run already holds SHALL NOT be
-   delivered again (`signal_with_start_workflow.go:333-339`;
+   287-290 @ v1.32.0`). A signal whose request id an earlier signal of the run carried
+   SHALL NOT be delivered again (`signal_with_start_workflow.go:333-339`;
    `service/history/api/create_workflow_util.go:76-77 @ v1.32.0`). For example, a
    retry of a signal-with-start whose first attempt started a run that is still
    running answers `started = false`, and the run's history holds one signal.
@@ -1314,6 +1314,25 @@ reused id never starts a second run.
    `UNAVAILABLE`, so that its retry meets the successor. A child's start, a reset and
    the successor of a run that continues as new, retries or follows a cron schedule
    already compare the current run in the transaction that starts them.
+7. WHEN a signal carries a request id that its run holds only for a request of another
+   kind, such as its start, an attached start, a cancellation or the reset that made the
+   run, THE run SHALL take the signal, and SHALL take no later signal with that id.
+   `1.32.0` keeps the ids of a run's signals in a set of their own, to which only a
+   signal and the start of a signal-with-start add
+   (`service/history/api/signalworkflow/api.go:42-60, 87-90`;
+   `service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:333-343`;
+   `service/history/api/create_workflow_util.go:76-77`;
+   `service/history/workflow/mutable_state_impl.go:2511-2530, 2550-2566 @ v1.32.0`). So
+   a reset run doesn't hold the ids of the signals that it copied.
+   For example, a client starts a workflow with request id `r1` and signals it twice
+   with `r1`: the run's history holds one signal. This holds for
+   `SignalWorkflowExecution`, for the signal of a signal-with-start on both endpoints,
+   and for a run that an earlier release recorded. A closed run SHALL answer such a
+   signal as it answers any new one, and SHALL answer a repeat of a signal that it took
+   with success. A signal with an empty request id is never a repeat. THE answer SHALL
+   take at most 21 reads for a run with 51,200 events, the most that a run can have. The
+   exception is a repeat sent to a closed run whose id a later run of the workflow has
+   used: it reads the closed run's history.
 
 ### Requirement 22: Reserved per-namespace task queues on the activity surfaces
 

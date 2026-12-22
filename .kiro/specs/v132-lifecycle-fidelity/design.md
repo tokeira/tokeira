@@ -628,6 +628,49 @@ conflict, and the retry reads the new row. Only a start refused for a closed run
 more: the successor's reservation. A start whose caller applied no policies carries
 nothing and is refused only for an open run.
 
+A signal is a repeat only if an earlier signal of its run carried its request id (Req
+21.7). The stores keep one `request_dedupe` record for each request id of a workflow,
+whatever kind of request used it. So when a store answers `Duplicate` to a signal, or the
+run refuses it, `run_applied_signal` (`crates/tokeira-runtime/src/signal_limits.rs`) finds
+out whose record that is, outside the run's lane. The record names a transition. A signal's
+event is written in that transition or, while a worker holds a workflow task, buffered; and
+whatever ends the task writes the buffer in the same commit, before any other batch. The
+event is therefore in the run's buffer or in the first history batch at or after the
+record's transition, or the record is another request's (Property 38). Release 0.9.1 buffers
+and writes by the same rule. A reset writes its whole copied history in one transition,
+with its request's record, and `1.32.0` doesn't count the copied signals, so that record is
+always the reset's.
+
+Transitions and event ids rise together, so a binary search over the event ids finds the
+batch. Each step is one `history_event_sequence`, a lookup by the primary key. **The answer
+costs at most 21 reads for a history of 51,200 events**, the length at which a run ends:
+two request records, the run, the first event's transition, 16 steps and one batch
+(`read_history_batch`). A run or a batch whose value is stored in parts takes a few
+statements more. A signal with a new id costs nothing more than it did.
+
+If the record is another request's, `signal_run`
+(`crates/tokeira-runtime/src/runtime/lifecycle.rs`) submits the signal a second time, to be
+recorded under an id that no client sends: `signal-request:` and a hash of the run key and
+the request id (`signal_record_id`). The lane reads nothing for this
+(`WorkflowCheck::SignalRecord`), and the commit writes one row where a signal writes one
+today. The store looks for that row in the commit's own transaction. Two copies of the
+signal write the same key, so one of them conflicts, and its retry finds the row and is a
+duplicate. A later run can't take the row over, because the run key is part of it, and the
+row goes when its run is deleted. A repeat finds it with the first of the 21 reads. Nodes of
+0.9.1 don't look for it: they answer such a signal as a duplicate, as they always have.
+
+The second submission takes a new place in the lane's queue and meets every refusal again.
+Nothing is written before it, and the caller's one deadline covers the whole call. If the
+run closes in between, the signal is refused as by any closed run, and a signal-with-start
+goes back to its policies. If the answer to the second submission is lost, the caller's
+retry finds the row and is a repeat. For a delivery to the system endpoint,
+`system_request_record` (`crates/tokeira-runtime/src/outbound/delivery.rs`) prefers that row
+to a client's record of the same id, because it carries the delivery's own proof.
+
+One case still reads a whole history: a signal sent to a closed run by its run id, when a
+later run of the workflow has used the same request id and so holds the record. The place
+of the closed run's signal went with that record.
+
 `signal_with_start_body` goes round until it has an answer. `pause_before_round` ends
 it at the 30 seconds that `1.32.0` gives each call to the history service, and a
 caller's own deadline drops the call sooner. On the public endpoint `retry_moved`
@@ -1626,6 +1669,28 @@ that closes later. A schedule's action follows such a winner in a second try. Wi
 race, a start after a closed run is not refused.
 
 **Validates: Requirements 21.6**
+
+### Property 38: A signal's event is where its record says
+
+*For any* sequence of signals, other requests and workflow tasks, and for every way that a
+worker's task ends (completion, failure, timeout, a full buffer, a reset, a termination, a
+workflow timeout, or a close that hasn't seen the signal), each signal's event is in the
+run's buffer or in the first batch at or after the transition that its record names, and
+never in both.
+
+**Validates: Requirements 21.7**
+
+### Property 39: A run takes one signal for each request id, whatever else holds the id
+
+*For any* run that holds a request id for its start, an attached start, an update, a
+cancellation or a reset, or doesn't hold it, a signal or signal-with-start with that id adds
+one signal. A repeat by either call, before or after the signal's workflow task completes,
+changes nothing. Once the run has closed, a repeat succeeds and a signal that it never took
+is refused. This also holds for two copies that race, for a run that closes between the two
+submissions, for a lost answer, and for a commit that lands while the run is asked. For a
+history of 51,200 events the answer costs at most 21 reads.
+
+**Validates: Requirements 21.7**
 
 ## Outbound delivery and Describe
 

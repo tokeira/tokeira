@@ -1,13 +1,14 @@
-//! Shared contracts for reading one history event or its writing transition,
-//! run against the in-memory store in the default suite and against an ephemeral
-//! Aurora DSQL cluster in the live suite.
+//! Shared contracts for reading one history event, its batch or its writing
+//! transition, run against the in-memory store in the default suite and against an
+//! ephemeral Aurora DSQL cluster in the live suite.
 //!
 //! An activity start reads its ActivityTaskScheduled event with
 //! [`RunRepository::read_history_event`], one lookup that returns the batch holding
 //! the event. Each case reads every event of a history, and the ids around it, one
 //! at a time, so an event that opens a batch, one in its middle and one that closes
-//! it are all read. Reset uses the transition sequence to distinguish an
-//! initiation in the copied prefix from one committed after the fork.
+//! it are all read, each alone and with its whole batch. Reset uses the transition
+//! sequence to distinguish an initiation in the copied prefix from one committed
+//! after the fork.
 
 use proptest::prelude::*;
 use tokeira_kernel::LoadedRun;
@@ -20,7 +21,8 @@ use crate::{
 };
 
 /// Read each event of `run_key`'s history by its id, and the ids just outside it:
-/// each id finds exactly its event, and an id the history doesn't hold finds none.
+/// each id finds exactly its event and the batch that holds it, and an id the
+/// history doesn't hold finds neither.
 pub(crate) async fn assert_each_event_reads(backend: &impl Backend, run_key: RunKey) {
     let history = backend
         .repo()
@@ -28,7 +30,31 @@ pub(crate) async fn assert_each_event_reads(backend: &impl Backend, run_key: Run
         .await
         .expect("reads the history");
     let last = history.last().map_or(0, |event| event.event_id);
+    let mut batches = Vec::new();
+    for batch in backend
+        .history_batches(run_key)
+        .await
+        .expect("lists the batches")
+    {
+        let first = batches
+            .last()
+            .map_or(0, |range: &std::ops::Range<usize>| range.end);
+        batches.push(first..first + batch.events);
+    }
     for event_id in -1..=last + 2 {
+        let batch = usize::try_from(event_id - 1)
+            .ok()
+            .and_then(|index| batches.iter().find(|batch| batch.contains(&index)))
+            .map_or(Vec::new(), |batch| history[batch.clone()].to_vec());
+        assert_eq!(
+            backend
+                .repo()
+                .read_history_batch(run_key, event_id)
+                .await
+                .expect("reads the batch"),
+            batch,
+            "the batch of event {event_id} in a history of {last}"
+        );
         let expected = usize::try_from(event_id - 1)
             .ok()
             .and_then(|index| history.get(index))

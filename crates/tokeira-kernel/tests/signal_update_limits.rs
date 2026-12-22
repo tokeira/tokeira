@@ -6,6 +6,9 @@
 // Integration test: unwrap is idiomatic in test code (root AGENTS.md §1).
 #![allow(clippy::unwrap_used)]
 
+#[path = "support/signal_records.rs"]
+mod signal_records;
+
 use std::collections::{BTreeMap, HashSet};
 
 use proptest::prelude::*;

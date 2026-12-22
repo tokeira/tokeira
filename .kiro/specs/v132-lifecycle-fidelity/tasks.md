@@ -743,6 +743,14 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       start after a closed run without a race, and a reserved successor. The DSQL
       store's cases pass on an ephemeral cluster.
     - _Requirements: 21.6_
+  - [x] 25.5 Deliver a signal whose request id its run holds for another request.
+    - DONE. Property 38 runs on the kernel, with every way that a workflow task ends.
+      Property 39 runs both signal calls against a run that holds the id in one of four
+      ways or not at all, written or buffered. Further checks cover a reset run, a
+      closed run, an empty id, races, a lost answer, a caller that gives up, a delivery
+      to the system endpoint, and the reads of a history of 51,200 events. The DSQL
+      store's batch read needs an ephemeral cluster and has not run.
+    - _Requirements: 21.7_
 
 ## Task Dependency Graph
 
@@ -773,7 +781,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "12.8": ["12.4"], "12.9": ["12.7"], "12.10": ["12.7"], "12.11": ["12.9"],
   "13.1": [], "13.2": ["13.1"], "13.3": ["13.2"],
   "25.1": ["1.30"], "25.2": ["1.29"], "25.3": ["25.1"],
-  "25.4": ["25.1"]
+  "25.4": ["25.1"], "25.5": ["25.1"]
 }
 ```
 

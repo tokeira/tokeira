@@ -242,6 +242,81 @@ async fn reset_run_signal_backlinks(enabled: bool) {
     assert_eq!(recorded, if enabled { signals } else { Vec::new() });
 }
 
+/// v1.32.0 adds an ID to a run's set only when the run takes a signal or starts
+/// with one, so a reset run holds neither its reset's ID nor those of the signals it
+/// copied (`service/history/api/signalworkflow/api.go:87-89`;
+/// `service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:341`;
+/// `service/history/api/create_workflow_util.go:76-77 @ v1.32.0`).
+#[tokio::test]
+async fn reset_run_takes_a_signal_with_its_resets_or_a_copied_signals_request_id() {
+    let repo = Arc::new(InMemoryStore::default());
+    let runtime = deletion_runtime(repo.clone());
+    let mut start = deletion_start_request();
+    start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
+    let now = start.now;
+    let mut state = commit_command(&repo, LoadedRun::Absent, Command::Start(start), false).await;
+    // The reset's own ID is also a copied signal's.
+    for id in ["copied", "reset"] {
+        state = commit_command(&repo, LoadedRun::Existing(state), signal(id, now), false).await;
+    }
+    state = complete_commands(&repo, state, Vec::new(), false).await;
+    let workflow = |run_id| ExecutionRef {
+        namespace_id: state.namespace_id,
+        workflow_id: state.workflow_id.clone(),
+        run_id,
+    };
+    let new_run_id = RunId::new();
+    Box::pin(runtime.reset_workflow(
+        workflow(Some(state.run_id)),
+        tokeira_kernel::ResetRequest {
+            fork_event_id: state.last_event_id - 1,
+            new_run_id,
+            reapply_exclude_signal: false,
+            reapply_exclude_update: false,
+            reapply_exclude_nexus: false,
+            reapply_exclude_all: false,
+            post_reset_versioning_overrides: Vec::new(),
+            expected_current_run_key: None,
+            reason: "reset".into(),
+            request: RequestContext {
+                request_id: RequestId("reset".into()),
+                ..RequestContext::unattributed(now)
+            },
+            now,
+        },
+    ))
+    .await
+    .unwrap();
+    let key = RunKey::derive(state.namespace_id, &state.workflow_id, new_run_id);
+    let copied = signaled_events(&repo, key).await;
+    assert_eq!(
+        copied
+            .iter()
+            .map(|(id, ..)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["copied", "reset"]
+    );
+
+    for (sent, id) in ["reset", "copied"].into_iter().enumerate() {
+        let Command::Signal(request) = signal(id, now) else {
+            unreachable!()
+        };
+        let first = runtime
+            .signal_workflow(workflow(None), request.clone())
+            .await
+            .unwrap();
+        assert!(matches!(first, CommitResult::Applied { .. }), "{id}");
+        let repeat = runtime
+            .signal_workflow(workflow(None), request)
+            .await
+            .unwrap();
+        assert_eq!(repeat, CommitResult::Duplicate, "{id}");
+        let events = signaled_events(&repo, key).await;
+        assert_eq!(events.len(), copied.len() + sent + 1, "{id}");
+        assert_eq!(events.last().unwrap().0, id);
+    }
+}
+
 fn signaled_infos(state: &WorkflowState) -> Vec<(String, i64, bool)> {
     state
         .request_id_infos

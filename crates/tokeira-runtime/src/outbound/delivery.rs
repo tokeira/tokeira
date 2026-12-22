@@ -9,6 +9,8 @@ use tokeira_types::{
 };
 use tonic::Code;
 
+use crate::signal_limits::signal_record_id;
+
 /// Narrow phase selector; each phase has one persisted source recipe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeliveryPhase {
@@ -82,6 +84,12 @@ pub(crate) struct SystemRequestMismatch;
 /// execution, even if a client sent it first. The origin answers a separate
 /// question, whether this attempt committed an effect under its source guard
 /// (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:41-66,333-339 @ v1.32.0).
+///
+/// When a client had already used the operation's id for another kind of request to
+/// the run, the operation's signal has a record of its own there
+/// (`crate::signal_limits::signal_record_id`), and that record is the answer. An
+/// operation never needs one beside a record that carries an origin, because that
+/// record is an operation's own.
 pub(crate) async fn system_request_record<R: RunRepository>(
     repo: &R,
     namespace_id: NamespaceId,
@@ -93,11 +101,28 @@ pub(crate) async fn system_request_record<R: RunRepository>(
         workflow_id: workflow_id.clone(),
         run_id: None,
     };
-    let record = repo.lookup_request_dedupe(&execution, request_id).await?;
+    let Some(record) = identified_record(repo, &execution, request_id).await? else {
+        return Ok(None);
+    };
+    if record.outbound_origin.is_some() {
+        return Ok(Some(record));
+    }
+    let own = signal_record_id(record.run_key, request_id);
+    let signal = identified_record(repo, &execution, &own).await?;
+    Ok(Some(signal.unwrap_or(record)))
+}
+
+/// The record of `request_id`, refused unless it is about what was asked for.
+async fn identified_record<R: RunRepository>(
+    repo: &R,
+    execution: &ExecutionRef,
+    request_id: &RequestId,
+) -> Result<Option<RequestRecord>> {
+    let record = repo.lookup_request_dedupe(execution, request_id).await?;
     if let Some(record) = &record {
         anyhow::ensure!(
-            record.namespace_id == namespace_id
-                && &record.workflow_id == workflow_id
+            record.namespace_id == execution.namespace_id
+                && record.workflow_id == execution.workflow_id
                 && &record.request_id == request_id
                 && record.first_seen_transition_seq.0 > 0,
             SystemRequestMismatch

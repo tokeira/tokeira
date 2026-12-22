@@ -9,7 +9,10 @@ use std::{
     collections::VecDeque,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Result, bail};
@@ -44,6 +47,8 @@ use super::{applied_state, queue, retryable_app_failure, start_request};
 mod lost_creates;
 #[path = "replacements.rs"]
 mod replacements;
+#[path = "signal_ids.rs"]
+mod signal_ids;
 
 // Feature: atomic-successors, exploration 1: Continue-as-new survives a separate start failure.
 #[tokio::test(start_paused = true)]
@@ -372,6 +377,20 @@ impl std::fmt::Debug for CreateRace {
     }
 }
 
+/// Another caller's writes just before the store answers one read.
+struct ReadRace {
+    before: &'static str,
+    then: Step,
+}
+
+impl std::fmt::Debug for ReadRace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadRace")
+            .field("before", &self.before)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Default)]
 struct ExplorationRepo {
     inner: InMemoryStore,
@@ -384,9 +403,45 @@ struct ExplorationRepo {
     started: Mutex<Option<oneshot::Sender<()>>>,
     start_conflicts: Mutex<Vec<(RunKey, RunKey)>>,
     create_races: Mutex<VecDeque<CreateRace>>,
+    /// The reads of runs, histories and request records, and the commits, in order.
+    calls: Mutex<Vec<&'static str>>,
+    read_race: Mutex<Option<ReadRace>>,
+    /// The next commit is applied and its answer lost.
+    lose_answer: AtomicBool,
 }
 
 impl ExplorationRepo {
+    /// Run `then` just before the store answers the next read called `before`.
+    fn race_read(
+        &self,
+        before: &'static str,
+        then: impl Future<Output = Result<()>> + Send + 'static,
+    ) {
+        *self.read_race.lock().expect("read-race lock poisoned") = Some(ReadRace {
+            before,
+            then: Box::pin(then),
+        });
+    }
+
+    async fn reading(&self, method: &'static str) -> Result<()> {
+        self.calls
+            .lock()
+            .expect("call log lock poisoned")
+            .push(method);
+        let race = {
+            let mut race = self.read_race.lock().expect("read-race lock poisoned");
+            if race.as_ref().is_some_and(|race| race.before == method) {
+                race.take()
+            } else {
+                None
+            }
+        };
+        match race {
+            Some(race) => race.then.await,
+            None => Ok(()),
+        }
+    }
+
     /// Queue a loss: the next create not yet spoken for loses to `winner`.
     fn lose_next_create(
         &self,
@@ -690,6 +745,14 @@ impl RunRepository for ExplorationRepo {
             .inner
             .commit_transition_for_bundle(run_key, execution_home_bundle, transition, fence)
             .await?;
+        self.calls
+            .lock()
+            .expect("call log lock poisoned")
+            .push("commit");
+        if self.lose_answer.swap(false, Ordering::SeqCst) {
+            assert!(matches!(result, CommitResult::Applied { .. }));
+            bail!("injected loss of a commit's answer");
+        }
         if let Some(then) = then {
             let CommitResult::CurrentExecutionConflict { request_ids, .. } = &mut result else {
                 panic!("the create must lose: {result:?}")
@@ -806,6 +869,7 @@ impl RunRepository for ExplorationRepo {
     }
 
     async fn load_run(&self, run_key: RunKey) -> Result<LoadedRun> {
+        self.reading("load_run").await?;
         self.inner.load_run(run_key).await
     }
 
@@ -819,6 +883,7 @@ impl RunRepository for ExplorationRepo {
         after_event_id: i64,
         limit: usize,
     ) -> Result<Vec<HistoryEvent>> {
+        self.reading("read_history").await?;
         self.inner
             .read_history(run_key, after_event_id, limit)
             .await
@@ -829,7 +894,17 @@ impl RunRepository for ExplorationRepo {
         run_key: RunKey,
         event_id: i64,
     ) -> Result<Option<tokeira_types::TransitionSeq>> {
+        self.reading("history_event_sequence").await?;
         self.inner.history_event_sequence(run_key, event_id).await
+    }
+
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        self.reading("read_history_batch").await?;
+        self.inner.read_history_batch(run_key, event_id).await
     }
 
     async fn read_history_event(
@@ -845,6 +920,7 @@ impl RunRepository for ExplorationRepo {
         execution: &ExecutionRef,
         request_id: &RequestId,
     ) -> Result<Option<RequestRecord>> {
+        self.reading("lookup_request_dedupe").await?;
         self.inner
             .lookup_request_dedupe(execution, request_id)
             .await

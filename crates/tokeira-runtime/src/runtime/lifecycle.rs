@@ -21,8 +21,9 @@ use super::*;
 use crate::{
     VersionReactivation,
     admission::{StartCall, StartRefusedForLoad},
-    lane::{OutboundSubmission, SystemProof},
+    lane::{OutboundSubmission, SystemProof, WorkflowCheck},
     outbound::delivery::{committed_by_attempt, system_request_record},
+    signal_limits::{SignalRefusal, run_applied_signal, run_holds_signal_record, signal_record_id},
 };
 
 /// Temporal v1.31.0's eager-workflow-start compatibility value is enabled by
@@ -1556,6 +1557,14 @@ where
     /// before any run-state read, so a lane or run at its bound refuses the
     /// signal for the cost of the run-key resolution alone. Every early return
     /// below drops the claim, which gives it back.
+    ///
+    /// The store calls the signal a duplicate if any request to the run has used
+    /// its id. When that was another kind of request, the signal is submitted once
+    /// more, to be recorded under an id of its own. The check comes between the two
+    /// submissions, so it holds neither the lane nor the run's queue. Nothing is
+    /// written before the second one, so a caller that gives up in between leaves
+    /// the run as it was, and the second meets every refusal again: the run can
+    /// have closed by then.
     async fn signal_run(
         &self,
         execution: ExecutionRef,
@@ -1572,80 +1581,106 @@ where
         // A claim the caller took for a run key that no longer resolves here
         // would admit this signal against another run's queue: give it back and
         // claim for the run this resolution names.
-        let reservation = match reservation {
+        let mut reservation = match reservation {
             Some(reservation) if reservation.run_key() == run_key => reservation,
             stale => {
                 drop(stale);
                 self.reserve_submit(run_key)?
             }
         };
-        let request_id = request.request.request_id.clone();
-        let applied = |closed| {
-            crate::signal_limits::run_applied_request(
-                self.repo.as_ref(),
-                run_key,
-                execution.namespace_id,
-                &execution.workflow_id,
-                &request_id,
-                closed,
-            )
+        let workflow = ExecutionRef {
+            run_id: None,
+            ..execution
         };
-        // A workflow that already ATTEMPTED to close (a close command bounced
-        // off buffered events with UnhandledCommand) rejects new signals while
-        // the retrying WFT is started — otherwise a steady signal stream could
-        // keep the close bouncing forever
-        // (`IsWorkflowCloseAttempted() && HasStartedWorkflowTask()` →
-        // ErrWorkflowClosing, signal_workflow_util.go:63-70 @ v1.31.0).
-        if self
-            .close_attempt_tracking
-            .lock()
-            .expect("close-attempt tracking lock")
-            .contains(&run_key)
-        {
-            match self.repo.load_run(run_key).await? {
-                LoadedRun::Existing(state) if state.status.is_open() => {
-                    // v1.31.0 checks the count before closing
-                    // (`signal_workflow_util.go:53-70 @ v1.31.0`): a run at the
-                    // limit goes on to the kernel, whose refusal answers
-                    // (`signal-update-limits` criterion 2.3).
-                    if state
-                        .pending_workflow_task
-                        .as_ref()
-                        .is_some_and(|pending| pending.started_event_id.is_some())
-                        && state.signal_count
-                            < tokeira_kernel::limits::MAXIMUM_SIGNALS_PER_EXECUTION
-                    {
-                        if order == DuplicateOrder::BeforeRefusals && applied(false).await? {
-                            return Ok(CommitResult::Duplicate);
+        let request_id = request.request.request_id.clone();
+        // Set once the run's record of the request id proves to be another
+        // request's. Only a second copy of this signal can then make it a repeat,
+        // and that copy has the record this id names.
+        let mut own_record: Option<RequestId> = None;
+        let applied = |own_record: bool, closed: bool| {
+            let (repo, workflow, request_id) = (self.repo.as_ref(), &workflow, &request_id);
+            Box::pin(async move {
+                if own_record {
+                    run_holds_signal_record(repo, run_key, workflow, request_id).await
+                } else {
+                    run_applied_signal(repo, run_key, workflow, request_id, closed).await
+                }
+            })
+        };
+        loop {
+            // A workflow that already ATTEMPTED to close (a close command bounced
+            // off buffered events with UnhandledCommand) rejects new signals while
+            // the retrying WFT is started — otherwise a steady signal stream could
+            // keep the close bouncing forever
+            // (`IsWorkflowCloseAttempted() && HasStartedWorkflowTask()` →
+            // ErrWorkflowClosing, signal_workflow_util.go:63-70 @ v1.31.0).
+            if self
+                .close_attempt_tracking
+                .lock()
+                .expect("close-attempt tracking lock")
+                .contains(&run_key)
+            {
+                match self.repo.load_run(run_key).await? {
+                    LoadedRun::Existing(state) if state.status.is_open() => {
+                        // v1.31.0 checks the count before closing
+                        // (`signal_workflow_util.go:53-70 @ v1.31.0`): a run at the
+                        // limit goes on to the kernel, whose refusal answers
+                        // (`signal-update-limits` criterion 2.3).
+                        if state
+                            .pending_workflow_task
+                            .as_ref()
+                            .is_some_and(|pending| pending.started_event_id.is_some())
+                            && state.signal_count
+                                < tokeira_kernel::limits::MAXIMUM_SIGNALS_PER_EXECUTION
+                        {
+                            if order == DuplicateOrder::BeforeRefusals
+                                && applied(own_record.is_some(), false).await?
+                            {
+                                return Ok(CommitResult::Duplicate);
+                            }
+                            return Err(crate::errors::WorkflowClosing.into());
                         }
-                        return Err(crate::errors::WorkflowClosing.into());
+                    }
+                    // The run closed (or vanished) without another successful WFT
+                    // completion — drop the stale bit so the set stays bounded.
+                    _ => {
+                        self.close_attempt_tracking
+                            .lock()
+                            .expect("close-attempt tracking lock")
+                            .remove(&run_key);
                     }
                 }
-                // The run closed (or vanished) without another successful WFT
-                // completion — drop the stale bit so the set stays bounded.
-                _ => {
-                    self.close_attempt_tracking
-                        .lock()
-                        .expect("close-attempt tracking lock")
-                        .remove(&run_key);
-                }
             }
-        }
-        match self
-            .submit_reserved(run_key, Command::Signal(request), reservation, outbound)
-            .await
-        {
-            Err(error)
-                if order == DuplicateOrder::BeforeRefusals
-                    && let Some(refusal) = crate::signal_limits::SignalRefusal::of(&error) =>
-            {
-                if applied(refusal == crate::signal_limits::SignalRefusal::RunClosed).await? {
-                    Ok(CommitResult::Duplicate)
-                } else {
-                    Err(error)
+            let result = self
+                .submit_reserved(
+                    run_key,
+                    Command::Signal(request.clone()),
+                    reservation,
+                    own_record.clone().map(WorkflowCheck::SignalRecord),
+                    outbound.clone(),
+                )
+                .await;
+            match result {
+                Ok(CommitResult::Duplicate) if own_record.is_none() => {
+                    if applied(false, false).await? {
+                        return Ok(CommitResult::Duplicate);
+                    }
+                    own_record = Some(signal_record_id(run_key, &request_id));
+                    reservation = self.reserve_submit(run_key)?;
                 }
+                Err(error)
+                    if order == DuplicateOrder::BeforeRefusals
+                        && let Some(refusal) = SignalRefusal::of(&error) =>
+                {
+                    let closed = refusal == SignalRefusal::RunClosed;
+                    return if applied(own_record.is_some(), closed).await? {
+                        Ok(CommitResult::Duplicate)
+                    } else {
+                        Err(error)
+                    };
+                }
+                result => return result,
             }
-            result => result,
         }
     }
 

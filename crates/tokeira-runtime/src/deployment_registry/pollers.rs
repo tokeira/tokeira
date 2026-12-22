@@ -204,10 +204,9 @@ impl DeploymentRegistry {
             let kind = match queue.task_queue_type {
                 DeploymentTaskQueueType::Workflow => WorkerTaskClass::Workflow,
                 DeploymentTaskQueueType::Activity => WorkerTaskClass::Activity,
-                // The record holds no poll of these.
-                DeploymentTaskQueueType::Nexus | DeploymentTaskQueueType::Unspecified => {
-                    return false;
-                }
+                DeploymentTaskQueueType::Nexus => WorkerTaskClass::Nexus,
+                // A version registers no queue without a type.
+                DeploymentTaskQueueType::Unspecified => return false,
             };
             records.has_recent_poller_for_deployment_version_on_task_queue(
                 namespace_id,

@@ -388,6 +388,7 @@ async fn a_delete_asks_the_node_that_received_the_polls() {
     for (kind, queue_type) in [
         (WorkerTaskClass::Workflow, DeploymentTaskQueueType::Workflow),
         (WorkerTaskClass::Activity, DeploymentTaskQueueType::Activity),
+        (WorkerTaskClass::Nexus, DeploymentTaskQueueType::Nexus),
     ] {
         let (ns, peer) = (NamespaceId::new(), endpoint());
         let store = Arc::new(InMemoryStore::default());

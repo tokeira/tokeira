@@ -394,12 +394,14 @@ async fn the_second_round_asks_again_about_every_version_without_an_answer() {
 }
 
 /// v1.32.0 asks matching only for the types that the version registered for the
-/// queue (`service/worker/workerdeployment/version_activities.go:159-170 @ v1.32.0`).
+/// queue, and counts the pollers of each of the three types
+/// (`service/worker/workerdeployment/version_activities.go:159-184 @ v1.32.0`).
 #[tokio::test]
 async fn only_a_poll_for_a_registered_type_holds_the_version() {
     let kinds = [
         (WorkerTaskClass::Workflow, DeploymentTaskQueueType::Workflow),
         (WorkerTaskClass::Activity, DeploymentTaskQueueType::Activity),
+        (WorkerTaskClass::Nexus, DeploymentTaskQueueType::Nexus),
     ];
     for on_home in [false, true] {
         for (registered, (_, queue_type)) in kinds.into_iter().enumerate() {

@@ -597,10 +597,11 @@ each version started serving traffic and why a requested update failed.
 11. WHEN only a version's pollers can still stop its deletion, THE registry
     SHALL ask the home of each task queue registered for the version whether
     a worker of the version polled it in the last five minutes. Only a poll
-    for a type of task that the version registered for that queue counts. THE
-    registry SHALL ask all the homes at the same time and SHALL wait at most
-    two seconds for them. For example, a version whose workers all poll node A
-    cannot be deleted through node B
+    for a type of task that the version registered for that queue counts:
+    workflow, activity or Nexus. THE registry SHALL ask all the homes at the
+    same time and SHALL wait at most two seconds for them. For example, a
+    version whose workers all poll node A cannot be deleted through node B,
+    not even if they poll for Nexus tasks only
     (`service/worker/workerdeployment/version_activities.go:156-187` and
     `service/worker/workerdeployment/version_workflow.go:555-567,665-692 @ v1.32.0`).
 12. IF a home reports a poll, THEN THE registry SHALL refuse the deletion with

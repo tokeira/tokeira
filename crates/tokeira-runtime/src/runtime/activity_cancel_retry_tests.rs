@@ -42,6 +42,24 @@ impl Fixture {
         heartbeat: bool,
         window: Option<Duration>,
     ) -> Self {
+        let mut command = completion_eager_tests::schedule("cancel-retry", false);
+        if let WorkflowCommand::ScheduleActivity {
+            retry_policy,
+            schedule_to_close_timeout,
+            start_to_close_timeout,
+            heartbeat_timeout,
+            ..
+        } = &mut command
+        {
+            *retry_policy = policy;
+            *schedule_to_close_timeout = window;
+            *start_to_close_timeout = Some(Duration::seconds(if heartbeat { 10 } else { 1 }));
+            *heartbeat_timeout = heartbeat.then_some(Duration::seconds(1));
+        }
+        Self::with_activities(vec![command]).await
+    }
+
+    async fn with_activities(commands: Vec<WorkflowCommand>) -> Self {
         let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
         let repo = Arc::new(Repo::with_inner(
             InMemoryStore::default().with_clock(clock.clone()),
@@ -65,24 +83,10 @@ impl Fixture {
             .await
             .unwrap()
             .unwrap();
-        let mut command = completion_eager_tests::schedule("cancel-retry", false);
-        if let WorkflowCommand::ScheduleActivity {
-            retry_policy,
-            schedule_to_close_timeout,
-            start_to_close_timeout,
-            heartbeat_timeout,
-            ..
-        } = &mut command
-        {
-            *retry_policy = policy;
-            *schedule_to_close_timeout = window;
-            *start_to_close_timeout = Some(Duration::seconds(if heartbeat { 10 } else { 1 }));
-            *heartbeat_timeout = heartbeat.then_some(Duration::seconds(1));
-        }
         let mut completion = completion_inline_tests::completion(&first, false);
         completion.now = runtime.clock.now();
         completion.request.received_at = completion.now;
-        completion.commands = vec![command];
+        completion.commands = commands;
         runtime.complete_workflow_task(completion).await.unwrap();
         let LoadedRun::Existing(state) = repo.load_run(first.run_key).await.unwrap() else {
             panic!("run");
@@ -1029,6 +1033,84 @@ async fn timeout_backoff_rule_uses_epoch_at_start() {
 #[tokio::test(start_paused = true)]
 async fn timeout_backoff_rule_uses_worker_failure_at_start() {
     timeout_backoff_rule(true, true).await;
+}
+
+async fn restore_while_last_activity_closes(
+    f: &Fixture,
+) -> Result<(
+    CommitResult,
+    Option<tokeira_kernel::ActivityOriginalOptions>,
+)> {
+    let restore = UpdateActivitiesOptionsRequest {
+        target: ActivityControlTarget::All,
+        task_queue: FieldChange::Unchanged,
+        schedule_to_close_timeout: FieldChange::Unchanged,
+        schedule_to_start_timeout: FieldChange::Unchanged,
+        start_to_close_timeout: FieldChange::Unchanged,
+        heartbeat_timeout: FieldChange::Unchanged,
+        retry_policy: ActivityRetryPolicyPatch::default(),
+        priority: tokeira_kernel::ActivityPriorityPatch::Unchanged,
+        restore_original_options: true,
+        request: f.control_request(),
+        now: f.runtime.clock.now(),
+    };
+    let (loaded, resume) = f.repo.pause(Point::Loaded);
+    let close = async {
+        loaded.await.unwrap();
+        f.runtime
+            .complete_activity_task(
+                f.token.clone(),
+                Payloads::default(),
+                None,
+                f.control_request(),
+            )
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        f.runtime.update_activity_options(f.token.run_key, restore),
+        close
+    );
+    result
+}
+
+#[tokio::test(start_paused = true)]
+async fn restore_activity_options_rejects_an_empty_selection_at_commit() {
+    let f = Fixture::new(None, false).await;
+    let error = restore_while_last_activity_closes(&f).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<crate::KernelRejected>(),
+        Some(crate::KernelRejected(
+            tokeira_kernel::Reject::UnknownActivity(_)
+        ))
+    ));
+    discovery_tests::stop(&f.runtime).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restore_activity_options_returns_the_last_surviving_schedule() {
+    let mut other = completion_eager_tests::schedule("a-survivor", false);
+    if let WorkflowCommand::ScheduleActivity { task_queue, .. } = &mut other {
+        *task_queue = TaskQueueName("other".into());
+    }
+    let mut f = Fixture::with_activities(vec![
+        other,
+        completion_eager_tests::schedule("cancel-retry", false),
+    ])
+    .await;
+    f.next_attempt().await;
+    assert_eq!(f.token.activity_id, "cancel-retry");
+    let (result, restored) = restore_while_last_activity_closes(&f).await.unwrap();
+    let CommitResult::Applied { new_state } = result else {
+        panic!("restore must commit")
+    };
+    assert_eq!(new_state.activities.len(), 1);
+    assert_eq!(
+        restored.unwrap().task_queue,
+        new_state.activities["a-survivor"].task_queue
+    );
+    discovery_tests::stop(&f.runtime).await;
 }
 
 async fn change_window(f: &Fixture, edited: i64, restore: bool) {

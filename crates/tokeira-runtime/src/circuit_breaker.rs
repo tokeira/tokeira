@@ -5,6 +5,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     hash::{DefaultHasher, Hash, Hasher},
+    ops::Bound::{Excluded, Unbounded},
     sync::{Arc, Mutex, Weak},
 };
 use time::{Duration, OffsetDateTime};
@@ -102,6 +103,63 @@ impl Entry {
 type DueRow = (OffsetDateTime, OperationIncarnation);
 type Hint = (OperationRow, Destination);
 
+// One head per home lets a full shard be skipped in a single capacity
+// check, even when it owns every early row of a recovered destination.
+#[derive(Default, Debug)]
+struct DueRows {
+    by_home: BTreeMap<ShardId, BTreeSet<DueRow>>,
+    heads: BTreeSet<(DueRow, ShardId)>,
+}
+
+impl DueRows {
+    fn index(&mut self, row: &OperationRow, insert: bool) {
+        let home = row.source_home;
+        let rows = self.by_home.entry(home).or_default();
+        if let Some(&first) = rows.first() {
+            self.heads.remove(&(first, home));
+        }
+        let due = (row.due_at, row.incarnation);
+        if insert {
+            rows.insert(due);
+        } else {
+            rows.remove(&due);
+        }
+        if let Some(&first) = rows.first() {
+            self.heads.insert((first, home));
+        } else {
+            self.by_home.remove(&home);
+        }
+    }
+
+    fn ready(
+        &self,
+        now: OffsetDateTime,
+        limit: usize,
+        available: &impl Fn(ShardId) -> bool,
+    ) -> impl Iterator<Item = OperationIncarnation> {
+        // A later home cannot beat the first `limit` eligible heads.
+        // Merge just those queues in the original (due, incarnation) order.
+        let mut next: BTreeSet<_> = self
+            .heads
+            .iter()
+            .copied()
+            .take_while(|((due, _), _)| *due <= now)
+            .filter(|(_, home)| available(*home))
+            .take(limit)
+            .collect();
+        std::iter::from_fn(move || {
+            let (row, home) = next.pop_first()?;
+            if let Some(&following) = self.by_home[&home].range((Excluded(row), Unbounded)).next()
+                && following.0 <= now
+            {
+                next.insert((following, home));
+            }
+            Some(row.1)
+        })
+        .take(limit)
+    }
+}
+
 // Index changes and admissions share one lock. In particular, a successful
 // probe must expose its backlog even if no more rows arrive for that key.
 #[derive(Default, Debug)]
@@ -112,9 +170,9 @@ struct Pool {
     deadlines: BTreeSet<(OffsetDateTime, u64)>,
     sequence: u64,
     fresh: BTreeMap<OperationIncarnation, Hint>,
-    fresh_due: BTreeSet<DueRow>,
+    fresh_due: DueRows,
     held: BTreeMap<OperationIncarnation, Hint>,
-    by_destination: BTreeMap<Destination, BTreeSet<DueRow>>,
+    by_destination: BTreeMap<Destination, DueRows>,
     held_due: BTreeSet<(OffsetDateTime, Destination)>,
 }
 
@@ -130,11 +188,16 @@ impl Pool {
     // Only the head of a destination can wake it. Changing a breaker
     // deadline therefore costs the same for one and a thousand waiters.
     fn index_head(&mut self, key: &Destination, insert: bool) {
-        let Some(&(first, _)) = self.by_destination.get(key).and_then(BTreeSet::first) else {
+        let Some(&((first, _), _)) = self
+            .by_destination
+            .get(key)
+            .and_then(|rows| rows.heads.first())
+        else {
             return;
         };
+        // Ownership can lapse without a pool write. Keep a probe's
+        // head visible so ready can consult the live cancellation token.
         let due = match self.entries.get(key).map(|e| e.state) {
-            Some(State::Probing) => return,
             Some(State::Open(until)) => first.max(until.saturating_add(Duration::NANOSECOND)),
             _ => first,
         };
@@ -196,14 +259,14 @@ impl Pool {
 
     fn forget_hint(&mut self, id: OperationIncarnation) -> Option<Hint> {
         if let Some(hint) = self.fresh.remove(&id) {
-            self.fresh_due.remove(&(hint.0.due_at, id));
+            self.fresh_due.index(&hint.0, false);
             return Some(hint);
         }
         let (row, key) = self.held.remove(&id)?;
         self.index_head(&key, false);
         let rows = self.by_destination.get_mut(&key).expect("held destination");
-        rows.remove(&(row.due_at, id));
-        if rows.is_empty() {
+        rows.index(&row, false);
+        if rows.heads.is_empty() {
             self.by_destination.remove(&key);
         }
         self.index_head(&key, true);
@@ -215,7 +278,7 @@ impl Pool {
         self.by_destination
             .entry(key.clone())
             .or_default()
-            .insert((row.due_at, row.incarnation));
+            .index(&row, true);
         self.held.insert(row.incarnation, (row, key.clone()));
         self.index_head(&key, true);
     }
@@ -226,8 +289,9 @@ pub(crate) struct Breakers {
     pool: Arc<Mutex<Pool>>,
     pub(crate) wake: Arc<Notify>,
     pub(crate) callback_wake: Arc<Notify>,
-    // Expiration can reclaim many hints at once. It must not take the
-    // admission/Describe lock. When both are needed, acquire the pool first.
+    // Expiry takes only the overflow lock. Writers that need both take
+    // the pool first, so admission and Describe can still wait behind a
+    // writer blocked on one bounded expiry sweep.
     overflow: Arc<Mutex<Overflow>>,
 }
 
@@ -465,7 +529,7 @@ impl Breakers {
             crate::metrics::record_breaker_blocked(key.task);
             self.hold(&mut pool, row, key, &blocked);
         } else if pool.fresh.len() < RETRY_SLOTS {
-            pool.fresh_due.insert((row.due_at, row.incarnation));
+            pool.fresh_due.index(&row, true);
             pool.fresh.insert(row.incarnation, (row, key));
         }
     }
@@ -506,31 +570,30 @@ impl Breakers {
         &self,
         now: OffsetDateTime,
         limit: usize,
-        available: impl Fn(&OperationRow) -> bool,
+        available: impl Fn(ShardId) -> bool,
     ) -> Vec<OperationRow> {
         self.overflow.lock().expect("overflow lock").expire(now);
         let pool = self.pool.lock().expect("breaker lock");
         let fresh = pool
             .fresh_due
-            .iter()
-            .take_while(|(due, _)| *due <= now)
-            .map(|(_, id)| &pool.fresh[id].0)
-            .filter(|row| available(row));
+            .ready(now, limit, &available)
+            .map(|id| &pool.fresh[&id].0);
         let held = pool
             .held_due
             .iter()
             .take_while(|(due, _)| *due <= now)
-            .flat_map(|(_, key)| {
-                let probing = pool
-                    .entries
-                    .get(key)
-                    .is_some_and(|e| matches!(e.state, State::Open(_)));
+            .filter_map(|(_, key)| {
+                let entry = pool.entries.get(key);
+                if entry.and_then(|e| e.refusal(now)).is_some() {
+                    return None;
+                }
+                let probing = entry.is_some_and(|e| !matches!(e.state, State::Closed { .. }));
+                Some((key, if probing { 1 } else { limit }))
+            })
+            .flat_map(|(key, count)| {
                 pool.by_destination[key]
-                    .iter()
-                    .take_while(|(due, _)| *due <= now)
-                    .map(|(_, id)| &pool.held[id].0)
-                    .filter(|row| available(row))
-                    .take(if probing { 1 } else { limit })
+                    .ready(now, count, &available)
+                    .map(|id| &pool.held[&id].0)
             });
         fresh.chain(held).take(limit).cloned().collect()
     }
@@ -709,6 +772,8 @@ impl Drop for Permit {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use std::cell::Cell;
+    use tokio_util::sync::CancellationToken;
 
     fn endpoint() -> Destination {
         Destination::nexus(NamespaceId(uuid::Uuid::nil()), "endpoint", false)
@@ -790,6 +855,77 @@ mod tests {
             due_at: NOW,
             target: None,
         }
+    }
+
+    #[test]
+    fn breaker_ready_skips_a_full_home_by_its_head() {
+        let pool = Breakers::default();
+        let key = endpoint();
+        fail(&pool, &key, 6);
+        let run = RunKey::new();
+        for event in 1..=4096 {
+            pool.publish(start(run, event), key.clone(), NOW);
+        }
+        let now = NOW + OPEN + Duration::NANOSECOND;
+        pool.admit(key.clone(), now).unwrap().finish(false, now);
+        let busy = pool.ready(now, 8, |_| true);
+        let in_flight: Vec<_> = busy
+            .iter()
+            .map(|row| pool.before_load(row.incarnation, now).unwrap().unwrap())
+            .collect();
+        assert_eq!(in_flight.len(), 8);
+        let visited = Cell::new(0);
+        let available = |home| {
+            visited.set(visited.get() + 1);
+            home != ShardId(0)
+        };
+        assert!(pool.ready(now, 8, available).is_empty());
+        assert_eq!(visited.get(), 1);
+
+        for event in 4097..8192 {
+            pool.publish(start(run, event), key.clone(), now);
+        }
+        let mut other = start(RunKey::new(), 8192);
+        other.source_home = ShardId(1);
+        pool.publish(other.clone(), key, now);
+        visited.set(0);
+        assert_eq!(pool.ready(now, 8, available), vec![other]);
+        assert_eq!(visited.get(), 3);
+    }
+
+    #[test]
+    fn breaker_ready_replaces_a_cancelled_worker_probe_before_it_drops() {
+        let pool = Breakers::default();
+        let key = endpoint();
+        fail(&pool, &key, 6);
+        let run = RunKey::new();
+        for event in 1..=2 {
+            pool.publish(start(run, event), key.clone(), NOW);
+        }
+        let mut other = start(RunKey::new(), 3);
+        other.source_home = ShardId(1);
+        other.due_at += Duration::SECOND;
+        pool.publish(other.clone(), key.clone(), NOW);
+        let now = NOW + OPEN + Duration::NANOSECOND;
+        let lost = pool.admit(key.clone(), now).unwrap();
+        let owner = CancellationToken::new();
+        lost.bind_worker(&owner);
+        check_indexes(&pool, now);
+        owner.cancel();
+        check_indexes(&pool, now);
+        assert_eq!(
+            pool.ready(now, 8, |home| home == ShardId(1)),
+            vec![other.clone()]
+        );
+        assert_eq!(pool.ready(now, 8, |_| true), vec![start(run, 1)]);
+        let next = pool
+            .before_load(start(run, 1).incarnation, now)
+            .unwrap()
+            .unwrap();
+        lost.finish(false, now);
+        assert!(pool.ready(now, 8, |_| true).is_empty());
+        next.finish(false, now);
+        assert_eq!(pool.ready(now, 8, |_| true), vec![start(run, 2), other]);
     }
 
     #[test]
@@ -940,8 +1076,25 @@ mod tests {
         check_indexes(&pool, NOW);
     }
 
+    fn check_due_rows<'a>(index: &DueRows, rows: impl Iterator<Item = &'a OperationRow>) {
+        let mut homes = BTreeMap::<_, BTreeSet<_>>::new();
+        for row in rows {
+            homes
+                .entry(row.source_home)
+                .or_default()
+                .insert((row.due_at, row.incarnation));
+        }
+        let heads = homes
+            .iter()
+            .map(|(&home, rows)| (*rows.first().unwrap(), home))
+            .collect();
+        assert_eq!(index.by_home, homes);
+        assert_eq!(index.heads, heads);
+    }
+
     fn check_indexes(breakers: &Breakers, now: OffsetDateTime) {
         let delay = breakers.probe_delay(now);
+        let offered = breakers.ready(now, usize::MAX, |_| true);
         let pool = breakers.pool.lock().unwrap();
         let mut idle = BTreeMap::new();
         let mut blocked = BTreeMap::new();
@@ -972,35 +1125,54 @@ mod tests {
                 .find(|(until, _)| *until >= now)
                 .map(|(until, _)| (*until - now + Duration::NANOSECOND).unsigned_abs())
         );
-        assert_eq!(
-            pool.fresh_due,
-            pool.fresh
-                .values()
-                .map(|(row, _)| (row.due_at, row.incarnation))
-                .collect()
-        );
+        check_due_rows(&pool.fresh_due, pool.fresh.values().map(|(row, _)| row));
         let mut held = BTreeMap::<_, BTreeSet<_>>::new();
-        let mut due = BTreeMap::new();
+        let mut due = BTreeSet::new();
         for (row, key) in pool.held.values() {
             held.entry(key.clone())
                 .or_default()
                 .insert((row.due_at, row.incarnation));
-            let mut time = row.due_at;
-            if let Some(entry) = pool.entries.get(key) {
-                match entry.state {
-                    State::Probing => continue,
-                    State::Open(until) => time = time.max(until + Duration::NANOSECOND),
-                    State::Closed { .. } => {}
+        }
+        assert_eq!(pool.by_destination.len(), held.len());
+        for (key, rows) in &held {
+            check_due_rows(
+                &pool.by_destination[key],
+                rows.iter().map(|(_, id)| &pool.held[id].0),
+            );
+            let first = rows.first().unwrap().0;
+            let time = match pool.entries.get(key).map(|e| e.state) {
+                Some(State::Open(until)) => first.max(until + Duration::NANOSECOND),
+                _ => first,
+            };
+            due.insert((time, key.clone()));
+        }
+        assert_eq!(pool.held_due, due);
+        let mut fresh: Vec<_> = pool
+            .fresh
+            .values()
+            .filter(|(row, _)| row.due_at <= now)
+            .map(|(row, _)| (row.due_at, row.incarnation))
+            .collect();
+        fresh.sort_unstable();
+        let mut expected: Vec<_> = fresh.into_iter().map(|(_, id)| id).collect();
+        for (_, key) in &due {
+            let entry = pool.entries.get(key);
+            if entry.and_then(|e| e.refusal(now)).is_some() {
+                continue;
+            }
+            for &(time, id) in &held[key] {
+                if time > now {
+                    break;
+                }
+                expected.push(id);
+                if entry.is_some_and(|e| !matches!(e.state, State::Closed { .. })) {
+                    break;
                 }
             }
-            let head = due.entry(key.clone()).or_insert(time);
-            *head = (*head).min(time);
         }
-        assert_eq!(pool.by_destination, held);
-        assert_eq!(
-            pool.held_due,
-            due.into_iter().map(|(key, due)| (due, key)).collect()
-        );
+        drop(pool);
+        let actual: Vec<_> = offered.into_iter().map(|row| row.incarnation).collect();
+        assert_eq!(actual, expected);
     }
 
     proptest! {
@@ -1054,6 +1226,7 @@ mod tests {
                     pool.forget(run, Some(event));
                 } else {
                     let mut row = start(run, event);
+                    row.source_home = ShardId(u32::from(index % 5));
                     row.due_at = now + Duration::seconds(i64::from(index));
                     pool.publish(row, key.clone(), now);
                 }

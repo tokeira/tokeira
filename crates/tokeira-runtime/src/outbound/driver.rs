@@ -1070,12 +1070,8 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             return;
         };
         let budget = ROWS_PER_VISIT.min(MAX_IN_FLIGHT - self.tasks.len());
-        let rows = breakers.ready(self.clock.now(), budget, |row| {
-            self.home_in_flight
-                .get(&row.source_home)
-                .copied()
-                .unwrap_or(0)
-                < MAX_PER_HOME
+        let rows = breakers.ready(self.clock.now(), budget, |home| {
+            self.home_in_flight.get(&home).copied().unwrap_or(0) < MAX_PER_HOME
         });
         for row in rows {
             let stream = (

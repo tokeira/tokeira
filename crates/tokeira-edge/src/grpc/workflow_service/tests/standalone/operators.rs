@@ -152,6 +152,60 @@ async fn activity_retry_mask_returns_merged_policy_but_persists_only_numbers() -
 }
 
 #[tokio::test]
+async fn restore_activity_options_repeated_request_id_uses_current_selection() -> Result<()> {
+    let (service, runtime, wf, run, token) =
+        crate::workflow_service::started_workflow_activities(&[1, 10]).await?;
+    let grpc = WorkflowServiceGrpc::new(service);
+    let restore = || {
+        let mut request = Request::new(UpdateActivityOptionsRequest {
+            namespace: "default".into(),
+            execution: Some(WorkflowExecution {
+                workflow_id: wf.0.clone(),
+                run_id: run.0.to_string(),
+            }),
+            activity: Some(Activity::MatchAll(true)),
+            restore_original: true,
+            ..Default::default()
+        });
+        request
+            .metadata_mut()
+            .insert("x-request-id", "restore-all".parse().unwrap());
+        request
+    };
+    for (activity, seconds, commits) in [("activity-2", 10, 1), ("activity-1", 1, 0)] {
+        let LoadedRun::Existing(before) = runtime.repo().load_run(token.run_key).await? else {
+            unreachable!()
+        };
+        let response = grpc.update_activity_options(restore()).await?.into_inner();
+        let policy = response.activity_options.unwrap().retry_policy.unwrap();
+        assert_eq!(policy.initial_interval.unwrap().seconds, seconds);
+        let LoadedRun::Existing(after) = runtime.repo().load_run(token.run_key).await? else {
+            unreachable!()
+        };
+        assert_eq!(after.transition_seq.0, before.transition_seq.0 + commits);
+        runtime
+            .complete_activity_task_by_id(
+                token.run_key,
+                activity,
+                Default::default(),
+                None,
+                RequestContext {
+                    request_id: tokeira_types::RequestId(format!("complete-{activity}")),
+                    ..RequestContext::unattributed(OffsetDateTime::now_utc())
+                },
+            )
+            .await?;
+    }
+    let error = grpc.update_activity_options(restore()).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::NotFound);
+    assert_eq!(
+        error.message(),
+        "Can't find pending activity with such ID. Invalid activityID or activity already completed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn retry_policy_replacement_depends_on_api_and_mask() -> Result<()> {
     let (service, runtime, wf, run, token) =
         crate::workflow_service::started_heartbeat_activity().await?;

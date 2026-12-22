@@ -390,8 +390,9 @@ entry of the polled version. A describe counts durable rows. A decision may not 
 storage, so its counts come from the ready offers that this node holds. A node holds only
 part of a large backlog, so its count can be lower. That can change a decision only where
 the default queue or a legacy build keeps a remainder, because rounding up can leave
-nothing of a small count. A queue has one normal partition here, so every decision may use
-the rates, which `1.32.0` leaves to the root partition.
+nothing of a small count. A queue has one normal partition here, and a poll that names
+another is refused, so every decision may use the rates, which `1.32.0` leaves to the root
+partition.
 
 Each ready task carries its source, `Default` or `Own`, which is set once at admission
 from the run's routing. Moving a ready task to another version's queue changes its queue
@@ -449,11 +450,13 @@ polls that name a version, of all three types
 name with the `/_sys/<base>/<n>` form and refuses `n > 0` with the `1.32.0` text before
 reading the broker.
 
-**Enhanced describes.** An enhanced describe answers for a whole queue, so the translator
-checks its queue apart from the default mode's. It uses the name checks of a workflow
-start, without the rule on internal names, and then refuses the sticky kind and what
-`tqid.PartitionFromProto` can't parse. The name check refuses every `/_sys/` name, so the
-frontend's own text for a partition that isn't the root is never sent
+**Order of describe checks.** The translator checks the queue's name, then the number of
+build IDs in a reachability request, then the kind of queue. The name checks are those of a
+workflow start without the rule on internal names, and only an enhanced describe refuses a
+`/_sys/` name. An enhanced describe answers for a whole queue, so it then refuses the
+sticky kind and what `tqid.PartitionFromProto` can't parse. A default describe goes on to
+the partition and worker-commands checks. An enhanced describe has already refused every
+`/_sys/` name, so the frontend's own text for a partition that isn't the root is never sent
 (`service/frontend/workflow_handler.go:3364-3396 @ v1.32.0`).
 
 **Worker-commands queues.** One edge function mirrors `tqid.PartitionFromProto`'s
@@ -637,6 +640,7 @@ root partition; and every other kind does not.
 | Bad visibility query | `INVALID_ARGUMENT` | `invalid visibility query: <error>` |
 | Malformed worker query | `INVALID_ARGUMENT` | `malformed query: <reason>` |
 | Stats on a non-root partition | `INVALID_ARGUMENT` | `DescribeTaskQueue stats are only supported for the root partition` |
+| Describe with `report_task_reachability` and more than five build IDs | `INVALID_ARGUMENT` | `Too many build ids queried at once with ReportTaskReachability==true, limit: 5` |
 | Enhanced describe of any `/_sys/` name | `INVALID_ARGUMENT` | `task queue name cannot start with reserved prefix /_sys/` |
 | Enhanced describe of a sticky queue | `INVALID_ARGUMENT` | `Enhanced DescribeTaskQueue is not valid for a sticky queue, use api_mode=UNSPECIFIED or a normal queue.` |
 | Enhanced describe of a worker-commands queue, or of a queue that isn't sticky and has a normal name | `INVALID_ARGUMENT` | `Task Queue Partition invalid, use a different Task Queue or Task Queue Type` |

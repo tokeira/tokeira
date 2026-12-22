@@ -355,6 +355,10 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - DONE. `describe_returns_the_version_fields_each_worker_sent` polls all three types
       as versioned, unversioned, unspecified, legacy and opted-out workers, after a first
       poll that sends nothing.
+  - [x] 3.9m Limit the build IDs of a reachability request
+    - _Requirements: 12.3, 12.5_
+    - DONE. `describe_limits_the_build_ids_of_a_reachability_request` checks both modes
+      against names, kinds, repeated IDs and the unversioned queue.
   - [x] 3.9d Honour `matching.longPollExpirationInterval` in conformance builds
     - _Requirements: 15.4, 15.5_
     - DONE. Each task poll reads the queue's cap before jitter

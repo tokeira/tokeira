@@ -2415,6 +2415,9 @@ pub(super) fn worker_stamp(stamp: proto_common::WorkerVersionStamp) -> WorkerVer
 // budget (common/dynamicconfig/constants.go:500-506 @ v1.32.0).
 pub(super) const WORKER_BUILD_ID_SIZE_LIMIT: usize = 255;
 
+// limit.reachabilityQueryBuildIds (common/dynamicconfig/constants.go:581-586 @ v1.32.0).
+const REACHABILITY_BUILD_ID_LIMIT: usize = 5;
+
 /// The first fault wins even when options supersede the legacy route.
 /// Pass the pair only for VERSIONED options, retaining empty fields
 /// (service/frontend/workflow_handler.go:6600-6635 and
@@ -3338,22 +3341,27 @@ pub(crate) fn validate_identity_length(identity: &str) -> Result<(), ProtoConver
 pub(crate) fn validate_user_task_queue(
     task_queue: Option<&taskqueue_proto::TaskQueue>,
 ) -> Result<&taskqueue_proto::TaskQueue, ProtoConversionError> {
-    let task_queue = validate_root_task_queue(task_queue)?;
+    let task_queue = validate_named_task_queue(task_queue, true)?;
     reject_internal_per_ns_task_queue(&task_queue.name)?;
     Ok(task_queue)
 }
 
-/// The queue must be a root or a sticky queue, never another partition
-/// (common/tqid/task_queue_validator.go:44-65,87-149 @ v1.32.0).
-fn validate_root_task_queue(
+/// Check the names of a queue argument. `root` also refuses the name of a
+/// single partition (common/tqid/task_queue_validator.go:18-65,87-149 @ v1.32.0).
+fn validate_named_task_queue(
     task_queue: Option<&taskqueue_proto::TaskQueue>,
+    root: bool,
 ) -> Result<&taskqueue_proto::TaskQueue, ProtoConversionError> {
     let task_queue = task_queue.ok_or_else(|| invalid_argument("taskQueue is not set"))?;
     if task_queue.name.is_empty() {
         return Err(invalid_argument("missing task queue name"));
     }
-    crate::nexus_endpoint::validate_task_queue(&task_queue.name, MAX_ID_LENGTH_LIMIT)
-        .map_err(ProtoConversionError::InvalidArgument)?;
+    if root {
+        crate::nexus_endpoint::validate_task_queue(&task_queue.name, MAX_ID_LENGTH_LIMIT)
+            .map_err(ProtoConversionError::InvalidArgument)?;
+    } else if exceeds_id_length_limit(&task_queue.name) {
+        return Err(invalid_argument("taskQueue length exceeds limit"));
+    }
     if task_queue.kind == enums::TaskQueueKind::Sticky as i32
         && !task_queue.normal_name.is_empty()
         && exceeds_id_length_limit(&task_queue.normal_name)
@@ -3373,9 +3381,8 @@ fn validate_root_task_queue(
 /// (service/frontend/workflow_handler.go:3364-3396,
 /// common/tqid/task_queue_id.go:167-199 and service/frontend/errors.go:58-60 @ v1.32.0).
 fn validate_enhanced_describe_queue(
-    task_queue: Option<&taskqueue_proto::TaskQueue>,
-) -> Result<&taskqueue_proto::TaskQueue, ProtoConversionError> {
-    let task_queue = validate_root_task_queue(task_queue)?;
+    task_queue: &taskqueue_proto::TaskQueue,
+) -> Result<(), ProtoConversionError> {
     if task_queue.kind == enums::TaskQueueKind::Sticky as i32 {
         return Err(invalid_argument(
             "Enhanced DescribeTaskQueue is not valid for a sticky queue, use api_mode=UNSPECIFIED or a normal queue.",
@@ -3388,7 +3395,7 @@ fn validate_enhanced_describe_queue(
             "Task Queue Partition invalid, use a different Task Queue or Task Queue Type",
         ));
     }
-    Ok(task_queue)
+    Ok(())
 }
 
 /// Pair a start's search attributes with the outcome of the checks v1.31.0
@@ -6384,19 +6391,26 @@ pub fn describe_task_queue_request_to_edge(
     } else {
         req.task_queue_type
     };
-    let task_queue = if enhanced {
-        validate_enhanced_describe_queue(req.task_queue.as_ref())?
-    } else {
-        let task_queue = req
-            .task_queue
+    let task_queue = validate_named_task_queue(req.task_queue.as_ref(), enhanced)?;
+    // Both modes check this between the name and the kind of queue. It counts
+    // the build IDs as sent, repeats included
+    // (service/frontend/workflow_handler.go:3364-3396 @ v1.32.0).
+    if req.report_task_reachability
+        && req
+            .versions
             .as_ref()
-            .ok_or(ProtoConversionError::MissingField(
-                "DescribeTaskQueueRequest.task_queue",
-            ))?;
+            .is_some_and(|versions| versions.build_ids.len() > REACHABILITY_BUILD_ID_LIMIT)
+    {
+        return Err(ProtoConversionError::InvalidArgument(format!(
+            "Too many build ids queried at once with ReportTaskReachability==true, limit: {REACHABILITY_BUILD_ID_LIMIT}"
+        )));
+    }
+    if enhanced {
+        validate_enhanced_describe_queue(task_queue)?;
+    } else {
         validate_queue_partition(task_queue, task_type, req.report_stats)
             .map_err(ProtoConversionError::InvalidArgument)?;
-        task_queue
-    };
+    }
 
     // An omitted selector requests the default build (unversioned without
     // assignment rules). An explicit empty selector selects nothing
@@ -11202,6 +11216,78 @@ mod tests {
                 "{task_queue:?}"
             );
         }
+    }
+
+    // The limit on build IDs comes after the name and before the kind, in both
+    // modes (service/frontend/workflow_handler.go:3364-3396 @ v1.32.0).
+    #[test]
+    fn describe_limits_the_build_ids_of_a_reachability_request() {
+        let limit =
+            "Too many build ids queried at once with ReportTaskReachability==true, limit: 5";
+        let reserved = "task queue name cannot start with reserved prefix /_sys/";
+        let stats = "DescribeTaskQueue stats are only supported for the root partition";
+        let long = "q".repeat(1001);
+        let six = ["a", "b", "c", "d", "e", "f"].as_slice();
+        let five = &six[..5];
+        for (name, kind, build_ids, reachability, default, enhanced) in [
+            ("q", 1, six, true, Some(limit), Some(limit)),
+            ("q", 1, ["a"; 6].as_slice(), true, Some(limit), Some(limit)),
+            ("q", 1, five, true, None, None),
+            ("q", 1, six, false, None, None),
+            ("sticky", 2, six, true, Some(limit), Some(limit)),
+            ("commands", 3, six, true, Some(limit), Some(limit)),
+            ("/_sys/q/1", 1, six, true, Some(limit), Some(reserved)),
+            ("/_sys/q/1", 1, five, true, Some(stats), Some(reserved)),
+            (
+                "",
+                1,
+                six,
+                true,
+                Some("missing task queue name"),
+                Some("missing task queue name"),
+            ),
+            (
+                &long,
+                1,
+                six,
+                true,
+                Some("taskQueue length exceeds limit"),
+                Some("taskQueue length exceeds limit"),
+            ),
+        ] {
+            for (api_mode, expected) in [
+                (enums::DescribeTaskQueueMode::Unspecified, default),
+                (enums::DescribeTaskQueueMode::Enhanced, enhanced),
+            ] {
+                let error = describe_task_queue_request_to_edge(
+                    workflowservice::DescribeTaskQueueRequest {
+                        task_queue: Some(taskqueue::TaskQueue {
+                            name: name.to_owned(),
+                            kind,
+                            ..Default::default()
+                        }),
+                        api_mode: api_mode as i32,
+                        report_stats: true,
+                        report_task_reachability: reachability,
+                        // The unversioned queue isn't a build ID.
+                        versions: Some(taskqueue::TaskQueueVersionSelection {
+                            build_ids: build_ids.iter().map(ToString::to_string).collect(),
+                            unversioned: true,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .err();
+                assert_eq!(
+                    error.map(|error| error.to_string()).as_deref(),
+                    expected,
+                    "{name} {kind} {build_ids:?} {reachability} {api_mode:?}"
+                );
+            }
+        }
+        let unset = describe_task_queue_request_to_edge(Default::default()).unwrap_err();
+        assert_eq!(unset.to_string(), "taskQueue is not set");
     }
 
     #[test]

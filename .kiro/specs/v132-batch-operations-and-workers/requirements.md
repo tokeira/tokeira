@@ -653,6 +653,12 @@ my version of the worker has work waiting.
    - The version's statistics have an add rate above 1.2 times the dispatch rate. The
      decision is one poller more.
    - There is no decision.
+
+   v1.32.0 skips the rate rule on a normal partition that isn't the root, which sees only
+   part of the queue's work (`service/matching/physical_task_queue_manager.go:924-929
+   @ v1.32.0`). That case can't arise in Tokeira. A queue has one partition, the root, and
+   both servers refuse a poll that names another
+   (`common/tqid/task_queue_validator.go:44-65,144-146 @ v1.32.0`).
 2. THE version's statistics SHALL be its own queue's, plus its share of the default
    queue's by the rules of 11.11 and 11.12. THE default queue SHALL keep what those
    shares leave. For example, a task that isn't pinned waits for two seconds. With
@@ -719,12 +725,21 @@ partition or a sticky queue, as the targeted release refuses it.
      cannot start with reserved prefix /_sys/".
    - The kind is sticky and the normal name is over 1,000 bytes: "taskQueue length
      exceeds limit".
+   - The request is over the limit of 12.5, with its text.
    - The kind is sticky: "Enhanced DescribeTaskQueue is not valid for a sticky queue,
      use api_mode=UNSPECIFIED or a normal queue."
    - The kind is worker-commands, or a queue that isn't sticky has a normal name: "Task
      Queue Partition invalid, use a different Task Queue or Task Queue Type".
 4. WHEN a default `DescribeTaskQueue` names a sticky queue, THE call SHALL succeed and
    list its pollers.
+5. WHEN `DescribeTaskQueue` has `report_task_reachability` and more than five
+   `versions.build_ids`, THE call SHALL fail with `INVALID_ARGUMENT` "Too many build ids
+   queried at once with ReportTaskReachability==true, limit: 5". Repeated IDs count, and
+   `unversioned` doesn't. Both modes check the queue's name first and make every other
+   check afterwards. The name checks of a default describe are those of 12.3 without the
+   reserved prefix. For example, a request with six build IDs for a sticky queue gets
+   this text in both modes (`service/frontend/workflow_handler.go:3364-3396`,
+   `common/dynamicconfig/constants.go:581-586 @ v1.32.0`).
 
 ### Requirement 13: Poller auto-enroll capability
 

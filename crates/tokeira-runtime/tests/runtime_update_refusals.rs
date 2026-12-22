@@ -805,6 +805,7 @@ async fn a_rejection_for_a_completed_update_fails_the_task() -> Result<()> {
         UpdateProtocolBody::Rejected {
             update_id: UPDATE_ID.to_string(),
             failure: payloads("rejected").0.remove(0),
+            has_request: true,
         },
     )
     .await

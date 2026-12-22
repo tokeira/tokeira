@@ -2512,17 +2512,21 @@ impl BasicKernel {
                 builder.resurrection = UpdateSlots::at_completion(&builder.state);
                 for command in req.commands {
                     if let WorkflowCommand::ProtocolMessage {
-                        body: UpdateProtocolBody::Rejected { update_id, .. },
+                        body:
+                            UpdateProtocolBody::Rejected {
+                                update_id,
+                                has_request,
+                                ..
+                            },
                         ..
                     } = command
                     {
-                        if !builder.state.admitted_updates.contains(&update_id)
-                            && !builder.state.pending_updates.contains_key(&update_id)
-                        {
-                            builder.resurrect_update(req.limits.total_updates)?;
-                        }
-                        builder.state.admitted_updates.remove(&update_id);
-                        builder.state.pending_updates.remove(&update_id);
+                        reject_update(
+                            &mut builder,
+                            &update_id,
+                            has_request,
+                            req.limits.total_updates,
+                        )?;
                     }
                 }
                 // R.4 (Req 9): a dropped speculative task still reject-processes
@@ -8738,36 +8742,11 @@ fn apply_workflow_command(
                         builder.state.completed_update_count.saturating_add(1);
                     builder.state.completed_updates.insert(update_id);
                 }
-                UpdateProtocolBody::Rejected { update_id, failure } => {
-                    // A rejection leaves NO durable trace: v1.31.0 writes no
-                    // history event ("RejectWorkflowExecutionUpdate is a
-                    // no-op", mutable_state_impl.go; the SDK panics
-                    // TMPRL1100-nondeterministic on replaying any rejection
-                    // event) — the update simply vanishes from the admitted
-                    // set and the rejection outcome reaches waiters through
-                    // the runtime's transport resolution, off the event log.
-                    // The same update id is re-admittable afterwards
-                    // (rejected updates never count as completed,
-                    // registry.go:496-506 @ v1.31.0). A rejection for an
-                    // unknown or already-resolved update is tolerated as a
-                    // no-op: v1.31.0 resurrects the update from the
-                    // rejection's embedded request and resolves it without
-                    // error (TryResurrect, registry.go:455-484), which is
-                    // observably identical to ignoring it, unless the run is at
-                    // the total limit, which v1.31.0 checks first (criterion
-                    // 2.13).
-                    let _ = failure;
-                    if !builder.state.admitted_updates.contains(&update_id)
-                        && !builder.state.pending_updates.contains_key(&update_id)
-                    {
-                        if builder.state.completed_updates.contains(&update_id) {
-                            return Err(completed_update_message(builder, &update_id, "Rejection"));
-                        }
-                        builder.resurrect_update(limits.total_updates)?;
-                    }
-                    builder.state.admitted_updates.remove(&update_id);
-                    builder.state.pending_updates.remove(&update_id);
-                }
+                UpdateProtocolBody::Rejected {
+                    update_id,
+                    has_request,
+                    ..
+                } => reject_update(builder, &update_id, has_request, limits.total_updates)?,
                 UpdateProtocolBody::UnresolvedMessage { message_id } => {
                     // A ProtocolMessageCommand referenced a message id absent
                     // from the completion's message set. v1.31.0 fails the WFT
@@ -8821,6 +8800,42 @@ fn knows_update(state: &WorkflowState, id: &str) -> bool {
         || state.completed_updates.contains(id)
 }
 
+/// Take a rejection, which leaves no durable trace.
+///
+/// v1.32.0 writes no history event for one, and an SDK panics when it replays such
+/// an event. The update leaves the admitted set, its caller gets the failure from
+/// the runtime once the completion is stored, and its id can be admitted again,
+/// because a rejected update never counts as completed
+/// (`service/history/workflow/mutable_state_impl.go:5786-5807`,
+/// `service/history/workflow/update/registry.go:372-389 @ v1.32.0`).
+///
+/// A rejection of an update that the run doesn't know has nobody to answer. It
+/// passes if it echoes the update's request, which brings the update back for as
+/// long as the completion lasts, and fails the workflow task otherwise. The run's
+/// total limit comes before that, because v1.32.0 checks it before it looks for the
+/// request (`service/history/workflow/update/registry.go:238-265 @ v1.32.0`).
+fn reject_update(
+    builder: &mut TransitionBuilder,
+    update_id: &str,
+    has_request: bool,
+    total_updates: usize,
+) -> Result<(), Reject> {
+    let held = builder.state.admitted_updates.contains(update_id)
+        || builder.state.pending_updates.contains_key(update_id);
+    if !held {
+        if builder.state.completed_updates.contains(update_id) {
+            return Err(completed_update_message(builder, update_id, "Rejection"));
+        }
+        builder.resurrect_update(total_updates)?;
+        if !has_request {
+            return Err(update_not_found(update_id));
+        }
+    }
+    builder.state.admitted_updates.remove(update_id);
+    builder.state.pending_updates.remove(update_id);
+    Ok(())
+}
+
 /// Take a message that follows the command that closed the run.
 ///
 /// Nothing can be recorded any more. An acceptance or a response therefore aborts
@@ -8859,14 +8874,14 @@ fn apply_message_after_close(
             builder.check_resurrection(total_updates)?;
             return Err(update_not_found(&update_id));
         }
-        UpdateProtocolBody::Rejected { update_id, .. } => {
-            if builder.state.completed_updates.contains(&update_id) {
-                return Err(completed_update_message(builder, &update_id, "Rejection"));
-            }
-            if !builder.updates_at_close.contains(&update_id) {
-                builder.resurrect_update(total_updates)?;
-            }
-        }
+        // The close has taken the updates that the run held out of its state.
+        UpdateProtocolBody::Rejected { update_id, .. }
+            if builder.updates_at_close.contains(&update_id) => {}
+        UpdateProtocolBody::Rejected {
+            update_id,
+            has_request,
+            ..
+        } => reject_update(builder, &update_id, has_request, total_updates)?,
         UpdateProtocolBody::Unreadable { update_id, message } => {
             if let Some(id) = &update_id
                 && !known(builder, id)

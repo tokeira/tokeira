@@ -348,6 +348,15 @@ fn rejected(update_id: &str) -> UpdateProtocolBody {
     UpdateProtocolBody::Rejected {
         update_id: update_id.into(),
         failure: Payload::new(b"rejected".to_vec()),
+        has_request: true,
+    }
+}
+
+fn requestless_rejection(update_id: &str) -> UpdateProtocolBody {
+    UpdateProtocolBody::Rejected {
+        update_id: update_id.into(),
+        failure: Payload::new(b"rejected".to_vec()),
+        has_request: false,
     }
 }
 
@@ -1021,6 +1030,54 @@ fn a_message_that_no_worker_sends_is_refused_after_its_update_is_looked_up() {
     ));
 }
 
+/// A rejection needs the update's request only to bring back an update that the run
+/// doesn't know, whether the task that it answers leaves a trace or not
+/// (`update/registry.go:238-265 @ v1.32.0`).
+#[test]
+fn a_rejection_of_an_unknown_update_needs_its_request() {
+    let admitted = BTreeSet::from(["admitted".to_string()]);
+    for task_type in [WorkflowTaskType::Normal, WorkflowTaskType::Speculative] {
+        let reject = |body: UpdateProtocolBody, total_limit: usize| {
+            let mut state = with_task(
+                with_updates(open_state(), &admitted, &BTreeSet::new(), 0),
+                task_type,
+                true,
+            );
+            state.completed_updates.insert("completed".into());
+            BasicKernel
+                .apply(
+                    LoadedRun::Existing(state.clone()),
+                    completion(&state, vec![message(0, body)], Vec::new(), total_limit),
+                )
+                .map(|transition| {
+                    let admitted = transition.next_state.admitted_updates;
+                    admitted.into_iter().collect::<BTreeSet<_>>()
+                })
+        };
+        assert_eq!(reject(rejected("unknown"), 2), Ok(admitted.clone()));
+        assert!(matches!(
+            reject(requestless_rejection("unknown"), 2),
+            Err(Reject::BadUpdateMessage { not_found: true, message })
+                if message.starts_with("update unknown wasn't found on the server")
+        ));
+        for body in [rejected("unknown"), requestless_rejection("unknown")] {
+            assert!(matches!(
+                reject(body, 1),
+                Err(Reject::UpdateLimitExceeded(_))
+            ));
+        }
+        assert_eq!(
+            reject(requestless_rejection("admitted"), 1),
+            Ok(BTreeSet::new())
+        );
+        assert!(matches!(
+            reject(rejected("completed"), 1),
+            Err(Reject::BadUpdateMessage { not_found: false, message })
+                if message.ends_with("*update.Rejection message while in state Completed")
+        ));
+    }
+}
+
 /// History takes the messages that no command names after the command that closes
 /// the run. Nothing can be recorded then, so they change neither the history nor the
 /// run (`update/update.go:522-534 @ v1.32.0`).
@@ -1074,7 +1131,8 @@ fn a_message_after_the_close_records_nothing() {
             unsupported("completed"),
             accepted("unknown"),
             responded("unknown"),
-            rejected("second"),
+            requestless_rejection("second"),
+            rejected("unheard"),
         ],
         0,
     )
@@ -1085,6 +1143,7 @@ fn a_message_after_the_close_records_nothing() {
     // What v1.32.0 refuses before it asks whether events can still be added.
     for unknown in [
         requestless("unknown"),
+        requestless_rejection("unknown"),
         responded("unknown"),
         unsupported("unknown"),
     ] {

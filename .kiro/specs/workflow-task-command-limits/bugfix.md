@@ -153,12 +153,12 @@ These messages SHALL be refused after a close as they are without one, and the c
 | Message | Outcome |
 | --- | --- |
 | Can't be read, but names a protocol | The workflow task fails with `BadUpdateWorkflowExecutionMessage` |
-| For an unknown update that it can't bring back, such as a response | The workflow task fails with `BadUpdateWorkflowExecutionMessage` |
+| For an unknown update that it can't bring back: a response, or an acceptance or a rejection without the update's request | The workflow task fails with `BadUpdateWorkflowExecutionMessage` |
 | For an unknown update, when the run has reached the total update limit | The call gets `FailedPrecondition` and records nothing |
 | Names no protocol | The call gets `InvalidArgument` and records nothing |
 
 (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:179-207,391-436,1562-1571`,
-`service/history/workflow/update/registry.go:438-453`,
+`service/history/workflow/update/registry.go:238-281,438-453`,
 `service/history/workflow/update/update.go:522-534` and
 `service/history/workflow/update/abort_reason.go:52-61 @ v1.32.0`).
 

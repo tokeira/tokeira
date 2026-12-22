@@ -16811,6 +16811,7 @@ mod tests {
                 body: tokeira_kernel::UpdateProtocolBody::Rejected {
                     update_id: "update".into(),
                     failure: Payload::new(Vec::new()),
+                    has_request: true,
                 },
             }],
         );

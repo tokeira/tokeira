@@ -190,6 +190,7 @@ async fn update_only_inline_is_virtual_and_rejection_discards_it() {
         body: UpdateProtocolBody::Rejected {
             update_id: "new".into(),
             failure: tokeira_types::Payload::new(Vec::new()),
+            has_request: true,
         },
     });
     let dropped = runtime
@@ -589,6 +590,7 @@ async fn late_speculative_refusal_preserves_successor_sticky_affinity() {
         body: UpdateProtocolBody::Rejected {
             update_id: "first".into(),
             failure: tokeira_types::Payload::new(Vec::new()),
+            has_request: true,
         },
     });
     let next = runtime
@@ -772,6 +774,7 @@ async fn a_message_after_the_close_decides_the_updates_answer() {
             body: UpdateProtocolBody::Rejected {
                 update_id: "rejected".into(),
                 failure: tokeira_types::Payload::new(b"no".to_vec()),
+                has_request: true,
             },
         },
     ];

@@ -4830,6 +4830,7 @@ pub(super) fn update_message_body(
                     .map_err(go_decode_reason)?;
             Ok(tokeira_kernel::UpdateProtocolBody::Rejected {
                 update_id: protocol_instance_id,
+                has_request: rejection.rejected_request.is_some(),
                 failure: rejection
                     .failure
                     .as_ref()

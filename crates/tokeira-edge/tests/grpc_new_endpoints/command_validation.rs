@@ -14,6 +14,7 @@ use tokeira_proto::{
             UpsertWorkflowSearchAttributesCommandAttributes,
         },
         protocol::v1::Message as ProtocolMessage,
+        update::v1 as update,
     },
 };
 
@@ -739,15 +740,6 @@ fn update_message(type_name: Option<&str>) -> ProtocolMessage {
 #[tokio::test]
 async fn an_unreadable_message_fails_the_task_only_if_it_names_a_protocol() {
     let bad_update = Cause::BadUpdateWorkflowExecutionMessage as i32;
-    let close = Command {
-        command_type: enums::CommandType::CompleteWorkflowExecution as i32,
-        attributes: Some(
-            command::Attributes::CompleteWorkflowExecutionCommandAttributes(
-                CompleteWorkflowExecutionCommandAttributes::default(),
-            ),
-        ),
-        ..Default::default()
-    };
     for (type_name, text, causes) in [
         (
             Some("temporal.api.update.v1.Acceptance"),
@@ -776,7 +768,7 @@ async fn an_unreadable_message_fails_the_task_only_if_it_names_a_protocol() {
         for commands in [
             vec![],
             vec![message_command("undecodable")],
-            vec![close.clone()],
+            vec![close_command()],
         ] {
             let grpc = service().await;
             let run = grpc
@@ -862,6 +854,53 @@ async fn an_update_message_that_no_worker_sends_fails_the_task() {
     }
 }
 
+/// A rejection of an update that the run doesn't know answers nobody. It passes with
+/// the update's request, whatever that holds, and otherwise the update isn't found,
+/// which fails the task and any close with it
+/// (service/history/workflow/update/registry.go:238-281 and
+/// service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:408-423
+/// @ v1.32.0).
+#[tokio::test]
+async fn a_rejection_of_an_unknown_update_needs_its_request() {
+    for commands in [vec![], vec![close_command()]] {
+        for rejected_request in [Some(update::Request::default()), None] {
+            let grpc = service().await;
+            let run = grpc
+                .start_workflow_execution(Request::new(start_request("parent")))
+                .await
+                .unwrap()
+                .into_inner();
+            let task = legacy_poll(&grpc, false).await;
+            let known = rejected_request.is_some();
+            let rejection = update::Rejection {
+                rejected_request,
+                ..Default::default()
+            };
+            let mut message = update_message(Some("temporal.api.update.v1.Rejection"));
+            message.body.as_mut().unwrap().value = rejection.encode_to_vec();
+            let mut reply = legacy_reply(task.task_token, false, commands.clone());
+            reply.messages = vec![message];
+            let answer = grpc
+                .respond_workflow_task_completed(Request::new(reply))
+                .await;
+            let causes = failed_causes(&grpc, &run.run_id).await;
+            if known {
+                answer.unwrap();
+                assert!(causes.is_empty(), "{causes:?}");
+                continue;
+            }
+            let error = answer.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::NotFound);
+            assert_eq!(
+                error.message(),
+                "update update wasn't found on the server. This is most likely a transient \
+                 error which will be resolved automatically by retries"
+            );
+            assert_eq!(causes, [Cause::BadUpdateWorkflowExecutionMessage as i32]);
+        }
+    }
+}
+
 /// These refusals are found only after the whole reply has been translated: one by
 /// the namespace's registered attributes, the other by the run.
 #[tokio::test]
@@ -890,6 +929,18 @@ async fn a_refusal_that_is_found_late_stops_the_completion() {
         ..Default::default()
     };
     refusal_decides(unknown_timer, Cause::BadCancelTimerAttributes).await;
+}
+
+fn close_command() -> Command {
+    Command {
+        command_type: enums::CommandType::CompleteWorkflowExecution as i32,
+        attributes: Some(
+            command::Attributes::CompleteWorkflowExecutionCommandAttributes(
+                CompleteWorkflowExecutionCommandAttributes::default(),
+            ),
+        ),
+        ..Default::default()
+    }
 }
 
 fn message_command(id: &str) -> Command {

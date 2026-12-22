@@ -378,7 +378,10 @@ impl UpdateRegistry {
                 for command in &request.commands {
                     let command = command.semantic_command();
                     if let tokeira_kernel::WorkflowCommand::ProtocolMessage {
-                        body: tokeira_kernel::UpdateProtocolBody::Rejected { update_id, failure },
+                        body:
+                            tokeira_kernel::UpdateProtocolBody::Rejected {
+                                update_id, failure, ..
+                            },
                         ..
                     }
                     | tokeira_kernel::WorkflowCommand::UpdateRejected { update_id, failure } =

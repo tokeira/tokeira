@@ -77,6 +77,10 @@ Measure what each command of a workflow task completion carries at the edge, che
   - DONE. The edge appends them to the commands, and the kernel lets nothing else follow a close. `a_message_after_the_close_records_nothing` covers each kind of message and what is refused, `a_message_without_a_protocol_after_the_close_refuses_the_call` and `an_unreadable_message_fails_the_task_only_if_it_names_a_protocol` cover a message that can't be read, and `a_message_after_the_close_decides_the_updates_answer` covers what the update's caller learns.
   - _Requirements: 2.19_
 
+- [x] 12. Refuse a rejection of an unknown update that lacks the update's request
+  - DONE. `UpdateProtocolBody::Rejected` says whether the rejection carries the request. In the kernel and through gRPC, `a_rejection_of_an_unknown_update_needs_its_request` covers both forms, for a normal and a speculative task and with a close.
+  - _Requirements: 2.19_
+
 ## Notes
 
 - Property tests use `proptest`, tagged `// Feature: workflow-task-command-limits, Property N: <title>`.

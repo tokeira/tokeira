@@ -2521,7 +2521,16 @@ pub enum UpdateProtocolBody {
         meta_update_id: Option<String>,
     },
     /// The worker rejected the update.
-    Rejected { update_id: String, failure: Payload },
+    Rejected {
+        update_id: String,
+        failure: Payload,
+        /// Whether the rejection echoed the update's request. v1.32.0 brings an
+        /// update that it doesn't know back from that request, and answers not
+        /// found without one (`TryResurrect`,
+        /// `service/history/workflow/update/registry.go:254-265 @ v1.32.0`). The
+        /// request itself is of no use here, because a rejection records nothing.
+        has_request: bool,
+    },
     /// A `ProtocolMessageCommand` referenced a message id that was not present
     /// in the completion's message set. The edge cannot resolve a body, so it
     /// forwards this sentinel; the kernel rejects the completion with

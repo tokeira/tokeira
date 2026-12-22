@@ -13,6 +13,7 @@
 use std::{sync::Arc, time::Instant};
 
 pub mod aws_http;
+pub mod batch_operation;
 pub mod chasm_node;
 pub mod codec;
 pub mod config;
@@ -48,6 +49,7 @@ pub mod worker_deployment_repository;
 pub mod worker_task_provenance;
 
 pub use aws_http::offline_ddb_client;
+pub use batch_operation::*;
 pub use chasm_node::*;
 pub use config::*;
 pub use connection::*;

@@ -1,0 +1,551 @@
+//! Durable batch operations: one record per job, worked by one node at a time.
+//!
+//! A job is a row and, when its request is large, some parts:
+//!
+//! - **The request** never changes. It is written with the row and read only by
+//!   the node that works the job and by describe.
+//! - **The record** is everything that does change: the state, the counts and
+//!   how far the job has got. A page commit, a renewal and a stop rewrite the
+//!   record and leave the request alone.
+//! - **The lease** ([`crate::record_lease`]) says which node works the job.
+//!
+//! Every write names what it expects to find. A write by the working node names
+//! its claim, and one that changes the record also names the version it read. A
+//! job deleted and created again under the same ID starts at version 1 and
+//! epoch 1, so each write names the job's *incarnation* too.
+//!
+//! The rules are methods of [`StoredBatchOperation`], and both backends apply
+//! them to the row they read in the transaction that writes it.
+//!
+//! The in-memory store's snapshots leave batches out: a restored development
+//! store has none.
+
+use anyhow::{Context, Result, bail, ensure};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use time::OffsetDateTime;
+use tokeira_types::{EventPrincipal, NamespaceId};
+use uuid::Uuid;
+
+use crate::{
+    codec::decode_exact,
+    record_lease::{LeaseAfterWrite, LeaseClaim, LeaseHolder, RecordLease, RecordWrite},
+    value_parts::PART_BYTES,
+};
+
+/// The first byte of an encoded request. A new layout takes a new number.
+const REQUEST_VERSION: u8 = 1;
+
+/// The first byte of an encoded record.
+const RECORD_VERSION: u8 = 1;
+
+/// The largest stop reason and identity the record holds itself. Longer ones go
+/// to the parts table, because v1.32.0 bounds them only by the size of a gRPC
+/// message, and the record must stay small: every page commit rewrites it, and
+/// a list reads it for every job.
+const INLINE_STOP_BYTES: usize = 1024;
+
+/// Names a job. The caller chose the job ID.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BatchOperationKey {
+    /// The namespace the job was started in.
+    pub namespace_id: NamespaceId,
+    /// The ID the caller gave it.
+    pub job_id: String,
+}
+
+/// Names one life of a job.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BatchOperationId {
+    /// The job.
+    pub key: BatchOperationKey,
+    /// Drawn when the job was created.
+    pub incarnation: Uuid,
+}
+
+/// Names one version of one life of a job, which is what a write that changes
+/// the record expects to find.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BatchOperationVersion {
+    /// The job and its life.
+    pub id: BatchOperationId,
+    /// Rises by one with every change to the record. Claims and renewals leave
+    /// it alone, so that they never make a stop start again.
+    pub version: u64,
+}
+
+/// What a job does to each workflow.
+///
+/// Stored by position. Append new kinds, and never reorder these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BatchOperationType {
+    /// Terminate it.
+    Terminate,
+    /// Request its cancellation.
+    Cancel,
+    /// Signal it.
+    Signal,
+    /// Delete it.
+    Delete,
+    /// Reset it.
+    Reset,
+    /// Change its execution options.
+    UpdateWorkflowExecutionOptions,
+    /// Unpause its matching pending activities.
+    UnpauseActivity,
+    /// Reset its matching pending activities.
+    ResetActivity,
+    /// Change the options of its matching pending activities.
+    UpdateActivityOptions,
+}
+
+/// Where a job is in its life. Stored by position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BatchOperationState {
+    /// Some node works it, or will.
+    Running,
+    /// Every page is done.
+    Completed,
+    /// It was stopped, or it could not go on.
+    Failed,
+}
+
+impl BatchOperationState {
+    /// The text the `state` column holds. It lets an operator read the table;
+    /// the record is what counts.
+    pub(crate) const fn to_db(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// How far a job has got: the first target of the first page that isn't done.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchCursor {
+    /// The visibility page to read next, for a job that has a query.
+    pub page_token: Vec<u8>,
+    /// The target to work next, for a job that lists its targets.
+    pub index: u64,
+}
+
+/// Why a job was stopped, and by whom.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchStop {
+    /// The reason in the request.
+    pub reason: String,
+    /// The caller.
+    pub identity: String,
+}
+
+/// Where a stopped job keeps its [`BatchStop`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StoredBatchStop {
+    /// In the record.
+    Inline(BatchStop),
+    /// In this many parts.
+    InParts(u32),
+}
+
+/// Everything about a job that changes, and what a list shows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchOperationRecord {
+    /// Drawn when the job was created.
+    pub incarnation: Uuid,
+    /// What the job does.
+    pub operation_type: BatchOperationType,
+    /// Where it is in its life.
+    pub state: BatchOperationState,
+    /// When it was started.
+    pub start_time: OffsetDateTime,
+    /// When it completed or failed.
+    pub close_time: Option<OffsetDateTime>,
+    /// How many targets it had when it started. A query's is counted once, and
+    /// is `None` until then.
+    pub total: Option<u64>,
+    /// The targets done, over the pages that are.
+    pub completed: u64,
+    /// The targets given up, over the pages that are done.
+    pub failed: u64,
+    /// Where to go on.
+    pub cursor: BatchCursor,
+    /// Set by a stop.
+    pub stop: Option<StoredBatchStop>,
+}
+
+/// Everything about a job that never changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredBatchRequest {
+    /// The public `StartBatchOperationRequest`, encoded as protobuf. v1.32.0
+    /// also keeps the request itself (`service/worker/batcher/workflow.go`,
+    /// `BatchOperationInput`). It outlives any internal type, and the edge
+    /// translates it again when a node takes the job up.
+    pub start_request: Vec<u8>,
+    /// Who started the job, as the edge resolved it.
+    pub identity: String,
+    /// Whom the start was admitted as, if callers are identified.
+    pub principal: Option<EventPrincipal>,
+}
+
+/// A job to create, already claimed by the node that creates it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewBatchOperation {
+    /// The job.
+    pub key: BatchOperationKey,
+    /// The node that will work it.
+    pub owner: String,
+    /// What never changes.
+    pub request: StoredBatchRequest,
+    /// What does.
+    pub record: BatchOperationRecord,
+}
+
+/// The answer to a create.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchOperationCreate {
+    /// The job exists, at version 1 and epoch 1.
+    Created(StoredBatchOperation),
+    /// Another job, running or finished, has the ID.
+    AlreadyExists,
+}
+
+/// A job as its row holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredBatchOperation {
+    /// The job.
+    pub key: BatchOperationKey,
+    /// Rises by one with every change to the record.
+    pub version: u64,
+    /// Which node works it.
+    pub lease: RecordLease,
+    /// What changes about it.
+    pub record: BatchOperationRecord,
+    /// The store's time when the row was read or written. Compare the lease, and
+    /// a finished job's age, with this and with no other clock.
+    pub store_time: OffsetDateTime,
+}
+
+impl StoredBatchOperation {
+    /// The job and its life.
+    pub fn id(&self) -> BatchOperationId {
+        BatchOperationId {
+            key: self.key.clone(),
+            incarnation: self.record.incarnation,
+        }
+    }
+
+    /// The version a write that follows this read expects.
+    pub fn version(&self) -> BatchOperationVersion {
+        BatchOperationVersion {
+            id: self.id(),
+            version: self.version,
+        }
+    }
+
+    pub(crate) fn matches(&self, expected: &BatchOperationVersion) -> bool {
+        self.record.incarnation == expected.id.incarnation && self.version == expected.version
+    }
+
+    /// Claim the job for `owner`. A finished job has nothing to claim.
+    pub(crate) fn claim(&mut self, incarnation: Uuid, owner: &str) -> bool {
+        self.record.incarnation == incarnation
+            && self.record.state == BatchOperationState::Running
+            && self.lease.claim(owner, self.store_time).is_some()
+    }
+
+    pub(crate) fn renew(&mut self, incarnation: Uuid, claim: &LeaseClaim) -> bool {
+        self.record.incarnation == incarnation && self.lease.renew(claim, self.store_time)
+    }
+
+    /// Replace the record under `claim`. A finished job has no lease.
+    pub(crate) fn commit(
+        &mut self,
+        expected: &BatchOperationVersion,
+        claim: &LeaseClaim,
+        record: &BatchOperationRecord,
+        lease: LeaseAfterWrite,
+    ) -> bool {
+        let allowed = self.matches(expected)
+            && record.incarnation == expected.id.incarnation
+            && self.lease.renew(claim, self.store_time);
+        if allowed {
+            self.version += 1;
+            self.record = record.clone();
+            if lease == LeaseAfterWrite::Release || record.state != BatchOperationState::Running {
+                self.lease.release();
+            }
+        }
+        allowed
+    }
+
+    /// Stop the job, whoever works it. The working node loses its lease in the
+    /// same write, so nothing it commits later is accepted.
+    pub(crate) fn stop(
+        &mut self,
+        expected: &BatchOperationVersion,
+        stop: &StoredBatchStop,
+        close_time: OffsetDateTime,
+    ) -> bool {
+        let allowed = self.matches(expected) && self.record.state == BatchOperationState::Running;
+        if allowed {
+            self.version += 1;
+            self.record.state = BatchOperationState::Failed;
+            self.record.close_time = Some(close_time);
+            self.record.stop = Some(stop.clone());
+            self.lease.release();
+        }
+        allowed
+    }
+}
+
+/// The store of batch operations.
+///
+/// A write that finds the row changed under it reads the row again and decides
+/// again, a bounded number of times. [`RecordWrite::Conflict`] is therefore a
+/// verdict on what the caller expected, and never a passing failure. An error
+/// leaves open whether the write was made.
+///
+/// Nothing here waits for a lease, and no connection outlives one call.
+#[async_trait]
+pub trait BatchOperationRepository: std::fmt::Debug + Send + Sync + 'static {
+    /// Store a new job and its request in one step, with the lease already
+    /// `owner`'s, so that no other node takes it up first. If the answer to an
+    /// earlier write of this same job was lost, that write is found and
+    /// returned.
+    async fn create_batch_operation(
+        &self,
+        batch: &NewBatchOperation,
+    ) -> Result<BatchOperationCreate>;
+
+    /// Read a job without its request.
+    async fn load_batch_operation(
+        &self,
+        key: &BatchOperationKey,
+    ) -> Result<Option<StoredBatchOperation>>;
+
+    /// Read a job and its request in one step.
+    async fn load_batch_request(
+        &self,
+        key: &BatchOperationKey,
+    ) -> Result<Option<(StoredBatchOperation, StoredBatchRequest)>>;
+
+    /// Read why a job was stopped. `None` if it is gone or was never stopped.
+    async fn load_batch_stop(&self, key: &BatchOperationKey) -> Result<Option<BatchStop>>;
+
+    /// Read up to `limit` jobs of a namespace in the order of their IDs, after
+    /// `after`. Reads no request.
+    async fn list_batch_operations(
+        &self,
+        namespace_id: NamespaceId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<StoredBatchOperation>>;
+
+    /// Read up to `limit` jobs of any namespace in the order of their keys, after
+    /// `after`. Reads no request.
+    async fn scan_batch_operations(
+        &self,
+        after: Option<&BatchOperationKey>,
+        limit: usize,
+    ) -> Result<Vec<StoredBatchOperation>>;
+
+    /// Take a running job's lease if it is free, has lapsed or is `owner`'s.
+    async fn claim_batch_operation(
+        &self,
+        id: &BatchOperationId,
+        owner: &str,
+    ) -> Result<RecordWrite<StoredBatchOperation>>;
+
+    /// Extend a lease that `claim` still holds. `Conflict` means that it doesn't.
+    async fn renew_batch_operation(
+        &self,
+        id: &BatchOperationId,
+        claim: &LeaseClaim,
+    ) -> Result<RecordWrite<StoredBatchOperation>>;
+
+    /// Replace the record while `claim` holds the lease. A record that is no
+    /// longer running gives the lease up whatever `lease` says.
+    async fn commit_batch_operation(
+        &self,
+        expected: &BatchOperationVersion,
+        claim: &LeaseClaim,
+        record: &BatchOperationRecord,
+        lease: LeaseAfterWrite,
+    ) -> Result<RecordWrite<StoredBatchOperation>>;
+
+    /// Fail a running job at a caller's request, whichever node works it.
+    async fn stop_batch_operation(
+        &self,
+        expected: &BatchOperationVersion,
+        stop: &BatchStop,
+        close_time: OffsetDateTime,
+    ) -> Result<RecordWrite<StoredBatchOperation>>;
+
+    /// Remove a job and every part of it in one step.
+    async fn delete_batch_operation(
+        &self,
+        expected: &BatchOperationVersion,
+    ) -> Result<RecordWrite<()>>;
+
+    /// Remove up to `limit` jobs of a namespace, running or finished, each in one
+    /// step. Returns how many; fewer than `limit` means that none is left.
+    async fn delete_namespace_batch_operations(
+        &self,
+        namespace_id: NamespaceId,
+        limit: usize,
+    ) -> Result<usize>;
+}
+
+/// Which of a job's values a part belongs to, as the `value_kind` column of
+/// `tokeira_batch_operation_part` stores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum BatchPart {
+    /// The request after its first part, which is in the row. Numbered from 1.
+    Request,
+    /// The whole of a long stop reason and identity. Numbered from 1.
+    Stop,
+}
+
+impl BatchPart {
+    #[cfg(any(feature = "dsql", test))]
+    pub(crate) const fn to_db(self) -> i16 {
+        match self {
+            Self::Request => 1,
+            Self::Stop => 2,
+        }
+    }
+}
+
+/// The columns of a job's row that change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BatchOperationColumns {
+    pub(crate) version: i64,
+    pub(crate) state: String,
+    pub(crate) lease_owner: Option<String>,
+    pub(crate) lease_epoch: i64,
+    pub(crate) lease_expires_at: Option<OffsetDateTime>,
+    pub(crate) record_data: Vec<u8>,
+}
+
+impl BatchOperationColumns {
+    pub(crate) fn encode(row: &StoredBatchOperation) -> Result<Self> {
+        let holder = row.lease.holder.as_ref();
+        Ok(Self {
+            version: i64::try_from(row.version)?,
+            state: row.record.state.to_db().to_owned(),
+            lease_owner: holder.map(|holder| holder.owner.clone()),
+            lease_epoch: i64::try_from(row.lease.epoch)?,
+            lease_expires_at: holder.map(|holder| holder.expires_at),
+            record_data: encode(RECORD_VERSION, &row.record)?,
+        })
+    }
+
+    pub(crate) fn decode(
+        self,
+        key: BatchOperationKey,
+        store_time: OffsetDateTime,
+    ) -> Result<StoredBatchOperation> {
+        let name = format!("batch operation {:?}", key.job_id);
+        let record: BatchOperationRecord =
+            decode(RECORD_VERSION, &self.record_data).with_context(|| name.clone())?;
+        ensure!(
+            record.state.to_db() == self.state,
+            "{name} is {:?} in its record and {:?} in its row",
+            record.state.to_db(),
+            self.state
+        );
+        let holder = match (self.lease_owner, self.lease_expires_at) {
+            (Some(owner), Some(expires_at)) => Some(LeaseHolder { owner, expires_at }),
+            (None, None) => None,
+            _ => bail!("{name} has half a lease"),
+        };
+        Ok(StoredBatchOperation {
+            key,
+            version: u64::try_from(self.version)?,
+            lease: RecordLease {
+                holder,
+                epoch: u64::try_from(self.lease_epoch)?,
+            },
+            record,
+            store_time,
+        })
+    }
+}
+
+/// The row a create writes, at `store_time`.
+pub(crate) fn new_row(
+    batch: &NewBatchOperation,
+    store_time: OffsetDateTime,
+) -> StoredBatchOperation {
+    let mut lease = RecordLease::default();
+    lease
+        .claim(&batch.owner, store_time)
+        .expect("a lease nobody has held is free");
+    StoredBatchOperation {
+        key: batch.key.clone(),
+        version: 1,
+        lease,
+        record: batch.record.clone(),
+        store_time,
+    }
+}
+
+pub(crate) fn encode_request(request: &StoredBatchRequest) -> Result<Vec<u8>> {
+    encode(REQUEST_VERSION, request)
+}
+
+pub(crate) fn decode_request(bytes: &[u8]) -> Result<StoredBatchRequest> {
+    decode(REQUEST_VERSION, bytes)
+}
+
+/// How a stop is stored: what the record holds, and the bytes to cut into parts,
+/// which are empty when the record holds it all.
+pub(crate) fn store_stop(stop: &BatchStop) -> Result<(StoredBatchStop, Vec<u8>)> {
+    if stop.reason.len() + stop.identity.len() <= INLINE_STOP_BYTES {
+        return Ok((StoredBatchStop::Inline(stop.clone()), Vec::new()));
+    }
+    let bytes = postcard::to_allocvec(stop)?;
+    let parts = u32::try_from(bytes.len().div_ceil(PART_BYTES))?;
+    Ok((StoredBatchStop::InParts(parts), bytes))
+}
+
+/// Put a stop back together from its parts in order.
+pub(crate) fn join_stop(count: u32, parts: &[(i32, Vec<u8>)]) -> Result<BatchStop> {
+    ensure!(
+        parts.len() == usize::try_from(count)?
+            && parts.iter().map(|part| part.0).eq(1..=parts.len() as i32),
+        "a batch operation's stop reason has {} of its {count} parts",
+        parts.len()
+    );
+    let bytes: Vec<u8> = parts
+        .iter()
+        .flat_map(|part| part.1.iter().copied())
+        .collect();
+    decode_exact(&bytes).context("a batch operation's stop reason is not readable")
+}
+
+/// The numbered parts of a stop's bytes.
+pub(crate) fn stop_parts(bytes: &[u8]) -> impl Iterator<Item = (i32, &[u8])> {
+    (1..).zip(bytes.chunks(PART_BYTES))
+}
+
+fn encode<T: Serialize>(version: u8, value: &T) -> Result<Vec<u8>> {
+    let mut bytes = vec![version];
+    bytes.extend(postcard::to_allocvec(value)?);
+    Ok(bytes)
+}
+
+fn decode<T: DeserializeOwned>(version: u8, bytes: &[u8]) -> Result<T> {
+    match bytes.split_first() {
+        Some((found, document)) if *found == version => {
+            decode_exact(document).context("a stored document is not readable")
+        }
+        Some((found, _)) => bail!("a stored document has version {found}, not {version}"),
+        None => bail!("a stored document is empty"),
+    }
+}
+
+#[cfg(test)]
+mod tests;

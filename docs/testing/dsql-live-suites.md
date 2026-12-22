@@ -681,3 +681,21 @@ and V136 (the asynchronous unique name index).
 
 The namespace contract also checks deletion-delay/deadline persistence and verifies
 that deleting a renamed record by ID preserves a new registration of its old name.
+
+## Batch operations
+
+The batch contract creates a job, claims, renews, commits and releases its lease,
+stops it, deletes it and creates it again under the same ID, and checks that a write
+naming the earlier job, claim or version is refused each time. It stores requests at the
+part size, one byte over it and well above it, with a stop reason that needs parts of its
+own, reads each back, and checks that a deletion leaves no part. It pages through one
+namespace and through the whole table. Two callers then create, claim and stop one job at
+the same moment, and exactly one of each pair must succeed without an error to the other.
+
+```bash
+cargo nextest run -p tokeira-storage --features dsql --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(dsql_batch_operation_contract)'
+```
+
+Select an ephemeral cluster with `TOKEIRA_DSQL_TEST_DATABASE_URL`. The entry applies the
+embedded migrations before testing, including V137 (batch operations) and V138 (their
+parts). Missing configuration fails an explicitly selected run.

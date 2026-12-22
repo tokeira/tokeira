@@ -14,6 +14,7 @@
 //! across Tokeira versions. Restore selects an explicit positional layout
 //! before decoding history, audit records or successor recipes.
 
+mod batch_operation;
 mod namespace;
 
 use std::{
@@ -208,6 +209,9 @@ struct StoreState {
     workflow_rules: HashMap<NamespaceId, BTreeMap<String, WorkflowRuleRecord>>,
     /// Durable namespace records by immutable ID, tombstones included.
     namespaces: HashMap<NamespaceId, crate::StoredNamespace>,
+    /// Batch operations and the parts of their large values, encoded as rows.
+    batch_operations: BTreeMap<crate::BatchOperationKey, batch_operation::BatchRow>,
+    batch_operation_parts: BTreeMap<batch_operation::BatchPartKey, Vec<u8>>,
     /// Public task-queue delivery policy, independent from workflow history.
     task_queue_configs: HashMap<StoredTaskQueueConfigKey, StoredTaskQueueConfig>,
     /// Scoped Worker token evidence, independent of authoritative run state.
@@ -1600,6 +1604,10 @@ where
             worker_deployments,
             workflow_rules,
             namespaces: _,
+            // A restored development store has no batches
+            // (`crate::batch_operation`).
+            batch_operations: _,
+            batch_operation_parts: _,
             task_queue_configs,
             worker_task_provenance,
             deployment_token_hwm,
@@ -1759,6 +1767,8 @@ where
                 .map(|(namespace_id, rules)| (namespace_id, rules.into_iter().collect()))
                 .collect(),
             namespaces: HashMap::new(),
+            batch_operations: BTreeMap::new(),
+            batch_operation_parts: BTreeMap::new(),
             task_queue_configs: self.task_queue_configs.into_iter().collect(),
             worker_task_provenance: self.worker_task_provenance.into_iter().collect(),
             deployment_token_hwm: self.deployment_token_hwm.into_iter().collect(),

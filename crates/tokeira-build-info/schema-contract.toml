@@ -1,7 +1,7 @@
 format_version = 1
 tokeira_release = "0.9.0"
 minimum_supported_version = 1
-target_version = 136
-maximum_readable_version = 136
-migration_set_digest = "sha256:d5fa66846856307eea974e78e28100d5b4e5b038a59923a69bfd85a227bc5a18"
-immutable_through_version = 136
+target_version = 138
+maximum_readable_version = 138
+migration_set_digest = "sha256:c0c45624082b330d6cd95e93fd665ebc81780c0690ed71efb1218edd3a074233"
+immutable_through_version = 138

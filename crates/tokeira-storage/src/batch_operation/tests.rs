@@ -1,0 +1,647 @@
+//! The codec against literal bytes, and one contract for both backends.
+
+use time::{Duration, macros::datetime};
+
+use super::*;
+use crate::InMemoryStore;
+
+const STARTED: OffsetDateTime = datetime!(2023-11-14 22:13:20.5 UTC);
+
+fn request(start_request: Vec<u8>) -> StoredBatchRequest {
+    StoredBatchRequest {
+        start_request,
+        identity: "me".into(),
+        principal: Some(EventPrincipal {
+            principal_type: "jwt".into(),
+            name: "ada".into(),
+        }),
+    }
+}
+
+fn record(incarnation: Uuid) -> BatchOperationRecord {
+    BatchOperationRecord {
+        incarnation,
+        operation_type: BatchOperationType::Signal,
+        state: BatchOperationState::Running,
+        start_time: STARTED,
+        close_time: None,
+        total: Some(7),
+        completed: 3,
+        failed: 1,
+        cursor: BatchCursor {
+            page_token: vec![9, 8],
+            index: 5,
+        },
+        stop: None,
+    }
+}
+
+fn stop(reason: &str) -> BatchStop {
+    BatchStop {
+        reason: reason.into(),
+        identity: "op".into(),
+    }
+}
+
+// Rows outlive the code that wrote them, so these bytes may never change. A new
+// layout takes a new version and new fixtures.
+#[test]
+fn a_stored_request_keeps_its_bytes() {
+    let request = request(vec![1, 2, 3]);
+    let bytes = b"\x01\x03\x01\x02\x03\x02me\x01\x03jwt\x03ada";
+    assert_eq!(encode_request(&request).unwrap(), bytes);
+    assert_eq!(decode_request(bytes).unwrap(), request);
+}
+
+#[test]
+fn a_stored_record_keeps_its_bytes() {
+    let incarnation = Uuid::from_bytes(*b"0123456789abcdef");
+    let head = b"\x01\x100123456789abcdef\x02";
+    let time = b"\xce\x1f\xbe\x02\x16\x0d\x14\x80\xca\xb5\xee\x01\x00\x00\x00";
+    let progress = b"\x01\x07\x03\x01\x02\x09\x08\x05";
+    let running = record(incarnation);
+    let mut inline = running.clone();
+    inline.state = BatchOperationState::Failed;
+    inline.close_time = Some(STARTED);
+    inline.stop = Some(StoredBatchStop::Inline(stop("no")));
+    let mut parts = inline.clone();
+    parts.stop = Some(StoredBatchStop::InParts(2));
+    let document = |state: u8, close: &[u8], stop: &[u8]| {
+        let mut bytes = head.to_vec();
+        bytes.push(state);
+        for piece in [&time[..], close, &progress[..], stop] {
+            bytes.extend_from_slice(piece);
+        }
+        bytes
+    };
+    let closed = [b"\x01", &time[..]].concat();
+    for (record, bytes) in [
+        (running, document(0, b"\x00", b"\x00")),
+        (inline, document(2, &closed, b"\x01\x00\x02no\x02op")),
+        (parts, document(2, &closed, b"\x01\x01\x02")),
+    ] {
+        assert_eq!(encode(RECORD_VERSION, &record).unwrap(), bytes);
+        let decoded: BatchOperationRecord = decode(RECORD_VERSION, &bytes).unwrap();
+        assert_eq!(decoded, record);
+    }
+}
+
+#[test]
+fn the_part_kinds_and_states_keep_their_stored_values() {
+    assert_eq!(BatchPart::Request.to_db(), 1);
+    assert_eq!(BatchPart::Stop.to_db(), 2);
+    assert_eq!(BatchOperationState::Running.to_db(), "running");
+    assert_eq!(BatchOperationState::Completed.to_db(), "completed");
+    assert_eq!(BatchOperationState::Failed.to_db(), "failed");
+}
+
+#[test]
+fn a_document_that_cannot_be_read_whole_is_refused() {
+    let bytes = encode_request(&request(vec![1])).unwrap();
+    let mut longer = bytes.clone();
+    longer.push(0);
+    let mut newer = bytes.clone();
+    newer[0] = 2;
+    for damaged in [&[][..], &bytes[..bytes.len() - 1], &longer, &newer] {
+        assert!(decode_request(damaged).is_err());
+    }
+}
+
+#[test]
+fn a_row_that_disagrees_with_its_record_is_refused() {
+    let key = BatchOperationKey {
+        namespace_id: NamespaceId::new(),
+        job_id: "job".into(),
+    };
+    let row = new_row(&batch(&key, "a", Vec::new()), STARTED);
+    let columns = BatchOperationColumns::encode(&row).unwrap();
+    assert_eq!(columns.clone().decode(key.clone(), STARTED).unwrap(), row);
+    let mut state = columns.clone();
+    state.state = "completed".into();
+    let mut lease = columns;
+    lease.lease_expires_at = None;
+    for damaged in [state, lease] {
+        assert!(damaged.decode(key.clone(), STARTED).is_err());
+    }
+}
+
+#[test]
+fn a_stop_whose_parts_are_not_all_there_is_refused() {
+    let long = stop(&"r".repeat(PART_BYTES));
+    let (stored, bytes) = store_stop(&long).unwrap();
+    assert_eq!(stored, StoredBatchStop::InParts(2));
+    let parts: Vec<_> = stop_parts(&bytes)
+        .map(|(number, data)| (number, data.to_vec()))
+        .collect();
+    assert_eq!(join_stop(2, &parts).unwrap(), long);
+    assert!(join_stop(2, &parts[..1]).is_err());
+    assert!(join_stop(1, &parts[1..]).is_err());
+    let swapped = [parts[1].clone(), parts[0].clone()];
+    assert!(join_stop(2, &swapped).is_err());
+}
+
+fn batch(key: &BatchOperationKey, owner: &str, start_request: Vec<u8>) -> NewBatchOperation {
+    NewBatchOperation {
+        key: key.clone(),
+        owner: owner.into(),
+        request: request(start_request),
+        record: record(Uuid::new_v4()),
+    }
+}
+
+/// A backend, and what a test does to it behind its back.
+#[async_trait]
+trait Backend: Sync {
+    fn repository(&self) -> &dyn BatchOperationRepository;
+    /// Let a job's lease run out.
+    async fn lapse(&self, key: &BatchOperationKey);
+    /// Count a job's parts, whether or not it has a row.
+    async fn parts(&self, key: &BatchOperationKey) -> usize;
+}
+
+fn claim_of(row: &StoredBatchOperation) -> LeaseClaim {
+    LeaseClaim {
+        owner: row.lease.holder.as_ref().unwrap().owner.clone(),
+        epoch: row.lease.epoch,
+    }
+}
+
+async fn create(
+    repository: &dyn BatchOperationRepository,
+    batch: &NewBatchOperation,
+) -> StoredBatchOperation {
+    match repository.create_batch_operation(batch).await.unwrap() {
+        BatchOperationCreate::Created(row) => row,
+        BatchOperationCreate::AlreadyExists => panic!("{:?} exists", batch.key),
+    }
+}
+
+async fn contract(backend: &dyn Backend) {
+    create_contract(backend).await;
+    lease_contract(backend).await;
+    stop_contract(backend).await;
+    incarnation_contract(backend).await;
+    size_contract(backend).await;
+    range_contract(backend).await;
+}
+
+fn new_key(job_id: &str) -> BatchOperationKey {
+    BatchOperationKey {
+        namespace_id: NamespaceId::new(),
+        job_id: job_id.into(),
+    }
+}
+
+async fn create_contract(backend: &dyn Backend) {
+    let repository = backend.repository();
+    let key = new_key("job");
+    assert_eq!(repository.load_batch_operation(&key).await.unwrap(), None);
+    assert_eq!(repository.load_batch_request(&key).await.unwrap(), None);
+    let new = batch(&key, "a", vec![1; 10]);
+    let row = create(repository, &new).await;
+    assert_eq!((row.version, row.lease.epoch), (1, 1));
+    assert_eq!(claim_of(&row).owner, "a");
+    assert_eq!(row.record, new.record);
+
+    // The same job again is the same write, sent twice.
+    let again = create(repository, &new).await;
+    assert_eq!(again.version(), row.version());
+    assert_eq!(again.lease, row.lease);
+    let other = batch(&key, "b", vec![2; 10]);
+    assert_eq!(
+        repository.create_batch_operation(&other).await.unwrap(),
+        BatchOperationCreate::AlreadyExists
+    );
+    let (loaded, request) = repository.load_batch_request(&key).await.unwrap().unwrap();
+    assert_eq!(loaded.version(), row.version());
+    assert_eq!(request, new.request);
+    assert_eq!(repository.load_batch_stop(&key).await.unwrap(), None);
+}
+
+async fn lease_contract(backend: &dyn Backend) {
+    let repository = backend.repository();
+    let key = new_key("job");
+    let row = create(repository, &batch(&key, "a", Vec::new())).await;
+    let id = row.id();
+    let first = claim_of(&row);
+    let taken = repository.claim_batch_operation(&id, "b").await.unwrap();
+    assert_eq!(taken, RecordWrite::Conflict);
+
+    // Neither a renewal nor a claim moves the version, so a stop that read the
+    // record before either still fits.
+    let renewed = repository.renew_batch_operation(&id, &first).await.unwrap();
+    let renewed = renewed.applied().unwrap();
+    assert_eq!(renewed.version, 1);
+    assert!(renewed.lease.is_held_by(&first, renewed.store_time));
+
+    let mut done = row.record.clone();
+    done.completed += 1000;
+    done.cursor.page_token = vec![1];
+    let committed = repository
+        .commit_batch_operation(&row.version(), &first, &done, LeaseAfterWrite::Keep)
+        .await
+        .unwrap()
+        .applied()
+        .unwrap();
+    assert_eq!((committed.version, &committed.record), (2, &done));
+    assert!(committed.lease.is_held_by(&first, committed.store_time));
+    // The page can't be counted twice.
+    let repeated = repository
+        .commit_batch_operation(&row.version(), &first, &done, LeaseAfterWrite::Keep)
+        .await
+        .unwrap();
+    assert_eq!(repeated, RecordWrite::Conflict);
+
+    backend.lapse(&key).await;
+    let late = repository.renew_batch_operation(&id, &first).await.unwrap();
+    assert_eq!(late, RecordWrite::Conflict);
+    let taken = repository.claim_batch_operation(&id, "b").await.unwrap();
+    let taken = taken.applied().unwrap();
+    let second = claim_of(&taken);
+    assert_eq!((second.owner.as_str(), second.epoch), ("b", 2));
+    assert_eq!((taken.version, &taken.record), (2, &done));
+    let late = repository
+        .commit_batch_operation(&taken.version(), &first, &done, LeaseAfterWrite::Keep)
+        .await
+        .unwrap();
+    assert_eq!(late, RecordWrite::Conflict);
+
+    // A node that restarts takes its own job back, and its earlier process is
+    // shut out.
+    let restarted = repository.claim_batch_operation(&id, "b").await.unwrap();
+    let third = claim_of(&restarted.applied().unwrap());
+    assert_eq!(third.epoch, 3);
+    let late = repository
+        .renew_batch_operation(&id, &second)
+        .await
+        .unwrap();
+    assert_eq!(late, RecordWrite::Conflict);
+
+    // A node that shuts down hands the job over in its last write.
+    let released = repository
+        .commit_batch_operation(&taken.version(), &third, &done, LeaseAfterWrite::Release)
+        .await
+        .unwrap()
+        .applied()
+        .unwrap();
+    assert_eq!(released.lease.holder, None);
+    let taken = repository.claim_batch_operation(&id, "c").await.unwrap();
+    let taken = taken.applied().unwrap();
+    assert_eq!(taken.lease.epoch, 4);
+
+    // A finished job has no lease, and nobody can claim it.
+    let mut finished = done;
+    finished.state = BatchOperationState::Completed;
+    finished.close_time = Some(STARTED + Duration::HOUR);
+    let last = repository
+        .commit_batch_operation(
+            &taken.version(),
+            &claim_of(&taken),
+            &finished,
+            LeaseAfterWrite::Keep,
+        )
+        .await
+        .unwrap()
+        .applied()
+        .unwrap();
+    assert_eq!(last.lease.holder, None);
+    let taken = repository.claim_batch_operation(&id, "a").await.unwrap();
+    assert_eq!(taken, RecordWrite::Conflict);
+    let loaded = repository.load_batch_operation(&key).await.unwrap();
+    assert_eq!(loaded.unwrap().record, finished);
+}
+
+async fn stop_contract(backend: &dyn Backend) {
+    let repository = backend.repository();
+    let key = new_key("job");
+    let row = create(repository, &batch(&key, "a", Vec::new())).await;
+    let claim = claim_of(&row);
+    let closed = STARTED + Duration::MINUTE;
+    // The caller's node doesn't work the job.
+    let stopped = repository
+        .stop_batch_operation(&row.version(), &stop("enough"), closed)
+        .await
+        .unwrap()
+        .applied()
+        .unwrap();
+    assert_eq!(stopped.version, 2);
+    assert_eq!(stopped.record.state, BatchOperationState::Failed);
+    assert_eq!(stopped.record.close_time, Some(closed));
+    assert_eq!(stopped.record.completed, row.record.completed);
+    assert_eq!(stopped.lease.holder, None);
+    let reason = repository.load_batch_stop(&key).await.unwrap();
+    assert_eq!(reason, Some(stop("enough")));
+
+    // The working node learns of it from its next write, whichever that is.
+    let renewed = repository
+        .renew_batch_operation(&row.id(), &claim)
+        .await
+        .unwrap();
+    assert_eq!(renewed, RecordWrite::Conflict);
+    for version in [row.version(), stopped.version()] {
+        let late = repository
+            .commit_batch_operation(&version, &claim, &row.record, LeaseAfterWrite::Keep)
+            .await
+            .unwrap();
+        assert_eq!(late, RecordWrite::Conflict);
+        let again = repository
+            .stop_batch_operation(&version, &stop("again"), closed)
+            .await
+            .unwrap();
+        assert_eq!(again, RecordWrite::Conflict);
+    }
+    let reason = repository.load_batch_stop(&key).await.unwrap();
+    assert_eq!(reason, Some(stop("enough")));
+}
+
+// A job created again under its ID starts at the same version and epoch, and
+// the same node may hold it. Only the incarnation tells the two apart.
+async fn incarnation_contract(backend: &dyn Backend) {
+    let repository = backend.repository();
+    let key = new_key("job");
+    let old = create(repository, &batch(&key, "a", Vec::new())).await;
+    let mut wrong = old.version();
+    wrong.version += 1;
+    let refused = repository.delete_batch_operation(&wrong).await.unwrap();
+    assert_eq!(refused, RecordWrite::Conflict);
+    let deleted = repository.delete_batch_operation(&old.version()).await;
+    assert_eq!(deleted.unwrap(), RecordWrite::Applied(()));
+
+    let claim = claim_of(&old);
+    let keep = LeaseAfterWrite::Keep;
+    for expected in [RecordWrite::NotFound, RecordWrite::Conflict] {
+        let (version, id) = (old.version(), old.id());
+        let commit = repository.commit_batch_operation(&version, &claim, &old.record, keep);
+        assert_eq!(commit.await.unwrap(), expected);
+        let renew = repository.renew_batch_operation(&id, &claim).await;
+        assert_eq!(renew.unwrap(), expected);
+        let taken = repository.claim_batch_operation(&id, "a").await;
+        assert_eq!(taken.unwrap(), expected);
+        let reason = stop("no");
+        let stopped = repository.stop_batch_operation(&version, &reason, STARTED);
+        assert_eq!(stopped.await.unwrap(), expected);
+        let deleted = repository.delete_batch_operation(&version).await.unwrap();
+        assert_eq!(deleted.applied(), None);
+        if expected == RecordWrite::NotFound {
+            let new = create(repository, &batch(&key, "a", Vec::new())).await;
+            assert_eq!(new.version, old.version);
+            assert_eq!(claim_of(&new), claim);
+        }
+    }
+    let kept = repository
+        .load_batch_operation(&key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((kept.version, kept.lease.epoch), (1, 1));
+}
+
+async fn size_contract(backend: &dyn Backend) {
+    let repository = backend.repository();
+    let overhead = encode_request(&request(vec![0; PART_BYTES / 2]))
+        .unwrap()
+        .len()
+        - PART_BYTES / 2;
+    for (length, parts) in [
+        (PART_BYTES - overhead, 0),
+        (PART_BYTES - overhead + 1, 1),
+        (3 << 19, 1),
+        (2 * PART_BYTES, 2),
+    ] {
+        let key = new_key("large");
+        let bytes: Vec<u8> = (0..length).map(|at| (at / 1000) as u8).collect();
+        let new = batch(&key, "a", bytes);
+        let row = create(repository, &new).await;
+        assert_eq!(backend.parts(&key).await, parts, "{length}");
+        let loaded = repository.load_batch_request(&key).await.unwrap();
+        assert!(loaded.unwrap().1 == new.request, "{length}");
+
+        let long = stop(&"because ".repeat(PART_BYTES / 8));
+        let stopped = repository
+            .stop_batch_operation(&row.version(), &long, STARTED)
+            .await
+            .unwrap()
+            .applied()
+            .unwrap();
+        assert_eq!(backend.parts(&key).await, parts + 2);
+        let reason = repository.load_batch_stop(&key).await.unwrap();
+        assert!(reason == Some(long));
+        let loaded = repository.load_batch_request(&key).await.unwrap();
+        assert!(loaded.unwrap().1 == new.request, "{length}");
+        let deleted = repository.delete_batch_operation(&stopped.version()).await;
+        assert_eq!(deleted.unwrap(), RecordWrite::Applied(()));
+        assert_eq!(backend.parts(&key).await, 0);
+    }
+}
+
+async fn range_contract(backend: &dyn Backend) {
+    let repository = backend.repository();
+    // In the order of their bytes, which no language's order gives.
+    let ids = ["B", "a", "a b", "a/1", "b", "\u{e9}"];
+    let mut namespaces = [NamespaceId::new(), NamespaceId::new()];
+    namespaces.sort();
+    let mut keys = Vec::new();
+    for namespace_id in namespaces {
+        for job_id in ids {
+            keys.push(BatchOperationKey {
+                namespace_id,
+                job_id: job_id.into(),
+            });
+        }
+    }
+    for key in keys.iter().rev() {
+        // One part each, for the deletions below.
+        create(repository, &batch(key, "a", vec![0; PART_BYTES])).await;
+    }
+
+    let mut listed: Vec<String> = Vec::new();
+    loop {
+        let after = listed.last().map(String::as_str);
+        let page = repository
+            .list_batch_operations(namespaces[0], after, 4)
+            .await
+            .unwrap();
+        let last = page.len() < 4;
+        listed.extend(page.into_iter().map(|row| row.key.job_id));
+        if last {
+            break;
+        }
+    }
+    assert_eq!(listed, ids);
+
+    // Other tests may share a live cluster's table, so look for this one's.
+    let mut scanned = Vec::new();
+    let mut after = None;
+    loop {
+        let page = repository.scan_batch_operations(after.as_ref(), 5).await;
+        let page = page.unwrap();
+        assert!(page.len() <= 5);
+        let Some(last) = page.last() else { break };
+        after = Some(last.key.clone());
+        scanned.extend(page.into_iter().map(|row| row.key));
+    }
+    assert!(scanned.is_sorted());
+    scanned.retain(|key| namespaces.contains(&key.namespace_id));
+    assert_eq!(scanned, keys);
+
+    let (gone, kept) = keys.split_at(ids.len());
+    let mut removed = Vec::new();
+    while removed.last() != Some(&0) {
+        let count = repository
+            .delete_namespace_batch_operations(namespaces[0], 4)
+            .await;
+        removed.push(count.unwrap());
+    }
+    assert_eq!(removed, [4, 2, 0]);
+    for key in gone {
+        assert_eq!(repository.load_batch_operation(key).await.unwrap(), None);
+        assert_eq!(backend.parts(key).await, 0);
+    }
+    for key in kept {
+        assert_eq!(backend.parts(key).await, 1);
+    }
+    let left = repository.delete_namespace_batch_operations(namespaces[1], 100);
+    assert_eq!(left.await.unwrap(), ids.len());
+}
+
+#[async_trait]
+impl Backend for InMemoryStore {
+    fn repository(&self) -> &dyn BatchOperationRepository {
+        self
+    }
+
+    async fn lapse(&self, key: &BatchOperationKey) {
+        self.lapse_batch_operation_lease(key).await;
+    }
+
+    async fn parts(&self, key: &BatchOperationKey) -> usize {
+        self.batch_operation_part_count(key).await
+    }
+}
+
+#[tokio::test]
+async fn memory_batch_operation_contract() {
+    contract(&InMemoryStore::default()).await;
+}
+
+#[cfg(feature = "dsql")]
+mod live {
+    //! The contract on an ephemeral DSQL cluster, and writers that race there.
+
+    use sqlx::PgPool;
+
+    use super::*;
+    use crate::dsql::{
+        DsqlBatchOperationRepository, DsqlPoolConfig, DsqlStore, MigrationRunner, ReservoirConfig,
+    };
+
+    struct Dsql {
+        repository: DsqlBatchOperationRepository,
+        pool: PgPool,
+    }
+
+    #[async_trait]
+    impl Backend for Dsql {
+        fn repository(&self) -> &dyn BatchOperationRepository {
+            &self.repository
+        }
+
+        async fn lapse(&self, key: &BatchOperationKey) {
+            sqlx::query(
+                "UPDATE tokeira_batch_operation SET lease_expires_at = now()
+                 WHERE namespace_id = $1 AND job_id = $2",
+            )
+            .bind(key.namespace_id.0)
+            .bind(&key.job_id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        }
+
+        async fn parts(&self, key: &BatchOperationKey) -> usize {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM tokeira_batch_operation_part
+                 WHERE namespace_id = $1 AND job_id = $2",
+            )
+            .bind(key.namespace_id.0)
+            .bind(&key.job_id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+            usize::try_from(count).unwrap()
+        }
+    }
+
+    // Two nodes claim, two callers create and two stop, all at once. DSQL
+    // refuses one of each pair with 40001, and the loser must read a verdict
+    // out of that and not an error.
+    async fn race_contract(backend: &dyn Backend) {
+        let repository = backend.repository();
+        for _ in 0..10 {
+            let key = new_key("raced");
+            let (a, b) = (batch(&key, "a", vec![1]), batch(&key, "b", vec![2]));
+            let (first, second) = tokio::join!(
+                repository.create_batch_operation(&a),
+                repository.create_batch_operation(&b)
+            );
+            let mut created = Vec::new();
+            for result in [first.unwrap(), second.unwrap()] {
+                if let BatchOperationCreate::Created(row) = result {
+                    created.push(row);
+                }
+            }
+            assert_eq!(created.len(), 1);
+            backend.lapse(&key).await;
+            let id = created[0].id();
+            let (first, second) = tokio::join!(
+                repository.claim_batch_operation(&id, "c"),
+                repository.claim_batch_operation(&id, "d")
+            );
+            let claimed = [first.unwrap(), second.unwrap()];
+            let claimed: Vec<_> = claimed
+                .into_iter()
+                .filter_map(RecordWrite::applied)
+                .collect();
+            assert_eq!(claimed.len(), 1);
+            assert_eq!(claimed[0].lease.epoch, 2);
+            let version = claimed[0].version();
+            let (one, two) = (stop("one"), stop("two"));
+            let (first, second) = tokio::join!(
+                repository.stop_batch_operation(&version, &one, STARTED),
+                repository.stop_batch_operation(&version, &two, STARTED)
+            );
+            let stopped = [first.unwrap(), second.unwrap()];
+            let stopped = stopped.into_iter().filter_map(RecordWrite::applied);
+            assert_eq!(stopped.count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an ephemeral DSQL cluster selected by TOKEIRA_DSQL_TEST_DATABASE_URL"]
+    async fn dsql_batch_operation_contract() -> Result<()> {
+        let url = std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL")?;
+        let pool = PgPool::connect(&url).await?;
+        MigrationRunner::embedded().apply(&pool).await?;
+        let store = DsqlStore::from_database_url_for_tests(
+            &url,
+            DsqlPoolConfig {
+                reservoir: ReservoirConfig {
+                    base_lifetime: Duration::minutes(5),
+                    guard_window: Duration::seconds(45),
+                    scan_interval: Duration::seconds(60),
+                },
+                ..DsqlPoolConfig::default()
+            },
+        )
+        .await?;
+        let backend = Dsql {
+            repository: DsqlBatchOperationRepository::new(store.connection_director_arc()),
+            pool,
+        };
+        contract(&backend).await;
+        race_contract(&backend).await;
+        backend.pool.close().await;
+        store.shutdown().await?;
+        Ok(())
+    }
+}

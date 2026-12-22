@@ -166,6 +166,8 @@ mod start_routing_tests;
 mod successor_semantics_tests;
 #[cfg(test)]
 mod timer_deadline_tests;
+#[cfg(test)]
+mod version_stats_tests;
 pub(crate) mod workflow_task;
 
 pub use query::resolve_published_run;
@@ -1550,21 +1552,26 @@ where
         queues: &BTreeSet<VersionTaskQueue>,
     ) -> Option<BTreeSet<tokeira_storage::BuildId>> {
         let registry = self.deployment_registry()?;
-        let homes = self.discovery.1.as_ref();
-        // A queue has one home for every type of task.
-        let is_home = |queue: &VersionTaskQueue| {
-            let queue = QueueKey {
-                namespace_id,
-                task_queue: TaskQueueName(queue.name.clone()),
-                task_kind: TaskKind::Workflow,
-                deployment: None,
-                build_id: None,
-            };
-            crate::discovery::QueueHomeProvider::local_home(homes, &queue).is_some()
+        queues
+            .iter()
+            .all(|queue| self.is_queue_home(namespace_id, &queue.name))
+            .then(|| {
+                let now = self.clock.now();
+                registry.builds_polled_here(namespace_id, deployment, builds, queues, now)
+            })
+    }
+
+    /// Whether this node is the active home of a task queue, which is the same for
+    /// every type of task.
+    fn is_queue_home(&self, namespace_id: NamespaceId, task_queue: &str) -> bool {
+        let queue = QueueKey {
+            namespace_id,
+            task_queue: TaskQueueName(task_queue.to_owned()),
+            task_kind: TaskKind::Workflow,
+            deployment: None,
+            build_id: None,
         };
-        queues.iter().all(is_home).then(|| {
-            registry.builds_polled_here(namespace_id, deployment, builds, queues, self.clock.now())
-        })
+        crate::discovery::QueueHomeProvider::local_home(self.discovery.1.as_ref(), &queue).is_some()
     }
 
     /// Wait for seeded startup reconstruction. A failure leaves the home

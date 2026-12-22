@@ -11,8 +11,9 @@ use std::{
 
 use tokeira_auth::peer::{PeerMaterial, PeerVerifier};
 use tokeira_proto::internal::runtime::{
-    OfferWorkflowTaskRequest, OfferWorkflowTaskResponse, ReleaseStickyQueueRequest,
-    ReleaseStickyQueueResponse, StartWorkflowTaskRequest, StartWorkflowTaskResponse,
+    OfferWorkflowTaskRequest, OfferWorkflowTaskResponse, PriorityBand, ReadVersionQueuesResponse,
+    ReleaseStickyQueueRequest, ReleaseStickyQueueResponse, StartWorkflowTaskRequest,
+    StartWorkflowTaskResponse, TaskQueueMemory, VersionQueueMemory,
     workflow_task_dispatch_server::{WorkflowTaskDispatch, WorkflowTaskDispatchServer},
 };
 use tokeira_runtime::{
@@ -114,13 +115,14 @@ fn workflow_queue(name: &str) -> VersionTaskQueue {
     }
 }
 
-/// Answers "build 0" once every home has the question.
+/// Answers "build 0" once every home has the question. For the statistics of a
+/// queue "q7", it answers seven tasks in the band of the queue's type.
 #[derive(Clone, Debug)]
 pub(in crate::grpc) struct Home {
     together: Arc<Barrier>,
     refusal: Option<Code>,
     queues: Arc<Mutex<Vec<String>>>,
-    calls: Arc<AtomicUsize>,
+    pub(in crate::grpc) calls: Arc<AtomicUsize>,
 }
 
 impl Home {
@@ -192,6 +194,38 @@ impl WorkflowTaskDispatch for Home {
         );
         self.together.wait().await;
         Ok(Response::new(FindPolledBuildsResponse { polled: vec![0] }))
+    }
+
+    async fn read_version_queues(
+        &self,
+        request: Request<ReadVersionQueuesRequest>,
+    ) -> Result<Response<ReadVersionQueuesResponse>, Status> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(code) = self.refusal {
+            return Err(Status::new(code, "refused"));
+        }
+        let request = request.into_inner();
+        let queues = [
+            request.workflow_task_queues,
+            request.activity_task_queues,
+            request.nexus_task_queues,
+        ];
+        let answer = |(priority_key, names): (i32, Vec<String>)| {
+            names.into_iter().map(move |name| VersionQueueMemory {
+                unversioned: Some(TaskQueueMemory {
+                    bands: vec![PriorityBand {
+                        priority_key,
+                        count: name[1..].parse().unwrap(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                version: None,
+            })
+        };
+        Ok(Response::new(ReadVersionQueuesResponse {
+            queues: (1..).zip(queues).flat_map(answer).collect(),
+        }))
     }
 
     async fn release_sticky_queue(

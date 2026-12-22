@@ -154,6 +154,61 @@ pub struct FindPolledBuildsResponse {
     #[prost(uint32, repeated, tag = "1")]
     pub polled: ::prost::alloc::vec::Vec<u32>,
 }
+/// Asks how fast tasks arrive on a version's queues and leave them. Only a queue's
+/// home counts that, so a receiver that isn't the home of every queue refuses.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReadVersionQueuesRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub deployment_name: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub build_id: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "4")]
+    pub workflow_task_queues: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "5")]
+    pub activity_task_queues: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "6")]
+    pub nexus_task_queues: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadVersionQueuesResponse {
+    /// One for each queue: the workflow queues in the order of the request, then the
+    /// activity queues, then the Nexus queues.
+    #[prost(message, repeated, tag = "1")]
+    pub queues: ::prost::alloc::vec::Vec<VersionQueueMemory>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct VersionQueueMemory {
+    /// Work that is bound to no version, of which this version may get a share.
+    #[prost(message, optional, tag = "1")]
+    pub unversioned: ::core::option::Option<TaskQueueMemory>,
+    /// The version's own work.
+    #[prost(message, optional, tag = "2")]
+    pub version: ::core::option::Option<TaskQueueMemory>,
+}
+/// Stored tasks are not in here, because every node can read those itself.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TaskQueueMemory {
+    #[prost(message, repeated, tag = "1")]
+    pub bands: ::prost::alloc::vec::Vec<PriorityBand>,
+    /// Holds for every band, and also for a queue that has none.
+    #[prost(bool, tag = "2")]
+    pub rate_limiting_active: bool,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct PriorityBand {
+    #[prost(int32, tag = "1")]
+    pub priority_key: i32,
+    #[prost(uint64, tag = "2")]
+    pub count: u64,
+    #[prost(message, optional, tag = "3")]
+    pub oldest_age: ::core::option::Option<::prost_types::Duration>,
+    #[prost(float, tag = "4")]
+    pub tasks_add_rate: f32,
+    #[prost(float, tag = "5")]
+    pub tasks_dispatch_rate: f32,
+}
 /// Sent to the sticky queue's home, the only node that offers the queue's tasks
 /// to the worker. A receiver that is no longer the home releases it all the same.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -527,6 +582,36 @@ pub mod workflow_task_dispatch_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Reads what the receiver holds in memory about a version's queues.
+        pub async fn read_version_queues(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ReadVersionQueuesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReadVersionQueuesResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/ReadVersionQueues",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "tokeira.internal.runtime.v1.WorkflowTaskDispatch",
+                        "ReadVersionQueues",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
         /// Gives a stopping worker's sticky queue nothing more. Nothing is stored.
         pub async fn release_sticky_queue(
             &mut self,
@@ -592,6 +677,14 @@ pub mod workflow_task_dispatch_server {
             request: tonic::Request<super::FindPolledBuildsRequest>,
         ) -> std::result::Result<
             tonic::Response<super::FindPolledBuildsResponse>,
+            tonic::Status,
+        >;
+        /// Reads what the receiver holds in memory about a version's queues.
+        async fn read_version_queues(
+            &self,
+            request: tonic::Request<super::ReadVersionQueuesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReadVersionQueuesResponse>,
             tonic::Status,
         >;
         /// Gives a stopping worker's sticky queue nothing more. Nothing is stored.
@@ -814,6 +907,55 @@ pub mod workflow_task_dispatch_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = FindPolledBuildsSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/ReadVersionQueues" => {
+                    #[allow(non_camel_case_types)]
+                    struct ReadVersionQueuesSvc<T: WorkflowTaskDispatch>(pub Arc<T>);
+                    impl<
+                        T: WorkflowTaskDispatch,
+                    > tonic::server::UnaryService<super::ReadVersionQueuesRequest>
+                    for ReadVersionQueuesSvc<T> {
+                        type Response = super::ReadVersionQueuesResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ReadVersionQueuesRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as WorkflowTaskDispatch>::read_version_queues(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ReadVersionQueuesSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

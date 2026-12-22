@@ -18,8 +18,9 @@ use prost::Message as _;
 use tokeira_proto::{
     internal::runtime::{
         FindPolledBuildsRequest, FindPolledBuildsResponse, OfferWorkflowTaskRequest,
-        OfferWorkflowTaskResponse, ReleaseStickyQueueRequest, ReleaseStickyQueueResponse,
-        StartWorkflowTaskRequest, StartWorkflowTaskResponse,
+        OfferWorkflowTaskResponse, ReadVersionQueuesRequest, ReadVersionQueuesResponse,
+        ReleaseStickyQueueRequest, ReleaseStickyQueueResponse, StartWorkflowTaskRequest,
+        StartWorkflowTaskResponse,
         workflow_task_dispatch_client::WorkflowTaskDispatchClient,
         workflow_task_dispatch_server::{WorkflowTaskDispatch, WorkflowTaskDispatchServer},
     },
@@ -460,6 +461,18 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
             return Err(Status::unimplemented("unknown method"));
         }
         super::version_pollers::answer(&self.runtime, request.into_inner()).map(Response::new)
+    }
+
+    async fn read_version_queues(
+        &self,
+        request: Request<ReadVersionQueuesRequest>,
+    ) -> std::result::Result<Response<ReadVersionQueuesResponse>, Status> {
+        if self.peer.is_none() {
+            return Err(Status::unimplemented("unknown method"));
+        }
+        super::version_stats::answer(&self.runtime, request.into_inner())
+            .await
+            .map(Response::new)
     }
 
     async fn release_sticky_queue(

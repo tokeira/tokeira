@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 
 use super::*;
+use crate::HeldQueueStats;
 
 const DEPLOYMENT: &str = "d";
 
@@ -72,6 +73,15 @@ impl PeerPollRecords for OtherNode {
             }
         }
         answer
+    }
+
+    async fn held_stats(
+        &self,
+        _: NamespaceId,
+        _: &WorkerDeploymentVersionKey,
+        _: &BTreeSet<VersionTaskQueue>,
+    ) -> BTreeMap<VersionTaskQueue, [HeldQueueStats; 2]> {
+        unreachable!("no test here describes a version")
     }
 }
 

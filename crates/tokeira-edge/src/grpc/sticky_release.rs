@@ -8,7 +8,7 @@
 use tokeira_proto::internal::runtime::ReleaseStickyQueueRequest;
 use tokeira_runtime::InMemoryBroker;
 use tokeira_types::{NamespaceId, TaskQueueName, WorkerIdentity};
-use tonic::{Code, Request, Status, metadata::MetadataValue};
+use tonic::{Code, Request, Status};
 use uuid::Uuid;
 
 use super::{
@@ -48,9 +48,6 @@ impl RemotePollRecords {
                 task_queue: queue.0.clone(),
                 worker_identity: worker.0.clone(),
             });
-            let authorization: MetadataValue<_> = authorization
-                .parse()
-                .map_err(|_| Status::internal("invalid peer token"))?;
             request
                 .metadata_mut()
                 .insert("authorization", authorization);

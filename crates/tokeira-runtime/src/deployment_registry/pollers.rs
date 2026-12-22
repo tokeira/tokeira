@@ -1,4 +1,5 @@
-//! Whether workers still poll a version, on whichever node they poll.
+//! What only the homes of a version's task queues know: whether workers still poll
+//! the version, and how fast its tasks arrive and leave.
 //!
 //! A poll is recorded only in the memory of its task queue's home. A version's
 //! queues can have their homes on several nodes, so the node that decides about
@@ -11,6 +12,9 @@
 //! alone. A node that has just become a queue's home knows of no polls until the
 //! queue's workers poll again, as in Temporal, where the history belongs to the
 //! loaded queue (service/matching/poller_history.go:30-51 @ v1.32.0).
+//!
+//! The statistics of a version only inform its reader, so there a queue whose home
+//! gives no answer shows its stored backlog without rates.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,20 +26,21 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use tokeira_storage::{
     BuildId, DeploymentKey, DeploymentName, DeploymentTaskQueueType, StoredVersion,
-    StoredWorkerDeployment, VersionTaskQueue,
+    StoredWorkerDeployment, VersionTaskQueue, WorkerDeploymentVersionKey,
 };
 use tokeira_types::{DeploymentId, NamespaceId, WorkerTaskClass};
 
 use super::{
     DeploymentRegistry, RegistryCommit, RegistryError, RegistryMutation, active_poller_window,
 };
+use crate::HeldQueueStats;
 
 /// How often one update asks the homes. The second time is for a queue that a
 /// worker added while they were asked the first time. A third would let workers
 /// that keep adding queues hold up the caller for as long as they do.
 const MAX_ROUNDS: usize = 2;
 
-/// Reads the poll records of the nodes that are home to a version's task queues.
+/// Reads the memory of the nodes that are home to a version's task queues.
 #[async_trait]
 pub trait PeerPollRecords: fmt::Debug + Send + Sync {
     /// Find which of `builds` had a worker poll any of `queues` recently, for the
@@ -51,6 +56,18 @@ pub trait PeerPollRecords: fmt::Debug + Send + Sync {
         builds: &BTreeSet<BuildId>,
         queues: &BTreeSet<VersionTaskQueue>,
     ) -> PeerPolls;
+
+    /// Read the statistics that the homes of `queues` hold for `version`: for each
+    /// queue, those of the work that is bound to no version, then the version's.
+    ///
+    /// This too leaves out the queues whose home is this node. It returns within a
+    /// short, fixed time, without the queues that it has no answer for.
+    async fn held_stats(
+        &self,
+        namespace_id: NamespaceId,
+        version: &WorkerDeploymentVersionKey,
+        queues: &BTreeSet<VersionTaskQueue>,
+    ) -> BTreeMap<VersionTaskQueue, [HeldQueueStats; 2]>;
 }
 
 /// What the other nodes answered.
@@ -167,6 +184,20 @@ impl DeploymentRegistry {
         self.peer_poll_records
             .set(records)
             .expect("peer poll records installed only once");
+    }
+
+    /// [`PeerPollRecords::held_stats`], which is empty on a single node, the home of
+    /// every queue.
+    pub(crate) async fn stats_held_elsewhere(
+        &self,
+        namespace_id: NamespaceId,
+        version: &WorkerDeploymentVersionKey,
+        queues: &BTreeSet<VersionTaskQueue>,
+    ) -> BTreeMap<VersionTaskQueue, [HeldQueueStats; 2]> {
+        match self.peer_poll_records.get() {
+            Some(records) => records.held_stats(namespace_id, version, queues).await,
+            None => BTreeMap::new(),
+        }
     }
 
     pub(super) fn version_pollers(&self) -> VersionPollers<'_> {

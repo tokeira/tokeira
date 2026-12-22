@@ -651,6 +651,16 @@ and leave and whether a rate limit is holding them back.
     then reports an add rate twice its dispatch rate, with no backlog
     (`service/matching/physical_task_queue_manager.go:617-624,663-705,963-990`,
     `service/matching/matching_engine.go:1744-1768 @ v1.32.0`).
+17. WHEN `DescribeWorkerDeploymentVersion` reports statistics, THE rates, the
+    rate-limit flag and the tasks that aren't stored SHALL come from the home of each
+    queue, whichever node serves the call. THE serving node SHALL ask all the homes at
+    the same time and SHALL wait at most two seconds for them. IF a home gives no
+    answer, THEN its queues SHALL show their stored backlog without rates, and the call
+    SHALL succeed. For example, node A is home to `billing`, and three tasks a second
+    arrive there for `orders:blue`. Describing `orders:blue` through node B shows that
+    rate. `1.32.0` asks the queues' owners too, and fails the whole call if one of them
+    fails (`service/matching/matching_engine.go:1724-1773`,
+    `service/worker/workerdeployment/client.go:1736-1811 @ v1.32.0`).
 
 ### Requirement 11a: Poller scaling decisions
 

@@ -1,4 +1,5 @@
-//! Asking other nodes which versions their workers still poll.
+//! Asking other nodes about the task queues that they are home to: here, which
+//! versions their workers still poll.
 //!
 //! A task queue's polls are recorded only on its home, so the node that deletes a
 //! version asks each home of the version's queues, all at the same time. The
@@ -12,18 +13,25 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokeira_proto::internal::runtime::{FindPolledBuildsRequest, FindPolledBuildsResponse};
-use tokeira_runtime::{PeerPollRecords, PeerPolls, TokeiraRuntime};
+use tokeira_proto::internal::runtime::{
+    FindPolledBuildsRequest, FindPolledBuildsResponse, ReadVersionQueuesRequest,
+};
+use tokeira_runtime::{HeldQueueStats, PeerPollRecords, PeerPolls, TokeiraRuntime};
 use tokeira_storage::{
     BuildId, DeploymentName, DeploymentTaskQueueType, RunRepository, VersionTaskQueue,
+    WorkerDeploymentVersionKey,
 };
 use tokeira_types::{IncarnationId, NamespaceId, bundle_for_partition, workflow_queue_partition};
 use tokio::task::JoinSet;
-use tonic::{Request, Status};
+use tonic::{
+    Request, Status,
+    metadata::{Ascii, MetadataValue},
+};
 use uuid::Uuid;
 
 use super::{
     peer_transport::{PeerChannel, PeerChannels, PeerConnector},
+    version_stats,
     workflow_offer::{PeerOfferEndpoint, offer_client},
 };
 use crate::RoutingCache;
@@ -46,7 +54,15 @@ pub(super) const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 /// common/worker_versioning/worker_versioning.go:52-61,617-621 @ v1.32.0).
 const MAX_QUEUE_BYTES: usize = 12 * 1024;
 
-/// Reaches the poll records of the other nodes of a controller's placement.
+/// The queues in one request, however short their names are. A home looks each of
+/// them up, and it has 500 milliseconds for a request.
+const MAX_QUEUES: usize = 100;
+
+/// A connection to a home, with the credentials of one question.
+pub(super) type Peer = (PeerChannel, MetadataValue<Ascii>);
+
+/// Reaches what the other nodes of a controller's placement know as the homes of
+/// task queues.
 #[derive(Debug)]
 pub struct RemotePollRecords {
     routing: Arc<RoutingCache>,
@@ -98,7 +114,8 @@ impl RemotePollRecords {
             .ok_or_else(|| Status::unavailable("Not enough hosts to serve the request"))
     }
 
-    pub(super) fn call(&self, authority: &str) -> Result<(PeerChannel, String), Status> {
+    /// A connection to a node, and the credentials that it asks for.
+    pub(super) fn call(&self, authority: &str) -> Result<Peer, Status> {
         let channel = self.channels.get(authority)?;
         let now = self
             .peer
@@ -109,7 +126,69 @@ impl RemotePollRecords {
             .signer()
             .token_at(now)
             .map_err(|error| Status::unavailable(error.to_string()))?;
-        Ok((channel, token.authorization().to_owned()))
+        let authorization = token
+            .authorization()
+            .parse()
+            .map_err(|_| Status::internal("invalid peer token"))?;
+        Ok((channel, authorization))
+    }
+
+    /// Put a question to the homes of `queues`, except this node, all at the same
+    /// time. Returns their answers and the queues that have none.
+    pub(super) async fn ask_homes<T, F>(
+        &self,
+        namespace_id: NamespaceId,
+        deployment: &DeploymentName,
+        queues: &BTreeSet<VersionTaskQueue>,
+        ask: impl Fn(Peer, Vec<VersionTaskQueue>) -> F,
+    ) -> (Vec<T>, BTreeSet<VersionTaskQueue>)
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, Status>> + Send + 'static,
+    {
+        let mut unanswered = BTreeSet::new();
+        let mut homes: BTreeMap<String, Vec<VersionTaskQueue>> = BTreeMap::new();
+        for queue in queues {
+            match self.remote_home(namespace_id, &queue.name) {
+                Ok(None) => {}
+                Ok(Some(home)) => homes.entry(home).or_default().push(queue.clone()),
+                Err(_) => {
+                    unanswered.insert(queue.clone());
+                }
+            }
+        }
+
+        let deadline = tokio::time::Instant::now() + ANSWER_TIMEOUT;
+        let mut calls = JoinSet::new();
+        for (home, queues) in homes {
+            let answer = self.call(&home).map(|peer| ask(peer, queues.clone()));
+            calls.spawn(async move {
+                let result = match answer {
+                    Ok(answer) => tokio::time::timeout_at(deadline, answer)
+                        .await
+                        .unwrap_or_else(|_| Err(Status::deadline_exceeded("no answer in time"))),
+                    Err(status) => Err(status),
+                };
+                (home, queues, result)
+            });
+        }
+        let mut answers = Vec::new();
+        while let Some(done) = calls.join_next().await {
+            let (home, queues, result) = done.expect("asking a home neither panics nor is aborted");
+            match result {
+                Ok(answer) => answers.push(answer),
+                Err(status) => {
+                    tracing::warn!(
+                        %home,
+                        %status,
+                        deployment = %deployment.0,
+                        "a node did not answer for the task queues of a version"
+                    );
+                    unanswered.extend(queues);
+                }
+            }
+        }
+        (answers, unanswered)
     }
 }
 
@@ -122,94 +201,118 @@ impl PeerPollRecords for RemotePollRecords {
         builds: &BTreeSet<BuildId>,
         queues: &BTreeSet<VersionTaskQueue>,
     ) -> PeerPolls {
-        let mut answer = PeerPolls::default();
-        let mut homes: BTreeMap<String, Vec<VersionTaskQueue>> = BTreeMap::new();
-        for queue in queues {
-            match self.remote_home(namespace_id, &queue.name) {
-                Ok(None) => {}
-                Ok(Some(home)) => homes.entry(home).or_default().push(queue.clone()),
-                Err(_) => {
-                    answer.unanswered.insert(queue.clone());
-                }
-            }
+        let question = FindPolledBuildsRequest {
+            namespace_id: namespace_id.0.as_bytes().to_vec(),
+            deployment_name: deployment.0.clone(),
+            build_ids: builds.iter().map(|build| build.0.clone()).collect(),
+            ..Default::default()
+        };
+        let (polled, unanswered) = self
+            .ask_homes(namespace_id, deployment, queues, |peer, queues| {
+                find_polled(peer, question.clone(), queues)
+            })
+            .await;
+        PeerPolls {
+            polled: polled.into_iter().flatten().collect(),
+            unanswered,
         }
+    }
 
-        let build_ids: Vec<String> = builds.iter().map(|build| build.0.clone()).collect();
-        let deadline = tokio::time::Instant::now() + ANSWER_TIMEOUT;
-        let mut calls = JoinSet::new();
-        for (home, queues) in homes {
-            let call = self.call(&home);
-            let request = FindPolledBuildsRequest {
-                namespace_id: namespace_id.0.as_bytes().to_vec(),
-                deployment_name: deployment.0.clone(),
-                build_ids: build_ids.clone(),
-                ..Default::default()
-            };
-            calls.spawn(async move {
-                let result = match call {
-                    Ok(call) => tokio::time::timeout_at(deadline, ask(call, &request, &queues))
-                        .await
-                        .unwrap_or_else(|_| Err(Status::deadline_exceeded("no answer in time"))),
-                    Err(status) => Err(status),
-                };
-                (home, queues, result)
-            });
-        }
-        while let Some(done) = calls.join_next().await {
-            let (home, queues, result) = done.expect("asking a home neither panics nor is aborted");
-            match result {
-                Ok(polled) => answer.polled.extend(polled),
-                Err(status) => {
-                    tracing::warn!(
-                        %home,
-                        %status,
-                        deployment = %deployment.0,
-                        "a node did not say whether workers poll its task queues"
-                    );
-                    answer.unanswered.extend(queues);
-                }
-            }
-        }
-        answer
+    async fn held_stats(
+        &self,
+        namespace_id: NamespaceId,
+        version: &WorkerDeploymentVersionKey,
+        queues: &BTreeSet<VersionTaskQueue>,
+    ) -> BTreeMap<VersionTaskQueue, [HeldQueueStats; 2]> {
+        let question = ReadVersionQueuesRequest {
+            namespace_id: namespace_id.0.as_bytes().to_vec(),
+            deployment_name: version.deployment_name.0.clone(),
+            build_id: version.build_id.0.clone(),
+            ..Default::default()
+        };
+        let (held, _) = self
+            .ask_homes(
+                namespace_id,
+                &version.deployment_name,
+                queues,
+                |peer, queues| version_stats::read(peer, question.clone(), queues),
+            )
+            .await;
+        held.into_iter().flatten().collect()
     }
 }
 
-/// Ask one home about its queues, in as few requests as fit.
-async fn ask(
-    (channel, authorization): (PeerChannel, String),
-    question: &FindPolledBuildsRequest,
-    queues: &[VersionTaskQueue],
-) -> Result<BTreeSet<BuildId>, Status> {
-    let authorization: tonic::metadata::MetadataValue<_> = authorization
-        .parse()
-        .map_err(|_| Status::internal("invalid peer token"))?;
-    let mut client = offer_client(channel);
-    let build_ids = &question.build_ids;
-    let mut polled = BTreeSet::new();
-    let mut rest = queues;
-    while !rest.is_empty() {
+/// The types of task that a request lists its queues by, in the order of its lists.
+const TYPES: [DeploymentTaskQueueType; 3] = [
+    DeploymentTaskQueueType::Workflow,
+    DeploymentTaskQueueType::Activity,
+    DeploymentTaskQueueType::Nexus,
+];
+
+/// The three lists of a request. A version registers no queue without a type.
+pub(super) fn by_type(queues: &[VersionTaskQueue]) -> [Vec<String>; 3] {
+    TYPES.map(|task_queue_type| {
+        queues
+            .iter()
+            .filter(|queue| queue.task_queue_type == task_queue_type)
+            .map(|queue| queue.name.clone())
+            .collect()
+    })
+}
+
+/// The queues that a request names, list by list.
+pub(super) fn typed(names: [Vec<String>; 3]) -> impl Iterator<Item = VersionTaskQueue> {
+    TYPES
+        .into_iter()
+        .zip(names)
+        .flat_map(|(task_queue_type, names)| {
+            names.into_iter().map(move |name| VersionTaskQueue {
+                name,
+                task_queue_type,
+            })
+        })
+}
+
+/// Split a home's queues into as few requests as fit.
+pub(super) fn requests(
+    mut rest: &[VersionTaskQueue],
+) -> impl Iterator<Item = &[VersionTaskQueue]> + Send {
+    std::iter::from_fn(move || {
         let mut bytes = 0;
         let fit = rest
             .iter()
+            .take(MAX_QUEUES)
             .take_while(|queue| {
                 bytes += queue.name.len();
                 bytes <= MAX_QUEUE_BYTES
             })
             .count();
-        let (now, later) = rest.split_at(fit.max(1));
+        let (now, later) = rest.split_at_checked(fit.max(1))?;
         rest = later;
-        let mut question = question.clone();
-        for queue in now {
-            match queue.task_queue_type {
-                DeploymentTaskQueueType::Workflow => &mut question.workflow_task_queues,
-                DeploymentTaskQueueType::Activity => &mut question.activity_task_queues,
-                DeploymentTaskQueueType::Nexus => &mut question.nexus_task_queues,
-                // A version registers no queue without a type.
-                DeploymentTaskQueueType::Unspecified => continue,
-            }
-            .push(queue.name.clone());
-        }
-        let mut request = Request::new(question);
+        Some(now)
+    })
+}
+
+/// Ask one home which builds were polled on its queues.
+async fn find_polled(
+    (channel, authorization): Peer,
+    question: FindPolledBuildsRequest,
+    queues: Vec<VersionTaskQueue>,
+) -> Result<BTreeSet<BuildId>, Status> {
+    let mut client = offer_client(channel);
+    let mut polled = BTreeSet::new();
+    for queues in requests(&queues) {
+        let [
+            workflow_task_queues,
+            activity_task_queues,
+            nexus_task_queues,
+        ] = by_type(queues);
+        let mut request = Request::new(FindPolledBuildsRequest {
+            workflow_task_queues,
+            activity_task_queues,
+            nexus_task_queues,
+            ..question.clone()
+        });
         request
             .metadata_mut()
             .insert("authorization", authorization.clone());
@@ -219,7 +322,8 @@ async fn ask(
             .into_inner()
             .polled
         {
-            let build = build_ids
+            let build = question
+                .build_ids
                 .get(position as usize)
                 .ok_or_else(|| Status::internal("malformed peer response"))?;
             polled.insert(BuildId(build.clone()));
@@ -237,24 +341,11 @@ pub(super) fn answer<R: RunRepository + 'static>(
         .map(NamespaceId)
         .map_err(|_| Status::invalid_argument("malformed question about pollers"))?;
     let build_ids: Vec<_> = request.build_ids.into_iter().map(BuildId).collect();
-    let queues = [
-        (
-            request.workflow_task_queues,
-            DeploymentTaskQueueType::Workflow,
-        ),
-        (
-            request.activity_task_queues,
-            DeploymentTaskQueueType::Activity,
-        ),
-        (request.nexus_task_queues, DeploymentTaskQueueType::Nexus),
-    ]
-    .into_iter()
-    .flat_map(|(names, task_queue_type)| {
-        names.into_iter().map(move |name| VersionTaskQueue {
-            name,
-            task_queue_type,
-        })
-    })
+    let queues = typed([
+        request.workflow_task_queues,
+        request.activity_task_queues,
+        request.nexus_task_queues,
+    ])
     .collect();
     let polled = runtime
         .builds_polled_here(

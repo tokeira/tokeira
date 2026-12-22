@@ -480,8 +480,8 @@ limits and handlers of a workflow task offer. It reads memory and changes
 nothing. It gives each queue with the types of task that the version
 registered for it, since Temporal looks for pollers of those types only
 (`service/worker/workerdeployment/version_activities.go:159-170 @ v1.32.0`).
-One request holds up to 12 KiB of queue names, so that the largest
-version needs a few requests to one home. All homes are asked at the same
+One request holds up to 100 queues and 12 KiB of their names, so that the
+largest version needs a few requests to one home. All homes are asked at the same
 time, and together they have two seconds. Nothing is written when a worker
 polls, and nodes exchange nothing until a deletion needs it.
 

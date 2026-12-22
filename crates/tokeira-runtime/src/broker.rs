@@ -220,6 +220,26 @@ impl BrokerBacklogStats {
 /// (service/matching/physical_task_queue_manager.go:687-701,963-988 @ v1.32.0).
 pub type PriorityBacklogStats = BTreeMap<i32, BrokerBacklogStats>;
 
+/// What the memory of a task queue's home has on one physical queue. Stored tasks
+/// are not in it, because every node can read those itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HeldQueueStats {
+    /// Rates, and the counts and ages of the tasks that aren't stored.
+    pub bands: PriorityBacklogStats,
+    /// The rate-limit flag of every band. It is also here because a queue can be
+    /// held back while only its stored tasks have priorities to show.
+    pub rate_limited: bool,
+}
+
+impl From<PriorityBacklogStats> for HeldQueueStats {
+    fn from(bands: PriorityBacklogStats) -> Self {
+        Self {
+            rate_limited: bands.values().any(|band| band.rate_limiting_active),
+            bands,
+        }
+    }
+}
+
 // Delivery ordering can fold priorities, but rates use the task's own
 // key, defaulting only zero (service/matching/task.go:329-336 and
 // service/matching/physical_task_queue_manager.go:531-533,963-988 @ v1.32.0).

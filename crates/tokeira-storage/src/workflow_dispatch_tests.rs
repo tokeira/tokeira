@@ -1666,6 +1666,7 @@ pub(crate) async fn heartbeat_original_schedule_roundtrip(backend: &impl Backend
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         applied(commit(backend, transition).await.unwrap());
         let LoadedRun::Existing(loaded) = backend.repo().load_run(key).await.unwrap() else {

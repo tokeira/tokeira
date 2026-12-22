@@ -729,7 +729,7 @@ async fn inline_speculative_materializes_on_completion_and_timeout() {
 async fn a_message_after_the_close_decides_the_updates_answer() {
     let (_store, runtime, first, _queue) = fixture().await;
     let mut answers = Vec::new();
-    for id in ["accepted", "rejected", "unanswered"] {
+    for id in ["accepted", "empty", "rejected", "unanswered"] {
         admit(&runtime, &first, id).await;
         let (tx, rx) = tokio::sync::oneshot::channel();
         assert!(runtime.update_registry.attach_waiter(
@@ -770,6 +770,14 @@ async fn a_message_after_the_close_decides_the_updates_answer() {
             },
         },
         WorkflowCommand::ProtocolMessage {
+            message_id: "respond".into(),
+            body: UpdateProtocolBody::CompletedWithEmptyOutcome {
+                update_id: "empty".into(),
+                identity: String::new(),
+                meta_update_id: Some("empty".into()),
+            },
+        },
+        WorkflowCommand::ProtocolMessage {
             message_id: "reject".into(),
             body: UpdateProtocolBody::Rejected {
                 update_id: "rejected".into(),
@@ -780,10 +788,15 @@ async fn a_message_after_the_close_decides_the_updates_answer() {
     ];
     runtime.complete_workflow_task(request).await.unwrap();
     let mut answers = answers.into_iter();
-    assert!(matches!(
-        answers.next().unwrap().await,
-        Ok(crate::update::UpdateResolution::AbortedByClosingWorkflow)
-    ));
+    for answered in ["accepted", "empty"] {
+        assert!(
+            matches!(
+                answers.next().unwrap().await,
+                Ok(crate::update::UpdateResolution::AbortedByClosingWorkflow)
+            ),
+            "{answered}"
+        );
+    }
     assert!(matches!(
         answers.next().unwrap().await,
         Ok(crate::update::UpdateResolution::Rejected { .. })

@@ -1112,6 +1112,11 @@ fn a_message_after_the_close_records_nothing() {
         identity: String::new(),
         meta_update_id: Some(update_id.into()),
     };
+    let empty = |update_id: &str| UpdateProtocolBody::CompletedWithEmptyOutcome {
+        update_id: update_id.into(),
+        identity: String::new(),
+        meta_update_id: Some(update_id.into()),
+    };
     let requestless = |update_id: &str| UpdateProtocolBody::Accepted {
         update_id: update_id.into(),
         accepted_request: None,
@@ -1126,11 +1131,14 @@ fn a_message_after_the_close_records_nothing() {
         vec![
             accepted("admitted"),
             responded("admitted"),
+            empty("admitted"),
             responded("accepted-0"),
+            empty("accepted-0"),
             requestless("second"),
             unsupported("completed"),
             accepted("unknown"),
             responded("unknown"),
+            empty("unknown"),
             requestless_rejection("second"),
             rejected("unheard"),
         ],
@@ -1145,6 +1153,7 @@ fn a_message_after_the_close_records_nothing() {
         requestless("unknown"),
         requestless_rejection("unknown"),
         responded("unknown"),
+        empty("unknown"),
         unsupported("unknown"),
     ] {
         assert!(matches!(
@@ -1193,6 +1202,148 @@ fn a_message_without_a_protocol_after_the_close_refuses_the_call() {
         )
         .unwrap_err();
     assert_eq!(refusal, Reject::RefusedOnReceipt("nil message body".into()));
+}
+
+/// An outcome that is set but holds neither a success nor a failure completes
+/// the update. Only the completed event tells it from a success: the run is
+/// left the same, whether the update was accepted earlier, is accepted in the
+/// same task, or was admitted before a restart. A replay of the history
+/// rebuilds the same run too (`update/validation.go:80-88`,
+/// `update/update.go:775-816 @ v1.32.0`).
+// Feature: v132-lifecycle-fidelity, Property 36: every reader gets the outcome that the worker sent
+#[test]
+fn an_empty_outcome_completes_the_update_as_a_success_does() {
+    let start = BasicKernel
+        .apply(LoadedRun::Absent, Command::Start(start_request()))
+        .unwrap();
+    let started = start_task(&start.next_state, 0);
+    let history: Vec<_> = start
+        .history_events
+        .iter()
+        .chain(&started.history_events)
+        .cloned()
+        .collect();
+    let id = BTreeSet::from(["update".to_string()]);
+    let none = BTreeSet::new();
+    let response = |empty: bool, meta_update_id: Option<&str>| {
+        let (update_id, identity) = ("update".to_string(), "worker".to_string());
+        let meta_update_id = meta_update_id.map(str::to_string);
+        if empty {
+            UpdateProtocolBody::CompletedWithEmptyOutcome {
+                update_id,
+                identity,
+                meta_update_id,
+            }
+        } else {
+            UpdateProtocolBody::Completed {
+                update_id,
+                result: payloads("result"),
+                failure: None,
+                identity,
+                meta_update_id,
+            }
+        }
+    };
+    let respond = |state: &WorkflowState, accept: bool, response: UpdateProtocolBody| {
+        let mut messages = vec![message(1, response)];
+        if accept {
+            messages.insert(0, message(0, accepted("update")));
+        }
+        BasicKernel.apply(
+            LoadedRun::Existing(state.clone()),
+            completion(state, messages, vec!["update".into()], usize::MAX),
+        )
+    };
+
+    let mut accepted_earlier = started.next_state.clone();
+    accepted_earlier.pending_updates.insert(
+        "update".into(),
+        PendingUpdate {
+            update_id: "update".into(),
+            accepted_event_id: 3,
+            name: "handler".into(),
+        },
+    );
+    for (case, state, accept) in [
+        ("accepted earlier", accepted_earlier, false),
+        (
+            "accepted in the same task",
+            with_updates(started.next_state.clone(), &id, &none, 0),
+            true,
+        ),
+        (
+            "admitted before a restart",
+            with_updates(started.next_state.clone(), &none, &id, 0),
+            true,
+        ),
+    ] {
+        let success = respond(&state, accept, response(false, Some("update"))).unwrap();
+        let mut empty = respond(&state, accept, response(true, Some("update"))).unwrap();
+        assert_eq!(empty.next_state, success.next_state, "{case}");
+        assert!(empty.next_state.completed_updates.contains("update"));
+        assert_eq!(empty.next_state.completed_update_count, 1);
+        assert!(empty.next_state.pending_updates.is_empty());
+
+        if accept {
+            let replayed = |events: &[HistoryEvent]| {
+                let history: Vec<_> = history.iter().chain(events).cloned().collect();
+                replay(&state, &history)
+            };
+            let rebuilt = replayed(&empty.history_events);
+            assert!(rebuilt.completed_updates.contains("update"), "{case}");
+            assert_eq!(rebuilt, replayed(&success.history_events), "{case}");
+        }
+
+        let mut outcomes = 0;
+        for event in &mut empty.history_events {
+            if let HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                outcome, identity, ..
+            } = &mut event.kind
+            {
+                assert_eq!(*outcome, tokeira_kernel::UpdateEventOutcome::Empty);
+                assert_eq!(identity, "worker");
+                *outcome = tokeira_kernel::UpdateEventOutcome::Success(payloads("result"));
+                outcomes += 1;
+            }
+        }
+        assert_eq!(outcomes, 1, "{case}");
+        assert_eq!(empty.history_events, success.history_events, "{case}");
+    }
+
+    // The response's own checks come first, as for any other outcome.
+    let state = with_updates(started.next_state, &id, &none, 0);
+    for (accept, meta_update_id, refusal) in [
+        (
+            true,
+            None,
+            "invalid *update.Response: meta is not set".to_string(),
+        ),
+        (
+            true,
+            Some(""),
+            "invalid *update.Response: meta.update_id is not set".to_string(),
+        ),
+        (
+            true,
+            Some("other"),
+            "invalid *update.Response: meta.update_id != update".to_string(),
+        ),
+        (
+            false,
+            Some("update"),
+            "invalid state transition attempted for Update update: received \
+             *update.Response message while in state Sent"
+                .to_string(),
+        ),
+    ] {
+        assert_eq!(
+            respond(&state, accept, response(true, meta_update_id)).unwrap_err(),
+            Reject::BadUpdateMessage {
+                message: refusal,
+                not_found: false,
+            }
+        );
+    }
 }
 
 /// The update's state is checked before the response's content: a response

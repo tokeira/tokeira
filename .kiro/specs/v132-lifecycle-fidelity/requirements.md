@@ -444,7 +444,12 @@ the multi-operation contract matches `1.32.0`.
 
 1. WHEN an update is rejected, THE response `link` SHALL be
    `Link.Workflow{namespace, workflow_id, run_id, reason = "Update rejected"}`
-   (`updateworkflow/api.go:277-291 @ v1.32.0`).
+   (`updateworkflow/api.go:277-291 @ v1.32.0`). A worker MAY reject without giving a
+   failure (`service/history/workflow/update/validation.go:92-96 @ v1.32.0`). THE
+   update SHALL then complete with an outcome whose failure is empty, with no text
+   that the worker did not send, and the link SHALL be criterion 2's, since `1.32.0`
+   asks for the failure itself (`service/history/workflow/update/update.go:745-790`;
+   `updateworkflow/api.go:283 @ v1.32.0`).
 2. WHEN an update reaches `ACCEPTED` or `COMPLETED`, THE response `link` SHALL be a
    Request_Id_Ref_Link with the update's request id and
    `WORKFLOW_EXECUTION_UPDATE_ACCEPTED` (`:292-303`;
@@ -489,6 +494,18 @@ be describable when backlinks are enabled, so that `1.32.0` link semantics hold.
    describe reports as it stands (`mutable_state_impl.go:6174-6190, 8621-8643`;
    `chasm/lib/workflow/workflow.go:290-303`;
    `service/history/api/describeworkflow/api.go:295-307 @ v1.32.0`).
+
+Signal request ids share the run's one `request_id_infos` map with the ids of starts
+and updates, and start deduplication passes over them (Requirement 21.1). `1.32.0`
+keeps two maps, which describe merges
+(`service/history/api/describeworkflow/api.go:173-182, 295-310 @ v1.32.0`). Describe
+answers the same from either, since the merge also reports the signal for an id that
+both maps hold. One case differs. When a signal repeats the id of an attached start or
+an update, the one map keeps only the signal's entry, so a later start with that id
+meets the policies, where `1.32.0` answers it from the run. Only a conformance build
+can turn the Backlinks_Override on, and it is off by default
+(`common/dynamicconfig/constants.go:3224-3231 @ v1.32.0`), so no production run stores
+a signal's entry.
 
 ### Requirement 6: Nil memo and search-attribute omission
 
@@ -1184,6 +1201,19 @@ that replay, reset and history readers see the update that ran.
     `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE` with that message, and history records no
     completed event; with no meta as well, the message is `invalid *update.Response:
     meta is not set`.
+13. WHEN a worker's response for an accepted update has an `outcome` that holds neither
+    a success nor a failure, THE update SHALL complete, since `1.32.0` checks only that
+    the outcome is set (`service/history/workflow/update/validation.go:80-88 @
+    v1.32.0`). THE completed event, the reply to each caller that waits, a repeat of
+    the update and a poll SHALL each return the outcome as the worker sent it: set, and
+    with no value (`service/history/workflow/update/update.go:775-816`;
+    `service/history/workflow/mutable_state_impl.go:1535-1580 @ v1.32.0`). It is not a
+    failure, so the update response's link names the accepted event
+    (`service/history/api/updateworkflow/api.go:276-311 @ v1.32.0`). For example, a
+    worker that accepts `u1` and answers it with `outcome {}` completes `u1`, and a
+    client that waits for completion gets stage `COMPLETED` with `outcome {}`, not a
+    success without payloads. THE stored history SHALL hold such an event only in a
+    batch, or a snapshot, whose version an earlier release refuses.
 
 ### Requirement 21: Start deduplication against the run's request ids
 
@@ -1217,15 +1247,73 @@ reused id never starts a second run.
    id `s1`, a retried start with `s1` answers `started = false` with the request-id
    link. A signal's entry stands aside: the run's start event then answers for the id
    that started it.
-3. Signal-with-start SHALL signal a running workflow and otherwise start a run,
-   without looking its request id up among a run's request ids, and SHALL answer
-   `started = true` only for the run it created
+3. Signal-with-start SHALL signal a running workflow and otherwise start a run. While
+   it chooses between them it SHALL NOT look its request id up among a run's request
+   ids, and it SHALL answer `started = true` only for the run it created
    (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:42-66,
    287-290 @ v1.32.0`). A signal whose request id the run already holds SHALL NOT be
    delivered again (`signal_with_start_workflow.go:333-339`;
    `service/history/api/create_workflow_util.go:76-77 @ v1.32.0`). For example, a
    retry of a signal-with-start whose first attempt started a run that is still
    running answers `started = false`, and the run's history holds one signal.
+4. WHEN a signal-with-start starts a run and another run of the workflow is created
+   first, THE call SHALL be answered from that other run IF the run records the call's
+   request id as criterion 1 says: `started = false`, with that run's id and first
+   execution run id, no signal delivered and no run started, under every conflict and
+   reuse policy and whether the other run is still open or has closed
+   (`signal_with_start_workflow.go:291-305 @ v1.32.0`). For example, two copies of one
+   signal-with-start with conflict policy `TERMINATE_EXISTING` arrive together and both
+   find no run: one starts a run, and the other answers `started = false` with that run
+   instead of terminating it. IF the other run does not record the id, or records it
+   only as a signal's, THEN the policies SHALL apply to that run, as `1.32.0`'s retry
+   of the whole call applies them (`service/history/handler.go:1014-1042 @ v1.32.0`).
+   A call that replaces a running workflow and finds it changed SHALL apply the
+   policies again, whatever the new current run records: `1.32.0` replaces a run by
+   updating it and compares request ids only when a create fails
+   (`signal_with_start_workflow.go:117-151, 175-205 @ v1.32.0`). THE same SHALL hold
+   for the signal-with-start that a Nexus operation on the system endpoint makes, but
+   only while the node that handles the delivery still owns the target workflow. The
+   refusal decides the answer: a winner that has closed since, with a successor that is
+   current or only reserved, still answers. IF that answer is lost on its way back,
+   THEN the delivery is made again as a new call, and the policies SHALL apply to the
+   workflow's current run, as they do when `1.32.0`'s client repeats the call
+   (`signal_with_start_workflow.go:41-75 @ v1.32.0`): `USE_EXISTING` answers from that
+   run and `TERMINATE_EXISTING` replaces it, so the operation always names the run that
+   the repeated call leaves current.
+5. WHEN a signal-with-start loses a race and has no answer from it, THE call SHALL begin
+   again with its policies, however often that happens, until it has an answer or its
+   deadline passes, and SHALL then fail with `DEADLINE_EXCEEDED`
+   (`service/history/handler.go:1014-1042 @ v1.32.0`). THE deadline SHALL be the
+   caller's, and at most 30 seconds after each attempt at the call begins
+   (`client/history/client.go:33-34, 287-289 @ v1.32.0`). WHEN the workflow's current
+   run changes while an attempt on the public endpoint reads it, THE call SHALL be
+   attempted again, for at most eight attempts in all, and SHALL then fail with
+   `UNAVAILABLE`. `1.32.0` tries twice at each of three levels
+   (`service/history/fx.go:264-268`; `common/resource/fx.go:328-334`;
+   `service/frontend/fx.go:386-391`; `common/util.go:45-56 @ v1.32.0`). Within an
+   attempt, `1.32.0` begins again at once each time. Tokeira begins again at once four
+   times and pauses before each later round, for at most 64 milliseconds, so that a call
+   that only loses doesn't load the store.
+6. WHEN a call that starts a run commits it, THE start SHALL be refused if the
+   workflow's current run is open, or is a closed run other than the one that the call
+   applied its request id and policies to. THE call SHALL then apply them to that
+   current run, and criteria 2, 4 and 5 and Requirement 3.10 say what it answers.
+   `1.32.0` refuses a new run while any run of the workflow is current, open or closed,
+   and a run that follows a closed one names it
+   (`common/persistence/sql/execution.go:108-165`;
+   `service/history/api/startworkflow/api.go:304-424`;
+   `service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:259-313
+   @ v1.32.0`). For example, a start with `REJECT_DUPLICATE` finds no run; before it
+   commits, another caller starts a run and terminates it; the first start answers
+   already-started, where it would otherwise start a second run. This holds for
+   `StartWorkflowExecution`, `SignalWithStartWorkflowExecution` on both endpoints, the
+   start of an update-with-start, a schedule's action, and the start that follows a
+   `TERMINATE_EXISTING` termination in a commit of its own. A start that follows the
+   closed run it applied its policies to SHALL NOT be refused. IF the closed current
+   run's successor is reserved and not yet published, THEN the call SHALL fail with
+   `UNAVAILABLE`, so that its retry meets the successor. A child's start, a reset and
+   the successor of a run that continues as new, retries or follows a cron schedule
+   already compare the current run in the transaction that starts them.
 
 ### Requirement 22: Reserved per-namespace task queues on the activity surfaces
 

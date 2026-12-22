@@ -5,7 +5,12 @@
 //! runs to persistence (service/history/api/respondworkflowtaskcompleted/api.go:608-626)
 //! and writes them in one transaction (common/persistence/sql/execution.go:401-439).
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -35,6 +40,8 @@ use tracing::instrument::WithSubscriber;
 
 use super::{applied_state, queue, retryable_app_failure, start_request};
 
+#[path = "lost_creates.rs"]
+mod lost_creates;
 #[path = "replacements.rs"]
 mod replacements;
 
@@ -349,6 +356,22 @@ struct ClosePause {
     resume: oneshot::Receiver<()>,
 }
 
+type Step = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+/// Another caller's writes around one create, so that the create loses.
+struct CreateRace {
+    /// Commits the winner just before the create reaches the store.
+    winner: Step,
+    /// Runs after the store refuses the create and before the caller hears.
+    then: Step,
+}
+
+impl std::fmt::Debug for CreateRace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateRace").finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Default)]
 struct ExplorationRepo {
     inner: InMemoryStore,
@@ -360,9 +383,25 @@ struct ExplorationRepo {
     pair_keys: Mutex<Vec<RunKey>>,
     started: Mutex<Option<oneshot::Sender<()>>>,
     start_conflicts: Mutex<Vec<(RunKey, RunKey)>>,
+    create_races: Mutex<VecDeque<CreateRace>>,
 }
 
 impl ExplorationRepo {
+    /// Queue a loss: the next create not yet spoken for loses to `winner`.
+    fn lose_next_create(
+        &self,
+        winner: impl Future<Output = Result<()>> + Send + 'static,
+        then: impl Future<Output = Result<()>> + Send + 'static,
+    ) {
+        self.create_races
+            .lock()
+            .expect("create-race lock poisoned")
+            .push_back(CreateRace {
+                winner: Box::pin(winner),
+                then: Box::pin(then),
+            });
+    }
+
     fn fail_start(&self, key: RunKey) -> oneshot::Receiver<()> {
         let (failed, observed) = oneshot::channel();
         *self
@@ -632,10 +671,34 @@ impl RunRepository for ExplorationRepo {
             failed.send(()).expect("failure observer must be alive");
             bail!("injected separate successor start failure");
         }
-        let result = self
+        let race = if is_start {
+            self.create_races
+                .lock()
+                .expect("create-race lock poisoned")
+                .pop_front()
+        } else {
+            None
+        };
+        let then = match race {
+            Some(race) => {
+                race.winner.await?;
+                Some(race.then)
+            }
+            None => None,
+        };
+        let mut result = self
             .inner
             .commit_transition_for_bundle(run_key, execution_home_bundle, transition, fence)
             .await?;
+        if let Some(then) = then {
+            let CommitResult::CurrentExecutionConflict { request_ids, .. } = &mut result else {
+                panic!("the create must lose: {result:?}")
+            };
+            // The DSQL store never fills this in
+            // (tokeira-storage/src/dsql/run_repository/commit.rs).
+            request_ids.clear();
+            then.await?;
+        }
         if is_start
             && let CommitResult::CurrentExecutionConflict {
                 existing_run_key, ..

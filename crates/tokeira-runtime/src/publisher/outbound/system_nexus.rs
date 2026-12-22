@@ -14,7 +14,7 @@ use tokeira_kernel::{
 };
 use tokeira_proto::enums::EventType;
 use tokeira_storage::{DeliveryGuard, OperationRow, RecoveryError, RunRepository};
-use tokeira_types::{NamespaceId, RequestId, RunKey, execution_home_bundle};
+use tokeira_types::{NamespaceId, RequestId, RunKey, TransitionSeq, execution_home_bundle};
 use tokio::time::Instant;
 use tonic::Code;
 
@@ -134,7 +134,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             destination_home: home,
         };
         // Only the history client's final answer reaches attempt accounting
-        // (common/resource/fx.go:328-333, client/history/retryable_client_gen.go:974-986
+        // (common/resource/fx.go:328-333, client/history/retryable_client_gen.go:944-957
         // and common/backoff/retry.go:63-101 @ v1.32.0).
         //
         // If a TERMINATE_EXISTING start loses its reply, Temporal history
@@ -176,29 +176,40 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 // attempt would invent a history failure
                 // (components/nexusoperations/executors.go:339-345 and
                 // chasm/lib/nexusoperation/operation_tasks.go:199-212 @ v1.32.0).
-                let record = match system_request_record(
+                let request = RequestId(pending.operation_id.clone());
+                let duplicate = matches!(outcome, Outcome::DuplicateVerified { .. });
+                let verified = match system_request_record(
                     self.repo.as_ref(),
                     namespace_id,
                     &workflow,
-                    &RequestId(pending.operation_id.clone()),
+                    &request,
                 )
                 .await
                 {
-                    Ok(record) => record,
-                    // A corrupt record fails verification just like a missing
-                    // one. Propagating it would repeat this attempt indefinitely.
-                    Err(error) if error.is::<SystemRequestMismatch>() => None,
-                    Err(error) => return Err(error),
-                };
-                if record.is_some_and(|record| {
                     // Applied claims an effect by this exact attempt. A
                     // guarded duplicate only claims the selected request id
                     // (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:333-339 @ v1.32.0).
-                    record.run_id == run_id
-                        && record.first_seen_transition_seq == seq
-                        && (matches!(outcome, Outcome::DuplicateVerified { .. })
-                            || committed_by_attempt(&record, reference.authority))
-                }) {
+                    Ok(Some(record))
+                        if record.run_id == run_id
+                            && record.first_seen_transition_seq == seq
+                            && (duplicate
+                                || committed_by_attempt(&record, reference.authority)) =>
+                    {
+                        true
+                    }
+                    Ok(_) if duplicate => {
+                        let run = RunKey::derive(namespace_id, &workflow, run_id);
+                        self.request_held_by(run, &request)
+                            .await?
+                            .is_some_and(|reached| reached >= seq)
+                    }
+                    Ok(_) => false,
+                    // A corrupt record fails verification just like a missing
+                    // one. Propagating it would repeat this attempt indefinitely.
+                    Err(error) if error.is::<SystemRequestMismatch>() => false,
+                    Err(error) => return Err(error),
+                };
+                if verified {
                     // Report a verified duplicate like a concurrent create
                     // that found its winner, even on the lost reply path above
                     // (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:41-66,290-304 @ v1.32.0).
@@ -218,6 +229,24 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             }
         };
         handler.resolve(&namespace, pending, answer)
+    }
+
+    /// The sequence that `run` has reached, if the run itself holds the
+    /// operation's request ID.
+    ///
+    /// This proves the answer to a delivery whose create lost, when the request
+    /// record can't: an update's ID has no record, and a later start with the
+    /// same ID takes the record over.
+    async fn request_held_by(
+        &self,
+        run: RunKey,
+        request: &RequestId,
+    ) -> Result<Option<TransitionSeq>> {
+        let LoadedRun::Existing(state) = self.repo.load_run(run).await? else {
+            return Ok(None);
+        };
+        let held = crate::runtime::run_records_request(self.repo.as_ref(), &state, request).await?;
+        Ok(held.then_some(state.transition_seq))
     }
 
     async fn send_system(
@@ -408,10 +437,14 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             .await
         {
             Ok((run_id, started)) => {
-                let record = lookup()
-                    .await?
-                    .filter(|r| r.run_id == run_id)
-                    .ok_or_else(|| anyhow::anyhow!("system Nexus commit proof unavailable"))?;
+                let Some(record) = lookup().await?.filter(|r| r.run_id == run_id) else {
+                    let run = RunKey::derive(namespace_id, &workflow, run_id);
+                    let held = self.request_held_by(run, &request).await?;
+                    let seq = held
+                        .filter(|_| !started)
+                        .ok_or_else(|| anyhow::anyhow!("system Nexus commit proof unavailable"))?;
+                    return Ok(Outcome::DuplicateVerified { run_id, seq });
+                };
                 let seq = record.first_seen_transition_seq;
                 // A racing delivery can win after the initial lookup. The
                 // proposed id alone cannot distinguish the winner from a retry.

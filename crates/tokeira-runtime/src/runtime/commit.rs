@@ -85,15 +85,30 @@ where
     /// `reserve_poller`, the start's lane reserves a poll parked at the start's
     /// queue when it takes the start, and hands it the first workflow task
     /// once the start has committed (`reserved-poll-handoff`).
+    ///
+    /// `seen` is the run that the caller applied the request's ID and policies
+    /// to. The commit is refused with
+    /// [`CommitResult::CurrentExecutionConflict`] when another run is current by
+    /// then, even a closed one. A caller that looked at no run passes `None`,
+    /// and only an open run refuses its start.
     pub(super) async fn submit_start(
         &self,
         run_key: RunKey,
         command: Command,
+        seen: Option<CurrentRunSeen>,
         reserve_poller: bool,
         outbound: Option<crate::lane::OutboundSubmission>,
     ) -> Result<CommitResult> {
-        self.submit_admitted(run_key, command, reserve_poller, None, None, None, outbound)
-            .await
+        self.submit_admitted(
+            run_key,
+            command,
+            reserve_poller,
+            None,
+            seen.map(crate::lane::WorkflowCheck::Create),
+            None,
+            outbound,
+        )
+        .await
     }
 
     /// Preserve admission/cache lookup and carry owner validation into every lane attempt.

@@ -335,7 +335,7 @@ async fn a_lapsed_owner_admits_nothing_and_is_taken_over() {
 mod system_nexus {
     use super::*;
     use crate::{
-        lane::{OutboundSubmission, verify_system_target},
+        lane::{OutboundSubmission, SystemProof, verify_system_target},
         outbound::{delivery::system_request_record, driver::Attempt},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -385,6 +385,14 @@ mod system_nexus {
         fn after(&self, _: &StoreCall, _: &StoreCompletion) {}
 
         fn synchronous(&self, _: &StoreCall, _: &StoreCompletion) {}
+    }
+
+    /// The proof of a call that proposed a run of its own.
+    fn recorded(record: &tokeira_storage::RequestRecord) -> SystemProof {
+        SystemProof::Recorded {
+            record: Box::new(record.clone()),
+            proposed: RunKey::new(),
+        }
     }
 
     async fn signaled_target() -> (
@@ -507,11 +515,60 @@ mod system_nexus {
         let (closed, observed, ()) = tokio::join!(
             biased;
             lane.submit(key, close),
-            lane.observe_system_request(record, RunKey::new(), submission),
+            lane.observe_system_request(recorded(&record), submission),
             async { assert_eq!(lane.queued_depth(), 2); }
         );
         assert!(matches!(closed.unwrap(), CommitResult::Applied { .. }));
         assert_eq!(observed.unwrap(), None);
+        runtime.shutdown_handle().begin_shutdown();
+    }
+
+    /// A closed run answers only the call whose create lost to it, by the IDs of
+    /// starts and updates that the run itself holds, and not by a signal's
+    /// (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:291-305
+    /// @ v1.32.0). It still answers only while the delivery holds its lease.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_winner_answers_a_lost_create_under_the_lease() {
+        let (store, runtime, epoch, record, submission) = signaled_target().await;
+        let lane = runtime.pick_lane(record.run_key);
+        let close = Command::Terminate(tokeira_kernel::TerminateRequest {
+            first_execution_run_id: None,
+            reason: "closed".into(),
+            details: None,
+            identity: "client".into(),
+            links: Vec::new(),
+            request: request_context("close"),
+            now: OffsetDateTime::now_utc(),
+        });
+        assert!(matches!(
+            lane.submit(record.run_key, close).await.unwrap(),
+            CommitResult::Applied { .. }
+        ));
+        let LoadedRun::Existing(closed) = store.load_run(record.run_key).await.unwrap() else {
+            panic!()
+        };
+        let lost_to = |winner, request_id| SystemProof::LostCreate { winner, request_id };
+        let by_start = lost_to(record.run_key, start_request().request.request_id);
+        for (proof, expected) in [
+            (recorded(&record), None),
+            (by_start.clone(), Some(signaled(&closed))),
+            (lost_to(record.run_key, record.request_id.clone()), None),
+            // The winner has been deleted.
+            (lost_to(RunKey::new(), record.request_id.clone()), None),
+        ] {
+            assert_eq!(
+                lane.observe_system_request(proof, submission.clone())
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        take_over_behind_its_back(&store, epoch).await;
+        let error = lane
+            .observe_system_request(by_start, submission)
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::NotShardOwner>());
         runtime.shutdown_handle().begin_shutdown();
     }
 
@@ -531,19 +588,21 @@ mod system_nexus {
             verify_system_target(
                 &hooked,
                 &runtime.shard_owner,
-                &record,
-                RunKey::new(),
+                &recorded(&record),
                 &submission,
                 runtime.pick_lane(key).max_occ_retries,
             ),
         )
         .await
         .unwrap();
-        assert_eq!(first, Some(record.run_id));
+        assert!(matches!(
+            first,
+            Some(SignalWithStartResult::Signaled { run_id, .. }) if run_id == record.run_id
+        ));
         assert_eq!(
             runtime
                 .pick_lane(key)
-                .observe_system_request(record.clone(), RunKey::new(), submission.clone())
+                .observe_system_request(recorded(&record), submission.clone())
                 .await
                 .unwrap(),
             first
@@ -551,7 +610,7 @@ mod system_nexus {
         take_over_behind_its_back(&store, epoch).await;
         let error = runtime
             .pick_lane(key)
-            .observe_system_request(record.clone(), RunKey::new(), submission)
+            .observe_system_request(recorded(&record), submission)
             .await
             .unwrap_err();
         assert!(error.is::<crate::NotShardOwner>());

@@ -836,7 +836,7 @@ pub enum HistoryEventKind {
         update_name: String,
         /// Event id of the corresponding `WorkflowExecutionUpdateAccepted`.
         accepted_event_id: i64,
-        /// Success result or post-acceptance handler failure.
+        /// Success result, post-acceptance handler failure, or neither.
         outcome: UpdateEventOutcome,
     },
     /// Start without a recorded deadline. New unlimited executions and
@@ -1092,7 +1092,7 @@ pub enum HistoryEventKind {
         update_name: String,
         /// Event id of the update's accepted event.
         accepted_event_id: i64,
-        /// Success result or post-acceptance handler failure.
+        /// Success result, post-acceptance handler failure, or neither.
         outcome: UpdateEventOutcome,
     },
     /// A second caller attached callbacks to an accepted update.
@@ -1446,10 +1446,15 @@ impl HistoryEventKind {
 }
 
 /// Outcome recorded on [`HistoryEventKind::WorkflowExecutionUpdateCompletedV2`]
+/// and [`HistoryEventKind::WorkflowExecutionUpdateCompletedV3`]
 /// — the kernel model of `temporal.api.update.v1.Outcome` (`oneof value
 /// {Payloads success; Failure failure}`; spec speculative-wft K6). A `Failure`
 /// is a COMPLETED update whose handler failed after acceptance, not a
 /// rejection (rejections persist nothing).
+///
+/// Postcard stores the variant by its index, so new variants come last. A
+/// released node reads only the first two: an event that holds `Empty` is
+/// written in a history layout that such a node refuses by its version.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum UpdateEventOutcome {
     /// The update handler returned a result.
@@ -1457,6 +1462,15 @@ pub enum UpdateEventOutcome {
     /// The update handler failed post-acceptance
     /// (`Outcome.Failure` @ v1.31.0).
     Failure(Payload),
+    /// The worker's response set an outcome that holds neither. v1.32.0 checks
+    /// only that a response has an outcome, so this one completes the update,
+    /// is recorded as it was sent, and is what every caller reads
+    /// (`service/history/workflow/update/validation.go:80-88`;
+    /// `service/history/workflow/update/update.go:775-816`;
+    /// `service/history/workflow/mutable_state_impl.go:1535-1580 @ v1.32.0`).
+    /// It is not a success without payloads, which is a different value on the
+    /// wire.
+    Empty,
 }
 
 /// A workflow update's request as it was admitted: the kernel's record of

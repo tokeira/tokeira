@@ -8704,18 +8704,6 @@ fn apply_workflow_command(
                     identity,
                     meta_update_id,
                 } => {
-                    check_update_response(
-                        builder,
-                        &update_id,
-                        meta_update_id.as_deref(),
-                        limits.total_updates,
-                    )?;
-                    let (accepted_event_id, update_name) = builder
-                        .state
-                        .pending_updates
-                        .get(&update_id)
-                        .map(|update| (update.accepted_event_id, update.name.clone()))
-                        .unwrap_or_default();
                     // Failure-capable outcome (Req 7.2): a Response whose
                     // Outcome is a Failure lands as Completed-with-failure —
                     // the handler failed AFTER acceptance; it is not a
@@ -8724,24 +8712,27 @@ fn apply_workflow_command(
                         Some(failure) => UpdateEventOutcome::Failure(failure),
                         None => UpdateEventOutcome::Success(result),
                     };
-                    builder.emit(HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
-                        update_id: update_id.clone(),
-                        // The worker's own meta, not the admitted request's
-                        // (`update/update.go:775-785`,
-                        // `event_factory.go:450-463 @ v1.32.0`).
+                    complete_update(
+                        builder,
+                        update_id,
                         identity,
-                        update_name,
-                        accepted_event_id,
+                        meta_update_id.as_deref(),
                         outcome,
-                    });
-                    builder.state.pending_updates.remove(&update_id);
-                    // Both success and failure outcomes are completions for the
-                    // `TOO_MANY_UPDATES` operand; a rejection above never is
-                    // (`registry.go:220, 382, 496-505 @ v1.31.0`).
-                    builder.state.completed_update_count =
-                        builder.state.completed_update_count.saturating_add(1);
-                    builder.state.completed_updates.insert(update_id);
+                        limits.total_updates,
+                    )?;
                 }
+                UpdateProtocolBody::CompletedWithEmptyOutcome {
+                    update_id,
+                    identity,
+                    meta_update_id,
+                } => complete_update(
+                    builder,
+                    update_id,
+                    identity,
+                    meta_update_id.as_deref(),
+                    UpdateEventOutcome::Empty,
+                    limits.total_updates,
+                )?,
                 UpdateProtocolBody::Rejected {
                     update_id,
                     has_request,
@@ -8867,6 +8858,7 @@ fn apply_message_after_close(
             builder.updates_at_close.insert(update_id);
         }
         UpdateProtocolBody::Completed { update_id, .. }
+        | UpdateProtocolBody::CompletedWithEmptyOutcome { update_id, .. }
         | UpdateProtocolBody::ResponseWithoutOutcome { update_id, .. }
         | UpdateProtocolBody::Unsupported { update_id, .. }
             if !known(builder, &update_id) =>
@@ -8897,6 +8889,7 @@ fn apply_message_after_close(
         UpdateProtocolBody::UnresolvedMessage { .. }
         | UpdateProtocolBody::Accepted { .. }
         | UpdateProtocolBody::Completed { .. }
+        | UpdateProtocolBody::CompletedWithEmptyOutcome { .. }
         | UpdateProtocolBody::ResponseWithoutOutcome { .. }
         | UpdateProtocolBody::Unsupported { .. } => {}
     }
@@ -8957,6 +8950,44 @@ fn attach_update_request_id(
             buffered: false,
         },
     );
+}
+
+/// Complete an accepted update with the outcome that the worker's response
+/// holds, after the checks `1.32.0` makes on the response. What the outcome
+/// holds changes only the event: `1.32.0` handles every outcome alike
+/// (`onResponseMsg`, `service/history/workflow/update/update.go:775-816
+/// @ v1.32.0`).
+fn complete_update(
+    builder: &mut TransitionBuilder,
+    update_id: String,
+    identity: String,
+    meta_update_id: Option<&str>,
+    outcome: UpdateEventOutcome,
+    total_updates: usize,
+) -> Result<(), Reject> {
+    check_update_response(builder, &update_id, meta_update_id, total_updates)?;
+    let (accepted_event_id, update_name) = builder
+        .state
+        .pending_updates
+        .get(&update_id)
+        .map(|update| (update.accepted_event_id, update.name.clone()))
+        .unwrap_or_default();
+    builder.emit(HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+        update_id: update_id.clone(),
+        // The worker's own meta, not the admitted request's
+        // (`update/update.go:775-785`,
+        // `event_factory.go:450-463 @ v1.32.0`).
+        identity,
+        update_name,
+        accepted_event_id,
+        outcome,
+    });
+    builder.state.pending_updates.remove(&update_id);
+    // Every outcome is a completion for the `TOO_MANY_UPDATES` operand; a
+    // rejection never is (`registry.go:220, 382, 496-505 @ v1.31.0`).
+    builder.state.completed_update_count = builder.state.completed_update_count.saturating_add(1);
+    builder.state.completed_updates.insert(update_id);
+    Ok(())
 }
 
 /// The checks `1.32.0` makes on a worker's update response before it reads the
@@ -11462,6 +11493,7 @@ impl TransitionBuilder {
             events_numbered_at_close: u32::try_from(events_numbered_at_close).unwrap_or(u32::MAX),
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         }
     }
 
@@ -11490,6 +11522,7 @@ impl TransitionBuilder {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         }
     }
 }

@@ -1398,6 +1398,10 @@ pub enum UpdateOutcomeDto {
     /// update; serialized as v1.31.0's server-authored `unprocessedUpdateFailure`
     /// (errors_failures.go:18-25 @ v1.31.0; spec speculative-wft Req 9).
     RejectedUnprocessed,
+    /// The worker's response set an outcome that holds neither a success nor a
+    /// failure; serialized as an `Outcome` with no value, not as an absent one
+    /// (`service/history/api/updateworkflow/api.go:276-311 @ v1.32.0`).
+    CompletedEmpty { accepted_event_id: i64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]

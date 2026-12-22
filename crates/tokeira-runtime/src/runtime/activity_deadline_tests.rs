@@ -1120,6 +1120,7 @@ async fn callback_retry_wakes_one_hour_scanner() {
         events_numbered_at_close: 0,
         workflow_task_heartbeat_timed_out: false,
         growth_limits: None,
+        current_run_seen: None,
     };
     store
         .commit_transition(
@@ -1286,6 +1287,7 @@ async fn install_deadline_state<R: RunRepository>(
         events_numbered_at_close: 0,
         workflow_task_heartbeat_timed_out: false,
         growth_limits: None,
+        current_run_seen: None,
     };
     assert!(matches!(
         store

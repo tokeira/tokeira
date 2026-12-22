@@ -287,6 +287,12 @@ shared_property!(
     contract::commits::strategy,
     contract::commits::fence
 );
+shared_property!(
+    storage_contract_memory_starts_after_a_current_run,
+    37,
+    contract::commits::starts_strategy,
+    contract::commits::starts
+);
 
 shared_property!(
     storage_contract_memory_projection_pages,

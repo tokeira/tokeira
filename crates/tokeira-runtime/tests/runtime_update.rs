@@ -563,6 +563,118 @@ async fn terminal_update_outcome_survives_runtime_recreation() -> Result<()> {
     Ok(())
 }
 
+// The worker's response sets an outcome that holds neither a success nor a
+// failure. Every reader gets that outcome from the completed event: the caller
+// that waits, a repeat of the update, and a poll after a restart
+// (update/update.go:775-816, mutable_state_impl.go:1535-1580 @ v1.32.0).
+// Feature: v132-lifecycle-fidelity, Property 36: every reader gets the outcome that the worker sent
+#[tokio::test]
+async fn an_empty_update_outcome_reaches_every_reader() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let runtime = Arc::new(make_runtime(store.clone()));
+    let namespace_id = NamespaceId::new();
+    let workflow_id = WorkflowId("update-empty-outcome".into());
+    let run_key = start_workflow(&runtime, namespace_id, workflow_id.clone(), "queue-a").await?;
+
+    let update = |runtime: Arc<TokeiraRuntime<InMemoryStore>>, request_id: &'static str| {
+        let workflow_id = workflow_id.clone();
+        async move {
+            runtime
+                .update_workflow(
+                    ExecutionRef {
+                        namespace_id,
+                        workflow_id,
+                        run_id: None,
+                    },
+                    tokeira_kernel::AdmittedUpdateRequest::new(
+                        "update-1".to_string(),
+                        "set-value".to_string(),
+                        payloads("input"),
+                    ),
+                    request_context(request_id),
+                    Duration::seconds(10),
+                    UpdateWaitPolicy::Completed,
+                    0,
+                    false,
+                )
+                .await
+        }
+    };
+    let caller = tokio::spawn(update(runtime.clone(), "first"));
+
+    wait_for_pending_update(&store, run_key, "update-1").await?;
+    let task = poll_wft(&runtime, workflow_queue(namespace_id, "queue-a")).await?;
+    runtime
+        .complete_workflow_task(WorkflowTaskCompletedRequest {
+            client_discards_speculative_with_events: false,
+            token: task.token,
+            identity: WorkerIdentity("worker-a".into()),
+            sdk_metadata: None,
+            metering_metadata: None,
+            worker_version: None,
+            versioning_behavior: tokeira_kernel::VersioningBehavior::Unspecified,
+            deployment_version: None,
+            worker_deployment_name: None,
+            sticky: None,
+            commands: vec![
+                WorkflowCommand::ProtocolMessage {
+                    message_id: "msg-accept-update-1".into(),
+                    body: UpdateProtocolBody::Accepted {
+                        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                            "update-1".to_string(),
+                            "set-value".to_string(),
+                            payloads("input"),
+                        )),
+                        update_id: "update-1".into(),
+                        sequencing_event_id: 1,
+                    },
+                },
+                WorkflowCommand::ProtocolMessage {
+                    message_id: "msg-complete-update-1".into(),
+                    body: UpdateProtocolBody::CompletedWithEmptyOutcome {
+                        update_id: "update-1".into(),
+                        identity: "worker-a".into(),
+                        meta_update_id: Some("update-1".into()),
+                    },
+                },
+            ],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
+            force_new_workflow_task: false,
+            limits: Default::default(),
+            delivered_update_ids: vec!["update-1".into()],
+            request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
+            now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
+            command_sizes: Vec::new(),
+        })
+        .await?;
+
+    let waited = caller.await.unwrap()?;
+    let expected = Some(UpdateOutcome::CompletedEmpty {
+        accepted_event_id: 5,
+    });
+    assert_eq!(waited.stage, UpdateLifecycleStage::Completed);
+    assert_eq!(waited.outcome, expected);
+
+    let repeated = update(runtime.clone(), "second").await?;
+    assert_eq!(repeated.stage, UpdateLifecycleStage::Completed);
+    assert_eq!(repeated.outcome, expected);
+
+    let restarted = make_runtime(store.clone())
+        .poll_workflow_update(
+            waited.workflow_execution,
+            "update-1".into(),
+            UpdateWaitPolicy::Completed,
+            Duration::seconds(10),
+        )
+        .await?;
+    assert_eq!(restarted.stage, UpdateLifecycleStage::Completed);
+    assert_eq!(restarted.outcome, expected);
+    Ok(())
+}
+
 #[tokio::test]
 async fn poll_update_is_read_only_for_known_and_unknown_updates() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());

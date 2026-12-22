@@ -713,6 +713,36 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - DONE. Describe checks cover start and cancellation states and reasons
       and preserve the scheduled callback response.
     - _Requirements: 30.7_
+- [x] 25. Answer a lost signal-with-start from the winning run, and return an empty
+  update outcome as sent.
+  - [x] 25.1 Answer a signal-with-start whose create loses from the winning run.
+    - DONE. Property 26 covers three conflict policies, two reuse policies and
+      a winner that holds the ID in one of five ways or not at all, open or
+      closed and chained or not. The store's refusal carries no request IDs, as the
+      DSQL store's never does. Further checks cover a lost replacement and a
+      delivery to the system endpoint whose winner closes or whose lease is
+      lost.
+    - _Requirements: 21.3, 21.4_
+  - [x] 25.2 Complete an update whose outcome is set but empty.
+    - DONE. Property 36 compares the run with the one that a success leaves,
+      for an update accepted earlier, in the same task and after a restart.
+      Literal bytes pin the stored batch, and a gRPC check follows the outcome
+      from the worker's response to the caller, a repeat, a poll and history.
+    - _Requirements: 20.13_
+  - [x] 25.3 Answer every lost create on the system endpoint in its own round, and
+    repeat a call that loses until its deadline.
+    - DONE. Property 26 now covers a winner that holds the ID through an update, a
+      winner whose successor is current or reserved, creates lost in later rounds,
+      a call that only loses, and a delivery whose answer is lost. Property 6
+      covers a rejection without a failure.
+    - _Requirements: 4.1, 21.4, 21.5_
+  - [x] 25.4 Refuse a start for a current run that its caller didn't see.
+    - DONE. Property 37 runs over both stores' create rule and over the three client
+      calls with every policy pair and every way that a winner holds the ID. Further
+      checks cover a schedule's action, a replacement whose start commits alone, a
+      start after a closed run without a race, and a reserved successor. The DSQL
+      store's cases pass on an ephemeral cluster.
+    - _Requirements: 21.6_
 
 ## Task Dependency Graph
 
@@ -741,7 +771,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "12.1": ["11.10"], "12.2": ["11.10"], "12.3": ["11.8"],
   "12.4": [], "12.5": [], "12.6": ["11.8"], "12.7": ["12.1", "12.2"],
   "12.8": ["12.4"], "12.9": ["12.7"], "12.10": ["12.7"], "12.11": ["12.9"],
-  "13.1": [], "13.2": ["13.1"], "13.3": ["13.2"]
+  "13.1": [], "13.2": ["13.1"], "13.3": ["13.2"],
+  "25.1": ["1.30"], "25.2": ["1.29"], "25.3": ["25.1"],
+  "25.4": ["25.1"]
 }
 ```
 
@@ -753,7 +785,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   review correction adds beside it), for the update callback check that a Phase B
   review correction places after the update limits, and for two refusals in existing
   validation: a reserved queue on an activity's schedule or options update, and an
-  update response without an outcome (tasks 1.28 and 1.29).
+  update response without an outcome (tasks 1.28 and 1.29). Task 25.2 adds the
+  completion with an empty outcome.
 - Task 3.7 does not depend on Phase B: the schedule pause-interaction suites, the
   only ones that needed the pause override, are outside this campaign
   (Requirement 11).

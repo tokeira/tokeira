@@ -155,7 +155,14 @@ async fn replacement_pair_refusal_and_failure_leave_both_runs_unchanged() -> Res
             .await
             .unwrap_err();
         if mode == 3 {
-            assert_eq!(repo.pair_keys.lock().unwrap().len(), 5);
+            let attempts = repo.pair_keys.lock().unwrap().len();
+            if kind == 2 {
+                // A signal-with-start goes on until its deadline
+                // (`service/history/handler.go:1014-1042 @ v1.32.0`).
+                assert!(attempts > 5, "{attempts}");
+            } else {
+                assert_eq!(attempts, 5);
+            }
             assert!(!error.to_string().contains(&old.run_key.0.to_string()));
             assert!(!error.to_string().contains("injected pair refusal"));
         }
@@ -201,6 +208,36 @@ async fn replacement_re_resolves_when_contender_moves_current_before_pair() -> R
     assert!(
         matches!(task.await??, StartWorkflowResult::Started { run_id, .. } if run_id == next.run_id)
     );
+    assert_replaced(&repo, &competing, next.run_id).await?;
+    assert_eq!(repo.pair_keys.lock().unwrap().len(), 3);
+    Ok(())
+}
+
+/// A lost replacement applies the policies again even when the run that won
+/// records this call's request ID: v1.32.0 replaces a running workflow by
+/// updating it, and compares request IDs only when a create loses
+/// (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:117-151, 291-305
+/// @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn lost_signal_with_start_replacement_ignores_the_winners_request_id() -> Result<()> {
+    let repo = Arc::new(ExplorationRepo::default());
+    let caller = runtime(repo.clone());
+    let contender = runtime(repo.clone());
+    let old = current_request("replace-same-id");
+    caller.start_workflow(old.clone()).await?;
+    let next = replacement(&old, "same-id");
+    let (entered, at_pair) = oneshot::channel();
+    let (resume, resumed) = oneshot::channel();
+    *repo.pair_before_pause.lock().unwrap() = Some((entered, resumed));
+    let submitted = next.clone();
+    let task = tokio::spawn(async move { call_replacement(&caller, submitted, 2).await });
+    at_pair.await?;
+    let competing = replacement(&old, "same-id");
+    contender
+        .start_workflow_with_policy(competing.clone())
+        .await?;
+    resume.send(()).unwrap();
+    assert_eq!(task.await??, next.run_id);
     assert_replaced(&repo, &competing, next.run_id).await?;
     assert_eq!(repo.pair_keys.lock().unwrap().len(), 3);
     Ok(())

@@ -49,8 +49,8 @@ use async_trait::async_trait;
 use smallvec::SmallVec;
 use tokeira_clock::{Clock, system_clock};
 use tokeira_kernel::{
-    ActivityOp, Command, DispatchOp, HistoryEvent, HistoryEventKind, Kernel, LoadedRun,
-    StartRequest, WorkflowState,
+    ActivityOp, Command, CurrentRunSeen, DispatchOp, HistoryEvent, HistoryEventKind, Kernel,
+    LoadedRun, StartRequest, WorkflowState,
 };
 use tokeira_observability::{
     ChannelTraceContext, ErrorBiasedSamplingReason, NotShardOwnerOperationLabel, RetryOutcomeLabel,
@@ -73,6 +73,7 @@ use crate::{
     UpdateRegistry, UpdateResolution,
     broker::ReservedPoller,
     metrics as runtime_metrics,
+    runtime::SignalWithStartResult,
     shard::ShardOwner,
     successor::{SuccessorPlan, build_successor_start},
 };
@@ -247,12 +248,37 @@ struct OutboundMetadataRequest {
     reply: oneshot::Sender<Result<CommitResult>>,
 }
 
+/// Why an existing run may answer a system delivery that commits nothing new.
+#[derive(Clone, Debug)]
+pub(crate) enum SystemProof {
+    /// The operation's request record names the run. `proposed` is the run that
+    /// this delivery would itself start.
+    Recorded {
+        record: Box<RequestRecord>,
+        proposed: RunKey,
+    },
+    /// The store refused this delivery's create in favour of `winner`. The run
+    /// answers if its own request IDs hold `request_id`, whatever its status.
+    LostCreate {
+        winner: RunKey,
+        request_id: tokeira_types::RequestId,
+    },
+}
+
+impl SystemProof {
+    fn run_key(&self) -> RunKey {
+        match self {
+            Self::Recorded { record, .. } => record.run_key,
+            Self::LostCreate { winner, .. } => *winner,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct SystemObservation {
-    record: RequestRecord,
-    proposed: RunKey,
+    proof: SystemProof,
     submission: OutboundSubmission,
-    reply: oneshot::Sender<Result<Option<RunId>>>,
+    reply: oneshot::Sender<Result<Option<SignalWithStartResult>>>,
 }
 
 /// One unit of work in a run's queue. Outbound metadata commits share the
@@ -273,7 +299,7 @@ impl std::fmt::Debug for LaneItem {
                 .finish_non_exhaustive(),
             Self::SystemObservation(request) => formatter
                 .debug_tuple("SystemObservation")
-                .field(&request.record.run_key)
+                .field(&request.proof.run_key())
                 .finish(),
             Self::OutboundMetadata(request) => formatter
                 .debug_tuple("OutboundMetadata")
@@ -536,20 +562,19 @@ impl LaneHandle {
         self.send(message, received).await
     }
 
-    /// Queue verification behind earlier commands on this run. The lane
-    /// reads the image after dequeue so its own writes cannot consume the
-    /// observation's OCC budget. A closed target needs policy resolution.
+    /// Answer a system delivery from an existing run while the delivery still
+    /// holds its lease. Queue the check behind earlier commands on this run. The
+    /// lane reads the image after dequeue so its own writes cannot consume the
+    /// observation's OCC budget. `None` leaves the call to the policies.
     pub(crate) async fn observe_system_request(
         &self,
-        record: RequestRecord,
-        proposed: RunKey,
+        proof: SystemProof,
         submission: OutboundSubmission,
-    ) -> Result<Option<RunId>> {
+    ) -> Result<Option<SignalWithStartResult>> {
         let (reply, received) = oneshot::channel();
-        self.reserve(record.run_key)?
+        self.reserve(proof.run_key())?
             .enqueue(LaneItem::SystemObservation(Box::new(SystemObservation {
-                record,
-                proposed,
+                proof,
                 submission,
                 reply,
             })));
@@ -748,6 +773,9 @@ pub(crate) enum WorkflowCheck {
     Completion(crate::CompletionDeployment),
     /// A late refusal must never clear a successor's sticky cache.
     ResetSpeculativeSticky(tokeira_types::WorkflowTaskToken),
+    /// The run that a start's caller saw as the workflow's current one. It joins
+    /// the start's transition, and the store compares it in the commit.
+    Create(CurrentRunSeen),
     /// Only inferred pins depend on a particular pre-merge run image.
     /// An eligible request can reactivate the committed target even if the
     /// mask selects only priority.
@@ -792,7 +820,9 @@ impl WorkflowCheck {
                 }
                 Ok(())
             }
-            Self::Options {
+            // No loaded image answers this: the current run is another run's.
+            Self::Create(_)
+            | Self::Options {
                 inferred_at: None, ..
             } => Ok(()),
             Self::Options {
@@ -1448,43 +1478,65 @@ where
     slot
 }
 
-/// Confirm the recorded request without appending history. An outside
-/// writer can still invalidate the target sequence. Keep the same leases
+/// Confirm `proof` without appending history, and return the run's answer. An
+/// outside writer can still invalidate the target sequence. Keep the same leases
 /// and pending attempt through every reload and guarded no-op.
 pub(crate) async fn verify_system_target<R: RunRepository + 'static>(
     repo: &R,
     owner: &Arc<RwLock<ShardOwner>>,
-    record: &RequestRecord,
-    proposed: RunKey,
+    proof: &SystemProof,
     submission: &OutboundSubmission,
     max_occ_retries: u32,
-) -> Result<Option<RunId>> {
+) -> Result<Option<SignalWithStartResult>> {
+    let run_key = proof.run_key();
     let home = submission.attempt.acquisition.shard_id;
     submission.attempt.validate(owner)?;
     let _permit = crate::serving_gate::admit(owner, home).await?;
     let mut retries = 0;
     loop {
         submission.attempt.validate(owner)?;
-        let LoadedRun::Existing(target) = repo.load_outbound_source(record.run_key).await? else {
-            anyhow::bail!("system Nexus target unavailable")
+        let target = match (repo.load_outbound_source(run_key).await?, proof) {
+            (LoadedRun::Existing(target), _) => target,
+            // A winner that has been deleted by now leaves the workflow ID free.
+            (LoadedRun::Absent, SystemProof::LostCreate { .. }) => return Ok(None),
+            (LoadedRun::Absent, SystemProof::Recorded { .. }) => {
+                anyhow::bail!("system Nexus target unavailable")
+            }
         };
-        anyhow::ensure!(
-            target.namespace_id == record.namespace_id
-                && target.workflow_id == record.workflow_id
-                && target.run_id == record.run_id
-                && target.transition_seq >= record.first_seen_transition_seq,
-            "system Nexus target record mismatch"
-        );
-        // Only a retransmission can observe its own successful start after
-        // close. A new invocation must apply reuse policy, even when this
-        // attempt recorded the signal (service/history/api/workflow_id_dedup.go:48-76 @ v1.32.0).
-        if !target.status.is_open()
-            && !(record.run_key == proposed
-                && crate::outbound::delivery::committed_by_attempt(record, submission.authority))
-        {
-            return Ok(None);
+        match proof {
+            SystemProof::Recorded { record, proposed } => {
+                anyhow::ensure!(
+                    target.namespace_id == record.namespace_id
+                        && target.workflow_id == record.workflow_id
+                        && target.run_id == record.run_id
+                        && target.transition_seq >= record.first_seen_transition_seq,
+                    "system Nexus target record mismatch"
+                );
+                // Only a retransmission can observe its own successful start after
+                // close. A new invocation must apply reuse policy, even when this
+                // attempt recorded the signal (service/history/api/workflow_id_dedup.go:48-76 @ v1.32.0).
+                if !target.status.is_open()
+                    && !(record.run_key == *proposed
+                        && crate::outbound::delivery::committed_by_attempt(
+                            record,
+                            submission.authority,
+                        ))
+                {
+                    return Ok(None);
+                }
+            }
+            // A create that lost to this run is answered from it whatever its
+            // status, and from its own IDs, not from the request record: an
+            // update's ID has no record, and a later start with the same ID
+            // takes the record over
+            // (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:291-305 @ v1.32.0).
+            SystemProof::LostCreate { request_id, .. } => {
+                if !crate::runtime::run_records_request(repo, &target, request_id).await? {
+                    return Ok(None);
+                }
+            }
         }
-        let first = target.first_execution_run_id.unwrap_or(target.run_id);
+        let answer = crate::runtime::signaled(&target);
         let observation = Box::new(tokeira_kernel::Transition {
             expected_seq: target.transition_seq,
             next_state: target,
@@ -1497,11 +1549,12 @@ pub(crate) async fn verify_system_target<R: RunRepository + 'static>(
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         });
         submission.attempt.validate(owner)?;
         let result = single_commit(
             repo,
-            record.run_key,
+            run_key,
             home,
             observation,
             Some(submission),
@@ -1512,7 +1565,7 @@ pub(crate) async fn verify_system_target<R: RunRepository + 'static>(
         match result {
             CommitResult::Applied { .. } => {
                 submission.attempt.validate(owner)?;
-                return Ok(Some(first));
+                return Ok(Some(answer));
             }
             CommitResult::Conflict { .. } if retries < max_occ_retries => retries += 1,
             _ => anyhow::bail!("system Nexus target observation conflicted"),
@@ -1670,8 +1723,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                 let result = verify_system_target(
                     repo,
                     shard_owner,
-                    &request.record,
-                    request.proposed,
+                    &request.proof,
                     &request.submission,
                     config.max_occ_retries,
                 )
@@ -2050,6 +2102,16 @@ async fn run_activation_with_cache<K, R, P, C>(
                                         tokeira_kernel::UpdateEventOutcome::Failure(failure) => {
                                             UpdateResolution::Rejected {
                                                 failure: failure.clone(),
+                                            }
+                                        }
+                                        // The payloads only wake the waiter: it
+                                        // reads the empty outcome from the
+                                        // committed event, as every completed
+                                        // waiter does
+                                        // (`wait_for_update_stage_with_receiver`).
+                                        tokeira_kernel::UpdateEventOutcome::Empty => {
+                                            UpdateResolution::Completed {
+                                                result: Default::default(),
                                             }
                                         }
                                     };
@@ -3008,6 +3070,9 @@ where
         // The store checks the commit's growth against these limits and writes
         // nothing of a commit over one (`run-growth-limits`).
         transition.growth_limits = Some(crate::run_growth::run_growth_limits());
+        if let Some(WorkflowCheck::Create(seen)) = workflow_check {
+            transition.current_run_seen = Some(*seen);
+        }
         transition_span.record("tokeira.run_id", transition.next_state.run_id.0.to_string());
         transition_span.record(
             "tokeira.workflow_type",
@@ -3218,7 +3283,7 @@ where
             }
             CommitResult::CurrentExecutionConflict {
                 existing_run_key,
-                existing_status,
+                existing_open,
                 request_ids,
             } => {
                 // A current-execution conflict is terminal, not a stale-base OCC
@@ -3227,7 +3292,7 @@ where
                 // the start path resolves it by the request's conflict policy.
                 return Ok(LaneOutcome::bare(CommitResult::CurrentExecutionConflict {
                     existing_run_key,
-                    existing_status,
+                    existing_open,
                     request_ids,
                 }));
             }
@@ -4057,6 +4122,7 @@ mod tests {
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
                     growth_limits: None,
+                    current_run_seen: None,
                 });
             }
 
@@ -4108,6 +4174,7 @@ mod tests {
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             })
         }
     }
@@ -4944,6 +5011,7 @@ mod tests {
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             })
         }
     }
@@ -4981,6 +5049,7 @@ mod tests {
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             })
         }
     }

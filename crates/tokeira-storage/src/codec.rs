@@ -17,7 +17,8 @@
 //! redirect counter on either task start, nonzero routing revisions, command
 //! annotations, child-only requests, external cancel reasons, Nexus cancellation
 //! failures, child overrides, true build inheritance flags, versioned starts
-//! with builds or source stamps and starts with a recorded execution deadline.
+//! with builds or source stamps, starts with a recorded execution deadline and
+//! completed updates whose outcome is set but empty.
 //! One such event selects TKH3 for the whole batch and at least version 9 for
 //! snapshots containing it. An unlimited start keeps TKH2 and snapshot version
 //! 8 unless another field requires a newer layout. Other batches keep their
@@ -1542,6 +1543,15 @@ pub(crate) fn requires_v3(event: &HistoryEvent) -> bool {
             } => versioning_info.as_ref().is_some_and(|info| {
                 info.last_notified_revision != 0 || info.declined_revision != 0
             }),
+            // The frozen events hold the live outcome type, whose first two
+            // variants are all that a TKH2 reader knows. Inside TKH2 a third
+            // would be an unknown variant in a layout that reader accepts.
+            tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+                outcome, ..
+            }
+            | tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                outcome, ..
+            } => matches!(outcome, tokeira_kernel::UpdateEventOutcome::Empty),
             _ => false,
         }
 }
@@ -2045,6 +2055,73 @@ mod tests {
         ];
         assert_eq!(encode_history_events(&batch).unwrap(), frozen);
         assert_eq!(decode_history_events(run_key(), &frozen).unwrap(), batch);
+    }
+
+    #[test]
+    fn frozen_empty_update_outcome_alone_selects_tkh3() {
+        let batch = decode_history_events(
+            run_key(),
+            &unhex(concat!(
+                "b390ada20501",
+                "10e41e01000000000000004301750677",
+                "6f726b6572037365740e020000",
+            )),
+        )
+        .unwrap();
+        assert_eq!(
+            batch[0].kind,
+            HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                update_id: "u".into(),
+                identity: "worker".into(),
+                update_name: "set".into(),
+                accepted_event_id: 7,
+                outcome: tokeira_kernel::UpdateEventOutcome::Empty,
+            }
+        );
+        let bytes = encode_history_events(&batch).unwrap();
+        assert_eq!(
+            hex(&bytes),
+            "b390ada2050110e41e010000000000000043017506776f726b6572037365740e020000"
+        );
+        assert_eq!(
+            history_batch_encoded_len(&batch).unwrap(),
+            bytes.len() as i64
+        );
+        // A release that knows only the earlier layouts refuses the batch by
+        // its version, before it reads an outcome it has no variant for.
+        let error = envelope_payload(
+            "history_batch.events_data",
+            &[
+                HISTORY_BATCH_ENVELOPE_VERSION,
+                PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION,
+            ],
+            run_key(),
+            &bytes,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast::<BlobFormatError>().unwrap().observed,
+            HISTORY_BATCH_V3
+        );
+
+        let completed = |outcome| HistoryEvent {
+            kind: HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+                update_id: "u".into(),
+                update_name: "set".into(),
+                accepted_event_id: 7,
+                outcome,
+            },
+            ..batch[0].clone()
+        };
+        assert!(requires_v3(&completed(
+            tokeira_kernel::UpdateEventOutcome::Empty
+        )));
+        for outcome in [
+            tokeira_kernel::UpdateEventOutcome::Success(Payloads::default()),
+            tokeira_kernel::UpdateEventOutcome::Failure(tokeira_types::Payload::new(vec![1])),
+        ] {
+            assert!(!requires_v3(&completed(outcome)));
+        }
     }
 
     #[test]

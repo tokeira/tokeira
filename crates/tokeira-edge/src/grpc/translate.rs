@@ -4750,7 +4750,9 @@ fn go_decode_reason(error: prost::DecodeError) -> &'static str {
 /// `Failure`; a `Failure` outcome is a COMPLETED update whose handler failed
 /// post-acceptance — NOT a rejection (rejections arrive as `Rejection`
 /// messages; spec speculative-wft Req 7.2,
-/// mutable_state_impl.go:5288-5378 @ v1.31.0).
+/// mutable_state_impl.go:5288-5378 @ v1.31.0). An `Outcome` that is set but
+/// holds neither completes the update too: v1.32.0 checks only that it is set
+/// (`validateResponseMsg`, `update/validation.go:80-88 @ v1.32.0`).
 pub(super) fn update_message_body(
     kind: &str,
     value: &[u8],
@@ -4792,10 +4794,14 @@ pub(super) fn update_message_body(
             let identity = response.meta.map(|meta| meta.identity).unwrap_or_default();
             // A response without an outcome reaches the run, which fails the
             // workflow task after the update's state and meta checks
-            // (`update/validation.go:80-88 @ v1.32.0`). An outcome that is set but
-            // holds neither a success nor a failure gets the same answer, because a
-            // completed event has no form for it. v1.32.0 records it as it is.
-            match response.outcome.and_then(|outcome| outcome.value) {
+            // (`update/validation.go:80-88 @ v1.32.0`).
+            let Some(outcome) = response.outcome else {
+                return Ok(tokeira_kernel::UpdateProtocolBody::ResponseWithoutOutcome {
+                    update_id: protocol_instance_id,
+                    meta_update_id,
+                });
+            };
+            match outcome.value {
                 Some(
                     tokeira_proto::public::temporal::api::update::v1::outcome::Value::Success(
                         payloads,
@@ -4818,16 +4824,23 @@ pub(super) fn update_message_body(
                     identity,
                     meta_update_id,
                 }),
-                None => Ok(tokeira_kernel::UpdateProtocolBody::ResponseWithoutOutcome {
-                    update_id: protocol_instance_id,
-                    meta_update_id,
-                }),
+                None => Ok(
+                    tokeira_kernel::UpdateProtocolBody::CompletedWithEmptyOutcome {
+                        update_id: protocol_instance_id,
+                        identity,
+                        meta_update_id,
+                    },
+                ),
             }
         }
         "Rejection" => {
             let rejection =
                 tokeira_proto::public::temporal::api::update::v1::Rejection::decode(value)
                     .map_err(go_decode_reason)?;
+            // A worker may reject without saying why. v1.32.0 accepts that and
+            // ends the update with a failure outcome that holds no failure
+            // (service/history/workflow/update/validation.go:92-96,
+            // update.go:745-790 @ v1.32.0).
             Ok(tokeira_kernel::UpdateProtocolBody::Rejected {
                 update_id: protocol_instance_id,
                 has_request: rejection.rejected_request.is_some(),
@@ -4835,12 +4848,7 @@ pub(super) fn update_message_body(
                     .failure
                     .as_ref()
                     .map(failure_to_payload)
-                    .unwrap_or_else(|| {
-                        failure_to_payload(&failure_proto::Failure {
-                            message: "update rejected".to_string(),
-                            ..Default::default()
-                        })
-                    }),
+                    .unwrap_or_else(absent_failure_payload),
             })
         }
         _ => {
@@ -10115,6 +10123,13 @@ pub fn update_response_to_proto(
 ) -> workflowservice::UpdateWorkflowExecutionResponse {
     use tokeira_proto::public::temporal::api::update::v1 as update;
 
+    // A rejection without a failure. The client reads an empty failure for it,
+    // as Go writes a oneof whose message is nil.
+    let gave_no_failure = matches!(
+        &resp.outcome,
+        Some(crate::translate::UpdateOutcomeDto::Rejected { failure, .. })
+            if payload_to_optional_failure(failure).is_none()
+    );
     let outcome = match resp.outcome {
         Some(crate::translate::UpdateOutcomeDto::Completed { result, .. }) => {
             Some(update::Outcome {
@@ -10138,19 +10153,24 @@ pub fn update_response_to_proto(
         Some(crate::translate::UpdateOutcomeDto::RejectedUnprocessed) => Some(update::Outcome {
             value: Some(update::outcome::Value::Failure(unprocessed_update_failure())),
         }),
+        Some(crate::translate::UpdateOutcomeDto::CompletedEmpty { .. }) => {
+            Some(update::Outcome { value: None })
+        }
         None => None,
     };
 
     // v1.32.0 selects the workflow link for a completed failure outcome, even
     // when acceptance preceded the failure; stage and outcome are the public
-    // discriminants (service/history/api/updateworkflow/api.go:278-312 @ v1.32.0).
+    // discriminants. It asks for the failure itself, so an outcome without a
+    // value and a rejection without a failure both link to the accepted event
+    // (service/history/api/updateworkflow/api.go:278-312 @ v1.32.0).
     let link = if matches!(
         resp.stage,
         crate::translate::UpdateLifecycleStageDto::Completed
-    ) && outcome
-        .as_ref()
-        .is_some_and(|outcome| matches!(&outcome.value, Some(update::outcome::Value::Failure(_))))
-    {
+    ) && !gave_no_failure
+        && outcome.as_ref().is_some_and(|outcome| {
+            matches!(&outcome.value, Some(update::outcome::Value::Failure(_)))
+        }) {
         Some(proto_common::Link {
             variant: Some(proto_common::link::Variant::Workflow(
                 proto_common::link::Workflow {

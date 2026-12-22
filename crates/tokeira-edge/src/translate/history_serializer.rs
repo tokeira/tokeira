@@ -560,12 +560,13 @@ fn update_completed_attributes(
     outcome: &tokeira_kernel::UpdateEventOutcome,
 ) -> Attributes {
     let value = match outcome {
-        tokeira_kernel::UpdateEventOutcome::Success(result) => {
-            proto_update::outcome::Value::Success(payloads_from_domain(result))
-        }
-        tokeira_kernel::UpdateEventOutcome::Failure(failure) => {
-            proto_update::outcome::Value::Failure(payload_to_failure(failure))
-        }
+        tokeira_kernel::UpdateEventOutcome::Success(result) => Some(
+            proto_update::outcome::Value::Success(payloads_from_domain(result)),
+        ),
+        tokeira_kernel::UpdateEventOutcome::Failure(failure) => Some(
+            proto_update::outcome::Value::Failure(payload_to_failure(failure)),
+        ),
+        tokeira_kernel::UpdateEventOutcome::Empty => None,
     };
     Attributes::WorkflowExecutionUpdateCompletedEventAttributes(
         history::WorkflowExecutionUpdateCompletedEventAttributes {
@@ -573,7 +574,7 @@ fn update_completed_attributes(
                 update_id: update_id.to_string(),
                 identity: identity.to_string(),
             }),
-            outcome: Some(proto_update::Outcome { value: Some(value) }),
+            outcome: Some(proto_update::Outcome { value }),
             accepted_event_id,
         },
     )
@@ -3144,7 +3145,8 @@ mod tests {
                 ),
             )
         };
-        let completed = |identity: &str| {
+        let success = proto_update::outcome::Value::Success(payloads_from_domain(&args));
+        let completed = |identity: &str, value: Option<proto_update::outcome::Value>| {
             (
                 enums::EventType::WorkflowExecutionUpdateCompleted as i32,
                 Attributes::WorkflowExecutionUpdateCompletedEventAttributes(
@@ -3153,11 +3155,7 @@ mod tests {
                             update_id: "update".into(),
                             identity: identity.into(),
                         }),
-                        outcome: Some(proto_update::Outcome {
-                            value: Some(proto_update::outcome::Value::Success(
-                                payloads_from_domain(&args),
-                            )),
-                        }),
+                        outcome: Some(proto_update::Outcome { value }),
                         accepted_event_id: 8,
                     },
                 ),
@@ -3217,7 +3215,7 @@ mod tests {
                 accepted_event_id: 8,
                 outcome: outcome.clone(),
             }),
-            completed("")
+            completed("", Some(success.clone()))
         );
         assert_eq!(
             render(HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
@@ -3227,7 +3225,18 @@ mod tests {
                 accepted_event_id: 8,
                 outcome,
             }),
-            completed("worker")
+            completed("worker", Some(success))
+        );
+        // The outcome is set, and holds nothing.
+        assert_eq!(
+            render(HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                update_id: "update".into(),
+                identity: "worker".into(),
+                update_name: "handler".into(),
+                accepted_event_id: 8,
+                outcome: tokeira_kernel::UpdateEventOutcome::Empty,
+            }),
+            completed("worker", None)
         );
     }
 

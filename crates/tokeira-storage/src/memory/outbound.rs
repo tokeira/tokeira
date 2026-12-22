@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     DeliveryGuard, IntentKey, IntentRetirement, OperationRow, OutboundPage, RecoveryError,
-    ScanBound,
+    ScanBound, api::current_run_refuses,
 };
 use tokeira_kernel::{OperationKey, OperationKind};
 
@@ -286,10 +286,14 @@ impl InMemoryStore {
             match store.conflict_policy {
                 CurrentExecutionConflictPolicy::Reject
                 | CurrentExecutionConflictPolicy::AllowAfterClose => {
-                    if let Some(existing_run) = store.current_open.get(&workflow_key)
-                        && *existing_run != run_key
+                    if let Some(existing_run) = store.current_execution.get(&workflow_key)
                         && let Some(existing_state) = store.runs.get(existing_run)
-                        && existing_state.status.is_open()
+                        && current_run_refuses(
+                            transition.current_run_seen,
+                            run_key,
+                            *existing_run,
+                            existing_state.status.is_open(),
+                        )
                     {
                         storage_metrics::record_commit_transition_duration(
                             namespace.clone(),
@@ -298,12 +302,13 @@ impl InMemoryStore {
                         );
                         storage_metrics::record_storage_operation("commit_transition", "conflict");
                         // Report the current-execution collision (not deny): the
-                        // runtime resolves it by the request's
-                        // WorkflowIdConflictPolicy. Distinct from a transient
-                        // `Conflict` so the lane does not OCC-retry it.
+                        // runtime applies the request's ID and policies to that
+                        // run. Distinct from a transient `Conflict` so the lane
+                        // does not OCC-retry it. A reserved successor was refused
+                        // for above, before this comparison.
                         return Ok(CommitResult::CurrentExecutionConflict {
                             existing_run_key: *existing_run,
-                            existing_status: existing_state.status,
+                            existing_open: existing_state.status.is_open(),
                             request_ids: existing_state
                                 .request_id_infos
                                 .iter()

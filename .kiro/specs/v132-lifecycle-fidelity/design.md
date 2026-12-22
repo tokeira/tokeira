@@ -595,6 +595,45 @@ the run, as the request-id link in place of the start event's (Req 21.2).
 (`startworkflow/api.go:119-160, 182-221, 254-271, 338-359`,
 `multioperation/api.go:235-283, 354-367 @ v1.32.0`).
 
+A signal-with-start consults the map in one place only: when the store refuses its
+create because another run is current. `answer_from_create_winner`
+(`crates/tokeira-runtime/src/runtime/lifecycle.rs`) then loads that run and answers
+from it when `recorded_request` finds the id (Req 21.4). It reads the run, not the
+refusal, whose `request_ids` the DSQL store always leaves empty. The call answers in
+the round that the store refused, because by the next one the winner can have closed
+and another run can be current or reserved. A delivery to the system endpoint must
+also prove that its node still owns the target workflow. The winner's lane therefore
+reads the map (`observe_system_request` with `SystemProof::LostCreate`,
+`crates/tokeira-runtime/src/lane.rs`) and answers only once an empty commit under both
+of the delivery's leases has confirmed the state that it read. A refused replacement of
+a running workflow never consults the map.
+
+The delivery's proof on both sides is the request record, except where the run holds
+the id without one: an update's id has no record, and a later start with the same id
+takes the record over. `request_held_by`
+(`crates/tokeira-runtime/src/publisher/outbound/system_nexus.rs`) then finds the id in
+the run itself. No record of the answer is written, so a delivery whose answer was
+lost runs the whole call again (Req 21.4).
+
+Every start under the policies tells the store which run it applied them to (Req 21.6).
+`resolve_conflict` returns that as `CurrentRunSeen` with
+`ConflictResolution::StartNew`, and the lane puts it on the start's transition
+(`Transition::current_run_seen`, `crates/tokeira-kernel/src/transition.rs`). It is never
+stored. Both stores ask `current_run_refuses` (`crates/tokeira-storage/src/api.rs`) in
+the transaction that writes the start. The DSQL store compares the `current_execution`
+row that each start already reads, so an ordinary start costs no further statement. The
+start writes that row too, as do a racing start and the close of its run. A write that
+comes between the read and the commit therefore fails the commit with a serialization
+conflict, and the retry reads the new row. Only a start refused for a closed run reads
+more: the successor's reservation. A start whose caller applied no policies carries
+nothing and is refused only for an open run.
+
+`signal_with_start_body` goes round until it has an answer. `pause_before_round` ends
+it at the 30 seconds that `1.32.0` gives each call to the history service, and a
+caller's own deadline drops the call sooner. On the public endpoint `retry_moved`
+(`crates/tokeira-edge/src/workflow_service/current_run.rs`) attempts the call again when
+the current run changed while it was read (Req 21.5).
+
 **A4. Links (Req 4, 5).** `grpc/translate.rs` gains two constructors mirroring
 `link_util.go`: `started_event_ref_link(ns, wf, run)` and
 `request_id_ref_link(ns, wf, run, request_id, event_type)`. Update response: by
@@ -734,7 +773,12 @@ callback header name in the caller's case. The kernel never reads inside them.
   the update's state allows a response, the kernel refuses one without `meta`, with
   an empty id or with another update's id, failing the workflow task with `1.32.0`'s
   texts (Req 20.12; `update/validation.go:80-88 @ v1.32.0`). The event's update id is
-  therefore both the update's own and the one the response named.
+  therefore both the update's own and the one the response named. A response whose
+  outcome is set but holds neither a success nor a failure becomes
+  `UpdateProtocolBody::CompletedWithEmptyOutcome`, which completes the update through
+  the same `complete_update` and records `UpdateEventOutcome::Empty` (Req 20.13). The
+  runtime answers it as `UpdateOutcome::CompletedEmpty`, which the edge renders as an
+  `Outcome` with no value.
 - *Reset.* `collect_reset_reapply` (`crates/tokeira-runtime/src/lane.rs`) turns each
   accepted event that carries a request into an admitted event with origin `REAPPLY`,
   copies an admitted event, and skips an accepted event without a request (Req 20.6).
@@ -757,7 +801,12 @@ callback header name in the caller's case. The kernel never reads inside them.
   from its id, name and arguments. No table or column changes, and the history batch
   envelope keeps its version. A release without the three variants fails to decode a
   batch that holds one, with postcard's unknown-variant error (Req 20.9): a history
-  written by this release cannot be read by an earlier one.
+  written by this release cannot be read by an earlier one. An empty outcome is a
+  third variant of `UpdateEventOutcome`, which the frozen TKH2 events also hold.
+  `requires_v3` (`crates/tokeira-storage/src/codec.rs`) therefore writes a batch that
+  has one as TKH3, and a snapshot that has one as version 9, so a release that knows
+  only the first two variants refuses it by its version. Every other completion keeps
+  its bytes (Req 20.13).
 - *Outside D6.* The request's callbacks are not registered, as in stock `1.32.0`,
   where update callbacks are off (`mutable_state_impl.go:3355-3372 @ v1.32.0`). A request's
   `meta` and `input` are always rendered: `1.32.0` admits no request without them
@@ -1148,14 +1197,17 @@ starts at the original failure, so its twentieth cause can still keep text
 |---|---|---|
 | `StartWorkflowResult`, `SignalWithStartResult` (runtime) | `+ first_execution_run_id: RunId`; `Rejected` also `+ start_request_id: String` | `WorkflowExecutionStartedEventAttributes.first_execution_run_id`; `WorkflowExecutionAlreadyStartedFailure` |
 | `WorkflowCommand::ContinueAsNewWithBackoff` (kernel) | `{ command: Box<WorkflowCommand>, backoff: Duration }`, wrapping `ContinueAsNew` only | `ContinueAsNewWorkflowExecutionCommandAttributes.backoff_start_interval` |
+| `Transition` (kernel) | `+ current_run_seen: Option<CurrentRunSeen>`, set by the runtime on a start and not stored | `common/persistence/sql/execution.go:108-165` |
+| `CommitResult::CurrentExecutionConflict` (storage) | `existing_open: bool` in place of the run's status, which the DSQL store doesn't read | `common/persistence/sql/errors.go:10-41` |
 | Update registry entry (runtime) | `+ distinct_update_count` per run | `history.maxTotalUpdates` |
 | `AdmittedUpdateRequest` (kernel) | the admitted `update.v1.Request`: `update_id`, `identity`, `update_name`, `header` and `input` (each optional), `request_id`, `completion_callbacks` and `links`, the last two as encoded messages | `update.v1.Request` |
 | `UpdateRegistryEntry` (runtime) | holds `request: AdmittedUpdateRequest`, which is also what the registry hands out for delivery | `update/update.go:320-352` |
 | `UpdateWorkflowExecutionRequest` (edge DTO) | `+ header`, `+ identity`, `+ completion_callbacks`, `+ links`, shared by the update operation of `ExecuteMultiOperationRequest` | `update.v1.Request` |
 | `HistoryEventKind` (kernel) | `+ WorkflowExecutionUpdateAcceptedV2`, `+ WorkflowExecutionUpdateAdmittedV2`, `+ WorkflowExecutionUpdateCompletedV3`, appended; the earlier update variants are read and not written | `historybuilder/event_factory.go:432-474` |
-| `UpdateProtocolBody` (kernel command) | `Accepted` carries `accepted_request: Option<AdmittedUpdateRequest>`; `Completed` `+ identity` | `update.v1.Acceptance.accepted_request`, `update.v1.Response.meta` |
+| `UpdateProtocolBody` (kernel command) | `Accepted` carries `accepted_request: Option<AdmittedUpdateRequest>`; `Completed` `+ identity`; `+ CompletedWithEmptyOutcome` | `update.v1.Acceptance.accepted_request`, `update.v1.Response.meta`, `update.v1.Outcome` |
+| `UpdateEventOutcome` (kernel) | `+ Empty`, appended; stored only in TKH3 batches and in snapshots from version 9 | `update/validation.go:80-88` |
 | `MultiOperationError` (runtime) | `+ StartDeduped` | `StartOutcome` `StartDeduped` (`startworkflow/api.go:887-900`) |
-| Request-id info (runtime) | signal entries `{event_type: SIGNALED, event_id: Option, buffered: bool}` behind the override | `WorkflowExtendedInfo.request_id_infos` |
+| Request-id info (runtime) | signal entries `{event_type: SIGNALED, event_id: Option, buffered: bool}` behind the override, in the one map that holds start and update ids; start deduplication passes over them, where `1.32.0` keeps two maps that describe merges | `WorkflowExtendedInfo.request_id_infos`; `describeworkflow/api.go:173-182, 295-310` |
 | `BufferedAction` (runtime) | `+ manual: bool`; `handle_due_action` takes an `ActionOrigin` | `workflow.go:727, 750-753, 1376-1414` |
 | Schedule record (runtime) | resolved `catchup_window`; `state_size_bytes` derived at describe | `spec_processor.go:242-249`, `scheduler.go:745` |
 | Pause gate (edge consult site) | production `false`; conformance override `frontend.WorkflowPauseEnabled` | `constants.go:3634-3638` |
@@ -1238,7 +1290,8 @@ Chain_Head.
 ### Property 6: Update response link by outcome
 
 *For any* completed update request, the response link is the `"Update rejected"`
-workflow link when rejected and the `UPDATE_ACCEPTED` request-id link otherwise.
+workflow link when it was rejected with a failure and the `UPDATE_ACCEPTED` request-id
+link otherwise. A rejection without a failure is answered with an empty one.
 
 **Validates: Requirements 4.1, 4.2**
 
@@ -1443,9 +1496,16 @@ start request id, a start whose id has an entry other than a signal's is answere
 otherwise, including for the id that started the run once an update has replaced
 its entry; an id whose only entry is a signal's, or none, is a retry of the start
 when it is the id that started the run, and is otherwise left to the policies.
-Signal-with-start recognises only the run it is itself creating.
+*For any* conflict and reuse policy, a signal-with-start whose create loses to
+another run is answered `started = false` from that run, which it leaves unchanged,
+exactly when the run records the call's id other than as a signal's, whether the run
+is open, closed or already followed by another run, and however many creates the call
+lost before. For example, a run started by the same request id answers the call
+even after it completes under `REJECT_DUPLICATE`. In every other case
+signal-with-start recognises only the run it is itself creating. A call that only
+loses ends at its deadline.
 
-**Validates: Requirements 21.1, 21.2**
+**Validates: Requirements 21.1, 21.2, 21.3, 21.4, 21.5**
 
 ### Property 27: Worker reply admission order
 
@@ -1542,6 +1602,30 @@ for open deadlines, eviction and pending work SHALL agree with a walk
 of the entries after every change.
 
 **Validates: Requirements 30.1, 30.2, 30.3, 30.4, 30.6**
+
+### Property 36: Every reader gets the outcome that the worker sent
+
+*For any* accepted update, a response whose outcome is set but empty leaves the run in
+the state that a success leaves it in, and only the recorded outcome differs. The
+event, the waiting caller, a repeat of the update and a poll after a restart each
+return an `Outcome` that is set and has no value. A replay rebuilds the same run, and
+a reset reapplies nothing for the completed event. A stored batch or snapshot takes
+the newer version exactly when it holds an empty outcome or another part that needs
+it.
+
+**Validates: Requirements 20.13**
+
+### Property 37: A start is refused for a current run that its caller didn't see
+
+*For any* current run, open, closed or none, and *for any* run that the caller of a
+start says it saw, both stores refuse the start exactly when the current run is open,
+or is closed and not the one seen, and a refused start changes nothing. *For any*
+conflict and reuse policy and any winner that closes before the start commits, a
+start, an update-with-start and a signal-with-start answer as they do for a winner
+that closes later. A schedule's action follows such a winner in a second try. Without a
+race, a start after a closed run is not refused.
+
+**Validates: Requirements 21.6**
 
 ## Outbound delivery and Describe
 

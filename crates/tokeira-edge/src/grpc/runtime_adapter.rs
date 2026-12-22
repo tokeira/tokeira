@@ -1064,14 +1064,9 @@ where
         self.worker_deployment_registry()?
             .deployment_exists(&key)
             .await
-            // The caller can retry a failed read, as it can the visibility
-            // reads of the same describe. Classified errors keep their status.
-            .map_err(|error| match EdgeError::from(error) {
-                EdgeError::Internal(message) => EdgeError::ServiceUnavailable(format!(
-                    "worker deployment read failed: {message}"
-                )),
-                classified => classified,
-            })
+            // The caller can retry it, like the visibility reads of the same
+            // describe.
+            .map_err(|error| EdgeError::failed_read(error, "worker deployment read failed"))
     }
 
     async fn delete_worker_deployment(&self, req: DeleteDeployment) -> EdgeResult<()> {

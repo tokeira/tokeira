@@ -780,8 +780,9 @@ partition or a sticky queue, as the targeted release refuses it.
    - It is written `<deployment>:<build ID>`, as in `orders:blue`. The reply names each
      version that polls a requested task type of the queue this way, also when the request
      wrote `orders.blue`. If `orders.blue` was the only ID in the request, the reply also
-     has an entry with that name. It has no task types when the version polls every
-     requested type (`service/matching/matching_engine.go:1473-1489,1551-1585 @ v1.32.0`).
+     has an entry with that name; `unversioned: true` counts as another ID. The entry has
+     no task types when the version polls every requested type
+     (`service/matching/matching_engine.go:1473-1489,1551-1585 @ v1.32.0`).
    - It is written `<deployment>.<build ID>`, as in `orders.blue`, and the namespace has a
      Worker Deployment with the name before the first dot. Without one, as with `1.0.3`,
      it is an old-style build ID. Finding out SHALL write nothing and SHALL not depend on

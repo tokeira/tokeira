@@ -28,7 +28,8 @@ use tokeira_runtime::{
     WorkerComputeReconciler,
 };
 use tokeira_storage::{
-    DeploymentKey, DeploymentName, DrainageInfo, InMemoryWorkerComputeRepository,
+    ConflictToken, DeploymentCasResult, DeploymentKey, DeploymentName, DrainageInfo,
+    InMemoryWorkerComputeRepository, PersistenceCapacityExhausted, StoredWorkerDeployment,
     VersionDrainageStatus, WorkerDeploymentRepository, WorkerDeploymentVersionStatus,
     test_hooks::{
         StoreCall, StoreCompletion, StoreDecision, StoreFault, StoreHook, TaskKey, in_task,
@@ -201,6 +202,44 @@ impl StoreHook for RegistryCalls {
     fn synchronous(&self, _: &StoreCall, _: &StoreCompletion) {}
 }
 
+/// A deployment store whose admission limit refuses the read of a deployment.
+struct AtCapacity;
+
+#[async_trait]
+impl WorkerDeploymentRepository for AtCapacity {
+    async fn load_deployment(&self, _: &DeploymentKey) -> Result<Option<StoredWorkerDeployment>> {
+        Err(anyhow::anyhow!("no connection").context(PersistenceCapacityExhausted))
+    }
+    async fn list_all_for_namespace(&self, _: NamespaceId) -> Result<Vec<StoredWorkerDeployment>> {
+        Ok(Vec::new())
+    }
+    async fn put_deployment(
+        &self,
+        _: StoredWorkerDeployment,
+        _: Option<ConflictToken>,
+    ) -> Result<DeploymentCasResult> {
+        unreachable!()
+    }
+    async fn delete_deployment(
+        &self,
+        _: &DeploymentKey,
+        _: ConflictToken,
+    ) -> Result<DeploymentCasResult> {
+        unreachable!()
+    }
+    async fn count_deployments(&self, _: NamespaceId, _: usize) -> Result<usize> {
+        unreachable!()
+    }
+    async fn list_deployments(
+        &self,
+        _: NamespaceId,
+        _: Option<&DeploymentName>,
+        _: usize,
+    ) -> Result<Vec<StoredWorkerDeployment>> {
+        unreachable!()
+    }
+}
+
 struct TokenClaims;
 
 #[async_trait]
@@ -216,6 +255,20 @@ impl ClaimMapper for TokenClaims {
             ..Claims::default()
         })
     }
+}
+
+fn runtime_with(
+    store: Arc<tokeira_storage::InMemoryStore>,
+    deployments: Arc<dyn WorkerDeploymentRepository>,
+) -> tokeira_runtime::TokeiraRuntime<tokeira_storage::InMemoryStore> {
+    tokeira_runtime::TokeiraRuntime::new(
+        store,
+        1,
+        tokeira_runtime::LaneConfig::default(),
+        tokeira_runtime::TimerScannerConfig::default(),
+        tokeira_runtime::WorkflowTimeoutScannerConfig::default(),
+    )
+    .with_worker_deployment_repository(deployments)
 }
 
 struct Fixture {
@@ -237,14 +290,7 @@ impl Fixture {
         let store = Arc::new(tokeira_storage::InMemoryStore::default());
         let calls = Arc::new(RegistryCalls::default());
         let deployments = Arc::new(HookedRepository::new(store.clone(), calls.clone()));
-        let runtime = tokeira_runtime::TokeiraRuntime::new(
-            store.clone(),
-            1,
-            tokeira_runtime::LaneConfig::default(),
-            tokeira_runtime::TimerScannerConfig::default(),
-            tokeira_runtime::WorkflowTimeoutScannerConfig::default(),
-        )
-        .with_worker_deployment_repository(deployments.clone());
+        let runtime = runtime_with(store.clone(), deployments.clone());
         let registry = runtime.deployment_registry().unwrap();
         registry.set_worker_compute_reconciler(WorkerComputeReconciler::new(
             deployments,
@@ -528,6 +574,25 @@ async fn runs_are_only_read_for_an_enhanced_request_that_asks() {
     assert!(fixture.visibility.take_reads().is_empty());
 }
 
+// Without a type there is nothing to describe. An entry would have to say
+// whether tasks reach the ID, and "not reported" is only for a deployment version.
+#[tokio::test]
+async fn a_request_without_a_known_task_type_lists_no_version() {
+    let fixture = Fixture::new().await;
+    let unspecified = TaskQueueType::Unspecified as i32;
+    for types in [vec![unspecified], vec![unspecified, 99]] {
+        for id in ["", "b"] {
+            let request = DescribeTaskQueueRequest {
+                task_queue_types: types.clone(),
+                ..asking("default", &[id])
+            };
+            let answers = fixture.describe("reader", request).await.unwrap();
+            assert_eq!(answers, BTreeMap::new(), "{types:?} {id:?}");
+        }
+    }
+    assert!(fixture.visibility.take_reads().is_empty());
+}
+
 // One minute for open runs and ten for closed ones
 // (common/dynamicconfig/constants.go:587-596 @ v1.32.0).
 #[tokio::test(start_paused = true)]
@@ -712,4 +777,16 @@ async fn a_failed_deployment_read_fails_the_describe_and_can_be_retried() {
     *calls.failing.lock().unwrap() = None;
     let answers = describe_dotted_build_ids(&fixture).await.unwrap();
     assert_eq!(answers, dotted_answers());
+}
+
+#[tokio::test]
+async fn a_refused_deployment_read_fails_the_describe_as_resource_exhausted() {
+    let runtime = runtime_with(Arc::default(), Arc::new(AtCapacity));
+    let fixture = Fixture::build(Some(Arc::new(RuntimeAdapter::new(Arc::new(runtime))))).await;
+    let failure = fixture
+        .describe("reader", asking("default", &["orders.blue"]))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code(), Code::ResourceExhausted);
+    assert_eq!(failure.message(), "System Persistence Max QPS Reached.");
 }

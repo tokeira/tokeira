@@ -515,8 +515,9 @@ use as unreachable.
 looks at a queue, until it meets one that isn't in its short-lived cache
 (`service/matching/matching_engine.go:1473-1489,1551-1585 @ v1.32.0`). A request for
 `orders.blue` alone therefore always gets an entry with that name beside `orders:blue`, and
-Tokeira returns both. With more IDs, the entry depends on the random order in which Go walks
-a map, so Tokeira returns the version under `orders:blue` only.
+Tokeira returns both. With more IDs, the unversioned queue included, the entry depends on
+which of them are cached and on the random order in which Go walks a map, so Tokeira returns
+the version under `orders:blue` only.
 
 **Worker-commands queues.** One edge function mirrors `tqid.PartitionFromProto`'s
 worker-commands branch (`common/tqid/task_queue_id.go:186-194 @ v1.32.0`): a non-root

@@ -7122,7 +7122,7 @@ impl WorkflowService {
 
                 req.namespace = ctx.namespace_id()?.0.to_string();
                 self.visibility.list_workflows(req).await.map_err(|error| {
-                    EdgeError::visibility_read(error, "ListWorkflowExecutions operation failed.")
+                    EdgeError::failed_read(error, "ListWorkflowExecutions operation failed.")
                 })
             },
         )
@@ -7153,7 +7153,7 @@ impl WorkflowService {
 
                 req.namespace = ctx.namespace_id()?.0.to_string();
                 self.visibility.count_workflows(req).await.map_err(|error| {
-                    EdgeError::visibility_read(error, "CountWorkflowExecutions operation failed.")
+                    EdgeError::failed_read(error, "CountWorkflowExecutions operation failed.")
                 })
             },
         )
@@ -7189,7 +7189,7 @@ impl WorkflowService {
             .list_activities(bridge.archetype_id(), req)
             .await
             .map_err(|error| {
-                EdgeError::visibility_read(error, "ListWorkflowExecutions operation failed.")
+                EdgeError::failed_read(error, "ListWorkflowExecutions operation failed.")
             })
     }
 
@@ -7227,10 +7227,7 @@ impl WorkflowService {
             .count_activities(bridge.archetype_id(), req)
             .await
             .map_err(|error| {
-                EdgeError::visibility_read(
-                    error,
-                    "CountChasmExecutions operation failed. Query failed",
-                )
+                EdgeError::failed_read(error, "CountChasmExecutions operation failed. Query failed")
             })
     }
 
@@ -7770,13 +7767,17 @@ impl WorkflowService {
         }
         // `1.32.0` makes an entry for a requested ID before it looks at a queue,
         // so `orders.blue` alone gets one without types beside `orders:blue`.
-        // Of several IDs it makes entries up to the first that isn't cached, in
-        // Go's random map order. Whether the older spelling shows is then
-        // chance, and it stays out here
+        // Of several IDs, the unversioned queue included, it makes entries in
+        // Go's random map order, up to the first that isn't in its short-lived
+        // cache. Whether the older spelling shows then depends on that order and
+        // on which of the others are cached, so it stays out here
         // (service/matching/matching_engine.go:1473-1489,1551-1585 @ v1.32.0).
-        // Every type knew an ID that has no entry yet by its newer spelling, so
-        // it is a deployment version and its reachability stays "not reported".
+        // Every type that was read knew an ID without an entry by its newer
+        // spelling, so it is a deployment version and its reachability stays
+        // "not reported". If the request names no type that Tokeira has, nothing
+        // was read, and the ID could as well be the unversioned queue.
         if selection.build_ids.len() == 1
+            && !versions.is_empty()
             && let Some(id) = selection.build_ids.first()
         {
             versions.entry(id.clone()).or_default();

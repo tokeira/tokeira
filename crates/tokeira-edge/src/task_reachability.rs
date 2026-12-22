@@ -168,7 +168,7 @@ impl RecentAnswers {
             })
             .await
             .map_err(|error| {
-                EdgeError::visibility_read(error, "CountWorkflowExecutions operation failed.")
+                EdgeError::failed_read(error, "CountWorkflowExecutions operation failed.")
             })?
             .total_count
             > 0;

@@ -1,4 +1,4 @@
-//! Asking other nodes about the task queues that they are home to: here, which
+//! Reaching the nodes that are home to task queues, and asking them which
 //! versions their workers still poll.
 //!
 //! A task queue's polls are recorded only on its home, so the node that deletes a
@@ -7,7 +7,7 @@
 //! limits, and it changes nothing at the receiver.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -112,6 +112,26 @@ impl RemotePollRecords {
             .map(|home| Some(home.as_authority()))
             // common/membership/interfaces.go:18 @ v1.32.0.
             .ok_or_else(|| Status::unavailable("Not enough hosts to serve the request"))
+    }
+
+    /// Every other node that owns a part of the placement, with its address if one
+    /// is known. A node that owns nothing holds no tasks and starts none.
+    pub(super) fn other_nodes(&self) -> HashMap<IncarnationId, Result<String, Status>> {
+        let snapshot = self.routing.snapshot();
+        snapshot
+            .bundle_owners()
+            .map(|(_, owner)| owner.node_id)
+            .filter(|node_id| *node_id != self.local_node_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .map(|node_id| {
+                let address = snapshot
+                    .lookup_node_endpoint(node_id)
+                    .map(|node| node.as_authority())
+                    .ok_or_else(|| Status::unavailable("the node has no known address"));
+                (node_id, address)
+            })
+            .collect()
     }
 
     /// A connection to a node, and the credentials that it asks for.
@@ -239,6 +259,10 @@ impl PeerPollRecords for RemotePollRecords {
             )
             .await;
         held.into_iter().flatten().collect()
+    }
+
+    async fn routing_changed(&self, namespace_id: NamespaceId) {
+        self.tell_routing_changed(namespace_id).await;
     }
 }
 

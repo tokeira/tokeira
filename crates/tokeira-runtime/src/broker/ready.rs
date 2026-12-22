@@ -285,6 +285,17 @@ impl<T: Ready> ReadyQueues<T> {
         self.queues.values_mut()
     }
 
+    /// The names of the namespace's queues.
+    pub(super) fn names_in(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> impl Iterator<Item = &TaskQueueName> {
+        self.names
+            .keys()
+            .filter(move |(namespace, _)| *namespace == namespace_id)
+            .map(|(_, name)| name)
+    }
+
     /// Every task on a queue of `queue`'s name, whichever version it waits for.
     pub(super) fn of_every_version(&self, queue: &QueueKey) -> impl Iterator<Item = &T> {
         self.names

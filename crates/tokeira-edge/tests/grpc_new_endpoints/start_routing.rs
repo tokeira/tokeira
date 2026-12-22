@@ -210,6 +210,10 @@ impl Fixture {
     /// Start `workflow` on `on` and have an unversioned worker schedule one
     /// activity on [`QUEUE`].
     async fn start_with_activity(&self, workflow: &str, on: &str) {
+        self.start_with_activity_on(workflow, on, QUEUE).await;
+    }
+
+    async fn start_with_activity_on(&self, workflow: &str, on: &str, activities: &str) {
         self.start_on(workflow, on).await;
         let mut request = poll_request(None, "5S");
         request.get_mut().task_queue = Some(queue(on));
@@ -234,7 +238,7 @@ impl Fixture {
                                     activity_type: Some(tokeira_proto::common::ActivityType {
                                         name: "activity".into(),
                                     }),
-                                    task_queue: Some(queue(QUEUE)),
+                                    task_queue: Some(queue(activities)),
                                     start_to_close_timeout: Some(prost_types::Duration {
                                         seconds: 600,
                                         nanos: 0,
@@ -649,5 +653,48 @@ async fn a_first_task_that_closes_the_workflow_answers_its_update() {
             .workflow_execution_info
             .unwrap();
         assert_eq!(run.status, enums::WorkflowExecutionStatus::Completed as i32);
+    }
+}
+
+// No SDK polls activities on its sticky queue, but a poll that does waits for
+// everyone's work there, and its activity still starts on the worker's version
+// (service/matching/task_queue_partition_manager.go:747-763 and
+// service/history/api/recordactivitytaskstarted/api.go:187-193,260-264 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn a_versioned_activity_poll_on_a_sticky_queue_takes_unversioned_work() {
+    for kind in [enums::TaskQueueKind::Sticky, enums::TaskQueueKind::Normal] {
+        let f = Fixture::new().await;
+        f.start_with_activity_on("own", UNVERSIONED, "own").await;
+        let mut request = activity_poll_request(Some("blue"), "5S");
+        let sticky = kind == enums::TaskQueueKind::Sticky;
+        request.get_mut().task_queue = Some(tokeira_proto::taskqueue::TaskQueue {
+            name: "own".into(),
+            kind: kind as i32,
+            normal_name: if sticky { QUEUE.into() } else { String::new() },
+        });
+        let task = f
+            .grpc
+            .poll_activity_task_queue(request)
+            .await
+            .expect("poll")
+            .into_inner();
+        assert_eq!(!task.task_token.is_empty(), sticky, "{kind:?}");
+        if !sticky {
+            continue;
+        }
+        let described = f
+            .grpc
+            .describe_workflow_execution(Request::new(
+                workflowservice::DescribeWorkflowExecutionRequest {
+                    namespace: "default".into(),
+                    execution: task.workflow_execution,
+                },
+            ))
+            .await
+            .expect("describe")
+            .into_inner();
+        let activity = &described.pending_activities[0];
+        let version = activity.last_deployment_version.as_ref().unwrap();
+        assert_eq!(version.build_id, "blue");
     }
 }

@@ -16440,6 +16440,16 @@
       {
         "field": "namespace_id",
         "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.FollowRoutingRequest",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
+        "field": "namespace_id",
+        "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.OfferActivityTaskRequest",
         "number": 8,
         "oneof": null,
@@ -32754,6 +32764,8 @@
       "tokeira.internal.runtime.v1.ActivityStartOrigin",
       "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
       "tokeira.internal.runtime.v1.FindPolledBuildsResponse",
+      "tokeira.internal.runtime.v1.FollowRoutingRequest",
+      "tokeira.internal.runtime.v1.FollowRoutingResponse",
       "tokeira.internal.runtime.v1.OfferActivityTaskRequest",
       "tokeira.internal.runtime.v1.OfferActivityTaskResponse",
       "tokeira.internal.runtime.v1.OfferPriority",
@@ -32882,6 +32894,14 @@
         "input": ".tokeira.internal.runtime.v1.FindPolledBuildsRequest",
         "method": "FindPolledBuilds",
         "output": ".tokeira.internal.runtime.v1.FindPolledBuildsResponse",
+        "server_streaming": false,
+        "service": "tokeira.internal.runtime.v1.WorkflowTaskDispatch"
+      },
+      {
+        "client_streaming": false,
+        "input": ".tokeira.internal.runtime.v1.FollowRoutingRequest",
+        "method": "FollowRouting",
+        "output": ".tokeira.internal.runtime.v1.FollowRoutingResponse",
         "server_streaming": false,
         "service": "tokeira.internal.runtime.v1.WorkflowTaskDispatch"
       },

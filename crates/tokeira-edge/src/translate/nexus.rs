@@ -42,6 +42,8 @@ pub struct PollNexusTaskQueueRequest {
     pub normal_task_queue: Option<String>,
     /// Whether `task_queue` is an SDK-generated sticky queue.
     pub is_sticky: bool,
+    /// Whether `task_queue` is one worker process's own queue for the server's commands.
+    pub is_worker_commands: bool,
     /// Stable SDK worker-process key.
     pub worker_instance_key: String,
     /// True only for explicit `WorkerDeploymentOptions` in VERSIONED mode.
@@ -148,6 +150,7 @@ pub fn poll_request_to_edge(
             .then_some(task_queue.normal_name)
             .filter(|name| !name.is_empty()),
         is_sticky,
+        is_worker_commands: task_queue.kind == enums::TaskQueueKind::WorkerCommands as i32,
         worker_instance_key: req.worker_instance_key,
         scoped_versioned,
         versioning: super::PollVersioning {

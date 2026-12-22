@@ -39,6 +39,7 @@ use crate::{
     DispatchEligibility, DispatchRateLimits, EffectivePriority, InMemoryTaskQueueConfigStore,
     MATCHING_CALL_TIMEOUT, ROUTING_CACHE_TTL, RoutingSnapshot, TaskQueueConfigKey,
     TaskQueueConfigKind, TaskQueueConfigStore,
+    denied_workers::DeniedWorkers,
     lane::LaneHandle,
     metrics as runtime_metrics,
     runtime::queue_stats::{PolledVersion, Versions},
@@ -1905,9 +1906,9 @@ struct NexusBrokerState {
     /// Per-queue wake handles (see `tokeira-runtime::broker`'s per-queue wake
     /// pattern): a publish wakes only pollers on that namespace+task-queue.
     wakes: HashMap<NexusQueueKey, NexusQueueWake>,
-    /// Worker identities whose current and subsequent long polls must return
-    /// empty after an enabled `ShutdownWorker` cancellation.
-    denied_workers: HashSet<(NamespaceId, TaskQueueName, WorkerIdentity)>,
+    /// Worker identities whose current and next long polls must return empty
+    /// after an enabled `ShutdownWorker` cancellation.
+    denied_workers: DeniedWorkers,
     rate_origin: tokio::time::Instant,
     rate_limits: DispatchRateLimits,
     /// Each queue's poller-scaling limiter and add/dispatch rates.
@@ -1950,7 +1951,7 @@ impl Default for NexusBrokerState {
             queued: HashMap::new(),
             deliveries: BTreeMap::new(),
             wakes: HashMap::new(),
-            denied_workers: HashSet::new(),
+            denied_workers: DeniedWorkers::default(),
             rate_origin: tokio::time::Instant::now(),
             rate_limits: DispatchRateLimits::default(),
             scaling: crate::poller_scaling::ScalingBook::default(),
@@ -3223,7 +3224,7 @@ impl NexusTaskBroker {
         let mut inner = self.inner.lock().await;
         inner
             .denied_workers
-            .insert((namespace_id, task_queue, worker));
+            .insert(namespace_id, task_queue, worker);
         // Shutdown identifies a queue family rather than an exact versioned
         // broker key. Wake all Nexus waiters; only the denied identity exits
         // after each poll re-checks the deny set.
@@ -3242,11 +3243,11 @@ impl NexusTaskBroker {
     /// identity's history (service/matching/task_queue_partition_manager.go:853-857 @ v1.32.0).
     pub async fn is_denied(&self, key: &NexusQueueKey, worker: &WorkerIdentity) -> bool {
         !worker.0.is_empty()
-            && self.inner.lock().await.denied_workers.contains(&(
+            && self.inner.lock().await.denied_workers.contains(
                 key.namespace_id,
-                key.task_queue.clone(),
-                worker.clone(),
-            ))
+                &key.task_queue,
+                worker,
+            )
     }
 
     /// The scaling decision for a Nexus poll that got a task, or `None` for no

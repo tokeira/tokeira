@@ -846,7 +846,7 @@ the task queue's one default backlog and selects its version when it
 dispatches it, and again on every routing change
 (`service/matching/task_queue_partition_manager.go:889-950,2236-2239,2460-2487 @ v1.32.0`).
 Tokeira's broker parks a task under the version it routes to when it is
-offered, so a routing change has to move the offers that already wait. Three
+offered, so a routing change has to move the offers that already wait. Four
 steps do that, and all of them use the function that routes a new task, so no
 step can select differently: `routed_queue` for a workflow task and
 `routed_activity_queue` for an activity.
@@ -864,16 +864,41 @@ step can select differently: `routed_queue` for a workflow task and
   change takes its own list. The broker moves tasks only for the latest
   listing of the registry, so the earlier work stops at its next task and
   can't take one away from the later list.
+- **When a task arrives soon after a change.** A node can read the routing
+  just before a change, keep it for a second and offer a task by it. So a
+  queue's home checks the route of each task that arrives in the first two
+  seconds after the change. The caller doesn't wait for that check.
 - **When a poll takes a workflow task.** The start reads the run and the
   routing anyway. If the task now routes elsewhere, the poll waits on. The
   node that owns the run offers the task there at once. When the owner is
-  another node, it only answers that the offer no longer holds, as it does for
-  a task that has started, so the poll's node learns no destination and
-  discovery offers the task there about a second later. This step catches a
-  task offered by a node that still held the old routing.
+  another node, that node first reads the stored routing again, because it may be
+  the one that hasn't heard of the change. If the task has still moved, its
+  refusal says so, and the poll's node offers the task by the new routing at once.
 - **Discovery.** An offer lasts five seconds and discovery then routes the
   task again from its dispatch row, so a node that saw no poll and no change
   still corrects itself.
+
+**Other nodes.** A task waits on the home of its queue, and any node can store
+the change. In Temporal the deployment's workflow hands the change to each task
+queue's root partition and repeats that until it succeeds, and the other
+partitions wait for it there
+(`service/matching/matching_engine.go:2200-2350` and
+`service/matching/user_data_manager.go:294-350,579-663 @ v1.32.0`). Tokeira
+stores the change first. The node then sends one small message, `FollowRouting`,
+to every other node of the placement at the same time. The message names only the
+namespace. A node that gets it drops the routing it had read and takes the first
+step above for every queue of the namespace that has waiting tasks. Nodes without
+any need the message too, because they own runs and offer tasks.
+
+The message goes through the gate, credentials and limits of a workflow task
+offer. It writes nothing, and one that comes twice or late does no harm. A node
+that doesn't answer in two seconds is told again a second later, three times in
+all. By then nothing it read before the change is still in use, so only tasks
+that already wait there are late, and discovery brings those to their version
+within about six seconds. A node of an earlier release doesn't know the message
+and follows in the same way. Setting the current or ramping version, deleting a
+version and the first poll of a version on a queue send it. There is no timer and
+no extra commit.
 
 A worker that caches a run is offered its tasks on its own queue. Matching
 sends such a task back to the normal queue when the workflow's version differs

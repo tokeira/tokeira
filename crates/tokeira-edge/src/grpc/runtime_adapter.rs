@@ -1,4 +1,4 @@
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -63,51 +63,37 @@ impl<R> RuntimeAdapter<R> {
         })
     }
 
-    /// Take the tasks that already wait to the versions that a deployment's new
-    /// routing gives them, for polls that already wait there. Each task follows
-    /// its own route: setting a current version leaves a concurrent ramp its
-    /// share, and clearing one brings tasks back to unversioned workers.
+    /// Have the tasks that already wait, here and on every other node, go to the
+    /// versions that the namespace's new routing gives them, for polls that already
+    /// wait there. Each task follows its own route: setting a current version
+    /// leaves a concurrent ramp its share, and clearing one brings tasks back to
+    /// unversioned workers.
     ///
-    /// The change is committed by now, so its caller doesn't wait for this.
-    fn follow_new_routing(&self, deployment: &DeploymentView)
+    /// The change is stored by now, so its caller doesn't wait for this.
+    fn follow_new_routing(&self, namespace_id: NamespaceId)
     where
         R: RunRepository + 'static,
     {
-        let queues: HashSet<_> = deployment
-            .versions
-            .iter()
-            .flat_map(|version| &version.task_queues)
-            .filter_map(|membership| {
-                let kind = match membership.task_queue.task_queue_type {
-                    DeploymentTaskQueueType::Workflow => TaskKind::Workflow,
-                    DeploymentTaskQueueType::Activity => TaskKind::Activity,
-                    DeploymentTaskQueueType::Nexus | DeploymentTaskQueueType::Unspecified => {
-                        return None;
-                    }
-                };
-                Some((membership.task_queue.name.clone(), kind))
-            })
-            .collect();
-        let (runtime, namespace_id) = (self.runtime.clone(), deployment.namespace_id);
+        let runtime = self.runtime.clone();
         let shutdown = runtime.shutdown_handle();
         let cancel = shutdown.cancellation_token();
         let _task = shutdown.spawn(async move {
-            let reroute = async {
-                for (name, task_kind) in queues {
-                    let queue = QueueKey {
-                        namespace_id,
-                        task_queue: TaskQueueName(name),
-                        task_kind,
-                        deployment: None,
-                        build_id: None,
-                    };
-                    reroute_waiting_tasks(&runtime, &queue).await;
+            let here = async {
+                if let Err(error) = runtime.follow_new_routing(namespace_id).await {
+                    // The stored routing decides in any case. A later poll or
+                    // discovery takes the tasks to their versions.
+                    tracing::warn!(?error, ?namespace_id, "failed to reroute waiting tasks");
+                }
+            };
+            let elsewhere = async {
+                if let Some(registry) = runtime.deployment_registry() {
+                    registry.announce_routing(namespace_id).await;
                 }
             };
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => {}
-                () = reroute => {}
+                _ = async { tokio::join!(here, elsewhere) } => {}
             }
         });
     }
@@ -430,19 +416,28 @@ where
     async fn poll_activity_task_within(
         &self,
         queue: tokeira_types::QueueKey,
+        waits_unversioned: bool,
         worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
         rewait: &(dyn Fn() -> std::time::Duration + Send + Sync),
     ) -> Result<Option<StartedActivityTask>> {
         self.runtime
-            .poll_activity_task_within(queue, worker_identity, timeout, caller_deadline, rewait)
+            .poll_activity_task_within(
+                queue,
+                waits_unversioned,
+                worker_identity,
+                timeout,
+                caller_deadline,
+                rewait,
+            )
             .await
     }
 
     async fn poll_activity_task_until_woken<'a>(
         &'a self,
         queue: tokeira_types::QueueKey,
+        waits_unversioned: bool,
         worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
@@ -452,6 +447,7 @@ where
         self.runtime
             .poll_activity_task_until_woken(
                 queue,
+                waits_unversioned,
                 worker_identity,
                 timeout,
                 caller_deadline,
@@ -1083,10 +1079,16 @@ where
     }
 
     async fn delete_worker_deployment_version(&self, req: DeleteVersion) -> EdgeResult<()> {
+        let namespace_id = req.namespace_id;
         self.worker_deployment_registry()?
             .delete_version(req)
             .await
-            .map_err(registry_error_to_edge)
+            .map_err(registry_error_to_edge)?;
+        // A pinned run's activity leaves a version that is gone for the queue's own
+        // routing (service/matching/task_queue_partition_manager.go:2156-2209 and
+        // service/matching/matching_engine.go:2291-2303 @ v1.32.0).
+        self.follow_new_routing(namespace_id);
+        Ok(())
     }
 
     async fn set_worker_deployment_current_version(
@@ -1098,7 +1100,7 @@ where
             .set_current_version(req)
             .await
             .map_err(registry_error_to_edge)?;
-        self.follow_new_routing(&view.deployment);
+        self.follow_new_routing(view.deployment.namespace_id);
         Ok(deployment_mutation_outcome(view.conflict_token, view))
     }
 
@@ -1111,7 +1113,7 @@ where
             .set_ramping_version(req)
             .await
             .map_err(registry_error_to_edge)?;
-        self.follow_new_routing(&view.deployment);
+        self.follow_new_routing(view.deployment.namespace_id);
         Ok(deployment_mutation_outcome(view.conflict_token, view))
     }
 
@@ -1162,10 +1164,19 @@ where
         req: RegisterPolledDeployment,
         poll_deadline: tokio::time::Instant,
     ) -> EdgeResult<()> {
-        self.worker_deployment_registry()?
+        let namespace_id = req.namespace_id;
+        let new = self
+            .worker_deployment_registry()?
             .ensure_poll_registered(req, poll_deadline)
             .await
-            .map_err(registry_error_to_edge)
+            .map_err(registry_error_to_edge)?;
+        // The version now serves the queue, which can bring it tasks that went
+        // elsewhere before. The poll may be for a sticky queue, on another node than
+        // the queue that it registers.
+        if new {
+            self.follow_new_routing(namespace_id);
+        }
+        Ok(())
     }
 
     async fn apply_version_drainage(

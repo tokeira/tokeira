@@ -57,6 +57,10 @@ impl PeerPollRecords for Home {
             .unwrap();
         queues.into_iter().zip(held).collect()
     }
+
+    async fn routing_changed(&self, _: NamespaceId) {
+        unreachable!("no test here announces a change")
+    }
 }
 
 /// Stands still, so that two describes find tasks of the same age.

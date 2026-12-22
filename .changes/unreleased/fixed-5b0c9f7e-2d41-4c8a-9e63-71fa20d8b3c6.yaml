@@ -1,0 +1,5 @@
+kind: fixed
+body: Waiting tasks follow a change of the current or ramping version at once on every node. Nodes that didn't serve the change could take about six seconds.
+time: 2026-12-22T14:00:00+00:00
+custom:
+    Slice: 5b0c9f7e-2d41-4c8a-9e63-71fa20d8b3c6

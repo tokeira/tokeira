@@ -15,6 +15,8 @@ service WorkflowTaskDispatch {
   rpc ReadVersionQueues(ReadVersionQueuesRequest) returns (ReadVersionQueuesResponse);
   // Gives a stopping worker's sticky queue nothing more. Nothing is stored.
   rpc ReleaseStickyQueue(ReleaseStickyQueueRequest) returns (ReleaseStickyQueueResponse);
+  // Has the tasks that wait at the receiver follow a change of their routing.
+  rpc FollowRouting(FollowRoutingRequest) returns (FollowRoutingResponse);
 }
 
 // Every enum rejects UNSPECIFIED and unknown values at the receiver.
@@ -206,3 +208,12 @@ message ReleaseStickyQueueRequest {
 }
 
 message ReleaseStickyQueueResponse {}
+
+// Sent to every node once a change of the namespace's worker deployments is stored.
+// The receiver reads the routing itself and trusts nothing that it read before. It
+// answers when it has done so, before the last of its tasks has moved.
+message FollowRoutingRequest {
+  bytes namespace_id = 1;
+}
+
+message FollowRoutingResponse {}

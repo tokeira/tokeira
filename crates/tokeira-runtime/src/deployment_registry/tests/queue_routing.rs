@@ -321,6 +321,43 @@ async fn routing_cache_coalesces_all_types_including_empty_namespaces() {
     }
 }
 
+// Another node decided by routing that this one hasn't read yet. Every start that
+// meets that decision doubts the same listing, and one read answers them all.
+#[tokio::test(start_paused = true)]
+async fn callers_that_doubt_one_listing_share_one_read() {
+    let store = Arc::new(ReactivationStore {
+        allow_writes: true,
+        ..Default::default()
+    });
+    let ns = NamespaceId::new();
+    let [registry, other] =
+        [(); 2].map(|()| DeploymentRegistry::new(store.clone(), WorkerRegistry::default()));
+    register(&registry, ns, &[("blue", "q"), ("green", "q")]).await;
+    let doubted = registry.workflow_task_listing(ns, "q").await.unwrap();
+    other
+        .set_current_version(set_current_cmd(ns, "d", Some("green"), None))
+        .await
+        .unwrap();
+    assert_eq!(answer(&registry, ns, "q").await.current_version, None);
+
+    let before = store.listings.load(Ordering::Relaxed);
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let (first, second, ()) = tokio::join!(
+        registry.routing_after(ns, &doubted),
+        registry.routing_after(ns, &doubted),
+        async {
+            store.captured.notified().await;
+            store.resume.notify_one();
+        }
+    );
+    let third = registry.routing_after(ns, &doubted).await;
+    for listing in [first, second, third] {
+        let current = listing.unwrap().workflow_routing("q").current_version;
+        assert_eq!(current.unwrap().build_id, BuildId("green".into()));
+    }
+    assert_eq!(store.listings.load(Ordering::Relaxed), before + 1);
+}
+
 fn cancel_request() -> crate::NexusTaskRequest {
     crate::NexusTaskRequest::CancelOperation {
         service: "service".into(),

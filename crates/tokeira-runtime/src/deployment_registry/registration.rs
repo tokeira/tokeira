@@ -127,13 +127,16 @@ impl DeploymentRegistry {
     /// physical queue's permit until matching's poll deadline. A refusal holds
     /// the permit for five seconds unless the caller drops the future or the
     /// runtime shuts down.
+    ///
+    /// `true` if the member is new. Its queue may then route tasks otherwise than
+    /// before.
     pub async fn ensure_poll_registered(
         &self,
         cmd: RegisterPolledDeployment,
         poll_deadline: Instant,
-    ) -> Result<(), RegistryError> {
+    ) -> Result<bool, RegistryError> {
         if cmd.deployment_name.0.is_empty() || cmd.build_id.0.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let member = VersionTaskQueue {
             name: task_queue_family_name(&cmd.task_queue).to_owned(),
@@ -158,7 +161,7 @@ impl DeploymentRegistry {
                 .await?
                 .as_ref(),
         ) {
-            return Ok(());
+            return Ok(false);
         }
         let queue = Registration::for_poll(&self.registrations, &cmd);
         // The poll context bounds permit acquisition. Once a refusal starts
@@ -171,7 +174,7 @@ impl DeploymentRegistry {
             .expect("registration permits are never closed");
         let snapshot = self.routing_after_local_writes(cmd.namespace_id).await?;
         if registered(&snapshot) {
-            return Ok(());
+            return Ok(false);
         }
         // Count live members across deployments for this family and type.
         // Equality lets the deployment evict a version when it is also full.
@@ -195,7 +198,7 @@ impl DeploymentRegistry {
             ))
         } else {
             match self.register_polled_deployment(cmd).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(true),
                 Err(
                     error @ (RegistryError::RoutingTimedOut | RegistryError::RegistrationCancelled),
                 ) => return Err(error),

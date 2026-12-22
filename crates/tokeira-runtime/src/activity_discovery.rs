@@ -8,7 +8,7 @@
 use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     num::NonZeroU32,
     sync::{Arc, Mutex, RwLock},
 };
@@ -22,7 +22,7 @@ use tokeira_storage::{
     ActivityDiscoveryRange, ActivityDispatchPage, ActivityDispatchPosition, ActivityDispatchRow,
     DispatchableActivityTask, RunRepository, derive_activity_dispatch,
 };
-use tokeira_types::{QueueKey, ShardId, execution_home_bundle};
+use tokeira_types::{NamespaceId, QueueKey, ShardId, TaskQueueName, execution_home_bundle};
 use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -402,6 +402,19 @@ impl ActivityDiscoveryRegistry {
             vec![ResourceKey::Queue(queue.clone())],
             Rediscovery::Pass("DiscoveryPass::run_once".into())
         );
+    }
+
+    /// The namespace's activity queues with a poll here, whatever its version.
+    pub(crate) fn polled_task_queues(&self, namespace_id: NamespaceId) -> BTreeSet<TaskQueueName> {
+        let state = self.state.lock().expect("activity discovery lock poisoned");
+        state
+            .ranges
+            .iter()
+            .filter(|(key, entry)| {
+                key.family.namespace_id == namespace_id && !entry.demands.is_empty()
+            })
+            .map(|(key, _)| key.family.task_queue.clone())
+            .collect()
     }
 
     pub(crate) fn register_poll(

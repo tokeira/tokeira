@@ -619,6 +619,16 @@ impl NamespaceRouting {
             .cloned()
     }
 
+    fn invalidate(&mut self) {
+        // The next caller can start a shared read without inheriting
+        // a delay or joining a load that predates the write.
+        self.retry_at = None;
+        self.invalidated.cancel();
+        self.invalidated = CancellationToken::new();
+        self.load = None;
+        self.initializing = None;
+    }
+
     fn active(&self, now: Instant) -> bool {
         // A watcher can still need the last delivery after an unusually
         // long pause. A cancelled initializer without waiters holds no lease.
@@ -1539,6 +1549,29 @@ impl DeploymentRegistry {
             .await
     }
 
+    /// The listing to go by once another node has decided otherwise than `doubted`
+    /// says. A change that is stored on another node doesn't reach this one's
+    /// listing until it expires or that node's notice arrives. Callers that doubt
+    /// the same listing share one read.
+    pub(crate) async fn routing_after(
+        &self,
+        namespace_id: NamespaceId,
+        doubted: &RoutingSnapshot,
+    ) -> Result<Arc<RoutingSnapshot>, RegistryError> {
+        {
+            let mut cache = self
+                .routing_cache
+                .lock()
+                .expect("routing cache lock poisoned");
+            if let Some(entry) = cache.namespaces.get_mut(&namespace_id)
+                && entry.last_admitted == doubted.sequence
+            {
+                entry.invalidate();
+            }
+        }
+        self.routing_after_local_writes(namespace_id).await
+    }
+
     async fn routing_from(
         &self,
         namespace_id: NamespaceId,
@@ -1747,19 +1780,15 @@ impl DeploymentRegistry {
         snapshot
     }
 
-    fn invalidate_routing(&self, namespace_id: NamespaceId) {
+    /// Go by nothing that was read before now: a write of this node's, or one
+    /// that another node tells of, has overtaken it.
+    pub(crate) fn invalidate_routing(&self, namespace_id: NamespaceId) {
         let mut cache = self
             .routing_cache
             .lock()
             .expect("routing cache lock poisoned");
         if let Some(entry) = cache.namespaces.get_mut(&namespace_id) {
-            // The next caller can start a shared read without inheriting
-            // a delay or joining a load that predates the write.
-            entry.retry_at = None;
-            entry.invalidated.cancel();
-            entry.invalidated = CancellationToken::new();
-            entry.load = None;
-            entry.initializing = None;
+            entry.invalidate();
         }
     }
 
@@ -1816,15 +1845,24 @@ impl DeploymentRegistry {
         namespace_id: NamespaceId,
         task_queue: &str,
     ) -> Result<StoredRoutingConfig, RegistryError> {
+        Ok(self
+            .workflow_task_listing(namespace_id, task_queue)
+            .await?
+            .workflow_routing(task_queue))
+    }
+
+    /// The listing that a workflow queue may use now.
+    pub(crate) async fn workflow_task_listing(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: &str,
+    ) -> Result<Arc<RoutingSnapshot>, RegistryError> {
         let source = if task_queue_family_name(task_queue) == task_queue {
             RoutingSource::WorkflowRoot
         } else {
             RoutingSource::Parent
         };
-        Ok(self
-            .routing_from(namespace_id, source)
-            .await?
-            .workflow_routing(task_queue))
+        self.routing_from(namespace_id, source).await
     }
 
     /// [`Self::workflow_task_routing_config`] when this node already holds

@@ -239,7 +239,8 @@ async fn membership_delivered_by_another_partition_bypasses_a_hold_and_satisfies
         }
     );
     assert_eq!(held, Err(RegistryError::DeploymentVersionNotReady));
-    assert_eq!(waiter, Ok(()));
+    // The other partition's poll made the member, so to this one it isn't new.
+    assert_eq!(waiter, Ok(false));
     assert_eq!(start.elapsed(), StdDuration::from_secs(5));
     assert_eq!(store.reads.load(Ordering::Relaxed), 2);
     assert_eq!(store.writes.load(Ordering::Relaxed), 1);
@@ -323,16 +324,12 @@ async fn shutdown_admits_members_and_lets_an_in_flight_registration_commit() {
             store.release.notify_one();
         }
     );
-    assert_eq!(result, Ok(()));
+    assert_eq!(result, Ok(true));
     assert_eq!(queued, Err(RegistryError::RegistrationCancelled));
-    registry
-        .ensure_poll_registered(poll(ns), deadline)
-        .await
-        .unwrap();
-    registry
-        .ensure_poll_registered(request, deadline)
-        .await
-        .unwrap();
+    for member in [poll(ns), request] {
+        let again = registry.ensure_poll_registered(member, deadline).await;
+        assert_eq!(again, Ok(false));
+    }
     assert_eq!(store.writes.load(Ordering::Relaxed), 1);
     assert_eq!(start.elapsed(), StdDuration::ZERO);
     assert!(registry.registrations.lock().unwrap().is_empty());

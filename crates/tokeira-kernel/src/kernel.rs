@@ -2531,8 +2531,8 @@ impl BasicKernel {
                 // The rejections still resolve: each rejected update leaves
                 // the admitted set (no event — rejections are traceless) and
                 // the runtime notifies its waiters post-commit. A rejection of
-                // an update the run doesn't hold re-admits it first, at the
-                // total limit's check (criterion 2.13).
+                // an update the run doesn't hold counts against the total limit,
+                // and is refused unless it carries its request (`reject_update`).
                 builder.resurrection = UpdateSlots::at_completion(&builder.state);
                 for command in req.commands {
                     if let WorkflowCommand::ProtocolMessage {
@@ -8475,9 +8475,11 @@ fn apply_workflow_command(
             Ok(false)
         }
         WorkflowCommand::UpdateRejected { update_id, failure } => {
-            // Same contract as the ProtocolMessage rejection body: no
-            // durable trace (v1.31.0 writes no rejection event — the SDK
-            // panics TMPRL1100 replaying one) and unknown ids are tolerated.
+            // The API has no such command: workers reject in a message
+            // (`reject_update`), and the edge never makes one of these. Like a
+            // message, it leaves no event (the SDK panics TMPRL1100 replaying
+            // one). Unlike a message, it can't say whether it carries its
+            // request, so an id that the run doesn't know is let go.
             let _ = failure;
             builder.state.admitted_updates.remove(&update_id);
             builder.state.pending_updates.remove(&update_id);

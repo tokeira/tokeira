@@ -83,6 +83,10 @@ impl PeerPollRecords for OtherNode {
     ) -> BTreeMap<VersionTaskQueue, [HeldQueueStats; 2]> {
         unreachable!("no test here describes a version")
     }
+
+    async fn routing_changed(&self, _: NamespaceId) {
+        unreachable!("no test here announces a change")
+    }
 }
 
 struct Cluster {

@@ -17,10 +17,10 @@ use http::HeaderMap;
 use prost::Message as _;
 use tokeira_proto::{
     internal::runtime::{
-        FindPolledBuildsRequest, FindPolledBuildsResponse, OfferWorkflowTaskRequest,
-        OfferWorkflowTaskResponse, ReadVersionQueuesRequest, ReadVersionQueuesResponse,
-        ReleaseStickyQueueRequest, ReleaseStickyQueueResponse, StartWorkflowTaskRequest,
-        StartWorkflowTaskResponse,
+        FindPolledBuildsRequest, FindPolledBuildsResponse, FollowRoutingRequest,
+        FollowRoutingResponse, OfferWorkflowTaskRequest, OfferWorkflowTaskResponse,
+        ReadVersionQueuesRequest, ReadVersionQueuesResponse, ReleaseStickyQueueRequest,
+        ReleaseStickyQueueResponse, StartWorkflowTaskRequest, StartWorkflowTaskResponse,
         workflow_task_dispatch_client::WorkflowTaskDispatchClient,
         workflow_task_dispatch_server::{WorkflowTaskDispatch, WorkflowTaskDispatchServer},
     },
@@ -30,14 +30,15 @@ use tokeira_proto::{
     },
 };
 use tokeira_runtime::{
-    StartedWorkflowTask, TokeiraRuntime, WorkflowOfferRejected, WorkflowTaskStarter,
+    StartedWorkflowTask, TokeiraRuntime, WorkflowOfferMoved, WorkflowOfferRejected,
+    WorkflowTaskStarter,
 };
 use tokeira_storage::{DispatchableWorkflowTask, RunRepository};
 use tokeira_types::{
     BuildId, DeploymentId, LogicalTaskSeq, QueueKey, RunKey, ShardId, TaskKind, TaskQueueName,
     WorkerIdentity, WorkerTaskClass,
 };
-use tonic::{Code, Request, Response, Status};
+use tonic::{Code, Request, Response, Status, metadata::MetadataValue};
 
 use crate::{
     Action, EdgeInterceptors, ProtocolMessageDto, RoutingCache, WorkflowQueryDto, WorkflowService,
@@ -292,6 +293,13 @@ async fn receive_start_response(
                 )
                 .into());
             }
+            if status
+                .metadata()
+                .get(STALE_OFFER_HEADER)
+                .is_some_and(|value| value == MOVED_OFFER)
+            {
+                return Err(WorkflowOfferMoved.into());
+            }
             Err(WorkflowOfferRejected.into())
         }
         Err(status)
@@ -315,6 +323,9 @@ fn forwarded_start_error(error: anyhow::Error) -> Status {
     if error.is::<WorkflowOfferRejected>() {
         return stale_offer_status();
     }
+    if error.is::<WorkflowOfferMoved>() {
+        return refused_offer_status(MOVED_OFFER);
+    }
     if let Some(rejected) = error.downcast_ref::<tokeira_runtime::KernelRejected>() {
         match rejected.0 {
             tokeira_kernel::Reject::MissingRun
@@ -328,12 +339,7 @@ fn forwarded_start_error(error: anyhow::Error) -> Status {
             // The forwarding matcher drops it like any superseded offer
             // (service/matching/matching_engine.go:809-819 @ v1.32.0).
             tokeira_kernel::Reject::ObsoleteDispatchBuildId => {
-                let mut status = stale_offer_status();
-                status.metadata_mut().insert(
-                    STALE_OFFER_HEADER,
-                    OBSOLETE_BUILD_OFFER.parse().expect("static metadata"),
-                );
-                return status;
+                return refused_offer_status(OBSOLETE_BUILD_OFFER);
             }
             // service/history/workflow/mutable_state_impl.go:9756-9759 @ v1.32.0
             tokeira_kernel::Reject::DeploymentAlreadyEffective => {
@@ -353,11 +359,19 @@ const STALE_OFFER_HEADER: &str = "x-tokeira-stale-workflow-offer";
 /// the run's build.
 const OBSOLETE_BUILD_OFFER: &str = "obsolete-build";
 
+/// The header's value for a start refused because the task belongs to another
+/// version by now. The queue's home offers it there.
+const MOVED_OFFER: &str = "moved";
+
 fn stale_offer_status() -> Status {
+    refused_offer_status("1")
+}
+
+fn refused_offer_status(reason: &'static str) -> Status {
     let mut status = Status::not_found("workflow offer is no longer startable");
     status
         .metadata_mut()
-        .insert(STALE_OFFER_HEADER, "1".parse().expect("static metadata"));
+        .insert(STALE_OFFER_HEADER, MetadataValue::from_static(reason));
     status
 }
 
@@ -484,6 +498,17 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
         }
         super::sticky_release::accept(&self.runtime.broker(), request.into_inner()).await?;
         Ok(Response::new(ReleaseStickyQueueResponse {}))
+    }
+
+    async fn follow_routing(
+        &self,
+        request: Request<FollowRoutingRequest>,
+    ) -> std::result::Result<Response<FollowRoutingResponse>, Status> {
+        if self.peer.is_none() {
+            return Err(Status::unimplemented("unknown method"));
+        }
+        super::routing_notice::accept(&self.runtime, request.into_inner()).await?;
+        Ok(Response::new(FollowRoutingResponse {}))
     }
 
     async fn start_workflow_task(
@@ -803,6 +828,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(received.is::<WorkflowOfferRejected>());
+        let moved = forwarded_start_error(WorkflowOfferMoved.into());
+        let received = receive_start_response(std::future::ready(Err(moved)))
+            .await
+            .unwrap_err();
+        assert!(received.is::<WorkflowOfferMoved>());
     }
 
     #[tokio::test(start_paused = true)]

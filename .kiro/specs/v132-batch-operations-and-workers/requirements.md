@@ -782,7 +782,8 @@ partition or a sticky queue, as the targeted release refuses it.
      wrote `orders.blue`.
    - It is written `<deployment>.<build ID>`, as in `orders.blue`, and the namespace has a
      Worker Deployment with the name before the first dot. Without one, as with `1.0.3`,
-     it is an old-style build ID.
+     it is an old-style build ID. Finding out SHALL write nothing and SHALL not depend on
+     the compute provider checks.
 9. WHEN a visibility read for 12.6 fails, THE call SHALL fail with the error that
    `CountWorkflowExecutions` gives for the same failure.
 10. THE server SHALL reuse the answer about running workflows for one minute and the answer

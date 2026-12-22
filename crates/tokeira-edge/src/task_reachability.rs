@@ -194,11 +194,13 @@ impl RecentAnswers {
             answers.drop_oldest();
         }
         // What is still here is a live answer that another describe read at the
-        // same time. Replacing it would break the order of expiry.
+        // same time. The later one replaces it and lives its own lifetime
+        // (service/matching/reachability.go:343-349 and
+        // common/cache/lru.go:308-343 @ v1.32.0). It moves to the back, so the
+        // order of arrival stays the order of expiry.
         if answers.by_question.contains_key(&question) {
-            return;
-        }
-        if answers.oldest_first.len() >= MAX_ANSWERS {
+            answers.oldest_first.retain(|kept| *kept != question);
+        } else if answers.oldest_first.len() >= MAX_ANSWERS {
             answers.drop_oldest();
         }
         answers.oldest_first.push_back(question.clone());
@@ -216,6 +218,37 @@ impl RecentAnswers {
 mod tests {
     use super::*;
 
+    // Two describes that miss together both keep an answer
+    // (service/matching/reachability.go:316-349 @ v1.32.0).
+    #[tokio::test(start_paused = true)]
+    async fn the_later_of_two_answers_to_one_question_is_kept() {
+        let recent = RecentAnswers::new(OPEN_RUNS_LIFETIME);
+        let namespace = NamespaceId::new();
+        let (raced, other) = (
+            (namespace, Arc::from("raced")),
+            (namespace, Arc::from("other")),
+        );
+        let first = Instant::now();
+        let second = first + Duration::from_secs(1);
+        let third = second + Duration::from_secs(1);
+        recent.keep(raced.clone(), true, first);
+        recent.keep(other.clone(), true, second);
+        recent.keep(raced.clone(), false, third);
+        assert_eq!(recent.recall(&raced, third), Some(false));
+
+        // Its lifetime starts again, and it leaves after the other one.
+        let other_expired = second + OPEN_RUNS_LIFETIME + Duration::from_nanos(1);
+        recent.keep((namespace, Arc::from("new")), true, other_expired);
+        assert_eq!(recent.recall(&raced, other_expired), Some(false));
+        {
+            let answers = recent.answers.lock().unwrap();
+            assert_eq!(answers.by_question.len(), 2);
+            assert_eq!(answers.oldest_first.len(), 2);
+        }
+        let expired = third + OPEN_RUNS_LIFETIME + Duration::from_nanos(1);
+        assert_eq!(recent.recall(&raced, expired), None);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_oldest_answer_makes_room_for_a_new_one() {
         let recent = RecentAnswers::new(OPEN_RUNS_LIFETIME);
@@ -230,7 +263,7 @@ mod tests {
         assert_eq!(recent.recall(&question(MAX_ANSWERS), start), Some(true));
 
         // A repeated question neither takes a second place nor pushes one out.
-        recent.keep(question(MAX_ANSWERS), false, start);
+        recent.keep(question(MAX_ANSWERS), true, start);
         let long = (namespace, Arc::from("q".repeat(MAX_KEPT_QUERY_BYTES + 1)));
         recent.keep(long.clone(), true, start);
         assert_eq!(recent.recall(&long, start), None);

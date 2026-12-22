@@ -1,6 +1,6 @@
 //! `DescribeTaskQueue` with `report_task_reachability`, answered from real
-//! visibility queries over seeded runs. Worker deployment versions that a
-//! registry knows are covered end to end in `tokeira-engine`.
+//! visibility queries over seeded runs. `tokeira-engine` covers the same call
+//! end to end, with versions that workers registered.
 
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -8,17 +8,36 @@ use std::{
 };
 
 use super::*;
-use crate::translate::{
-    CountActivityExecutionsRequest, CountActivityExecutionsResponse,
-    CountWorkflowExecutionsRequest, CountWorkflowExecutionsResponse, ListActivityExecutionsRequest,
-    ListActivityExecutionsResponse, ListWorkflowExecutionsRequest, ListWorkflowExecutionsResponse,
+use crate::{
+    grpc::runtime_adapter::RuntimeAdapter,
+    translate::{
+        CountActivityExecutionsRequest, CountActivityExecutionsResponse,
+        CountWorkflowExecutionsRequest, CountWorkflowExecutionsResponse,
+        ListActivityExecutionsRequest, ListActivityExecutionsResponse,
+        ListWorkflowExecutionsRequest, ListWorkflowExecutionsResponse,
+    },
+    workflow_service::WorkerDeploymentRuntimeApi,
 };
 use tokeira_projection::{
     InMemoryVisibilityStore, SearchAttrType, VisibilityApi, VisibilityQueryService,
     VisibilitySnapshot, VisibilityStore,
 };
 use tokeira_proto::enums::{BuildIdTaskReachability as Reachability, DescribeTaskQueueMode};
-use tokeira_types::{ArchetypeId, SearchAttrValue, TransitionSeq, VisibilityLifecycleState};
+use tokeira_runtime::{
+    CreateDeployment, CreateVersion, InMemoryNexusEndpointStore, NexusEndpointRegistry,
+    WorkerComputeReconciler,
+};
+use tokeira_storage::{
+    DeploymentKey, DeploymentName, DrainageInfo, InMemoryWorkerComputeRepository,
+    VersionDrainageStatus, WorkerDeploymentRepository, WorkerDeploymentVersionStatus,
+    test_hooks::{
+        StoreCall, StoreCompletion, StoreDecision, StoreFault, StoreHook, TaskKey, in_task,
+        repository::HookedRepository,
+    },
+};
+use tokeira_types::{
+    ArchetypeId, IncarnationId, SearchAttrValue, TransitionSeq, VisibilityLifecycleState,
+};
 use tonic::Code;
 use workflowservice::DescribeTaskQueueRequest;
 
@@ -153,6 +172,35 @@ impl VisibilityApi for Visibility {
     }
 }
 
+/// The calls to the deployment and compute controller stores since the last
+/// look, by method name.
+#[derive(Debug, Default)]
+struct RegistryCalls {
+    methods: Mutex<Vec<String>>,
+    provider_checks_fail: AtomicBool,
+}
+
+impl RegistryCalls {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.methods.lock().unwrap())
+    }
+}
+
+#[async_trait]
+impl StoreHook for RegistryCalls {
+    async fn before(&self, call: &StoreCall) -> StoreDecision {
+        self.methods.lock().unwrap().push(call.method.clone());
+        if call.method == "load_provider_checks" && self.provider_checks_fail.load(Ordering::SeqCst)
+        {
+            StoreDecision::Fault(StoreFault::TimeoutBeforeApply)
+        } else {
+            StoreDecision::Apply
+        }
+    }
+    fn after(&self, _: &StoreCall, _: &StoreCompletion) {}
+    fn synchronous(&self, _: &StoreCall, _: &StoreCompletion) {}
+}
+
 struct TokenClaims;
 
 #[async_trait]
@@ -179,6 +227,80 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::build(None).await
+    }
+
+    /// The default namespace also has the deployment `orders`. Its version
+    /// `blue` is due for a drainage check, which would write the record, and
+    /// has a compute controller store to read provider checks from.
+    async fn with_draining_deployment() -> (Self, Arc<RegistryCalls>) {
+        let store = Arc::new(tokeira_storage::InMemoryStore::default());
+        let calls = Arc::new(RegistryCalls::default());
+        let deployments = Arc::new(HookedRepository::new(store.clone(), calls.clone()));
+        let runtime = tokeira_runtime::TokeiraRuntime::new(
+            store.clone(),
+            1,
+            tokeira_runtime::LaneConfig::default(),
+            tokeira_runtime::TimerScannerConfig::default(),
+            tokeira_runtime::WorkflowTimeoutScannerConfig::default(),
+        )
+        .with_worker_deployment_repository(deployments.clone());
+        let registry = runtime.deployment_registry().unwrap();
+        registry.set_worker_compute_reconciler(WorkerComputeReconciler::new(
+            deployments,
+            Arc::new(HookedRepository::new(
+                Arc::new(InMemoryWorkerComputeRepository::default()),
+                calls.clone(),
+            )),
+            NexusEndpointRegistry::new(Arc::new(InMemoryNexusEndpointStore::new())),
+            IncarnationId::new(),
+        ));
+        let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
+        let deployment_name = DeploymentName("orders".into());
+        let build_id = tokeira_storage::BuildId("blue".into());
+        in_task(TaskKey::root("create"), async {
+            registry
+                .create_deployment(CreateDeployment {
+                    namespace_id,
+                    deployment_name: deployment_name.clone(),
+                    request_id: "create".into(),
+                    identity: "operator".into(),
+                })
+                .await
+                .unwrap();
+            registry
+                .create_version(CreateVersion {
+                    namespace_id,
+                    deployment_name: deployment_name.clone(),
+                    build_id: build_id.clone(),
+                    compute_config: Default::default(),
+                    request_id: "create-version".into(),
+                    identity: "operator".into(),
+                })
+                .await
+                .unwrap();
+        })
+        .await;
+        let key = DeploymentKey {
+            namespace_id,
+            deployment_name,
+        };
+        let mut record = store.load_deployment(&key).await.unwrap().unwrap();
+        let token = record.conflict_token;
+        let version = record.versions.get_mut(&build_id).unwrap();
+        version.status = WorkerDeploymentVersionStatus::Draining;
+        version.drainage_info = Some(DrainageInfo {
+            status: VersionDrainageStatus::Draining,
+            last_changed_time: OffsetDateTime::UNIX_EPOCH,
+            last_checked_time: OffsetDateTime::UNIX_EPOCH,
+        });
+        store.put_deployment(record, Some(token)).await.unwrap();
+        calls.take();
+        let api = Arc::new(RuntimeAdapter::new(Arc::new(runtime)));
+        (Self::build(Some(api)).await, calls)
+    }
+
+    async fn build(deployments: Option<Arc<dyn WorkerDeploymentRuntimeApi>>) -> Self {
         let cache = Arc::new(InMemoryNamespaceCache::new());
         let visibility = Arc::new(Visibility::new());
         let default = ResolvedNamespace::default();
@@ -205,7 +327,7 @@ impl Fixture {
             )),
             true,
         );
-        let service = WorkflowService::new_with_buffered_queries_and_history_wait_registry(
+        let mut service = WorkflowService::new_with_buffered_queries_and_history_wait_registry(
             Arc::new(PollNoneRuntime),
             Arc::new(NoopResolver),
             visibility.clone(),
@@ -221,6 +343,9 @@ impl Fixture {
             Arc::new(LocalOnlyRouter),
             HistoryWaitRegistry::default(),
         );
+        if let Some(deployments) = deployments {
+            service = service.with_worker_deployment_runtime(deployments);
+        }
         Self {
             grpc: WorkflowServiceGrpc::new(service),
             visibility,
@@ -517,4 +642,48 @@ async fn a_visibility_failure_fails_the_describe_and_is_not_kept() {
         fixture.reachability_of("b").await,
         Reachability::ClosedWorkflowsOnly
     );
+}
+
+/// Both IDs have a dot, so each needs to know whether a deployment has the name
+/// before it: `orders` exists and `1` doesn't.
+async fn describe_dotted_build_ids(
+    fixture: &Fixture,
+) -> Result<BTreeMap<String, Reachability>, Status> {
+    let request = asking("default", &["1.0.3", "orders.blue"]);
+    in_task(
+        TaskKey::root("describe"),
+        fixture.describe("reader", request),
+    )
+    .await
+}
+
+fn dotted_answers() -> BTreeMap<String, Reachability> {
+    BTreeMap::from([
+        ("1.0.3".into(), Reachability::Unreachable),
+        ("orders.blue".into(), Reachability::Unspecified),
+    ])
+}
+
+#[tokio::test]
+async fn a_dotted_build_id_costs_one_deployment_read_and_no_write() {
+    let (fixture, calls) = Fixture::with_draining_deployment().await;
+    let answers = describe_dotted_build_ids(&fixture).await.unwrap();
+    assert_eq!(answers, dotted_answers());
+    // The listing is the queue's routing, which every describe reads.
+    assert_eq!(
+        calls.take(),
+        [
+            "list_all_for_namespace",
+            "load_deployment",
+            "load_deployment"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_failing_provider_check_store_does_not_fail_the_describe() {
+    let (fixture, calls) = Fixture::with_draining_deployment().await;
+    calls.provider_checks_fail.store(true, Ordering::SeqCst);
+    let answers = describe_dotted_build_ids(&fixture).await.unwrap();
+    assert_eq!(answers, dotted_answers());
 }

@@ -1060,6 +1060,13 @@ where
             .map_err(registry_error_to_edge)
     }
 
+    async fn worker_deployment_exists(&self, key: DeploymentKey) -> EdgeResult<bool> {
+        self.worker_deployment_registry()?
+            .deployment_exists(&key)
+            .await
+            .map_err(registry_error_to_edge)
+    }
+
     async fn delete_worker_deployment(&self, req: DeleteDeployment) -> EdgeResult<()> {
         self.worker_deployment_registry()?
             .delete_deployment(req)

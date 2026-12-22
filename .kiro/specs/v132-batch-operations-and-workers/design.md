@@ -504,7 +504,9 @@ The drainage status in `DescribeWorkerDeploymentVersion` says when a version is 
 needed. The edge decides what counts as a deployment version in one place,
 `may_name_deployment_version`, and takes a string that could be either for a version. The
 dotted form needs the lookup of the deployment because old-style build IDs such as `1.0.3`
-have the same shape. A worker's poll registers its deployment before it waits for a task, so
+have the same shape. The lookup is `DeploymentRegistry::deployment_exists`, one point read:
+a describe of the deployment also refreshes drainage, which can write the record, and loads
+the provider checks. A worker's poll registers its deployment before it waits for a task, so
 the lookup finds the deployment of every version that has workers to stop.
 
 **Worker-commands queues.** One edge function mirrors `tqid.PartitionFromProto`'s

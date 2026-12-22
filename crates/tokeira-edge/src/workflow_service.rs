@@ -1363,6 +1363,11 @@ pub trait WorkerDeploymentRuntimeApi: Send + Sync + 'static {
 
     async fn describe_worker_deployment(&self, key: DeploymentKey) -> EdgeResult<DeploymentView>;
 
+    /// Whether the namespace has a Worker Deployment with this name. It is one
+    /// read that changes nothing, so a read-only call can ask, which a describe
+    /// of the deployment doesn't promise.
+    async fn worker_deployment_exists(&self, key: DeploymentKey) -> EdgeResult<bool>;
+
     async fn delete_worker_deployment(&self, req: DeleteDeployment) -> EdgeResult<()>;
 
     async fn list_worker_deployments(&self, req: ListDeployments) -> EdgeResult<DeploymentPage>;
@@ -7801,17 +7806,12 @@ impl WorkflowService {
         let (Some((name, _)), Some(deployments)) = (parts('.'), &self.worker_deployments) else {
             return Ok(false);
         };
-        match deployments
-            .describe_worker_deployment(DeploymentKey {
+        deployments
+            .worker_deployment_exists(DeploymentKey {
                 namespace_id,
                 deployment_name: DeploymentName(name.to_owned()),
             })
             .await
-        {
-            Ok(_) => Ok(true),
-            Err(EdgeError::NotFound(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
     }
 
     /// Default mode combines the selected type across versions. Enhanced mode

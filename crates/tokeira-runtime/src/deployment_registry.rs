@@ -1804,6 +1804,21 @@ impl DeploymentRegistry {
         Ok(view)
     }
 
+    /// Whether the namespace has a deployment with this name, from one point
+    /// read of the store.
+    ///
+    /// For a call that may not write. [`Self::describe_deployment`] refreshes
+    /// drainage, which can write the record, and reads the provider checks,
+    /// whose store can fail for reasons that don't concern the name.
+    pub async fn deployment_exists(&self, key: &DeploymentKey) -> Result<bool, RegistryError> {
+        let record = self
+            .repository
+            .load_deployment(key)
+            .await
+            .map_err(RegistryError::from_storage_error)?;
+        Ok(record.is_some())
+    }
+
     async fn load_provider_checks(
         &self,
         view: &mut DeploymentView,

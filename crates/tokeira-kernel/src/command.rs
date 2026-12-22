@@ -595,11 +595,10 @@ pub struct StartRequest {
     pub memo: Memo,
     /// Indexed attributes for visibility queries.
     pub search_attributes: SearchAttributes,
-    /// Maximum wall-clock time for the entire execution chain
-    /// (including continue-as-new). `None` means no limit.
+    /// Chain limit, including continue-as-new. Zero and absence are both
+    /// unlimited, but only a supplied zero appears in start history.
     pub workflow_execution_timeout: Option<Duration>,
-    /// Maximum wall-clock time for a single run. `None` means
-    /// no limit.
+    /// Resolved run limit. A present zero survives in history without a timer.
     pub workflow_run_timeout: Option<Duration>,
     /// Maximum time a worker may hold a workflow task before
     /// the server considers it timed out.
@@ -731,7 +730,9 @@ pub struct SignalWithStartRequest {
     pub input: Payloads,
     pub memo: Memo,
     pub search_attributes: SearchAttributes,
+    /// Preserves a supplied zero on the start branch, as on [`StartRequest`].
     pub workflow_execution_timeout: Option<Duration>,
+    /// Resolved run limit with the same presence rules as [`StartRequest`].
     pub workflow_run_timeout: Option<Duration>,
     pub workflow_task_timeout: Duration,
     pub retry_policy: Option<RetryPolicy>,

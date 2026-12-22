@@ -6,6 +6,7 @@ use crate::{
     runtime::repair_tests::{OutboundRead, Repo},
     test_clock::TestClock,
 };
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use proptest::prelude::*;
 use std::{
     future::{Future, poll_fn},
@@ -719,6 +720,287 @@ fn take_limits(repo: &Repo, kind: OperationKind) -> Vec<usize> {
             _ => None,
         })
         .collect()
+}
+
+struct CountingStarts {
+    breakers: crate::circuit_breaker::Breakers,
+    repo: Arc<Repo>,
+    delivered: Mutex<Vec<i64>>,
+}
+
+#[async_trait]
+impl Executor for CountingStarts {
+    fn breakers(&self) -> Option<&crate::circuit_breaker::Breakers> {
+        Some(&self.breakers)
+    }
+    fn operation_kinds(&self) -> &'static [OperationKind] {
+        &[OperationKind::NexusStart]
+    }
+    fn accepts_intent(&self, _: IntentKind) -> bool {
+        false
+    }
+    async fn deliver(&self, work: Work, attempt: Attempt) -> Result<()> {
+        let Work::Operation(row) = work else {
+            unreachable!()
+        };
+        let key = row.incarnation.key;
+        let LoadedRun::Existing(state) = self.repo.load_run(key.source_run).await? else {
+            panic!("missing run")
+        };
+        assert!(tokeira_storage::derive_operations(&state, row.source_home)?.contains(&row));
+        let permit = match attempt.take_reservation() {
+            Some(permit) => permit,
+            None => {
+                let operation = state
+                    .pending_nexus_operations
+                    .values()
+                    .find(|op| op.scheduled_event_id == key.initiating_event)
+                    .unwrap();
+                self.breakers.after_load(
+                    &row,
+                    crate::circuit_breaker::Destination::nexus(
+                        state.namespace_id,
+                        &operation.endpoint,
+                        false,
+                    ),
+                    row.due_at,
+                )?
+            }
+        };
+        self.repo.read_history(key.source_run, 0, 1).await?;
+        self.delivered.lock().unwrap().push(key.initiating_event);
+        permit.finish(false, row.due_at);
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn breaker_overflow_never_blocks_a_healthy_start_found_by_scan() {
+    let clock = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::with_inner(
+        InMemoryStore::default().with_clock(clock.clone()),
+    ));
+    let executor = Arc::new(CountingStarts {
+        breakers: Default::default(),
+        repo: repo.clone(),
+        delivered: Default::default(),
+    });
+    let pool = &executor.breakers;
+    let mut pass = OutboundPass::new(
+        repo.clone(),
+        executor.clone(),
+        owner(),
+        CancellationToken::new(),
+        clock.clone(),
+        None,
+    );
+    let stream = (ShardId(0), StreamKind::Operation(OperationKind::NexusStart));
+    pass.discovery
+        .refresh(&pass.owner, executor.operation_kinds());
+    let mut start = start_on_home(ShardId(0), 1, clock.now());
+    let mut op = deadline_operation(clock.now());
+    op.endpoint = "orders".into();
+    op.scheduled_at = clock.now();
+    op.next_attempt_at = None;
+    op.scheduled_event_id = 2 * RETRY_SLOTS as i64 + 1;
+    start
+        .next_state
+        .pending_nexus_operations
+        .insert(op.operation_id.clone(), op);
+    let CommitResult::Applied { new_state } = repo
+        .commit_transition(start.next_state.run_key, start, WriteFence::Unfenced)
+        .await
+        .unwrap()
+    else {
+        panic!("source commit")
+    };
+    let mut row = tokeira_storage::derive_operations(&new_state, ShardId(0))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let healthy = row.incarnation.key.initiating_event;
+    let down =
+        crate::circuit_breaker::Destination::nexus(new_state.namespace_id, "payments", false);
+    for _ in 0..6 {
+        pool.admit(down.clone(), clock.now())
+            .unwrap()
+            .finish(true, clock.now());
+    }
+    for event in 1..=RETRY_SLOTS {
+        row.incarnation.key.initiating_event = event as i64;
+        assert!(pool.after_load(&row, down.clone(), clock.now()).is_err());
+    }
+    // These events share the low bits of the old XOR bucket. Rediscover
+    // the refused one first on every pass, including after each failed probe.
+    row.incarnation.key.initiating_event = healthy - RETRY_SLOTS as i64;
+    for cycle in 1..=3 {
+        let now = clock.now();
+        assert!(pool.before_load(row.incarnation, now).unwrap().is_none());
+        assert!(pool.after_load(&row, down.clone(), now).is_err());
+        pass.read_page(stream, PageRead::Discovery).await;
+        assert_eq!(pass.tasks.len(), 1, "discovery pass {cycle}");
+        let result = pass.tasks.join_next_with_id().await.unwrap();
+        pass.complete(result);
+        assert_eq!(*executor.delivered.lock().unwrap(), vec![healthy; cycle]);
+        // The empty page closes this scan. The counting transport leaves
+        // the descriptor committed so the next pass has the same order.
+        pass.read_page(stream, PageRead::Discovery).await;
+        assert!(pass.tasks.is_empty());
+        tokio::time::advance(Duration::from_secs(61)).await;
+        pool.admit(down.clone(), clock.now())
+            .unwrap()
+            .finish(true, clock.now());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn breaker_held_starts_cost_only_the_same_pages_as_future_retries() {
+    for held in [false, true] {
+        let clock = Arc::new(TestClock::new());
+        let now = clock.now();
+        let repo = Arc::new(Repo::with_inner(
+            InMemoryStore::default().with_clock(clock.clone()),
+        ));
+        let executor = Arc::new(CountingStarts {
+            breakers: Default::default(),
+            repo: repo.clone(),
+            delivered: Default::default(),
+        });
+        let pool = &executor.breakers;
+        let mut start = start_on_home(ShardId(0), 1, now);
+        let ns = start.next_state.namespace_id;
+        let down = crate::circuit_breaker::Destination::nexus(ns, "endpoint", false);
+        for _ in 0..6 {
+            pool.admit(down.clone(), now).unwrap().finish(true, now);
+        }
+        for i in 0..1000 {
+            let mut op = deadline_operation(now + time::Duration::hours(1));
+            op.scheduled_at = now;
+            if held {
+                op.next_attempt_at = None;
+            }
+            op.scheduled_event_id += i;
+            op.operation_id = i.to_string();
+            start
+                .next_state
+                .pending_nexus_operations
+                .insert(op.operation_id.clone(), op);
+        }
+        let run = start.next_state.run_key;
+        let CommitResult::Applied { new_state } = repo
+            .commit_transition(run, start, WriteFence::Unfenced)
+            .await
+            .unwrap()
+        else {
+            panic!("source")
+        };
+        let rows = tokeira_storage::derive_operations(&new_state, ShardId(0)).unwrap();
+        assert_eq!(rows.len(), 1000);
+        if held {
+            for row in &rows {
+                assert!(pool.after_load(row, down.clone(), now).is_err());
+            }
+        }
+        let mut pass = OutboundPass::new(
+            repo.clone(),
+            executor.clone(),
+            owner(),
+            CancellationToken::new(),
+            clock,
+            None,
+        );
+        let stream = (ShardId(0), StreamKind::Operation(OperationKind::NexusStart));
+        pass.discovery
+            .refresh(&pass.owner, executor.operation_kinds());
+        *repo.observed_loads.lock().unwrap() = Some(Vec::new());
+        let recorder = DebuggingRecorder::new();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        for _ in 0..=125 {
+            pass.read_page(stream, PageRead::Discovery).await;
+            assert!(pass.tasks.is_empty());
+        }
+        assert_eq!(take_limits(&repo, OperationKind::NexusStart), [8; 126]);
+        assert!(matches!(
+            pass.discovery.streams[&stream].1.start(),
+            PageStart::Operation(None)
+        ));
+        assert!(
+            repo.observed_loads
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(repo.history_reads.load(Ordering::SeqCst), 0);
+        if held {
+            let mut request = crate::runtime::tests::sample_start_request(None, None);
+            request.namespace_id = ns;
+            request.now = now;
+            request.request.received_at = now;
+            let fresh_run = RunKey::derive(ns, &request.workflow_id, request.run_id);
+            request.run_key = fresh_run;
+            let mut fresh = BasicKernel
+                .apply(LoadedRun::Absent, Command::Start(request))
+                .unwrap();
+            let mut op = deadline_operation(now);
+            op.scheduled_at = now;
+            op.endpoint = "healthy".into();
+            op.next_attempt_at = None;
+            op.attempt = 0;
+            op.scheduled_event_id = 2000;
+            let dispatch = tokeira_kernel::DispatchOp::ScheduleNexusOperation {
+                operation_id: op.operation_id.clone(),
+                endpoint: op.endpoint.clone(),
+                service: op.service.clone(),
+                operation: op.operation.clone(),
+                input: op.input.clone(),
+                schedule_to_close_timeout: None,
+                schedule_to_start_timeout: None,
+                start_to_close_timeout: None,
+                originator_run_key: fresh_run,
+                scheduled_event_id: op.scheduled_event_id,
+                scheduled_at: now,
+            };
+            fresh
+                .next_state
+                .pending_nexus_operations
+                .insert(op.operation_id.clone(), op);
+            let CommitResult::Applied { new_state } = repo
+                .commit_transition(fresh_run, fresh, WriteFence::Unfenced)
+                .await
+                .unwrap()
+            else {
+                panic!("fresh start")
+            };
+            pool.publish_committed(&new_state, ShardId(0), &[dispatch], now)
+                .unwrap();
+            pass.deliver_ready().await;
+            assert_eq!(pass.tasks.len(), 1);
+            let result = pass.tasks.join_next_with_id().await.unwrap();
+            pass.complete(result);
+            assert_eq!(*executor.delivered.lock().unwrap(), [2000]);
+            assert!(take_limits(&repo, OperationKind::NexusStart).is_empty());
+            tokio::time::advance(Duration::from_secs(61)).await;
+            pass.deliver_ready().await;
+            assert_eq!(pass.tasks.len(), 1);
+            let result = pass.tasks.join_next_with_id().await.unwrap();
+            pass.complete(result);
+            pass.deliver_ready().await;
+            assert_eq!(pass.tasks.len(), MAX_PER_HOME);
+        }
+        let pending = recorder
+            .snapshotter()
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(key, _, _, _)| {
+                key.key().name() == crate::metrics::OUTBOUND_PENDING_OBSERVATIONS_TOTAL
+            })
+            .expect("pending observations")
+            .3;
+        assert_eq!(pending, DebugValue::Counter(1000));
+    }
 }
 
 struct HoldStarts(Arc<tokio::sync::Notify>);
@@ -1629,6 +1911,7 @@ async fn settled_deliveries_preserve_nexus_conversion_and_reply_gates() {
         nexus.state().admit(key(event), PageStart::Operation(None));
         attempt.nexus_retry = Some(NexusRetry {
             key: key(event),
+            reserved: None,
             wake: None,
             retries: Arc::downgrade(&nexus.retries),
             stream,

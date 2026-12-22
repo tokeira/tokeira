@@ -779,6 +779,7 @@ fn make_paused_state_with_activity(id: &str) -> WorkflowState {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -821,6 +822,7 @@ fn make_open_state_with_activity(id: &str) -> WorkflowState {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -1136,7 +1138,7 @@ fn start_from_absent() {
     assert_eq!(transition.history_events.len(), 2);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        HistoryEventKind::WorkflowExecutionStartedV3 { .. }
     ));
     assert!(matches!(
         transition.history_events[1].kind,
@@ -1228,7 +1230,7 @@ fn pinned_start_records_worker_deployment_name_for_live_state_and_replay() {
     );
     assert!(matches!(
         &transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 {
+        HistoryEventKind::WorkflowExecutionStartedV3 {
             worker_deployment_name: Some(name),
             ..
         } if name == "payments"
@@ -1308,7 +1310,7 @@ fn accepted_eager_start_authors_atomic_started_history() {
         &transition.history_events[0],
         HistoryEvent {
             event_id: 1,
-            kind: HistoryEventKind::WorkflowExecutionStartedV2 {
+            kind: HistoryEventKind::WorkflowExecutionStartedV3 {
                 eager_execution_accepted: true,
                 ..
             },
@@ -1345,7 +1347,7 @@ fn eager_candidate_without_inline_worker_is_clamped_false() {
     assert_eq!(transition.history_events.len(), 2);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 {
+        HistoryEventKind::WorkflowExecutionStartedV3 {
             eager_execution_accepted: false,
             ..
         }
@@ -1367,7 +1369,7 @@ fn eager_candidate_with_positive_backoff_is_clamped_false() {
     assert_eq!(transition.history_events.len(), 1);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 {
+        HistoryEventKind::WorkflowExecutionStartedV3 {
             eager_execution_accepted: false,
             ..
         }
@@ -1386,7 +1388,7 @@ fn delayed_start_commits_without_initial_wft_and_records_internal_timer() {
     assert_eq!(transition.history_events.len(), 1);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        HistoryEventKind::WorkflowExecutionStartedV3 { .. }
     ));
     assert!(transition.next_state.pending_workflow_task.is_none());
     assert!(transition.dispatch_ops.is_empty());
@@ -1522,7 +1524,7 @@ fn start_and_update_from_absent_is_one_transition() {
     assert_eq!(transition.history_events.len(), 2);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        HistoryEventKind::WorkflowExecutionStartedV3 { .. }
     ));
     assert!(matches!(
         transition.history_events[1].kind,
@@ -1553,6 +1555,23 @@ fn start_and_update_rejects_existing_run() {
 }
 
 #[test]
+fn signal_start_rounds_the_deadline_across_a_second() {
+    let mut request = make_signal_with_start_request();
+    request.first_run_started_at = None;
+    request.now = OffsetDateTime::UNIX_EPOCH + Duration::microseconds(999_500);
+    request.workflow_execution_timeout = Some(Duration::seconds(2));
+    let result = kernel()
+        .apply(LoadedRun::Absent, Command::SignalWithStart(request))
+        .unwrap();
+    assert_eq!(
+        result.history_events[0]
+            .kind
+            .recorded_execution_expiration(),
+        Some(OffsetDateTime::UNIX_EPOCH + Duration::seconds(3))
+    );
+}
+
+#[test]
 fn signal_with_start_from_absent() {
     let mut req = make_signal_with_start_request();
     let mut header = BTreeMap::new();
@@ -1569,7 +1588,7 @@ fn signal_with_start_from_absent() {
     assert_eq!(transition.history_events.len(), 3);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        HistoryEventKind::WorkflowExecutionStartedV3 { .. }
     ));
     assert!(matches!(
         transition.history_events[1].kind,
@@ -1580,7 +1599,7 @@ fn signal_with_start_from_absent() {
         HistoryEventKind::WorkflowTaskScheduled { .. }
     ));
     match &transition.history_events[0].kind {
-        HistoryEventKind::WorkflowExecutionStartedV2 {
+        HistoryEventKind::WorkflowExecutionStartedV3 {
             header: actual_header,
             links: actual_links,
             eager_execution_accepted: false,
@@ -2000,6 +2019,7 @@ fn terminate_with_activities_and_timers() {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -2331,6 +2351,7 @@ fn reset_deletes_timers_and_keeps_activities() {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -2504,6 +2525,7 @@ fn pause_workflow_happy_path() {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -2633,6 +2655,7 @@ fn unpause_workflow_happy_path() {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -3914,6 +3937,136 @@ fn unpause_activity_unknown_activity() {
     assert_eq!(reject, Reject::UnknownActivity("missing".into()));
 }
 
+fn reset_with_original_policy(policy: Option<RetryPolicy>) -> ResetActivityRequest {
+    let mut request = make_reset_activity_request("a");
+    request.restore_original_options = true;
+    request.original_options.insert(
+        "a".into(),
+        tokeira_kernel::ActivityOriginalOptions {
+            task_queue: TaskQueueName("original".into()),
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: Some(Duration::minutes(1)),
+            heartbeat_timeout: None,
+            retry_policy: policy,
+            priority: None,
+        },
+    );
+    request
+}
+
+#[test]
+fn reset_activity_keeps_current_policy_when_original_is_absent() {
+    let mut state = make_open_state_with_activity("a");
+    state.activities.get_mut("a").unwrap().retry_policy = Some(retry_policy());
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::ResetActivity(reset_with_original_policy(None)),
+        )
+        .unwrap();
+    assert_eq!(
+        transition.next_state.activities["a"].retry_policy,
+        Some(retry_policy())
+    );
+}
+
+#[test]
+fn update_activity_options_keeps_retry_exclusions_on_restore() {
+    assert_activity_policy_update(true, true);
+}
+
+#[test]
+fn update_activity_options_keeps_retry_exclusions_on_replacement() {
+    assert_activity_policy_update(false, true);
+}
+
+#[test]
+fn update_activity_options_cannot_enable_retries() {
+    assert_activity_policy_update(false, false);
+    assert_activity_policy_update(true, false);
+    let mut request = make_update_activity_options_request("a");
+    request.retry_policy.maximum_attempts = FieldChange::Set(1);
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(make_open_state_with_activity("a")),
+            Command::UpdateActivityOptions(request),
+        )
+        .unwrap();
+    assert!(transition.next_state.activities["a"].retry_policy.is_none());
+}
+
+fn assert_activity_policy_update(restore: bool, enabled: bool) {
+    let mut state = make_open_state_with_activity("a");
+    state.activities.get_mut("a").unwrap().retry_policy = enabled.then(|| RetryPolicy {
+        initial_interval: Duration::seconds(3),
+        maximum_interval: None,
+        maximum_attempts: 9,
+        backoff_coefficient: 1.5,
+        non_retryable_error_types: vec!["current".into()],
+    });
+    let mut request = make_update_activity_options_request("a");
+    if restore {
+        request.restore_original_options = true;
+        request.original_options =
+            reset_with_original_policy(Some(retry_policy())).original_options;
+    } else {
+        request.retry_policy.replacement = FieldChange::Set(Some(retry_policy()));
+    }
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::UpdateActivityOptions(request),
+        )
+        .unwrap();
+    assert_eq!(
+        transition.next_state.activities["a"].retry_policy,
+        enabled.then(|| RetryPolicy {
+            non_retryable_error_types: vec!["current".into()],
+            ..retry_policy()
+        })
+    );
+}
+
+#[test]
+fn reset_activity_preserves_absent_policy_on_an_internal_schedule() {
+    let state = make_open_state_with_activity("a");
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::ResetActivity(reset_with_original_policy(None)),
+        )
+        .unwrap();
+    let reset = &transition.next_state.activities["a"];
+    assert!(reset.retry_policy.is_none());
+    assert_eq!(reset.task_queue.0, "original");
+}
+
+#[test]
+fn reset_activity_keeps_current_non_retryable_error_types() {
+    let mut state = make_open_state_with_activity("a");
+    let request = reset_with_original_policy(Some(retry_policy()));
+    let current = vec!["changed".to_owned()];
+    state.activities.get_mut("a").unwrap().retry_policy = Some(RetryPolicy {
+        initial_interval: Duration::seconds(3),
+        backoff_coefficient: 1.5,
+        maximum_interval: None,
+        maximum_attempts: 9,
+        non_retryable_error_types: current.clone(),
+    });
+    let transition = kernel()
+        .apply(LoadedRun::Existing(state), Command::ResetActivity(request))
+        .unwrap();
+    let expected = RetryPolicy {
+        non_retryable_error_types: current,
+        ..retry_policy()
+    };
+    assert_eq!(
+        transition.next_state.activities["a"].retry_policy.as_ref(),
+        Some(&expected)
+    );
+}
+
 #[test]
 fn reset_activity_happy_path() {
     let mut state = make_open_state_with_activity("activity-1");
@@ -4761,6 +4914,7 @@ fn workflow_execution_timed_out_with_entities() {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -5904,6 +6058,7 @@ fn reject_duplicate_activity_id() {
             start_to_close_timeout: None,
             heartbeat_timeout: None,
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -7861,6 +8016,7 @@ fn with_pending_activity_started_wft() -> WorkflowState {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -13373,7 +13529,7 @@ fn golden_message_too_large_terminate_history() {
         .iter()
         .map(|event| match &event.kind {
             HistoryEventKind::WorkflowExecutionStarted { .. }
-            | HistoryEventKind::WorkflowExecutionStartedV2 { .. } => "WorkflowExecutionStarted",
+            | HistoryEventKind::WorkflowExecutionStartedV3 { .. } => "WorkflowExecutionStarted",
             HistoryEventKind::WorkflowTaskScheduled { .. } => "WorkflowTaskScheduled",
             HistoryEventKind::WorkflowTaskStarted { .. } => "WorkflowTaskStarted",
             HistoryEventKind::WorkflowTaskFailed { .. } => "WorkflowTaskFailed",

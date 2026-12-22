@@ -432,14 +432,10 @@ fn frontend_visibility_max_page_size() -> usize {
         .unwrap_or(FRONTEND_VISIBILITY_MAX_PAGE_SIZE)
 }
 
-/// Translate a workflow **execution/run** timeout, applying Temporal's
-/// "zero means unlimited" convention: a zero (or absent) duration yields `None`
-/// (no timeout, no timer). v1.31.0 generates a timeout timer only when the
-/// expiration is non-zero (`service/history/workflow/task_generator.go:153-185 @
-/// v1.31.0`). Without this, the SDK's encoding of an unset timeout as `0s` would be
-/// read as `Some(ZERO)` and reaped as an immediately-due deadline by the workflow
-/// timeout scanner. NB: this is only for the execution/run timeouts — the
-/// workflow-task timeout has its own non-zero default and must not pass through here.
+// Only continue-as-new takes zero as a request to inherit a run limit.
+// Fresh starts preserve the distinction between zero and omission
+// (service/history/api/command_attr_validator.go:435-445 and
+// service/history/api/create_workflow_util.go:333-344 @ v1.32.0).
 fn workflow_timeout_to_time(value: Option<&prost_types::Duration>) -> Option<time::Duration> {
     proto_duration_to_time(value).filter(|duration| !duration.is_zero())
 }
@@ -1996,10 +1992,6 @@ struct StagedStart {
     /// (service/history/api/create_workflow_util.go:262-316;
     /// service/history/api/startworkflow/api.go:133-142 @ v1.31.0).
     history: Option<ProtoConversionError>,
-    /// Tokeira's own refusals of fields it does not serve. They come after
-    /// every check v1.31.0 makes, its ID policies included, and apply only
-    /// where a run is about to be started: the runtime makes them.
-    own: Option<ProtoConversionError>,
 }
 
 impl StagedStart {
@@ -2008,10 +2000,8 @@ impl StagedStart {
     /// request sent any and is returned at once otherwise: history makes its
     /// checks of a start on every path of the call
     /// (service/history/api/startworkflow/api.go:119-142, 182-189 @ v1.31.0).
-    /// Tokeira's own refusal travels with the request.
     fn into_request(self) -> Result<StartWorkflowExecutionRequest, ProtoConversionError> {
         let mut request = self.request;
-        request.own_refusal = self.own.map(|error| error.to_string());
         let Some(error) = self.frontend.or(self.history) else {
             return Ok(request);
         };
@@ -2113,26 +2103,8 @@ fn stage_start_request(
         )?;
         versioning_override_to_edge(req.versioning_override.take())
     })();
-    let own = (|| {
-        // Eager execution bypasses Matching and starts without a worker
-        // deployment or stamp. Field 28 neither validates nor overrides the
-        // workflow route (service/history/api/startworkflow/api.go:133-159,254-274
-        // and service/history/api/create_workflow_util.go:90-118 @ v1.32.0).
-        if req.continued_failure.is_some() {
-            return Err(ProtoConversionError::MissingField(
-                "StartWorkflowExecutionRequest.continued_failure",
-            ));
-        }
-        if req.last_completion_result.is_some() {
-            return Err(ProtoConversionError::MissingField(
-                "StartWorkflowExecutionRequest.last_completion_result",
-            ));
-        }
-        Ok(())
-    })();
     let (frontend_fields, frontend) = split_stage(frontend);
     let (versioning_override, history) = split_stage(history);
-    let own = own.err();
     let (priority, completion_callback_limit, completion_callbacks, links) = frontend_fields;
 
     let (workflow_execution_timeout, workflow_run_timeout) = start_timeouts(
@@ -2149,6 +2121,12 @@ fn stage_start_request(
             .as_ref()
             .map(payloads_to_domain)
             .unwrap_or_default(),
+        // Both ordinary and multi-operation starts move these messages to
+        // event 1. Neither is part of the input or memo size check
+        // (common/util.go:567-583, service/frontend/workflow_handler.go:857-884
+        // and service/history/api/create_workflow_util.go:310-318 @ v1.32.0).
+        continued_failure: req.continued_failure.as_ref().map(failure_to_payload),
+        last_completion_result: req.last_completion_result.as_ref().map(payloads_to_domain),
         request_id: non_empty(req.request_id),
         memo: req.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
         search_attributes: Default::default(),
@@ -2185,7 +2163,6 @@ fn stage_start_request(
         request,
         frontend,
         history,
-        own,
     })
 }
 
@@ -5354,6 +5331,10 @@ pub fn poll_response_to_proto(
             | tokeira_kernel::event::HistoryEventKind::WorkflowExecutionStartedV2 {
                 workflow_type,
                 ..
+            }
+            | tokeira_kernel::event::HistoryEventKind::WorkflowExecutionStartedV3 {
+                workflow_type,
+                ..
             } => Some(workflow_type.0.clone()),
             _ => None,
         })
@@ -5457,22 +5438,24 @@ pub fn completed_response_to_proto(
 }
 
 /// Render a description at the current time for callers without an injected clock.
+/// A plain description omits each activity's `expiration_time` and the run's `last_reset_time`.
 pub fn describe_response_to_proto(
     resp: WorkflowExecutionDescription,
 ) -> workflowservice::DescribeWorkflowExecutionResponse {
-    describe_response_to_proto_at(resp, OffsetDateTime::now_utc())
+    describe_response_to_proto_at(resp.into(), OffsetDateTime::now_utc())
 }
 
 /// All activities in one response must see the same instant at the retry boundary.
 pub(crate) fn describe_response_to_proto_at(
-    resp: WorkflowExecutionDescription,
+    resolved: crate::translate::ResolvedWorkflowExecution,
     now: OffsetDateTime,
 ) -> workflowservice::DescribeWorkflowExecutionResponse {
+    let resp = resolved.workflow;
     let execution_config = Some(execution_config_to_proto(&resp.execution_config));
-    let pending_activities = resp
-        .pending_activities
+    let pending_activities = resolved
+        .activities
         .iter()
-        .map(|act| pending_activity_to_proto(act, now))
+        .map(|(act, expiration)| resolved_activity_to_proto(act, *expiration, now))
         .collect();
     let pending_children = resp
         .pending_children
@@ -5494,7 +5477,10 @@ pub(crate) fn describe_response_to_proto_at(
         .map(workflow_callback_info_to_proto)
         .collect();
     let workflow_execution_info = Some(workflow_execution_info_from_description(&resp));
-    let workflow_extended_info = Some(workflow_extended_info_to_proto(&resp));
+    let workflow_extended_info = Some(workflow_extended_info_to_proto(
+        &resp,
+        resolved.last_reset_time,
+    ));
 
     workflowservice::DescribeWorkflowExecutionResponse {
         execution_config,
@@ -5508,6 +5494,10 @@ pub(crate) fn describe_response_to_proto_at(
     }
 }
 
+// Delivery uses callback.invoke and scheme plus host, while Describe checks
+// callbacks.Invocation and the full URL. A held callback therefore stays
+// scheduled (chasm/lib/callback/library.go:46-51, chasm/registrable_task.go:169-175,
+// service/history/api/describeworkflow/api.go:583-592,633-639 @ v1.32.0).
 fn workflow_callback_info_to_proto(callback: &KernelCompletionCallback) -> workflow::CallbackInfo {
     workflow::CallbackInfo {
         callback: Some(kernel_callback_to_proto(callback)),
@@ -5659,8 +5649,17 @@ fn execution_config_to_proto(
     }
 }
 
+#[cfg(test)]
 fn pending_activity_to_proto(
     act: &crate::translate::PendingActivityDescription,
+    now: OffsetDateTime,
+) -> workflow::PendingActivityInfo {
+    resolved_activity_to_proto(act, None, now)
+}
+
+fn resolved_activity_to_proto(
+    act: &crate::translate::PendingActivityDescription,
+    retry_expiration: Option<OffsetDateTime>,
     now: OffsetDateTime,
 ) -> workflow::PendingActivityInfo {
     // A parked activity has no dispatch to count down to. For a future
@@ -5678,6 +5677,10 @@ fn pending_activity_to_proto(
     // (service/history/workflow/activity.go:100-112 and
     // common/worker_versioning/worker_versioning.go:1185-1190 @ v1.32.0).
     let version = act.worker_versioning.last_deployment.as_ref();
+    // Both locations expose the same raw override. No priority means
+    // both are absent even if dispatch inherited a workflow priority
+    // (service/history/workflow/activity.go:100-105,199-209 @ v1.32.0).
+    let options = activity_options_to_proto(&act.activity_options);
     workflow::PendingActivityInfo {
         last_deployment_version: version.map(worker_deployment_version_ref_to_proto),
         last_worker_deployment_version: version
@@ -5722,7 +5725,12 @@ fn pending_activity_to_proto(
         },
         attempt: act.attempt as i32,
         maximum_attempts: act.maximum_attempts as i32,
-        scheduled_time: Some(to_proto_timestamp(act.scheduled_at)),
+        // Retries move ScheduledTime even during backoff
+        // (service/history/workflow/activity.go:67-71,147 @ v1.32.0).
+        scheduled_time: Some(to_proto_timestamp(
+            act.current_attempt_scheduled_at.unwrap_or(act.scheduled_at),
+        )),
+        expiration_time: retry_expiration.map(to_proto_timestamp),
         last_started_time: act.started_at.map(to_proto_timestamp),
         last_failure: act
             .last_failure
@@ -5756,7 +5764,8 @@ fn pending_activity_to_proto(
                 }),
             }
         }),
-        activity_options: Some(activity_options_to_proto(&act.activity_options)),
+        priority: options.priority.clone(),
+        activity_options: Some(options),
         ..Default::default()
     }
 }
@@ -5803,6 +5812,9 @@ fn pending_wft_to_proto(
 pub(crate) fn pending_nexus_operation_to_proto(
     op: &crate::translate::PendingNexusOperationDescription,
 ) -> workflow::PendingNexusOperationInfo {
+    // Only scheduled deliveries expose the host-local breaker. Start and
+    // cancellation have independent keys (service/history/api/describeworkflow/api.go:724-735,784-796 @ v1.32.0).
+    const BLOCKED: &str = "The circuit breaker is open.";
     let operation_token = op.operation_token.clone().unwrap_or_default();
     // A retry can be scheduled with a prior failure. Only the deadline
     // indicates backoff (components/nexusoperations/statemachine.go:259-288 @ v1.32.0).
@@ -5810,6 +5822,8 @@ pub(crate) fn pending_nexus_operation_to_proto(
         enums::PendingNexusOperationState::Started
     } else if op.next_attempt_at.is_some() {
         enums::PendingNexusOperationState::BackingOff
+    } else if op.blocked {
+        enums::PendingNexusOperationState::Blocked
     } else {
         enums::PendingNexusOperationState::Scheduled
     };
@@ -5821,6 +5835,11 @@ pub(crate) fn pending_nexus_operation_to_proto(
         schedule_to_close_timeout: op.schedule_to_close_timeout.map(to_proto_duration),
         scheduled_time: Some(to_proto_timestamp(op.scheduled_time)),
         state: state as i32,
+        blocked_reason: if state == enums::PendingNexusOperationState::Blocked {
+            BLOCKED.into()
+        } else {
+            String::new()
+        },
         attempt: op.attempt as i32,
         // Independent of the retry deadline, even after rescheduling
         // (service/history/api/describeworkflow/api.go:759-765 @ v1.32.0).
@@ -5835,6 +5854,11 @@ pub(crate) fn pending_nexus_operation_to_proto(
             let state = match cancellation.state {
                 tokeira_kernel::NexusOperationCancellationState::Unspecified => {
                     enums::NexusOperationCancellationState::Unspecified
+                }
+                tokeira_kernel::NexusOperationCancellationState::Scheduled
+                    if cancellation.blocked =>
+                {
+                    enums::NexusOperationCancellationState::Blocked
                 }
                 tokeira_kernel::NexusOperationCancellationState::Scheduled => {
                     enums::NexusOperationCancellationState::Scheduled
@@ -5852,6 +5876,11 @@ pub(crate) fn pending_nexus_operation_to_proto(
             workflow::NexusOperationCancellationInfo {
                 requested_time: cancellation.requested_time.map(to_proto_timestamp),
                 state: state as i32,
+                blocked_reason: if state == enums::NexusOperationCancellationState::Blocked {
+                    BLOCKED.into()
+                } else {
+                    String::new()
+                },
                 attempt: cancellation.attempt as i32,
                 last_attempt_complete_time: cancellation
                     .last_attempt_complete_time
@@ -5861,10 +5890,8 @@ pub(crate) fn pending_nexus_operation_to_proto(
                     .as_ref()
                     .map(payload_to_failure),
                 next_attempt_schedule_time: cancellation.next_attempt_at.map(to_proto_timestamp),
-                ..Default::default()
             }
         }),
-        ..Default::default()
     }
 }
 
@@ -8009,7 +8036,11 @@ fn proto_command_to_workflow_command_with_identities(
                 memo: attrs.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
                 search_attributes: Default::default(),
                 workflow_execution_timeout,
-                workflow_run_timeout,
+                // Child validation always writes a duration. The initiation and
+                // transfer must agree even when the worker omitted both fields
+                // (service/history/api/command_attr_validator.go:551-553 and
+                // service/history/transfer_queue_active_task_executor.go:1704-1706 @ v1.32.0).
+                workflow_run_timeout: Some(workflow_run_timeout.unwrap_or_default()),
                 workflow_task_timeout: workflow_task_timeout_to_time(
                     attrs.workflow_task_timeout.as_ref(),
                 )
@@ -8686,8 +8717,10 @@ fn reset_points_to_proto(
 
 fn workflow_extended_info_to_proto(
     value: &WorkflowExecutionDescription,
+    last_reset_time: Option<OffsetDateTime>,
 ) -> workflow::WorkflowExecutionExtendedInfo {
     workflow::WorkflowExecutionExtendedInfo {
+        last_reset_time: last_reset_time.map(to_proto_timestamp),
         execution_expiration_time: value.execution_expiration_time.map(to_proto_timestamp),
         run_expiration_time: value.run_expiration_time.map(to_proto_timestamp),
         cancel_requested: value.cancel_requested,
@@ -10245,7 +10278,6 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
     let mut start_error = None;
     let mut start = None;
     let mut start_new_run_refusal = None;
-    let mut start_own_refusal = None;
     if !start_op.namespace.is_empty() && start_op.namespace != namespace {
         start_error = Some(invalid_argument(MULTI_OP_NAMESPACE_MISMATCH));
     } else {
@@ -10258,19 +10290,14 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
                 mut request,
                 frontend,
                 history,
-                own,
             }) => {
                 // History's checks apply only where the call goes to the
                 // start, which the runtime decides: their fault travels with
                 // the request and is no fault of the operation's conversion
                 // (service/history/api/multioperation/api.go:183-233;
                 // service/history/api/startworkflow/api.go:119-160
-                // @ v1.32.0). Tokeira's own refusal travels too: it applies
-                // only where a run is about to be started, after v1.32.0's
-                // checks of the start, the update's refusals and the ID
-                // policies.
+                // @ v1.32.0).
                 start_new_run_refusal = history.map(|error| error.to_string());
-                start_own_refusal = own.map(|error| error.to_string());
                 let fault = frontend;
                 let deferred = request
                     .search_attribute_admission
@@ -10382,7 +10409,6 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
             start,
             update,
             start_new_run_refusal,
-            start_own_refusal,
         }),
         (start, _) => {
             // A start that sent search attributes has passed only the checks
@@ -11553,11 +11579,6 @@ mod tests {
 
     #[test]
     fn workflow_timeout_zero_maps_to_unlimited() {
-        // v1.31.0 treats a zero execution/run timeout as no-timeout (no timer is
-        // generated — `service/history/workflow/task_generator.go:153-185 @ v1.31.0`).
-        // The SDK encodes an unset timeout as `0s`, so a `Some(0)` proto duration MUST
-        // become `None`, or the workflow timeout scanner reaps an idle workflow as an
-        // immediately-due deadline. A positive duration is preserved; absent stays None.
         assert_eq!(
             workflow_timeout_to_time(Some(&prost_types::Duration {
                 seconds: 0,
@@ -11592,6 +11613,7 @@ mod tests {
         let scheduled = time::OffsetDateTime::UNIX_EPOCH;
         let next = scheduled + time::Duration::milliseconds(9850);
         let mut op = crate::translate::PendingNexusOperationDescription {
+            blocked: false,
             last_attempt_complete_time: Some(scheduled + time::Duration::seconds(9)),
             endpoint: "endpoint".into(),
             service: "service".into(),
@@ -11636,9 +11658,21 @@ mod tests {
             retry.last_attempt_complete_time,
             info.last_attempt_complete_time
         );
+        op.blocked = true;
+        let blocked = pending_nexus_operation_to_proto(&op);
+        assert_eq!(
+            blocked.state,
+            enums::PendingNexusOperationState::Blocked as i32
+        );
+        assert_eq!(blocked.blocked_reason, "The circuit breaker is open.");
         op.started = true;
         op.last_attempt_failure = None;
         let started = pending_nexus_operation_to_proto(&op);
+        assert_eq!(
+            started.state,
+            enums::PendingNexusOperationState::Started as i32
+        );
+        assert!(started.blocked_reason.is_empty());
         assert!(started.last_attempt_failure.is_none());
         assert_eq!(
             started.last_attempt_complete_time,
@@ -11650,6 +11684,63 @@ mod tests {
             pending_nexus_operation_to_proto(&op).last_attempt_complete_time,
             None
         );
+    }
+
+    #[test]
+    fn breaker_reports_only_scheduled_cancellations() {
+        let mut op = crate::translate::PendingNexusOperationDescription {
+            blocked: false,
+            last_attempt_complete_time: None,
+            endpoint: "endpoint".into(),
+            service: "service".into(),
+            operation: "operation".into(),
+            scheduled_time: time::OffsetDateTime::UNIX_EPOCH,
+            scheduled_event_id: 5,
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: None,
+            started: true,
+            operation_token: Some("token".into()),
+            attempt: 1,
+            last_attempt_failure: None,
+            next_attempt_at: None,
+            cancellation: Some(crate::translate::NexusOperationCancellationDescription {
+                blocked: false,
+                requested_time: None,
+                state: tokeira_kernel::NexusOperationCancellationState::Scheduled,
+                attempt: 0,
+                last_attempt_complete_time: None,
+                last_attempt_failure: None,
+                next_attempt_at: None,
+            }),
+        };
+        let scheduled = pending_nexus_operation_to_proto(&op)
+            .cancellation_info
+            .unwrap();
+        assert_eq!(
+            scheduled.state,
+            enums::NexusOperationCancellationState::Scheduled as i32
+        );
+        assert!(scheduled.blocked_reason.is_empty());
+        op.cancellation.as_mut().unwrap().blocked = true;
+        let blocked = pending_nexus_operation_to_proto(&op)
+            .cancellation_info
+            .unwrap();
+        assert_eq!(
+            blocked.state,
+            enums::NexusOperationCancellationState::Blocked as i32
+        );
+        assert_eq!(blocked.blocked_reason, "The circuit breaker is open.");
+        op.cancellation.as_mut().unwrap().state =
+            tokeira_kernel::NexusOperationCancellationState::BackingOff;
+        let retry = pending_nexus_operation_to_proto(&op)
+            .cancellation_info
+            .unwrap();
+        assert_eq!(
+            retry.state,
+            enums::NexusOperationCancellationState::BackingOff as i32
+        );
+        assert!(retry.blocked_reason.is_empty());
     }
 
     #[test]
@@ -11676,6 +11767,13 @@ mod tests {
         };
 
         let info = workflow_callback_info_to_proto(&callback);
+        let scheduled = workflow_callback_info_to_proto(&KernelCompletionCallback {
+            state: KernelCallbackState::Scheduled,
+            next_attempt_at: None,
+            ..callback
+        });
+        assert_eq!(scheduled.state, enums::CallbackState::Scheduled as i32);
+        assert!(scheduled.blocked_reason.is_empty());
 
         assert_eq!(info.state, enums::CallbackState::BackingOff as i32);
         assert_eq!(info.attempt, 2);
@@ -12524,23 +12622,22 @@ mod tests {
     }
 
     #[test]
-    fn start_request_rejects_internal_only_and_test_server_fields() {
-        // These are Tokeira's own refusals: each travels with the request
-        // and is answered only where a run is about to be started.
+    fn start_accepts_continuation_fields_outside_the_input_limit() {
         let mut req = minimal_start_proto();
-        req.continued_failure = Some(failure_proto::Failure::default());
-        assert!(start_request_to_edge(req).unwrap().own_refusal.is_some());
-
-        let mut req = minimal_start_proto();
-        req.last_completion_result = Some(proto_common::Payloads::default());
-        assert!(start_request_to_edge(req).unwrap().own_refusal.is_some());
-
-        assert_eq!(
-            start_request_to_edge(minimal_start_proto())
-                .unwrap()
-                .own_refusal,
-            None
-        );
+        req.continued_failure = Some(failure_proto::Failure {
+            message: "x".repeat(2 * 1024 * 1024 + 1),
+            ..Default::default()
+        });
+        req.last_completion_result = Some(proto_common::Payloads {
+            payloads: vec![proto_common::Payload {
+                data: vec![1; 2 * 1024 * 1024 + 1],
+                ..Default::default()
+            }],
+        });
+        let start = start_request_to_edge(req).unwrap();
+        assert!(start.own_refusal.is_none());
+        assert!(start.continued_failure.is_some());
+        assert!(start.last_completion_result.is_some());
     }
 
     fn assert_time_skipping_rejected(config: proto_common::TimeSkippingConfig) {
@@ -16184,6 +16281,66 @@ mod tests {
             prop_assert_eq!(wire.next_attempt_schedule_time.map(|t| t.seconds),shown.then_some(200+delay));
             prop_assert_eq!(wire.current_retry_interval.map(|t| t.seconds),shown.then_some(elapsed+delay));
             prop_assert_eq!(wire.last_attempt_complete_time.unwrap().seconds,200-elapsed);
+        }
+    }
+
+    proptest! {
+        // Feature: v132-lifecycle-fidelity, Property 34
+        // Wire timing follows the supplied retry expiration independently of edited options.
+        #[test]
+        fn pending_activity_expiration_is_independent_of_current_options(
+            expiration in proptest::option::of(1i64..100),
+            policy in any::<bool>(), seconds in proptest::option::of(0i64..100),
+            attempt_delay in 0i64..100, paused in any::<bool>(),
+        ) {
+            let now = OffsetDateTime::UNIX_EPOCH;
+            let mut act = pending_description(false, paused, false);
+            act.current_attempt_scheduled_at = Some(now + time::Duration::seconds(attempt_delay));
+            let deadline = expiration.map(|s| now + time::Duration::seconds(s));
+            act.activity_options.schedule_to_close_timeout = seconds.map(time::Duration::seconds);
+            act.activity_options.retry_policy = policy.then(|| retry_policy_to_domain(&proto_common::RetryPolicy::default()));
+            let info = resolved_activity_to_proto(&act, deadline, now);
+            prop_assert_eq!(info.expiration_time.map(|t| t.seconds), expiration);
+            prop_assert_eq!(info.scheduled_time.unwrap().seconds, attempt_delay);
+        }
+    }
+
+    #[test]
+    fn pending_activity_schedule_tracks_the_current_attempt() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut act = pending_description(false, false, false);
+        assert_eq!(
+            pending_activity_to_proto(&act, now).scheduled_time,
+            Some(to_proto_timestamp(now))
+        );
+        act.attempt = 2;
+        let retry = now + time::Duration::seconds(3);
+        act.current_attempt_scheduled_at = Some(retry);
+        act.activity_options.retry_policy =
+            Some(retry_policy_to_domain(&proto_common::RetryPolicy::default()));
+        let wire = pending_activity_to_proto(&act, now);
+        assert_eq!(
+            wire.next_attempt_schedule_time,
+            Some(to_proto_timestamp(retry))
+        );
+        assert_eq!(wire.scheduled_time, wire.next_attempt_schedule_time);
+    }
+
+    #[test]
+    fn pending_activity_priority_matches_the_raw_options() {
+        let mut act = pending_description(false, false, false);
+        for priority in [
+            None,
+            Some(crate::translate::Priority {
+                priority_key: 3,
+                fairness_key: "tenant".into(),
+                fairness_weight: 1.5,
+            }),
+        ] {
+            act.activity_options.priority = priority.clone();
+            let wire = pending_activity_to_proto(&act, OffsetDateTime::UNIX_EPOCH);
+            assert_eq!(wire.priority.is_some(), priority.is_some());
+            assert_eq!(wire.priority, wire.activity_options.unwrap().priority);
         }
     }
 

@@ -1,7 +1,8 @@
 //! Edge namespace registry used for admission and namespace metadata responses.
 //!
-//! Management reads persistence directly; admission uses a reconstructible per-node
-//! view (`service/frontend/namespace_handler.go:282,325,351-358 @ v1.31.0`).
+//! Weak Describe reads only this node's view. Ordinary admission may fill
+//! a miss, while strong Describe reads persistence directly
+//! (service/frontend/namespace_handler.go:325-365 @ v1.32.0).
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -125,10 +126,22 @@ impl ResolvedNamespace {
 
 /// Namespace admission registry and direct management access.
 ///
-/// Management reads bypass the admission view, matching
-/// `service/frontend/namespace_handler.go:282,325,351-358 @ v1.31.0`.
+/// Ordinary management reads go directly to persistence. A weak Describe
+/// consults only the admission view and never fetches a miss
+/// (service/frontend/namespace_handler.go:325-335,350-365 @ v1.32.0).
 #[async_trait]
 pub trait NamespaceCache: Send + Sync + 'static {
+    /// A weak read must never populate the registry. A cache without a
+    /// local snapshot knows no names.
+    async fn cached(&self, _name: &str) -> Result<Option<ResolvedNamespace>> {
+        Ok(None)
+    }
+
+    /// Consult only the local ID index, including deletion tombstones.
+    async fn cached_by_id(&self, _namespace_id: &str) -> Result<Option<ResolvedNamespace>> {
+        Ok(None)
+    }
+
     /// Read persistence by name without consulting the admission cache.
     async fn load(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
         self.get(name).await
@@ -289,6 +302,14 @@ impl InMemoryNamespaceCache {
 
 #[async_trait]
 impl NamespaceCache for InMemoryNamespaceCache {
+    async fn cached(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
+        self.get(name).await
+    }
+
+    async fn cached_by_id(&self, namespace_id: &str) -> Result<Option<ResolvedNamespace>> {
+        self.get_by_id(namespace_id).await
+    }
+
     async fn create(&self, mut namespace: ResolvedNamespace) -> Result<()> {
         let mut inner = self.inner.write().await;
         if inner.contains_key(&namespace.name) {

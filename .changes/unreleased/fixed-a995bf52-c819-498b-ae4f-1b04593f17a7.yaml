@@ -1,0 +1,5 @@
+kind: fixed
+body: An activity stored without a retry policy ends on failure or timeout with RETRY_STATE_RETRY_POLICY_NOT_SET even when the workflow can retry.
+time: 2026-12-21T23:42:09+00:00
+custom:
+    Slice: a995bf52-c819-498b-ae4f-1b04593f17a7

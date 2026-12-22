@@ -199,6 +199,78 @@ fn stamp_callback_registration_times(
 
 pub const WORKFLOW_START_DELAY_TIMER_ID: &str = "__tokeira_workflow_start_delay";
 
+// Start history preserves a sent zero. State is the source for live and
+// recovered timers, so only positive durations may enter it, even on replay
+// (common/util.go:585-588 and service/history/workflow/mutable_state_impl.go:3070-3084 @ v1.32.0).
+fn workflow_limit(timeout: Option<Duration>) -> Option<Duration> {
+    timeout.filter(|limit| limit.is_positive())
+}
+
+/// The first start and recovery round the sum to milliseconds, ties up.
+/// Only a positive limit creates a deadline. First-task delay affects only
+/// the run. A child uses its own transfer clock and timeout
+/// (common/util.go:585-597 and service/history/transfer_queue_active_task_executor.go:1704-1706,1722-1738 @ v1.32.0).
+pub fn initial_execution_expiration(
+    start: OffsetDateTime,
+    timeout: Option<Duration>,
+) -> Option<OffsetDateTime> {
+    let end = deadline_after(start, workflow_limit(timeout)?);
+    let remainder = i64::from(end.nanosecond() % 1_000_000);
+    let adjustment = if remainder >= 500_000 {
+        1_000_000 - remainder
+    } else {
+        -remainder
+    };
+    Some(deadline_after(end, Duration::nanoseconds(adjustment)))
+}
+
+// Keep one field list per start path so the two stored forms cannot drift.
+// Writing V3 for an absent deadline would make an otherwise ordinary start
+// unreadable by TKH2 readers, including in the transition audit of a snapshot.
+macro_rules! workflow_started {
+    ($expiration:expr, $($fields:tt)*) => {
+        match $expiration {
+            Some(deadline) => HistoryEventKind::WorkflowExecutionStartedV3 {
+                workflow_execution_expiration_time: Some(deadline),
+                $($fields)*
+            },
+            None => HistoryEventKind::WorkflowExecutionStartedV2 { $($fields)* },
+        }
+    };
+}
+
+impl WorkflowState {
+    /// True only on the run a reset created. Refresh the live windows from
+    /// that run's clock even when it coincides with the copied start. A
+    /// successor inherits the execution deadline without refreshing it
+    /// (service/history/workflow/mutable_state_impl.go:9081-9097,2800-2802
+    /// and service/history/workflow/retry.go:305-307 @ v1.32.0).
+    pub fn has_reset_deadlines(&self) -> bool {
+        self.outbound
+            .as_ref()
+            .is_some_and(|o| o.reset_request_id.is_some())
+    }
+
+    /// The live chain deadline for Describe and the next run. Pass the
+    /// recorded expiration for a successor, since it can descend from a
+    /// reset whose deadline has sub-millisecond precision. Earlier formats
+    /// retain the chain anchor even when the original run has been purged.
+    pub fn execution_expiration(&self, recorded: Option<OffsetDateTime>) -> Option<OffsetDateTime> {
+        let timeout = workflow_limit(self.workflow_execution_timeout)?;
+        if self.has_reset_deadlines() {
+            // Refresh starts a new window without rounding the reset clock
+            // (service/history/workflow/mutable_state_impl.go:9085-9097 @ v1.32.0).
+            return Some(deadline_after(self.started_at, timeout));
+        }
+        recorded.or_else(|| {
+            initial_execution_expiration(
+                self.first_run_started_at.unwrap_or(self.started_at),
+                Some(timeout),
+            )
+        })
+    }
+}
+
 fn positive_start_delay(delay: Option<time::Duration>) -> Option<time::Duration> {
     delay.filter(|delay| *delay > time::Duration::ZERO)
 }
@@ -287,6 +359,39 @@ pub trait Kernel {
     /// Apply a single command to a loaded run and return the
     /// authoritative transition, or reject the command.
     fn apply(&self, loaded: LoadedRun, command: Command) -> Result<Transition, Reject>;
+
+    /// Start a continuation with the predecessor's live deadline. Keep this
+    /// input separate from the positional start request in reserved intents.
+    /// The request alone cannot distinguish a refreshed reset deadline from
+    /// a rounded first start (service/history/workflow/mutable_state_impl.go:2800-2803
+    /// and service/history/workflow/retry.go:305-316 @ v1.32.0).
+    fn start_successor(
+        &self,
+        request: StartRequest,
+        expiration: Option<OffsetDateTime>,
+    ) -> Result<Transition, Reject> {
+        // The request and the inherited deadline come from the same chain.
+        // The start builder selects the variant from the request's limit.
+        debug_assert_eq!(
+            expiration.is_some(),
+            workflow_limit(request.workflow_execution_timeout).is_some(),
+            "a successor must carry a deadline exactly when its execution timeout is positive",
+        );
+        let mut transition = self.apply(LoadedRun::Absent, Command::Start(request))?;
+        if let Some(deadline) = expiration
+            && let Some(HistoryEvent {
+                kind:
+                    HistoryEventKind::WorkflowExecutionStartedV3 {
+                        workflow_execution_expiration_time,
+                        ..
+                    },
+                ..
+            }) = transition.history_events.first_mut()
+        {
+            *workflow_execution_expiration_time = Some(deadline);
+        }
+        Ok(transition)
+    }
 }
 
 /// Default kernel implementation.
@@ -548,6 +653,36 @@ impl BasicKernel {
             worker_deployment_name,
             request_id,
             ..
+        }
+        | HistoryEventKind::WorkflowExecutionStartedV3 {
+            workflow_type,
+            task_queue,
+            memo,
+            search_attributes,
+            retry_policy,
+            attempt,
+            first_execution_run_id,
+            original_execution_run_id,
+            workflow_execution_timeout,
+            workflow_run_timeout,
+            workflow_task_timeout,
+            parent_run_id,
+            parent_namespace_id,
+            parent_namespace_name,
+            parent_initiated_event_id,
+            root_workflow_id,
+            root_run_id,
+            last_completion_result,
+            workflow_start_delay,
+            completion_callbacks,
+            user_metadata,
+            links,
+            priority,
+            versioning_info,
+            continued_execution_run_id,
+            worker_deployment_name,
+            request_id,
+            ..
         }) = &first.kind
         else {
             return Err(Reject::InvalidReplayHistory);
@@ -598,8 +733,8 @@ impl BasicKernel {
             wft_stamp: 0,
             memo: memo.clone(),
             search_attributes: search_attributes.clone(),
-            workflow_execution_timeout: *workflow_execution_timeout,
-            workflow_run_timeout: *workflow_run_timeout,
+            workflow_execution_timeout: workflow_limit(*workflow_execution_timeout),
+            workflow_run_timeout: workflow_limit(*workflow_run_timeout),
             workflow_task_timeout: *workflow_task_timeout,
             retry_policy: retry_policy.clone(),
             attempt: *attempt,
@@ -766,8 +901,8 @@ impl BasicKernel {
             wft_stamp: 0,
             memo: req.memo.clone(),
             search_attributes: req.search_attributes.clone(),
-            workflow_execution_timeout: req.workflow_execution_timeout,
-            workflow_run_timeout: req.workflow_run_timeout,
+            workflow_execution_timeout: workflow_limit(req.workflow_execution_timeout),
+            workflow_run_timeout: workflow_limit(req.workflow_run_timeout),
             workflow_task_timeout: req.workflow_task_timeout,
             retry_policy: req.retry_policy.clone(),
             attempt: req.attempt,
@@ -833,7 +968,11 @@ impl BasicKernel {
         builder.request_dedupe_ops.push(RequestDedupeOp {
             request_id: req.request.request_id.clone(),
         });
-        builder.emit(HistoryEventKind::WorkflowExecutionStartedV2 {
+        builder.emit(workflow_started!(
+            initial_execution_expiration(
+                req.first_run_started_at.unwrap_or(req.now),
+                req.workflow_execution_timeout,
+            ),
             inherited_build_id,
             source_version_stamp,
             workflow_type: req.workflow_type,
@@ -871,7 +1010,7 @@ impl BasicKernel {
             versioning_info: initial_versioning_info,
             worker_deployment_name: initial_worker_deployment_name,
             eager_execution_accepted,
-        });
+        ));
         builder
             .state
             .apply_start_build(&builder.history_events[0].kind);
@@ -968,8 +1107,8 @@ impl BasicKernel {
             wft_stamp: 0,
             memo: req.memo.clone(),
             search_attributes: req.search_attributes.clone(),
-            workflow_execution_timeout: req.workflow_execution_timeout,
-            workflow_run_timeout: req.workflow_run_timeout,
+            workflow_execution_timeout: workflow_limit(req.workflow_execution_timeout),
+            workflow_run_timeout: workflow_limit(req.workflow_run_timeout),
             workflow_task_timeout: req.workflow_task_timeout,
             retry_policy: req.retry_policy.clone(),
             attempt: req.attempt,
@@ -1016,7 +1155,11 @@ impl BasicKernel {
         builder.request_dedupe_ops.push(RequestDedupeOp {
             request_id: req.request.request_id.clone(),
         });
-        builder.emit(HistoryEventKind::WorkflowExecutionStartedV2 {
+        builder.emit(workflow_started!(
+            initial_execution_expiration(
+                req.first_run_started_at.unwrap_or(req.now),
+                req.workflow_execution_timeout,
+            ),
             inherited_build_id: None,
             source_version_stamp: None,
             workflow_type: req.workflow_type,
@@ -1056,7 +1199,7 @@ impl BasicKernel {
             // Signal-with-start has no eager-execution request field and does
             // not reserve an inline first-WFT worker.
             eager_execution_accepted: false,
-        });
+        ));
         // Every started event records its request for Describe and subsequent
         // start deduplication (service/history/workflow/mutable_state_impl.go:2795-2796 @ v1.31.0).
         builder.state.request_id_infos.insert(
@@ -1567,6 +1710,7 @@ impl BasicKernel {
                 .activities
                 .get_mut(&activity_id)
                 .expect("activity must exist");
+            activity.keep_retry_expiration();
             if req.restore_original_options {
                 let original = req.original_options.get(&activity_id).ok_or_else(|| {
                     Reject::InvalidActivityOptions(format!(
@@ -1578,7 +1722,7 @@ impl BasicKernel {
                 activity.schedule_to_start_timeout = original.schedule_to_start_timeout;
                 activity.start_to_close_timeout = original.start_to_close_timeout;
                 activity.heartbeat_timeout = original.heartbeat_timeout;
-                activity.retry_policy = original.retry_policy.clone();
+                update_retry_numbers(&mut activity.retry_policy, original.retry_policy.as_ref());
                 activity.priority = original.priority.clone();
             } else {
                 match &req.task_queue {
@@ -1601,8 +1745,9 @@ impl BasicKernel {
                     &mut activity.heartbeat_timeout,
                     &req.heartbeat_timeout,
                 );
+                let mut merged = activity.retry_policy.clone();
                 req.retry_policy
-                    .apply_to(&mut activity.retry_policy)
+                    .apply_to(&mut merged)
                     .map_err(|reason| Reject::InvalidActivityOptions(reason.to_string()))?;
                 // Only the transition sees the policy in lane order. The runtime's
                 // backoff calculation can precede another update. Rejecting here
@@ -1610,10 +1755,11 @@ impl BasicKernel {
                 // (service/history/api/updateactivityoptions/api.go:157-168,204-212,
                 // service/history/api/update_workflow_util.go:70-74,112-114 @ v1.32.0).
                 if req.retry_policy.has_subpath()
-                    && let Some(policy) = &activity.retry_policy
+                    && let Some(policy) = &merged
                 {
                     validate_merged_activity_retry_policy(policy, &req.retry_policy)?;
                 }
+                update_retry_numbers(&mut activity.retry_policy, merged.as_ref());
                 req.priority.apply_to(&mut activity.priority);
             }
             // The merged options are validated as a schedule command's are, with
@@ -1806,12 +1952,16 @@ impl BasicKernel {
                 }
 
                 if let Some(original) = req.original_options.get(&activity_id) {
+                    activity.keep_retry_expiration();
                     activity.task_queue = original.task_queue.clone();
                     activity.schedule_to_close_timeout = original.schedule_to_close_timeout;
                     activity.schedule_to_start_timeout = original.schedule_to_start_timeout;
                     activity.start_to_close_timeout = original.start_to_close_timeout;
                     activity.heartbeat_timeout = original.heartbeat_timeout;
-                    activity.retry_policy = original.retry_policy.clone();
+                    update_retry_numbers(
+                        &mut activity.retry_policy,
+                        original.retry_policy.as_ref(),
+                    );
                     // Restoring options invalidates their timers separately
                     // from any scheduled-reset regeneration
                     // (`ResetActivity`, activity.go:326-343 @ v1.31.0).
@@ -4785,7 +4935,8 @@ impl BasicKernel {
     fn apply_replayed_event(&self, state: &mut WorkflowState, event: &HistoryEvent) {
         match &event.kind {
             HistoryEventKind::WorkflowExecutionStarted { .. }
-            | HistoryEventKind::WorkflowExecutionStartedV2 { .. } => {}
+            | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+            | HistoryEventKind::WorkflowExecutionStartedV3 { .. } => {}
             // A reset run counts the copied history's signals, as v1.31.0's
             // rebuild applies each one (`mutable_state_rebuilder.go:511-516 @
             // v1.31.0`; `signal-update-limits` criterion 2.7).
@@ -5135,6 +5286,7 @@ impl BasicKernel {
                         start_to_close_timeout: *start_to_close_timeout,
                         heartbeat_timeout: *heartbeat_timeout,
                         scheduled_at: event.happened_at,
+                        kept_retry_expiration: None,
                         current_attempt_scheduled_at: Some(event.happened_at),
                         started_at: None,
                         started_event_id: None,
@@ -5865,6 +6017,29 @@ fn legacy_start_redirect(
 }
 
 impl ActivityState {
+    /// The scheduled event fixes the retry limit for both Describe and backoff,
+    /// even when a later edit changes the schedule-to-close timer
+    /// (service/history/workflow/mutable_state_impl.go:4274-4286,6831-6841
+    /// and service/history/workflow/activity.go:147-153 @ v1.32.0).
+    pub fn retry_expiration(&self) -> Option<OffsetDateTime> {
+        self.kept_retry_expiration.unwrap_or_else(|| {
+            self.retry_policy.as_ref()?;
+            self.schedule_to_close_timeout
+                .filter(|timeout| timeout.is_positive())
+                .map(|timeout| deadline_after(self.scheduled_at, timeout))
+        })
+    }
+
+    // Capture before any edit or restore can replace the original inputs.
+    // A saved absence is final too: neither options path rewrites the limit
+    // (service/history/api/updateactivityoptions/api.go:280-298 and
+    // service/history/workflow/activity.go:315-342 @ v1.32.0).
+    fn keep_retry_expiration(&mut self) {
+        if self.kept_retry_expiration.is_none() {
+            self.kept_retry_expiration = Some(self.retry_expiration());
+        }
+    }
+
     // Control edits fence the old delivery. Its backlog build must not
     // leak into the replacement, even if the attempt number is unchanged:
     // v1.32.0's regenerated task reads a fresh directive
@@ -6210,6 +6385,24 @@ fn matching_activity_ids(state: &WorkflowState, target: &ActivityControlTarget) 
         .filter(|activity| target.matches(activity))
         .map(|activity| activity.activity_id.clone())
         .collect()
+}
+
+// Both APIs write only the four numeric fields. A replacement can supply
+// exclusions for validation and the response, but cannot change the activity's
+// exclusions or enable retries. Internal schedules can lack a source policy
+// (service/history/api/updateactivityoptions/api.go:186-212,288-291,359-373,
+// service/history/workflow/activity.go:325-335 and
+// service/history/workflow/mutable_state_impl.go:6770-6772 @ v1.32.0).
+fn update_retry_numbers(
+    current: &mut Option<tokeira_types::RetryPolicy>,
+    source: Option<&tokeira_types::RetryPolicy>,
+) {
+    if let (Some(current), Some(source)) = (current, source) {
+        current.initial_interval = source.initial_interval;
+        current.maximum_interval = source.maximum_interval;
+        current.backoff_coefficient = source.backoff_coefficient;
+        current.maximum_attempts = source.maximum_attempts;
+    }
 }
 
 // Preserve the first failure and the single-attempt exemption in
@@ -6892,6 +7085,7 @@ fn apply_workflow_command(
                 start_to_close_timeout,
                 heartbeat_timeout,
                 scheduled_at: builder.now,
+                kept_retry_expiration: None,
                 current_attempt_scheduled_at: Some(builder.now),
                 started_at: None,
                 started_event_id: None,
@@ -8974,6 +9168,7 @@ fn is_externally_originated(kind: &HistoryEventKind) -> bool {
         // Run start and close.
         HistoryEventKind::WorkflowExecutionStarted { .. }
         | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        | HistoryEventKind::WorkflowExecutionStartedV3 { .. }
         | HistoryEventKind::WorkflowExecutionCompleted { .. }
         | HistoryEventKind::WorkflowExecutionFailed { .. }
         | HistoryEventKind::WorkflowExecutionTimedOut { .. }

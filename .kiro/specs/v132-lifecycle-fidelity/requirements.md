@@ -231,6 +231,9 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
 | `StartWorkflowExecutionResponse.first_execution_run_id` (6) | Chain_Head of the resolved run on every outcome: new start (`startworkflow/api.go:226-232`, or `:543-549` when it terminates the current run), dedup (`:353, 579, 600`), use-existing (`:755`), and `generateResponse`, which new and eager starts return through (`:817`, eager `:846`) | populate |
 | `SignalWithStartWorkflowExecutionResponse.first_execution_run_id` (4) | `signalwithstartworkflow/api.go:96-99` from the resolved run | populate |
 | `WorkflowExecutionAlreadyStartedFailure.first_execution_run_id` (3), `.start_request_id` (1) | `workflow_id_dedup.go:236-256` | populate both |
+| `StartWorkflowExecutionRequest` and `SignalWithStartWorkflowExecutionRequest` execution and run timeouts (6, 7) | A zero duration is present and unlimited. Only a positive execution limit can supply or shorten a run timeout (`service/history/api/create_workflow_util.go:333-344,363-374 @ v1.32.0`). | Preserve presence in started fields 7 and 8. Only positive limits create deadlines. |
+| `DescribeWorkflowExecutionResponse.execution_config` (1), execution and run timeouts (2, 3) | Each duration has the value and presence of the selected run's started event (`service/history/api/describeworkflow/api.go:105-115` and `service/history/workflow/mutable_state_impl.go:3002-3003 @ v1.32.0`). | Return omitted, zero and positive durations independently. Only positive limits create deadlines. |
+| `StartChildWorkflowExecutionCommandAttributes` execution and run timeouts (6, 7) | Preserve execution presence and always supply the bounded run duration (`service/history/api/command_attr_validator.go:551-553 @ v1.32.0`). | Copy both to child initiation fields 6 and 7 and the child start. |
 | `ContinueAsNewWorkflowExecutionCommandAttributes.workflow_run_timeout` (4), `.workflow_task_timeout` (5) | Absent or zero inherits from the current run. Invalid durations fail the task with `BAD_CONTINUE_AS_NEW_ATTRIBUTES` (`service/history/api/command_attr_validator.go:397,423-445 @ v1.32.0`). | Record the bounded durations on the close (5, 6) and successor start (8, 9). |
 | `StartWorkflowExecutionResponse.link` (4) on the multi-operation running-workflow leg | Started_Event_Ref_Link, `started = false`, `status = RUNNING` (`multioperation/api.go:334-339`) | populate |
 | `SignalWorkflowExecutionResponse.link` (1) | Request_Id_Ref_Link(`request_id`, `WORKFLOW_EXECUTION_SIGNALED`), unconditional (`signalworkflow/api.go:115-122`) | populate |
@@ -1465,13 +1468,13 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    (`service/worker/scheduler/workflow.go:246-250,578-596,611-628,1107-1125,1152-1155,1173-1189`
    and `common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0`).
 
-### Requirement 28: Timeouts when a workflow continues as new
+### Requirement 28: Workflow timeouts in history, Describe and across runs
 
-**User Story:** As a workflow author, I want the next run to keep the current
-run's timeouts when I omit them so that the workflow retains its deadlines.
-For example, a run with a 30-second run timeout and a 7-second workflow task
-timeout continues with 30 and 7 seconds. Requesting a 5-second run timeout
-gives the next run 5 seconds for both.
+**User Story:** As a workflow author, I want history and Describe to agree
+on the timeouts for direct and scheduled starts, children, retries, cron
+runs and continue-as-new so that I can tell which limits apply to each run.
+For example, a scheduled start with a zero execution timeout and no run
+timeout shows only the execution timeout, even on a retry.
 
 #### Acceptance Criteria
 
@@ -1498,9 +1501,11 @@ gives the next run 5 seconds for both.
    (`service/history/historybuilder/event_factory.go:54-57,489-491` and
    `service/history/workflow/mutable_state_impl.go:2744-2746,3070-3084 @ v1.32.0`).
 6. WHEN reading recorded history, THE successor builder and replay SHALL
-   use the recorded timeouts unchanged. For example, a close with no run
-   timeout still starts a run with no run timeout even if its predecessor
-   had a 30-second timeout.
+   use the recorded timeouts unchanged except for the zero run timeout
+   that validation always supplies on an unlimited child or continue-as-new
+   start (`service/history/api/command_attr_validator.go:443,551 @ v1.32.0`).
+   For example, if an older unlimited child start omits the run field,
+   a retry records zero. This creates no deadline.
 7. WHEN a continue-as-new or child command has no run or execution limit,
    THE edge SHALL render a present zero run timeout on the command event and
    the new run's started event. For example, history JSON contains
@@ -1524,6 +1529,205 @@ gives the next run 5 seconds for both.
     without changing the action returned by `DescribeSchedule`. For example,
     the action still shows the requested 90-second run limit
     (`service/worker/scheduler/workflow.go:1152-1162,1513-1521 @ v1.32.0`).
+11. WHEN a fresh start, signal-with-start or schedule supplies a zero
+    execution or run timeout, THE started event SHALL retain each supplied
+    zero independently unless a positive execution limit supplies the run
+    timeout. For example, a zero execution timeout alone gives
+    `"workflowExecutionTimeout":"0s"` and no `workflowRunTimeout`
+    (`service/history/api/create_workflow_util.go:333-344,363-374`,
+    `service/history/api/signalwithstartworkflow/api.go:65`,
+    `service/worker/scheduler/workflow.go:1513-1521` and
+    `service/history/historybuilder/event_factory.go:55-57 @ v1.32.0`).
+12. WHEN a run retries or starts the next cron run, THE successor SHALL
+    copy the preceding start's execution and run fields, including omission
+    and zero. For example, a retry of an unlimited continue-as-new run
+    shows `"workflowRunTimeout":"0s"`
+    (`service/history/workflow/retry.go:189,251-253` and
+    `service/history/workflow/mutable_state_impl.go:3002-3004 @ v1.32.0`).
+13. WHEN a workflow continues as new, THE successor SHALL preserve the
+    execution timeout from the preceding start, including an explicit
+    zero or an omitted field
+    (`service/history/workflow/mutable_state_impl.go:2653,2744-2746 @ v1.32.0`).
+14. WHEN a worker starts a child, THE initiation and child start SHALL
+    preserve the child's execution timeout independently of its run
+    timeout. For example, a zero execution timeout and no run timeout
+    give two zero fields on both events
+    (`service/history/api/command_attr_validator.go:551-553`,
+    `service/history/historybuilder/event_factory.go:862-864` and
+    `service/history/transfer_queue_active_task_executor.go:1704-1706 @ v1.32.0`).
+15. WHEN a run starts or its history is replayed, THE server SHALL create
+    deadlines only for positive limits. For example, two zeros on a
+    scheduled start produce two empty protobuf duration messages and
+    no entry in the workflow timeout scanner
+    (`common/util.go:585-588` and
+    `service/history/workflow/mutable_state_impl.go:3070-3084 @ v1.32.0`).
+16. WHEN a client describes a workflow execution, THE server SHALL return
+    the execution and run timeouts in `executionConfig` exactly as they
+    appear in the selected run's started event. For example, a fresh
+    start that omits both fields shows neither, while its unlimited
+    continue-as-new successor shows only `"workflowRunTimeout":"0s"`
+    (`service/history/workflow/mutable_state_impl.go:3002-3003`,
+    `service/history/api/describeworkflow/api.go:105-115` and
+    `service/frontend/workflow_handler.go:3337-3339 @ v1.32.0`).
+17. WHEN a workflow starts with a positive execution timeout, THE
+    started event SHALL record the start instant plus the timeout rounded
+    to the nearest millisecond, with ties rounded up. For example, a
+    30-second timeout starting at 0.0005 seconds expires at 30.001 seconds
+    even with a five-second first task delay. A child uses its own start
+    and timeout (`common/util.go:585-597`,
+    `service/history/transfer_queue_active_task_executor.go:1704-1706,1722-1738`
+    and `service/history/historybuilder/event_factory.go:55-68 @ v1.32.0`).
+18. WHEN an execution continues as new, retries or starts its next cron run,
+    THE new started event SHALL carry the live execution deadline unchanged.
+    For example, a retry at second 10 of a chain expiring at second 60
+    still expires at second 60
+    (`service/history/workflow/mutable_state_impl.go:2800-2803` and
+    `service/history/workflow/retry.go:305-316 @ v1.32.0`).
+19. WHEN any history or workflow task response includes the started event,
+    THE serializer SHALL return its recorded execution expiration in
+    field 19 and omit the field if absent. For example, a query poll for
+    an unlimited execution or a start encoded without a deadline omits it
+    (`proto/upstream/temporal/api/history/v1/message.proto:69`).
+20. WHEN a client describes a run, THE server SHALL return its live
+    execution deadline if finite and its run deadline in
+    `workflowExtendedInfo`. The run deadline is the earlier of the
+    execution deadline and the run start plus run timeout and first task
+    delay. For example, a run starting at second 10 with a 45-second
+    timeout and ten seconds of delay expires at second 60 if the execution
+    ends then. An unlimited run has a present timestamp at the start of
+    year 1 UTC and an unlimited execution has no timestamp
+    (`service/history/workflow/mutable_state_impl.go:3061-3084` and
+    `service/history/api/describeworkflow/api.go:145-146 @ v1.32.0`).
+21. WHEN a workflow resets, THE new run SHALL keep the copied event's
+    deadline and refresh both live windows from the reset clock, with the
+    execution cap, without rounding or adding the copied delay. For
+    example, resetting a retry at second 20 of a 60-second chain started
+    at second 0 leaves 60 in history and gives 80 in Describe, even if
+    both earlier runs are deleted
+    (`service/history/ndc/workflow_resetter.go:316-324,683-695`,
+    `service/history/ndc/resetter.go:107-134,212-214` and
+    `service/history/workflow/mutable_state_impl.go:9081-9097 @ v1.32.0`).
+22. WHEN a client describes a run, THE server SHALL return the time of
+    that run's first history event in `workflowExtendedInfo.originalStartTime`.
+    For example, if a run starts at second 0 and retries at second 10,
+    Describe returns 10 for the retry. A reset of the retry at second 20
+    also returns 10 because it copies the retry's start event
+    (`proto/upstream/temporal/api/workflow/v1/message.proto:124`,
+    `service/history/api/describeworkflow/api.go:101,147` and
+    `service/history/workflow/mutable_state_impl.go:1956-1980 @ v1.32.0`).
+
+### Requirement 29: Workflow details, client starts and namespace reads
+
+**User Story:** As a workflow operator, I want to see when the current
+activity attempt is due and which run a reset created. For example, a
+retry scheduled for second 12 can still expire at second 30, measured
+from the first attempt at second 0.
+
+#### Acceptance Criteria
+
+1. WHEN an activity is pending, Describe SHALL give the current attempt's
+   schedule time, including during backoff. A pause keeps that time
+   until the activity is rescheduled.
+2. WHEN the scheduled event carries a retry policy and a positive
+   schedule-to-close timeout, Describe SHALL return the event time plus
+   that timeout as the retry expiration. Otherwise it SHALL omit the
+   expiration. Describe SHALL read no activity history for these values
+   (`service/history/workflow/activity.go:147-153` and
+   `service/history/workflow/mutable_state_impl.go:4274-4286 @ v1.32.0`).
+3. WHEN an activity has a priority, Describe SHALL return it both on the
+   pending activity and inside its options. Without one, both fields
+   SHALL be absent.
+4. WHEN a reset creates a run, Describe SHALL return that run's start
+   time as `last_reset_time`. A second reset has its own time. Ordinary
+   starts and continue-as-new, retry and cron successors SHALL omit it.
+5. WHEN a direct start or a start with an update includes `continued_failure`
+   or `last_completion_result`, history and the first workflow task SHALL
+   preserve each supplied field. Neither counts against the input and
+   memo size limit. Signal-with-start supplies neither field.
+6. WHEN a client describes a namespace by name or ID with weak consistency,
+   the server SHALL use only the local namespace registry. A miss returns
+   `NOT_FOUND`. A normal read can fetch a miss from persistence.
+7. WHEN a caller supplies both keys, the server SHALL return
+   `INVALID_ARGUMENT` after authorization. The consistency flag SHALL
+   preserve the namespace used for authorization.
+8. WHEN a client polls for a Nexus task, the server SHALL require the
+   ordinary poll deadline and permit even with a forwarding header.
+9. WHEN either stored workflow limit is zero, the scanner SHALL ignore
+   that limit. For example, a zero run limit and a finite execution
+   limit leave only the execution deadline in force.
+10. WHEN the execution deadline is available, the timeout scanner and
+    both retry checks SHALL use the same expiration as Describe. A retry
+    may start exactly at the deadline.
+11. WHEN an activity retries, pauses, resumes, changes or restores options,
+    or survives a workflow reset, the server SHALL preserve its original
+    retry expiration, including absence. For example, extending a timeout
+    from 30 to 60 seconds leaves a retry at second 31 outside the window.
+12. WHEN evaluating backoff for an unpaused activity, the server SHALL
+    reject a retry strictly after the original expiration. The
+    schedule-to-close timer SHALL use the current timeout. For example,
+    shortening 60 seconds to 30 permits a retry at second 60 if the timer
+    has not already resolved the activity
+    (`service/history/workflow/mutable_state_impl.go:6804-6841`,
+    `service/history/workflow/retry.go:108-111` and
+    `service/history/workflow/timer_sequence.go:334-363 @ v1.32.0`).
+13. WHEN a caller supplies neither name nor ID to DescribeNamespace, the
+    server SHALL authorize the call first. IF authorized, the server SHALL
+    return `INVALID_ARGUMENT` with `Namespace not set on request.` in
+    both consistency modes.
+14. WHEN ResetActivity restores original options, it SHALL restore the
+    initial interval, maximum interval, backoff coefficient and maximum
+    attempts while keeping the current non-retryable error types.
+15. WHEN a workflow task schedules an activity without specifying a retry
+    policy, the server SHALL record the default policy on that activity.
+16. IF a stored activity has no retry policy, THEN a failure or timeout
+    SHALL end the activity with `RETRY_STATE_RETRY_POLICY_NOT_SET` even
+    if the workflow has a retry policy.
+
+17. WHEN UpdateActivityOptions restores or replaces a policy, THE server
+    SHALL copy only the four numeric fields into an existing policy. It
+    SHALL keep current exclusions and leave retries disabled when the
+    activity has no policy.
+18. WHEN the mask names a child of `retry_policy`, THE server SHALL validate
+    the merged policy and apply only the selected numeric fields. THE
+    response SHALL include the merged options, including exclusions only
+    from a whole replacement or the original schedule on restore
+    (`common/activityoptions/merge.go:77-122` and
+    `service/history/api/updateactivityoptions/api.go:186-212,288-291,321,359-382 @ v1.32.0`).
+
+### Requirement 30: Hold deliveries to an unavailable destination
+
+**User Story** As an operator, I want repeated destination failures to pause
+delivery so that other endpoints keep receiving work and I can see which
+Nexus calls are waiting.
+
+#### Acceptance Criteria
+
+1. WHEN a destination has six consecutive failures on this host, THE
+   runtime SHALL withhold calls for 60 seconds. A success clears the
+   streak. Time alone SHALL NOT clear it.
+2. WHEN that interval has elapsed, THE runtime SHALL admit one probe.
+   Success SHALL close the breaker and failure SHALL reopen it for 60
+   seconds. A lost probe SHALL release admission. Outcomes from a prior
+   state or an evicted entry SHALL have no effect.
+3. THE runtime SHALL separate namespaces and distinguish starts, cancellations
+   and callbacks. Starts and cancellations use the endpoint name. Callback
+   URLs with the same scheme and host share a destination.
+4. WHEN a call fails, THE runtime SHALL count the failure according to
+   `components/nexusoperations/executors.go:1023-1047` or
+   `chasm/lib/callback/invocable_outbound.go:31-36 @ v1.32.0`.
+5. WHILE a delivery is withheld, THE runtime SHALL leave its attempt,
+   failure, backoff and history unchanged and keep operation deadlines
+   active. THE runtime SHALL count refusals without labeling callback hosts.
+6. WHILE a known operation waits, THE driver SHALL skip it before taking
+   a slot or reading the run. THE runtime SHALL bound destination memory,
+   admit new publications independently of the scan and resume held work
+   in bounded steps. IF a destination fills the available slots, THEN
+   the driver SHALL still admit eligible work for other destinations
+   within its usual scan and concurrency limits.
+7. WHEN a scheduled Nexus start or cancellation has an open or half-open
+   local breaker, Describe SHALL show `BLOCKED` and
+   `The circuit breaker is open.` Otherwise the stored state SHALL apply.
+   A scheduled callback SHALL remain `SCHEDULED` with no reason.
 
 ## Iteration and Feedback Notes
 

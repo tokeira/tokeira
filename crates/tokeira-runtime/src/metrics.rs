@@ -244,6 +244,9 @@ pub const OUTBOUND_PENDING_OBSERVATIONS_TOTAL: &str =
     "tokeira_runtime_outbound_pending_observations_total";
 /// Attempt outcomes: advanced, retrying, blocked_by_data or obsolete only.
 pub const OUTBOUND_ATTEMPTS_TOTAL: &str = "tokeira_runtime_outbound_attempts_total";
+/// Delivery refusals, with no caller-controlled destination labels.
+pub const OUTBOUND_CIRCUIT_BREAKER_BLOCKED_TOTAL: &str =
+    "tokeira_runtime_outbound_circuit_breaker_blocked_total";
 
 /// Each start-admission load signal's value, labelled by `signal`: seconds for a
 /// latency signal, a ratio for `commit_failures`. NaN while the signal has too
@@ -1144,6 +1147,10 @@ pub fn set_workers_total(count: usize) {
 /// Count pending descriptors without putting run identities or transport errors in labels.
 pub(crate) fn record_outbound_pending(count: usize) {
     counter!(OUTBOUND_PENDING_OBSERVATIONS_TOTAL).increment(count as u64);
+}
+
+pub(crate) fn record_breaker_blocked(task: &'static str) {
+    counter!(OUTBOUND_CIRCUIT_BREAKER_BLOCKED_TOTAL, "task" => task).increment(1);
 }
 
 /// The driver supplies one of its four fixed outcome labels.

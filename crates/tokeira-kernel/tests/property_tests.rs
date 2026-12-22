@@ -641,6 +641,7 @@ fn with_activity(mut state: WorkflowState, activity_id: &str) -> WorkflowState {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -2328,7 +2329,9 @@ proptest! {
     fn request_links_reach_start_signal_cancel_and_terminate(mut start in arb_start_request(), links in arb_links()) {
         start.links = links.clone();
         let started = kernel().apply(LoadedRun::Absent, Command::Start(start.clone())).unwrap();
-        let HistoryEventKind::WorkflowExecutionStartedV2 { links: actual, .. } = &started.history_events[0].kind else { panic!("start event") };
+        let (HistoryEventKind::WorkflowExecutionStartedV2 { links: actual, .. }
+            | HistoryEventKind::WorkflowExecutionStartedV3 { links: actual, .. }) =
+            &started.history_events[0].kind else { panic!("start event") };
         prop_assert_eq!(actual, &links);
         let now = fixed_now();
         let mut signal = signal_request("linked-signal", now);
@@ -2352,6 +2355,19 @@ proptest! {
 }
 
 proptest! {
+    // Feature: v132-lifecycle-fidelity, Property 33
+    // Only a positive limit sets a deadline, rounded after addition regardless of delay.
+    #[test]
+    fn execution_deadline_rounds_the_sum(mut req in arb_start_request(), nanos in 0..1_000_000_000i64, extra in 0..1_000_000i64, limited in any::<bool>()) {
+        req.first_run_started_at = None;
+        req.now = OffsetDateTime::UNIX_EPOCH + Duration::nanoseconds(nanos);
+        req.workflow_execution_timeout = limited.then(|| Duration::seconds(1) + Duration::nanoseconds(extra));
+        req.workflow_start_delay = Some(Duration::seconds(3));
+        let transition = kernel().apply(LoadedRun::Absent, Command::Start(req)).unwrap();
+        let expected = limited.then(|| OffsetDateTime::UNIX_EPOCH + Duration::milliseconds(1000 + (nanos + extra + 500_000) / 1_000_000));
+        prop_assert_eq!(transition.history_events[0].kind.recorded_execution_expiration(), expected);
+    }
+
     // Feature: kernel-child-workflows, Property 13: A fresh run has no pending children.
     #[test]
     fn property_1_start_field_pass_through(req in arb_start_request()) {
@@ -2359,6 +2375,16 @@ proptest! {
         prop_assert!(transition.next_state.children.is_empty());
         let started = match &transition.history_events[0].kind {
             HistoryEventKind::WorkflowExecutionStartedV2 {
+                continued_execution_run_id,
+                first_execution_run_id,
+                retry_policy,
+                attempt,
+                workflow_execution_timeout,
+                workflow_run_timeout,
+                workflow_task_timeout,
+                ..
+            }
+            | HistoryEventKind::WorkflowExecutionStartedV3 {
                 continued_execution_run_id,
                 first_execution_run_id,
                 retry_policy,
@@ -2444,6 +2470,16 @@ proptest! {
                 cron_schedule,
                 versioning_info,
                 ..
+            }
+            | HistoryEventKind::WorkflowExecutionStartedV3 {
+                workflow_start_delay,
+                completion_callbacks,
+                user_metadata,
+                links,
+                priority,
+                cron_schedule,
+                versioning_info,
+                ..
             } => (
                 *workflow_start_delay,
                 completion_callbacks.clone(),
@@ -2501,7 +2537,11 @@ proptest! {
             .map(|event| &event.kind)
             .collect::<Vec<_>>();
 
-        prop_assert_eq!(matches!(event_kinds[0], HistoryEventKind::WorkflowExecutionStartedV2 { .. }), true);
+        prop_assert!(matches!(
+            event_kinds[0],
+            HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+                | HistoryEventKind::WorkflowExecutionStartedV3 { .. }
+        ), "expected a start event");
         prop_assert_eq!(matches!(event_kinds[1], HistoryEventKind::WorkflowTaskScheduled { .. }), true);
         prop_assert_eq!(
             matches!(
@@ -3969,6 +4009,11 @@ proptest! {
                 root_workflow_id,
                 root_run_id,
                 ..
+            }
+            | HistoryEventKind::WorkflowExecutionStartedV3 {
+                root_workflow_id,
+                root_run_id,
+                ..
             } => {
                 prop_assert_eq!(root_workflow_id, &start.root_workflow_id);
                 prop_assert_eq!(root_run_id, &start.root_run_id);
@@ -4088,6 +4133,7 @@ proptest! {
                 start_to_close_timeout: Some(Duration::minutes(1)),
                 heartbeat_timeout: Some(Duration::seconds(20)),
                 scheduled_at: OffsetDateTime::UNIX_EPOCH,
+                kept_retry_expiration: None,
                 current_attempt_scheduled_at: None,
                 started_at: None,
                 started_event_id: None,
@@ -4336,6 +4382,7 @@ proptest! {
                 start_to_close_timeout: Some(Duration::minutes(1)),
                 heartbeat_timeout: Some(Duration::seconds(20)),
                 scheduled_at: OffsetDateTime::UNIX_EPOCH,
+                kept_retry_expiration: None,
                 current_attempt_scheduled_at: None,
                 started_at: None,
                 started_event_id: None,

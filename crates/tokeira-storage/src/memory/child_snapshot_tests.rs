@@ -9,9 +9,12 @@ use super::{
     tests::{released_snapshot_8, sample_state},
     *,
 };
-use crate::codec::{
-    child_tests::{child, external_event, reason_event, rows},
-    encode_workflow_state,
+use crate::{
+    activity_dispatch_tests::pending_activity,
+    codec::{
+        child_tests::{child, deadline_start, external_event, reason_event, rows},
+        encode_history_events, encode_workflow_state,
+    },
 };
 
 fn run_at_close(count: usize) -> WorkflowState {
@@ -350,6 +353,60 @@ async fn external_history_in_either_copy_selects_snapshot_nine() {
                     &image.history[&key]
                 };
                 assert_eq!(events[0], external_event(signal, flag));
+            }
+        }
+    }
+}
+
+// A recorded deadline needs version 9 and repeated child IDs need version 10.
+// With both, the higher version carries the same history layout as storage.
+#[tokio::test]
+async fn deadlines_and_repeated_children_share_one_snapshot() {
+    let key = RunKey(Uuid::nil());
+    for repeated in [false, true] {
+        for audit in [false, true] {
+            for external in [false, true] {
+                let mut events = vec![deadline_start()];
+                if external {
+                    events.extend([
+                        external_event(true, true),
+                        external_event(false, true),
+                        reason_event(false),
+                    ]);
+                }
+                let mut run = sample_state(key);
+                for (id, schedule, expiration) in [("a", 3, Some(run.started_at)), ("b", 4, None)] {
+                    let mut activity = pending_activity(id, schedule);
+                    activity.kept_retry_expiration = Some(expiration);
+                    run.activities.insert(id.into(), activity);
+                }
+                run.children.insert(5, child(5, "x"));
+                if repeated {
+                    run.children.insert(6, child(6, "x"));
+                }
+                let store = InMemoryStore::from_snapshot(&released_snapshot_8(key, false)).unwrap();
+                let mut inner = store.inner.lock().await;
+                if audit {
+                    inner.transition_audit.get_mut(&key).unwrap()[0].history_events =
+                        events.clone();
+                } else {
+                    inner.history.insert(key, events.clone());
+                }
+                inner.runs.insert(key, run.clone());
+                drop(inner);
+                let bytes = store.snapshot().await.unwrap();
+                let batch = encode_history_events(&events).unwrap();
+                let (_, layout) = postcard::take_from_bytes::<u32>(&batch).unwrap();
+                assert!(bytes.windows(layout.len()).any(|bytes| bytes == layout));
+                let restored = check_restore(&store, if repeated { 10 } else { 9 }).await;
+                let image = restored.inner.lock().await;
+                let restored_events = if audit {
+                    &image.transition_audit[&key][0].history_events
+                } else {
+                    &image.history[&key]
+                };
+                assert_eq!(restored_events, &events);
+                assert_eq!(image.runs[&key], run);
             }
         }
     }

@@ -81,6 +81,9 @@ impl ResetFork {
                     activity_id: activity.activity_id,
                 });
             } else {
+                // The fork moves both timer anchors but retains the retry limit
+                // from the replayed schedule (service/history/ndc/workflow_resetter.go:639-647 @ v1.32.0).
+                activity.keep_retry_expiration();
                 activity.scheduled_at = self.request.now;
                 activity.current_attempt_scheduled_at = Some(self.request.now);
                 builder

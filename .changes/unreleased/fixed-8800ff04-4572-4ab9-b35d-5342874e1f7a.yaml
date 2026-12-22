@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeWorkflowExecution reports a blocked Nexus start or cancellation while its destination's circuit breaker is open or half open.
+time: 2026-12-22T00:36:23+00:00
+custom:
+    Slice: 8800ff04-4572-4ab9-b35d-5342874e1f7a

@@ -156,6 +156,13 @@ pub async fn invoke_nexus_callback_with_start_time(
         .await
 }
 
+fn callback_down(delivery: &Result<CompletionDeliveryOutcome>) -> bool {
+    matches!(
+        delivery,
+        Err(_) | Ok(CompletionDeliveryOutcome::RetryableError { .. })
+    )
+}
+
 /// Spawn a derived fanout effect with a data-only link to its scheduling span.
 ///
 /// Tokio tasks do not inherit a caller's tracing context. Capturing the W3C
@@ -214,7 +221,7 @@ pub struct RuntimeDispatchPublisher<R> {
     nexus_completion_client: Arc<dyn NexusCompletionClient>,
     nexus_completion_config: NexusCompletionRuntimeConfig,
     nexus_registry: NexusEndpointRegistry,
-    nexus_broker: NexusTaskBroker,
+    pub(crate) nexus_broker: NexusTaskBroker,
     nexus_timeout_tracking: NexusTimeoutTrackingState,
     completion_callback_tracking: CompletionCallbackTrackingState,
     activity_tracking: ActivityTrackingState,
@@ -739,6 +746,37 @@ where
         }))
     }
 
+    fn callback_admission(
+        &self,
+        run: RunKey,
+        index: usize,
+        namespace: NamespaceId,
+        callback: &CompletionCallback,
+    ) -> Option<crate::circuit_breaker::Permit> {
+        let CallbackSpec::Nexus { url, .. } = &callback.spec;
+        let key = crate::circuit_breaker::Destination::callback(namespace, url);
+        match self.nexus_broker.breakers.admit(key, self.clock.now()) {
+            Ok(permit) => Some(permit),
+            Err(blocked) => {
+                // Only the disposable scan deadline moves. An outstanding
+                // probe has no deadline, so its completion wakes the scanner.
+                self.completion_callback_tracking
+                    .inner
+                    .update(&(run, index), |entry| {
+                        entry.timing = Some(crate::nexus::CompletionCallbackTiming {
+                            state: if blocked.0.is_some() {
+                                CallbackState::BackingOff
+                            } else {
+                                CallbackState::Blocked
+                            },
+                            next_attempt_at: blocked.0,
+                        });
+                    });
+                None
+            }
+        }
+    }
+
     /// Fire one completion callback: build the Nexus completion from the terminal
     /// `outcome`, POST it to the callback URL (resolving `temporal://system` to the
     /// configured local listener), and record the attempt outcome on the closed run via
@@ -751,6 +789,7 @@ where
         callback_index: usize,
         callback: &CompletionCallback,
         outcome: &CallbackCompletionOutcome,
+        reservation: Option<crate::circuit_breaker::Permit>,
     ) {
         let Some((attempt, _permit)) = self
             .completion_callback_tracking
@@ -778,6 +817,11 @@ where
         {
             return;
         }
+        let Some(permit) = reservation.or_else(|| {
+            self.callback_admission(run_key, callback_index, state.namespace_id, callback)
+        }) else {
+            return;
+        };
         let CallbackSpec::Nexus { url, header } = &callback.spec;
         // Map the kernel outcome onto the wire completion, synthesizing the Nexus
         // failure body for the non-success kinds (the kernel forwards bare variants; the
@@ -836,6 +880,9 @@ where
         };
 
         let now = self.clock.now();
+        // Only retryable invocation results count, even when our local
+        // attempt cap ends retries (chasm/lib/callback/invocable_outbound.go:31-36 @ v1.32.0).
+        permit.finish(callback_down(&delivery), now);
         let attempt_outcome = match delivery {
             Ok(CompletionDeliveryOutcome::Delivered) => CallbackAttemptOutcome::Succeeded,
             Ok(CompletionDeliveryOutcome::NonRetryableError { detail }) => {
@@ -1353,6 +1400,19 @@ where
         committed: Option<&WorkflowState>,
         ops: &[DispatchOp],
     ) -> Result<()> {
+        if let Some(state) = committed
+            && self
+                .nexus_broker
+                .breakers
+                .publish_committed(state, execution_home, ops, self.clock.now())
+                .is_err()
+        {
+            // Derivation errors include the run identity. A missed hint
+            // must leave the wake and every independent dispatch intact.
+            tracing::debug!(
+                "outbound state unavailable for immediate delivery, relying on discovery"
+            );
+        }
         // This hint shortens the normal path. Discovery remains sufficient when
         // the whole publication is lost, including operation-free source closes.
         tokeira_storage::notify_hint!(
@@ -1687,6 +1747,19 @@ where
                             shard_id: execution_home,
                             callback_index,
                         });
+                    let reservation = if let Some(state) = committed {
+                        let Some(permit) = self.callback_admission(
+                            run_key,
+                            callback_index,
+                            state.namespace_id,
+                            callback,
+                        ) else {
+                            continue;
+                        };
+                        Some(permit)
+                    } else {
+                        None
+                    };
                     let callback = callback.clone();
                     let outcome = outcome.clone();
                     spawn_dispatch_owned(
@@ -1699,6 +1772,7 @@ where
                                     callback_index,
                                     &callback,
                                     &outcome,
+                                    reservation,
                                 )
                                 .await;
                         },
@@ -1804,6 +1878,17 @@ pub(crate) async fn scan_completion_callbacks_at<R>(
             // Standby (open run) / Blocked are not the scanner's to fire.
             _ => continue,
         }
+        let Some(permit) = publisher.callback_admission(
+            entry.run_key,
+            entry.callback_index,
+            state.namespace_id,
+            callback,
+        ) else {
+            // A refusal consumed a recovery read. Charge the same scan
+            // budget as a delivery to bound reads during a large outage.
+            fired += 1;
+            continue;
+        };
         // Re-derive the outcome from the run's terminal event — the *same* event and the
         // *same* kernel fn the close path used for the first attempt — so a re-fire is
         // byte-identical to the first attempt (incl. canceled details), with no
@@ -1866,7 +1951,13 @@ pub(crate) async fn scan_completion_callbacks_at<R>(
                     return;
                 }
                 publisher
-                    .deliver_completion_callback(run_key, callback_index, &callback, &outcome)
+                    .deliver_completion_callback(
+                        run_key,
+                        callback_index,
+                        &callback,
+                        &outcome,
+                        Some(permit),
+                    )
                     .await;
             },
             shutdown,
@@ -1897,6 +1988,18 @@ pub async fn run_completion_callback_scanner<R>(
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep(delay) => {},
             _ = tracking.wake.notify.notified() => {}
+            _ = publisher.nexus_broker.breakers.callback_wake.notified() => {
+                // Reuse the scanner's per-turn budget for the waiting
+                // callbacks. A concurrent replacement keeps its own deadline.
+                for entry in tracking.inner.select_active(None, |entry| {
+                    entry.value.timing.as_ref().is_some_and(|timing| timing.state == CallbackState::Blocked)
+                }) {
+                    tracking.inner.request_refresh(
+                        &(entry.value.run_key, entry.value.callback_index),
+                        &entry,
+                    );
+                }
+            }
         }
         let now = publisher.clock.now();
         tracking.wake.start_scan(now);

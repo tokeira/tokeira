@@ -367,6 +367,17 @@ proptest! {
                 };
                 prop_assert_eq!(roundtrip, expected);
             }
+            WorkflowCommand::StartChildWorkflow { .. } => {
+                let proto = workflow_command_to_proto(&cmd).unwrap();
+                let roundtrip = proto_command_to_workflow_command(proto, "").unwrap();
+                // Even an unlimited child gets a run duration at admission
+                // (service/history/api/command_attr_validator.go:551 @ v1.32.0).
+                let mut expected = cmd.clone();
+                if let WorkflowCommand::StartChildWorkflow { workflow_run_timeout, .. } = &mut expected {
+                    workflow_run_timeout.get_or_insert(time::Duration::ZERO);
+                }
+                prop_assert_eq!(roundtrip, expected);
+            }
             WorkflowCommand::StartTimer { .. }
             | WorkflowCommand::UpsertMemoPatch(_)
             | WorkflowCommand::UpsertSearchAttributesPatch(_)
@@ -374,7 +385,6 @@ proptest! {
             | WorkflowCommand::FailWorkflow { .. }
             | WorkflowCommand::CancelWorkflow { .. }
             | WorkflowCommand::CancelTimer { .. }
-            | WorkflowCommand::StartChildWorkflow { .. }
             | WorkflowCommand::SignalExternalWorkflowExecution { .. }
             | WorkflowCommand::RequestCancelExternalWorkflowExecution { .. }
             | WorkflowCommand::CancelNexusOperation { .. } => {
@@ -838,6 +848,8 @@ fn arb_start_request() -> impl Strategy<Value = StartWorkflowExecutionRequest> {
                 on_conflict_options: None,
                 priority: None,
                 cron_schedule: None,
+                continued_failure: None,
+                last_completion_result: None,
                 own_refusal: None,
                 run_key: None,
                 run_id: None,

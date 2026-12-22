@@ -37,8 +37,8 @@ use crate::{
 
 const FORWARDED: &str = "x-tokeira-worker-registry-forwarded";
 
-/// A client can set this marker too. It can skip poll-only checks and
-/// suppress shutdown effects, never heartbeat admission.
+/// A forwarded heartbeat must not repeat shutdown effects. The marker
+/// conveys no authority because clients can supply it too.
 pub(crate) fn observation_only(headers: &HeaderMap) -> bool {
     headers.contains_key(FORWARDED)
 }

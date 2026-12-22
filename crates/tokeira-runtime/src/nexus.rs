@@ -946,6 +946,10 @@ pub struct NexusWorkflowAttempt {
 /// fence. The private fields prevent the edge from constructing authority.
 #[derive(Clone, Debug)]
 pub struct NexusDeliveryAuthority {
+    // Poll, rediscovery and close hooks can hold copies of one authority.
+    // Taking this permit once fences duplicate observations even if the
+    // source commit needs to be retried.
+    breaker: Option<Arc<Mutex<Option<crate::circuit_breaker::Permit>>>>,
     pub(crate) row: tokeira_storage::OperationRow,
     pub(crate) attempt: crate::outbound::driver::Attempt,
     sent_at: OffsetDateTime,
@@ -971,8 +975,35 @@ impl NexusDeliveryAuthority {
             attempt,
             sent_at,
             dispatched_at,
+            breaker: None,
             operation_deadline: None,
             expires_at: dispatched_at + request.saturating_sub(std::time::Duration::from_secs(1)),
+        }
+    }
+
+    pub(crate) fn with_breaker(mut self, permit: crate::circuit_breaker::Permit) -> Self {
+        permit.bind_worker(&self.attempt.acquisition.cancel);
+        self.breaker = Some(Arc::new(Mutex::new(Some(permit))));
+        self
+    }
+
+    fn take_permit(&self) -> Option<crate::circuit_breaker::Permit> {
+        self.breaker
+            .as_ref()?
+            .lock()
+            .expect("worker breaker permit")
+            .take()
+    }
+
+    /// Record one worker call even if history cannot convert its body. The
+    /// first observation wins across replies, timeout and ownership loss.
+    /// A retryable handler error counts before history conversion
+    /// (components/nexusoperations/executors.go:339-343,797-801,1023-1047 @ v1.32.0).
+    pub fn report_destination(&self, down: bool, now: OffsetDateTime) {
+        if let Some(permit) = self.take_permit()
+            && self.attempt.acquisition.valid()
+        {
+            permit.finish(down, now);
         }
     }
 
@@ -1779,6 +1810,7 @@ impl NexusQueueKey {
 
 #[derive(Clone)]
 pub struct NexusTaskBroker {
+    pub(crate) breakers: crate::circuit_breaker::Breakers,
     #[cfg(any(test, feature = "test-support"))]
     hint_gate: Option<Arc<dyn HintGate>>,
     identities: Arc<dyn tokeira_types::IdentitySource>,
@@ -1808,6 +1840,7 @@ impl std::fmt::Debug for NexusTaskBroker {
 impl Default for NexusTaskBroker {
     fn default() -> Self {
         Self {
+            breakers: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             hint_gate: None,
             identities: Arc::new(tokeira_types::RandomIdentities),
@@ -2467,6 +2500,15 @@ impl NexusTaskBroker {
         true
     }
 
+    /// Read this host's breaker without creating it. Describe treats the
+    /// single recovery probe as blocked until its result arrives.
+    pub fn nexus_blocked(&self, namespace: NamespaceId, endpoint: &str, cancel: bool) -> bool {
+        self.breakers
+            .blocked(&crate::circuit_breaker::Destination::nexus(
+                namespace, endpoint, cancel,
+            ))
+    }
+
     /// Share the live volatile task-queue configuration store.
     pub fn set_task_queue_config_store(&self, store: Arc<dyn TaskQueueConfigStore>) {
         *self
@@ -2609,6 +2651,17 @@ impl NexusTaskBroker {
             })
             .cloned()
             .collect();
+        for id in &ids {
+            if let Some(NexusTaskCorrelation::Workflow {
+                authority: Some(delivery),
+                ..
+            }) = inner.outstanding.get(id)
+            {
+                // The broker can outlive a lost timeout notification. Only
+                // a still-owned request expiry is a destination failure.
+                delivery.report_destination(true, delivery.deadline());
+            }
+        }
         self.remove_routes(&mut inner, &ids);
     }
 
@@ -3415,11 +3468,31 @@ impl NexusTaskBroker {
         NexusTakeOutcome::Ready(task)
     }
 
+    // A polled reply still owns its matching route after close. Release
+    // only its breaker reservation, so a lost reply cannot pin a probe.
+    fn release_breakers(&self, inner: &NexusBrokerState, run: RunKey, event: Option<i64>) {
+        self.breakers.forget(run, event);
+        for (id, route) in inner
+            .deliveries
+            .range(crate::circuit_breaker::run_deliveries(run))
+        {
+            if event.is_none_or(|e| e == id.key.initiating_event)
+                && let Some(NexusTaskCorrelation::Workflow {
+                    authority: Some(delivery),
+                    ..
+                }) = inner.outstanding.get(route)
+            {
+                drop(delivery.take_permit());
+            }
+        }
+    }
+
     /// Retire offers still in the queue. Matching accepts a polled reply
     /// until dispatch ends, even if the caller has already closed
     /// (service/matching/matching_engine.go:2669-2671,2693-2718,2804-2813 @ v1.32.0).
     pub async fn remove_run(&self, run_key: RunKey) {
         let mut inner = self.inner.lock().await;
+        self.release_breakers(&inner, run_key, None);
         if let Some(events) = inner.queued.get(&run_key) {
             let ids = events
                 .values()
@@ -3433,6 +3506,7 @@ impl NexusTaskBroker {
     // scheduled event whose terminal transition actually committed.
     pub(crate) async fn remove_operation(&self, run_key: RunKey, event: i64) {
         let mut inner = self.inner.lock().await;
+        self.release_breakers(&inner, run_key, Some(event));
         if let Some(offers) = inner
             .queued
             .get(&run_key)
@@ -4318,7 +4392,19 @@ pub(crate) async fn run_nexus_timeout_scanner<R>(
         let delay = tracking.inner.deadline_delay(now, full.remaining(now));
         let delay = tracking.wake.plan(now, revision, delay);
         tokio::select! {
-            _ = cancel.cancelled() => break,
+            _ = cancel.cancelled() => {
+                if let Some(broker) = &tracking.broker {
+                    let inner = broker.inner.lock().await;
+                    for route in inner.outstanding.values() {
+                        if let NexusTaskCorrelation::Workflow {
+                            authority: Some(delivery), ..
+                        } = route {
+                            drop(delivery.take_permit());
+                        }
+                    }
+                }
+                break;
+            },
             _ = tokio::time::sleep(delay) => {},
             _ = tracking.wake.notify.notified() => {}
         }

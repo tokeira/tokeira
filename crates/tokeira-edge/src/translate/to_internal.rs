@@ -119,8 +119,8 @@ pub(crate) fn start_request_with_identities(
         root_workflow_id: None,
         root_run_id: None,
         original_execution_run_id: Some(run_id),
-        continued_failure: None,
-        last_completion_result: None,
+        continued_failure: req.continued_failure,
+        last_completion_result: req.last_completion_result,
         first_run_started_at: None,
         request: RequestContext {
             request_id: CoreRequestId(
@@ -771,6 +771,8 @@ mod tests {
             on_conflict_options: None,
             priority: None,
             cron_schedule: None,
+            continued_failure: None,
+            last_completion_result: None,
             own_refusal: None,
             run_key: None,
             run_id: None,

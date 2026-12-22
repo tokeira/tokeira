@@ -107,6 +107,8 @@ async fn all_catalog_methods_refuse_every_fault_before_access() {
         let store = HookedControlPlane::new(Arc::new(Untouched), hook.clone());
         scoped(async {
             let errors = [
+                store.cached("ns").await.unwrap_err(),
+                store.cached_by_id("id").await.unwrap_err(),
                 store.get("ns").await.unwrap_err(),
                 store.get_by_id("id").await.unwrap_err(),
                 store.list_all().await.unwrap_err(),
@@ -152,7 +154,7 @@ async fn all_catalog_methods_refuse_every_fault_before_access() {
         })
         .await;
         let results = hook.completions.lock().unwrap();
-        assert_eq!(results.len(), 12);
+        assert_eq!(results.len(), 14);
         assert!(
             results
                 .iter()
@@ -179,6 +181,20 @@ impl StoreHook for Park {
         panic!("async control-plane method")
     }
 }
+#[tokio::test]
+async fn cached_reads_see_the_observed_snapshot() {
+    let raw = Arc::new(InMemoryNamespaceCache::new());
+    let ns = ResolvedNamespace::active("remote");
+    let id = ns.namespace_id.0.to_string();
+    raw.insert(ns).await.unwrap();
+    let park = Arc::new(Park::default());
+    let store = HookedControlPlane::new(raw, park.clone());
+    park.release.notify_one();
+    assert!(scoped(store.cached("remote")).await.unwrap().is_some());
+    park.release.notify_one();
+    assert!(scoped(store.cached_by_id(&id)).await.unwrap().is_some());
+}
+
 #[tokio::test]
 async fn parked_catalog_writes_hold_no_inner_lock() {
     let raw = Arc::new(InMemoryNamespaceCache::new());

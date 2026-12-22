@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeNamespace rejects requests that specify both a name and an identifier.
+time: 2026-12-21T21:31:20+00:00
+custom:
+    Slice: 96372bb3-aa76-4b1d-b398-5b6f8aaa7e00

@@ -299,7 +299,6 @@ pub(crate) enum ActivityRetryBackoff {
 /// tracking entry's flag, which only helps deliver a cancel to a heartbeat.
 pub(crate) fn activity_retry_decision(
     activity: &tokeira_kernel::ActivityState,
-    retry_policy: Option<&RetryPolicy>,
     failure: &crate::retry::ActivityFailure,
     now: OffsetDateTime,
 ) -> ActivityRetryDecision {
@@ -307,8 +306,8 @@ pub(crate) fn activity_retry_decision(
     // requested cancel → CANCEL_REQUESTED, then schedule-to-start and
     // schedule-to-close timeout failures → TIMEOUT, all before
     // retryability and the backoff
-    // (service/history/workflow/mutable_state_impl.go:6243-6266 @ v1.31.0).
-    let Some(policy) = retry_policy else {
+    // (service/history/workflow/mutable_state_impl.go:6770-6796 @ v1.32.0).
+    let Some(policy) = activity.retry_policy.as_ref() else {
         return ActivityRetryDecision::Terminal(RetryState::RetryPolicyNotSet);
     };
     if activity.cancel_requested {
@@ -317,13 +316,13 @@ pub(crate) fn activity_retry_decision(
     if failure.is_schedule_timeout() {
         return ActivityRetryDecision::Terminal(RetryState::Timeout);
     }
-    // Retry-expiration anchor: the FIRST schedule + schedule-to-close (the
-    // deadline spans the whole retry chain; `retry.go:109-111 @ v1.31.0`).
-    let expiration = activity
-        .schedule_to_close_timeout
-        .filter(|timeout| !timeout.is_zero())
-        .map(|timeout| deadline_after(activity.scheduled_at, timeout));
-    match evaluate_activity_retry(policy, activity.attempt, failure, now, expiration) {
+    match evaluate_activity_retry(
+        policy,
+        activity.attempt,
+        failure,
+        now,
+        activity.retry_expiration(),
+    ) {
         RetryDecision::Retry {
             next_attempt,
             backoff,
@@ -759,7 +758,7 @@ where
         request: RequestContext,
     ) -> Result<CommitResult> {
         let activity_id = token.activity_id.clone();
-        let (_, _, home) = self
+        let (_, home) = self
             .validate_activity_token(&token)
             .await
             .inspect_err(|_| {
@@ -922,23 +921,17 @@ where
         worker_identity: Option<WorkerIdentity>,
         request: RequestContext,
     ) -> Result<()> {
-        let (activity, workflow_retry_policy, home) =
-            match self.validate_activity_token(&token).await {
-                Ok(validated) => validated,
-                Err(error) => {
-                    runtime_metrics::record_activity_task_failed(OutcomeLabel::Rejected);
-                    return Err(error);
-                }
-            };
+        let (activity, home) = match self.validate_activity_token(&token).await {
+            Ok(validated) => validated,
+            Err(error) => {
+                runtime_metrics::record_activity_task_failed(OutcomeLabel::Rejected);
+                return Err(error);
+            }
+        };
         let activity_id = token.activity_id.clone();
-        let retry_policy = activity.retry_policy.clone().or(workflow_retry_policy);
 
-        let decision = activity_retry_decision(
-            &activity,
-            retry_policy.as_ref(),
-            &failure_classification,
-            self.clock.now(),
-        );
+        let decision =
+            activity_retry_decision(&activity, &failure_classification, self.clock.now());
 
         let retry_state = match decision {
             ActivityRetryDecision::Retry {
@@ -1040,7 +1033,7 @@ where
         request: RequestContext,
     ) -> Result<CommitResult> {
         let activity_id = token.activity_id.clone();
-        let (_, _, home) = self.validate_activity_token(&token).await?;
+        let (_, home) = self.validate_activity_token(&token).await?;
         let result = self
             .submit_activity_response(
                 &token,
@@ -1729,6 +1722,16 @@ where
         authority: crate::NexusDeliveryAuthority,
         result: crate::NexusWorkerResult,
     ) -> Result<bool> {
+        // Matching has consumed the route. The call outcome is independent
+        // of subsequent history conversion and OCC (components/nexusoperations/executors.go:339-343,797-801 @ v1.32.0).
+        let down = matches!(
+            &result,
+            crate::NexusWorkerResult::Start(tokeira_kernel::NexusResolution::AttemptFailed { .. })
+                | crate::NexusWorkerResult::Cancel(
+                    tokeira_kernel::NexusCancellationAttemptOutcome::RetryableFailure { .. }
+                )
+        );
+        authority.report_destination(down, self.clock.now());
         // Count a consumed reply even during a temporary lease lapse.
         // Only a valid acquisition can commit. On renewal the same
         // acquisition retries the stop without calling the handler.
@@ -2458,7 +2461,7 @@ where
     async fn validate_activity_token(
         &self,
         token: &ActivityTaskToken,
-    ) -> Result<(tokeira_kernel::ActivityState, Option<RetryPolicy>, ShardId)> {
+    ) -> Result<(tokeira_kernel::ActivityState, ShardId)> {
         self.ready().await?;
         let LoadedRun::Existing(state) = self.repo.load_run(token.run_key).await? else {
             return Err(ActivityTaskNotFound {
@@ -2479,11 +2482,7 @@ where
         if token.shard_epoch != self.shard_epoch_for_completion(&state).await? {
             return Err(anyhow!("activity shard epoch mismatch"));
         }
-        Ok((
-            activity,
-            state.retry_policy.clone(),
-            self.execution_home(&state),
-        ))
+        Ok((activity, self.execution_home(&state)))
     }
 
     /// Re-dispatch an activity at its next attempt after a retryable failure.
@@ -2780,7 +2779,12 @@ where
         // service/history/timer_queue_active_task_executor.go:302,
         // service/history/workflow/activity.go:74,248 @ v1.31.0).
         let dispatch_at = deadline_after(completed_at, backoff);
-        next_activity.current_attempt_scheduled_at = Some(dispatch_at);
+        // A pause suppresses dispatch via pause_info. Keep the last schedule
+        // for Describe until unpause supplies a new one
+        // (service/history/workflow/mutable_state_impl.go:6804-6818 @ v1.32.0).
+        if !paused {
+            next_activity.current_attempt_scheduled_at = Some(dispatch_at);
+        }
         // The failed attempt's failure is durable retry bookkeeping,
         // surfaced by Describe as LastFailure and by the next
         // ActivityTaskStarted's last_failure (`RetryLastFailure`,
@@ -2813,12 +2817,6 @@ where
         }
         next_activity.activity_reset = false;
         next_activity.reset_heartbeats = false;
-        // A paused park has no eligibility time; the unpause transition
-        // re-anchors it (service/history/workflow/mutable_state_impl.go:6278-6289 @
-        // v1.31.0).
-        if paused {
-            next_activity.current_attempt_scheduled_at = None;
-        }
         next_state
             .activities
             .insert(activity_id.to_string(), next_activity.clone());
@@ -3089,8 +3087,10 @@ async fn prepare_activity_dispatch<R: RunRepository + 'static>(
         if dispatch_at > now {
             return Ok(Preparation::NotYetDispatchable);
         }
-        // Fired schedule deadlines belong to timeout processing; republishing
-        // would race the resolution that must terminally close the attempt.
+        // Republishing would race timeout processing. Use the live timer
+        // deadlines here, since the original retry limit only bounds backoff
+        // (service/history/workflow/timer_sequence.go:334-363 and
+        // service/history/workflow/mutable_state_impl.go:6831-6841 @ v1.32.0).
         if let Some(timeout) = current.schedule_to_close_timeout
             && !timeout.is_zero()
             && deadline_after(current.scheduled_at, timeout) <= now
@@ -3159,7 +3159,8 @@ async fn prepare_activity_dispatch<R: RunRepository + 'static>(
         // (service/history/transfer_queue_active_task_executor.go:276 @ v1.32.0).
         next_activity.stamp += 1;
         next_activity.worker_versioning.offered_build = None;
-        next_activity.current_attempt_scheduled_at = None;
+        // The rule blocks publication without rescheduling the attempt
+        // (service/history/workflow/activity.go:245-275 @ v1.32.0).
         next_activity.pause_info = Some(pause_info_for_rule(rule, now));
         next_state
             .activities
@@ -3520,7 +3521,18 @@ pub(crate) mod tests {
         repo: &InMemoryStore,
         details: Option<Payloads>,
     ) -> (WorkflowState, ActivityTaskToken, QueueKey) {
+        seed_started_with_policies(runtime, repo, details, Some(retry_policy()), None).await
+    }
+
+    async fn seed_started_with_policies(
+        runtime: &TokeiraRuntime<InMemoryStore>,
+        repo: &InMemoryStore,
+        details: Option<Payloads>,
+        policy: Option<RetryPolicy>,
+        workflow: Option<RetryPolicy>,
+    ) -> (WorkflowState, ActivityTaskToken, QueueKey) {
         let mut state = open_state(None);
+        state.retry_policy = workflow;
         let count = runtime.shard_owner.read().unwrap().shard_count();
         if count > 1 {
             let home = runtime.execution_home(&state);
@@ -3551,12 +3563,13 @@ pub(crate) mod tests {
             retired_input: Default::default(),
             retired_header: Default::default(),
             attempt: 1,
-            retry_policy: Some(retry_policy()),
+            retry_policy: policy,
             schedule_to_close_timeout: Some(Duration::minutes(5)),
             schedule_to_start_timeout: Some(Duration::seconds(30)),
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(10)),
             scheduled_at,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(scheduled_at),
             started_at: Some(started_at),
             started_event_id: Some(8),
@@ -3679,6 +3692,7 @@ pub(crate) mod tests {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(10)),
             scheduled_at,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(scheduled_at),
             started_at: None,
             started_event_id: None,
@@ -4418,7 +4432,10 @@ pub(crate) mod tests {
                         .and_then(|pause| pause.rule_id.as_deref()),
                     Some("retry-pause"),
                 );
-                assert!(retried.current_attempt_scheduled_at.is_none());
+                assert_eq!(
+                    retried.current_attempt_scheduled_at,
+                    state.activities[&token.activity_id].current_attempt_scheduled_at
+                );
             } else {
                 assert!(!after.activities.contains_key(&token.activity_id));
             }
@@ -4465,7 +4482,8 @@ pub(crate) mod tests {
                 let LoadedRun::Existing(after) = repo.load_run(task.run_key).await.unwrap() else { panic!("run"); };
                 let activity = &after.activities[&task.activity_id];
                 prop_assert_eq!(activity.pause_info.as_ref().and_then(|pause| pause.rule_id.as_deref()), Some("delayed-control"));
-                prop_assert!(activity.started_event_id.is_none() && activity.current_attempt_scheduled_at.is_none());
+                prop_assert!(activity.started_event_id.is_none());
+                prop_assert_eq!(activity.current_attempt_scheduled_at, Some(due));
                 prop_assert!(repo.list_all_dispatchable_activity_tasks(&queue, 10).await.unwrap().is_empty());
                 runtime.runtime_shutdown.begin_shutdown();
                 runtime.runtime_shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(10)).await.unwrap();
@@ -4626,7 +4644,10 @@ pub(crate) mod tests {
                 .and_then(|pause| pause.rule_id.as_deref()),
             Some("during-backoff"),
         );
-        assert!(paused.current_attempt_scheduled_at.is_none());
+        assert_eq!(
+            paused.current_attempt_scheduled_at,
+            retried.activities[&token.activity_id].current_attempt_scheduled_at
+        );
         assert!(
             repo.list_all_dispatchable_activity_tasks(&queue, 10)
                 .await
@@ -4724,6 +4745,81 @@ pub(crate) mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_free_activity_failure_ignores_workflow_retries() {
+        assert_policy_free_activity(false).await;
+    }
+
+    #[tokio::test]
+    async fn policy_free_activity_timeout_ignores_workflow_retries() {
+        assert_policy_free_activity(true).await;
+    }
+
+    async fn assert_policy_free_activity(timeout: bool) {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = quiet_runtime(repo.clone());
+        let (state, token, _) =
+            seed_started_with_policies(&runtime, &repo, None, None, Some(retry_policy())).await;
+        let run = token.run_key;
+        if timeout {
+            let activity = &state.activities[&token.activity_id];
+            let deps = runtime.activity_retry_deps();
+            deps.tracking
+                .insert(crate::activity_timeout::ActivityTrackingEntry {
+                    timeouts: None,
+                    run_key: run,
+                    shard_id: runtime.execution_home(&state),
+                    activity_id: token.activity_id,
+                    original_scheduled_at: activity.scheduled_at,
+                    last_dispatched_at: activity.scheduled_at,
+                    started_at: activity.started_at,
+                    last_heartbeat_at: None,
+                    cancel_requested: false,
+                });
+            crate::activity_timeout::scan_activity_timeouts_at(
+                &deps,
+                None,
+                &runtime.lanes,
+                runtime.lanes.len(),
+                &ActivityTimeoutScannerConfig::default(),
+                activity.scheduled_at + Duration::seconds(15),
+            )
+            .await;
+        } else {
+            runtime
+                .fail_activity_task(
+                    token,
+                    payload(b"retryable"),
+                    crate::retry::ActivityFailure::Other,
+                    None,
+                    None,
+                    response_request("fail"),
+                )
+                .await
+                .unwrap();
+        }
+        let events = history_kinds(&repo, run).await;
+        assert!(
+            events.iter().any(|event| matches!(
+                (timeout, event),
+                (
+                    true,
+                    HistoryEventKind::ActivityTaskTimedOut {
+                        retry_state: RetryState::RetryPolicyNotSet,
+                        ..
+                    }
+                ) | (
+                    false,
+                    HistoryEventKind::ActivityTaskFailed {
+                        retry_state: RetryState::RetryPolicyNotSet,
+                        ..
+                    }
+                )
+            )),
+            "timeout={timeout} {events:?}"
         );
     }
 
@@ -5013,7 +5109,7 @@ pub(crate) mod tests {
             TimerScannerConfig::default(),
             WorkflowTimeoutScannerConfig::default(),
         );
-        let (_state, token, _queue) = seed_started_activity(&runtime, &repo, None).await;
+        let (state, token, _queue) = seed_started_activity(&runtime, &repo, None).await;
         let now = OffsetDateTime::now_utc();
         runtime
             .pause_activities(
@@ -5062,7 +5158,10 @@ pub(crate) mod tests {
         assert!(parked.pause_info.is_some());
         assert!(parked.started_at.is_none());
         assert!(parked.started_event_id.is_none());
-        assert!(parked.current_attempt_scheduled_at.is_none());
+        assert_eq!(
+            parked.current_attempt_scheduled_at,
+            state.activities[&token.activity_id].current_attempt_scheduled_at
+        );
     }
 
     #[tokio::test]
@@ -5612,6 +5711,7 @@ pub(crate) mod tests {
             start_to_close_timeout: None,
             heartbeat_timeout: None,
             scheduled_at: now(),
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -6689,7 +6789,7 @@ pub(crate) mod tests {
             // The lane now caches the image in which the first attempt runs.
             signal_through_the_lane(&runtime, token.run_key, "before").await;
 
-            let (_, _, home) = runtime
+            let (_, home) = runtime
                 .validate_activity_token(&token)
                 .await
                 .expect("the read before the lane accepts the running attempt");

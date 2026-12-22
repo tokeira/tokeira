@@ -452,6 +452,7 @@ mod tests {
             start_to_close_timeout: Some(Duration::seconds(20)),
             heartbeat_timeout: Some(Duration::seconds(5)),
             scheduled_at: fixed_now(),
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(fixed_now() + Duration::seconds(3)),
             started_at: Some(fixed_now() + Duration::seconds(4)),
             started_event_id: Some(6),

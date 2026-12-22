@@ -608,6 +608,7 @@ impl RunRepository for ExplorationRepo {
                 event.kind,
                 HistoryEventKind::WorkflowExecutionStarted { .. }
                     | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+                    | HistoryEventKind::WorkflowExecutionStartedV3 { .. }
             )
         });
         if is_start && *self.fail_any_start.lock().expect("test hook lock poisoned") {
@@ -1042,6 +1043,12 @@ proptest! {
             let repo = Arc::new(ExplorationRepo::default());
             let runtime = runtime(repo.clone());
             let mut request = request("size-fallback");
+            request.now += Duration::microseconds(600);
+            request.request.received_at = request.now;
+            // The fixture uses the Unix epoch, so keep the scanner out of
+            // the publication race even with a system-clock runtime.
+            let limit = Duration::days(36500);
+            request.workflow_execution_timeout = Some(limit);
             request.retry_policy = Some(RetryPolicy { initial_interval: Duration::seconds(1), backoff_coefficient: 1.0, maximum_interval: None, maximum_attempts: attempts, non_retryable_error_types: Vec::new() });
             let (_, mut completion) = start_and_poll(&runtime, &request).await.unwrap();
             completion.commands = vec![WorkflowCommand::FailWorkflow { failure: retryable_app_failure("retry") }];
@@ -1059,6 +1066,10 @@ proptest! {
             assert_eq!(matches!(repo.inner.load_run(successor).await.unwrap(), LoadedRun::Existing(_)), !fail_start,
                 "size fallback recovery must proceed past external drain admission");
             assert!(!existing(&repo.inner, request.run_key).await.unwrap().status.is_open(), "fallback failure must keep the close");
+            if !fail_start {
+                let history = repo.inner.read_history(successor,0,1).await.unwrap();
+                assert_eq!(history[0].kind.recorded_execution_expiration(),Some(OffsetDateTime::UNIX_EPOCH + Duration::seconds(20) + limit + Duration::milliseconds(1)));
+            }
             if fail_start {
                 let pending = repo.read_intent_page(ShardId(0), tokeira_storage::ScanBound::Capture, None, 100).await.unwrap();
                 assert!(pending.rows.iter().any(|row| row.key.kind == tokeira_storage::IntentKind::Successor), "failed publication retains the durable successor recipe");

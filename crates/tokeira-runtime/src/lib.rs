@@ -32,6 +32,7 @@ mod bug_condition_exploration_tests;
 pub mod chasm;
 #[cfg(test)]
 mod child_start;
+mod circuit_breaker;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 mod deadline_wake;

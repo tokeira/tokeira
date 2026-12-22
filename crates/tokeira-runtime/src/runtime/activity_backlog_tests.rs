@@ -47,6 +47,7 @@ pub(super) fn fixture(queue: &QueueKey, priorities: &[i32], future: bool) -> Tra
             start_to_close_timeout: Some(Duration::minutes(5)),
             heartbeat_timeout: None,
             scheduled_at: at,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(at),
             started_at: None,
             started_event_id: None,

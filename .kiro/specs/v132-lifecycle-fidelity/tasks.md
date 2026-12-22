@@ -591,8 +591,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
 
 - [x] 10. Admit bounded workflow timeouts and render unset limits in history
   - [x] 10.1 Distinguish a missing duration from a present zero.
-    - DONE. The serializer uses the start origin and the command event
-      kind. Admission caps run timeouts at the execution limit before
+    - DONE. The serializer preserves both fields and uses the command
+      origin for an implicit zero. Admission caps run timeouts at the execution limit before
       recording fresh starts and child commands. Both schedule drivers
       resolve zero and finite limits when the action fires.
     - _Requirements: 28.6–28.10_
@@ -602,6 +602,117 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       Admission tests check both orderings of the two limits. Scheduled
       starts check history, deadline tracking and the unchanged action.
     - _Requirements: 28.7–28.10_
+
+- [x] 11. Preserve explicit zero workflow timeouts
+  - [x] 11.1 Keep separate execution and run fields through start, signal,
+    schedule, child and successor creation.
+    - DONE. Requests and events keep explicit zeros. Live state and replay
+      project only positive limits. The release floor rule specifies the
+      older representation and the effect of an unlowered zero.
+    - _Requirements: 28.7–28.15_
+  - [x] 11.2 Check Property 32 for omitted, zero and positive durations.
+    - DONE. `zero_timeout_admission_and_deadlines` generates both fields
+      independently and checks admission and the limits in state.
+    - _Requirements: 28.8, 28.9, 28.11, 28.15_
+  - [x] 11.3 Check history, replay and deadline tracking together.
+    - DONE. Protobuf, JSON and frozen bytes cover zero and omission.
+      Runtime tests cover child transfer, both schedule drivers, retry,
+      cron, and continue-as-new with inherited and explicit limits.
+    - _Requirements: 28.6–28.15_
+  - [x] 11.4 Check for deferred timeout handling.
+    - DONE. The start and successor paths use recorded fields without
+      a chain walk. The release floor rule is in the design.
+    - _Requirements: 28.11–28.15_
+  - [x] 11.5 Return the selected run's timeout fields in Describe.
+    - DONE. The engine uses positive limits from state or reads event 1
+      once when either field could be absent or zero. History, Describe
+      and successor copies share the rule for unlimited command starts.
+    - _Requirements: 28.6, 28.7, 28.15, 28.16_
+  - [x] 11.6 Check timeout presence through the workflow service.
+    - DONE. In-process tests cover omitted, zero and finite durations,
+      an unlimited child, both runs across continue-as-new and a failed
+      point read. A fresh run with two positive limits needs no history read.
+    - _Requirements: 28.7–28.9, 28.11, 28.16_
+
+  - [x] 11.7 Store the execution deadline and preserve earlier starts.
+    - DONE. Only a recorded deadline selects the appended variant.
+      Frozen bytes check both earlier forms. An unlimited start keeps
+      TKH2 and snapshot version 8 when no other field needs a newer layout.
+    - _Requirements: 28.17–28.19_
+  - [x] 11.8 Test Property 33 and deadline propagation through every start.
+    - DONE. Generated starts check rounding. Examples cover child transfer,
+      continue-as-new, retry, cron, reserved publication and task responses.
+    - _Requirements: 28.17–28.19_
+  - [x] 11.9 Return live expiration times in Describe.
+    - DONE. In-process checks cover backoff, the execution cap, unlimited
+      windows and the separate reset and history clocks after deletion.
+      Deadline reads stay within the selected run.
+    - _Requirements: 28.20, 28.21_
+  - [x] 11.10 Return the selected run's original start time in Describe.
+    - DONE. Continue-as-new, retry and cron report their own start time.
+      A reset reports the copied event time after predecessor deletion.
+      Workflow timing needs at most the selected run's first batch.
+    - _Requirements: 28.22_
+
+- [x] 12. Align workflow details, client starts and namespace reads.
+  - [x] 12.1 Return the pending attempt's schedule, expiration and priority.
+    - DONE. Property 34 covers retry windows. Examples check both priority
+      fields and preserve schedule and expiration during pauses and edits.
+    - _Requirements: 29.1–29.3_
+  - [x] 12.2 Identify reset runs independently of their successors.
+    - DONE. Describe checks cover the fork, a second reset and a successor.
+    - _Requirements: 29.4_
+  - [x] 12.3 Carry client continuation fields into the start event.
+    - DONE. Checks read both messages from history and the first task and
+      exercise multi-operation admission and payload limits.
+    - _Requirements: 29.5_
+  - [x] 12.4 Select the namespace read path after authentication.
+    - DONE. Checks cover both keys, both views, cache misses and denials.
+    - _Requirements: 29.6, 29.7_
+  - [x] 12.5 Apply ordinary admission to every Nexus poll.
+    - DONE. A marked poll without a deadline fails admission.
+    - _Requirements: 29.8_
+  - [x] 12.6 Share execution expiration and ignore zero limits.
+    - DONE. Scanner and retry checks cover stored zeros and the rounded
+      deadline boundary with fixed clocks.
+    - _Requirements: 29.9, 29.10_
+  - [x] 12.7 Preserve activity retry expiration in the run.
+    - DONE. Property 34 checks control and retry sequences against the
+      scheduled event. Examples cover both edit directions, reset forks,
+      repository read counts, storage compatibility and snapshots.
+    - _Requirements: 29.2, 29.11, 29.12_
+  - [x] 12.8 Authorize DescribeNamespace before checking for missing keys.
+    - DONE. Both consistency modes cover denial and the exact validation error.
+    - _Requirements: 29.13_
+  - [x] 12.9 Keep retry exclusions when resetting activity options.
+    - DONE. Kernel tests cover all four numeric fields, the current exclusions
+      and an internal schedule without a policy.
+    - _Requirements: 29.14_
+  - [x] 12.10 Use only the activity policy for worker failures and timeouts.
+    - DONE. History checks cover the wire default and both terminal outcomes
+      for a policy-free activity with a retrying workflow.
+    - _Requirements: 29.15, 29.16_
+
+  - [x] 12.11 Preserve retry exclusions and policy presence during updates.
+    - DONE. Kernel and wire checks cover replacement, child paths,
+      a restore response from the pre-commit read and a reset whose
+      scheduled event lacks the current policy.
+    - _Requirements: 29.14, 29.17, 29.18_
+- [x] 13. Hold deliveries to an unavailable destination.
+  - [x] 13.1 Bound the local breaker and test Property 35.
+    - DONE. A model checks admissions, clock steps, late outcomes and
+      indexes against a direct walk. Examples cover host bounds, isolation
+      after both operation tables fill and failure classification.
+    - _Requirements: 30.1–30.4, 30.6_
+  - [x] 13.2 Gate delivery and release lost worker probes.
+    - DONE. Checks cover recovery, timeout, closure, ownership loss, drain,
+      callback attempts, independent dispatch after a missed hint and the
+      descriptor cost of a thousand held starts.
+    - _Requirements: 30.2–30.6_
+  - [x] 13.3 Report local Nexus delivery state.
+    - DONE. Describe checks cover start and cancellation states and reasons
+      and preserve the scheduled callback response.
+    - _Requirements: 30.7_
 
 ## Task Dependency Graph
 
@@ -624,7 +735,13 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "7.1": [], "7.2": ["7.1"],
   "8.1": [], "8.2": ["8.1"], "8.3": ["8.2"],
   "9.1": [], "9.2": ["9.1"], "9.3": ["9.2"],
-  "10.1": ["9.3"], "10.2": ["10.1"]
+  "10.1": ["9.3"], "10.2": ["10.1"],
+  "11.1": ["10.2"], "11.2": ["11.1"], "11.3": ["11.1"], "11.4": ["11.2", "11.3"],
+  "11.5": ["11.4"], "11.6": ["11.5"], "11.7": ["11.6"], "11.8": ["11.7"], "11.9": ["11.8"], "11.10": ["11.9"],
+  "12.1": ["11.10"], "12.2": ["11.10"], "12.3": ["11.8"],
+  "12.4": [], "12.5": [], "12.6": ["11.8"], "12.7": ["12.1", "12.2"],
+  "12.8": ["12.4"], "12.9": ["12.7"], "12.10": ["12.7"], "12.11": ["12.9"],
+  "13.1": [], "13.2": ["13.1"], "13.3": ["13.2"]
 }
 ```
 

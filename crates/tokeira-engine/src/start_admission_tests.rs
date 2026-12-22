@@ -1,6 +1,5 @@
-//! Start admission through a whole engine (`load-driven-admission`): which
-//! calls consult the start limit, the overloaded refusal at the wire, and an
-//! SDK client's retry of it.
+//! Workflow starts through a whole engine, including the timeouts reported by
+//! Describe, the start limit, its refusal at the wire and an SDK client's retry.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -13,9 +12,10 @@ use temporalio_client::{
 use tokeira_proto::{
     common,
     enums::{CommandType, WorkflowIdConflictPolicy},
+    history::{History, history_event::Attributes},
     public::temporal::api::{
-        command::v1 as command, failure::v1 as failure, schedule::v1 as schedule,
-        update::v1 as update, workflow::v1 as workflow,
+        activity::v1 as activity, command::v1 as command, failure::v1 as failure,
+        schedule::v1 as schedule, update::v1 as update, workflow::v1 as workflow,
     },
     taskqueue,
     workflowservice::{
@@ -727,6 +727,427 @@ proptest! {
     }
 }
 
+async fn workflow_history(stack: &ManualStack, id: &str) -> History {
+    stack
+        .workflow
+        .get_workflow_execution_history(Request::new(api::GetWorkflowExecutionHistoryRequest {
+            namespace: NAMESPACE.into(),
+            execution: execution(id),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .history
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_start_carries_continuation_fields_to_history_and_first_task() {
+    let stack = manual_stack(5, StartAdmission::Off).await;
+    let mut request = start_request("carry", "start");
+    request.continued_failure = Some(failure::Failure {
+        message: "previous".into(),
+        cause: Some(Box::new(failure::Failure {
+            message: "cause".into(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    request.last_completion_result = Some(common::Payloads {
+        payloads: vec![
+            common::Payload {
+                data: vec![1, 2],
+                ..Default::default()
+            },
+            common::Payload::default(),
+        ],
+    });
+    start(&stack, request.clone()).await;
+    for history in [
+        workflow_history(&stack, "carry").await,
+        poll(&stack, "carry").await.history.unwrap(),
+    ] {
+        let Some(Attributes::WorkflowExecutionStartedEventAttributes(attrs)) =
+            &history.events[0].attributes
+        else {
+            panic!("start")
+        };
+        assert_eq!(attrs.continued_failure, request.continued_failure);
+        assert_eq!(attrs.last_completion_result, request.last_completion_result);
+    }
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_reset_time_only_on_the_fork() {
+    let mut stack = manual_stack(6, StartAdmission::Off).await;
+    seed(&stack, Call::Reset, 0).await;
+    let plain = describe(&stack, "w0").await.unwrap();
+    assert_eq!(plain.workflow_extended_info.unwrap().last_reset_time, None);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    run(&mut stack, Call::Reset, 0).await.unwrap();
+    let fork = describe(&stack, "w0").await.unwrap();
+    let extended = fork.workflow_extended_info.unwrap();
+    let time = fork.workflow_execution_info.unwrap().start_time;
+    assert!(time.is_some());
+    assert_ne!(time, extended.original_start_time);
+    assert_eq!(extended.last_reset_time, time);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    stack
+        .workflow
+        .reset_workflow_execution(Request::new(api::ResetWorkflowExecutionRequest {
+            namespace: NAMESPACE.into(),
+            workflow_execution: execution("w0"),
+            workflow_task_finish_event_id: 4,
+            request_id: "again".into(),
+            reason: "reset again".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let second = describe(&stack, "w0").await.unwrap();
+    let second_time = second.workflow_execution_info.unwrap().start_time;
+    assert_ne!(time, second_time);
+    assert_eq!(
+        second.workflow_extended_info.unwrap().last_reset_time,
+        second_time
+    );
+    stack.tasks.cancel_and_join().await;
+}
+
+fn schedule_activity(id: &str, name: &str, timeout: i64) -> command::Command {
+    command(
+        CommandType::ScheduleActivityTask,
+        command::command::Attributes::ScheduleActivityTaskCommandAttributes(
+            command::ScheduleActivityTaskCommandAttributes {
+                activity_id: name.into(),
+                activity_type: Some(common::ActivityType {
+                    name: "work".into(),
+                }),
+                task_queue: queue(id),
+                schedule_to_close_timeout: duration(timeout),
+                start_to_close_timeout: duration(5),
+                ..Default::default()
+            },
+        ),
+    )
+}
+
+async fn edit_timeout(stack: &ManualStack, id: &str, name: &str, seconds: i64) {
+    stack
+        .workflow
+        .update_activity_options(Request::new(api::UpdateActivityOptionsRequest {
+            namespace: NAMESPACE.into(),
+            execution: execution(id),
+            activity: Some(api::update_activity_options_request::Activity::Id(
+                name.into(),
+            )),
+            activity_options: Some(activity::ActivityOptions {
+                schedule_to_close_timeout: duration(seconds),
+                ..Default::default()
+            }),
+            update_mask: Some(prost_types::FieldMask {
+                paths: vec!["schedule_to_close_timeout".into()],
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_started_activities_reads_no_history() {
+    let stack = manual_stack(8, StartAdmission::Off).await;
+    let mut counts = Vec::new();
+    for count in [1, 100] {
+        let id = &format!("started-{count}");
+        let mut request = start_request(id, id);
+        request.workflow_execution_timeout = duration(600);
+        request.workflow_run_timeout = duration(600);
+        start(&stack, request).await;
+        complete(
+            &stack,
+            poll(&stack, id).await,
+            (0..count)
+                .map(|n| schedule_activity(id, &n.to_string(), 30))
+                .collect(),
+        )
+        .await;
+        for _ in 0..count {
+            let task = stack
+                .workflow
+                .poll_activity_task_queue(worker_poll(api::PollActivityTaskQueueRequest {
+                    namespace: NAMESPACE.into(),
+                    identity: "worker".into(),
+                    task_queue: queue(id),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(!task.task_token.is_empty());
+        }
+        let recorder = DebuggingRecorder::new();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let pending = describe(&stack, id).await.unwrap().pending_activities;
+        assert_eq!(pending.len(), count);
+        assert!(pending.iter().all(|a| a.last_started_time.is_some()));
+        let mut reads = 0;
+        let mut loads = 0;
+        for (key, _, _, value) in recorder.snapshotter().snapshot().into_vec() {
+            if key.key().name() == tokeira_storage::metrics::OPERATION_TOTAL
+                && let DebugValue::Counter(calls) = value
+                && let Some(op) = key.key().labels().find(|label| label.key() == "operation")
+            {
+                match op.value() {
+                    "read_history" | "read_history_event" => reads += calls,
+                    "load_run" => loads += calls,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(loads, 1);
+        counts.push(reads);
+    }
+    assert_eq!(counts, [0, 0]);
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_activity_expiration_survives_workflow_reset_and_reset_of_reset() {
+    let mut stack = manual_stack(9, StartAdmission::Off).await;
+    let id = "w0";
+    start(&stack, start_request(id, id)).await;
+    complete(
+        &stack,
+        poll(&stack, id).await,
+        vec![schedule_activity(id, "finite", 30)],
+    )
+    .await;
+    let scheduled = describe(&stack, id).await.unwrap().pending_activities[0]
+        .scheduled_time
+        .unwrap();
+    let mut expires = scheduled;
+    expires.seconds += 30;
+    run(&mut stack, Call::Signal, 0).await.unwrap();
+    let task = poll(&stack, id).await;
+    let finish = task.started_event_id + 1;
+    complete(&stack, task, vec![]).await;
+    edit_timeout(&stack, id, "finite", 60).await;
+    for n in 1..=2 {
+        tokio::time::advance(Duration::from_secs(2)).await;
+        stack
+            .workflow
+            .reset_workflow_execution(Request::new(api::ResetWorkflowExecutionRequest {
+                namespace: NAMESPACE.into(),
+                workflow_execution: execution(id),
+                workflow_task_finish_event_id: finish,
+                request_id: format!("reset-{n}"),
+                reason: "keep pending activity".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let fork = describe(&stack, id).await.unwrap();
+        let current = &fork.pending_activities[0];
+        assert_eq!(
+            current.scheduled_time,
+            fork.workflow_extended_info.unwrap().last_reset_time
+        );
+        assert_ne!(current.scheduled_time, Some(scheduled));
+        assert_eq!(current.expiration_time, Some(expires));
+    }
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_activity_expiration_survives_option_update_pause_and_reset() {
+    let stack = manual_stack(7, StartAdmission::Off).await;
+    let id = "expiration";
+    start(&stack, start_request(id, id)).await;
+    complete(
+        &stack,
+        poll(&stack, id).await,
+        vec![
+            schedule_activity(id, "finite", 30),
+            schedule_activity(id, "unlimited", 0),
+        ],
+    )
+    .await;
+    let pending = describe(&stack, id).await.unwrap().pending_activities;
+    let finite = pending.iter().find(|a| a.activity_id == "finite").unwrap();
+    let mut expires = finite.scheduled_time.unwrap();
+    expires.seconds += 30;
+    assert_eq!(finite.expiration_time, Some(expires));
+    assert_eq!(
+        pending
+            .iter()
+            .find(|a| a.activity_id == "unlimited")
+            .unwrap()
+            .expiration_time,
+        None
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    edit_timeout(&stack, id, "finite", 45).await;
+    edit_timeout(&stack, id, "finite", 60).await;
+    edit_timeout(&stack, id, "unlimited", 60).await;
+    let pending = describe(&stack, id).await.unwrap().pending_activities;
+    assert_eq!(
+        pending
+            .iter()
+            .find(|a| a.activity_id == "unlimited")
+            .unwrap()
+            .expiration_time,
+        None
+    );
+    stack
+        .workflow
+        .pause_activity(Request::new(api::PauseActivityRequest {
+            namespace: NAMESPACE.into(),
+            execution: execution(id),
+            activity: Some(api::pause_activity_request::Activity::Id("finite".into())),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    for reset in [false, true] {
+        if reset {
+            stack
+                .workflow
+                .reset_activity(Request::new(api::ResetActivityRequest {
+                    namespace: NAMESPACE.into(),
+                    execution: execution(id),
+                    activity: Some(api::reset_activity_request::Activity::Id("finite".into())),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+        }
+        let current = describe(&stack, id)
+            .await
+            .unwrap()
+            .pending_activities
+            .into_iter()
+            .find(|a| a.activity_id == "finite")
+            .unwrap();
+        assert_eq!(current.paused, !reset);
+        assert_eq!(
+            current.activity_options.unwrap().schedule_to_close_timeout,
+            duration(60)
+        );
+        assert_eq!(current.expiration_time, Some(expires));
+    }
+    stack.tasks.cancel_and_join().await;
+}
+
+fn assert_timeouts(
+    response: api::DescribeWorkflowExecutionResponse,
+    execution: Option<i64>,
+    run: Option<i64>,
+) {
+    let config = response.execution_config.expect("execution config");
+    assert_eq!(
+        (
+            config.workflow_execution_timeout,
+            config.workflow_run_timeout
+        ),
+        (execution.and_then(duration), run.and_then(duration)),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_timeouts_distinguishes_zero_omission_and_finite_limits() {
+    let stack = manual_stack(1, StartAdmission::Off).await;
+    for (id, execution, run, expected_run) in [
+        ("omitted", None, None, None),
+        ("finite", Some(60), Some(30), Some(30)),
+        ("capped", Some(60), Some(90), Some(60)),
+        ("inherited", Some(60), None, Some(60)),
+        ("bounded", Some(60), Some(0), Some(60)),
+        ("run-only", None, Some(30), Some(30)),
+        ("zero-execution", Some(0), None, None),
+        ("zero-run", None, Some(0), Some(0)),
+        ("zero-both", Some(0), Some(0), Some(0)),
+        ("finite-run", Some(0), Some(30), Some(30)),
+    ] {
+        let mut request = start_request(id, id);
+        request.workflow_execution_timeout = execution.and_then(duration);
+        request.workflow_run_timeout = run.and_then(duration);
+        start(&stack, request).await;
+        assert_timeouts(
+            describe(&stack, id).await.expect(id),
+            execution,
+            expected_run,
+        );
+    }
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_timeouts_unlimited_child_has_a_zero_run_timeout() {
+    let mut stack = manual_stack(2, StartAdmission::Off).await;
+    seed(&stack, Call::Child, 0).await;
+    run(&mut stack, Call::Child, 0).await.unwrap();
+    assert_timeouts(describe(&stack, "child0").await.unwrap(), None, Some(0));
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_timeouts_uses_the_selected_run_after_continue_as_new() {
+    let mut stack = manual_stack(3, StartAdmission::Off).await;
+    seed(&stack, Call::ContinueAsNew, 0).await;
+    let first = run_id(&describe(&stack, "w0").await.unwrap());
+    run(&mut stack, Call::ContinueAsNew, 0).await.unwrap();
+    let original = stack
+        .workflow
+        .describe_workflow_execution(Request::new(api::DescribeWorkflowExecutionRequest {
+            namespace: NAMESPACE.into(),
+            execution: Some(common::WorkflowExecution {
+                workflow_id: "w0".into(),
+                run_id: first,
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_timeouts(original, None, None);
+    assert_timeouts(describe(&stack, "w0").await.unwrap(), None, Some(0));
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_timeouts_needs_the_start_only_when_presence_is_ambiguous() {
+    let store = crate::manual::InMemoryStore::default();
+    let stack = build_manual_stack_with_options(
+        Arc::new(TestClock::new()),
+        Arc::new(SeededIdentities::new(4)),
+        ManualOptions {
+            store: Some(store.clone()),
+            ..ManualOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut finite = start_request("finite", "finite");
+    finite.workflow_execution_timeout = duration(60);
+    finite.workflow_run_timeout = duration(30);
+    start(&stack, finite).await;
+    let mut unlimited = start_request("unlimited", "unlimited");
+    unlimited.workflow_run_timeout = duration(0);
+    start(&stack, unlimited).await;
+
+    store.fail_history_event_reads(1).await;
+    assert_timeouts(
+        describe(&stack, "finite").await.unwrap(),
+        Some(60),
+        Some(30),
+    );
+    assert!(describe(&stack, "unlimited").await.is_err());
+    assert_timeouts(describe(&stack, "unlimited").await.unwrap(), None, Some(0));
+    stack.tasks.cancel_and_join().await;
+}
+
 // ── Engine integration ──────────────────────────────────────────────────────
 
 async fn try_start(
@@ -897,3 +1318,5 @@ fn an_sdk_client_retries_the_refusal_and_starts_the_workflow() {
         "the SDK's first attempt met an empty bucket"
     );
 }
+
+mod deadlines;

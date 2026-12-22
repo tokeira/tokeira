@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus starts, cancellations and workflow completion callbacks pause after six consecutive destination failures and resume after a successful probe.
+time: 2026-12-22T00:36:23+00:00
+custom:
+    Slice: d465c543-f8de-45ea-928d-22fe35fe8e01

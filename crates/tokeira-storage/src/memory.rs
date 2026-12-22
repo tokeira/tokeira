@@ -5967,6 +5967,7 @@ mod tests {
             start_to_close_timeout: Some(Duration::seconds(20)),
             heartbeat_timeout: Some(Duration::seconds(5)),
             scheduled_at: fixed_now(),
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(fixed_now()),
             started_at: None,
             started_event_id: None,
@@ -8313,6 +8314,7 @@ mod tests {
                         start_to_close_timeout: None,
                         heartbeat_timeout: None,
                         scheduled_at: fixed_now(),
+                        kept_retry_expiration: None,
                         current_attempt_scheduled_at: Some(fixed_now()),
                         started_at: None,
                         started_event_id: None,
@@ -9690,6 +9692,42 @@ mod tests {
                 Ok(())
             })?;
         }
+    }
+
+    #[tokio::test]
+    async fn memory_activity_retry_expirations_survive_snapshot() {
+        let store = InMemoryStore::default();
+        let mut state = crate::activity_dispatch_tests::retry_expiration_round_trip(&store).await;
+        let bytes = store.snapshot().await.unwrap();
+        assert_eq!(u32::from(bytes[0]), SNAPSHOT_V8);
+        let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+        assert_eq!(
+            restored.load_run(state.run_key).await.unwrap(),
+            LoadedRun::Existing(state.clone())
+        );
+
+        // Relabel only the nested run tag to exercise an older snapshot
+        // reader's unknown-section path while retaining its other run data.
+        let magic = crate::codec::WORKFLOW_STATE_EXTENSION_MAGIC;
+        let mut sections =
+            decode_extension(magic, &encode_state_extension(&state).unwrap()).unwrap();
+        sections
+            .iter_mut()
+            .find(|s| s.tag == crate::codec::ACTIVITY_RETRY_EXPIRATIONS_SECTION)
+            .unwrap()
+            .tag = u32::MAX;
+        let run =
+            run_state_section(&[(state.run_key, encode_extension(magic, &sections).unwrap())]);
+        let mut old = bytes[..bytes.len() - snapshot_trailer(&bytes).len()].to_vec();
+        old.extend(framed_snapshot_extension(SNAPSHOT_EXTENSION_MAGIC, &[run]));
+        for activity in state.activities.values_mut() {
+            activity.kept_retry_expiration = None;
+        }
+        let previous = InMemoryStore::from_snapshot(&old).unwrap();
+        assert_eq!(
+            previous.load_run(state.run_key).await.unwrap(),
+            LoadedRun::Existing(state)
+        );
     }
 
     #[tokio::test]

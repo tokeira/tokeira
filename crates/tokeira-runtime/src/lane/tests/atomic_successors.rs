@@ -56,6 +56,8 @@ fn plan(
     now: OffsetDateTime,
 ) -> Option<SuccessorPlan> {
     let started = Box::new(SuccessorStartedEvent {
+        workflow_execution_timeout: state.workflow_execution_timeout,
+        workflow_run_timeout: state.workflow_run_timeout,
         input,
         versioning_info: version,
         cron_schedule: Some("* * * * *".into()),
@@ -72,7 +74,11 @@ fn plan(
         backoff: Duration::seconds(2),
     };
     Some(match kind {
-        0 => SuccessorPlan::ContinueAsNew { links: Vec::new() },
+        0 => SuccessorPlan::ContinueAsNew {
+            links: Vec::new(),
+            recorded_expiration: None,
+            zero_execution_timeout: false,
+        },
         1 | 3 => SuccessorPlan::Retry {
             started,
             timing,
@@ -201,6 +207,7 @@ proptest! {
         Runtime::new().unwrap().block_on(async {
             let mut state = sample_state(RunKey::new());
             state.started_at = OffsetDateTime::UNIX_EPOCH + Duration::seconds(20);
+            state.workflow_execution_timeout = Some(Duration::minutes(30));
             state.retry_policy = Some(policy());
             let transition = closing(&state, kind);
             let kernel = FrozenClose(transition.clone());

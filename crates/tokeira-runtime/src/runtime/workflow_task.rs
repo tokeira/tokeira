@@ -1317,11 +1317,17 @@ where
             *slot = successor_versioning_info;
             // These defaults are fixed by this run's start, so a fenced retry
             // for the same run key can reuse the prepared command.
-            (*workflow_run_timeout, *workflow_task_timeout) = resolve_continue_as_new_timeouts(
+            let (run, task) = resolve_continue_as_new_timeouts(
                 &predecessor,
                 *workflow_run_timeout,
                 *workflow_task_timeout,
             );
+            // Validation always produces a run duration. Persist the zero so
+            // retries and cron can copy it even after the initiator changes
+            // (service/history/api/command_attr_validator.go:435-445 and
+            // service/history/workflow/retry.go:189,251-253 @ v1.32.0).
+            *workflow_run_timeout = Some(run.unwrap_or_default());
+            *workflow_task_timeout = task;
         }
         Ok(())
     }
@@ -1988,6 +1994,9 @@ where
                 None,
                 Some(SuccessorPlan::ContinueAsNew {
                     links: started.links,
+                    recorded_expiration: started.recorded_expiration,
+                    zero_execution_timeout: started.workflow_execution_timeout
+                        == Some(Duration::ZERO),
                 }),
             ));
         }
@@ -1995,7 +2004,7 @@ where
         // still the failed event's RetryState (workflow_task_completed_handler.go:
         // 779-809 @ v1.31.0), not proof that the chain ends.
         let retry = if matches!(close, WorkflowCommand::FailWorkflow { .. }) {
-            self.retry_continuation_for_completion(&state, req)
+            self.retry_continuation_for_completion(&state, req, started.recorded_expiration)
         } else {
             None
         };
@@ -2069,6 +2078,7 @@ where
         &self,
         state: &WorkflowState,
         req: &WorkflowTaskCompletedRequest,
+        recorded_expiration: Option<time::OffsetDateTime>,
     ) -> Option<RetryContinuation> {
         let failure = req.commands.iter().find_map(|command| match command {
             WorkflowCommand::FailWorkflow { failure } => Some(failure.clone()),
@@ -2087,22 +2097,19 @@ where
                 retry_state: RetryState::MaximumAttemptsReached,
             });
         }
-        // The expiration is anchored on the first run's start, so it spans the
-        // whole chain. Equality permits retry (service/history/workflow/retry.go:109
-        // @ v1.31.0); checked addition keeps an overflowing next start after even
-        // the latest representable expiration instead of saturating into equality.
+        // Equality permits retry. Checked addition keeps overflow beyond
+        // even the last representable deadline (service/history/workflow/
+        // mutable_state_impl.go:1773-1782 and service/history/workflow/retry.go:108-111 @ v1.32.0).
         let backoff = retry_backoff(policy, state.attempt);
-        if let Some(execution_timeout) = state.workflow_execution_timeout {
-            let anchor = state.first_run_started_at.unwrap_or(state.started_at);
-            if req
+        if let Some(deadline) = state.execution_expiration(recorded_expiration)
+            && req
                 .now
                 .checked_add(backoff)
-                .is_none_or(|next| next > deadline_after(anchor, execution_timeout))
-            {
-                return Some(RetryContinuation::Terminal {
-                    retry_state: RetryState::Timeout,
-                });
-            }
+                .is_none_or(|next| next > deadline)
+        {
+            return Some(RetryContinuation::Terminal {
+                retry_state: RetryState::Timeout,
+            });
         }
         Some(RetryContinuation::Retry {
             new_run_id: RunId(self.identities.next_uuid()),
@@ -2795,8 +2802,8 @@ pub(crate) fn build_retry_successor_start(
         header: started.header.clone(),
         memo: started.memo.clone(),
         search_attributes: started.search_attributes.clone(),
-        workflow_execution_timeout: state.workflow_execution_timeout,
-        workflow_run_timeout: state.workflow_run_timeout,
+        workflow_execution_timeout: started.workflow_execution_timeout,
+        workflow_run_timeout: started.workflow_run_timeout,
         workflow_task_timeout: state.workflow_task_timeout,
         retry_policy: Some(policy.clone()),
         conflict_policy: tokeira_kernel::WorkflowIdConflictPolicy::Fail,
@@ -2970,8 +2977,8 @@ pub(crate) fn build_cron_successor_start(
         header: started.header.clone(),
         memo: started.memo.clone(),
         search_attributes: started.search_attributes.clone(),
-        workflow_execution_timeout: state.workflow_execution_timeout,
-        workflow_run_timeout: state.workflow_run_timeout,
+        workflow_execution_timeout: started.workflow_execution_timeout,
+        workflow_run_timeout: started.workflow_run_timeout,
         workflow_task_timeout: state.workflow_task_timeout,
         retry_policy: state.retry_policy.clone(),
         conflict_policy: tokeira_kernel::WorkflowIdConflictPolicy::Fail,

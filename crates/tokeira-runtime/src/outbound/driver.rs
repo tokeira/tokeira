@@ -38,13 +38,13 @@ pub(crate) mod tests;
 
 const MAX_IN_FLIGHT: usize = 32;
 const MAX_PER_HOME: usize = 8;
-const VISITS_PER_PASS: usize = 16;
+pub(crate) const VISITS_PER_PASS: usize = 16;
 // One descriptor per free home slot. A visit that skips work can
 // spend the remainder on a second page. Even with only one slot per
 // visit, a pass of sixteen visits needs at most 16 * 7 extra.
 const ROWS_PER_VISIT: usize = MAX_PER_HOME;
 const FOLLOW_ON_ALLOWANCE: usize = VISITS_PER_PASS * (ROWS_PER_VISIT - 1);
-const RETRY_SLOTS: usize = 4096;
+pub(crate) const RETRY_SLOTS: usize = 4096;
 const TICK: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug)]
@@ -60,6 +60,7 @@ pub(crate) struct Attempt {
 #[derive(Clone, Debug)]
 pub(crate) struct NexusRetry {
     key: Key,
+    reserved: Option<Arc<Mutex<Option<crate::circuit_breaker::Permit>>>>,
     wake: Option<Arc<tokio::sync::Notify>>,
     retries: Weak<Mutex<NexusRetries>>,
     stream: Stream,
@@ -204,6 +205,16 @@ impl NexusRetries {
 }
 
 impl Attempt {
+    pub(crate) fn take_reservation(&self) -> Option<crate::circuit_breaker::Permit> {
+        self.nexus_retry
+            .as_ref()?
+            .reserved
+            .as_ref()?
+            .lock()
+            .expect("breaker reservation")
+            .take()
+    }
+
     pub(crate) fn capture(owner: &Arc<RwLock<ShardOwner>>, home: ShardId) -> Option<Self> {
         let owner = owner.read().expect("shard owner lock poisoned");
         let acquisition = owner
@@ -342,6 +353,9 @@ impl Work {
 
 #[async_trait]
 pub(crate) trait Executor: Send + Sync + 'static {
+    fn breakers(&self) -> Option<&crate::circuit_breaker::Breakers> {
+        None
+    }
     fn wakeup(&self) -> Option<Arc<tokio::sync::Notify>> {
         None
     }
@@ -599,6 +613,7 @@ enum DiscoveryPass {
 }
 
 enum PageRead {
+    Published(OperationRow),
     Discovery,
     FollowOn(usize),
     Targeted(Cursor),
@@ -733,12 +748,16 @@ async fn run_with_interval<R: RunRepository + 'static, E: Executor>(
     interval: Duration,
 ) {
     let wakeup = executor.wakeup();
+    let breakers = executor.breakers().cloned();
     let mut pass = OutboundPass::new(repo, executor, owner, cancel.clone(), clock, None);
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         pass.refresh_timers();
         let deadline = pass.deadline();
+        let probe = breakers
+            .as_ref()
+            .and_then(|pool| pool.probe_delay(pass.clock.now()));
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
@@ -747,6 +766,18 @@ async fn run_with_interval<R: RunRepository + 'static, E: Executor>(
                 continue;
             }
             _ = tick.tick() => pass.discover(DiscoveryPass::Tick).await,
+            _ = async {
+                if let Some(breakers) = &breakers {
+                    if let Some(delay) = probe {
+                        tokio::select! {
+                            _ = breakers.wake.notified() => {},
+                            _ = tokio::time::sleep(delay) => {},
+                        }
+                    } else {
+                        breakers.wake.notified().await;
+                    }
+                } else { std::future::pending::<()>().await; }
+            } => pass.deliver_ready().await,
             _ = async { if let Some(wakeup) = &wakeup { wakeup.notified().await; } else { std::future::pending::<()>().await; } } => pass.discover(DiscoveryPass::Wake).await,
             source = async {
                 if let Some((due, source)) = deadline {
@@ -882,6 +913,9 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         } = self;
         let (id, outcome) = match result {
             Ok((id, Ok(()))) => (id, "advanced"),
+            Ok((id, Err(error))) if error.is::<crate::circuit_breaker::Blocked>() => {
+                (id, "withheld")
+            }
             Ok((id, Err(error))) => (
                 id,
                 match error.downcast_ref::<tokeira_storage::RecoveryError>() {
@@ -897,7 +931,9 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             ),
             Err(error) => (error.id(), "retrying"),
         };
-        crate::metrics::record_outbound_attempt(outcome);
+        if outcome != "withheld" {
+            crate::metrics::record_outbound_attempt(outcome);
+        }
         let failed = outcome == "retrying" || outcome == "blocked_by_data";
         if let Some((key, stream, after, prior_failures)) = task_keys.remove(&id) {
             let home = stream.0;
@@ -911,6 +947,11 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             busy.remove(&key);
             if self.nexus.get(&stream).is_some_and(|state| state.deferred) {
                 self.changed.mark(stream);
+            }
+            // A first discovery may learn the destination only after a
+            // source read. Its breaker owns the wake, with no retry charge.
+            if outcome == "withheld" {
+                return;
             }
             let failures = if failed {
                 prior_failures.saturating_add(1).min(6)
@@ -1018,7 +1059,31 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             owned
         });
 
+        self.deliver_ready().await;
         self.visit_streams(pass).await;
+    }
+
+    // A live commit has the descriptor in hand. It shares discovery's
+    // admission limits but need not wait for a finite scan to wrap around.
+    async fn deliver_ready(&mut self) {
+        let Some(breakers) = self.executor.breakers().cloned() else {
+            return;
+        };
+        let budget = ROWS_PER_VISIT.min(MAX_IN_FLIGHT - self.tasks.len());
+        let rows = breakers.ready(self.clock.now(), budget, |home| {
+            self.home_in_flight.get(&home).copied().unwrap_or(0) < MAX_PER_HOME
+        });
+        for row in rows {
+            let stream = (
+                row.source_home,
+                StreamKind::Operation(row.incarnation.key.kind),
+            );
+            if Attempt::capture(&self.owner, row.source_home).is_none() {
+                breakers.forget(row.incarnation.key.source_run, None);
+                continue;
+            }
+            self.read_page(stream, PageRead::Published(row)).await;
+        }
     }
 
     async fn visit_streams(&mut self, pass: DiscoveryPass) {
@@ -1084,6 +1149,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         }
         let attempt = Attempt::capture(owner, stream.0)?;
         let mut slots = remaining.min(MAX_IN_FLIGHT - tasks.len());
+        let from_storage = !matches!(read, PageRead::Published(_));
         let first_page = matches!(read, PageRead::Discovery);
         let follow_on = matches!(read, PageRead::FollowOn(_));
         let scanning = first_page || follow_on;
@@ -1092,7 +1158,17 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             _ => slots,
         };
         let mut targeted;
+        let mut published = None;
         let cursor = match read {
+            PageRead::Published(row) => {
+                // If a conversion fails, a targeted retry must resume just
+                // before this event, even without a previous descriptor.
+                let mut previous = row.incarnation.key;
+                previous.initiating_event = previous.initiating_event.saturating_sub(1);
+                targeted = PageStart::Operation(Some(previous)).cursor();
+                published = Some(row);
+                &mut targeted
+            }
             PageRead::Conversion(key) => {
                 let state = nexus
                     .get(&stream)
@@ -1118,10 +1194,14 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             StreamKind::Operation(OperationKind::NexusStart | OperationKind::NexusCancel)
         );
         let mut preceding = cursor.start();
-        let page = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return None,
-            page = cursor.page(repo.as_ref(), stream, limit) => page,
+        let page = if let Some(row) = published {
+            Ok(vec![Work::Operation(row)])
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                page = cursor.page(repo.as_ref(), stream, limit) => page,
+            }
         };
         let Ok(page) = page else {
             // A failed targeted read consumes its gate. The tick retries
@@ -1141,8 +1221,8 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                 "the page fits the nonzero limit drawn from the remaining allowance"
             );
             discovery.follow_on_remaining = discovery.follow_on_remaining.saturating_sub(charge);
-        } else {
-            // Count a pending observation once, on its first page.
+        } else if from_storage {
+            // A direct publication has no pending-row observation.
             crate::metrics::record_outbound_pending(page.len());
         }
         let full_page = page.len() == limit;
@@ -1219,6 +1299,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                     cancel: attempt.acquisition.cancel.clone(),
                     ..Default::default()
                 });
+                let mut reserved = None;
                 {
                     let mut state = retries.state();
                     if !state.eligible(key, cooldown) {
@@ -1228,6 +1309,12 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                         cursor.resume(after);
                         return None;
                     }
+                    if let (Some(pool), Work::Operation(row)) = (executor.breakers(), &work) {
+                        match pool.before_load(row.incarnation, observed_at) {
+                            Err(_) => continue,
+                            Ok(permit) => reserved = permit.map(|p| Arc::new(Mutex::new(Some(p)))),
+                        }
+                    }
                     state.admit(key, after);
                     if retries.next.is_some_and(|(_, first)| first == key) {
                         changed.mark(stream);
@@ -1235,6 +1322,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                 }
                 attempt.nexus_retry = Some(NexusRetry {
                     key,
+                    reserved,
                     wake: executor.wakeup(),
                     retries: Arc::downgrade(&retries.retries),
                     stream,

@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow starts and starts with an update preserve the supplied failure and last completion result in history and on the first workflow task.
+time: 2026-12-21T21:31:20+00:00
+custom:
+    Slice: 3c65c217-e0ea-4f13-b669-2939ba17841f

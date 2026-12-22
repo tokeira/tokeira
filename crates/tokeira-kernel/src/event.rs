@@ -149,8 +149,7 @@ impl SuggestContinueAsNewReason {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum HistoryEventKind {
-    /// The workflow run was created. This is always the first
-    /// event in a run's history.
+    /// Decode-only start predating eager execution and recorded expiration.
     WorkflowExecutionStarted {
         workflow_type: WorkflowType,
         task_queue: TaskQueueName,
@@ -840,16 +839,8 @@ pub enum HistoryEventKind {
         /// Success result or post-acceptance handler failure.
         outcome: UpdateEventOutcome,
     },
-    /// Current workflow-start event shape, appended rather than changing
-    /// [`Self::WorkflowExecutionStarted`] because postcard enum payloads are
-    /// positional and carry no field count. The legacy variant remains
-    /// decode-only; all newly-authored starts use this variant.
-    ///
-    /// Both variants serialize to Temporal's
-    /// `EVENT_TYPE_WORKFLOW_EXECUTION_STARTED`. This variant additionally
-    /// persists whether the server accepted inline execution of the first WFT
-    /// (`WorkflowExecutionStartedEventAttributes.eager_execution_accepted`,
-    /// `service/history/historybuilder/event_factory.go @ v1.31.0`).
+    /// Start without a recorded deadline. New unlimited executions and
+    /// earlier finite executions can both use this form.
     WorkflowExecutionStartedV2 {
         /// Original assignment retained across retries and cron runs.
         inherited_build_id: Option<tokeira_types::BuildId>,
@@ -1170,6 +1161,91 @@ pub enum HistoryEventKind {
         child_workflow_only: bool,
         reason: String,
     },
+    /// Workflow start recording the absolute execution deadline. Writers
+    /// use this form only when the deadline is present. History preserves
+    /// that instant even if a reset refreshes the live execution window.
+    /// A separate tag keeps both earlier positional layouts readable.
+    WorkflowExecutionStartedV3 {
+        /// Original assignment retained across retries and cron runs.
+        inherited_build_id: Option<tokeira_types::BuildId>,
+        /// Source worker observation, independent of the new run’s assignment.
+        source_version_stamp: Option<crate::WorkerVersionStamp>,
+        /// Workflow type selected by the start request.
+        workflow_type: WorkflowType,
+        /// Task queue that receives workflow tasks for this run.
+        task_queue: TaskQueueName,
+        /// Arguments supplied to the workflow function.
+        input: Payloads,
+        /// Start headers recorded for SDK replay.
+        header: Option<Headers>,
+        /// Unindexed workflow memo at start.
+        memo: Memo,
+        /// Indexed search attributes at start.
+        search_attributes: SearchAttributes,
+        /// Idempotency key that authored this start event.
+        request_id: String,
+        /// Identity of the start caller.
+        identity: String,
+        /// Immediately preceding run in this execution chain.
+        continued_execution_run_id: Option<RunId>,
+        /// First run in this execution chain.
+        first_execution_run_id: Option<RunId>,
+        /// Workflow retry policy inherited by this run.
+        retry_policy: Option<RetryPolicy>,
+        /// Why this run was created; `None` for a fresh client start.
+        initiator: Option<ContinueAsNewInitiator>,
+        /// One-based retry attempt for this run.
+        attempt: u32,
+        /// Timeout spanning the entire execution chain.
+        workflow_execution_timeout: Option<Duration>,
+        /// Timeout applying to this run only.
+        workflow_run_timeout: Option<Duration>,
+        /// Start-to-close timeout for each workflow task.
+        workflow_task_timeout: Duration,
+        /// Parent workflow ID for a child execution.
+        parent_workflow_id: Option<WorkflowId>,
+        /// Parent run ID for a child execution.
+        parent_run_id: Option<RunId>,
+        /// Parent namespace ID for a child execution.
+        parent_namespace_id: Option<NamespaceId>,
+        /// Parent namespace name carried separately from its one-way-derived ID.
+        parent_namespace_name: Option<String>,
+        /// Parent history event that initiated this child.
+        parent_initiated_event_id: i64,
+        /// Root workflow ID for a child execution lineage.
+        root_workflow_id: Option<WorkflowId>,
+        /// Root run ID for a child execution lineage.
+        root_run_id: Option<RunId>,
+        /// Original run ID used by reset and execution-lineage APIs.
+        original_execution_run_id: Option<RunId>,
+        /// Failure inherited from a predecessor run.
+        continued_failure: Option<Payload>,
+        /// Successful result inherited from a predecessor run.
+        last_completion_result: Option<Payloads>,
+        /// Cron expression associated with this execution chain.
+        cron_schedule: Option<String>,
+        /// Delay before the first workflow task becomes eligible.
+        workflow_start_delay: Option<Duration>,
+        /// Completion callbacks registered with the workflow.
+        completion_callbacks: Vec<CompletionCallback>,
+        /// UI-facing summary and details captured at start.
+        user_metadata: Option<UserMetadata>,
+        /// Links attached to the start event.
+        links: Vec<Link>,
+        /// Matching priority attached to derived tasks.
+        priority: Option<Priority>,
+        /// Worker-versioning state captured at start.
+        #[serde(with = "crate::state::versioning_with_revisions")]
+        versioning_info: Option<WorkflowVersioningInfo>,
+        /// Worker Deployment name associated with the run.
+        worker_deployment_name: Option<String>,
+        /// Whether the first WFT was accepted and started inline with run creation.
+        eager_execution_accepted: bool,
+        /// Absolute chain deadline at start. A reset copies this timestamp
+        /// unchanged even though the new run has its own live deadline
+        /// (service/history/ndc/workflow_resetter.go:316-324,683-695 @ v1.32.0).
+        workflow_execution_expiration_time: Option<OffsetDateTime>,
+    },
 }
 
 /// One caller's contribution to an update, separate from the original request
@@ -1213,10 +1289,62 @@ impl HistoryEventKind {
         }
     }
 
+    /// Field 19 belongs to the recorded event. Older starts lack this
+    /// information even when the execution has a positive timeout.
+    pub fn recorded_execution_expiration(&self) -> Option<OffsetDateTime> {
+        match self {
+            Self::WorkflowExecutionStartedV3 {
+                workflow_execution_expiration_time,
+                ..
+            } => *workflow_execution_expiration_time,
+            _ => None,
+        }
+    }
+
+    /// Run duration for history and successor copies. Older child and
+    /// continue-as-new starts can omit a zero that validation always supplies
+    /// (service/history/api/command_attr_validator.go:443,551 @ v1.32.0).
+    /// Recover that zero before a retry changes the initiator. Never infer
+    /// a positive deadline here or invent presence for other start origins.
+    pub fn started_run_timeout(&self) -> Option<Duration> {
+        match self {
+            Self::WorkflowExecutionStarted {
+                workflow_execution_timeout,
+                workflow_run_timeout,
+                initiator,
+                parent_workflow_id,
+                ..
+            }
+            | Self::WorkflowExecutionStartedV2 {
+                workflow_execution_timeout,
+                workflow_run_timeout,
+                initiator,
+                parent_workflow_id,
+                ..
+            }
+            | Self::WorkflowExecutionStartedV3 {
+                workflow_execution_timeout,
+                workflow_run_timeout,
+                initiator,
+                parent_workflow_id,
+                ..
+            } => workflow_run_timeout.or_else(|| {
+                let command = parent_workflow_id.is_some()
+                    || matches!(initiator, Some(ContinueAsNewInitiator::Workflow));
+                (command && !workflow_execution_timeout.is_some_and(|d| d.is_positive()))
+                    .then_some(Duration::ZERO)
+            }),
+            _ => None,
+        }
+    }
+
     /// Older starts predate both legacy inheritance fields.
     pub fn inherited_build_id(&self) -> Option<&tokeira_types::BuildId> {
         match self {
             Self::WorkflowExecutionStartedV2 {
+                inherited_build_id, ..
+            }
+            | Self::WorkflowExecutionStartedV3 {
                 inherited_build_id, ..
             } => inherited_build_id.as_ref().filter(|id| !id.0.is_empty()),
             _ => None,
@@ -1227,6 +1355,10 @@ impl HistoryEventKind {
     pub fn source_version_stamp(&self) -> Option<&crate::WorkerVersionStamp> {
         match self {
             Self::WorkflowExecutionStartedV2 {
+                source_version_stamp,
+                ..
+            }
+            | Self::WorkflowExecutionStartedV3 {
                 source_version_stamp,
                 ..
             } => source_version_stamp.as_ref(),
@@ -1298,11 +1430,14 @@ impl HistoryEventKind {
     ///
     /// The legacy started-event variant predates the field and therefore maps
     /// to `false`. Non-start events also return `false`, allowing storage and
-    /// wire projections to consume both persisted generations without guessing.
+    /// wire projections to consume all persisted generations without guessing.
     pub fn eager_execution_accepted(&self) -> bool {
         matches!(
             self,
             Self::WorkflowExecutionStartedV2 {
+                eager_execution_accepted: true,
+                ..
+            } | Self::WorkflowExecutionStartedV3 {
                 eager_execution_accepted: true,
                 ..
             }

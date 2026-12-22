@@ -177,39 +177,44 @@ timeouts are fixed for that run, so a commit retry can reuse the resolved
 command. For either form of the command, `resolve_continue_as_new_timeouts`
 fills missing values from the run, caps the run by the chain's execution
 duration and caps the task by both 120 seconds and the resulting run duration.
-An execution timeout also supplies the run timeout when neither the command
-nor the run has one. With no limit the run timeout stays `None`, so the
-scanner has no run deadline to enforce
+A positive execution limit also supplies the run timeout when neither
+the command nor the run has one. With no limit, validation records a zero
+duration for the close and the next start. The deadline stays absent
 (`service/history/api/command_attr_validator.go:435-445` and
-`service/history/api/create_workflow_util.go:28-29,362-395 @ v1.32.0`).
+`service/history/api/create_workflow_util.go:362-395 @ v1.32.0`).
 
-**Timeout presence in history.** An unlimited run has no stored deadline.
-For example, a fresh start without either limit omits both fields, while an
-unlimited continue-as-new close and its successor show `"workflowRunTimeout":"0s"`.
-Only the history serializer supplies the zero. A stored zero makes the
-scanner consider the run immediately due
-(`crates/tokeira-runtime/src/timeout.rs`, `evaluate_workflow_timeout`).
+**Timeout presence in history.** An unlimited duration can be present or
+absent. For example, a start with two explicit zeros shows
+`"workflowExecutionTimeout":"0s"` and `"workflowRunTimeout":"0s"` in
+JSON and two empty duration messages in protobuf. Omitting both fields
+shows neither. Sending only a zero execution timeout leaves the run
+field absent. The Go SDK sends both durations even when the caller leaves
+the options at zero (`internal/internal_workflow_client.go:2027-2029,2069-2071`
+in `go.temporal.io/sdk` v1.44.0).
 
-| Event with no execution or run limit | Execution timeout | Run timeout |
+| Event with no positive limit | Execution timeout | Run timeout |
 |---|---|---|
-| Fresh start and its retry or cron start | Absent | Absent |
+| Fresh start, signal-with-start or scheduled start | Zero if supplied, otherwise absent | Zero if supplied, otherwise absent |
+| Retry or cron start | Copy the preceding start | Copy the preceding start |
 | Continue-as-new close | No such field | Zero |
-| Continue-as-new successor start | Absent | Zero |
-| Child initiation and child start | Absent | Zero |
+| Continue-as-new successor start | Copy the preceding start | Zero |
+| Child initiation and child start | Zero if supplied on the child command, otherwise absent | Zero |
 
-The execution timeout bounds each run. For example, a 90-second run with
-a 30-second execution limit records a 30-second run timeout. Admission
-uses the smaller positive duration for fresh starts, signal-with-start,
-scheduled starts and child commands. Continue-as-new first inherits an omitted run limit,
-then applies the same bound. An execution limit alone supplies the run
-limit. Both commands always create a duration. Child and continue-as-new
-starts copy the validated command. The serializer uses the parent and
-the start initiator to distinguish these cases
-(`service/history/api/create_workflow_util.go:328-354,363-395`,
-`service/history/api/signalwithstartworkflow/api.go:65`,
-`service/history/api/command_attr_validator.go:435-445,551-553`,
-`service/history/transfer_queue_active_task_executor.go:1704-1706` and
+Only a positive execution limit can supply or shorten a fresh run limit.
+For example, a 90-second run or a zero run with a 30-second execution
+limit records 30 seconds for both fields. Fresh admission replaces the
+run duration only when the value changes. Child validation always writes
+the bounded run duration. Continue-as-new inherits the preceding run
+limit for a missing or zero request before applying that bound
+(`service/history/api/create_workflow_util.go:333-344,363-374`,
+`service/history/api/signalwithstartworkflow/api.go:65` and
+`service/history/api/command_attr_validator.go:435-445,551-553 @ v1.32.0`).
+Child transfer copies both fields. Continue-as-new copies the execution
+field from the chain and the run field from the validated command
+(`service/history/transfer_queue_active_task_executor.go:1704-1706`,
+`service/history/workflow/mutable_state_impl.go:2653,2744-2746` and
 `service/history/historybuilder/event_factory.go:55-57,489-490,862-864 @ v1.32.0`).
+
 The task timeout is present on all these events. An ordinary first task
 uses the resolved default, ten seconds without other limits
 (`common/primitives/constants.go:16`, `common/dynamicconfig/constants.go:2733-2736`,
@@ -226,16 +231,323 @@ retains the supplied durations so it can be described unchanged
 `service/worker/scheduler/activities.go:67-74` and
 `service/history/api/create_workflow_util.go:333-344,363-374 @ v1.32.0`).
 
-The kernel records the validated values on the close. The runtime copies
-them to the successor start, which supplies the run deadline and the default
-for later tasks (`service/history/historybuilder/event_factory.go:55-57,489-490`
-and `service/history/workflow/mutable_state_impl.go:2641-2653,2744-2746,3002-3004,3070-3084 @ v1.32.0`).
-Replay is safe because only a new worker command goes through validation.
-`build_continue_as_new_start` reads the close as recorded and
-`replay_history_prefix` reads the successor's own started event. Neither
-fills a missing recorded run timeout. The command and event encodings stay
-unchanged. Retry and cron take their timeouts from the run that started,
-outside this command path (`service/history/workflow/retry.go:180-189,251-253 @ v1.32.0`).
+**Stored timeouts and replay.** Start requests and history use their existing
+`Option<Duration>` fields. `None` is absent, `Some(Duration::ZERO)` is
+present and unlimited, and a positive duration is a limit. This preserves
+both fields independently without adding positional fields to a postcard
+record or changing a history or state envelope. For example, the pair of
+duration fields for two zeros encodes as `01 00 00 01 00 00`, while two
+absent fields encode as `00 00`.
+
+The kernel projects only positive durations into `WorkflowState` on start,
+signal-with-start and replay. For example, replay of a start with two
+zeros produces no recovery entry for workflow timeouts. This keeps zero
+out of the scanner, which treats a tracked zero as due at its anchor,
+and out of the execution deadline used to decide retries
+(`common/util.go:585-588`, `service/history/workflow/mutable_state_impl.go:3070-3084`
+and `service/history/workflow/retry.go:108-111 @ v1.32.0`).
+
+The existing point read of the preceding start supplies both fields for
+retry and cron. When an unlimited child or continue-as-new start lacks
+the run field, its parent or initiator identifies the zero required by
+command validation. History and successor copies share this rule. An
+ordinary start without a recorded field stays absent. A retry after an
+unlimited continue-as-new retains the zero run duration even though its
+own initiator is retry
+(`service/history/workflow/mutable_state_impl.go:3002-3004` and
+`service/history/workflow/retry.go:189,251-253 @ v1.32.0`). The
+continue-as-new plan carries the execution zero from that same read.
+The close supplies the positive chain limit and the recorded run duration.
+Only a new command undergoes validation. Rebuilding a successor never
+fills a missing recorded run limit from its predecessor. These operations
+require no additional reads or walks of the chain.
+
+**Timeouts in Describe.** `DescribeWorkflowExecution` shows the same
+execution and run durations as the selected run's started event.
+For example, an unlimited child whose command omitted both fields shows
+only a zero run timeout. Temporal copies both durations from the started
+event into execution info and returns them in `executionConfig`
+(`service/history/workflow/mutable_state_impl.go:3002-3003`,
+`service/history/api/describeworkflow/api.go:105-115` and
+`service/frontend/workflow_handler.go:3337-3339 @ v1.32.0`).
+
+Describe returns the time of event 1 in the selected run as
+`original_start_time`. For example, a continuation, retry or cron run
+starting at second 10 reports 10. Resetting that run at second 20 also
+reports 10 because the fork copies event 1
+(`service/history/api/describeworkflow/api.go:101,147`,
+`service/history/workflow/mutable_state_impl.go:1956-1980,2929-2936` and
+`service/history/ndc/workflow_resetter.go:683-695 @ v1.32.0`).
+
+For workflow timing, a fresh start with two positive limits needs only `WorkflowState`.
+The kernel uses the same instant for `started_at` and event 1. A reset
+replaces both state clocks, so even with two positive limits it needs
+one point read of event 1. All other runs share the existing event 1
+read for the start time, zero versus omission and any inherited deadline
+with sub-millisecond precision. The start is immutable and the lookup uses
+the selected run key, so a change of current run cannot mix two runs.
+DSQL looks up one batch by run key and event ID. If the batch is split,
+DSQL reads it again with its parts in a read-only transaction. The cost
+depends on the first batch's size and is independent of history length
+and chain length. A missing or invalid start fails the request.
+`DescribeSchedule` uses the same resolver to check each tracked workflow,
+so the same bound applies per workflow it checks.
+
+Describe uses the same rule as history for a missing run field. A positive
+execution limit supplies the run limit. An unlimited child or continue-as-new
+start supplies zero. A fresh start with a zero execution timeout alone
+leaves the run field absent
+(`service/history/api/create_workflow_util.go:333-344,363-374` and
+`service/history/api/command_attr_validator.go:443,551 @ v1.32.0`).
+
+**Recorded and live deadlines.** A start records the chain deadline once.
+For example, if a chain starts at 0.0006 seconds with a 60-second timeout,
+the start and its retry at second 10 both record 60.001 seconds. Resetting
+the retry at 20.0006 seconds keeps 60.001 in history. Describe and the next
+continuation use 80.0006 seconds even after both earlier runs are deleted.
+
+- The caller supplies the clock. The kernel rounds the sum of that instant
+  and a positive execution timeout to milliseconds. Children use the
+  transfer instant and the child's timeout. The delay affects only the
+  run window (`common/util.go:570-597`,
+  `service/history/transfer_queue_active_task_executor.go:1704-1706,1722-1738`
+  and `service/history/historybuilder/event_factory.go:39,55-68 @ v1.32.0`).
+- Continue-as-new, retry and cron reuse the existing read of the source
+  start. The lane combines it with the source state at commit. The reset
+  request in state identifies a fork, so its refreshed deadline takes
+  precedence over the copied event. A successor of that fork carries the
+  exact refreshed value through every further hop
+  (`service/history/workflow/mutable_state_impl.go:2786,2800-2803` and
+  `service/history/workflow/retry.go:293,305-316 @ v1.32.0`).
+  When the two runs exceed the atomic write budget, the reservation
+  protects the closed source until publication. Recovery reads that
+  source state for a finite execution and at most its first history
+  batch for a carried deadline. No intent field or chain walk is needed.
+- Describe uses live state. A positive run limit includes the first
+  task delay and is capped by a present execution deadline. An unlimited
+  run returns a present timestamp with seconds `-62135596800` and zero
+  nanos. An unlimited execution omits its timestamp
+  (`service/history/workflow/mutable_state_impl.go:3061-3084` and
+  `service/history/api/describeworkflow/api.go:145-146 @ v1.32.0`).
+  Reset sets both anchors to the reset instant. Neither rounding nor
+  the copied delay applies to these windows
+  (`service/history/ndc/workflow_resetter.go:316-324,539-554,683-695`,
+  `service/history/ndc/resetter.go:107-134,212-214` and
+  `service/history/workflow/mutable_state_impl.go:9081-9097 @ v1.32.0`).
+
+**Workflow timeout decisions.** A zero limit creates no timer. A first
+start uses the same millisecond rounding for the scanner as for history.
+A committed successor supplies its inherited expiration to the in-memory
+timer. Both retry checks use the selected run's start event, which they
+also need to construct a successor. An execution that expires at second
+10 admits a retry starting at second 10
+(`common/util.go:585-588`, `service/history/workflow/task_generator.go:157-176`,
+`service/history/timer_queue_active_task_executor.go:690-699` and
+`service/history/workflow/retry.go:108-111 @ v1.32.0`).
+
+A recovered successor can have only a chain anchor in the recovery
+index. The same instant can mean a first start rounded to milliseconds
+or a reset whose deadline keeps full precision
+(`service/history/workflow/mutable_state_impl.go:9085-9097 @ v1.32.0`).
+In that case the scanner uses the exact anchor plus the positive timeout.
+This keeps reset deadlines intact and keeps history reads out of scans.
+For an ordinary successor this can differ from the recorded deadline by
+up to half a millisecond.
+
+**Pending activities.** A retry at second 12 reports second 12 as its
+schedule time even during backoff. A pause blocks dispatch without
+clearing that time. When a stored paused attempt lacks a schedule, use
+the original time. Intermediate retry times cannot be reconstructed from
+history. Both priority fields copy the activity's own priority, including
+absence, regardless of the workflow's priority
+(`service/history/workflow/activity.go:67-71,100-105,147-159,199-209,245-275`
+and `service/history/workflow/mutable_state_impl.go:6804-6818 @ v1.32.0`).
+
+**Activity retries.** The scheduled event fixes the retry expiration for
+Describe and backoff. An activity scheduled at second 0 with a policy and
+a 30-second timeout expires for retries at second 30 even if an edit
+extends the timer to second 60. A retry due exactly at second 30 fits.
+Without a policy or a positive timeout at schedule time there is no
+expiration, even if an edit supplies the missing option
+(`service/history/workflow/mutable_state_impl.go:4232-4256,4274-4286,6831-6841`,
+`service/history/workflow/activity.go:147-153` and
+`service/history/workflow/retry.go:108-111 @ v1.32.0`).
+
+`ActivityState::retry_expiration` derives this value from the schedule
+until the first options edit, options restore or workflow reset. Before
+changing the inputs the kernel saves the result, including absence.
+Later changes keep it. Starts and retries also advance the delivery stamp,
+so the stamp cannot identify an edit. Describe uses the loaded run without
+reading activity history, regardless of how many activities have started
+(`service/history/api/updateactivityoptions/api.go:280-298`,
+`service/history/workflow/activity.go:67-75,315-342` and
+`service/history/ndc/workflow_resetter.go:639-647 @ v1.32.0`).
+
+Optional run section 16 stores only saved values, in activity ID order.
+Each entry contains the ID, schedule event ID and optional timestamp.
+The hot state and memory snapshot share this section and keep their
+positional layouts and versions. A reader that recognizes malformed data,
+duplicate or unordered IDs or a mismatched schedule refuses the run.
+Dropping a known limit could allow another attempt, and a reused ID must
+never inherit a previous activity's limit. Older readers skip the section
+and drop it on rewrite. Runs edited or reset before this release have no
+saved value and continue to derive the limit from their stored state.
+
+The schedule-to-close timer uses the current timeout and the first
+schedule time, which a workflow reset moves to the fork time. A timer
+that fires first can therefore end the activity before the retry limit.
+The scanner skips paused activities. A paused retry parks before backoff
+checks and unpause recreates timers without moving the retry limit
+(`service/history/workflow/timer_sequence.go:185-200,334-363`,
+`service/history/timer_queue_active_task_executor.go:248-264,297-320`,
+`service/history/workflow/mutable_state_impl.go:6787-6792,6804-6841` and
+`service/history/workflow/activity.go:267-276,380-425 @ v1.32.0`).
+
+Temporal hands matching the current schedule-to-start timeout and checks
+the stamp and pause state at dispatch
+(`service/history/transfer_queue_active_task_executor.go:254-284` and
+`service/history/timer_queue_active_task_executor.go:549-575,591-621 @ v1.32.0`).
+Tokeira also defers republication to the timeout scanner when either live
+schedule deadline is due. This avoids racing a terminal timeout with
+another offer. The saved retry limit never gates dispatch.
+
+**Activity retries.** Each activity uses its own policy. A schedule
+command that omits it gets the default policy before history records the
+event. An internal activity with no policy ends on its first failure or
+timeout with `RETRY_STATE_RETRY_POLICY_NOT_SET`. For example, a workflow
+with five attempts cannot grant that activity a second attempt
+(`service/history/api/command_attr_validator.go:99-101,132-136` and
+`service/history/workflow/mutable_state_impl.go:6762-6775 @ v1.32.0`).
+
+ResetActivity restores the scheduled intervals, coefficient and maximum
+attempts. If the current policy excludes `InvalidOrder` and the scheduled
+policy excludes `InvalidAddress`, the reset keeps `InvalidOrder`.
+Temporal reads all four values directly from the scheduled policy, which
+is present on every public schedule. For an internal schedule without
+one, Tokeira leaves the retry fields alone
+(`service/history/workflow/activity.go:298-313,325-335 @ v1.32.0`).
+
+UpdateActivityOptions keeps the current retry exclusions and whether
+retries are enabled. For example, replacing a policy with one that excludes
+`InvalidAddress` returns that exclusion to the caller. If the current
+policy excludes `InvalidOrder`, retries still exclude `InvalidOrder`.
+Restore reads the schedule event before the transition and returns those
+options with the outcome. A failed read cannot leave a committed restore
+behind. Both operations write only the four numbers into an existing
+policy. An activity without a policy still ends on its first failure
+(`service/history/api/updateactivityoptions/api.go:64-89,186-212,274-298,321,340-382`
+and `service/history/workflow/mutable_state_impl.go:6770-6772 @ v1.32.0`).
+
+| Selected retry paths | Merge and response | Validation and storage |
+|---|---|---|
+| Whole policy | Use the supplied policy including exclusions | Require a policy. Copy the numbers into the existing policy. |
+| Initial interval, maximum interval, coefficient or maximum attempts | Start from the four current numbers. Replace the selected numbers. | Require a policy and validate the merged result before writing. |
+| Other child, including exclusions | Leave the numbers alone. | Validate the merged result. |
+| Parent and child | Apply the parent first. | Validate the result including the replacement exclusions. |
+| Restore | Use the schedule event. | Keep the current exclusions. |
+
+A missing source for a selected numeric field or whole policy returns
+`INVALID_ARGUMENT` with `RetryPolicy is not provided`
+(`common/activityoptions/merge.go:77-122`, `common/util/proto.go:50-65` and
+`service/history/api/updateactivityoptions/api.go:204-212 @ v1.32.0`).
+
+**Reset identity.** Only the fork reports its execution start as
+`last_reset_time`. A second reset reports the second fork's start. Temporal
+compares the copied original run ID with the current ID. Successors get
+their own new ID in the start event. Tokeira propagates lineage across
+successors, so the persisted reset request on the fork makes the same
+distinction without reading ancestors
+(`service/history/api/describeworkflow/api.go:163-165`,
+`service/history/workflow/mutable_state_impl.go:1110-1113,2929-2936,3005`
+and `service/history/ndc/workflow_resetter.go:683-695 @ v1.32.0`).
+
+**Client starts.** Direct and multi-operation starts carry the failure
+and last result to event 1 and the first workflow task. The input and
+memo limit excludes both messages. Transport and history limits still
+apply. Signal-with-start has neither field
+(`service/frontend/workflow_handler.go:562-571,857-885`,
+`common/util.go:567-583`, `service/history/historybuilder/event_factory.go:64-66`,
+`service/history/api/create_workflow_util.go:230-259,310-318` and
+`service/history/api/signalwithstartworkflow/convert.go:17-43 @ v1.32.0`).
+A failure retry carries the new failure alone. A timeout retry and a
+failed cron run carry the new failure and the prior result. A successful
+cron run supplies its own result
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1466-1476,1506-1534`
+and `service/history/timer_queue_active_task_executor.go:750-761 @ v1.32.0`).
+
+**Namespace reads.** If another node creates a namespace, a weak read by
+name or ID returns `NOT_FOUND` until the local registry observes it. A
+normal read consults persistence directly. Both authorize the request
+name before either store is read. A lookup by ID has no name, so it needs
+cluster read access, and scoped workers cannot use it. A denied caller
+gets the same answer for a known and an unknown ID. Requests with both keys use the registry error
+for weak reads and the SQL error for normal reads, including the two
+spaces after the first sentence in the SQL message
+(`service/frontend/namespace_handler.go:325-335,350-365`,
+`common/namespace/nsregistry/registry.go:335-342,355-362,725-745` and
+`common/persistence/sql/metadata.go:83-91 @ v1.32.0`).
+
+With neither key, authorization still comes first. An authorized
+`DescribeNamespace` with only `weak_consistency = true` receives
+`INVALID_ARGUMENT` with `Namespace not set on request.`. The same
+answer applies with the flag off because namespace state validation
+precedes the choice of store
+(`service/frontend/fx.go:285-305` and
+`common/rpc/interceptor/namespace_validator.go:35,202-217,235-244,266-273 @ v1.32.0`).
+
+**Nexus polling.** A worker registry forwarding header conveys no poll
+authority. Polls require a deadline and a permit. Registry forwarding
+uses the heartbeat RPC
+(`service/frontend/workflow_handler.go:6286-6295,6306-6329 @ v1.32.0`).
+
+**Stored starts and mixed releases.** Only a start with a recorded
+execution deadline uses `WorkflowExecutionStartedV3`. For example, an
+omitted or zero execution timeout selects `WorkflowExecutionStartedV2`
+and keeps TKH2 and snapshot version 8 unless another field requires the
+newer layout. The same rule applies to signal-with-start and successors.
+
+Postcard stores an enum position followed by fields in order. The appended
+V3 tag carries the V2 fields and an optional absolute
+`workflow_execution_expiration_time`. The frozen TKH2 enum skips this
+tag and those just before it, so a recorded deadline selects TKH3 and at
+least snapshot version 9. The envelope versions, tables and columns stay
+the same. The first start variant is decode-only. A reset copies the prefix as stored. Field 19 is
+absent on both earlier forms even when state supplies a finite live
+deadline from the chain anchor. Forward and reverse history, ordinary
+and query polls, eager starts and tasks returned at completion all
+serialize the recorded value without another read.
+
+The writer follows the appended update events and has no local release
+floor check. All readers must support the tag before a writer emits it.
+A reader that understands TKH3 but lacks the tag rejects the unknown
+variant. Release 0.9.1 rejects the TKH3 envelope and snapshot version 9
+themselves (`crates/tokeira-storage/src/codec.rs:108-111,694-704` and
+`crates/tokeira-storage/src/memory.rs:882,1004 @ v0.9.1`). This applies
+during a rolling upgrade or rollback. Lowering a zero duration alone
+cannot make this tag readable.
+
+**Release floor for timeout presence.** Below the durable release floor
+for 1.32, lower every present zero in these two workflow timeout fields
+to `None` before writing a start request or history event. Apply this to
+child initiation, continue-as-new close, successor and child start
+requests, including durable outbound work, and copies of these records
+in snapshots. Preserve positive limits, workflow task timeouts and the
+schedule action returned by describe. For example, two zeros lower to
+two absent fields. The original presence of a client zero cannot be
+recovered from that representation.
+
+Release 0.9.1 decodes these values in a TKH2 history batch. A normal
+load of state with absent limits is safe. An unlowered start request or
+a replay of unlowered history on 0.9.1 copies a zero into state, where
+the scanner can time the run out at its anchor. See
+`crates/tokeira-kernel/src/kernel.rs:489-490,631-632,823-824` and
+`crates/tokeira-runtime/src/timeout.rs:171-186 @ v0.9.1`.
+
+This rule applies alongside the envelope rules. For example, a
+reserved successor also needs the version 1 intent layout below the
+floor. Release 0.9.1 rejects a version 2 intent independently of the
+timeout values (`crates/tokeira-storage/src/dsql/run_repository/outbound.rs:645-649 @ v0.9.1`).
+The writer preserves the fields without a local floor check.
 
 **A3. Update-with-start (Req 3).** Runtime update admission (`crates/tokeira-runtime`
 update registry) gains a per-run counter `admitted + completed` distinct update ids
@@ -1194,6 +1506,157 @@ the operations as that fold leaves them.
 
 **Validates: Requirements 16.9**
 
+### Property 32: Presence and deadlines are independent
+
+*For any* pair of omitted, zero or positive execution and run durations,
+admission SHALL preserve the execution field and the run field except
+where a positive execution limit supplies or shortens the run. Only
+the positive results SHALL enter workflow state.
+
+**Validates: Requirements 28.8, 28.9, 28.11, 28.15**
+
+### Property 33: Execution deadline rounding
+
+*For any* start instant, first task delay and positive execution timeout,
+the recorded deadline SHALL equal the nearest millisecond to the sum of
+the instant and the timeout alone. An omitted timeout has no deadline.
+
+**Validates: Requirements 28.17, 28.19**
+
+### Property 34: Pending activity schedule and expiration
+
+*For any* sequence of edits, restores, resets, pauses and retries, the
+attempt time follows the current schedule. The expiration used by Describe
+and backoff equals the one from the scheduled event. Only a policy and a
+positive timeout in that event supply a limit.
+
+**Validates: Requirements 29.1, 29.2, 29.11, 29.12**
+
+### Property 35: Outbound circuit breaker
+
+*For any* sequence of admissions, clock steps and results on a retained
+destination, the runtime admits the same calls as the default breaker.
+Only outcomes from the current generation count. In particular a reply
+from before the sixth failure cannot close an open breaker. The indexes
+for open deadlines, eviction and pending work SHALL agree with a walk
+of the entries after every change.
+
+**Validates: Requirements 30.1, 30.2, 30.3, 30.4, 30.6**
+
+## Outbound delivery and Describe
+
+A host pauses a destination after six consecutive failures. For example,
+if six starts to `payments` fail in one namespace, cancellations there and
+starts in another namespace still run. The broker shares the volatile
+breaker with all publishers on this host. A success clears the count.
+The first call strictly after 60 seconds is the only probe. Success closes
+the breaker and failure starts another interval. Each state change and
+each new entry gets a distinct generation so late results have no effect
+(`service/history/circuitbreakerpool/fx.go:21-51`,
+`common/dynamicconfig/constants.go:2378-2380`,
+`common/circuitbreaker/circuitbreaker.go:54-70` and `go.mod:49 @ v1.32.0`,
+sony/gobreaker v1.0.0 `gobreaker.go:147-166,189-194,277-345,364-378`).
+
+Tokeira measures the open interval with the runtime clock so that the
+driver and operation deadlines use the same time. A backward wall-clock
+step lengthens the interval by the size of the step. A forward step
+shortens it by as much. For example, a ten-second step forward halfway
+through leaves twenty seconds. No refusal holds work past that interval.
+One probe can then run while other calls wait for its result. Temporal
+uses Go's monotonic clock reading when available (sony/gobreaker v1.0.0
+`gobreaker.go:280,297,337-343,376` and Go 1.26.8
+`src/time/time.go:281-287,1170-1192,1347-1360`).
+
+| Delivery | Destination in the source namespace | Failure |
+|---|---|---|
+| Nexus invocation | Endpoint name | Retryable handler errors and other call errors, with the exceptions below |
+| Nexus cancellation | Endpoint name, independent of invocation | Same rule |
+| Workflow completion callback | Scheme and decoded host, including any explicit port | Retryable invocation outcome |
+
+Service errors, operation results including errors, terminal handler
+errors, processor failures, oversized bodies, invalid tokens and timeouts
+below the minimum clear the count. The synchronous system endpoint resolves
+processor and internal service failures locally and has no cancellation
+delivery. A worker reply and its request timeout share one permit. Losing
+ownership, draining, closing the run or expiring the operation frees the
+probe without fabricating a result. An unanswered worker request that
+reaches its own timeout counts as a retryable failure
+(`components/nexusoperations/tasks.go:19-22,94-96,167-177`,
+`components/nexusoperations/executors.go:339-343,797-801,1023-1047,1117-1145`,
+`chasm/lib/nexusoperation/config.go:38-40,60-65`,
+`chasm/lib/workflow/nexus_commands.go:38-45`,
+`chasm/lib/callback/statemachine.go:23-27,40-47` and
+`chasm/lib/callback/invocable_outbound.go:31-36 @ v1.32.0`).
+
+A refusal makes no write. Existing schedule-to-start and schedule-to-close
+deadlines still apply. Expiring a backoff independently restores scheduled
+state (`components/nexusoperations/statemachine.go:259-266,546-552 @ v1.32.0`).
+The counter `tokeira_runtime_outbound_circuit_breaker_blocked_total` labels
+only the kind of delivery (`service/history/queues/executable.go:950-981`
+and `common/metrics/metric_defs.go:1186 @ v1.32.0`).
+
+**Bounded memory.** Caller-selected hosts must not exhaust a node. Tokeira
+uses the outbound driver's 4,096 retry slots as the bound for remembered
+destinations. A clean idle entry disappears immediately. At capacity the
+least recently used idle closed entry goes first. Only an entirely open
+or half-open table evicts the oldest such entry. An evicted destination
+starts closed and can receive six more attempts. If all closed entries
+have calls in flight, a new destination can proceed without retaining a
+streak. This preserves active calls and keeps unrelated work moving.
+Ordered indexes identify the oldest idle or blocked destination and the
+next open deadline. Each held destination contributes at most one wakeup
+time, so changing a deadline does not visit every waiting operation.
+
+**Discovery and wakeup.** A commit publishes a fresh descriptor directly
+to the driver. The ordinary scan still recovers a lost publication. It may
+need one source read to learn an endpoint. The driver remembers up to
+4,096 fresh and 4,096 held descriptors by incarnation. A held descriptor
+uses the same page budget as a future retry. It occupies no connection
+or delivery slot and requires no further delivery read of the run or
+history. The independent timeout and callback recovery scans continue.
+A missing outbound state can cost the immediate hint. The publisher
+still wakes the scan and publishes every other dispatch in the commit.
+
+Only a delivery's own breaker can refuse it
+(`service/history/queues/executable.go:950-981 @ v1.32.0`). For example,
+a scan can deliver a start to `orders` even after `payments` fills every
+slot. When held descriptors fill the table, the driver records a 64-bit
+fingerprint of the whole incarnation and its open deadline. There are
+65,536 slots, one retry table for each of the 16 stream visits in a pass.
+The pairs cost up to 1 MiB. Indexes for expiry and closure add about
+6 MiB of keys and values, plus tree overhead. The expiry index also checks
+the full incarnation, so even a fingerprint collision cannot refuse
+another operation. An entry leaves on admission, closure or expiry.
+At capacity the earliest deadline goes first. A forgotten operation or
+one without a known deadline during a probe may need another run read
+when its page comes around, within the same page and concurrency limits.
+
+Temporal reschedules a refusal on a backoff from three seconds to five
+minutes (`common/util.go:84-86` and
+`service/history/queues/executable.go:950-964 @ v1.32.0`). Tokeira wakes
+at probe eligibility to avoid polling a known outage. A successful probe
+wakes the driver or callback scanner. Each turn uses the existing page,
+concurrency and scanner limits to avoid a burst.
+
+**Describe.** A scheduled start or cancellation reports `BLOCKED` with
+`The circuit breaker is open.` during the open interval and the probe
+(`service/history/api/describeworkflow/api.go:724-735,784-796 @ v1.32.0`).
+The source home delivers and answers Describe. `ensure_local` refuses
+a known remote route. A routing miss can fall back locally and an absent
+breaker means `SCHEDULED`. Reading creates no entry and sends no peer call.
+
+A scheduled callback stays `SCHEDULED` with an empty reason. For example,
+delivery to `https://example.org/a` uses `callback.invoke` and
+`https://example.org` by default. Workflow Describe checks
+`callbacks.Invocation` and the full URL, so it sees a closed breaker.
+Standalone activity Describe maps the scheduled state directly
+(`common/dynamicconfig/constants.go:3140-3143,3211-3215`,
+`chasm/callback.go:4`, `chasm/lib/callback/library.go:33-35,46-51`,
+`chasm/registrable_task.go:169-175,192-198`, `chasm/library.go:58-59`,
+`components/callbacks/tasks.go:12`,
+`service/history/api/describeworkflow/api.go:583-592,633-639` and
+`chasm/lib/activity/activity.go:1943-1974 @ v1.32.0`).
+
 ## Error Handling
 
 | Condition | Internal error | External status / message |
@@ -1241,6 +1704,15 @@ the operations as that fold leaves them.
   (`crates/tokeira-edge/tests/grpc_new_endpoints/request_validation.rs`); the worker's
   update request, and the header the update keeps, through both update paths of the
   edge service (`crates/tokeira-edge/src/workflow_service.rs` tests).
+- **Describe:** In-process workflow service tests in
+  `crates/tokeira-engine/src/start_admission_tests.rs` check the two
+  duration fields independently on direct starts, an unlimited child
+  and both runs across continue-as-new. An injected read failure checks
+  a fresh run with two positive limits needs no start read. The deadline
+  tests also cover children, elapsed chain time and the original start
+  time of a continuation, retry, cron run and reset after both predecessor
+  runs are deleted. Edge tests check frozen TKH2 starts and snapshot
+  version 8 for unlimited executions.
 - **Corpus:** each phase ends with the owning tiers re-run three times on the
   `v1.32.0` fork; the Ledger rows are updated per the campaign's Requirement 10.
 - **Placement:** existing modules named in § Components; no new crates.

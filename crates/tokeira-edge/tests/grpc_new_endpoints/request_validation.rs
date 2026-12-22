@@ -1125,23 +1125,17 @@ async fn a_multi_operation_checks_the_starts_input_only_when_it_starts_a_run() {
     }
 }
 
-/// Tokeira's own refusals of a multi-operation start (fields v1.31.0 does not
-/// check) apply only where the call is about to start a run, after v1.31.0's
-/// checks and ID policies and before anything is written
-/// (service/history/api/multioperation/api.go:186-236, 360-368;
-/// service/history/api/startworkflow/api.go:119-142, 182-189, 329-347, 412-462
-/// @ v1.31.0). The clock starts paused: no worker takes an applied update, so
-/// its wait runs out on the test's clock.
 #[tokio::test(start_paused = true)]
-async fn a_multi_operation_makes_tokeiras_own_start_refusals_only_where_a_run_starts() {
+async fn multi_operation_accepts_start_continuation_fields_under_the_usual_id_policies() {
     use prost::Message as _;
     use tokeira_proto::public::temporal::api::update::v1 as update;
     use workflowservice::execute_multi_operation_request::{Operation, operation};
 
     let grpc = grpc_with_registered_attributes().await;
-    let refused_field = |workflow_id: &str, policy: enums::WorkflowIdConflictPolicy| {
+    let with_continuation = |workflow_id: &str, policy: enums::WorkflowIdConflictPolicy| {
         let mut start = start_request(workflow_id);
         start.continued_failure = Some(Failure::default());
+        start.last_completion_result = Some(Payloads::default());
         start.workflow_id_conflict_policy = policy as i32;
         start
     };
@@ -1219,24 +1213,7 @@ async fn a_multi_operation_makes_tokeiras_own_start_refusals_only_where_a_run_st
     };
     let unspecified = enums::WorkflowIdConflictPolicy::Unspecified;
 
-    // The text is the one a start on its own is refused with.
-    let own = start_by(&grpc, StartPath::Start, refused_field("plain", unspecified))
-        .await
-        .expect_err("a start on its own is refused");
-
-    // No workflow: Tokeira's refusal, the update aborted, nothing created.
-    assert_eq!(
-        multi_operation_start_error(
-            &call(refused_field("absent", unspecified), "update")
-                .await
-                .unwrap_err()
-        ),
-        own
-    );
-    assert_eq!(status_of("absent").await, Err(Code::NotFound));
-
-    // A history fault beside it: history's text.
-    let mut both = refused_field("absent", unspecified);
+    let mut both = with_continuation("absent", unspecified);
     both.input = Some(Payloads {
         payloads: vec![Payload {
             data: vec![b'x'; 2 * 1024 * 1024 + 1],
@@ -1255,9 +1232,8 @@ async fn a_multi_operation_makes_tokeiras_own_start_refusals_only_where_a_run_st
     assert_eq!(start_by(&grpc, StartPath::Start, running).await, Ok(()));
     let running_status = enums::WorkflowExecutionStatus::Running as i32;
 
-    // FAIL: the ID policy's answer, not Tokeira's refusal.
     let status = call(
-        refused_field("running", enums::WorkflowIdConflictPolicy::Fail),
+        with_continuation("running", enums::WorkflowIdConflictPolicy::Fail),
         "update",
     )
     .await
@@ -1277,24 +1253,6 @@ async fn a_multi_operation_makes_tokeiras_own_start_refusals_only_where_a_run_st
     );
     assert_eq!(failure.statuses[1].code, Code::Aborted as i32);
 
-    // TERMINATE_EXISTING would start a run: refused, and the running workflow
-    // is still running.
-    assert_eq!(
-        multi_operation_start_error(
-            &call(
-                refused_field(
-                    "running",
-                    enums::WorkflowIdConflictPolicy::TerminateExisting
-                ),
-                "update",
-            )
-            .await
-            .unwrap_err()
-        ),
-        own
-    );
-    assert_eq!(status_of("running").await, Ok(running_status));
-
     // The attach paths are accepted, as without the field: USE_EXISTING, a
     // known update, and a start deduplicated by its request ID.
     let started = |response: tonic::Response<workflowservice::ExecuteMultiOperationResponse>| {
@@ -1307,21 +1265,26 @@ async fn a_multi_operation_makes_tokeiras_own_start_refusals_only_where_a_run_st
             _ => panic!("the first response is the start's"),
         }
     };
+    let created = call(with_continuation("new", unspecified), "update")
+        .await
+        .unwrap();
+    assert!(started(created));
+    assert_eq!(status_of("new").await, Ok(running_status));
     let applied = call(
-        refused_field("running", enums::WorkflowIdConflictPolicy::UseExisting),
+        with_continuation("running", enums::WorkflowIdConflictPolicy::UseExisting),
         "use-existing",
     )
     .await
     .expect("USE_EXISTING applies the update");
     assert!(!started(applied));
     let attached = call(
-        refused_field("running", enums::WorkflowIdConflictPolicy::Fail),
+        with_continuation("running", enums::WorkflowIdConflictPolicy::Fail),
         "use-existing",
     )
     .await
     .expect("a known update is attached to");
     assert!(!started(attached));
-    let mut deduplicated = refused_field("running", enums::WorkflowIdConflictPolicy::Fail);
+    let mut deduplicated = with_continuation("running", enums::WorkflowIdConflictPolicy::Fail);
     deduplicated.request_id = "first-start".into();
     let applied = call(deduplicated, "deduplicated")
         .await
@@ -2044,14 +2007,8 @@ async fn terminate(grpc: &WorkflowServiceGrpc, workflow_id: &str) {
 
 const RUNNING: i32 = enums::WorkflowExecutionStatus::Running as i32;
 
-/// Tokeira's own refusals of a StartWorkflowExecution (fields v1.31.0 does
-/// not check) are made only where the call is about to start a run, after
-/// v1.31.0's checks and ID policies and before anything is written: the
-/// paths that start no run answer as v1.31.0 answers them
-/// (service/history/api/startworkflow/api.go:119-142, 182-232, 329-347, 412-462
-/// @ v1.31.0).
 #[tokio::test]
-async fn a_start_makes_tokeiras_own_refusals_only_where_a_run_starts() {
+async fn start_continuation_fields_preserve_id_and_blob_checks() {
     type Start = workflowservice::StartWorkflowExecutionRequest;
     type Apply = fn(&mut Start);
     let fields: [(&str, Apply); 2] = [
@@ -2065,7 +2022,6 @@ async fn a_start_makes_tokeiras_own_refusals_only_where_a_run_starts() {
 
     for (field, apply) in fields {
         let grpc = grpc_with_registered_attributes().await;
-        let own = format!("missing required field: StartWorkflowExecutionRequest.{field}");
         let request = |workflow_id: &str,
                        conflict: enums::WorkflowIdConflictPolicy,
                        reuse: enums::WorkflowIdReusePolicy,
@@ -2088,19 +2044,13 @@ async fn a_start_makes_tokeiras_own_refusals_only_where_a_run_starts() {
             }
         };
 
-        // No workflow: a run would start. Refused, and nothing is created.
-        let status = send(request(
-            "absent",
-            conflict_unspecified,
-            reuse_unspecified,
-            "",
-        ))
-        .await
-        .expect_err(field);
-        assert_eq!(refused(status), own, "{field}");
-        assert_eq!(describe_run(&grpc, "absent").await, Err(Code::NotFound));
+        assert!(
+            send(request("new", conflict_unspecified, reuse_unspecified, ""))
+                .await
+                .unwrap()
+                .started
+        );
 
-        // A fault v1.31.0 finds beside it answers first.
         let mut both = request("absent", conflict_unspecified, reuse_unspecified, "");
         both.input = Some(Payloads {
             payloads: vec![Payload {
@@ -2159,23 +2109,18 @@ async fn a_start_makes_tokeiras_own_refusals_only_where_a_run_starts() {
             );
         }
 
-        // TERMINATE_EXISTING would start a run: refused, and the running
-        // workflow is neither terminated nor replaced.
-        let status = send(request(
+        assert_eq!(describe_run(&grpc, "running").await, untouched, "{field}");
+        let replacement = send(request(
             "running",
             enums::WorkflowIdConflictPolicy::TerminateExisting,
             reuse_unspecified,
             "",
         ))
         .await
-        .expect_err(field);
-        assert_eq!(refused(status), own, "{field}");
-        assert_eq!(describe_run(&grpc, "running").await, untouched, "{field}");
-
-        // A closed workflow. A reuse policy that refuses it answers as
-        // v1.31.0 does; one that allows a new run meets the refusal.
+        .unwrap();
+        assert!(replacement.started);
+        assert_ne!(replacement.run_id, first.run_id);
         terminate(&grpc, "running").await;
-        let closed = describe_run(&grpc, "running").await;
         let status = send(request(
             "running",
             conflict_unspecified,
@@ -2185,17 +2130,16 @@ async fn a_start_makes_tokeiras_own_refusals_only_where_a_run_starts() {
         .await
         .expect_err(field);
         assert_eq!(status.code(), Code::AlreadyExists, "{field}: {status:?}");
-        assert_ne!(status.message(), own, "{field}");
-        let status = send(request(
+        let fresh = send(request(
             "running",
             conflict_unspecified,
             enums::WorkflowIdReusePolicy::AllowDuplicate,
             "",
         ))
         .await
-        .expect_err(field);
-        assert_eq!(refused(status), own, "{field}");
-        assert_eq!(describe_run(&grpc, "running").await, closed, "{field}");
+        .unwrap();
+        assert!(fresh.started);
+        assert_ne!(fresh.run_id, replacement.run_id);
     }
 }
 
@@ -5944,12 +5888,8 @@ async fn a_multi_operation_reactivates_its_pinned_version_only_where_it_starts_a
     );
 }
 
-/// A StartWorkflowExecution whose request ID the closed latest run records
-/// as its start is answered as that start's repeat, a field Tokeira refuses
-/// itself notwithstanding, and writes nothing
-/// (service/history/api/startworkflow/api.go:329-347 @ v1.31.0).
 #[tokio::test]
-async fn a_repeated_start_of_a_closed_run_is_deduplicated_without_tokeiras_refusal() {
+async fn repeated_start_of_a_closed_run_ignores_changed_continuation_fields() {
     let grpc = grpc_with_registered_attributes().await;
     let history_length = |grpc: &WorkflowServiceGrpc| {
         let grpc = grpc.clone();
@@ -5976,10 +5916,10 @@ async fn a_repeated_start_of_a_closed_run_is_deduplicated_without_tokeiras_refus
             )
         }
     };
-    let repeat = |refused_field: bool| {
+    let repeat = |with_failure: bool| {
         let mut start = start_request("closed");
         start.request_id = "first-start".into();
-        if refused_field {
+        if with_failure {
             start.continued_failure = Some(Failure::default());
         }
         start
@@ -6014,16 +5954,13 @@ async fn a_repeated_start_of_a_closed_run_is_deduplicated_without_tokeiras_refus
     assert_eq!(with_field, plain);
     assert_eq!(history_length(&grpc).await, closed);
 
-    // Another request ID would start a run, and is refused.
     let mut other = repeat(true);
     other.request_id = "second-start".into();
-    let status = grpc
+    let fresh = grpc
         .start_workflow_execution(Request::new(other))
         .await
-        .expect_err("refused");
-    assert_eq!(
-        refused(status),
-        "missing required field: StartWorkflowExecutionRequest.continued_failure"
-    );
-    assert_eq!(history_length(&grpc).await, closed);
+        .unwrap()
+        .into_inner();
+    assert!(fresh.started);
+    assert_ne!(fresh.run_id, first.run_id);
 }

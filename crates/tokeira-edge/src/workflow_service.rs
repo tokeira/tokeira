@@ -116,7 +116,7 @@ use crate::{
         RecordActivityTaskHeartbeatResponse, RegisterNamespaceRequest,
         RequestCancelWorkflowExecutionRequest, RequestCancelWorkflowExecutionResponse,
         RequestedRetention, ResetActivityRequest, ResetActivityResponse,
-        ResetWorkflowExecutionRequest, ResetWorkflowExecutionResponse,
+        ResetWorkflowExecutionRequest, ResetWorkflowExecutionResponse, ResolvedWorkflowExecution,
         RespondActivityTaskCanceledByIdRequest, RespondActivityTaskCanceledByIdResponse,
         RespondActivityTaskCanceledRequest, RespondActivityTaskCanceledResponse,
         RespondActivityTaskCompletedByIdRequest, RespondActivityTaskCompletedByIdResponse,
@@ -1099,7 +1099,10 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         &self,
         run_key: RunKey,
         req: UpdateActivitiesOptionsRequest,
-    ) -> Result<WorkflowMutationOutcome> {
+    ) -> Result<(
+        WorkflowMutationOutcome,
+        Option<tokeira_kernel::ActivityOriginalOptions>,
+    )> {
         let _ = (run_key, req);
         Err(anyhow!("update_activity_options is not implemented"))
     }
@@ -1490,6 +1493,20 @@ pub trait ExecutionResolver: Send + Sync + 'static {
         workflow_id: &str,
         run_id: Option<RunId>,
     ) -> Result<Option<WorkflowExecutionDescription>>;
+
+    /// Resolve the fork time and activity deadlines from the same run image
+    /// as the public description. Plain descriptions carry neither value.
+    async fn describe_execution_details(
+        &self,
+        namespace: &str,
+        workflow_id: &str,
+        run_id: Option<RunId>,
+    ) -> Result<Option<ResolvedWorkflowExecution>> {
+        Ok(self
+            .describe_execution(namespace, workflow_id, run_id)
+            .await?
+            .map(Into::into))
+    }
 }
 
 // Visibility API re-exported from tokeira-projection (the authoritative owner).
@@ -3124,20 +3141,14 @@ impl WorkflowService {
                         ),
                     )
                     .await?;
-                // Treat any marked request as observation-only even though
-                // outbound observations use RecordWorkerHeartbeat. A marked
-                // request must never claim a task or consume a poll permit.
-                let forwarded = crate::grpc::worker_registry::observation_only(headers);
-                let _permit = if forwarded {
-                    None
-                } else {
-                    let permit = self.long_polls.try_acquire()?;
-                    crate::long_poll::validate_task_poll_timeout(
-                        req.caller_deadline,
-                        tokio::time::Instant::now(),
-                    )?;
-                    Some(permit)
-                };
+                // Peers forward observations via RecordWorkerHeartbeat.
+                // Every Nexus poll needs a permit and a caller deadline
+                // (service/frontend/workflow_handler.go:6286-6295 @ v1.32.0).
+                let _permit = self.long_polls.try_acquire()?;
+                crate::long_poll::validate_task_poll_timeout(
+                    req.caller_deadline,
+                    tokio::time::Instant::now(),
+                )?;
                 // Nexus admits heartbeat observations after identity validation
                 // even if versioning later fails (service/frontend/workflow_handler.go:6287-6335 @ v1.32.0).
                 validate_poll_task_queue(
@@ -3171,21 +3182,8 @@ impl WorkflowService {
                             .await?;
                         }
                     }
-                    if forwarded {
-                        self.inventory
-                            .accept_forwarded(
-                                namespace_id,
-                                &req.namespace,
-                                req.worker_heartbeats,
-                                heartbeats,
-                            )
-                            .await?;
-                        return Ok(None);
-                    }
                     self.inventory
                         .observe_nexus(headers, namespace_id, &mut req, heartbeats);
-                } else if forwarded {
-                    return Ok(None);
                 }
                 validate_poll_versioning(
                     &req.versioning,
@@ -3701,6 +3699,16 @@ impl WorkflowService {
                         })?;
                 self.delete_consumed_task_provenance(provenance, Action::RespondNexusTaskFailed)
                     .await;
+                let retryable = req
+                    .failure
+                    .as_ref()
+                    .map(crate::translate::nexus::nexus_handler_failure_retryable)
+                    .or_else(|| {
+                        req.error
+                            .as_ref()
+                            .map(crate::translate::nexus::legacy_nexus_handler_error_retryable)
+                    })
+                    .unwrap_or(true);
                 let route = match correlation {
                     NexusTaskCorrelation::Http { waiter_id, .. } => {
                         let _ = self.nexus_http_waiters.complete(
@@ -3717,16 +3725,6 @@ impl WorkflowService {
                         claim_epoch,
                         ..
                     } => {
-                        let retryable = req
-                            .failure
-                            .as_ref()
-                            .map(crate::translate::nexus::nexus_handler_failure_retryable)
-                            .or_else(|| {
-                                req.error.as_ref().map(
-                                    crate::translate::nexus::legacy_nexus_handler_error_retryable,
-                                )
-                            })
-                            .unwrap_or(true);
                         let _ = self.nexus_broker.complete_worker_compute(
                             action_id,
                             claim_epoch,
@@ -3783,6 +3781,11 @@ impl WorkflowService {
                             Ok(failure) => failure,
                             Err(error) => {
                                 if let Some(delivery) = authority {
+                                    // The handler returned a classified error before
+                                    // history rejected its body. The conversion retry
+                                    // cannot turn that call into a success
+                                    // (components/nexusoperations/executors.go:339-343,797-801 @ v1.32.0).
+                                    delivery.report_destination(retryable, self.clock().now());
                                     self.nexus_conversion_failed(
                                         delivery,
                                         run_key,
@@ -4677,7 +4680,7 @@ impl WorkflowService {
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
         let now = self.clock().now();
-        let outcome = self
+        let (outcome, _) = self
             .runtime
             .update_activity_options(
                 run_key,
@@ -6964,9 +6967,10 @@ impl WorkflowService {
         headers: &HeaderMap,
         req: DescribeWorkflowExecutionRequest,
     ) -> EdgeResult<WorkflowExecutionDescription> {
-        let (mut description, types) = self
+        let (resolved, types) = self
             .describe_workflow_execution_with_types(headers, req)
             .await?;
+        let mut description = resolved.into_description();
         for (key, value) in &mut description.search_attributes.0 {
             if let Some(&kind) = types.get(key)
                 && let Ok(typed) = tokeira_projection::normalize_search_attr_value(kind, value)
@@ -6984,7 +6988,7 @@ impl WorkflowService {
         headers: &HeaderMap,
         req: DescribeWorkflowExecutionRequest,
     ) -> EdgeResult<(
-        WorkflowExecutionDescription,
+        ResolvedWorkflowExecution,
         HashMap<String, tokeira_projection::SearchAttrType>,
     )> {
         let namespace_label = req.namespace.clone();
@@ -7020,25 +7024,25 @@ impl WorkflowService {
                 // A named run that is missing gets the execution manager's
                 // answer, as history loads it by both IDs
                 // (service/history/api/describeworkflow/api.go:77-87 @ v1.32.0).
-                let mut description = self
+                let mut resolved = self
                     .retry_moved(|| async {
-                        let description = self
+                        let resolved = self
                             .resolver
-                            .describe_execution(&req.namespace, &req.workflow_id, run_id)
+                            .describe_execution_details(&req.namespace, &req.workflow_id, run_id)
                             .await?
                             .ok_or_else(|| {
                                 missing_execution(&req.namespace, &req.workflow_id, run_id)
                             })?;
                         if run_id.is_none()
-                            && !description.status.is_open()
+                            && !resolved.workflow.status.is_open()
                             && self
                                 .resolve_run_key(&req.namespace, &req.workflow_id)
                                 .await?
-                                != description.run_key
+                                != resolved.workflow.run_key
                         {
                             return Err(AttemptError::Moved);
                         }
-                        Ok(description)
+                        Ok(resolved)
                     })
                     .await?;
                 // ApplyTypeMap and AliasFields share one view of the namespace.
@@ -7047,6 +7051,20 @@ impl WorkflowService {
                 // (service/frontend/workflow_handler.go:3320-3333,
                 // common/searchattribute/search_attirbute.go:31-43 and
                 // common/searchattribute/mapper.go:153-175 @ v1.32.0).
+                let description = &mut resolved.workflow;
+                // ensure_local selected the source home. A routing miss can
+                // also fall back here, where an unknown destination is closed.
+                let namespace = ctx.namespace_id()?;
+                for op in &mut description.pending_nexus_operations {
+                    op.blocked = self
+                        .nexus_broker
+                        .nexus_blocked(namespace, &op.endpoint, false);
+                    if let Some(cancel) = &mut op.cancellation {
+                        cancel.blocked =
+                            self.nexus_broker
+                                .nexus_blocked(namespace, &op.endpoint, true);
+                    }
+                }
                 let keys = crate::search_attribute_admission::mappable_keys(
                     description.search_attributes.0.keys(),
                 );
@@ -7066,7 +7084,7 @@ impl WorkflowService {
                         }
                     }
                 }
-                Ok((description, types))
+                Ok((resolved, types))
             },
         )
         .await
@@ -7300,6 +7318,20 @@ impl WorkflowService {
         headers: &HeaderMap,
         namespace_name: &str,
     ) -> EdgeResult<NamespaceDescription> {
+        self.describe_namespace_in_view(headers, namespace_name, "", false)
+            .await
+    }
+
+    pub(crate) async fn describe_namespace_in_view(
+        &self,
+        headers: &HeaderMap,
+        namespace_name: &str,
+        id: &str,
+        weak: bool,
+    ) -> EdgeResult<NamespaceDescription> {
+        if namespace_name.is_empty() && !id.is_empty() {
+            return self.describe_namespace_id_in_view(headers, id, weak).await;
+        }
         let namespace_label = namespace_name.to_string();
         self.observe_edge_call(
             headers,
@@ -7329,12 +7361,34 @@ impl WorkflowService {
                     )
                     .await?;
 
-                let namespace = self
-                    .namespaces
-                    .load(namespace_name)
-                    .await
-                    .map_err(EdgeError::from)?
-                    .ok_or_else(|| EdgeError::NamespaceNotFound(namespace_name.to_string()))?;
+                // Admission has already refused an empty name, after
+                // authorization and in both consistency modes. Refuse two
+                // keys here, before consulting either store. Registry and
+                // SQL errors differ by one space
+                // (service/frontend/namespace_handler.go:350-362 and
+                // common/persistence/sql/metadata.go:83-91 @ v1.32.0).
+                if !id.is_empty() {
+                    return Err(EdgeError::BadRequest(
+                        if weak {
+                            "GetNamespace operation failed. Both ID and Name specified in request."
+                        } else {
+                            "GetNamespace operation failed.  Both ID and Name specified in request."
+                        }
+                        .to_owned(),
+                    ));
+                }
+                let namespace = if weak {
+                    self.namespaces
+                        .cached(namespace_name)
+                        .await
+                        .map_err(EdgeError::from)?
+                } else {
+                    self.namespaces
+                        .load(namespace_name)
+                        .await
+                        .map_err(EdgeError::from)?
+                }
+                .ok_or_else(|| EdgeError::NamespaceNotFound(namespace_name.to_owned()))?;
 
                 Ok(namespace_to_description(namespace))
             },
@@ -7353,10 +7407,20 @@ impl WorkflowService {
         headers: &HeaderMap,
         namespace_id: &str,
     ) -> EdgeResult<NamespaceDescription> {
+        self.describe_namespace_id_in_view(headers, namespace_id, false)
+            .await
+    }
+
+    async fn describe_namespace_id_in_view(
+        &self,
+        headers: &HeaderMap,
+        namespace_id: &str,
+        weak: bool,
+    ) -> EdgeResult<NamespaceDescription> {
         self.observe_edge_call(headers, "describe_namespace", None, None, async move {
             let (_ctx, namespace) = self
                 .interceptors
-                .begin_describe_namespace_by_id(headers, namespace_id)
+                .describe_namespace_by_id_in_view(headers, namespace_id, weak)
                 .await?;
             Ok(namespace_to_description(namespace))
         })
@@ -8571,7 +8635,7 @@ impl WorkflowService {
                 let refusals = tokeira_runtime::NewRunRefusals {
                     history: req.start_new_run_refusal,
                     pinned_version_membership,
-                    own: req.start_own_refusal,
+                    own: None,
                 };
                 // Only lease acquisition can restart both legs. Keep the
                 // operation-specific errors intact, including the start error
@@ -9724,7 +9788,7 @@ impl WorkflowService {
         req: UpdateActivityOptionsRequest,
     ) -> EdgeResult<UpdateActivityOptionsResponse> {
         let (req, ctx) = (&req, &ctx);
-        let (run_key, outcome) = self
+        let (run_key, (outcome, restored)) = self
             .with_run(
                 &req.namespace,
                 &req.workflow_id,
@@ -9740,14 +9804,26 @@ impl WorkflowService {
                 },
             )
             .await?;
-        let activity_options = self
-            .load_activity_options_for_target(
-                run_key,
-                &req.namespace,
-                &req.workflow_id,
-                &req.target,
-            )
-            .await?;
+        let activity_options = if req.restore_original {
+            // The scheduled policy in the response can differ from the one
+            // retained for retries (service/history/api/updateactivityoptions/api.go:288-291,359-382 @ v1.32.0).
+            let options = restored.ok_or_else(|| EdgeError::ActivityNotFound {
+                namespace: req.namespace.clone(),
+                workflow_id: req.workflow_id.clone(),
+                activity_id: activity_control_target(req.target.clone()).label(),
+            })?;
+            crate::translate::ActivityOptions {
+                task_queue: Some(options.task_queue.0),
+                schedule_to_close_timeout: options.schedule_to_close_timeout,
+                schedule_to_start_timeout: options.schedule_to_start_timeout,
+                start_to_close_timeout: options.start_to_close_timeout,
+                heartbeat_timeout: options.heartbeat_timeout,
+                retry_policy: options.retry_policy,
+                priority: options.priority.as_ref().map(kernel_priority_to_edge),
+            }
+        } else {
+            self.load_activity_options_for_target(run_key, req).await?
+        };
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(UpdateActivityOptionsResponse {
@@ -10976,10 +11052,10 @@ impl WorkflowService {
     async fn load_activity_options_for_target(
         &self,
         run_key: RunKey,
-        namespace: &str,
-        workflow_id: &str,
-        target: &ActivityTarget,
+        req: &UpdateActivityOptionsRequest,
     ) -> EdgeResult<crate::translate::ActivityOptions> {
+        let namespace = &req.namespace;
+        let workflow_id = &req.workflow_id;
         let loaded = self.repo.load_run(run_key).await.map_err(EdgeError::from)?;
         let tokeira_kernel::LoadedRun::Existing(state) = loaded else {
             return Err(EdgeError::WorkflowNotFound {
@@ -10989,7 +11065,7 @@ impl WorkflowService {
         };
         // Reuse the kernel's selector predicate/label so this response-builder
         // uses the same selector as the command.
-        let kernel_target = activity_control_target(target.clone());
+        let kernel_target = activity_control_target(req.target.clone());
         let activity = state
             .activities
             .values()
@@ -10999,21 +11075,29 @@ impl WorkflowService {
                 workflow_id: workflow_id.to_string(),
                 activity_id: kernel_target.label(),
             })?;
+        // Only a whole replacement supplies exclusions in a patch response
+        // (service/history/api/updateactivityoptions/api.go:186-201,288-291,321
+        // and common/activityoptions/merge.go:77-122 @ v1.32.0).
+        let options = req
+            .activity_options
+            .as_ref()
+            .expect("validated update options");
+        let patch = build_activity_retry_policy_patch(&req.update_mask, options)?;
+        let mut retry_policy = activity.retry_policy.clone();
+        if let Some(policy) = &mut retry_policy {
+            policy.non_retryable_error_types.clear();
+        }
+        patch
+            .apply_to(&mut retry_policy)
+            .map_err(|reason| EdgeError::BadRequest(reason.into()))?;
         Ok(crate::translate::ActivityOptions {
             task_queue: Some(activity.task_queue.0.clone()),
             schedule_to_close_timeout: activity.schedule_to_close_timeout,
             schedule_to_start_timeout: activity.schedule_to_start_timeout,
             start_to_close_timeout: activity.start_to_close_timeout,
             heartbeat_timeout: activity.heartbeat_timeout,
-            retry_policy: activity.retry_policy.clone(),
-            priority: activity
-                .priority
-                .as_ref()
-                .map(|priority| crate::translate::Priority {
-                    priority_key: priority.priority_key,
-                    fairness_key: priority.fairness_key.clone(),
-                    fairness_weight: priority.fairness_weight,
-                }),
+            retry_policy,
+            priority: activity.priority.as_ref().map(kernel_priority_to_edge),
         })
     }
 
@@ -18017,6 +18101,8 @@ mod tests {
             on_conflict_options: None,
             priority: None,
             cron_schedule: None,
+            continued_failure: None,
+            last_completion_result: None,
             own_refusal: None,
             run_key: None,
             run_id: None,
@@ -18606,7 +18692,6 @@ mod tests {
                     ),
                     update,
                     start_new_run_refusal: None,
-                    start_own_refusal: None,
                 },
             )
             .await?;

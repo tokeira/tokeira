@@ -1192,37 +1192,23 @@ fn a_multi_operation_makes_the_frontend_checks_before_historys() {
     );
 }
 
-/// Tokeira's own refusals of a multi-operation start travel with the
-/// converted request, beside history's fault: they apply only where the call
-/// is about to start a run, which the runtime decides. Translation reports
-/// only the frontend's fault.
 #[test]
-fn a_multi_operation_carries_tokeiras_own_start_refusals() {
-    let own_faults: [fn(&mut Start); 2] = [
-        |request| request.continued_failure = Some(Default::default()),
-        |request| request.last_completion_result = Some(Default::default()),
-    ];
-    for own_fault in own_faults {
+fn multi_operation_preserves_continuation_fields_and_checks_the_input_independently() {
+    for failure in [false, true] {
         let mut request = start();
-        own_fault(&mut request);
-        // The text is the one a start on its own carries.
-        let text = start_request_to_edge(request.clone())
-            .expect("a start on its own carries the refusal")
-            .own_refusal
-            .expect("the refusal");
-
+        request.continued_failure = failure.then(Default::default);
+        request.last_completion_result = (!failure).then(Default::default);
         let translated =
             multi_operation_request_to_edge(multi_operation(request.clone(), update("workflow")))
                 .unwrap();
-        assert_eq!(translated.start_own_refusal.as_deref(), Some(text.as_str()));
+        assert_eq!(translated.start.continued_failure.is_some(), failure);
+        assert_eq!(translated.start.last_completion_result.is_some(), !failure);
         assert_eq!(translated.start_new_run_refusal, None);
 
-        // Beside history's fault, each is carried.
         let mut both = request.clone();
         both.input = Some(oversized_input());
         let translated =
             multi_operation_request_to_edge(multi_operation(both, update("workflow"))).unwrap();
-        assert_eq!(translated.start_own_refusal.as_deref(), Some(text.as_str()));
         assert_eq!(
             translated.start_new_run_refusal.as_deref(),
             Some("Blob data size exceeds limit.")
@@ -1244,7 +1230,6 @@ fn a_multi_operation_carries_tokeiras_own_start_refusals() {
                 .later_refusal,
             None
         );
-        assert_eq!(translated.start_own_refusal.as_deref(), Some(text.as_str()));
 
         // A frontend fault is the operation's error at once.
         let mut frontend = request.clone();
@@ -2990,43 +2975,8 @@ fn a_versioning_override_is_read_as_v1_32_0_validates_it() {
     assert!(!VersioningOverride::AutoUpgrade.checks_membership());
 }
 
-/// Tokeira's own refusals of a start, and the fault of a signal-with-start's
-/// signal, travel with the request: v1.31.0 has no check where the first are
-/// made, and checks the second after the override's pinned version
-/// (service/history/api/signalwithstartworkflow/api.go:74;
-/// service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:85
-/// @ v1.31.0).
 #[test]
-fn refusals_made_after_historys_checks_travel_with_the_request() {
-    type Apply = fn(&mut Start);
-    let own_faults: [(&str, Apply); 2] = [
-        ("continued_failure", |request| {
-            request.continued_failure = Some(Default::default());
-        }),
-        ("last_completion_result", |request| {
-            request.last_completion_result = Some(Default::default());
-        }),
-    ];
-    for (field, apply) in own_faults {
-        let mut request = start();
-        apply(&mut request);
-        let translated = start_request_to_edge(request.clone()).expect(field);
-        assert_eq!(
-            translated.own_refusal,
-            Some(format!(
-                "missing required field: StartWorkflowExecutionRequest.{field}"
-            ))
-        );
-        // A fault v1.31.0 finds is still refused at once.
-        request.input = Some(oversized_input());
-        assert_eq!(
-            refusal(start_request_to_edge(request)),
-            "Blob data size exceeds limit.",
-            "{field}"
-        );
-    }
-    assert_eq!(start_request_to_edge(start()).unwrap().own_refusal, None);
-
+fn signal_refusal_travels_with_the_signal_with_start_request() {
     let mut request = signal_with_start();
     request.signal_input = Some(oversized_input());
     let translated = signal_with_start_request_to_edge(request.clone()).unwrap();

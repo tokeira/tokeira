@@ -16,9 +16,12 @@
 //! carries a true activity `use_workflow_build_id`, a worker stamp or nonzero
 //! redirect counter on either task start, nonzero routing revisions, command
 //! annotations, child-only requests, external cancel reasons, Nexus cancellation
-//! failures, child overrides, true build inheritance flags and execution start
-//! builds or source stamps. One such event selects TKH3 for the whole batch.
-//! Other batches keep their TKH2 bytes and History Size.
+//! failures, child overrides, true build inheritance flags, versioned starts
+//! with builds or source stamps and starts with a recorded execution deadline.
+//! One such event selects TKH3 for the whole batch and at least version 9 for
+//! snapshots containing it. An unlimited start keeps TKH2 and snapshot version
+//! 8 unless another field requires a newer layout. Other batches keep their
+//! TKH2 bytes and History Size.
 //!
 //! Expect TKH3 on most runs. The Go SDK defaults the flag on for same-queue
 //! activities and reports a build even when versioning is off
@@ -148,6 +151,13 @@
 //! `Vec<(String, String)>` of (activity id, pause request id) in activity-id
 //! order. Only active pauses with nonempty ids contribute. A missing section
 //! leaves every id empty. An older writer drops these ids on rewrite.
+//!
+//! Section [`ACTIVITY_RETRY_EXPIRATIONS_SECTION`] holds a frozen postcard
+//! `Vec<(String, i64, Option<OffsetDateTime>)>` of activity id, schedule event
+//! id and saved expiration, in activity-id order. Older readers skip the
+//! section and derive the limit from current state, including after a rewrite.
+//! A reader that recognizes corrupt retry data must refuse the run because
+//! dropping it could change whether another attempt runs.
 //!
 //! [`history_batch_encoded_len`] is the one definition of a batch's persisted size.
 //! The DSQL repository and the in-memory store both account the per-run History Size
@@ -280,6 +290,10 @@ pub const WORKER_OBSERVATIONS_SECTION: u32 = 14;
 /// The current workflow task's legacy build and redirect counter, a frozen
 /// postcard `(Option<String>, i64)`. Written only when either is set.
 pub const WORKFLOW_TASK_BUILD_SECTION: u32 = 15;
+
+/// Only activities whose original retry limit was saved need this section.
+/// A saved absence prevents a later edit from introducing a limit.
+pub const ACTIVITY_RETRY_EXPIRATIONS_SECTION: u32 = 16;
 
 pub(crate) fn has_nexus_attempt_extension(state: &WorkflowState) -> bool {
     state
@@ -1104,6 +1118,21 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
             payload: postcard::to_allocvec(&(build, state.workflow_task_redirect_counter))?,
         });
     }
+    let expirations: Vec<_> = state
+        .activities
+        .iter()
+        .filter_map(|(id, activity)| {
+            activity
+                .kept_retry_expiration
+                .map(|expiration| (id, activity.schedule_event_id, expiration))
+        })
+        .collect();
+    if !expirations.is_empty() {
+        sections.push(ExtensionSection {
+            tag: ACTIVITY_RETRY_EXPIRATIONS_SECTION,
+            payload: postcard::to_allocvec(&expirations)?,
+        });
+    }
     encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections)
 }
 
@@ -1198,6 +1227,24 @@ pub(crate) fn apply_state_extension(
                         .filter(|a| a.pause_info.is_some() && !request_id.is_empty())
                         .ok_or("activity pause id without a matching pause")?;
                     activity.pause_request_id = request_id;
+                }
+            }
+            ACTIVITY_RETRY_EXPIRATIONS_SECTION => {
+                let entries =
+                    decode_exact::<Vec<(String, i64, Option<OffsetDateTime>)>>(&section.payload)
+                        .ok_or("undecodable activity retry expirations")?;
+                if entries.is_empty() || !entries.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+                    return Err("empty, unordered or duplicate activity retry expirations");
+                }
+                for (id, schedule, expiration) in entries {
+                    // An activity id may be reused after completion. Only the
+                    // same scheduled event can own this retry window.
+                    let activity = state
+                        .activities
+                        .get_mut(&id)
+                        .filter(|activity| activity.schedule_event_id == schedule)
+                        .ok_or("activity retry expiration without its pending schedule")?;
+                    activity.kept_retry_expiration = Some(expiration);
                 }
             }
             NEXUS_ATTEMPTS_SECTION => {
@@ -1453,6 +1500,7 @@ pub(crate) fn requires_v3(event: &HistoryEvent) -> bool {
             event.kind,
             tokeira_kernel::HistoryEventKind::NexusOperationCanceledWithFailure { .. }
                 | tokeira_kernel::HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason { .. }
+                | tokeira_kernel::HistoryEventKind::WorkflowExecutionStartedV3 { .. }
         )
         || event.kind.child_workflow_only()
         || event.kind.child_versioning_override().is_some()
@@ -3692,6 +3740,7 @@ mod tests {
             start_to_close_timeout: Some(Duration::seconds(120)),
             heartbeat_timeout: Some(Duration::seconds(10)),
             scheduled_at: at(0),
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(at(2_000_000_000)),
             started_at: Some(at(3_000_000_000)),
             started_event_id: Some(7),
@@ -4143,7 +4192,7 @@ mod tests {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    fn unhex(hex: &str) -> Vec<u8> {
+    pub(super) fn unhex(hex: &str) -> Vec<u8> {
         (0..hex.len())
             .step_by(2)
             .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex"))
@@ -4471,6 +4520,75 @@ mod tests {
                 .values()
                 .all(|a| a.pause_info.is_some() && a.pause_request_id.is_empty())
         );
+    }
+
+    #[test]
+    fn activity_retry_expirations_keep_the_positional_layout_and_skip_unknown_tags() {
+        let old = decode_workflow_state(run_key(), &unhex(FROZEN_LAYOUT_HEX)).unwrap();
+        assert_eq!(old.activities["activity-a"].kept_retry_expiration, None);
+        assert_eq!(
+            old.activities["activity-a"].retry_expiration(),
+            Some(at(0) + Duration::seconds(300))
+        );
+        let mut state = layout_state();
+        state.activities.insert("b".into(), activity("b"));
+        state.activities.insert("c".into(), activity("c"));
+        let previous = state.clone();
+        let plain = positional_encoding(&state);
+        assert_eq!(encode_workflow_state(&state).unwrap(), plain);
+        let decoded = decode_workflow_state(run_key(), &plain).unwrap();
+        assert_eq!(
+            decoded.activities["activity-a"].retry_expiration(),
+            Some(at(0) + Duration::seconds(300))
+        );
+        state
+            .activities
+            .get_mut("activity-a")
+            .unwrap()
+            .kept_retry_expiration = Some(Some(at(17)));
+        state.activities.get_mut("c").unwrap().kept_retry_expiration = Some(None);
+        let bytes = encode_workflow_state(&state).unwrap();
+        assert!(bytes.starts_with(&plain));
+        let decoded = decode_workflow_state(run_key(), &bytes).unwrap();
+        assert_eq!(decoded, state);
+        let mut sections =
+            decode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &bytes[plain.len()..]).unwrap();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].tag, 16);
+        assert_eq!(
+            sections[0].payload,
+            encode(&vec![("activity-a", 5i64, Some(at(17))), ("c", 5, None)]).unwrap()
+        );
+        sections[0].tag = u32::MAX;
+        let unknown = encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections).unwrap();
+        let old = decode_workflow_state(run_key(), &with_extension(&state, &unknown)).unwrap();
+        assert_eq!(old, previous);
+        assert_eq!(encode_workflow_state(&old).unwrap(), plain);
+    }
+
+    #[test]
+    fn unusable_activity_retry_expirations_refuse_the_run() {
+        let mut state = layout_state();
+        state.activities.insert("b".into(), activity("b"));
+        let entry = ("activity-a", 5i64, Some(at(17)));
+        let valid = encode(&vec![entry]).unwrap();
+        for payload in [
+            vec![0],
+            valid[..valid.len() - 1].to_vec(),
+            [valid, vec![0]].concat(),
+            encode(&vec![entry, entry]).unwrap(),
+            encode(&vec![("b", 5i64, None), entry]).unwrap(),
+            encode(&vec![("missing", 5i64, Some(at(17)))]).unwrap(),
+            encode(&vec![("activity-a", 6i64, Some(at(17)))]).unwrap(),
+        ] {
+            let extension = encode_extension(
+                WORKFLOW_STATE_EXTENSION_MAGIC,
+                &[ExtensionSection { tag: 16, payload }],
+            )
+            .unwrap();
+            let result = decode_workflow_state(run_key(), &with_extension(&state, &extension));
+            assert!(result.unwrap_err().is::<StateExtensionError>());
+        }
     }
 
     #[test]
@@ -4945,7 +5063,7 @@ mod tests {
             state in arb_state(),
             // Zero is also unknown. Only the contiguous assigned tags have payload rules.
             unknown in proptest::collection::btree_map(
-                prop_oneof![Just(0u32), (WORKFLOW_TASK_BUILD_SECTION + 1)..64],
+                prop_oneof![Just(0u32), (ACTIVITY_RETRY_EXPIRATIONS_SECTION + 1)..64],
                 proptest::collection::vec(any::<u8>(), 0..16),
                 0..3,
             ),

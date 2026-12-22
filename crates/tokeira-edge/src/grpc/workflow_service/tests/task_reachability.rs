@@ -177,7 +177,8 @@ impl VisibilityApi for Visibility {
 #[derive(Debug, Default)]
 struct RegistryCalls {
     methods: Mutex<Vec<String>>,
-    provider_checks_fail: AtomicBool,
+    /// The method that times out.
+    failing: Mutex<Option<&'static str>>,
 }
 
 impl RegistryCalls {
@@ -190,8 +191,7 @@ impl RegistryCalls {
 impl StoreHook for RegistryCalls {
     async fn before(&self, call: &StoreCall) -> StoreDecision {
         self.methods.lock().unwrap().push(call.method.clone());
-        if call.method == "load_provider_checks" && self.provider_checks_fail.load(Ordering::SeqCst)
-        {
+        if *self.failing.lock().unwrap() == Some(call.method.as_str()) {
             StoreDecision::Fault(StoreFault::TimeoutBeforeApply)
         } else {
             StoreDecision::Apply
@@ -683,7 +683,33 @@ async fn a_dotted_build_id_costs_one_deployment_read_and_no_write() {
 #[tokio::test]
 async fn a_failing_provider_check_store_does_not_fail_the_describe() {
     let (fixture, calls) = Fixture::with_draining_deployment().await;
-    calls.provider_checks_fail.store(true, Ordering::SeqCst);
+    *calls.failing.lock().unwrap() = Some("load_provider_checks");
+    let answers = describe_dotted_build_ids(&fixture).await.unwrap();
+    assert_eq!(answers, dotted_answers());
+}
+
+// An unknown answer must not pass for "no such deployment", which would report
+// a version that is in use as unreachable.
+#[tokio::test]
+async fn a_failed_deployment_read_fails_the_describe_and_can_be_retried() {
+    let (fixture, calls) = Fixture::with_draining_deployment().await;
+    *calls.failing.lock().unwrap() = Some("load_deployment");
+    for build_id in ["orders.blue", "1.0.3"] {
+        let failure = in_task(
+            TaskKey::root("describe"),
+            fixture.describe("reader", asking("default", &[build_id])),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.code(), Code::Unavailable, "{build_id}");
+        assert!(
+            failure.message().contains("worker deployment read failed"),
+            "{failure:?}"
+        );
+    }
+    assert!(fixture.visibility.take_reads().is_empty());
+
+    *calls.failing.lock().unwrap() = None;
     let answers = describe_dotted_build_ids(&fixture).await.unwrap();
     assert_eq!(answers, dotted_answers());
 }

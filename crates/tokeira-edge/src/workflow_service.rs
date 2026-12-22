@@ -1365,7 +1365,8 @@ pub trait WorkerDeploymentRuntimeApi: Send + Sync + 'static {
 
     /// Whether the namespace has a Worker Deployment with this name. It is one
     /// read that changes nothing, so a read-only call can ask, which a describe
-    /// of the deployment doesn't promise.
+    /// of the deployment doesn't promise. A failed read is an error that the
+    /// caller can retry, never `false`.
     async fn worker_deployment_exists(&self, key: DeploymentKey) -> EdgeResult<bool>;
 
     async fn delete_worker_deployment(&self, req: DeleteDeployment) -> EdgeResult<()>;
@@ -7766,6 +7767,19 @@ impl WorkflowService {
                     )
                     .await?;
             }
+        }
+        // `1.32.0` makes an entry for a requested ID before it looks at a queue,
+        // so `orders.blue` alone gets one without types beside `orders:blue`.
+        // Of several IDs it makes entries up to the first that isn't cached, in
+        // Go's random map order. Whether the older spelling shows is then
+        // chance, and it stays out here
+        // (service/matching/matching_engine.go:1473-1489,1551-1585 @ v1.32.0).
+        // Every type knew an ID that has no entry yet by its newer spelling, so
+        // it is a deployment version and its reachability stays "not reported".
+        if selection.build_ids.len() == 1
+            && let Some(id) = selection.build_ids.first()
+        {
+            versions.entry(id.clone()).or_default();
         }
         Ok(versions)
     }

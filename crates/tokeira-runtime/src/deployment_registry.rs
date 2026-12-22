@@ -1810,13 +1810,12 @@ impl DeploymentRegistry {
     /// For a call that may not write. [`Self::describe_deployment`] refreshes
     /// drainage, which can write the record, and reads the provider checks,
     /// whose store can fail for reasons that don't concern the name.
-    pub async fn deployment_exists(&self, key: &DeploymentKey) -> Result<bool, RegistryError> {
-        let record = self
-            .repository
-            .load_deployment(key)
-            .await
-            .map_err(RegistryError::from_storage_error)?;
-        Ok(record.is_some())
+    ///
+    /// A failed read returns the store's own error. It says nothing about the
+    /// name, so the caller must neither take it for `false` nor report it as
+    /// the failed precondition that [`RegistryError`] makes of store errors.
+    pub async fn deployment_exists(&self, key: &DeploymentKey) -> anyhow::Result<bool> {
+        Ok(self.repository.load_deployment(key).await?.is_some())
     }
 
     async fn load_provider_checks(

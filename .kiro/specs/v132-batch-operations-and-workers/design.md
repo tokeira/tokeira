@@ -507,7 +507,16 @@ dotted form needs the lookup of the deployment because old-style build IDs such 
 have the same shape. The lookup is `DeploymentRegistry::deployment_exists`, one point read:
 a describe of the deployment also refreshes drainage, which can write the record, and loads
 the provider checks. A worker's poll registers its deployment before it waits for a task, so
-the lookup finds the deployment of every version that has workers to stop.
+the lookup finds the deployment of every version that has workers to stop. A failed lookup
+fails the call as retryable, because "no such deployment" would report a version that is in
+use as unreachable.
+
+**Entry for the older spelling.** `1.32.0` makes an entry for each requested ID before it
+looks at a queue, until it meets one that isn't in its short-lived cache
+(`service/matching/matching_engine.go:1473-1489,1551-1585 @ v1.32.0`). A request for
+`orders.blue` alone therefore always gets an entry with that name beside `orders:blue`, and
+Tokeira returns both. With more IDs, the entry depends on the random order in which Go walks
+a map, so Tokeira returns the version under `orders:blue` only.
 
 **Worker-commands queues.** One edge function mirrors `tqid.PartitionFromProto`'s
 worker-commands branch (`common/tqid/task_queue_id.go:186-194 @ v1.32.0`): a non-root

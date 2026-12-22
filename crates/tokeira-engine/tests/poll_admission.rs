@@ -916,6 +916,47 @@ async fn reachability_covers_build_ids_and_never_a_deployment_version() -> Resul
             ("orders:blue", BuildIdTaskReachability::Unspecified),
         ]
     );
+
+    // Asked for alone, the older spelling has an entry of its own even where
+    // the queue knows the version. The version's types are under its newer name
+    // (service/matching/matching_engine.go:1473-1489,1551-1585 @ v1.32.0).
+    let workflow = TaskQueueType::Workflow as i32;
+    let alone: DescribeTaskQueueResponse = try_call(
+        &endpoint,
+        "DescribeTaskQueue",
+        DescribeTaskQueueRequest {
+            namespace: NAMESPACE.into(),
+            task_queue: task_queue(queue),
+            api_mode: DescribeTaskQueueMode::Enhanced as i32,
+            versions: Some(TaskQueueVersionSelection {
+                build_ids: vec!["orders.blue".into()],
+                ..Default::default()
+            }),
+            task_queue_types: vec![workflow],
+            report_task_reachability: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let entries: Vec<_> = alone
+        .versions_info
+        .iter()
+        .map(|(id, version)| {
+            let types: Vec<_> = version.types_info.keys().copied().collect();
+            (id.as_str(), types, version.task_reachability())
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("orders.blue", vec![], BuildIdTaskReachability::Unspecified),
+            (
+                "orders:blue",
+                vec![workflow],
+                BuildIdTaskReachability::Unspecified
+            ),
+        ]
+    );
     engine.shutdown().await?;
     Ok(())
 }

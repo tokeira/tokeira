@@ -31,7 +31,7 @@ use crate::{
     codec::{decode_document, decode_exact, encode_document},
     record_lease::{LeaseAfterWrite, LeaseClaim, LeaseHolder, RecordLease, RecordWrite},
     schema_contract::sha256_hex,
-    value_parts::{PART_BYTES, join_parts},
+    value_parts::{PART_BYTES, join, join_parts},
 };
 
 /// The first byte of an encoded request. A new layout takes a new number.
@@ -329,6 +329,13 @@ impl StoredBatchOperation {
     }
 }
 
+/// The store has a job's request, but this release can't read it. A newer one may have
+/// written it, or it is damaged. To load it again doesn't help, as it does after a failure of
+/// the store, which is any other error.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("this release can't read the request of the batch operation")]
+pub struct UnreadableBatchRequest;
+
 /// One page of a scan over the jobs of every namespace.
 ///
 /// A record can come from a newer release, or be damaged. A scan sets such a job aside,
@@ -403,7 +410,8 @@ pub trait BatchOperationRepository: std::fmt::Debug + Send + Sync + 'static {
         key: &BatchOperationKey,
     ) -> Result<Option<StoredBatchOperation>>;
 
-    /// Read a job and its request in one step.
+    /// Read a job and its request in one step. Fails with [`UnreadableBatchRequest`] if the
+    /// request is there but can't be read.
     async fn load_batch_request(
         &self,
         key: &BatchOperationKey,
@@ -480,7 +488,8 @@ pub trait BatchOperationRepository: std::fmt::Debug + Send + Sync + 'static {
     ) -> Result<RecordWrite<()>>;
 
     /// Remove up to `limit` jobs of a namespace, running or finished, each in one
-    /// step. Returns how many; fewer than `limit` means that none is left.
+    /// step. One whose record can't be read goes too. Returns how many; fewer than `limit`
+    /// means that none is left.
     async fn delete_namespace_batch_operations(
         &self,
         namespace_id: NamespaceId,
@@ -600,8 +609,20 @@ pub(crate) fn encode_request(request: &StoredBatchRequest) -> Result<Vec<u8>> {
     encode_document(REQUEST_VERSION, request)
 }
 
-pub(crate) fn decode_request(bytes: &[u8]) -> Result<StoredBatchRequest> {
+fn decode_request(bytes: &[u8]) -> Result<StoredBatchRequest> {
     decode_document(REQUEST_VERSION, bytes)
+}
+
+/// Put the request of `key` back together from what its row and its parts hold.
+pub(crate) fn join_request(
+    key: &BatchOperationKey,
+    first: Vec<u8>,
+    count: Option<i32>,
+    rest: Vec<(i32, Vec<u8>)>,
+) -> Result<StoredBatchRequest> {
+    let name = || format!("the request of batch operation {:?}", key.job_id);
+    let read = || decode_request(&join(name, first, count, rest)?);
+    read().context(UnreadableBatchRequest)
 }
 
 /// How a stop is stored: what the record holds, and the bytes to cut into parts,

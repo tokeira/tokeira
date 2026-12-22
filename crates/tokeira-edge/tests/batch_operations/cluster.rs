@@ -441,7 +441,8 @@ impl Node {
             .batches
             .clone()
             .sweep(self.service.clone(), self.sweep.clone());
-        tokio::spawn(sweep);
+        // As the engine starts it. A hook on the store needs the name of the calling task.
+        let _sweep = self.tasks.spawn(sweep);
     }
 
     /// Wait until this node works no batch any more.

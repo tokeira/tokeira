@@ -23,7 +23,7 @@ use tokeira_runtime::{
 use tokeira_storage::{
     BatchOperationCreate, BatchOperationId, BatchOperationKey, BatchOperationRepository,
     BatchOperationState, BatchStop, InMemoryStore, LeaseClaim, NewBatchOperation, RecordWrite,
-    StoredBatchOperation, StoredBatchRequest,
+    StoredBatchOperation, StoredBatchRequest, UnreadableBatchRequest,
 };
 use tokeira_types::{EventPrincipal, NamespaceId};
 use tokio::time::Instant;
@@ -42,13 +42,14 @@ use crate::{
     workflow_service::{BatchDispatchContext, WorkflowService},
 };
 
-/// How often a node looks for running batches that nobody works. A batch whose node
-/// died goes on at most this long after its lease has lapsed, so hardly later than the
-/// workflows of that node.
+/// How often a node looks for running batches that nobody works. It finds a batch whose
+/// node died about this long after its lease has lapsed, so hardly later than the workflows
+/// of that node. It takes over one batch after the other, so behind many a batch waits longer.
 const TAKEOVER_INTERVAL: Duration = Duration::from_secs(1);
-/// The longest wait before a batch that could not be taken over is tried again. The first
-/// wait is [`TAKEOVER_INTERVAL`], and each one after it is twice as long. The batch's
-/// request is loaded for every try and can hold 2 MiB.
+/// The longest wait before a batch whose request can't be read is tried again. The first
+/// wait is [`TAKEOVER_INTERVAL`], and each one after it is twice as long. The request is
+/// loaded for every try and can hold 2 MiB. After any other failure the next look tries
+/// again.
 const TAKEOVER_RETRY_LONGEST: Duration = Duration::from_secs(60);
 /// How often a node looks through all batches for old ones. v1.32.0 deletes a closed
 /// workflow up to 30 minutes after its retention has passed
@@ -470,7 +471,15 @@ impl BatchHost {
     ) {
         let mut trouble = Trouble::default();
         loop {
-            let looked = self.take_over_pass(service, &mut trouble).await;
+            let mut failed = HashMap::new();
+            let looked = self
+                .take_over_pass(service, &mut trouble, &mut failed)
+                .await;
+            if looked.is_ok() {
+                // What a whole pass didn't meet has been taken over elsewhere or is gone.
+                trouble.failed.clear();
+            }
+            trouble.failed.extend(failed);
             match &looked {
                 Err(error) if !trouble.look_failed => {
                     tracing::warn!(%error, "the look for abandoned batch operations failed");
@@ -490,14 +499,14 @@ impl BatchHost {
     /// Take over every running batch that no node holds. The store finds them without
     /// reading any other, so the pages follow each other with no pause.
     ///
-    /// A batch whose record this node can't read stays for a node that can.
+    /// A batch whose record this node can't read stays for a node that can. `failed` gets
+    /// each batch that this pass met and that can't be taken over yet.
     async fn take_over_pass(
         self: &Arc<Self>,
         service: &WorkflowService,
         trouble: &mut Trouble,
+        failed: &mut HashMap<BatchOperationKey, FailedTakeover>,
     ) -> Result<()> {
-        // What this pass doesn't meet again has been taken over elsewhere or is gone.
-        let mut failed = std::mem::take(&mut trouble.failed);
         let mut retentions = Retentions::default();
         let mut after = None;
         loop {
@@ -517,24 +526,39 @@ impl BatchHost {
                     return Ok(());
                 }
                 let key = row.key.clone();
-                let before = failed.remove(&key);
+                let before = trouble.failed.get(&key).copied();
                 if let Some(before) = before
                     && before.again > Instant::now()
                 {
-                    trouble.failed.insert(key, before);
+                    failed.insert(key, before);
                     continue;
                 }
                 // One bad row must not keep the others from their turn.
                 if let Err(error) = self.take_over(service, row, &mut retentions).await {
-                    let wait = if let Some(before) = before {
-                        tracing::debug!(%error, ?key, "a batch operation can't be taken over yet");
-                        (before.wait * 2).min(TAKEOVER_RETRY_LONGEST)
+                    let why = format!("{error:#}");
+                    if before.is_some() {
+                        tracing::debug!(
+                            error = why,
+                            ?key,
+                            "a batch operation can't be taken over yet"
+                        );
                     } else {
-                        tracing::warn!(%error, ?key, "a batch operation could not be taken over");
-                        TAKEOVER_INTERVAL
+                        tracing::warn!(
+                            error = why,
+                            ?key,
+                            "a batch operation could not be taken over"
+                        );
+                    }
+                    // Only a request that can't be read is better left alone for a while. When
+                    // the store or the network has failed, the next look may find them well.
+                    let wait = match before {
+                        Some(before) if error.is::<UnreadableBatchRequest>() => {
+                            (before.wait * 2).min(TAKEOVER_RETRY_LONGEST)
+                        }
+                        _ => TAKEOVER_INTERVAL,
                     };
                     let again = Instant::now() + wait;
-                    trouble.failed.insert(key, FailedTakeover { again, wait });
+                    failed.insert(key, FailedTakeover { again, wait });
                 }
             }
             if after.is_none() {
@@ -684,11 +708,13 @@ impl BatchHost {
         ))
     }
 
-    /// The request of `id`, or `None` if that life of the job is over.
+    /// The request of `id`, or `None` if that life of the job is over. Fails with
+    /// [`UnreadableBatchRequest`] if this node can't make sense of it.
     async fn read_request(&self, id: &BatchOperationId) -> Result<Option<LoadedBatch>> {
         match self.repository.load_batch_request(&id.key).await? {
             Some((row, stored)) if row.record.incarnation == id.incarnation => {
-                LoadedBatch::decode(&stored).map(Some)
+                let batch = LoadedBatch::decode(&stored).context(UnreadableBatchRequest)?;
+                Ok(Some(batch))
             }
             _ => Ok(None),
         }

@@ -300,14 +300,15 @@ other.
   renewal and each page commit writes one entry of that index. The look takes only keys
   from it, and then reads each batch by its primary key. With one more column to look up,
   DSQL's planner would read the whole table for as long as it takes that for a small one.
-  The node reads up to 100 batches at a time, without a pause, and takes each over. Two
-  nodes may find the same batch, and the store lets one of them have it. A batch therefore
-  goes on within about 31 seconds of its node's last renewal, hardly later than the
-  workflows of that node. A node that shuts down releases its leases, and nothing tells
-  the others: its batches go on when another node looks, within about a second. A batch
-  that a node fails to take over is tried again after a second, and then after waits twice
-  as long each, up to a minute. Its request may be large, so a node that can't read it
-  must not load it with every look.
+  The node reads up to 100 batches at a time, without a pause, and takes over one after
+  the other. Two nodes may find the same batch, and the store lets one of them have it. A
+  batch is therefore found within about 31 seconds of its node's last renewal, hardly
+  later than the workflows of that node, and goes on once those found before it are taken
+  over. A node that shuts down releases its leases, and nothing tells the others: its
+  batches go on when another node looks, within about a second. A batch that a node fails
+  to take over is tried again with the next look. Only if the node can't read its request
+  do the waits grow, each twice as long as the last, up to a minute, because a request may
+  be large and is loaded for every try.
 - **Old batches, every 10 minutes.** These are the finished ones whose namespace's
   retention has passed. The node reads the whole table for them, 1,000 rows a second. A
   delay harms nobody here: `1.32.0` deletes a closed workflow up to 30 minutes after its
@@ -320,7 +321,8 @@ the namespace's batches fails instead, because a batch that it left out would se
 exist.
 
 Deleting a namespace deletes its batches, as `1.32.0`'s go with the namespace's
-workflows.
+workflows. One that the node can't read goes too. Its parts are found by the incarnation,
+which is therefore a column of the row as well.
 
 #### Targets on other nodes
 

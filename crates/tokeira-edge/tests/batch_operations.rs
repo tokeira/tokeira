@@ -112,6 +112,26 @@ async fn left_behind(
     row
 }
 
+/// As [`left_behind`], but no node can read what the batch is to do.
+async fn left_with_an_unreadable_request(cluster: &Cluster) {
+    let mut row = left_behind(cluster, DEFAULT_NAMESPACE_ID, queried("bad", signal())).await;
+    let deleted = cluster.store.delete_batch_operation(&row.version()).await;
+    assert!(deleted.expect("delete").applied().is_some());
+    row.record.incarnation = Uuid::new_v4();
+    let bad = NewBatchOperation {
+        key: row.key,
+        owner: "gone".to_owned(),
+        request: StoredBatchRequest {
+            start_request: vec![u8::MAX],
+            identity: String::new(),
+            principal: None,
+        },
+        record: row.record,
+    };
+    let created = cluster.store.create_batch_operation(&bad).await;
+    created.expect("create");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_batch_is_visible_while_it_runs_and_its_job_id_is_taken() {
     let (cluster, targets) = Cluster::with_workflows(2).await;
@@ -475,26 +495,8 @@ async fn a_batch_that_can_not_be_taken_over_is_tried_less_and_less_often() {
         .with(tries.clone())
         .set_default();
     let (cluster, _) = Cluster::with_workflows(3).await;
-    let mut row = left_behind(&cluster, DEFAULT_NAMESPACE_ID, queried("bad", signal())).await;
-    let deleted = cluster.store.delete_batch_operation(&row.version()).await;
-    assert!(deleted.expect("delete").applied().is_some());
-    row.record.incarnation = Uuid::new_v4();
-    let bad = NewBatchOperation {
-        key: row.key,
-        owner: "gone".to_owned(),
-        request: StoredBatchRequest {
-            start_request: vec![u8::MAX],
-            identity: String::new(),
-            principal: None,
-        },
-        record: row.record,
-    };
     let began = Instant::now();
-    cluster
-        .store
-        .create_batch_operation(&bad)
-        .await
-        .expect("create");
+    left_with_an_unreadable_request(&cluster).await;
     left_behind(&cluster, DEFAULT_NAMESPACE_ID, queried("job", signal())).await;
     let node = cluster.node("b", RecordingRuntime::default()).await;
     node.sweep();

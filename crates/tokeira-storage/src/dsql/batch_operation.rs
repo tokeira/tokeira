@@ -29,11 +29,11 @@ use crate::{
         BatchOperationColumns, BatchOperationCreate, BatchOperationId, BatchOperationKey,
         BatchOperationPage, BatchOperationRecord, BatchOperationRepository, BatchOperationVersion,
         BatchPart, BatchStop, NewBatchOperation, StoredBatchOperation, StoredBatchRequest,
-        StoredBatchStop, UnheldPosition, behind, check_job, decode_request, encode_request,
-        job_key, join_stop, new_row, store_stop,
+        StoredBatchStop, UnheldPosition, behind, check_job, encode_request, job_key, join_request,
+        join_stop, new_row, store_stop,
     },
     record_lease::{LeaseAfterWrite, LeaseClaim, RecordWrite},
-    value_parts::{join, numbered_parts, split},
+    value_parts::{numbered_parts, split},
 };
 
 /// How often one write reads the row again after another came first. A job's
@@ -182,14 +182,21 @@ impl DsqlBatchOperationRepository {
         Ok(())
     }
 
-    async fn remove(connection: &mut PgConnection, id: &BatchOperationId) -> Result<()> {
+    /// Remove a job's row and its parts. This needs nothing from the record, so that one
+    /// which can't be read goes too.
+    async fn remove(
+        connection: &mut PgConnection,
+        namespace_id: NamespaceId,
+        job_key: &str,
+        incarnation: Uuid,
+    ) -> Result<()> {
         sqlx::query("DELETE FROM tokeira_batch_operation_part WHERE incarnation = $1")
-            .bind(id.incarnation)
+            .bind(incarnation)
             .execute(&mut *connection)
             .await?;
         sqlx::query("DELETE FROM tokeira_batch_operation WHERE namespace_id = $1 AND job_key = $2")
-            .bind(id.key.namespace_id.0)
-            .bind(job_key(&id.key.job_id))
+            .bind(namespace_id.0)
+            .bind(job_key)
             .execute(connection)
             .await?;
         Ok(())
@@ -295,13 +302,14 @@ impl DsqlBatchOperationRepository {
                 let columns = BatchOperationColumns::encode(&row)?;
                 sqlx::query(
                     "INSERT INTO tokeira_batch_operation
-                     (namespace_id, job_key, job_id, version, state, lease_owner, lease_epoch,
-                      lease_expires_at, request_data, request_parts, record_data)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                     (namespace_id, job_key, job_id, incarnation, version, state, lease_owner,
+                      lease_epoch, lease_expires_at, request_data, request_parts, record_data)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
                 )
                 .bind(batch.key.namespace_id.0)
                 .bind(job_key(&batch.key.job_id))
                 .bind(&batch.key.job_id)
+                .bind(batch.record.incarnation)
                 .bind(columns.version)
                 .bind(&columns.state)
                 .bind(&columns.lease_owner)
@@ -361,23 +369,21 @@ impl DsqlBatchOperationRepository {
         bail!("batch operation {:?} kept changing", key.job_id)
     }
 
-    /// Remove a job and its parts if `matches` accepts its row.
-    async fn remove_if(
-        &self,
-        key: &BatchOperationKey,
-        matches: impl Fn(&StoredBatchOperation) -> bool + Send + Sync,
-    ) -> Result<RecordWrite<()>> {
+    /// Remove a job if it is as `expected`.
+    async fn remove_expected(&self, expected: &BatchOperationVersion) -> Result<RecordWrite<()>> {
+        let id = &expected.id;
         for _ in 0..WRITE_ATTEMPTS {
             let mut permit = self.director.acquire(DbClass::Maintenance).await?;
             let mut tx = permit.begin().await?;
             let attempt: Result<_> = async {
-                let Some(row) = Self::read(&mut tx, key).await? else {
+                let Some(row) = Self::read(&mut tx, &id.key).await? else {
                     return Ok(Attempt::Unchanged(RecordWrite::NotFound));
                 };
-                if !matches(&row) {
+                if !row.matches(expected) {
                     return Ok(Attempt::Unchanged(RecordWrite::Conflict));
                 }
-                Self::remove(&mut tx, &row.id()).await?;
+                let job_key = job_key(&id.key.job_id);
+                Self::remove(&mut tx, id.key.namespace_id, &job_key, id.incarnation).await?;
                 Ok(Attempt::Written(RecordWrite::Applied(())))
             }
             .await;
@@ -385,7 +391,35 @@ impl DsqlBatchOperationRepository {
                 return Ok(answer);
             }
         }
-        bail!("batch operation {:?} kept changing", key.job_id)
+        bail!("batch operation {:?} kept changing", id.key.job_id)
+    }
+
+    /// Remove a job whatever its row holds.
+    async fn remove_any(&self, namespace_id: NamespaceId, job_key: &str) -> Result<()> {
+        for _ in 0..WRITE_ATTEMPTS {
+            let mut permit = self.director.acquire(DbClass::Maintenance).await?;
+            let mut tx = permit.begin().await?;
+            let attempt: Result<_> = async {
+                let incarnation: Option<Uuid> = sqlx::query_scalar(
+                    "SELECT incarnation FROM tokeira_batch_operation
+                     WHERE namespace_id = $1 AND job_key = $2",
+                )
+                .bind(namespace_id.0)
+                .bind(job_key)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(incarnation) = incarnation else {
+                    return Ok(Attempt::Unchanged(()));
+                };
+                Self::remove(&mut tx, namespace_id, job_key, incarnation).await?;
+                Ok(Attempt::Written(()))
+            }
+            .await;
+            if finish(tx, attempt).await?.is_some() {
+                return Ok(());
+            }
+        }
+        bail!("batch operation {job_key} kept changing")
     }
 }
 
@@ -460,9 +494,7 @@ impl BatchOperationRepository for DsqlBatchOperationRepository {
                             }
                             None => Vec::new(),
                         };
-                        let name = || format!("the request of batch operation {:?}", key.job_id);
-                        let request = join(name, first, count, rest)?;
-                        Some((row, decode_request(&request)?))
+                        Some((row, join_request(key, first, count, rest)?))
                     }
                 };
                 tx.commit().await?;
@@ -618,7 +650,7 @@ impl BatchOperationRepository for DsqlBatchOperationRepository {
     ) -> Result<RecordWrite<()>> {
         in_operation(
             tracing::debug_span!("dsql.batch_operation.delete_batch_operation"),
-            self.remove_if(&expected.id.key, |row| row.matches(expected)),
+            self.remove_expected(expected),
         )
         .await
     }
@@ -635,7 +667,7 @@ impl BatchOperationRepository for DsqlBatchOperationRepository {
                 let jobs: Vec<String> = {
                     let mut permit = self.director.acquire(DbClass::Read).await?;
                     sqlx::query_scalar(
-                        "SELECT job_id FROM tokeira_batch_operation
+                        "SELECT job_key FROM tokeira_batch_operation
                          WHERE namespace_id = $1
                          ORDER BY job_key
                          LIMIT $2",
@@ -646,12 +678,8 @@ impl BatchOperationRepository for DsqlBatchOperationRepository {
                     .await?
                 };
                 let found = jobs.len();
-                for job_id in jobs {
-                    let key = BatchOperationKey {
-                        namespace_id,
-                        job_id,
-                    };
-                    self.remove_if(&key, |_| true).await?;
+                for job_key in jobs {
+                    self.remove_any(namespace_id, &job_key).await?;
                 }
                 Ok(found)
             },

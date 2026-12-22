@@ -19,11 +19,11 @@ use crate::{
         BatchOperationColumns, BatchOperationCreate, BatchOperationId, BatchOperationKey,
         BatchOperationPage, BatchOperationRecord, BatchOperationRepository, BatchOperationVersion,
         BatchPart, BatchStop, NewBatchOperation, StoredBatchOperation, StoredBatchRequest,
-        StoredBatchStop, UnheldPosition, behind, check_job, decode_request, encode_request,
-        job_key, join_stop, new_row, store_stop,
+        StoredBatchStop, UnheldPosition, behind, check_job, encode_request, job_key, join_request,
+        join_stop, new_row, store_stop,
     },
     record_lease::{LeaseAfterWrite, LeaseClaim, RecordWrite},
-    value_parts::{join, numbered_parts, split},
+    value_parts::{numbered_parts, split},
 };
 
 /// A job's row.
@@ -228,13 +228,10 @@ impl BatchOperationRepository for InMemoryStore {
         let Some(row) = store.batch_operations.get(&row_key(key)) else {
             return Ok(None);
         };
-        let request = join(
-            || format!("the request of batch operation {:?}", key.job_id),
-            row.request_data.clone(),
-            row.request_parts,
-            store.batch_parts(row.incarnation, BatchPart::Request),
-        )?;
-        Ok(Some((row.read_as(key, now)?, decode_request(&request)?)))
+        let stored = row.read_as(key, now)?;
+        let rest = store.batch_parts(row.incarnation, BatchPart::Request);
+        let request = join_request(key, row.request_data.clone(), row.request_parts, rest)?;
+        Ok(Some((stored, request)))
     }
 
     async fn load_batch_stop(&self, key: &BatchOperationKey) -> Result<Option<BatchStop>> {

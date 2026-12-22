@@ -109,8 +109,13 @@ fn a_document_that_cannot_be_read_whole_is_refused() {
     longer.push(0);
     let mut newer = bytes.clone();
     newer[0] = 2;
-    for damaged in [&[][..], &bytes[..bytes.len() - 1], &longer, &newer] {
-        assert!(decode_request(damaged).is_err());
+    let read = |first: &[u8], parts| join_request(&new_key("job"), first.to_vec(), parts, vec![]);
+    assert_eq!(read(&bytes, None).unwrap(), request(vec![1]));
+    let damaged = [&[][..], &bytes[..bytes.len() - 1], &longer, &newer];
+    let damaged = damaged.map(|bytes| read(bytes, None));
+    // The last one has lost its second part.
+    for refused in damaged.into_iter().chain([read(&bytes, Some(2))]) {
+        assert!(refused.unwrap_err().is::<UnreadableBatchRequest>());
     }
 }
 
@@ -687,7 +692,8 @@ async fn unheld_contract(backend: &dyn Backend) {
 }
 
 // A record this release can't read hides no other job from a node that looks for work,
-// not even when it fills a page. A caller who asks for the list has to hear of it.
+// not even when it fills a page. A caller who asks for the list has to hear of it. It goes
+// with its namespace, and its parts go with it.
 async fn unreadable_contract(backend: &dyn Backend) {
     let repository = backend.repository();
     let namespace_id = NamespaceId::new();
@@ -696,8 +702,10 @@ async fn unreadable_contract(backend: &dyn Backend) {
         job_id: job_id.into(),
     });
     keys.sort_by_key(store_order);
+    let mut incarnations = Vec::new();
     for key in &keys {
-        create(repository, &batch(key, "a", Vec::new())).await;
+        let row = create(repository, &batch(key, "a", vec![7; 2 * PART_BYTES])).await;
+        incarnations.push(row.record.incarnation);
         backend.lapse(key).await;
     }
     backend.damage(&keys[1]).await;
@@ -725,6 +733,13 @@ async fn unreadable_contract(backend: &dyn Backend) {
     }
     let listed = repository.list_batch_operations(namespace_id, None, 10);
     assert!(listed.await.is_err());
+    let deleted = repository.delete_namespace_batch_operations(namespace_id, 10);
+    assert_eq!(deleted.await.unwrap(), 3);
+    let listed = repository.list_batch_operations(namespace_id, None, 10);
+    assert_eq!(listed.await.unwrap(), []);
+    for incarnation in incarnations {
+        assert_eq!(backend.parts(incarnation).await, 0);
+    }
 }
 
 #[async_trait]
@@ -905,8 +920,8 @@ mod live {
         for block in 0..11 {
             let mut insert = QueryBuilder::<Postgres>::new(
                 "INSERT INTO tokeira_batch_operation
-                 (namespace_id, job_key, job_id, version, state, lease_owner, lease_epoch,
-                  lease_expires_at, request_data, record_data) ",
+                 (namespace_id, job_key, job_id, incarnation, version, state, lease_owner,
+                  lease_epoch, lease_expires_at, request_data, record_data) ",
             );
             let (columns, rows) = match block {
                 0..8 => (&finished, 500),
@@ -920,6 +935,7 @@ mod live {
                 row.push_bind(namespace_id.0)
                     .push_bind(job_key(&job_id))
                     .push_bind(job_id)
+                    .push_bind(Uuid::new_v4())
                     .push_bind(columns.version)
                     .push_bind(&columns.state)
                     .push_bind(&columns.lease_owner)

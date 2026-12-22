@@ -8,12 +8,16 @@
 -- bytes, and DSQL refuses a key as long as that. `job_id` has it whole, and whoever finds a
 -- row by its key compares the ID, so that no job is ever taken for another.
 --
+-- `incarnation` is the ID drawn when the job was created, by which its parts are found. The
+-- record has it too, but a job whose record can't be read must go with its namespace.
+--
 -- `lease_expires_at` says when any node may take a running job. One that its node has
 -- released has the time of the release and no `lease_owner`. A finished job has neither.
 CREATE TABLE IF NOT EXISTS tokeira_batch_operation (
     namespace_id UUID NOT NULL,
     job_key TEXT NOT NULL,
     job_id TEXT NOT NULL,
+    incarnation UUID NOT NULL,
     version BIGINT NOT NULL,
     state TEXT NOT NULL,
     lease_owner TEXT,

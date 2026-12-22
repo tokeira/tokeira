@@ -1,8 +1,8 @@
-//! Writes to a batch's record that fail, or arrive although their answer doesn't.
+//! Calls to the batch store that fail, or arrive although their answer doesn't.
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 
@@ -14,19 +14,22 @@ use tokeira_storage::test_hooks::{
     StoreCall, StoreCompletion, StoreDecision, StoreFault, StoreHook, TaskKey, in_task,
     repository::HookedRepository,
 };
+use tokeira_types::DEFAULT_NAMESPACE_ID;
 use tonic::Code;
+use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
 use super::{
-    cluster::{Cluster, Node, listed, signal},
-    names,
+    cluster::{Cluster, Node, key, listed, queried, signal},
+    left_behind, left_with_an_unreadable_request, names,
+    peers::{Messages, Warnings},
     recording_runtime::RecordingRuntime,
 };
 
-/// Fails the first calls of one method.
+/// Fails those of the first calls of one method that have a fault.
 #[derive(Debug)]
 struct Faults {
     method: &'static str,
-    left: Mutex<VecDeque<StoreFault>>,
+    left: Mutex<VecDeque<Option<StoreFault>>>,
 }
 
 #[async_trait]
@@ -39,7 +42,8 @@ impl StoreHook for Faults {
             .left
             .lock()
             .expect("no test panics with this lock")
-            .pop_front();
+            .pop_front()
+            .flatten();
         fault.map_or(StoreDecision::Apply, StoreDecision::Fault)
     }
 
@@ -49,9 +53,17 @@ impl StoreHook for Faults {
 }
 
 async fn node(cluster: &Cluster, method: &'static str, faults: &[StoreFault]) -> Node {
+    node_that_meets(cluster, method, faults.iter().copied().map(Some)).await
+}
+
+async fn node_that_meets(
+    cluster: &Cluster,
+    method: &'static str,
+    faults: impl Iterator<Item = Option<StoreFault>>,
+) -> Node {
     let hook = Arc::new(Faults {
         method,
-        left: Mutex::new(faults.iter().copied().collect()),
+        left: Mutex::new(faults.collect()),
     });
     let repository = Arc::new(HookedRepository::new(cluster.store.clone(), hook));
     // The boundary names the task of each call, which only this owner passes on.
@@ -86,6 +98,55 @@ async fn a_page_is_recorded_once_through_lost_writes() {
         a.finish().await;
         assert_eq!(cluster.touched(&a.runtime), names(0..1_200));
         assert_eq!(a.progress("job").await, (State::Completed, 1_200, 1_200, 0));
+    };
+    in_task(TaskKey::root("test"), test).await;
+}
+
+/// When a store fails and then answers again, the next look takes the batch over, however
+/// long the store was away.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_failed_delays_a_takeover_to_the_next_look() {
+    let test = async {
+        let (cluster, _) = Cluster::with_workflows(3).await;
+        left_behind(&cluster, DEFAULT_NAMESPACE_ID, queried("job", signal())).await;
+        // The looks from the 30th second on.
+        let faults = [StoreFault::TimeoutBeforeApply; 20];
+        let a = node(&cluster, "load_batch_request", &faults).await;
+        a.sweep();
+        tokio::time::sleep(Duration::from_secs(48)).await;
+        assert_eq!(a.runtime.calls(), []);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(cluster.touched(&a.runtime), names(0..3));
+        a.finish().await;
+        assert_eq!(a.progress("job").await, (State::Completed, 3, 3, 0));
+    };
+    in_task(TaskKey::root("test"), test).await;
+}
+
+/// A look that fails doesn't make the node forget which batches it can't read. It would
+/// load the request of each again with the next look, and warn of it again.
+#[tokio::test(start_paused = true)]
+async fn a_failed_look_shortens_no_wait() {
+    let test = async {
+        let warnings = Warnings::default();
+        let tries = Messages::of("a batch operation can");
+        let _logs = tracing_subscriber::registry()
+            .with(warnings.clone())
+            .with(tries.clone())
+            .set_default();
+        let (cluster, _) = Cluster::with_workflows(0).await;
+        left_with_an_unreadable_request(&cluster).await;
+        cluster.store.lapse_batch_operation_lease(&key("bad")).await;
+        let faults = [None, Some(StoreFault::TimeoutBeforeApply)];
+        let looks = faults.into_iter().cycle().take(60);
+        let a = node_that_meets(&cluster, "scan_unheld_batch_operations", looks).await;
+        a.sweep();
+        tokio::time::sleep(Duration::from_millis(59_500)).await;
+        // One for each look that failed, and one for the batch.
+        assert_eq!(warnings.0.load(Ordering::Relaxed), 30 + 1);
+        // At the seconds 2, 4, 8, 16 and 32. The first try was the warning.
+        assert_eq!(tries.count(), 5);
+        a.finish().await;
     };
     in_task(TaskKey::root("test"), test).await;
 }

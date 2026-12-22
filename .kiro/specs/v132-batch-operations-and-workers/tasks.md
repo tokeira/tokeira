@@ -400,6 +400,8 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - DONE. `a_batch_whose_node_died_goes_on_elsewhere`,
       `finished_batches_delay_no_takeover`, `an_unreadable_batch_delays_no_takeover`,
       `a_batch_that_can_not_be_taken_over_is_tried_less_and_less_often`,
+      `a_store_that_failed_delays_a_takeover_to_the_next_look`,
+      `a_failed_look_shortens_no_wait`,
       `a_slow_look_up_does_not_outlast_the_lease`,
       `a_page_that_outlasts_the_lease_stays_with_its_node`,
       `a_node_that_lost_a_batch_leaves_it_alone`,

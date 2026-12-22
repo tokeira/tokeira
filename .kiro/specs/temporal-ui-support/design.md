@@ -483,14 +483,19 @@ Static struct returned by `GetSystemInfo`. Capabilities reflect what tokeirad ac
 |---|---|---|
 | `signal_and_query_header` | `true` | Headers are threaded through signals and queries |
 | `internal_error_differentiation` | `true` | EdgeError distinguishes error types |
-| `activity_failure_include_heartbeat` | `false` | Heartbeat details not threaded to failure |
-| `supports_schedules` | `false` | Schedules not implemented |
+| `activity_failure_include_heartbeat` | `true` | Heartbeat details sent with a failure reach the next attempt |
+| `supports_schedules` | `true` | Schedule calls are served |
 | `encoded_failure_attributes` | `true` | Failures encoded as proto payloads |
-| `build_id_based_versioning` | `false` | Versioning not fully implemented |
-| `upsert_memo` | `true` | UpsertMemo command supported |
-| `eager_workflow_start` | `false` | Eager dispatch not implemented |
-| `sdk_metadata` | `false` | SDK metadata not threaded |
+| `build_id_based_versioning` | `true` | Tasks are routed by worker version |
+| `upsert_memo` | `true` | A ModifyWorkflowProperties command changes the memo |
+| `eager_workflow_start` | `true` | A start can return its first workflow task |
+| `sdk_metadata` | `true` | SDK metadata is recorded on WorkflowTaskCompleted |
 | `count_group_by_execution_status` | `true` | Rollup-based counting implemented |
+| `nexus` | `true` | Nexus endpoints and operations are served |
+| `server_scaled_deployments` | `true` | A version's compute configuration is stored and returned, whether or not the controller is on |
+| `server_scaled_provider_cloud_run` | `false` | There is no Cloud Run provider, and v1.32.0 never sets the flag |
+
+[v132-gated-surfaces](../v132-gated-surfaces/requirements.md) Requirement 7 owns these values.
 
 ### `PollerInfo` and `PollerRegistry` (new)
 

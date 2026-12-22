@@ -920,6 +920,7 @@ fn an_oversized_protocol_message_terminates_before_it_is_processed() {
         body: UpdateProtocolBody::Rejected {
             update_id: "unknown".into(),
             failure: Payload::new(b"failure".to_vec()),
+            has_request: true,
         },
     };
     let sizes = CommandPayloadSizes {

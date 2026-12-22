@@ -1,16 +1,18 @@
-//! Namespace capabilities reflect the effective standalone policy and each supported operation.
+//! Namespace capabilities reflect the standalone policy, the pause gate and each supported
+//! operation. The service's own `GetSystemInfo` answer is pinned in `grpc_new_endpoints.rs`.
 
 use std::collections::BTreeMap;
 
 use tokeira_edge::{
-    grpc::translate::{namespace_to_proto, system_info_to_proto},
-    translate::{NamespaceCapabilities, NamespaceDescription, SystemCapabilities, SystemInfo},
+    grpc::translate::namespace_to_proto,
+    translate::{NamespaceCapabilities, NamespaceDescription},
 };
 
 // Feature: temporal-v1.32-compatibility, Property 7: capability literals match the policy table
 #[test]
 fn capability_literals_match_policy_table() {
-    for standalone in [false, true] {
+    for (standalone, workflow_pause) in [(false, false), (false, true), (true, false), (true, true)]
+    {
         let namespace = namespace_to_proto(
             NamespaceDescription {
                 name: "default".to_string(),
@@ -38,6 +40,7 @@ fn capability_literals_match_policy_table() {
                 },
             },
             standalone,
+            workflow_pause,
         )
         .namespace_info
         .expect("namespace info");
@@ -54,6 +57,8 @@ fn capability_literals_match_policy_table() {
         assert!(!caps.standalone_activity_batch_operations);
         assert!(!caps.standalone_activity_operator_commands);
         assert_eq!(caps.standalone_activities, standalone);
+        // service/frontend/namespace_handler.go:905 @ v1.32.0.
+        assert_eq!(caps.workflow_pause, workflow_pause);
         // service/frontend/namespace_handler.go:918-923 and
         // common/dynamicconfig/constants.go:387-391,397-401,983-987,1821-1826 @ v1.32.0.
         assert!(namespace.supports_schedules);
@@ -62,29 +67,4 @@ fn capability_literals_match_policy_table() {
         assert_eq!(limits.memo_size_limit_error, 2_097_152);
         assert_eq!(limits.workflow_task_completion_size_limit_error, 41_943_040);
     }
-    let system = system_info_to_proto(SystemInfo {
-        server_version: "1.31.0".to_string(),
-        capabilities: SystemCapabilities {
-            signal_and_query_header: true,
-            internal_error_differentiation: true,
-            activity_failure_include_heartbeat: true,
-            supports_schedules: true,
-            encoded_failure_attributes: true,
-            build_id_based_versioning: true,
-            upsert_memo: true,
-            eager_workflow_start: true,
-            sdk_metadata: true,
-            count_group_by_execution_status: true,
-            nexus: true,
-            server_scaled_deployments: false,
-            worker_heartbeats: true,
-            server_scaled_provider_cloud_run: false,
-        },
-    });
-    assert!(
-        !system
-            .capabilities
-            .expect("system capabilities")
-            .server_scaled_provider_cloud_run
-    );
 }

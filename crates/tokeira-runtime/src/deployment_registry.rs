@@ -20,7 +20,10 @@
 //! (`service/history/api/multioperation/api.go:344-374` and
 //! `service/worker/workerdeployment/workflow.go:869-888,946-957,1031-1049,1371-1406 @ v1.32.0`).
 
+mod pollers;
 mod registration;
+
+pub use pollers::{PeerPollRecords, PeerPolls};
 
 use std::{
     cmp::Reverse,
@@ -52,6 +55,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use self::pollers::VersionPollers;
 use crate::{
     DisabledWorkerComputeSink, WorkerComputeNamespace, WorkerComputeReconcileSink,
     WorkerComputeReconciler, WorkerRegistry,
@@ -648,6 +652,12 @@ impl RoutingSnapshot {
         self.sequence > other.sequence
     }
 
+    /// This listing's place among the registry's, in the order that they were
+    /// admitted: a later one has seen every local write that this one has.
+    pub(crate) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
     /// A local write overtook this listing. Existing readers can finish
     /// with it, but a watcher must wait for a current answer.
     pub(crate) fn invalidated(&self) -> bool {
@@ -668,6 +678,66 @@ impl RoutingSnapshot {
     pub(crate) fn nexus_routing(&self, queue: &str) -> StoredRoutingConfig {
         self.routing(queue, DeploymentTaskQueueType::Nexus)
             .unwrap_or_default()
+    }
+
+    /// Dispatch and notification use the queue's winners even on a run
+    /// pinned to a different deployment. The directive applies afterwards.
+    /// service/matching/task_queue_partition_manager.go:2156-2172,2198-2209 @ v1.32.0
+    pub(crate) fn workflow_routing(&self, queue: &str) -> StoredRoutingConfig {
+        self.routing(queue, DeploymentTaskQueueType::Workflow)
+            .unwrap_or_default()
+    }
+
+    /// Auto-upgrade and independent activities use this queue's own split.
+    /// service/matching/task_queue_partition_manager.go:2144-2165,2186-2196 @ v1.32.0
+    pub(crate) fn activity_routing(&self, queue: &str) -> StoredRoutingConfig {
+        self.routing(queue, DeploymentTaskQueueType::Activity)
+            .unwrap_or_default()
+    }
+
+    /// The versions whose workers have polled an activity queue. A pinned run
+    /// keeps its activities on its pin only if the pin is one of them; otherwise
+    /// they follow the queue's own split
+    /// (service/matching/task_queue_partition_manager.go:2144-2165 @ v1.32.0).
+    pub(crate) fn activity_versions(&self, queue: &str) -> BTreeSet<WorkerDeploymentVersionKey> {
+        let queue = VersionTaskQueue {
+            name: task_queue_family_name(queue).to_owned(),
+            task_queue_type: DeploymentTaskQueueType::Activity,
+        };
+        self.records
+            .iter()
+            .flat_map(|record| {
+                record
+                    .versions
+                    .iter()
+                    .filter(|(_, version)| version.polled_task_queues.contains(&queue))
+                    .map(|(build_id, _)| WorkerDeploymentVersionKey {
+                        deployment_name: record.name.clone(),
+                        build_id: build_id.clone(),
+                    })
+            })
+            .collect()
+    }
+
+    /// Whether `version` is one of [`Self::activity_versions`].
+    pub(crate) fn serves_activities(
+        &self,
+        queue: &str,
+        version: &tokeira_kernel::WorkerDeploymentVersionRef,
+    ) -> bool {
+        self.records
+            .iter()
+            .find(|record| record.name.0 == version.deployment_name)
+            .is_some_and(|record| {
+                serves_queue(
+                    record,
+                    &BuildId(version.build_id.clone()),
+                    &VersionTaskQueue {
+                        name: task_queue_family_name(queue).to_owned(),
+                        task_queue_type: DeploymentTaskQueueType::Activity,
+                    },
+                )
+            })
     }
 
     fn routing(&self, queue: &str, kind: DeploymentTaskQueueType) -> Option<StoredRoutingConfig> {
@@ -695,6 +765,7 @@ pub struct DeploymentRegistry {
     registrations: Arc<registration::Registrations>,
     worker_compute: Arc<OnceLock<WorkerComputeReconciler>>,
     worker_compute_reconcile_sink: Arc<Mutex<Arc<dyn WorkerComputeReconcileSink>>>,
+    peer_poll_records: Arc<OnceLock<Arc<dyn PeerPollRecords>>>,
 }
 
 impl DeploymentRegistry {
@@ -733,6 +804,7 @@ impl DeploymentRegistry {
             worker_compute_reconcile_sink: Arc::new(Mutex::new(Arc::new(
                 DisabledWorkerComputeSink,
             ))),
+            peer_poll_records: Arc::default(),
         }
     }
 
@@ -769,6 +841,7 @@ impl DeploymentRegistry {
             worker_compute_reconcile_sink: Arc::new(Mutex::new(Arc::new(
                 DisabledWorkerComputeSink,
             ))),
+            peer_poll_records: Arc::default(),
         }
     }
 
@@ -841,7 +914,7 @@ impl DeploymentRegistry {
             return Ok(false);
         }
 
-        Ok(!self
+        let polled_here = self
             .worker_registry
             .has_recent_poller_for_deployment_version_on_task_queue(
                 namespace_id,
@@ -851,7 +924,28 @@ impl DeploymentRegistry {
                 Some(WorkerTaskClass::Workflow),
                 self.clock.now(),
                 active_poller_window(),
-            ))
+            );
+        if polled_here {
+            return Ok(false);
+        }
+        // This runs on the run's home, which need not be the queue's.
+        let Some(records) = self.peer_poll_records.get() else {
+            return Ok(true);
+        };
+        let polls = records
+            .recently_polled(
+                namespace_id,
+                &key.deployment_name,
+                &BTreeSet::from([version.build_id.clone()]),
+                &BTreeSet::from([VersionTaskQueue {
+                    name: task_queue.0.clone(),
+                    task_queue_type: DeploymentTaskQueueType::Workflow,
+                }]),
+            )
+            .await;
+        // Without an answer the query goes on: a worker may be there to take it,
+        // and if none is, it ends at its own deadline.
+        Ok(polls == PeerPolls::default())
     }
 
     /// Child admission must distinguish an absent queue from a failed lookup.
@@ -1297,8 +1391,7 @@ impl DeploymentRegistry {
         let key = cmd.key();
         let auto_request_id = format!("{AUTO_CREATE_REQUEST_ID_PREFIX}{}", cmd.deployment_name.0);
         let max_versions = max_versions_per_deployment();
-        let poller_window = active_poller_window();
-        self.mutate_deployment(&key, |loaded, now| {
+        self.mutate_with_pollers(&key, |loaded, now, pollers| {
             let task_queue = VersionTaskQueue {
                 name: cmd.task_queue.clone(),
                 task_queue_type: cmd.task_queue_type,
@@ -1309,12 +1402,7 @@ impl DeploymentRegistry {
             let new_version = !next.versions.contains_key(&cmd.build_id);
             if new_version {
                 if next.versions.len() >= max_versions
-                    && !try_delete_oldest_eligible_version(
-                        &mut next,
-                        self.worker_registry(),
-                        now,
-                        poller_window,
-                    )
+                    && !try_delete_oldest_eligible_version(&mut next, pollers, now)
                 {
                     return Err(RegistryError::RegistrationLimitReached(
                         version_limit_message(&cmd.deployment_name, &cmd.build_id, max_versions),
@@ -1721,9 +1809,8 @@ impl DeploymentRegistry {
         }))
     }
 
-    /// Dispatch and notification use the queue's winners even on a run
-    /// pinned to a different deployment. The directive applies afterwards.
-    /// service/matching/task_queue_partition_manager.go:2156-2172,2198-2209 @ v1.32.0
+    /// [`RoutingSnapshot::workflow_routing`] from the listing that a workflow
+    /// queue may use now.
     pub(crate) async fn workflow_task_routing_config(
         &self,
         namespace_id: NamespaceId,
@@ -1737,12 +1824,38 @@ impl DeploymentRegistry {
         Ok(self
             .routing_from(namespace_id, source)
             .await?
-            .routing(task_queue, DeploymentTaskQueueType::Workflow)
-            .unwrap_or_default())
+            .workflow_routing(task_queue))
     }
 
-    /// Auto-upgrade and independent activities use this queue's own split.
-    /// service/matching/task_queue_partition_manager.go:2144-2165,2186-2196 @ v1.32.0
+    /// [`Self::workflow_task_routing_config`] when this node already holds
+    /// the answer: a listing that hasn't expired and that no local write has
+    /// overtaken. `None` otherwise, and it never reads storage.
+    ///
+    /// A start asks while it holds its lane. A listing past its expiry could
+    /// name the workers that another node has just routed away from, so the
+    /// start then leaves its first task to publication, which refreshes it.
+    pub(crate) fn loaded_workflow_task_routing(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: &str,
+    ) -> Option<StoredRoutingConfig> {
+        let snapshot = {
+            let cache = self
+                .routing_cache
+                .lock()
+                .expect("routing cache lock poisoned");
+            cache.namespaces.get(&namespace_id)?.last_good.clone()?
+        };
+        if Instant::now() >= snapshot.expires || snapshot.invalidated() {
+            return None;
+        }
+        Some(snapshot.workflow_routing(task_queue))
+    }
+
+    /// [`RoutingSnapshot::activity_routing`] from the listing that an activity
+    /// queue may use now. Production routes from the listing itself, which also
+    /// says which versions serve the queue.
+    #[cfg(test)]
     pub(crate) async fn activity_task_routing_config(
         &self,
         namespace_id: NamespaceId,
@@ -1751,40 +1864,7 @@ impl DeploymentRegistry {
         Ok(self
             .routing_snapshot(namespace_id)
             .await?
-            .routing(task_queue, DeploymentTaskQueueType::Activity)
-            .unwrap_or_default())
-    }
-
-    /// Whether one concrete deployment version has polled an activity queue.
-    ///
-    /// A pinned workflow uses its pinned version only for dependent activities.
-    /// If this membership is absent, v1.31.0 ignores the pinned directive for
-    /// that activity and routes it through the activity queue's current version
-    /// (`service/matching/task_queue_partition_manager.go:getPhysicalQueuesForAdd
-    /// @ v1.31.0`).
-    pub(crate) async fn version_has_activity_task_queue(
-        &self,
-        namespace_id: NamespaceId,
-        task_queue: &str,
-        deployment_name: &str,
-        build_id: &str,
-    ) -> Result<bool, RegistryError> {
-        Ok(self
-            .routing_snapshot(namespace_id)
-            .await?
-            .records
-            .iter()
-            .find(|record| record.name.0 == deployment_name)
-            .is_some_and(|record| {
-                serves_queue(
-                    record,
-                    &BuildId(build_id.to_owned()),
-                    &VersionTaskQueue {
-                        name: task_queue_family_name(task_queue).to_string(),
-                        task_queue_type: DeploymentTaskQueueType::Activity,
-                    },
-                )
-            }))
+            .activity_routing(task_queue))
     }
 
     /// Load every version summary, failing if any controller cannot be read.
@@ -1993,9 +2073,8 @@ impl DeploymentRegistry {
         // v1.31.0`.
         let effective_request_id = effective_request_id(&cmd.request_id, self.identities.as_ref());
         let max_versions = max_versions_per_deployment();
-        let poller_window = active_poller_window();
         let created = self
-            .mutate_deployment(&key, |loaded, now| {
+            .mutate_with_pollers(&key, |loaded, now, pollers| {
                 // Versions are only created under an existing parent deployment — Temporal
                 // uses plain update (not update-with-start) here, so a missing parent is
                 // NOT_FOUND rather than an implicit deployment create
@@ -2013,12 +2092,7 @@ impl DeploymentRegistry {
 
                 let mut next = record.clone();
                 if next.versions.len() >= max_versions
-                    && !try_delete_oldest_eligible_version(
-                        &mut next,
-                        self.worker_registry(),
-                        now,
-                        poller_window,
-                    )
+                    && !try_delete_oldest_eligible_version(&mut next, pollers, now)
                 {
                     return Err(RegistryError::RegistrationLimitReached(
                         version_limit_message(&cmd.deployment_name, &cmd.build_id, max_versions),
@@ -2144,8 +2218,7 @@ impl DeploymentRegistry {
         if cmd.identity.is_empty() {
             cmd.identity = self.identities.next_uuid().to_string();
         }
-        let poller_window = active_poller_window();
-        self.mutate_deployment(&key, |loaded, now| {
+        self.mutate_with_pollers(&key, |loaded, now, pollers| {
             // An absent version is an idempotent success before authorization.
             // service/worker/workerdeployment/client.go:1102-1105 and
             // service/worker/workerdeployment/workflow.go:1168-1184 @ v1.32.0
@@ -2162,9 +2235,8 @@ impl DeploymentRegistry {
                 version_record,
                 &version,
                 cmd.skip_drainage,
-                self.worker_registry(),
+                pollers,
                 now,
-                poller_window,
             )?;
 
             let mut next = record.clone();
@@ -2929,6 +3001,7 @@ impl DeploymentRegistry {
         change: RoutingChange<'_>,
         apply: impl Fn(&mut StoredWorkerDeployment, OffsetDateTime),
     ) -> Result<(DeploymentView, StoredRoutingConfig), RegistryError> {
+        let mut pollers = self.version_pollers();
         for _ in 0..MAX_CAS_ATTEMPTS {
             let loaded = self
                 .repository
@@ -2986,7 +3059,11 @@ impl DeploymentRegistry {
             validate_manager_identity(&next, identity)?;
             let seeded = seed_legacy_queue_routes(&mut next);
             if let Some(version) = missing {
-                create_routing_version(&mut next, version, now, self.worker_registry())?;
+                let created = create_routing_version(&mut next, version, now, &mut pollers);
+                if created.is_err() && pollers.ask(key).await {
+                    continue;
+                }
+                created?;
             }
             // Version start precedes queue validation. On failure, commit only
             // the start (including any eviction) and return the error only if
@@ -3389,6 +3466,14 @@ pub enum RegistryError {
     NotFoundMessage(String),
     #[error("worker deployment precondition failed: {0}")]
     FailedPrecondition(String),
+    /// The home of one of the version's task queues didn't say whether workers
+    /// still poll it. Nothing changed, and the same request can be tried again.
+    /// Temporal also fails a delete whose describe call failed
+    /// (service/worker/workerdeployment/version_workflow.go:665-692 @ v1.32.0).
+    #[error(
+        "cannot tell whether version '{0}' has active pollers, because the node that serves one of its task queues did not answer; try again"
+    )]
+    PollersUnknown(String),
     /// Carry the limit observed at refusal so a conformance override change
     /// cannot alter the error in transit.
     #[error("reached maximum deployments in namespace ({0})")]
@@ -3627,41 +3712,33 @@ fn task_queue_limit_error(task_queue: &str, max_task_queues: usize) -> RegistryE
 /// routing, active-poller, and drainage gates (`workflow.go:1485-1504 @ v1.31.0`).
 /// Selection and removal happen inside the caller's CAS closure so a racing write
 /// causes the entire delete-plus-insert decision to be re-evaluated.
+///
+/// Nothing is removed while an older version's pollers are still to be asked
+/// about. The caller then asks and tries again. A version whose homes don't
+/// answer is passed over, as one that Temporal fails to delete is
+/// (service/worker/workerdeployment/workflow.go:1574-1590 @ v1.32.0).
 fn try_delete_oldest_eligible_version(
     deployment: &mut StoredWorkerDeployment,
-    worker_registry: &WorkerRegistry,
+    pollers: &mut VersionPollers<'_>,
     now: OffsetDateTime,
-    poller_window: Duration,
 ) -> bool {
-    let candidate = deployment
-        .versions
-        .iter()
-        .filter_map(|(build_id, version_record)| {
+    let mut oldest_first: Vec<_> = deployment.versions.values().collect();
+    oldest_first.sort_by_key(|version| (version.create_time, &version.build_id));
+    let candidate = oldest_first
+        .into_iter()
+        .find(|record| {
             let version = WorkerDeploymentVersionKey {
                 deployment_name: deployment.name.clone(),
-                build_id: build_id.clone(),
+                build_id: record.build_id.clone(),
             };
             validate_version_delete_preconditions(
-                deployment,
-                None,
-                version_record,
-                &version,
-                false,
-                worker_registry,
-                now,
-                poller_window,
+                deployment, None, record, &version, false, pollers, now,
             )
             .is_ok()
-            .then_some((build_id.clone(), version_record.create_time))
         })
-        .min_by(|(left_id, left_time), (right_id, right_time)| {
-            left_time
-                .cmp(right_time)
-                .then_with(|| left_id.cmp(right_id))
-        })
-        .map(|(build_id, _)| build_id);
+        .map(|record| record.build_id.clone());
 
-    candidate.is_some_and(|build_id| remove_version(deployment, &build_id))
+    !pollers.must_ask() && candidate.is_some_and(|build_id| remove_version(deployment, &build_id))
 }
 
 // Drainage changes only status. Explicit deletion and eviction forget the
@@ -3688,16 +3765,11 @@ fn create_routing_version(
     deployment: &mut StoredWorkerDeployment,
     version: &WorkerDeploymentVersionKey,
     now: OffsetDateTime,
-    worker_registry: &WorkerRegistry,
+    pollers: &mut VersionPollers<'_>,
 ) -> Result<(), RegistryError> {
     let max_versions = max_versions_per_deployment();
     if deployment.versions.len() >= max_versions
-        && !try_delete_oldest_eligible_version(
-            deployment,
-            worker_registry,
-            now,
-            active_poller_window(),
-        )
+        && !try_delete_oldest_eligible_version(deployment, pollers, now)
     {
         // Both routing updates handle the workflow failure as INTERNAL before
         // the client can classify it as a registration limit. The frontend
@@ -3917,7 +3989,8 @@ fn recompute_version_drainage(
 
 /// Current and ramping versions reject deletion before the manager check.
 /// Only automatic eviction omits the caller. An authorized caller can skip
-/// drainage, but a recent poll in the live registry still prevents deletion.
+/// drainage, but a recent poll still prevents deletion. That check comes last
+/// because it is the only one that can need another node's answer.
 /// service/worker/workerdeployment/workflow.go:1168-1206 and
 /// service/worker/workerdeployment/version_workflow.go:555-567 @ v1.32.0
 fn validate_version_delete_preconditions(
@@ -3926,9 +3999,8 @@ fn validate_version_delete_preconditions(
     version_record: &StoredVersion,
     version: &WorkerDeploymentVersionKey,
     skip_drainage: bool,
-    worker_registry: &WorkerRegistry,
+    pollers: &mut VersionPollers<'_>,
     now: OffsetDateTime,
-    poller_window: Duration,
 ) -> Result<(), RegistryError> {
     if deployment.routing_config.current_version.as_ref() == Some(version)
         || deployment.routing_config.ramping_version.as_ref() == Some(version)
@@ -3955,20 +4027,15 @@ fn validate_version_delete_preconditions(
         )));
     }
 
-    if worker_registry.has_recent_poller_for_deployment_version(
-        deployment.namespace_id,
-        &DeploymentId(version.deployment_name.0.clone()),
-        &RuntimeBuildId(version.build_id.0.clone()),
-        now,
-        poller_window,
-    ) {
-        return Err(RegistryError::FailedPrecondition(format!(
+    let name = || format_external_version_string(&version.deployment_name, &version.build_id);
+    match pollers.recent(deployment, version_record, now) {
+        Some(false) => Ok(()),
+        Some(true) => Err(RegistryError::FailedPrecondition(format!(
             "version '{}' cannot be deleted since it has active pollers",
-            format_external_version_string(&version.deployment_name, &version.build_id)
-        )));
+            name()
+        ))),
+        None => Err(RegistryError::PollersUnknown(name())),
     }
-
-    Ok(())
 }
 
 fn required_version_selector(
@@ -4538,6 +4605,7 @@ mod tests {
     mod queue_routing;
     mod registration;
     mod routing_updates;
+    mod version_pollers;
 
     use std::{
         sync::{
@@ -5392,6 +5460,7 @@ mod tests {
         RegistrationCancelled,
         RoutingUnavailable,
         RoutingTimedOut,
+        PollersUnknown,
         AlreadyExists,
         NotFound,
         FailedPrecondition,
@@ -5452,6 +5521,7 @@ mod tests {
             RegistryError::RegistrationCancelled => RegistryErrorKind::RegistrationCancelled,
             RegistryError::RoutingUnavailable => RegistryErrorKind::RoutingUnavailable,
             RegistryError::RoutingTimedOut => RegistryErrorKind::RoutingTimedOut,
+            RegistryError::PollersUnknown(_) => RegistryErrorKind::PollersUnknown,
             RegistryError::AlreadyExists => RegistryErrorKind::AlreadyExists,
             RegistryError::AlreadyExistsAutoCreated => RegistryErrorKind::AlreadyExists,
             RegistryError::NotFound => RegistryErrorKind::NotFound,
@@ -5597,11 +5667,11 @@ mod tests {
                 deployment.versions.insert(BuildId(build_id), version);
             }
 
+            let (registry, _) = registry_with_store();
             let removed = try_delete_oldest_eligible_version(
                 &mut deployment,
-                &WorkerRegistry::default(),
+                &mut registry.version_pollers(),
                 OffsetDateTime::UNIX_EPOCH,
-                ACTIVE_POLLER_WINDOW,
             );
             prop_assert!(removed);
             prop_assert_eq!(deployment.versions.len(), eligibility.len() - 1);
@@ -9255,6 +9325,14 @@ mod tests {
             last_checked_time: OffsetDateTime::UNIX_EPOCH,
         });
         store.put_deployment(record, Some(expected)).await.unwrap();
+        add_polled_task_queue(
+            &store,
+            namespace_id,
+            "deployment-a",
+            "build-active",
+            "queue-a",
+        )
+        .await;
 
         let current = registry
             .delete_version(delete_version_cmd(

@@ -187,6 +187,7 @@ async fn force_close_history(kind: TaskKindUnderTest) {
                 body: UpdateProtocolBody::Rejected {
                     update_id: "update".into(),
                     failure: Payload::new(Vec::new()),
+                    has_request: true,
                 },
             });
         }

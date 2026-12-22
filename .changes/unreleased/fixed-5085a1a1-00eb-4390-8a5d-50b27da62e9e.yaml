@@ -1,0 +1,5 @@
+kind: fixed
+body: A waiting worker receives a new workflow only when the task queue routes that workflow to the worker's version, so old workers get no new runs after a cutover.
+time: 2026-12-21T23:30:00+00:00
+custom:
+    Slice: 5085a1a1-00eb-4390-8a5d-50b27da62e9e

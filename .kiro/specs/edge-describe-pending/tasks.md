@@ -24,11 +24,11 @@
 ## Task 4: Namespace and cluster info cosmetic fixes
 
 - [x] 4.1 Add `description: String`, `owner_email: String`, `cluster_name: String`, and `custom_search_attribute_aliases: BTreeMap<String, String>` fields to `NamespaceDescription` in `crates/tokeira-edge/src/translate/mod.rs`
-- [x] 4.2 Update `namespace_to_proto` in `crates/tokeira-edge/src/grpc/translate.rs` to set `history_archival_state` and `visibility_archival_state` to `ArchivalState::Disabled` (1), populate `clusters` with a single entry using `namespace.cluster_name`, set `failover_version` to 1, and use `namespace.description`, `namespace.owner_email`, `namespace.custom_search_attribute_aliases`
+- [x] 4.2 Update `namespace_to_proto` in `crates/tokeira-edge/src/grpc/translate.rs` to set `history_archival_state` and `visibility_archival_state` to `ArchivalState::Disabled` (1), populate `clusters` with a single entry using `namespace.cluster_name`, set `failover_version` to 0 and the replication `state` to `REPLICATION_STATE_NORMAL`, and use `namespace.description`, `namespace.owner_email`, `namespace.custom_search_attribute_aliases`
 - [x] 4.3 Update `namespace_to_description` helper in `crates/tokeira-edge/src/workflow_service.rs` to populate the new `NamespaceDescription` fields with defaults (empty strings for description/owner_email, "local" for cluster_name, empty map for aliases)
-- [x] 4.4 Add `shard_count: i32` and `supported_clients: BTreeMap<String, String>` fields to `ClusterInfo` in `crates/tokeira-edge/src/operator_service.rs`
-- [x] 4.5 Update `InMemoryOperatorApi::new` in `crates/tokeira-edge/src/operator_service.rs` to populate `shard_count: 1` and `supported_clients` with initial SDK version map
-- [x] 4.6 Update `cluster_info_to_proto` in `crates/tokeira-edge/src/grpc/translate.rs` to populate `supported_clients` from `ClusterInfo`, set `version_info` with server version, and set `history_shard_count` from `ClusterInfo.shard_count`
+- [x] 4.4 Add `shard_count: i32` and `store: String` fields to `ClusterInfo` in `crates/tokeira-edge/src/operator_service.rs`
+- [x] 4.5 Fill `ClusterInfo` from the node's configuration in `operator_catalog` in `crates/tokeira-engine/src/lib.rs`
+- [x] 4.6 Update `cluster_info_to_proto` in `crates/tokeira-edge/src/grpc/translate.rs` to set every field of `GetClusterInfoResponse`
 - [x] 4.7 Fix all compilation errors from the new fields on `NamespaceDescription` and `ClusterInfo` — update all construction sites in tests and application code
 
 ## Task 5: DescribeTaskQueue version fields
@@ -46,4 +46,4 @@
 
 - [x] 7.1 Add unit test `namespace_archival_disabled` in `crates/tokeira-edge/src/grpc/translate.rs` tests module that verifies `namespace_to_proto` produces `history_archival_state = 1` and `visibility_archival_state = 1`
 - [x] 7.2 Add unit test `namespace_clusters_populated` in `crates/tokeira-edge/src/grpc/translate.rs` tests module that verifies `namespace_to_proto` produces non-empty `clusters` list with the local cluster name
-- [x] 7.3 Add unit test `cluster_info_populated` in `crates/tokeira-edge/src/grpc/translate.rs` tests module that verifies `cluster_info_to_proto` produces non-empty `supported_clients`, non-None `version_info`, and `history_shard_count >= 1`
+- [x] 7.3 Add unit test `cluster_info_answers_every_field` in `crates/tokeira-edge/src/grpc/translate.rs` and `cluster_information_follows_the_configuration` in `crates/tokeira-engine/src/manual/tests.rs`

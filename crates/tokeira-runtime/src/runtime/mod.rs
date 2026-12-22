@@ -9,7 +9,10 @@
 //! is to route work, retry OCC conflicts, and keep the in-memory delivery and
 //! timeout machinery aligned with authoritative history.
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, RwLock},
+};
 
 use anyhow::{Result, anyhow};
 use smallvec::{SmallVec, smallvec};
@@ -25,9 +28,9 @@ use tokeira_kernel::{
     WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest, merge_priority,
 };
 use tokeira_storage::{
-    CommitResult, DeleteRunRequest, DeleteRunResult, DispatchableActivityTask,
+    CommitResult, DeleteRunRequest, DeleteRunResult, DeploymentName, DispatchableActivityTask,
     DispatchableWorkflowTask, LeaseOutcome, LeaseRepository, ProjectionRecord, RunRepository,
-    WorkerDeploymentRepository,
+    VersionTaskQueue, WorkerDeploymentRepository,
 };
 use tokeira_types::{
     ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, ExecutionStatus, Headers,
@@ -103,6 +106,8 @@ mod activity_deadline_tests;
 #[cfg(test)]
 mod activity_queue_home_delivery_exploration_tests;
 #[cfg(test)]
+mod activity_redirect_tests;
+#[cfg(test)]
 mod activity_retirement_tests;
 #[cfg(test)]
 mod activity_start_preservation_tests;
@@ -156,9 +161,13 @@ mod signal_admission_tests;
 #[cfg(test)]
 mod start_admission_tests;
 #[cfg(test)]
+mod start_routing_tests;
+#[cfg(test)]
 mod successor_semantics_tests;
 #[cfg(test)]
 mod timer_deadline_tests;
+#[cfg(test)]
+mod version_stats_tests;
 pub(crate) mod workflow_task;
 
 pub use query::resolve_published_run;
@@ -168,7 +177,8 @@ pub use workflow_task::{PreparedWorkflowStart, continue_as_new_advice_policy};
 
 pub(crate) use activity::{
     ActivityRetryDecision, ActivityRetryDeps, ActivityRetryOutcome, ActivityRetryTarget,
-    activity_dispatch_task, activity_retry_decision, commit_activity_retry,
+    activity_dispatch_task, activity_retry_decision,
+    activity_start_rejected_by_in_flight_transition, commit_activity_retry,
     evaluate_activity_eligibility,
 };
 
@@ -1529,6 +1539,39 @@ where
                 generation: home.generation,
                 cancel: home.cancel,
             })
+    }
+
+    /// Which of `builds` had a worker poll one of `queues` recently, as recorded
+    /// here. `None` unless this node is the active home of every queue, because
+    /// only a queue's home records its polls.
+    pub fn builds_polled_here(
+        &self,
+        namespace_id: NamespaceId,
+        deployment: &DeploymentName,
+        builds: &BTreeSet<tokeira_storage::BuildId>,
+        queues: &BTreeSet<VersionTaskQueue>,
+    ) -> Option<BTreeSet<tokeira_storage::BuildId>> {
+        let registry = self.deployment_registry()?;
+        queues
+            .iter()
+            .all(|queue| self.is_queue_home(namespace_id, &queue.name))
+            .then(|| {
+                let now = self.clock.now();
+                registry.builds_polled_here(namespace_id, deployment, builds, queues, now)
+            })
+    }
+
+    /// Whether this node is the active home of a task queue, which is the same for
+    /// every type of task.
+    fn is_queue_home(&self, namespace_id: NamespaceId, task_queue: &str) -> bool {
+        let queue = QueueKey {
+            namespace_id,
+            task_queue: TaskQueueName(task_queue.to_owned()),
+            task_kind: TaskKind::Workflow,
+            deployment: None,
+            build_id: None,
+        };
+        crate::discovery::QueueHomeProvider::local_home(self.discovery.1.as_ref(), &queue).is_some()
     }
 
     /// Wait for seeded startup reconstruction. A failure leaves the home

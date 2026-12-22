@@ -139,7 +139,7 @@ proptest! {
             assert!(page.candidates.is_empty());
             assert!(store.list_sticky_workflow_dispatch(ShardId(0), None, std::num::NonZeroU32::new(64).unwrap()).await.unwrap().candidates.is_empty());
             let mut reject = completion_inline_tests::completion(&inline, true); reject.now = clock.now(); reject.request = RequestContext::unattributed(clock.now());
-            reject.commands.push(WorkflowCommand::ProtocolMessage { message_id: "reject".into(), body: UpdateProtocolBody::Rejected { update_id, failure: tokeira_types::Payload::new(Vec::new()) } });
+            reject.commands.push(WorkflowCommand::ProtocolMessage { message_id: "reject".into(), body: UpdateProtocolBody::Rejected { update_id, failure: tokeira_types::Payload::new(Vec::new()), has_request: true } });
             let rejected = runtime.complete_workflow_task_with_result(reject).await.unwrap();
             let CommitResult::Applied { new_state: after } = rejected.commit else { panic!("commit") };
             assert_eq!(after.last_event_id, new_state.last_event_id); assert_eq!(after.previous_started_event_id, first.token.started_event_id); assert!(after.pending_workflow_task.is_none());

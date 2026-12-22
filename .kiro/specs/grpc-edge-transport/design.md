@@ -503,6 +503,12 @@ An admitted task poll, whether workflow, activity or Nexus, waits until one seco
 
 Once a poll is matched to a task, the runtime gives the task's start 10 seconds of its own, ending at the caller's deadline if that is sooner, as v1.31.0 does (`recordTaskStartedDefaultTimeout`, `service/matching/matching_engine.go`). A task matched in the poll's last moments therefore still starts. v1.31.0 gives a sync-matched task only one second, because its producer waits for the reply. Tokeira has no such producer: publishing a task never waits for a poll to start it, so every start a poll makes takes the 10-second budget.
 
+### Client Version Check
+
+`crate::client_version` holds the eight clients and their ranges, which `GetClusterInfo` also reports. The interceptor chain calls it as its last step, so a caller whom authorization or the namespace's state refuses learns nothing from it. The two Nexus endpoints call the same check with the client of the `User-Agent`.
+
+The ranges are in the syntax of `github.com/blang/semver/v4`, which differs from the `semver` crate's in two ways that callers can see: a pre-release belongs to a range that doesn't name one, and the reasons for an unreadable version have Go's texts. `crate::client_version::ranges` therefore reads the syntax itself and uses the crate only to compare two versions.
+
 ### gRPC Reflection Configuration
 
 The server registers `tokeira_proto::public::FILE_DESCRIPTOR_SET` with `tonic-reflection`. This enables `grpcurl` and similar tools to discover:

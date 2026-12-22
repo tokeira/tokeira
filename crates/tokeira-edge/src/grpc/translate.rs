@@ -65,6 +65,7 @@ use tokeira_proto::{
         errordetails::v1 as errordetails_proto,
         failure::v1 as failure_proto,
         namespace::v1 as namespace_proto,
+        protocol::v1 as protocol_proto,
         replication::v1 as replication_proto,
         sdk::{v1 as sdk_proto, v1::event_group_marker::Variant as MarkerVariant},
         taskqueue::v1 as taskqueue_proto,
@@ -101,7 +102,9 @@ use workflow::{
 
 use super::payload_limits;
 use crate::{
+    client_version::SUPPORTED_CLIENTS,
     namespace_cache::NamespaceState,
+    operator_service::{FAILOVER_VERSION_INCREMENT, INITIAL_FAILOVER_VERSION},
     text_admission::{check_text, check_version},
     translate::{
         ActivityExecutionSummary, CommandAdmission, CompletionCallback as EdgeCompletionCallback,
@@ -141,7 +144,9 @@ use crate::{
     },
 };
 use tokeira_kernel::state::ParentClosePolicy;
-use tokeira_proto::public::temporal::api::command::v1::command::Attributes;
+use tokeira_proto::public::temporal::api::{
+    command::v1::command::Attributes, update::v1 as update,
+};
 use tokeira_runtime::SYSTEM_CALLBACK_URL;
 
 const DEFAULT_STICKY_TTL: Duration = Duration::from_secs(30);
@@ -4359,8 +4364,34 @@ pub(crate) fn translate_completion(
     translate_checked_completion(req, fields, identities, refusal)
 }
 
-/// A refusal replaces the command at its wire index, and no later command is
-/// translated: history stops at the first command that fails
+/// Whether translation has already found that history refuses this command. A
+/// deferred fault counts too: the namespace decides only which text the command is
+/// refused with.
+fn is_refused(command: &WorkflowCommand, admission: Option<&CommandAdmission>) -> bool {
+    matches!(
+        command,
+        WorkflowCommand::InvalidSearchAttributes { .. }
+            | WorkflowCommand::InvalidDuration { .. }
+            | WorkflowCommand::InvalidNexusOperation { .. }
+            | WorkflowCommand::UnresolvedTargetNamespace { .. }
+            | WorkflowCommand::MissingAttributes { .. }
+            | WorkflowCommand::ProtocolMessage {
+                body: tokeira_kernel::UpdateProtocolBody::UnresolvedMessage { .. }
+                    | tokeira_kernel::UpdateProtocolBody::Unreadable { .. }
+                    | tokeira_kernel::UpdateProtocolBody::Unsupported { .. },
+                ..
+            }
+            | WorkflowCommand::RefusedOnReceipt { .. }
+    ) || admission.is_some_and(|deferred| {
+        deferred.external_error.is_some()
+            || deferred.timing_error.is_some()
+            || deferred.priority_error.is_some()
+    })
+}
+
+/// A refusal replaces the command at its wire index. No command after a refused
+/// one is translated, whether the refusal came with the request or was found
+/// here: history stops at the first command that fails
 /// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-185 @ v1.32.0).
 /// Match it before inserting unreferenced protocol messages, which can change
 /// a command's position in history.
@@ -4399,9 +4430,6 @@ pub(crate) fn translate_checked_completion(
     // namespace inherit it (workflow_task_completed_handler.go @ v1.31.0).
     let request_namespace = req.namespace.clone();
 
-    // Leftover messages can shift a close command. Keep measurements,
-    // annotations and pending validation beside their command until
-    // its final index is known.
     let mut commands = Vec::new();
     let mut stopped = false;
     for (index, mut cmd) in req.commands.into_iter().enumerate() {
@@ -4470,19 +4498,7 @@ pub(crate) fn translate_checked_completion(
                 // (`TestValidateWorkerMessages/command-reference-missed-message`).
                 if let Some(msg) = messages_by_id.remove(&message_id) {
                     let sizes = protocol_message_sizes(msg.body.as_ref());
-                    let body = msg
-                        .body
-                        .map(|body| body.encode_to_vec())
-                        .unwrap_or_default();
-                    commands.push((
-                        WorkflowCommand::ProtocolMessage {
-                            message_id,
-                            body: resolve_protocol_message_body(&body, msg.protocol_instance_id)?,
-                        },
-                        sizes,
-                        annotations,
-                        None,
-                    ));
+                    commands.push((protocol_message_command(msg), sizes, annotations, None));
                 } else {
                     commands.push((
                         WorkflowCommand::ProtocolMessage {
@@ -4505,21 +4521,23 @@ pub(crate) fn translate_checked_completion(
             )),
             Err(e) => return Err(e),
         }
+        if commands
+            .last()
+            .is_some_and(|(command, _, _, admission)| is_refused(command, admission.as_ref()))
+        {
+            stopped = true;
+            break;
+        }
     }
 
-    // Messages not referenced by any PROTOCOL_MESSAGE command are still
-    // PROCESSED — the command is optional ordering sugar; v1.31.0 applies the
-    // leftovers in request order after the commands (`msgs.TakeRemaining`,
-    // workflow_task_completed_handler.go @ v1.31.0). The SDK routinely ships
-    // acceptance/rejection/response messages with ZERO commands. tokeira's
-    // kernel rejects commands after a close, and the corpus pins update
-    // events BEFORE the close event of the same completion
-    // (TestLastWorkflowTask_HasUpdateMessage: 5 UpdateAccepted,
-    // 6 WorkflowExecutionCompleted), so the leftovers splice in ahead of the
-    // first close command instead of strictly last.
+    // A message that no PROTOCOL_MESSAGE command names is still processed: a
+    // worker needs the command only to place the message among the others. History
+    // takes these messages after every command, a close included, in the order of
+    // the request. A worker that wants an update recorded before the run closes
+    // therefore names its messages ahead of the close.
     //
-    // A refused command stops history before the leftover messages, so they
-    // are not decoded: a malformed one cannot replace the refusal
+    // A refused command stops history before these messages, so they are not
+    // decoded: a malformed one cannot replace the refusal
     // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:179-207 @ v1.32.0).
     if let Some(message) = receipt_refusal {
         commands.push((
@@ -4532,39 +4550,11 @@ pub(crate) fn translate_checked_completion(
             None,
         ));
     }
-    let mut leftover_commands = Vec::new();
     for id in message_order.iter().filter(|_| !stopped) {
         if let Some(msg) = messages_by_id.remove(id) {
             let sizes = protocol_message_sizes(msg.body.as_ref());
-            let body = msg
-                .body
-                .map(|body| body.encode_to_vec())
-                .unwrap_or_default();
-            leftover_commands.push((
-                WorkflowCommand::ProtocolMessage {
-                    message_id: msg.id,
-                    body: resolve_protocol_message_body(&body, msg.protocol_instance_id)?,
-                },
-                sizes,
-                None,
-                None,
-            ));
+            commands.push((protocol_message_command(msg), sizes, None, None));
         }
-    }
-    let close_at = commands
-        .iter()
-        .position(|(command, _, _, _)| {
-            matches!(
-                command.semantic_command(),
-                WorkflowCommand::CompleteWorkflow { .. }
-                    | WorkflowCommand::FailWorkflow { .. }
-                    | WorkflowCommand::CancelWorkflow { .. }
-                    | WorkflowCommand::ContinueAsNew { .. }
-            )
-        })
-        .unwrap_or(commands.len());
-    for (offset, command) in leftover_commands.into_iter().enumerate() {
-        commands.insert(close_at + offset, command);
     }
     let mut command_annotations = BTreeMap::new();
     let mut command_admission = BTreeMap::new();
@@ -4684,32 +4674,93 @@ pub(crate) fn translate_checked_completion(
     })
 }
 
-/// Decode the `Any`-typed body of a protocol message into a kernel
-/// `UpdateProtocolBody` variant.
+/// Read a protocol message for the kernel.
+///
+/// A message that can't be read becomes a command that refuses the reply when
+/// history reaches it, and not an error here: a command before it may still be
+/// refused by the namespace's settings or by the run, and then that refusal is the
+/// answer. One that names no protocol ends the call and records nothing. One of
+/// another protocol, or whose body can't be decoded, fails the workflow task
+/// (common/protocol/naming.go:44-63,
+/// service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:391-436
+/// @ v1.32.0).
+fn protocol_message_command(message: protocol_proto::Message) -> WorkflowCommand {
+    let refused = |message: String| WorkflowCommand::RefusedOnReceipt {
+        message,
+        on_timeout: None,
+    };
+    let Some(body) = message.body else {
+        return refused("nil message body".to_owned());
+    };
+    // Go's `Any` gives no name when what follows the last slash isn't a valid one.
+    let name = body.type_url.rsplit('/').next().unwrap_or_default();
+    let identifier = |part: &str| {
+        part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if !name.split('.').all(identifier) {
+        return refused("no message name specified".to_owned());
+    }
+    let Some((protocol, kind)) = name.rsplit_once('.') else {
+        return refused(format!(
+            "failed to extract protocol type: no . found in \"{name}\""
+        ));
+    };
+    let update_id = message.protocol_instance_id;
+    let body = if protocol == "temporal.api.update.v1" {
+        update_message_body(kind, &body.value, update_id.clone()).unwrap_or_else(|reason| {
+            tokeira_kernel::UpdateProtocolBody::Unreadable {
+                update_id: Some(update_id),
+                message: format!("unable to unmarshal request: {reason}"),
+            }
+        })
+    } else {
+        tokeira_kernel::UpdateProtocolBody::Unreadable {
+            update_id: None,
+            message: format!("unsupported protocol type {protocol}"),
+        }
+    };
+    WorkflowCommand::ProtocolMessage {
+        message_id: message.id,
+        body,
+    }
+}
+
+/// Go's reason why protobuf bytes can't be decoded. It tells a string that isn't
+/// UTF-8 from broken wire data (protobuf-go v1.36.11 internal/impl/codec_field.go:19,
+/// decode.go:19 and internal/errors/errors.go:26-38).
+fn go_decode_reason(error: prost::DecodeError) -> &'static str {
+    // prost 0.14.3 keeps DecodeErrorKind private (src/error.rs:106,157-159).
+    if error
+        .to_string()
+        .ends_with("invalid string value: data is not UTF-8 encoded")
+    {
+        "string field contains invalid UTF-8"
+    } else {
+        "proto: cannot parse invalid wire-format data"
+    }
+}
+
+/// Decode the body of an update message, or give Go's reason why it can't be
+/// (`UnmarshalNew`, service/history/workflow/update/update.go:522-525 @ v1.32.0).
 ///
 /// The Temporal update protocol uses three message types — `Acceptance`,
-/// `Response`, and `Rejection` — each wrapped in a `prost_types::Any`.
-/// We match on the `type_url` suffix to determine which variant to decode.
+/// `Response`, and `Rejection`.
 /// `Response` bodies carry an `Outcome` that can be either `Success` or
 /// `Failure`; a `Failure` outcome is a COMPLETED update whose handler failed
 /// post-acceptance — NOT a rejection (rejections arrive as `Rejection`
 /// messages; spec speculative-wft Req 7.2,
 /// mutable_state_impl.go:5288-5378 @ v1.31.0).
-fn resolve_protocol_message_body(
-    body_bytes: &[u8],
+pub(super) fn update_message_body(
+    kind: &str,
+    value: &[u8],
     protocol_instance_id: String,
-) -> Result<tokeira_kernel::UpdateProtocolBody, ProtoConversionError> {
-    use prost::Message as _;
-    let any = prost_types::Any::decode(body_bytes)
-        .map_err(|_| ProtoConversionError::MissingField("ProtocolMessage body decode failed"))?;
-    match any.type_url.as_str() {
-        url if url.ends_with("update.v1.Acceptance") => {
-            let acceptance = tokeira_proto::public::temporal::api::update::v1::Acceptance::decode(
-                any.value.as_slice(),
-            )
-            .map_err(|_| {
-                ProtoConversionError::MissingField("update.v1.Acceptance decode failed")
-            })?;
+) -> Result<tokeira_kernel::UpdateProtocolBody, &'static str> {
+    match kind {
+        "Acceptance" => {
+            let acceptance =
+                tokeira_proto::public::temporal::api::update::v1::Acceptance::decode(value)
+                    .map_err(go_decode_reason)?;
             // The worker's echo of the request stands in for an update the
             // owner no longer holds: v1.32.0 rebuilds the update from it
             // (`TryResurrect`,
@@ -4728,11 +4779,10 @@ fn resolve_protocol_message_body(
                 sequencing_event_id: acceptance.accepted_request_sequencing_event_id,
             })
         }
-        url if url.ends_with("update.v1.Response") => {
-            let response = tokeira_proto::public::temporal::api::update::v1::Response::decode(
-                any.value.as_slice(),
-            )
-            .map_err(|_| ProtoConversionError::MissingField("update.v1.Response decode failed"))?;
+        "Response" => {
+            let response =
+                tokeira_proto::public::temporal::api::update::v1::Response::decode(value)
+                    .map_err(go_decode_reason)?;
             // The completed event records the response's own meta, so the
             // identity is the worker's (`update/update.go:775-785 @ v1.32.0`).
             // The kernel checks that the response names the update, so the
@@ -4742,14 +4792,10 @@ fn resolve_protocol_message_body(
             let identity = response.meta.map(|meta| meta.identity).unwrap_or_default();
             // A response without an outcome reaches the run, which fails the
             // workflow task after the update's state and meta checks
-            // (`update/validation.go:80-88 @ v1.32.0`).
-            let Some(outcome) = response.outcome else {
-                return Ok(tokeira_kernel::UpdateProtocolBody::ResponseWithoutOutcome {
-                    update_id: protocol_instance_id,
-                    meta_update_id,
-                });
-            };
-            match outcome.value {
+            // (`update/validation.go:80-88 @ v1.32.0`). An outcome that is set but
+            // holds neither a success nor a failure gets the same answer, because a
+            // completed event has no form for it. v1.32.0 records it as it is.
+            match response.outcome.and_then(|outcome| outcome.value) {
                 Some(
                     tokeira_proto::public::temporal::api::update::v1::outcome::Value::Success(
                         payloads,
@@ -4772,20 +4818,19 @@ fn resolve_protocol_message_body(
                     identity,
                     meta_update_id,
                 }),
-                // An outcome that is set but holds neither a success nor a
-                // failure has no form a completed event can record.
-                None => Err(ProtoConversionError::MissingField(
-                    "update.v1.Response missing outcome",
-                )),
+                None => Ok(tokeira_kernel::UpdateProtocolBody::ResponseWithoutOutcome {
+                    update_id: protocol_instance_id,
+                    meta_update_id,
+                }),
             }
         }
-        url if url.ends_with("update.v1.Rejection") => {
-            let rejection = tokeira_proto::public::temporal::api::update::v1::Rejection::decode(
-                any.value.as_slice(),
-            )
-            .map_err(|_| ProtoConversionError::MissingField("update.v1.Rejection decode failed"))?;
+        "Rejection" => {
+            let rejection =
+                tokeira_proto::public::temporal::api::update::v1::Rejection::decode(value)
+                    .map_err(go_decode_reason)?;
             Ok(tokeira_kernel::UpdateProtocolBody::Rejected {
                 update_id: protocol_instance_id,
+                has_request: rejection.rejected_request.is_some(),
                 failure: rejection
                     .failure
                     .as_ref()
@@ -4798,18 +4843,26 @@ fn resolve_protocol_message_body(
                     }),
             })
         }
-        _ => Err(ProtoConversionError::MissingField(
-            "unknown protocol message type_url",
-        )),
+        _ => {
+            // Go decodes every message that its package has, and only then asks
+            // whether a worker sends it. `%T` prints the package's own name
+            // (service/history/workflow/update/update.go:522-546 @ v1.32.0).
+            match kind {
+                "Input" => update::Input::decode(value).map(drop),
+                "Meta" => update::Meta::decode(value).map(drop),
+                "Outcome" => update::Outcome::decode(value).map(drop),
+                "Request" => update::Request::decode(value).map(drop),
+                "UpdateRef" => update::UpdateRef::decode(value).map(drop),
+                "WaitPolicy" => update::WaitPolicy::decode(value).map(drop),
+                _ => return Err("proto: not found"),
+            }
+            .map_err(go_decode_reason)?;
+            Ok(tokeira_kernel::UpdateProtocolBody::Unsupported {
+                update_id: protocol_instance_id,
+                message: format!("Message type *update.{kind} not supported"),
+            })
+        }
     }
-}
-
-#[cfg(test)]
-pub(crate) fn protocol_message_body_for_test(
-    body_bytes: &[u8],
-    protocol_instance_id: String,
-) -> Result<tokeira_kernel::UpdateProtocolBody, ProtoConversionError> {
-    resolve_protocol_message_body(body_bytes, protocol_instance_id)
 }
 
 pub fn describe_request_to_edge(
@@ -5189,8 +5242,9 @@ pub fn update_namespace_request_to_edge(
 pub fn update_namespace_response_to_proto(
     namespace: NamespaceDescription,
     standalone_activities: bool,
+    workflow_pause: bool,
 ) -> workflowservice::UpdateNamespaceResponse {
-    let described = namespace_to_proto(namespace, standalone_activities);
+    let described = namespace_to_proto(namespace, standalone_activities, workflow_pause);
     workflowservice::UpdateNamespaceResponse {
         namespace_info: described.namespace_info,
         config: described.config,
@@ -6084,27 +6138,35 @@ fn activity_execution_list_info_from_summary(
     }
 }
 
+/// Answer `GetClusterInfo` (service/frontend/workflow_handler.go:3450-3471
+/// @ v1.32.0).
+///
+/// v1.32.0 fills `version_info` with the reply of an outside service that tells it
+/// about newer releases (service/frontend/version_checker.go:169-185 @ v1.32.0).
+/// Tokeira asks no such service, so it gives the running version and nothing about
+/// others.
 pub fn cluster_info_to_proto(
     resp: crate::operator_service::ClusterInfo,
 ) -> workflowservice::GetClusterInfoResponse {
     workflowservice::GetClusterInfoResponse {
-        supported_clients: resp.supported_clients,
+        supported_clients: SUPPORTED_CLIENTS
+            .map(|(client, versions)| (client.to_string(), versions.to_string()))
+            .into(),
         server_version: resp.version.clone(),
         cluster_id: resp.cluster_name.clone(),
         version_info: Some(version_proto::VersionInfo {
             current: Some(version_proto::ReleaseInfo {
-                version: resp.version.clone(),
-                release_time: None,
-                notes: resp.notes.join("\n"),
+                version: resp.version,
+                ..Default::default()
             }),
             ..Default::default()
         }),
         cluster_name: resp.cluster_name,
         history_shard_count: resp.shard_count.max(1),
-        persistence_store: "in-memory".to_string(),
-        visibility_store: "in-memory".to_string(),
-        initial_failover_version: 0,
-        failover_version_increment: 0,
+        persistence_store: resp.store.clone(),
+        visibility_store: resp.store,
+        initial_failover_version: INITIAL_FAILOVER_VERSION,
+        failover_version_increment: FAILOVER_VERSION_INCREMENT,
     }
 }
 
@@ -6142,6 +6204,7 @@ const WORKFLOW_TASK_COMPLETION_SIZE_LIMIT_ERROR: i64 = 40 * 1024 * 1024;
 pub fn namespace_to_proto(
     namespace: NamespaceDescription,
     standalone_activities: bool,
+    workflow_pause: bool,
 ) -> workflowservice::DescribeNamespaceResponse {
     workflowservice::DescribeNamespaceResponse {
         namespace_info: Some(namespace_proto::NamespaceInfo {
@@ -6168,9 +6231,9 @@ pub fn namespace_to_proto(
                 reported_problems_search_attribute: namespace
                     .capabilities
                     .reported_problems_search_attribute,
-                // Workflow pause/unpause is implemented across the kernel,
-                // runtime, and edge; advertise it so SDKs surface the feature.
-                workflow_pause: true,
+                // The same gate decides whether `PauseWorkflowExecution` is
+                // admitted (service/frontend/namespace_handler.go:905 @ v1.32.0).
+                workflow_pause,
                 // Server-uniform: reported from the effective `activity.enableStandalone`
                 // (the gRPC layer derives it from the activity bridge), not hardcoded.
                 // Ground-truth: `service/frontend/namespace_handler.go:868 @ v1.31.0`.
@@ -6223,9 +6286,14 @@ pub fn namespace_to_proto(
             clusters: vec![replication_proto::ClusterReplicationConfig {
                 cluster_name: namespace.cluster_name,
             }],
-            state: 0,
+            // As registration leaves it (service/frontend/namespace_handler.go:206-210
+            // @ v1.32.0).
+            state: enums::ReplicationState::Normal as i32,
         }),
-        failover_version: 1,
+        // Only a global namespace has a version to fail over to, and a cluster
+        // without peers registers none (service/frontend/namespace_handler.go:230-233
+        // @ v1.32.0).
+        failover_version: 0,
         is_global_namespace: namespace.is_global,
         failover_history: Vec::new(),
         poller_group_infos: Vec::new(),
@@ -6236,12 +6304,13 @@ pub fn namespace_to_proto(
 pub fn list_namespaces_to_proto(
     resp: EdgeListNamespacesResponse,
     standalone_activities: bool,
+    workflow_pause: bool,
 ) -> workflowservice::ListNamespacesResponse {
     workflowservice::ListNamespacesResponse {
         namespaces: resp
             .namespaces
             .into_iter()
-            .map(|n| namespace_to_proto(n, standalone_activities))
+            .map(|n| namespace_to_proto(n, standalone_activities, workflow_pause))
             .collect(),
         next_page_token: resp
             .next_page_token
@@ -7843,13 +7912,19 @@ fn proto_command_to_workflow_command_with_identities(
             ))
         }
         Some(Attributes::ModifyWorkflowPropertiesCommandAttributes(attrs)) => {
-            Ok(WorkflowCommand::UpsertMemoPatch(
-                attrs
-                    .upserted_memo
-                    .as_ref()
-                    .map(memo_patch_to_domain)
-                    .unwrap_or_default(),
-            ))
+            // A patch cannot tell an absent memo from one with no fields, so both
+            // are refused before the conversion. A field with a nil payload is a
+            // deletion and passes
+            // (service/history/api/command_attr_validator.go:372-389 @ v1.32.0).
+            let Some(memo) = attrs.upserted_memo else {
+                return Ok(missing_memo_upsert_field("UpsertedMemo"));
+            };
+            if memo.fields.is_empty() {
+                return Ok(missing_memo_upsert_field("UpsertedMemo.Fields"));
+            }
+            Ok(WorkflowCommand::UpsertMemoPatch(memo_patch_to_domain(
+                &memo,
+            )))
         }
         Some(Attributes::CompleteWorkflowExecutionCommandAttributes(attrs)) => {
             Ok(WorkflowCommand::CompleteWorkflow {
@@ -8154,6 +8229,13 @@ fn proto_command_to_workflow_command_with_identities(
 fn missing_upsert_field(field: &str) -> WorkflowCommand {
     WorkflowCommand::InvalidSearchAttributes {
         message: format!("{field} is not set on UpsertWorkflowSearchAttributesCommand."),
+    }
+}
+
+fn missing_memo_upsert_field(field: &str) -> WorkflowCommand {
+    WorkflowCommand::MissingAttributes {
+        cause: WorkflowTaskFailedCause::BadModifyWorkflowPropertiesAttributes,
+        message: format!("{field} is not set on ModifyWorkflowPropertiesCommand."),
     }
 }
 
@@ -13957,6 +14039,7 @@ mod tests {
                 retention: time::Duration::hours(24),
             },
             false,
+            false,
         );
 
         let config = proto.config.expect("config");
@@ -14008,9 +14091,15 @@ mod tests {
                 retention: time::Duration::hours(24),
             },
             false,
+            false,
         );
 
+        // Only a global namespace has a failover version, and registration leaves
+        // every namespace in the normal replication state
+        // (service/frontend/namespace_handler.go:206-233 @ v1.32.0).
+        assert_eq!(proto.failover_version, 0);
         let replication = proto.replication_config.expect("replication");
+        assert_eq!(replication.state(), enums::ReplicationState::Normal);
         assert_eq!(replication.active_cluster_name, "local");
         assert_eq!(replication.clusters.len(), 1);
         assert_eq!(replication.clusters[0].cluster_name, "local");
@@ -14046,6 +14135,7 @@ mod tests {
                     retention: time::Duration::hours(24),
                 },
                 standalone,
+                false,
             )
             .namespace_info
             .unwrap()
@@ -14064,22 +14154,48 @@ mod tests {
     }
 
     #[test]
-    fn cluster_info_populated() {
-        let proto = cluster_info_to_proto(ClusterInfo {
-            cluster_name: "tokeira-local".to_string(),
-            address: String::new(),
-            version: "0.1.0+abcdef12".to_string(),
-            notes: vec!["in-memory operator api".to_string()],
-            shard_count: 1,
-            supported_clients: std::collections::BTreeMap::from([(
-                "temporal-go".to_string(),
-                ">=1.26.0".to_string(),
-            )]),
-        });
-
-        assert!(!proto.supported_clients.is_empty());
-        assert!(proto.version_info.is_some());
-        assert!(proto.history_shard_count >= 1);
+    fn cluster_info_answers_every_field() {
+        let below = |client: &str, version: &str| (client.to_string(), format!("<{version}"));
+        assert_eq!(
+            cluster_info_to_proto(ClusterInfo {
+                cluster_name: "north".to_string(),
+                address: "127.0.0.1:7233".to_string(),
+                version: "0.1.0+abcdef12".to_string(),
+                shard_count: 8,
+                store: "dsql".to_string(),
+            }),
+            workflowservice::GetClusterInfoResponse {
+                supported_clients: std::collections::BTreeMap::from([
+                    below("Nexus-go-sdk", "2.0.0"),
+                    below("temporal-cli", "2.0.0"),
+                    below("temporal-go", "2.0.0"),
+                    below("temporal-java", "2.0.0"),
+                    below("temporal-php", "2.0.0"),
+                    below("temporal-server", "2.0.0"),
+                    below("temporal-typescript", "2.0.0"),
+                    below("temporal-ui", "3.0.0"),
+                ]),
+                server_version: "0.1.0+abcdef12".to_string(),
+                cluster_id: "north".to_string(),
+                version_info: Some(version_proto::VersionInfo {
+                    current: Some(version_proto::ReleaseInfo {
+                        version: "0.1.0+abcdef12".to_string(),
+                        release_time: None,
+                        notes: String::new(),
+                    }),
+                    recommended: None,
+                    instructions: String::new(),
+                    alerts: Vec::new(),
+                    last_update_time: None,
+                }),
+                cluster_name: "north".to_string(),
+                history_shard_count: 8,
+                persistence_store: "dsql".to_string(),
+                visibility_store: "dsql".to_string(),
+                initial_failover_version: 1,
+                failover_version_increment: 10,
+            }
+        );
     }
 
     #[test]
@@ -15308,6 +15424,7 @@ mod tests {
         start.reserved_poller_identity = Some(tokeira_kernel::ReservedPollerIdentity {
             identity: tokeira_types::WorkerIdentity("poller".into()),
             worker_version: Some(stamp.clone()),
+            target: None,
         });
         let replay = tokeira_kernel::ReplayContext {
             run_key: start.run_key,

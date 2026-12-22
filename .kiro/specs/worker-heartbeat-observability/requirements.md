@@ -196,7 +196,7 @@ The design deliberately avoids crate cycles. `tokeira-edge` and `tokeira-runtime
 
 #### Acceptance Criteria
 
-1. `shutdown_worker` SHALL resolve the supplied namespace through the namespace registry. It SHALL NOT reject an empty sticky task queue: v1.31.0 forwards that value to best-effort unload, and workers without a sticky cache legitimately send it (`service/frontend/workflow_handler.go:2959-3008 @ v1.31.0`).
+1. `shutdown_worker` SHALL resolve the supplied namespace through the namespace registry. It SHALL NOT reject an empty sticky task queue, because workers without a sticky cache legitimately send it (`service/frontend/workflow_handler.go:3006-3068 @ v1.32.0`).
 2. If `request.worker_heartbeat` is present, the handler SHALL decode it and call `HeartbeatStore::insert` before cancelling/unloading worker polls; a `WORKER_STATUS_SHUTDOWN` heartbeat therefore removes the worker rather than persisting a final queryable record.
 3. If final-heartbeat insertion fails, the handler SHALL log `warn!` and continue to `broker().deny_worker()`. Final heartbeat storage is best effort and must not block worker shutdown.
 4. If `request.worker_heartbeat` is absent, the handler SHALL perform no heartbeat-store interaction.
@@ -209,7 +209,7 @@ The design deliberately avoids crate cycles. `tokeira-edge` and `tokeira-runtime
 #### Acceptance Criteria
 
 1. `RecordWorkerHeartbeat` and `ShutdownWorker` SHALL NOT return `tonic::Code::Unimplemented` from any path introduced by this spec.
-2. `DescribeNamespace` and `GetSystemInfo` SHALL continue advertising `worker_heartbeats: true`.
+2. `DescribeNamespace` SHALL continue advertising `worker_heartbeats: true`. `GetSystemInfo` has no such field (`temporal/api/namespace/v1/message.proto`, `NamespaceInfo.Capabilities`).
 3. Response proto types and field numbering for `RecordWorkerHeartbeat` and `ShutdownWorker` SHALL NOT change.
 
 ---

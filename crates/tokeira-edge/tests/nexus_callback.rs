@@ -472,7 +472,7 @@ async fn external_operation_failure_keeps_the_handler_message_and_start_metadata
         time: Some(time::OffsetDateTime::UNIX_EPOCH),
     };
     let response = tokeira_edge::handle_nexus_callback_with_start(
-        &runtime, Some(&token), None, Some("failed"),
+        &runtime, None, Some(&token), None, Some("failed"),
         &nexus_content_type_header(Some("application/json")),
         br#"{"message":"test operation failed","metadata":{"type":"nexus.OperationError"},"details":{"state":"failed"}}"#,
         start,
@@ -490,6 +490,47 @@ async fn external_operation_failure_keeps_the_handler_message_and_start_metadata
     assert_eq!(*start_time, Some(time::OffsetDateTime::UNIX_EPOCH));
     let decoded = tokeira_proto::conversions::common::payload_to_failure(failure);
     assert_eq!(decoded.message, "test operation failed");
+}
+
+/// The listener refuses an unsupported client after its token is read and before
+/// anything else (`service/frontend/nexus_completion_http_handler.go:127-137,201-210
+/// @ v1.32.0`).
+#[tokio::test]
+async fn an_unsupported_client_completes_nothing() {
+    let runtime = FakeRuntime::new(Behavior::Accepted);
+    let token = encoded_token(RunKey::new(), "op-2", 11);
+    let long = "x".repeat(4097);
+    let post = async |user_agent, token, operation_token| {
+        let response = tokeira_edge::handle_nexus_callback_with_start(
+            &runtime,
+            Some(user_agent),
+            Some(token),
+            Some(operation_token),
+            Some("succeeded"),
+            &nexus_content_type_header(Some("application/json")),
+            b"null",
+            tokeira_edge::CallbackStart::default(),
+        )
+        .await;
+        let body = String::from_utf8(response.body.unwrap_or_default()).unwrap();
+        (response.status, body)
+    };
+
+    let (status, body) = post("Nexus-go-sdk/v2.0.0", "unreadable", "token").await;
+    assert_eq!(status, 400);
+    assert!(body.starts_with("invalid callback token"), "{body}");
+    assert_eq!(
+        post("Nexus-go-sdk/v2.0.0", &token, &long).await,
+        (
+            400,
+            "Client version 2.0.0 is not supported. Server supports Nexus-go-sdk versions: <2.0.0"
+                .to_owned()
+        )
+    );
+    assert!(runtime.calls().is_empty());
+
+    assert_eq!(post("Nexus-go-sdk/v1.99.99", &token, "token").await.0, 200);
+    assert_eq!(runtime.calls().len(), 1);
 }
 
 #[tokio::test]

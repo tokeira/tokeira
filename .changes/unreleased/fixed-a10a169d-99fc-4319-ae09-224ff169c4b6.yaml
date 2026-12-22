@@ -1,0 +1,5 @@
+kind: fixed
+body: Waiting activities follow a routing change, a ramp taking only its share, at once on the node that serves it and elsewhere at the next versioned poll or within about six seconds.
+time: 2026-12-22T11:00:00+00:00
+custom:
+    Slice: a10a169d-99fc-4319-ae09-224ff169c4b6

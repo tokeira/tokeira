@@ -41,6 +41,7 @@ use tokio::sync::oneshot;
 use url::form_urlencoded;
 
 use crate::{
+    client_version::check_user_agent,
     errors::NAMESPACE_STATES_DEFAULT,
     interceptors::authorizer_errors_exposed,
     metrics::{
@@ -586,6 +587,9 @@ impl NexusHttpHandler {
         if !NAMESPACE_STATES_DEFAULT.contains(&namespace.state) {
             return Err(HandlerError::bad_request("invalid namespace state"));
         }
+        // The last of the request's checks, ahead of what the completion holds
+        // (service/frontend/nexus_completion_http_handler.go:201-215,668-671 @ v1.32.0).
+        check_user_agent(header("user-agent")).map_err(HandlerError::bad_request)?;
         let operation_token = header(tokeira_runtime::NEXUS_OPERATION_TOKEN_HEADER);
         if let Some(message) = crate::nexus_callback::operation_token_error(operation_token) {
             return Err(HandlerError::bad_request(message));
@@ -777,6 +781,19 @@ impl NexusHttpHandler {
                 metric_started.elapsed(),
             );
             return HandlerError::bad_request("bad request").into_response(caller_failure_support);
+        }
+
+        // The last check before dispatch, which unlike the state's gives the client
+        // its reason (`service/frontend/nexus_handler.go:247-251 @ v1.32.0`).
+        if let Err(message) = check_user_agent(header_value(&request.headers, "user-agent")) {
+            record_terminal(
+                &target,
+                endpoint_metric,
+                operation.method(),
+                "unsupported_client",
+                metric_started.elapsed(),
+            );
+            return HandlerError::bad_request(message).into_response(caller_failure_support);
         }
 
         if operation.is_start() {
@@ -2874,9 +2891,30 @@ mod tests {
         let (handler, _) = handler(NexusAuthorizationDecision::Allow);
         let mut oversized = start_request(by_namespace("deprecated"), Vec::new());
         oversized.body_too_large = true;
-        let response = handler.handle(oversized).await;
+        let response = handler.handle(oversized.clone()).await;
         assert_eq!(response.status, 400);
         assert_eq!(failure(&response)["message"], "invalid input");
+
+        // The client's version stands between the two
+        // (`service/frontend/nexus_handler.go:181-184,247-251 @ v1.32.0`).
+        let refusal = "Client version 2.0.0 is not supported. Server supports Nexus-go-sdk \
+                       versions: <2.0.0";
+        for (namespace, version, message) in [
+            ("deleted", "2.0.0", "bad request"),
+            ("deprecated", "2.0.0", refusal),
+            ("deprecated", "1.99.99", "invalid input"),
+        ] {
+            let mut request = oversized.clone();
+            request.path = by_namespace(namespace);
+            request
+                .headers
+                .push(("User-Agent".to_owned(), format!("Nexus-go-sdk/v{version}")));
+            let response = handler.handle(request).await;
+            assert_eq!(response.status, 400);
+            let failure = failure(&response);
+            assert_eq!(failure["message"], message, "{namespace} {version}");
+            assert_eq!(failure["details"]["type"], "BAD_REQUEST");
+        }
     }
 
     #[test]

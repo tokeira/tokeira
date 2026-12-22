@@ -328,6 +328,16 @@ built with `--features conformance`.
       checks both statuses. `a_start_command_cannot_serialize_an_inherited_move_to_unversioned`
       covers the serialization error.
     - _Requirements: 18.8–18.11_
+  - [x] 4.6j Move waiting tasks with the routing
+    - DONE. A change of current or ramp and a versioned poll route each
+      waiting task by its own workflow ID. A poll that takes a task routed
+      elsewhere offers it there and waits on. Tests over the public calls
+      cover a ramp's share, a promotion beside a ramp for workflow tasks and
+      activities, and a change in every direction between unversioned
+      workers and two versions that already wait. Runtime tests cover a task
+      offered under the old routing, a cached task, a change that overtakes
+      another, and dependent and independent activities of pinned runs.
+    - _Requirements: 16.18–16.21_
   - [x] 4.7 Checkpoint: bar green; `TestDeploymentVersionSuite`,
     `TestVersioning3FunctionalSuite`, `TestVersioning3OneTimeOverrideFunctionalSuite`
     and `TestWorkerDeploymentSuite` clean or classified three times; Ledger rows
@@ -535,7 +545,8 @@ built with `--features conformance`.
   "4.6b": ["3.6"], "4.6c": ["4.6b"], "4.6d": ["4.6a"],
   "4.6e": ["4.6a"], "4.6f": ["4.6e"], "4.6g": ["4.6e"], "4.6h": ["4.6b"],
   "4.6i": ["4.6f", "4.6g", "4.6h"],
-  "4.7": ["1.11", "2.7", "3.5", "3.8", "4.1", "4.2", "4.5", "4.6", "4.6c", "4.6d", "4.6i"],
+  "4.6j": ["4.4", "4.6i"],
+  "4.7": ["1.11", "2.7", "3.5", "3.8", "4.1", "4.2", "4.5", "4.6", "4.6c", "4.6d", "4.6i", "4.6j"],
   "5.1": [], "5.2": ["5.1"], "5.3": [], "5.4": ["5.2", "5.3"], "5.5": ["5.4"],
   "5.6": ["5.2"], "5.7": ["5.4", "5.5", "5.6"], "5.8": ["5.4"],
   "5.9": ["4.7", "5.7", "5.8"],

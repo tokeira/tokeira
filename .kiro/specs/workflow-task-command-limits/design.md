@@ -74,9 +74,11 @@ _For any_ generated payloads, memos and search attributes, the sizes the kernel 
   - its search attributes' key count, each value's data length, and the map's encoded size;
   - for an upsert or ModifyWorkflowProperties, the upserted fields' size (key lengths plus data lengths) and each set field's data length and encoded payload size, for the kernel's merged map;
   - for a protocol message, its body's encoded size and full type name.
-- `respond_completed_request_to_edge` measures each proto command before converting it, and keeps each command's sizes with it through the splice of leftover protocol messages. `RespondWorkflowTaskCompletedRequest` gains `command_sizes`, one entry per command, which the runtime passes to the kernel's `WorkflowTaskCompletedRequest`. An empty list means unmeasured, for internal callers, and checks nothing.
+- `respond_completed_request_to_edge` measures each proto command before converting it, and keeps each command's sizes with it. A message that no command names follows the commands, with its own sizes. `RespondWorkflowTaskCompletedRequest` gains `command_sizes`, one entry per command, which the runtime passes to the kernel's `WorkflowTaskCompletedRequest`. An empty list means unmeasured, for internal callers, and checks nothing.
 - Above a warn limit the edge logs, as `payload_limits` does for requests (criterion 2.13).
 - The edge resolves every mappable name in the destination namespace before checking the key count (`crates/tokeira-edge/src/search_attribute_admission.rs`). A mapping error ends the upsert before the command validator runs (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1328-1351 @ v1.32.0` and `common/searchattribute/mapper.go:186-215 @ v1.32.0`). After successful mapping, the validator counts keys before checking individual values (`service/history/api/command_attr_validator.go:350-367 @ v1.32.0` and `common/searchattribute/validator.go:79-96 @ v1.32.0`).
+
+- The edge refuses an empty memo upsert here, because the domain's memo patch can't tell an absent memo from one with no fields (criterion 2.15). It sends `WorkflowCommand::MissingAttributes` in the command's place, and the kernel fails the workflow task when it reaches it, so an earlier command that fails still decides first. A stored empty upsert replays as before, since neither the kernel nor the history serializer changes.
 
 ### Checks (`crates/tokeira-kernel/src/kernel.rs`, new `payload_size.rs`)
 
@@ -128,6 +130,7 @@ _For any_ generated payloads, memos and search attributes, the sizes the kernel 
 
 - Each command at each of its limits and one byte over, with v1.31.0's cause and message.
 - Upsert 101 keys with one unmapped name and check the mapping error. With every name registered, check the count error. Both the worker response and the recorded failure carry the same message. An oversized command on the retry leaves history unchanged.
+- Send a ModifyWorkflowProperties command with no memo, and one with an empty memo, each after a valid activity command. Both fail the workflow task with their own message, and history holds neither command. A null field still deletes its key.
 - The `__temporal_system` endpoint's input stays unchecked.
 - A query result over the limit, in a completion and in RespondQueryTaskCompleted: a unit test of the translation, and an engine test of both paths. A query that reaches the runtime after the workflow task is polled is answered as a query task, which the engine test accepts.
 

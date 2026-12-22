@@ -20,6 +20,7 @@ use crate::{
     RuntimeShutdownHandle,
     broker::InMemoryActivityBroker,
     discovery::{PlacementQueueHomes, QueueHomeProvider},
+    runtime::activity_start_rejected_by_in_flight_transition,
     shard::ShardAcquisition,
     workflow_delivery::sender::PublicationSource,
     workflow_offers::OfferSource,
@@ -41,6 +42,15 @@ pub struct ActivityQueueOffer {
 }
 
 impl ActivityQueueOffer {
+    /// The offer that `state` makes of a pending activity now, or `None` if a
+    /// start would refuse it. Publication, eligibility and discovery all ask here,
+    /// so none of them offers an activity while its run moves to another version.
+    /// v1.32.0's matching drops such an activity when its start is refused, and
+    /// history adds it again when the move completes
+    /// (service/matching/matching_engine.go:1067-1083 and
+    /// service/history/workflow/workflow_task_state_machine.go:1391-1405 @ v1.32.0).
+    /// Its dispatch row stays, so discovery finds it afterwards if that
+    /// publication is lost.
     pub(crate) fn from_state(
         state: &WorkflowState,
         activity: &ActivityState,
@@ -51,6 +61,7 @@ impl ActivityQueueOffer {
             || activity.started_at.is_some()
             || activity.started_event_id.is_some()
             || activity.pause_info.is_some()
+            || activity_start_rejected_by_in_flight_transition(state)
         {
             return None;
         }

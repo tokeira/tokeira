@@ -1,13 +1,20 @@
 syntax = "proto3";
 package tokeira.internal.runtime.v1;
 
+import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 
 // Queue-home matching delegates the authoritative start to the execution owner.
-// Offers are disposable hints; neither method accepts arbitrary kernel commands.
+// Offers are disposable hints; no method accepts arbitrary kernel commands.
 service WorkflowTaskDispatch {
   rpc StartWorkflowTask(StartWorkflowTaskRequest) returns (StartWorkflowTaskResponse);
   rpc OfferWorkflowTask(OfferWorkflowTaskRequest) returns (OfferWorkflowTaskResponse);
+  // Reads the receiver's memory of recent polls and changes nothing.
+  rpc FindPolledBuilds(FindPolledBuildsRequest) returns (FindPolledBuildsResponse);
+  // Reads what the receiver holds in memory about a version's queues.
+  rpc ReadVersionQueues(ReadVersionQueuesRequest) returns (ReadVersionQueuesResponse);
+  // Gives a stopping worker's sticky queue nothing more. Nothing is stored.
+  rpc ReleaseStickyQueue(ReleaseStickyQueueRequest) returns (ReleaseStickyQueueResponse);
 }
 
 // Every enum rejects UNSPECIFIED and unknown values at the receiver.
@@ -131,3 +138,71 @@ message StartWorkflowTaskResponse {
   // carrying only queries and messages with native protobuf byte fields.
   bytes decorations_proto = 2;
 }
+
+// Asks which builds of one deployment had a worker poll any of these queues
+// recently. Polls are recorded only on a queue's home, so a receiver that isn't
+// the home of every queue refuses instead of answering for some of them.
+message FindPolledBuildsRequest {
+  bytes namespace_id = 1;
+  string deployment_name = 2;
+  repeated string build_ids = 3;
+  // Queues by the type of task that they are asked about. A poll for another type
+  // of task doesn't count.
+  repeated string workflow_task_queues = 4;
+  repeated string activity_task_queues = 5;
+  repeated string nexus_task_queues = 6;
+}
+
+message FindPolledBuildsResponse {
+  // Positions in build_ids, so that long names cannot exceed the reply limit.
+  repeated uint32 polled = 1;
+}
+
+// Asks how fast tasks arrive on a version's queues and leave them. Only a queue's
+// home counts that, so a receiver that isn't the home of every queue refuses.
+message ReadVersionQueuesRequest {
+  bytes namespace_id = 1;
+  string deployment_name = 2;
+  string build_id = 3;
+  repeated string workflow_task_queues = 4;
+  repeated string activity_task_queues = 5;
+  repeated string nexus_task_queues = 6;
+}
+
+message ReadVersionQueuesResponse {
+  // One for each queue: the workflow queues in the order of the request, then the
+  // activity queues, then the Nexus queues.
+  repeated VersionQueueMemory queues = 1;
+}
+
+message VersionQueueMemory {
+  // Work that is bound to no version, of which this version may get a share.
+  TaskQueueMemory unversioned = 1;
+  // The version's own work.
+  TaskQueueMemory version = 2;
+}
+
+// Stored tasks are not in here, because every node can read those itself.
+message TaskQueueMemory {
+  repeated PriorityBand bands = 1;
+  // Holds for every band, and also for a queue that has none.
+  bool rate_limiting_active = 2;
+}
+
+message PriorityBand {
+  int32 priority_key = 1;
+  uint64 count = 2;
+  google.protobuf.Duration oldest_age = 3;
+  float tasks_add_rate = 4;
+  float tasks_dispatch_rate = 5;
+}
+
+// Sent to the sticky queue's home, the only node that offers the queue's tasks
+// to the worker. A receiver that is no longer the home releases it all the same.
+message ReleaseStickyQueueRequest {
+  bytes namespace_id = 1;
+  string task_queue = 2;
+  string worker_identity = 3;
+}
+
+message ReleaseStickyQueueResponse {}

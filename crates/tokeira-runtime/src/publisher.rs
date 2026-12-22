@@ -1377,8 +1377,19 @@ where
         self.pick_lane(run_key).submit(run_key, command).await
     }
 
-    async fn reserve_start_poller(&self, queue: &QueueKey) -> Option<ReservedPoller> {
-        self.broker.try_reserve_poller(queue).await
+    async fn reserve_start_poller(
+        &self,
+        state: &WorkflowState,
+    ) -> Option<(ReservedPoller, tokeira_kernel::ReservedStartTarget)> {
+        let routing = match self.deployment_registry() {
+            Some(registry) => Some(
+                registry.loaded_workflow_task_routing(state.namespace_id, &state.task_queue.0)?,
+            ),
+            None => None,
+        };
+        let (queue, target) =
+            crate::runtime::workflow_task::reserved_start_target(state, routing.as_ref())?;
+        Some((self.broker.try_reserve_poller(&queue).await?, target))
     }
 
     async fn return_start_poller(&self, reserved: ReservedPoller) {

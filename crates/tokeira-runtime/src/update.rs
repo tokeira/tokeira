@@ -17,7 +17,10 @@ use std::{
 };
 
 pub use tokeira_kernel::AdmittedUpdateRequest;
-use tokeira_kernel::limits::{self, UpdateLimits};
+use tokeira_kernel::{
+    UpdateProtocolBody, WorkflowCommand,
+    limits::{self, UpdateLimits},
+};
 use tokeira_types::{ExecutionRef, LogicalTaskSeq, Payload, Payloads, RunKey, WorkflowTaskToken};
 use tokio::sync::oneshot;
 
@@ -144,7 +147,9 @@ pub(crate) enum UpdateResolution {
     /// The run closed with NO successor while the update was still
     /// admitted/sent — v1.31.0 aborts pre-accepted updates with
     /// `AbortedByWorkflowClosingErr` (NotFound "workflow update was aborted
-    /// by closing workflow"; abort_reason.go:25-121 @ v1.31.0).
+    /// by closing workflow"; abort_reason.go:25-121 @ v1.31.0). An update that
+    /// the worker answered only after the command that closed the run gets it with
+    /// a successor too.
     AbortedByClosingWorkflow,
     /// The run closed INTO a successor (continue-as-new / retry / cron)
     /// while the update was still admitted/sent — v1.31.0 aborts with the
@@ -356,6 +361,11 @@ impl UpdateRegistry {
                 return;
             }
             tokeira_kernel::Command::WorkflowTaskStarted(_) => false,
+            // A start that hands its first task to a waiting poll starts that task in
+            // its own commit, and no `WorkflowTaskStarted` follows. v1.32.0 admits the
+            // update before the start is written, so the first task always carries it
+            // (`service/history/api/multioperation/api.go:235-283 @ v1.32.0`).
+            tokeira_kernel::Command::StartAndUpdate(_) => false,
             tokeira_kernel::Command::WorkflowTaskCompleted(request)
             | tokeira_kernel::Command::WorkflowTaskCompletedWithRetry { request, .. }
             | tokeira_kernel::Command::WorkflowTaskCompletedWithCron { request, .. }
@@ -364,13 +374,18 @@ impl UpdateRegistry {
                 // Rejections have no history event. Resolve them before the
                 // close drain, but never remove a sent entry before a failed
                 // completion can abort it (service/history/api/respondworkflowtaskcompleted/api.go:445-470,486-492 @ v1.32.0).
+                let mut closed = false;
                 for command in &request.commands {
+                    let command = command.semantic_command();
                     if let tokeira_kernel::WorkflowCommand::ProtocolMessage {
-                        body: tokeira_kernel::UpdateProtocolBody::Rejected { update_id, failure },
+                        body:
+                            tokeira_kernel::UpdateProtocolBody::Rejected {
+                                update_id, failure, ..
+                            },
                         ..
                     }
                     | tokeira_kernel::WorkflowCommand::UpdateRejected { update_id, failure } =
-                        command.semantic_command()
+                        command
                     {
                         let waiters = self.take_entry_waiters(state.run_key, update_id);
                         self.resolve_waiters(
@@ -380,6 +395,16 @@ impl UpdateRegistry {
                             },
                         );
                     }
+                    if closed {
+                        self.abort_answered_after_close(state.run_key, command);
+                    }
+                    closed |= matches!(
+                        command,
+                        WorkflowCommand::CompleteWorkflow { .. }
+                            | WorkflowCommand::FailWorkflow { .. }
+                            | WorkflowCommand::CancelWorkflow { .. }
+                            | WorkflowCommand::ContinueAsNew { .. }
+                    );
                 }
                 if state.closed_at.is_some() {
                     return;
@@ -402,6 +427,39 @@ impl UpdateRegistry {
                 heartbeat,
             );
         }
+    }
+
+    /// Answer the callers of an update whose acceptance or response came after the
+    /// command that closed the run.
+    ///
+    /// The worker has seen the update, so a successor of the run doesn't get it:
+    /// history aborts it for the closed run before it aborts the others for the
+    /// successor (`service/history/workflow/update/update.go:527-534` and
+    /// `service/history/workflow/update/abort_reason.go:52-61 @ v1.32.0`). An
+    /// update that was accepted earlier gets the same answer either way, from
+    /// [`Self::drain_for_run`].
+    fn abort_answered_after_close(&self, run_key: RunKey, command: &WorkflowCommand) {
+        let WorkflowCommand::ProtocolMessage {
+            body:
+                UpdateProtocolBody::Accepted { update_id, .. }
+                | UpdateProtocolBody::Completed { update_id, .. }
+                | UpdateProtocolBody::ResponseWithoutOutcome { update_id, .. }
+                | UpdateProtocolBody::Unsupported { update_id, .. },
+            ..
+        } = command
+        else {
+            return;
+        };
+        let answered = {
+            let mut inner = self.inner.lock().expect("inner lock poisoned");
+            match inner.entry((run_key, update_id.clone())) {
+                std::collections::hash_map::Entry::Occupied(entry) if !entry.get().accepted => {
+                    entry.remove().waiters
+                }
+                _ => return,
+            }
+        };
+        self.resolve_waiters(answered, UpdateResolution::AbortedByClosingWorkflow);
     }
 
     /// Freeze the worker's delivery under the run fence. Registration can race

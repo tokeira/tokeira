@@ -1,0 +1,5 @@
+kind: fixed
+body: A worker's rejection of an update that the workflow doesn't know now fails the workflow task unless it carries the update's request, as in v1.32.0. It was ignored before.
+time: 2026-12-22T19:50:00+00:00
+custom:
+    Slice: 4c0b1f0e-7a52-4d0e-9a55-0d8f3f6c2b71

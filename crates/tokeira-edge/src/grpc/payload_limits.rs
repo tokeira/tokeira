@@ -972,10 +972,10 @@ mod tests {
     }
 
     #[test]
-    fn leftover_messages_keep_their_sizes_through_the_splice() {
+    fn a_message_that_no_command_names_follows_the_close_with_its_size() {
         use command::command::Attributes;
         use tokeira_proto::public::temporal::api::{
-            protocol::v1 as protocol, update::v1 as update,
+            protocol::v1 as protocol, taskqueue::v1 as taskqueue, update::v1 as update,
         };
         let input = payloads_of_size(1000);
         let result = payloads_of_size(2000);
@@ -1006,6 +1006,17 @@ mod tests {
                 sent_command(Attributes::ScheduleActivityTaskCommandAttributes(
                     command::ScheduleActivityTaskCommandAttributes {
                         activity_id: "activity".to_owned(),
+                        activity_type: Some(proto_common::ActivityType {
+                            name: "charge".to_owned(),
+                        }),
+                        task_queue: Some(taskqueue::TaskQueue {
+                            name: "queue".to_owned(),
+                            ..Default::default()
+                        }),
+                        start_to_close_timeout: Some(prost_types::Duration {
+                            seconds: 1,
+                            nanos: 0,
+                        }),
                         input: Some(input.clone()),
                         ..Default::default()
                     },
@@ -1016,7 +1027,6 @@ mod tests {
                     },
                 )),
             ],
-            // Not referenced by a command: it is spliced in before the close.
             messages: vec![protocol::Message {
                 id: "message".to_owned(),
                 protocol_instance_id: "update".to_owned(),
@@ -1032,7 +1042,7 @@ mod tests {
         let translated = translate::respond_completed_request_to_edge(request).unwrap();
         assert_eq!(translated.command_annotations.len(), 1);
         assert_eq!(
-            translated.command_annotations[&2],
+            translated.command_annotations[&1],
             tokeira_kernel::CommandAnnotations {
                 nexus_header: Default::default(),
                 event_group_markers: vec![tokeira_kernel::EventGroupMarker::Unset],
@@ -1041,19 +1051,19 @@ mod tests {
         );
         assert_eq!(translated.commands.len(), 3);
         assert!(matches!(
-            translated.commands[1],
+            translated.commands[2],
             tokeira_kernel::WorkflowCommand::ProtocolMessage { .. }
         ));
         assert_eq!(translated.command_sizes.len(), 3);
         assert_eq!(translated.command_sizes[0].payload, Some(1000));
+        assert_eq!(translated.command_sizes[1].payload, Some(2000));
         assert_eq!(
-            translated.command_sizes[1].protocol_message,
+            translated.command_sizes[2].protocol_message,
             Some(tokeira_kernel::ProtocolMessageSize {
                 body: body.encoded_len(),
                 type_name: "temporal.api.update.v1.Acceptance".to_owned(),
             })
         );
-        assert_eq!(translated.command_sizes[2].payload, Some(2000));
     }
 
     #[test]

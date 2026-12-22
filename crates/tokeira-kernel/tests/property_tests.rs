@@ -6560,6 +6560,7 @@ proptest! {
                     body: UpdateProtocolBody::Rejected {
                         update_id: "update-1".into(),
                         failure,
+                        has_request: true,
                     },
                 }],
                 eager_activities: Default::default(),
@@ -9582,6 +9583,7 @@ proptest! {
                         _ => UpdateProtocolBody::Rejected {
                             update_id: update_id.clone(),
                             failure: payload("rejected"),
+                            has_request: true,
                         },
                     };
                     let result = kernel.apply(
@@ -9936,6 +9938,7 @@ fn step_input(
                     body: UpdateProtocolBody::Rejected {
                         update_id,
                         failure: payload("rejected"),
+                        has_request: true,
                     },
                 }],
                 _ => Vec::new(),

@@ -261,6 +261,29 @@ impl WorkflowOffers {
         entry.expires_at = entry.expires_at.min(now + OFFER_LEASE);
         Some(entry.cancel.clone())
     }
+    /// Rekey a waiting offer to another version of its task queue. The home, the
+    /// revision and the expiry stay, so nothing outlives its admission. `false`
+    /// leaves it where it is: a poll has taken it, it is gone, or `queue` is full.
+    pub(crate) fn reroute(&mut self, key: OfferKey, revision: Instant, queue: &QueueKey) -> bool {
+        let full = self
+            .retained
+            .values()
+            .filter(|entry| entry.queue == *queue)
+            .count()
+            >= QUEUE_CAPACITY;
+        let Some(entry) = self
+            .by_revision
+            .get(&(key, revision))
+            .and_then(|scope| self.retained.get_mut(scope))
+        else {
+            return false;
+        };
+        if full || entry.in_flight {
+            return false;
+        }
+        entry.queue = queue.clone();
+        true
+    }
     pub(crate) fn finish(&mut self, key: OfferKey, revision: Instant) -> bool {
         let Some(scope) = self.by_revision.get(&(key, revision)).copied() else {
             return false;
@@ -454,6 +477,37 @@ mod tests {
             }
             assert!(!offers.contains(key(7)));
         }
+    }
+
+    #[test]
+    fn a_rerouted_offer_keeps_its_revision_expiry_and_queue_limit() {
+        let mut offers = WorkflowOffers::default();
+        let (now, home) = (Instant::now(), home(0));
+        let last = QUEUE_CAPACITY as u16;
+        let revisions: Vec<_> = (0..=last)
+            .map(|id| admit(&mut offers, id, &home, now, 1, None).1)
+            .collect();
+        let revision = |id: u16| revisions[usize::from(id)];
+        // Queue 0 holds its limit, and queue 1 the last offer.
+        assert!(!offers.reroute(key(last), revision(last), &queue(0)));
+        assert!(offers.reroute(key(0), revision(0), &queue(1)));
+        assert!(offers.reroute(key(last), revision(last), &queue(0)));
+        assert!(
+            !offers.reroute(key(0), revision(1), &queue(1)),
+            "no such revision"
+        );
+
+        offers.take(key(1), revision(1), now).unwrap();
+        assert!(
+            !offers.reroute(key(1), revision(1), &queue(1)),
+            "a poll holds it"
+        );
+        assert_eq!(
+            offers.retire_ready_queue(&home, &queue(1)),
+            vec![(key(0), revision(0))]
+        );
+        assert_eq!(offers.expire(now + READY_RETENTION).len(), QUEUE_CAPACITY);
+        assert_eq!(offers.bytes, 0);
     }
 
     proptest! {

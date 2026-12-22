@@ -594,6 +594,46 @@ each version started serving traffic and why a requested update failed.
     receives no traffic
     (`service/history/api/multioperation/api.go:344-374` and
     `service/worker/workerdeployment/workflow.go:869-888,946-965,1031-1049,1371-1406 @ v1.32.0`).
+11. WHEN only a version's pollers can still stop its deletion, THE registry
+    SHALL ask the home of each task queue registered for the version whether
+    a worker of the version polled it in the last five minutes. Only a poll
+    for a type of task that the version registered for that queue counts:
+    workflow, activity or Nexus. THE registry SHALL ask all the homes at the
+    same time and SHALL wait at most two seconds for them. For example, a
+    version whose workers all poll node A cannot be deleted through node B,
+    not even if they poll for Nexus tasks only
+    (`service/worker/workerdeployment/version_activities.go:156-187` and
+    `service/worker/workerdeployment/version_workflow.go:555-567,665-692 @ v1.32.0`).
+12. IF a home reports a poll, THEN THE registry SHALL refuse the deletion with
+    `FAILED_PRECONDITION`. IF a home does not answer and none reports a poll,
+    THEN THE registry SHALL refuse it with `UNAVAILABLE`. Both SHALL leave the
+    deployment as it was. A node that does not know the question, or that is
+    not the queue's home, counts as one that does not answer.
+13. WHEN the server deletes the oldest version to make room, THE registry
+    SHALL pass over a version that was polled or whose homes did not all
+    answer, and SHALL ask about all the versions that could go in one round
+    (`service/worker/workerdeployment/workflow.go:1574-1590 @ v1.32.0`).
+14. A workflow, activity or Nexus poll on a sticky queue SHALL register its
+    version for the normal task queue that the poll names, and never for the
+    sticky queue. For example, a version with 200 workers, each with its own
+    sticky queue, has one workflow task queue. A poll on a sticky queue SHALL
+    NOT stop the deletion of its version, because only polls of a registered
+    queue count. A sticky queue that an earlier release stored with a version
+    is still registered: until the version is deleted, it counts toward the
+    limit of task queues and a recent poll of it stops the deletion
+    (`service/matching/physical_task_queue_manager.go:820-822` and
+    `common/tqid/task_queue_id.go:180-185,300-302 @ v1.32.0`).
+15. WHEN a query is pinned to a drained version, THE runtime SHALL ask the
+    home of the workflow's task queue for polls of that version for workflow
+    tasks. THE runtime SHALL refuse the query as having no workers only if
+    that home answers that there were none
+    (`service/matching/task_queue_partition_manager.go:2418-2449 @ v1.32.0`).
+16. IF a worker adds a task queue to a version while the homes are asked, THEN
+    THE registry SHALL ask once more, about that queue and about every
+    version that still lacks an answer. An answer to the second question
+    SHALL count as one to the first. THE registry SHALL NOT ask a third time,
+    and SHALL treat what is still open as a home that does not answer. One
+    request therefore waits at most four seconds for the homes.
 
 ### Requirement 11: Version compute status
 
@@ -957,6 +997,44 @@ so that traffic and pinned workflow notifications agree.
     `service/frontend/workflow_handler.go:3398-3404`,
     `common/nexus/failure.go:415-422` and
     `common/nexus/nexusrpc/server.go:158-159 @ v1.32.0`).
+18. WHEN a queue's routing changes, THE runtime SHALL give each workflow
+    task and each activity that waits there, under any version, to the version
+    that it now routes to: a pinned task to its pin, any other task to the
+    version selected for its workflow ID, or to unversioned workers when the
+    routing names no version. For example, when green ramps to 25% over 40
+    waiting unversioned tasks, green receives those whose workflow IDs the ramp
+    selects and unversioned workers receive the rest. When blue then becomes
+    current it receives the rest and green keeps its share
+    (`service/matching/task_queue_partition_manager.go:889-950,2122-2267,2460-2487 @ v1.32.0`).
+19. WHEN a poll takes a workflow task that no longer routes to the poll's
+    version, THE runtime SHALL keep the poll waiting. IF the poll's node owns
+    the run, THEN THE runtime SHALL offer the task at once to the version that
+    it routes to. IF another node owns the run, THEN that node SHALL refuse the
+    start and the next discovery pass, about a second later, SHALL offer the
+    task to that version. A task offered to the worker that caches its
+    run SHALL move only to another named version and only while the run is not
+    pinned. For example, a cached task on blue goes to green's workers once
+    green is current, and stays with blue when current is unset
+    (`service/matching/task_queue_partition_manager.go:2168-2172,2214-2224,2263-2267 @ v1.32.0`).
+20. WHEN moving waiting tasks, THE runtime SHALL read each waiting
+    run at most once for each change of the queue's routing that a node
+    observes, however many polls arrive, and SHALL NOT hold up polls, starts
+    or the routing change while it reads. WHEN routing changes again before
+    every task has moved, THE runtime SHALL route all the waiting tasks by the
+    later change and stop applying the earlier one after at most one more run
+    read. For example, when a ramp goes from 25% to 50% while the first tasks
+    are moving, every task that 50% selects goes to the ramp's workers at once.
+21. WHEN routing an activity of a pinned run, THE runtime SHALL keep it on the
+    pin if that version's workers have polled the activity's queue, and
+    otherwise route it as that queue's own current and ramping versions say. The
+    first poll of the pin on that queue changes the queue's routing. WHEN an
+    activity's run has a higher routing revision than the version that its
+    queue selects, and that version belongs to the run's own deployment, THE
+    runtime SHALL route the activity to the run's version with the run's
+    revision. For example, the activities of a run that has just moved to green
+    stay with green while their queue still names blue
+    (`service/history/worker_versioning_util.go:213-225` and
+    `service/matching/task_queue_partition_manager.go:2156-2240,2355-2374 @ v1.32.0`).
 
 ### Requirement 17: Worker Deployment conflict tokens
 

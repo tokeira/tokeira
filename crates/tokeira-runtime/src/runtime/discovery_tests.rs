@@ -15,8 +15,16 @@ pub(super) fn runtime(
     store: Arc<InMemoryStore>,
     _home: QueueHome,
 ) -> TokeiraRuntime<InMemoryStore> {
+    runtime_over(store, tokeira_clock::system_clock())
+}
+
+/// A node that serves all eight shards of `repo`.
+pub(super) fn runtime_over<R: RunRepository + 'static>(
+    repo: Arc<R>,
+    clock: Arc<dyn tokeira_clock::Clock>,
+) -> TokeiraRuntime<R> {
     let runtime = TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
-        store,
+        repo,
         1,
         LaneConfig::default(),
         TimerScannerConfig::default(),
@@ -31,7 +39,7 @@ pub(super) fn runtime(
         "127.0.0.1:0".into(),
         false,
         None,
-        tokeira_clock::system_clock(),
+        clock,
     );
     {
         let mut owner = runtime.shard_owner.write().unwrap();

@@ -307,6 +307,64 @@ async fn every_public_method_authorizes_before_validation() {
     }
 }
 
+/// An unsupported client hears of it after a denial, a missing namespace or an
+/// unreadable token, and before anything else that is wrong with its request
+/// (service/frontend/fx.go:294-314 @ v1.32.0).
+#[tokio::test]
+async fn every_public_method_checks_the_client_before_validation() {
+    let probe = Arc::new(AdmissionProbe::default());
+    let workflow = probe.service(false).into_service();
+    let operator =
+        operator(&probe, Arc::new(InMemoryOperatorApi::new("local", "test"))).into_service();
+    let unsupported = (
+        Code::FailedPrecondition,
+        "Client version 2.0.0 is not supported. Server supports temporal-go versions: <2.0.0",
+    );
+    for method in methods() {
+        let name = method.name();
+        let path = path(&method);
+        let namespace = method.input().get_field_by_name("namespace");
+        // Describe and Delete look the name up in their handlers.
+        let resolved = namespace.is_some()
+            && !["RegisterNamespace", "DescribeNamespace", "DeleteNamespace"].contains(&name);
+        let token = method.input().get_field_by_name("task_token").is_some();
+        let mut body = hostile_message(method.input(), 3);
+        for (deny, target) in [(true, NAMESPACE), (false, "missing"), (false, NAMESPACE)] {
+            let expected = if deny {
+                (Code::PermissionDenied, DENIED)
+            } else if target == "missing" && resolved {
+                (Code::NotFound, "Namespace missing is not found.")
+            } else if token {
+                (Code::InvalidArgument, "Error deserializing task token.")
+            } else {
+                unsupported
+            };
+            probe
+                .policy
+                .set(if deny { Mode::Deny } else { Mode::Allow });
+            if let Some(field) = &namespace {
+                body.set_field(field, Value::String(target.into()));
+            }
+            let mut request = wire_request(&path, &body);
+            let headers = request.headers_mut();
+            headers.insert("client-name", "temporal-go".parse().unwrap());
+            headers.insert("client-version", "2.0.0".parse().unwrap());
+            let response = if method.parent_service().full_name() == WORKFLOW {
+                workflow.clone().oneshot(request).await.unwrap()
+            } else {
+                operator.clone().oneshot(request).await.unwrap()
+            };
+            let case = format!("{path} deny={deny} namespace={target:?}");
+            let status = Status::from_header_map(response.headers())
+                .unwrap_or_else(|| panic!("unexpected success for {case}"));
+            assert_eq!((status.code(), status.message()), expected, "{case}");
+            // The probe checks the order of each call by itself.
+            probe.policy.take();
+            probe.reads.lock().unwrap().clear();
+        }
+    }
+}
+
 #[tokio::test]
 async fn describe_by_id_authorizes_the_empty_name_before_loading() {
     let probe = Arc::new(AdmissionProbe::default());

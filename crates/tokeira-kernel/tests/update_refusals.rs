@@ -310,6 +310,7 @@ fn rejected(update_id: &str) -> UpdateProtocolBody {
     UpdateProtocolBody::Rejected {
         update_id: update_id.into(),
         failure: Payload::new(b"rejected".to_vec()),
+        has_request: true,
     }
 }
 

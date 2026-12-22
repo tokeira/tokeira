@@ -463,6 +463,57 @@ then the token. Transfer needs no permission from the existing manager
 (`service/worker/workerdeployment/workflow.go:1163-1206,1250-1258,1284-1299`
 and `service/worker/workerdeployment/client.go:309-322,1102-1109 @ v1.32.0`).
 
+#### Pollers of a version on other nodes
+
+A poll is accepted only by the home of its task queue, and only that node
+records it, in memory. That holds for workflow, activity and Nexus polls and
+for sticky queues, whose names have homes of their own. The queues of one
+version can therefore have their polls on several nodes, while any node can
+serve a deletion.
+
+The node that serves it checks what the deployment's record can tell it
+first: the routing, the manager and the drainage. Then it reads its own
+record of polls, and asks the homes of the version's other queues. It finds
+them with the placement that also decides which node accepts a poll. The
+question is one internal call, `FindPolledBuilds`, with the credentials,
+limits and handlers of a workflow task offer. It reads memory and changes
+nothing. It gives each queue with the types of task that the version
+registered for it, since Temporal looks for pollers of those types only
+(`service/worker/workerdeployment/version_activities.go:159-170 @ v1.32.0`).
+One request holds up to 100 queues and 12 KiB of their names, so that the
+largest version needs a few requests to one home. All homes are asked at the same
+time, and together they have two seconds. Nothing is written when a worker
+polls, and nodes exchange nothing until a deletion needs it.
+
+No answer is not the same as no pollers. The deletion is refused with an
+error that can be retried, as Temporal fails one whose describe call failed
+(`service/worker/workerdeployment/version_workflow.go:665-692` and
+`service/worker/workerdeployment/client.go:1099-1112 @ v1.32.0`). Temporal
+retries the describe calls five times first and then returns `INTERNAL`.
+Tokeira returns `UNAVAILABLE` at once, which clients retry by themselves.
+
+The check runs inside the update that replaces the deployment's record, and
+that can't wait for another node. An update that needs an answer refuses and
+notes the question. The registry then asks, reads the record again and
+validates again. A queue that a worker added in the meantime is a new
+question. So a deletion is never decided on a record that has changed since.
+The registry asks at most twice. The second time covers the new queue and
+whatever got no answer the first time. If the record then holds yet another
+queue, the deletion is refused as if a home hadn't answered. Otherwise,
+workers that keep adding queues could hold it up without end.
+
+A node that has just become a queue's home knows of no polls until a worker
+polls it. A worker polls again when its long poll ends, which is within a
+minute or so, and at once when its connection to the old home breaks. In that
+time a version can be deleted although it has workers. Temporal has the same
+gap, because the history belongs to the loaded queue
+(`service/matching/poller_history.go:30-51 @ v1.32.0`). The version's next
+poll registers it again.
+
+A query pinned to a drained version has the same question for one queue. It
+runs on the home of the run, which need not be the home of the queue. Without
+an answer the query goes on, since a worker may be there to take it.
+
 #### Deployment conflict tokens
 
 A deployment token lets an operator detect another configuration change.
@@ -789,6 +840,59 @@ measured from scheduling or start
 (`components/nexusoperations/executors.go:220-229,253,716-726 @ v1.32.0`).
 
 A Nexus queue description returns its own routing.
+
+**Waiting workflow and activity tasks.** Matching spools an unpinned task in
+the task queue's one default backlog and selects its version when it
+dispatches it, and again on every routing change
+(`service/matching/task_queue_partition_manager.go:889-950,2236-2239,2460-2487 @ v1.32.0`).
+Tokeira's broker parks a task under the version it routes to when it is
+offered, so a routing change has to move the offers that already wait. Three
+steps do that, and all of them use the function that routes a new task, so no
+step can select differently: `routed_queue` for a workflow task and
+`routed_activity_queue` for an activity.
+- **On a change or a versioned poll.** A change of the current or ramping
+  version, and every poll of a named version, compares the queue's routing
+  with the routing that its waiting tasks were last checked against. An
+  activity queue's routing includes the versions that have polled it, which
+  decide where the activities of pinned runs go.
+  If they differ, the runtime takes a list of those tasks under every
+  version, reads their runs in the background and moves each task whose
+  route changed. The move keeps the task's place in the delivery order, its
+  age and its expiry, and wakes the polls it concerns. A moved activity also
+  takes the revision of the new decision, which its start compares with the
+  run's own. When routing changes again meanwhile, the later
+  change takes its own list. The broker moves tasks only for the latest
+  listing of the registry, so the earlier work stops at its next task and
+  can't take one away from the later list.
+- **When a poll takes a workflow task.** The start reads the run and the
+  routing anyway. If the task now routes elsewhere, the poll waits on. The
+  node that owns the run offers the task there at once. When the owner is
+  another node, it only answers that the offer no longer holds, as it does for
+  a task that has started, so the poll's node learns no destination and
+  discovery offers the task there about a second later. This step catches a
+  task offered by a node that still held the old routing.
+- **Discovery.** An offer lasts five seconds and discovery then routes the
+  task again from its dispatch row, so a node that saw no poll and no change
+  still corrects itself.
+
+A worker that caches a run is offered its tasks on its own queue. Matching
+sends such a task back to the normal queue when the workflow's version differs
+from the selected one, and leaves it alone when the run is pinned or no
+version is selected
+(`service/matching/task_queue_partition_manager.go:2168-2172,2214-2224,2263-2267 @ v1.32.0`).
+The second step applies the same rule. A speculative task leaves the cache
+without the cache's deadline. Its run's owner times it out after its schedule
+to start limit wherever it waits, and schedules an ordinary task instead. The
+run's normal queue can have its home on another node. The run's owner then
+delivers the task there: its sweep of cached tasks makes the same check every
+second.
+
+An unchanged routing costs a versioned poll one comparison under the broker's
+lock. A change costs one run read for each waiting task, one after another
+and outside that lock, so it doesn't compete with starts for connections.
+
+A start that finds a waiting poll follows the same routing: see the
+`reserved-poll-handoff` spec.
 
 **Stored fields and cost.** `StoredWorkerDeployment.queue_routing` maps a
 `VersionTaskQueue` (family name and type) to one `StoredQueueRouting`.
@@ -1290,12 +1394,25 @@ also selects that worker. Two absent versions match. An independent
 unversioned activity leaves a workflow whose queue selects v1 on v1.
 The runtime commits the move under the run's fence, clears sticky affinity,
 replaces an unstarted normal task or schedules a missing task, and drops the
-activity offer. It also drops later offers during the move. Both refusals
+activity offer. Until the move ends, publication, eligibility and discovery
+offer no activity of the run: all three take their offers from
+`ActivityQueueOffer::from_state`, which has none for a run that is moving. An
+offer that already waits is dropped when a poll takes it. Both refusals
 correspond to `ActivityStartDuringTransition` in history and produce no
 activity start for the worker
 (`service/history/api/recordactivitytaskstarted/api.go:71-91,198-248`,
 `service/history/workflow/mutable_state_impl.go:9741-9792,9861-9892`
 and `service/matching/matching_engine.go:1067-1083 @ v1.32.0`).
+
+Two things end the move and publish the activities again: a workflow task
+completion by the target's worker, and an override that changes the run's
+effective version or behavior. A workflow task that fails or times out, and a
+move that changes its target, leave them held
+(`service/history/workflow/workflow_task_state_machine.go:1337-1405` and
+`service/history/workflow/mutable_state_impl.go:6038-6064,9735-9789 @ v1.32.0`).
+The activities' dispatch rows stay throughout, so after a lost publication, a
+restart or a change of owner, discovery offers them within one pass of the end
+of the move.
 
 The kernel applies a recorded completion before deciding sticky affinity.
 The event can use the deprecated deployment to clear a matching transition.
@@ -1540,6 +1657,15 @@ inherited ID, assignment, most recent stamp and workflow task directive
 for each continue-as-new, retry and cron start, including timeouts.
 
 **Validates: Requirements 20.9, 20.10, 20.11**
+
+### Property 18: Waiting tasks follow the routing
+
+*For any* set of waiting workflow tasks and activities, and any sequence of
+changes of the current or ramping version, each version's workers SHALL receive
+exactly the tasks that the last change routes to that version, and no task SHALL
+be lost or delivered twice.
+
+**Validates: Requirements 16.18, 16.19, 16.20, 16.21**
 
 ## Worker information on start, completion and Describe
 

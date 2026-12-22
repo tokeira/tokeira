@@ -17,7 +17,7 @@ use tokeira_types::{
 
 use super::{TokeiraRuntime, add_dispatch_stat};
 use crate::{
-    NexusQueueKey, PollMatch, PriorityBacklogStats, RegistryError, VersionView,
+    HeldQueueStats, NexusQueueKey, PollMatch, PriorityBacklogStats, RegistryError, VersionView,
     aggregate_priority_stats,
     deployment_registry::{DeploymentRegistry, queue_routing, task_queue_family_name},
     discovery::PAGE_SIZE,
@@ -88,6 +88,22 @@ fn membership(
     VersionTaskQueue {
         name: task_queue_family_name(&task_queue.0).to_owned(),
         task_queue_type,
+    }
+}
+
+/// The queue of the work on `queue` that is bound to no version. The kind has no
+/// Nexus, whose broker has keys of its own.
+fn unversioned_queue(namespace_id: NamespaceId, queue: &VersionTaskQueue) -> QueueKey {
+    QueueKey {
+        namespace_id,
+        task_queue: TaskQueueName(queue.name.clone()),
+        task_kind: if queue.task_queue_type == DeploymentTaskQueueType::Activity {
+            TaskKind::Activity
+        } else {
+            TaskKind::Workflow
+        },
+        deployment: None,
+        build_id: None,
     }
 }
 
@@ -356,7 +372,12 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 .map(|id| (id, PriorityBacklogStats::new()))
                 .collect());
         }
-        Ok(self.version_stats(queue, task_queue_type, &versions).await)
+        let held = self
+            .held_stats(task_queue_type, versions.members.values())
+            .await;
+        Ok(self
+            .version_stats(queue, task_queue_type, &versions, held)
+            .await)
     }
 
     /// The poller scaling decision for a workflow poll on `queue` that matched,
@@ -415,26 +436,54 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             return Ok(());
         };
         let deployments = registry.stats_deployments(namespace_id).await?;
-        let id = format_external_version_string(&view.deployment_name, &view.build_id);
+        let version = WorkerDeploymentVersionKey {
+            deployment_name: view.deployment_name.clone(),
+            build_id: view.build_id.clone(),
+        };
+        let queues = view
+            .task_queues
+            .iter()
+            .map(|membership| membership.task_queue.clone())
+            .collect();
+        // Each queue's rates are on its home. Temporal asks there too, and fails
+        // the describe if one home fails
+        // (service/matching/matching_engine.go:1744-1768 @ v1.32.0). Here a queue
+        // without an answer still shows its stored backlog.
+        let mut elsewhere = registry
+            .stats_held_elsewhere(namespace_id, &version, &queues)
+            .await;
+        let id = version_id(&version);
         for membership in &mut view.task_queues {
             let task_queue_type = membership.task_queue.task_queue_type;
-            let task_kind = match task_queue_type {
-                DeploymentTaskQueueType::Activity => TaskKind::Activity,
-                DeploymentTaskQueueType::Workflow | DeploymentTaskQueueType::Nexus => {
-                    TaskKind::Workflow
-                }
-                DeploymentTaskQueueType::Unspecified => continue,
-            };
-            let queue = QueueKey {
-                namespace_id,
-                task_queue: TaskQueueName(membership.task_queue.name.clone()),
-                task_kind,
-                deployment: None,
-                build_id: None,
-            };
+            let queue = unversioned_queue(namespace_id, &membership.task_queue);
             let versions = Versions::for_queue(&queue, task_queue_type, &deployments);
+            let held = match elsewhere.remove(&membership.task_queue) {
+                Some([unversioned, own]) => {
+                    let mut held =
+                        BTreeMap::from([(String::new(), unversioned), (id.clone(), own)]);
+                    // The other versions don't show here, and get no part of what
+                    // this one shows.
+                    versions
+                        .members
+                        .keys()
+                        .map(|id| held.remove(id).unwrap_or_default())
+                        .collect()
+                }
+                None if self.is_queue_home(namespace_id, &membership.task_queue.name) => {
+                    self.held_stats(task_queue_type, versions.members.values())
+                        .await
+                }
+                // The home gave no answer. If this node was the home before, its
+                // memory still has the rates of that time, which say nothing of
+                // the queue now.
+                None => versions
+                    .members
+                    .values()
+                    .map(|_| HeldQueueStats::default())
+                    .collect(),
+            };
             let bands = self
-                .version_stats(&queue, task_queue_type, &versions)
+                .version_stats(&queue, task_queue_type, &versions, held)
                 .await
                 .remove(&id)
                 .unwrap_or_default();
@@ -444,33 +493,95 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         Ok(())
     }
 
+    /// What this node's memory has on `queues` for `version`: for each queue, the
+    /// statistics of the work that is bound to no version, then the version's own.
+    /// `None` unless this node is the active home of every queue, because only a
+    /// queue's home counts its tasks.
+    pub async fn version_stats_held_here(
+        &self,
+        namespace_id: NamespaceId,
+        version: &WorkerDeploymentVersionKey,
+        queues: &[VersionTaskQueue],
+    ) -> Option<Vec<[HeldQueueStats; 2]>> {
+        if !queues
+            .iter()
+            .all(|queue| self.is_queue_home(namespace_id, &queue.name))
+        {
+            return None;
+        }
+        let mut answers = Vec::with_capacity(queues.len());
+        for queue in queues {
+            let unversioned = unversioned_queue(namespace_id, queue);
+            let own = QueueKey {
+                deployment: Some(DeploymentId(version.deployment_name.0.clone())),
+                build_id: Some(BuildId(version.build_id.0.clone())),
+                ..unversioned.clone()
+            };
+            let held = self
+                .held_stats(queue.task_queue_type, [&unversioned, &own].into_iter())
+                .await;
+            answers.push(held.try_into().expect("one answer for each of two queues"));
+        }
+        Some(answers)
+    }
+
     async fn version_stats(
         &self,
         queue: &QueueKey,
         task_queue_type: DeploymentTaskQueueType,
         versions: &Versions,
+        held: Vec<HeldQueueStats>,
     ) -> TaskQueueVersionStats {
-        let mut stats = if task_queue_type == DeploymentTaskQueueType::Nexus {
-            self.nexus_stats(&versions.members).await
-        } else {
-            self.physical_stats(queue, &versions.members).await
-        };
+        let mut stats = self
+            .physical_stats(queue, task_queue_type, &versions.members, held)
+            .await;
         versions.attribute(&mut stats);
         stats
     }
 
-    // Nexus work goes straight to a waiting poller and is never stored, so its
-    // queues have rates and no backlog
-    // (service/matching/physical_task_queue_manager.go:617-624,663-705 @ v1.32.0).
-    async fn nexus_stats(&self, members: &BTreeMap<String, QueueKey>) -> TaskQueueVersionStats {
-        let queues = members.values().map(|member| NexusQueueKey {
-            namespace_id: member.namespace_id,
-            task_queue: member.task_queue.clone(),
-            deployment: member.deployment.clone(),
-            build_id: member.build_id.clone(),
-        });
-        let rates = self.nexus_task_broker.rates_by_priority(queues).await;
-        members.keys().cloned().zip(rates).collect()
+    /// What this node's memory has on each of `queues`, in the order given.
+    async fn held_stats<'a>(
+        &self,
+        task_queue_type: DeploymentTaskQueueType,
+        queues: impl Iterator<Item = &'a QueueKey> + Send,
+    ) -> Vec<HeldQueueStats> {
+        let mut held = Vec::new();
+        match task_queue_type {
+            // Broker snapshots omit retained offers. Their dispatch rows
+            // remain authoritative until start, even after handout.
+            DeploymentTaskQueueType::Workflow => {
+                for queue in queues {
+                    held.push(self.broker.backlog_stats_by_priority(queue).await.into());
+                }
+            }
+            DeploymentTaskQueueType::Activity => {
+                for queue in queues {
+                    let (bands, rate_limited) = self
+                        .activity_broker
+                        .volatile_backlog_stats_by_priority(queue)
+                        .await;
+                    held.push(HeldQueueStats {
+                        bands,
+                        rate_limited,
+                    });
+                }
+            }
+            DeploymentTaskQueueType::Nexus => {
+                let queues = queues.map(|queue| NexusQueueKey {
+                    namespace_id: queue.namespace_id,
+                    task_queue: queue.task_queue.clone(),
+                    deployment: queue.deployment.clone(),
+                    build_id: queue.build_id.clone(),
+                });
+                let rates = self.nexus_task_broker.rates_by_priority(queues).await;
+                held.extend(rates.into_iter().map(HeldQueueStats::from));
+            }
+            // A version registers no queue without a type.
+            DeploymentTaskQueueType::Unspecified => {
+                held.extend(queues.map(|_| HeldQueueStats::default()));
+            }
+        }
+        held
     }
 
     /// Observe one physical source before assigning any unversioned shares.
@@ -479,41 +590,42 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         queue: &QueueKey,
     ) -> PriorityBacklogStats {
         let id = queue_id(queue);
+        let task_queue_type = task_queue_type(queue.task_kind);
         let members = BTreeMap::from([(id.clone(), queue.clone())]);
-        self.physical_stats(queue, &members)
+        let held = self
+            .held_stats(task_queue_type, std::iter::once(queue))
+            .await;
+        self.physical_stats(queue, task_queue_type, &members, held)
             .await
             .remove(&id)
             .unwrap_or_default()
     }
 
+    /// Add the stored tasks of one queue to what its home holds of each member.
     async fn physical_stats(
         &self,
         queue: &QueueKey,
+        task_queue_type: DeploymentTaskQueueType,
         members: &BTreeMap<String, QueueKey>,
+        held: Vec<HeldQueueStats>,
     ) -> TaskQueueVersionStats {
         let mut stats = BTreeMap::new();
         let mut limited = Vec::new();
-        for (id, member) in members {
-            // Broker snapshots omit retained offers. Their dispatch rows
-            // remain authoritative until start, even after handout.
-            let bands = match queue.task_kind {
-                TaskKind::Workflow => self.broker.backlog_stats_by_priority(member).await,
-                TaskKind::Activity => {
-                    let (bands, rate_limited) = self
-                        .activity_broker
-                        .volatile_backlog_stats_by_priority(member)
-                        .await;
-                    if rate_limited {
-                        limited.push(id);
-                    }
-                    bands
-                }
-            };
-            stats.insert(id.clone(), bands);
+        for (id, held) in members.keys().zip(held) {
+            if held.rate_limited {
+                limited.push(id);
+            }
+            stats.insert(id.clone(), held.bands);
         }
-        let result = match queue.task_kind {
-            TaskKind::Workflow => self.workflow_stats(queue, members, &mut stats).await,
-            TaskKind::Activity => self.activity_stats(queue, &mut stats).await,
+        let result = match task_queue_type {
+            DeploymentTaskQueueType::Workflow => {
+                self.workflow_stats(queue, members, &mut stats).await
+            }
+            DeploymentTaskQueueType::Activity => self.activity_stats(queue, &mut stats).await,
+            // Nexus work goes straight to a waiting poller and is never stored, so
+            // its queues have rates and no backlog
+            // (service/matching/physical_task_queue_manager.go:617-624,663-705 @ v1.32.0).
+            DeploymentTaskQueueType::Nexus | DeploymentTaskQueueType::Unspecified => Ok(()),
         };
         if let Err(error) = result {
             tracing::warn!(?error, ?queue, "failed to read dispatch statistics");

@@ -8,6 +8,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
+use tokeira_config::ConfigStorageKind;
+use tokeira_edge::{ClusterInfo, OperatorApi as _, grpc::translate::cluster_info_to_proto};
 use tokeira_proto::{
     common,
     enums::{CommandType, EventType, IndexedValueType},
@@ -53,7 +55,7 @@ async fn list_clusters_uses_the_running_engines_configuration() {
             address: String::new(),
             http_address: String::new(),
             history_shard_count: 8,
-            initial_failover_version: 0,
+            initial_failover_version: 1,
             is_replication_enabled: false,
             is_connection_enabled: true,
         }]
@@ -70,10 +72,14 @@ async fn list_clusters_uses_the_running_engines_configuration() {
         .await
         .unwrap();
     assert_eq!(
-        api::GetClusterInfoResponse::decode(info.proto.as_slice())
-            .unwrap()
-            .cluster_name,
-        page.clusters[0].cluster_name
+        api::GetClusterInfoResponse::decode(info.proto.as_slice()).unwrap(),
+        cluster_info_to_proto(ClusterInfo {
+            cluster_name: "north".into(),
+            address: String::new(),
+            version: tokeira_build_info::SERVER_VERSION.into(),
+            shard_count: 8,
+            store: "in-memory".into(),
+        })
     );
     let last = engine
         .endpoint()
@@ -85,6 +91,30 @@ async fn list_clusters_uses_the_running_engines_configuration() {
         Default::default()
     );
     engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cluster_information_follows_the_configuration() {
+    for (storage, store) in [
+        (ConfigStorageKind::InMemory, "in-memory"),
+        (ConfigStorageKind::Dsql, "dsql"),
+    ] {
+        let mut config = crate::TokeiraConfig::default();
+        config.infrastructure.storage = storage;
+        config.infrastructure.cluster_name = "north".into();
+        config.infrastructure.placement.shard_count = 8;
+        let catalog = crate::operator_catalog(&config, "127.0.0.1:7233".parse().unwrap()).unwrap();
+        assert_eq!(
+            catalog.cluster_info().await.unwrap(),
+            ClusterInfo {
+                cluster_name: "north".into(),
+                address: "127.0.0.1:7233".into(),
+                version: tokeira_build_info::SERVER_VERSION.into(),
+                shard_count: 8,
+                store: store.into(),
+            }
+        );
+    }
 }
 
 #[test]

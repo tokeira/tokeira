@@ -1553,6 +1553,10 @@ pub struct ReservedPollerIdentity {
     /// Eager callers have no matching poll and supply no stamp.
     #[serde(skip)]
     pub worker_version: Option<WorkerVersionStamp>,
+    /// The routing answer that chose the poll. An eager first task bypasses
+    /// matching and has none.
+    #[serde(skip)]
+    pub target: Option<ReservedStartTarget>,
 }
 
 impl From<WorkerIdentity> for ReservedPollerIdentity {
@@ -1560,8 +1564,26 @@ impl From<WorkerIdentity> for ReservedPollerIdentity {
         Self {
             identity,
             worker_version: None,
+            target: None,
         }
     }
+}
+
+/// What a start records for the poll that its lane reserved.
+///
+/// It holds the operands that [`StartWorkflowTaskRequest`] gives a published
+/// task's start, taken from the one reading of the queue's routing that also
+/// chose the poll. The run, its Started event and the poll therefore agree even
+/// if routing changes before the commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReservedStartTarget {
+    /// The move to the poll's version, with the revision it dispatched at.
+    /// `None` when the run is already there, or is pinned.
+    pub deployment_transition: Option<(crate::VersionTarget, i64)>,
+    /// The version that the queue routes this workflow to.
+    pub target_deployment_version: Option<crate::WorkerDeploymentVersionRef>,
+    /// The routing revision of that version.
+    pub target_revision_number: i64,
 }
 
 /// Deprecated structured worker-version stamp reported by an SDK.
@@ -2499,7 +2521,16 @@ pub enum UpdateProtocolBody {
         meta_update_id: Option<String>,
     },
     /// The worker rejected the update.
-    Rejected { update_id: String, failure: Payload },
+    Rejected {
+        update_id: String,
+        failure: Payload,
+        /// Whether the rejection echoed the update's request. v1.32.0 brings an
+        /// update that it doesn't know back from that request, and answers not
+        /// found without one (`TryResurrect`,
+        /// `service/history/workflow/update/registry.go:254-265 @ v1.32.0`). The
+        /// request itself is of no use here, because a rejection records nothing.
+        has_request: bool,
+    },
     /// A `ProtocolMessageCommand` referenced a message id that was not present
     /// in the completion's message set. The edge cannot resolve a body, so it
     /// forwards this sentinel; the kernel rejects the completion with
@@ -2519,6 +2550,23 @@ pub enum UpdateProtocolBody {
         /// As [`Self::Completed`]'s `meta_update_id`.
         meta_update_id: Option<String>,
     },
+    /// A message whose body the edge could not read. The kernel fails the
+    /// workflow task with `message` when it reaches this one, so the refusal of
+    /// an earlier command answers first
+    /// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:391-436
+    /// @ v1.32.0).
+    Unreadable {
+        /// The update that the message is for. `None` when its body belongs to
+        /// another protocol, which is refused before any update is looked up.
+        update_id: Option<String>,
+        message: String,
+    },
+    /// A message of a type that no worker sends, such as a request. The kernel
+    /// fails the workflow task with `message` if the run knows the update, and
+    /// otherwise because it doesn't: only an acceptance or a rejection brings an
+    /// update back (`service/history/workflow/update/registry.go:254-266` and
+    /// `service/history/workflow/update/update.go:536-546 @ v1.32.0`).
+    Unsupported { update_id: String, message: String },
 }
 
 /// Request from the timer scanner when a timer's deadline
@@ -2819,6 +2867,10 @@ pub enum WorkflowCommand {
     /// it (api.go:304-365 @ v1.32.0). `on_timeout` is the refusal for that
     /// text alone. The kernel raises it only if the timeout records the
     /// request's sticky affinity; otherwise the timeout answers.
+    ///
+    /// It also stands in for a protocol message that names no protocol. There it
+    /// can follow other commands, and it is raised when it is reached
+    /// (workflow_task_completed_handler.go:395-398 @ v1.32.0).
     RefusedOnReceipt {
         message: String,
         on_timeout: Option<String>,

@@ -1,0 +1,5 @@
+kind: fixed
+body: After a workflow moves to a new worker version, its activities stay with that version even if their task queue has not yet heard of the change.
+time: 2026-12-22T11:00:00+00:00
+custom:
+    Slice: d36e7903-93c4-49d8-949d-bd608098b2bf

@@ -63,3 +63,35 @@ without relying on a versioning rule.
 3. WHEN shutdown cancellation applies, THE edge SHALL remove the worker's
    observations for the queue family. Repeating shutdown with no
    outstanding poll SHALL succeed.
+4. WHEN another node is the home of the sticky queue, THE edge SHALL tell
+   that home, which SHALL then offer the queue's tasks to the worker no
+   longer. The next workflow task for the queue SHALL go to the normal
+   queue at once. One that already waits in the sticky queue SHALL follow
+   within about two seconds, or some seconds later when more than 64 such
+   tasks wait in its shard. Neither SHALL wait for its
+   schedule-to-start timeout. For example, a worker polls node A and is
+   shut down through node B. It gets no further task, and another worker
+   on the normal queue takes the next one. v1.32.0 unloads the sticky
+   queue on its owner for the same reason
+   (`service/frontend/workflow_handler.go:3006-3068` and
+   `ForceUnloadTaskQueuePartition`,
+   `service/matching/matching_engine.go @ v1.32.0`).
+5. THE edge SHALL wait at most two seconds for the home. IF the home does
+   not answer in that time, THE edge SHALL return `DEADLINE_EXCEEDED`
+   with "context deadline exceeded". IF the home cannot be reached or
+   refuses, THE edge SHALL return `UNAVAILABLE`. A worker can safely
+   repeat the call.
+6. IF the home runs a release that does not know the call, THE edge SHALL
+   log it and return success, because the worker can do nothing about it.
+7. WHEN a worker starts again with the same identity, THE edge SHALL give
+   it tasks as any other worker. Its new sticky queue has another name,
+   and the denial names the old queue.
+
+Ending the worker's polls of the sticky queue and refusing later ones is
+deliberate. v1.32.0 does so only when
+`frontend.enableCancelWorkerPollsOnShutdown` is on, and it is off by
+default (`common/dynamicconfig/constants.go:3597 @ v1.32.0`). The polls
+belong to a worker that has said it is stopping, so a task handed to one
+of them would only time out. `DescribeNamespace` still answers
+`worker_poll_complete_on_shutdown: false`, since the polls of the normal
+queue go on.

@@ -1044,7 +1044,7 @@ impl BasicKernel {
             if let Some(identity) = req.reserved_poller_identity
                 && builder.state.pending_workflow_task.is_some()
             {
-                builder.start_pending_workflow_task(identity, req.advice_policy);
+                builder.start_pending_workflow_task(identity, req.advice_policy)?;
             }
         }
         builder.finish()
@@ -2512,17 +2512,21 @@ impl BasicKernel {
                 builder.resurrection = UpdateSlots::at_completion(&builder.state);
                 for command in req.commands {
                     if let WorkflowCommand::ProtocolMessage {
-                        body: UpdateProtocolBody::Rejected { update_id, .. },
+                        body:
+                            UpdateProtocolBody::Rejected {
+                                update_id,
+                                has_request,
+                                ..
+                            },
                         ..
                     } = command
                     {
-                        if !builder.state.admitted_updates.contains(&update_id)
-                            && !builder.state.pending_updates.contains_key(&update_id)
-                        {
-                            builder.resurrect_update(req.limits.total_updates)?;
-                        }
-                        builder.state.admitted_updates.remove(&update_id);
-                        builder.state.pending_updates.remove(&update_id);
+                        reject_update(
+                            &mut builder,
+                            &update_id,
+                            has_request,
+                            req.limits.total_updates,
+                        )?;
                     }
                 }
                 // R.4 (Req 9): a dropped speculative task still reject-processes
@@ -2714,7 +2718,16 @@ impl BasicKernel {
         let mut eager = Vec::new();
         let mut closed = false;
         for (index, command) in req.commands.into_iter().enumerate() {
-            if closed {
+            // Only messages that no command names follow a close. One that names no
+            // protocol refuses the call there too
+            // (workflow_task_completed_handler.go:202-207,395-398 @ v1.32.0).
+            if closed
+                && !matches!(
+                    command,
+                    WorkflowCommand::ProtocolMessage { .. }
+                        | WorkflowCommand::RefusedOnReceipt { .. }
+                )
+            {
                 return Err(Reject::CommandsAfterClose { index });
             }
             // An invalid command REJECTS the completion; the runtime then
@@ -7256,8 +7269,8 @@ fn apply_workflow_command(
                 message: Some(message),
             })
         }
-        // The transition refuses this before any command; a list that carries
-        // it later is refused at the same point.
+        // The transition refuses this before any command. Later in the list it
+        // stands for a message, and the commands before it may refuse first.
         WorkflowCommand::RefusedOnReceipt { message, .. } => Err(Reject::RefusedOnReceipt(message)),
         WorkflowCommand::InvalidNexusOperation { refusal } => {
             let message = match refusal {
@@ -8465,6 +8478,10 @@ fn apply_workflow_command(
                     &format!("Message type {} exceeds size limit.", message.type_name),
                 )?;
             }
+            if builder.state.closed_at.is_some() {
+                apply_message_after_close(builder, body, limits.total_updates)?;
+                return Ok(true);
+            }
             match body {
                 UpdateProtocolBody::Accepted {
                     update_id,
@@ -8725,36 +8742,11 @@ fn apply_workflow_command(
                         builder.state.completed_update_count.saturating_add(1);
                     builder.state.completed_updates.insert(update_id);
                 }
-                UpdateProtocolBody::Rejected { update_id, failure } => {
-                    // A rejection leaves NO durable trace: v1.31.0 writes no
-                    // history event ("RejectWorkflowExecutionUpdate is a
-                    // no-op", mutable_state_impl.go; the SDK panics
-                    // TMPRL1100-nondeterministic on replaying any rejection
-                    // event) — the update simply vanishes from the admitted
-                    // set and the rejection outcome reaches waiters through
-                    // the runtime's transport resolution, off the event log.
-                    // The same update id is re-admittable afterwards
-                    // (rejected updates never count as completed,
-                    // registry.go:496-506 @ v1.31.0). A rejection for an
-                    // unknown or already-resolved update is tolerated as a
-                    // no-op: v1.31.0 resurrects the update from the
-                    // rejection's embedded request and resolves it without
-                    // error (TryResurrect, registry.go:455-484), which is
-                    // observably identical to ignoring it, unless the run is at
-                    // the total limit, which v1.31.0 checks first (criterion
-                    // 2.13).
-                    let _ = failure;
-                    if !builder.state.admitted_updates.contains(&update_id)
-                        && !builder.state.pending_updates.contains_key(&update_id)
-                    {
-                        if builder.state.completed_updates.contains(&update_id) {
-                            return Err(completed_update_message(builder, &update_id, "Rejection"));
-                        }
-                        builder.resurrect_update(limits.total_updates)?;
-                    }
-                    builder.state.admitted_updates.remove(&update_id);
-                    builder.state.pending_updates.remove(&update_id);
-                }
+                UpdateProtocolBody::Rejected {
+                    update_id,
+                    has_request,
+                    ..
+                } => reject_update(builder, &update_id, has_request, limits.total_updates)?,
                 UpdateProtocolBody::UnresolvedMessage { message_id } => {
                     // A ProtocolMessageCommand referenced a message id absent
                     // from the completion's message set. v1.31.0 fails the WFT
@@ -8771,10 +8763,144 @@ fn apply_workflow_command(
                         not_found: false,
                     });
                 }
+                UpdateProtocolBody::Unreadable { update_id, message } => {
+                    // For an update the run doesn't know, `TryResurrect` checks
+                    // the total limit before it reads the body
+                    // (update/registry.go:238-252 @ v1.32.0).
+                    if let Some(id) = &update_id
+                        && !knows_update(&builder.state, id)
+                    {
+                        builder.check_resurrection(limits.total_updates)?;
+                    }
+                    return Err(Reject::BadUpdateMessage {
+                        message,
+                        not_found: false,
+                    });
+                }
+                UpdateProtocolBody::Unsupported { update_id, message } => {
+                    if !knows_update(&builder.state, &update_id) {
+                        builder.check_resurrection(limits.total_updates)?;
+                        return Err(update_not_found(&update_id));
+                    }
+                    return Err(Reject::BadUpdateMessage {
+                        message,
+                        not_found: false,
+                    });
+                }
             }
             Ok(false)
         }
     }
+}
+
+/// Whether the run holds the update, or has completed it.
+fn knows_update(state: &WorkflowState, id: &str) -> bool {
+    state.pending_updates.contains_key(id)
+        || state.admitted_updates.contains(id)
+        || state.completed_updates.contains(id)
+}
+
+/// Take a rejection, which leaves no durable trace.
+///
+/// v1.32.0 writes no history event for one, and an SDK panics when it replays such
+/// an event. The update leaves the admitted set, its caller gets the failure from
+/// the runtime once the completion is stored, and its id can be admitted again,
+/// because a rejected update never counts as completed
+/// (`service/history/workflow/mutable_state_impl.go:5786-5807`,
+/// `service/history/workflow/update/registry.go:372-389 @ v1.32.0`).
+///
+/// A rejection of an update that the run doesn't know has nobody to answer. It
+/// passes if it echoes the update's request, which brings the update back for as
+/// long as the completion lasts, and fails the workflow task otherwise. The run's
+/// total limit comes before that, because v1.32.0 checks it before it looks for the
+/// request (`service/history/workflow/update/registry.go:238-265 @ v1.32.0`).
+fn reject_update(
+    builder: &mut TransitionBuilder,
+    update_id: &str,
+    has_request: bool,
+    total_updates: usize,
+) -> Result<(), Reject> {
+    let held = builder.state.admitted_updates.contains(update_id)
+        || builder.state.pending_updates.contains_key(update_id);
+    if !held {
+        if builder.state.completed_updates.contains(update_id) {
+            return Err(completed_update_message(builder, update_id, "Rejection"));
+        }
+        builder.resurrect_update(total_updates)?;
+        if !has_request {
+            return Err(update_not_found(update_id));
+        }
+    }
+    builder.state.admitted_updates.remove(update_id);
+    builder.state.pending_updates.remove(update_id);
+    Ok(())
+}
+
+/// Take a message that follows the command that closed the run.
+///
+/// Nothing can be recorded any more. An acceptance or a response therefore aborts
+/// its update, whose caller gets the answer of any update that the run closed on. A
+/// rejection records nothing at any time, so it still counts. A message that can't
+/// be read, or for an update that the run doesn't know, fails the workflow task as
+/// it does before a close, and the close with it
+/// (`service/history/workflow/update/update.go:522-546`,
+/// `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:391-436
+/// @ v1.32.0`).
+fn apply_message_after_close(
+    builder: &mut TransitionBuilder,
+    body: UpdateProtocolBody,
+    total_updates: usize,
+) -> Result<(), Reject> {
+    let known = |builder: &TransitionBuilder, id: &str| {
+        builder.updates_at_close.contains(id) || knows_update(&builder.state, id)
+    };
+    match body {
+        UpdateProtocolBody::Accepted {
+            update_id,
+            accepted_request,
+            ..
+        } if !known(builder, &update_id) => {
+            builder.resurrect_update(total_updates)?;
+            if accepted_request.is_none() {
+                return Err(update_not_found(&update_id));
+            }
+            builder.updates_at_close.insert(update_id);
+        }
+        UpdateProtocolBody::Completed { update_id, .. }
+        | UpdateProtocolBody::ResponseWithoutOutcome { update_id, .. }
+        | UpdateProtocolBody::Unsupported { update_id, .. }
+            if !known(builder, &update_id) =>
+        {
+            builder.check_resurrection(total_updates)?;
+            return Err(update_not_found(&update_id));
+        }
+        // The close has taken the updates that the run held out of its state.
+        UpdateProtocolBody::Rejected { update_id, .. }
+            if builder.updates_at_close.contains(&update_id) => {}
+        UpdateProtocolBody::Rejected {
+            update_id,
+            has_request,
+            ..
+        } => reject_update(builder, &update_id, has_request, total_updates)?,
+        UpdateProtocolBody::Unreadable { update_id, message } => {
+            if let Some(id) = &update_id
+                && !known(builder, id)
+            {
+                builder.check_resurrection(total_updates)?;
+            }
+            return Err(Reject::BadUpdateMessage {
+                message,
+                not_found: false,
+            });
+        }
+        // A command names this one, and none follows a close.
+        UpdateProtocolBody::UnresolvedMessage { .. }
+        | UpdateProtocolBody::Accepted { .. }
+        | UpdateProtocolBody::Completed { .. }
+        | UpdateProtocolBody::ResponseWithoutOutcome { .. }
+        | UpdateProtocolBody::Unsupported { .. } => {}
+    }
+    Ok(())
 }
 
 // The run may change between the runtime's read and the lane attempt.
@@ -9326,6 +9452,9 @@ struct TransitionBuilder {
     /// update the run holds neither admitted nor accepted is checked
     /// (`signal-update-limits` criterion 2.13). Zero outside a completion.
     resurrection: UpdateSlots,
+    /// The updates that the run held when it closed. Its state holds none after
+    /// that, but a message in the same completion may still name one.
+    updates_at_close: std::collections::HashSet<String>,
     /// Scheduling also occurs in infallible finishing callbacks. Preserve the
     /// allocation failure until finish, which must never expose a partial copy.
     allocation_error: Option<Reject>,
@@ -9467,6 +9596,7 @@ impl TransitionBuilder {
             finishing_from: None,
             finishing_step: false,
             resurrection: UpdateSlots::default(),
+            updates_at_close: Default::default(),
             allocation_error: None,
             offers_in_matching,
             initiated_child_ids: Default::default(),
@@ -11013,12 +11143,12 @@ impl TransitionBuilder {
         &mut self,
         poller: crate::ReservedPollerIdentity,
         advice_policy: crate::command::ContinueAsNewAdvicePolicy,
-    ) {
+    ) -> Result<(), Reject> {
         let Some(pending) = self.state.pending_workflow_task.clone() else {
-            return;
+            return Ok(());
         };
         if pending.started_event_id.is_some() {
-            return;
+            return Ok(());
         }
         let attempt = pending.attempt.max(1);
         // A fresh run has committed no history batch yet, so v1.31.0 records a
@@ -11053,17 +11183,28 @@ impl TransitionBuilder {
         }
         self.state.workflow_task_build = started_build;
         self.state.workflow_task_redirect_counter = redirect.counter;
-        let target = self
-            .state
-            .assigned_build_id()
-            .map(|id| crate::WorkerDeploymentVersionRef {
-                deployment_name: String::new(),
-                build_id: id.0.clone(),
-            });
-        // An eager first task bypasses matching (service/history/api/create_workflow_util.go:107-118 @ v1.32.0).
+        let (target, revision, transition) = match poller.target {
+            Some(routed) => (
+                routed.target_deployment_version,
+                routed.target_revision_number,
+                routed.deployment_transition,
+            ),
+            // An eager first task bypasses matching (service/history/api/create_workflow_util.go:107-118 @ v1.32.0).
+            None => (
+                self.state
+                    .assigned_build_id()
+                    .map(|id| crate::WorkerDeploymentVersionRef {
+                        deployment_name: String::new(),
+                        build_id: id.0.clone(),
+                    }),
+                -1,
+                None,
+            ),
+        };
         let enabled = advice_policy.target_version_changed_enabled;
         let (changed, target_revision_number) =
-            self.state.apply_start_target(enabled, target.clone(), -1);
+            self.state
+                .apply_start_target(enabled, target.clone(), revision);
         let started_event_id = self.emit(HistoryEventKind::WorkflowTaskStarted {
             worker_version: poller.worker_version,
             build_id_redirect_counter: redirect.counter,
@@ -11093,6 +11234,13 @@ impl TransitionBuilder {
         current.target_revision_number = target_revision_number;
         current.target_deployment_version = target;
         current.advice = advice;
+        // As for a published task, the run moves to the version of the poll
+        // that takes it, after the Started event
+        // (service/history/api/recordworkflowtaskstarted/api.go:151-205 @ v1.32.0).
+        if let Some((target, revision)) = transition {
+            self.state.start_version_transition(target, revision)?;
+        }
+        Ok(())
     }
 
     /// Transition the run to a terminal status.
@@ -11121,8 +11269,10 @@ impl TransitionBuilder {
         self.state.pause_info = None;
         self.state.pending_external_signals.clear();
         self.state.pending_external_cancels.clear();
-        self.state.pending_updates.clear();
-        self.state.admitted_updates.clear();
+        self.updates_at_close = std::mem::take(&mut self.state.pending_updates)
+            .into_keys()
+            .chain(std::mem::take(&mut self.state.admitted_updates))
+            .collect();
         self.state.pending_nexus_operations.clear();
         // Buffered events that survive to a close are dropped, not flushed:
         // once the workflow finished they can never be delivered, and v1.31.0

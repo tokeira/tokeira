@@ -1158,6 +1158,7 @@ fn a_root_start_can_only_acquire_a_legacy_build_from_the_poll() {
         start.reserved_poller_identity = reserved.then(|| tokeira_kernel::ReservedPollerIdentity {
             identity: WorkerIdentity("poller".into()),
             worker_version: Some(WorkerVersionStamp::versioned(&build)),
+            target: None,
         });
         let context = replay_context_from_start(&start);
         let live = kernel()
@@ -10784,6 +10785,7 @@ fn protocol_message_rejected_body() {
                     body: UpdateProtocolBody::Rejected {
                         update_id: "update-1".into(),
                         failure: payload("nope"),
+                        has_request: true,
                     },
                 }],
                 eager_activities: Default::default(),
@@ -13751,6 +13753,7 @@ fn speculative_rejection_only_completion_drops_without_trace() {
                     body: UpdateProtocolBody::Rejected {
                         update_id: "update-1".into(),
                         failure: payload("rejected"),
+                        has_request: true,
                     },
                 }],
             )),
@@ -13784,6 +13787,7 @@ fn speculative_rejection_only_completion_drops_without_trace() {
                     body: UpdateProtocolBody::Rejected {
                         update_id: "update-1".into(),
                         failure: payload("rejected"),
+                        has_request: true,
                     },
                 }],
             )),
@@ -14014,6 +14018,7 @@ fn speculative_buffered_signal_blocks_drop_and_flushes_after_completed() {
                     body: UpdateProtocolBody::Rejected {
                         update_id: "update-1".into(),
                         failure: payload("rejected"),
+                        has_request: true,
                     },
                 }],
             )),
@@ -14762,6 +14767,7 @@ fn reject_update(update_id: &str) -> Vec<WorkflowCommand> {
         body: UpdateProtocolBody::Rejected {
             update_id: update_id.into(),
             failure: payload("rejected"),
+            has_request: true,
         },
     }]
 }
@@ -15631,6 +15637,7 @@ fn completion_inline_drop_with_transition_schedules_normal_successor() {
             body: UpdateProtocolBody::Rejected {
                 update_id: "update".into(),
                 failure: payload("reject"),
+                has_request: true,
             },
         }],
     );
@@ -15692,6 +15699,7 @@ proptest::proptest! {
         start.reserved_poller_identity = Some(tokeira_kernel::ReservedPollerIdentity {
             identity: WorkerIdentity("workflow".into()),
             worker_version: Some(WorkerVersionStamp { build_id: build.clone(), use_versioning: assigned }),
+            target: None,
         });
         let first = kernel().apply(LoadedRun::Absent, Command::Start(start.clone())).unwrap();
         let mut history = first.history_events.to_vec();

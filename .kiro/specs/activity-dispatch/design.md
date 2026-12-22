@@ -168,8 +168,12 @@ retain the last actually examined key, not the SQL page's end. Each pass's froze
 cutoff excludes future retries; a later head pass includes newly due rows and
 insertions behind the old position.
 
-Register demand before immediate broker take. A drop guard unregisters on every
-exit, including cancellation. Retain an idle registration/pass for 30 seconds to
+Register demand before immediate broker take. The first poll for a version wakes
+discovery; another beside it changes nothing that discovery would find. A drop
+guard unregisters on every exit, including cancellation, and a poll that waits on
+after a refused start keeps its demand until it has registered again. The poll is
+then never new to discovery, so a refused offer can't make it look again at once.
+Retain an idle registration/pass for 30 seconds to
 bridge long-poll renewals, with bounded LRU eviction of idle registrations. Active
 registrations consume finite permits; excess new ranges return `RESOURCE_EXHAUSTED`
 without evicting another active poll. The broker's queue-home generation cancels
@@ -622,7 +626,7 @@ the run sequence, and preserves logical-deletion/staged-publication semantics.
 | Publisher `EnqueueActivityTask` and delayed publication tasks | Install authoritative-time tracking; bounded local admission or `OfferActivityTask` push to a remote queue home, never a correctness dependency. Remove correctness dependence on spawned sleeps. |
 | Retry timer publication and `reconcile_due_activity_dispatches_once` | Owner eligibility/rule tracking, which pushes each attempt when due, plus queue-home discovery; remove the per-home dispatch range scan. |
 | `backlog.rs` grace scanner and drain worker | Stop and remove runtime delivery use for both task kinds. |
-| `reprocess_unversioned_activity_backlog` and edge `absorb_unversioned_backlog` | Wake/coalesce demand for the family; keep any needed volatile rerouting, never drain durable copies. |
+| `reroute_waiting_activities` and edge `reroute_waiting_tasks` | Wake/coalesce demand for the family only when the listing changes the queue's routing; keep any needed volatile rerouting, never drain durable copies. |
 | `republish_activity_queue` | Bounded discovery wake/slice through the same range state; no repeated unpaginated head refill. |
 | Old queue/per-home activity listing methods | Retain only explicitly needed inspection/test adapters; remove runtime delivery callers. Adapt reads to checked row semantics and new indexes. |
 | Broker stats / worker-compute inspection | Preserve their existing bounded-observation meaning; do not equate an in-memory offer count to total durable backlog. |
@@ -738,7 +742,7 @@ Capacity pauses preserve the next unexamined candidate and SQL failures retry.
 at most one retained entry per acquisition, all named capacities hold, and dropping
 volatile state never deletes wanted rows or prevents rediscovery.
 
-**Validates: Requirements 3.1, 3.2, 3.3, 3.4, 3.6**
+**Validates: Requirements 3.1, 3.2, 3.3, 3.4, 3.6, 3.8, 3.9**
 
 ### Property 6: Acquisition-scoped volatile state
 

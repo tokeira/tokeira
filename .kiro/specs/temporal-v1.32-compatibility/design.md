@@ -246,7 +246,7 @@ For example, an embedded cluster named `north` with eight shards reports
 | `cluster_id` | The same name as in `GetClusterInfo`, since the database ID identifies a different resource |
 | `address` | Concrete frontend gRPC address, empty for wildcard hosts or port zero |
 | `http_address` | Empty because metrics and Nexus callbacks are separate services |
-| `initial_failover_version` | Zero because there is no failover peer |
+| `initial_failover_version` | 1, as in a v1.32.0 cluster without peers, which refuses zero (`common/cluster/metadata.go:508-511 @ v1.32.0`) |
 | `history_shard_count` | Effective placement shard count |
 | `is_connection_enabled` | True for the active local cluster |
 | `is_replication_enabled` | False because there are no replication peers |

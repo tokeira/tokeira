@@ -230,8 +230,9 @@ internally only for pause idempotency.
 
 The vendored Temporal v1.31 proto exposes `workflow_pause` on
 `NamespaceInfo.Capabilities`, not on `GetSystemInfoResponse.Capabilities`.
-Tokeira should report namespace capability `workflow_pause = true` through the
-namespace description path once pause/unpause handlers are implemented.
+Its value is the gate that admits `PauseWorkflowExecution`, so a client is told that
+pause is available exactly when the call is accepted. The gate is off in production
+(`v132-lifecycle-fidelity`, Requirements 10 and 11).
 
 ## Runtime Behavior
 
@@ -291,7 +292,7 @@ property tests:
 - Edge translation: proto → edge request → kernel command round trip.
 - Edge validation: missing namespace/workflow ID returns `INVALID_ARGUMENT`.
 - QueryWorkflow rejects paused executions with `QueryRejected` status `Paused`.
-- Namespace capabilities include `workflow_pause: true`.
+- The namespace capability `workflow_pause` is `false` with the gate off and `true` with it on.
 - DescribeWorkflowExecution maps paused status to proto value 8 and populates
   `workflow_execution_info.pause_info`.
 - Visibility accepts `ExecutionStatus = "Paused"` and returns paused workflows

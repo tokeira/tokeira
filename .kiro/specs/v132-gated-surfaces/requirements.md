@@ -109,7 +109,10 @@ its default dynamic configuration:
   `WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE`, is recorded as that cause.
 - A command's `user_metadata` reaches the event that command records, as its markers do.
 - `DescribeNamespace` also advertises the stock blob and memo size limits,
-  `poller_autoscaling = true` and `supports_schedules = true`.
+  `poller_autoscaling = true` and `supports_schedules = true`. Its `workflow_pause` is the
+  value of the gate that admits the pause call.
+- `GetSystemInfo` returns `true` for every capability except
+  `server_scaled_provider_cloud_run`.
 
 ## Evidence From Current Code
 
@@ -138,6 +141,8 @@ its default dynamic configuration:
   started task and pending queries available for a complete reply.
 - **Capabilities and limits.** `namespace_to_proto` reports the stock values
   pinned in `crates/tokeira-edge/tests/capability_policy.rs`.
+  `WorkflowService::get_system_info` sets every system flag, and
+  `discovery_and_namespace_reads_via_grpc` compares the whole answer.
 - **Worker config.** The handlers in `crates/tokeira-edge/src/grpc/workflow_service.rs`
   use `admit_namespace_request` before returning the disabled command's name.
   The runtime dispatches no worker commands.
@@ -173,6 +178,8 @@ its default dynamic configuration:
 | `NamespaceInfo.Capabilities.worker_commands` (10) | `false` | `service/frontend/namespace_handler.go:912 @ v1.32.0` |
 | `NamespaceInfo.Capabilities.poller_autoscaling` (9) | `true` | `service/frontend/namespace_handler.go:914 @ v1.32.0` |
 | `NamespaceInfo.Capabilities.workflow_task_completion_pagination` (14) | `false` | `service/frontend/namespace_handler.go:916 @ v1.32.0` |
+| `NamespaceInfo.Capabilities.workflow_pause` (6) | `false` | `service/frontend/namespace_handler.go:905` and `common/dynamicconfig/constants.go:3634-3638 @ v1.32.0` |
+| `GetSystemInfoResponse.Capabilities`, except field 13 | `true` | `service/frontend/workflow_handler.go:3486-3499 @ v1.32.0` |
 | `NamespaceInfo.Limits.blob_size_limit_error` (1) | `2097152` | `service/frontend/namespace_handler.go:919` and `common/dynamicconfig/constants.go:387-391 @ v1.32.0` |
 | `NamespaceInfo.Limits.memo_size_limit_error` (2) | `2097152` | `service/frontend/namespace_handler.go:920` and `common/dynamicconfig/constants.go:397-401 @ v1.32.0` |
 | `NamespaceInfo.Limits.workflow_task_completion_size_limit_error` (3) | `41943040` | `service/frontend/namespace_handler.go:921` and `common/dynamicconfig/constants.go:1821-1826 @ v1.32.0` |
@@ -414,8 +421,9 @@ refuses it, so that an SDK that pages without checking the capability learns at 
 
 ### Requirement 7: Capabilities and limits
 
-**User Story:** As an SDK, I want `DescribeNamespace` to advertise what `1.32.0`
-advertises, so that I size and page completions the same way.
+**User Story:** As an SDK, I want `DescribeNamespace` and `GetSystemInfo` to advertise
+what `1.32.0` advertises, so that I size and page completions the same way and use only
+the features the server has.
 
 #### Acceptance Criteria
 
@@ -438,10 +446,37 @@ advertises, so that I size and page completions the same way.
 5. `DescribeNamespace` SHALL return `capabilities.poller_autoscaling = true`, which
    `1.32.0` sets unconditionally (`namespace_handler.go:914 @ v1.32.0`), as `1.31.0` did
    (`namespace_handler.go:870 @ v1.31.0`).
-6. THE capability-policy test SHALL pin every value of this requirement. Example: a
-   `DescribeNamespace` on a new namespace returns limits `{blob_size_limit_error:
-   2097152, memo_size_limit_error: 2097152, workflow_task_completion_size_limit_error:
-   41943040}`, `supports_schedules: true` and `poller_autoscaling: true`.
+6. THE capability-policy test SHALL pin every namespace value of criteria 1 to 5 and 7.
+   Example: a `DescribeNamespace` on a new namespace returns limits
+   `{blob_size_limit_error: 2097152, memo_size_limit_error: 2097152,
+   workflow_task_completion_size_limit_error: 41943040}`, `supports_schedules: true` and
+   `poller_autoscaling: true`.
+7. `DescribeNamespace`, `ListNamespaces` and `UpdateNamespace` SHALL return the value of
+   the gate that admits `PauseWorkflowExecution` as `capabilities.workflow_pause`.
+   `1.32.0` reads one setting for both (`namespace_handler.go:905`;
+   `workflow_handler.go:7554 @ v1.32.0`), and its default is `false`
+   (`constants.go:3634-3638 @ v1.32.0`). Example: a production server answers
+   `workflow_pause: false` and refuses the pause call; the conformance override turns
+   both on together. `v132-lifecycle-fidelity` Requirement 10 owns the gate.
+8. `GetSystemInfo` SHALL return `true` for `signal_and_query_header`,
+   `internal_error_differentiation`, `activity_failure_include_heartbeat`,
+   `supports_schedules`, `encoded_failure_attributes`, `build_id_based_versioning`,
+   `upsert_memo`, `eager_workflow_start`, `sdk_metadata`,
+   `count_group_by_execution_status`, `nexus` and `server_scaled_deployments`, and
+   `false` for `server_scaled_provider_cloud_run`, which `1.32.0` never sets
+   (`workflow_handler.go:3486-3499 @ v1.32.0`). `1.32.0` returns `nexus` as `true` when
+   its frontend has an HTTP port (`service/frontend/fx.go:1035-1042 @ v1.32.0`). A test
+   SHALL compare the service's whole answer.
+9. A `GetSystemInfo` flag SHALL mean that the server knows the feature, whatever the
+   operator's settings are. An older server leaves the field out, which reads as `false`
+   (`workflow_handler.go:3483-3485 @ v1.32.0`). These four flags promise:
+
+   | Flag | What a client can rely on |
+   |---|---|
+   | `activity_failure_include_heartbeat` | The heartbeat details sent with an activity failure reach the next attempt, even when they are newer than the last heartbeat. |
+   | `supports_schedules` | Every schedule call is served. |
+   | `upsert_memo` | A `ModifyWorkflowProperties` command changes the workflow's memo. A command that names no field is refused (`workflow-task-command-limits`, criterion 2.15). |
+   | `server_scaled_deployments` | A deployment version's compute configuration is stored and returned. Whether a controller acts on it depends on `[policy.worker_compute] enabled`, which is off by default. |
 
 ### Requirement 8: Worker commands, stock posture
 

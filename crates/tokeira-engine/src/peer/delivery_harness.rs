@@ -40,6 +40,7 @@ use tokeira_edge::{
     NamespaceCache, ResolvedNamespace, RoutingCache, WorkflowService,
     grpc::{
         runtime_adapter::RuntimeAdapter,
+        version_pollers::RemotePollRecords,
         workflow_dispatch::{RemoteWorkflowTaskStarter, WorkflowTaskDispatchGrpc},
         workflow_offer::{OFFER_PATH, PeerOfferEndpoint, delivery::PeerWorkflowOfferSink},
         workflow_service::WorkflowServiceGrpc,
@@ -519,6 +520,14 @@ async fn node_with_activity<R: RunRepository + 'static>(
         .insert(ResolvedNamespace::default())
         .await
         .unwrap();
+    let cache = Arc::new(RoutingCache::new(placement()));
+    // No route names the nil node, so every release crosses the wire.
+    let poll_records = RemotePollRecords::new(
+        cache.clone(),
+        IncarnationId(uuid::Uuid::nil()),
+        peer.clone(),
+    )
+    .with_peer_connector(Arc::new(tonic::transport::Endpoint::connect_lazy));
     let policy = Arc::new(WorkerPolicy::default());
     let interceptors = Arc::new(
         EdgeInterceptors::configured(namespaces.clone(), policy.clone(), false)
@@ -539,7 +548,8 @@ async fn node_with_activity<R: RunRepository + 'static>(
         tokeira_edge::LongPollGate::new(None),
         Arc::new(tokeira_edge::LocalOnlyRouter),
         tokeira_edge::HistoryWaitRegistry::default(),
-    );
+    )
+    .with_peer_poll_records(Some(Arc::new(poll_records)));
     let service =
         WorkflowTaskDispatchGrpc::new(runtime.clone(), interceptors.clone(), workflow.clone())
             .with_peer(Some(peer.clone()));
@@ -587,7 +597,6 @@ async fn node_with_activity<R: RunRepository + 'static>(
             .await
             .unwrap();
     });
-    let cache = Arc::new(RoutingCache::new(placement()));
     runtime.set_workflow_task_starter(Arc::new(RemoteWorkflowTaskStarter::new(cache.clone())));
     let (receipts, receive) = mpsc::unbounded_channel();
     runtime.set_workflow_offer_sink(Arc::new(ObservedSink {

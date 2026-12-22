@@ -2613,6 +2613,7 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
 
         let response = handle_nexus_callback_with_start(
             runtime.as_ref(),
+            None,
             Some(token),
             Some(operation_token),
             Some(state),
@@ -3281,6 +3282,28 @@ fn frontend_address(addr: SocketAddr) -> String {
     } else {
         addr.to_string()
     }
+}
+
+// Every cluster answer comes from the configuration that this node runs with. One
+// setting chooses the store for executions and for visibility, so it names both.
+fn operator_catalog(
+    config: &TokeiraConfig,
+    advertised_addr: SocketAddr,
+) -> Result<InMemoryOperatorApi> {
+    let infrastructure = &config.infrastructure;
+    Ok(InMemoryOperatorApi::new(
+        infrastructure.cluster_name.clone(),
+        tokeira_build_info::SERVER_VERSION,
+    )
+    .with_cluster_metadata(
+        i32::try_from(infrastructure.placement.shard_count)
+            .context("history shard count exceeds the Temporal API range")?,
+        frontend_address(advertised_addr),
+        match infrastructure.storage {
+            ConfigStorageKind::InMemory => "in-memory",
+            ConfigStorageKind::Dsql => "dsql",
+        },
+    ))
 }
 
 #[derive(Debug)]
@@ -4688,6 +4711,7 @@ where
         interceptors.with_task_owner(engine_tasks.clone())
     };
     let interceptors = Arc::new(interceptors);
+    let mut peer_poll_records = None;
     let router: Arc<dyn tokeira_edge::EdgeRouter> = if let Some(controller_endpoint) =
         effective_config
             .infrastructure
@@ -4757,7 +4781,13 @@ where
                     controller_endpoint.clone(),
                     peer.clone(),
                 );
+            let mut poll_records = tokeira_edge::grpc::version_pollers::RemotePollRecords::new(
+                routing_cache.clone(),
+                node_id,
+                peer.clone(),
+            );
             if let Some(connector) = &peer_connector {
+                poll_records = poll_records.with_peer_connector(connector.clone());
                 offer_sink = offer_sink.with_peer_connector(connector.clone());
                 activity_offer_sink = activity_offer_sink.with_peer_connector(connector.clone());
                 activity_starter = activity_starter.with_peer_connector(connector.clone());
@@ -4767,6 +4797,11 @@ where
             runtime.set_activity_offer_sink(Arc::new(activity_offer_sink));
             runtime.set_activity_task_starter(Arc::new(activity_starter));
             runtime.set_outbound_delivery_transport(Arc::new(outbound_delivery));
+            let poll_records = Arc::new(poll_records);
+            if let Some(registry) = runtime.deployment_registry() {
+                registry.set_peer_poll_records(poll_records.clone());
+            }
+            peer_poll_records = Some(poll_records);
         }
         Arc::new(CacheBackedRouter::new(routing_cache, node_id))
     } else {
@@ -4809,15 +4844,7 @@ where
     );
     let operator_api = Arc::new(
         VisibilityRegistryOperatorApi::new(
-            InMemoryOperatorApi::new(
-                effective_config.infrastructure.cluster_name.clone(),
-                tokeira_build_info::SERVER_VERSION,
-            )
-            .with_cluster_metadata(
-                i32::try_from(effective_config.infrastructure.placement.shard_count)
-                    .context("history shard count exceeds the Temporal API range")?,
-                frontend_address(advertised_addr),
-            ),
+            operator_catalog(&effective_config, advertised_addr)?,
             operator_visibility_store,
             namespaces.clone(),
         )
@@ -4901,6 +4928,7 @@ where
         .with_nexus_http_waiters(nexus_http_waiters.clone())
         .with_worker_task_provenance(worker_task_provenance)
         .with_scoped_worker_sessions(ScopedWorkerSessionRegistry::default())
+        .with_peer_poll_records(peer_poll_records)
         .with_worker_deployment_runtime(runtime_adapter);
     // The Nexus endpoint admin shares the dispatch store, gated through the operator
     // interceptor (create/update/delete = OperatorWrite, get/list = OperatorRead).
@@ -5562,6 +5590,7 @@ async fn nexus_callback_response(
     };
     let callback: CallbackResponse = handle_nexus_callback_with_start(
         runtime,
+        header("user-agent").as_deref(),
         token.as_deref(),
         operation_token.as_deref(),
         state.as_deref(),

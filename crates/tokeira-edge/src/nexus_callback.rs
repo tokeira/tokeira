@@ -9,7 +9,7 @@ use tokeira_runtime::{
     NexusCompletionToken, NexusContentHeaders, body_to_payloads, parse_media_type,
 };
 
-use crate::workflow_service::WorkflowRuntimeApi;
+use crate::{client_version::check_user_agent, workflow_service::WorkflowRuntimeApi};
 
 /// Transport-agnostic result of handling a completion `POST`. The caller (the hyper
 /// listener) writes `status` as the HTTP status and `body`, if any, as the response body.
@@ -70,6 +70,7 @@ pub async fn handle_nexus_callback(
 ) -> CallbackResponse {
     handle_nexus_callback_with_start(
         runtime,
+        None,
         callback_token_header,
         operation_token_header,
         operation_state_header,
@@ -92,8 +93,13 @@ pub struct CallbackStart {
 
 /// Resolve an early completion with its start metadata under the same
 /// operation fence as a completion following an accepted start.
+///
+/// `user_agent` names the client that posted the completion, if one did. A client
+/// whose version isn't supported is refused once its token has been read
+/// (`service/frontend/nexus_completion_http_handler.go:127-137,201,668-671 @ v1.32.0`).
 pub async fn handle_nexus_callback_with_start(
     runtime: &dyn WorkflowRuntimeApi,
+    user_agent: Option<&str>,
     callback_token_header: Option<&str>,
     operation_token_header: Option<&str>,
     operation_state_header: Option<&str>,
@@ -115,6 +121,9 @@ pub async fn handle_nexus_callback_with_start(
             return CallbackResponse::bad_request(format!("invalid callback token: {error}"));
         }
     };
+    if let Err(message) = check_user_agent(user_agent) {
+        return CallbackResponse::bad_request(message);
+    }
     if let Some(message) = operation_token_error(operation_token_header) {
         return CallbackResponse::bad_request(message);
     }

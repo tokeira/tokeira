@@ -409,6 +409,24 @@ backlog. No dispatch row and no run is read. The Nexus take records a rate-limit
 as the activity take does
 (`service/matching/physical_task_queue_manager.go:550-555,617-624,663-705 @ v1.32.0`).
 
+**Statistics of a version on other nodes.** A `DescribeTaskQueue` runs on the queue's
+home. A version's queues can have several homes, so the node that describes a version
+asks them, with one internal call, `ReadVersionQueues`. It is found, authenticated,
+limited and timed as the question about a version's pollers is, except that its answer
+may have the usual 4 MiB of a gRPC message. A queue has a band for each priority key that
+its tasks were given, and callers may give any key that isn't negative
+(`common/priorities/priority_util.go:51-64 @ v1.32.0`).
+
+The home answers from memory: for each queue, the rates, the flag and the tasks that
+aren't stored, first of the unversioned work and then of the version's own. It leaves the
+stored tasks out, because reading them can take longer than a peer may wait. The
+describing node reads those itself, adds them and gives the version its share, as it does
+for a queue of its own. So every node gives the same description.
+
+A describe only informs its reader, so a missing answer doesn't fail it. The queue then
+shows its stored backlog without rates, and the node logs which home was silent. A home
+of an earlier release, which doesn't know the question, counts as silent.
+
 **Poller scaling.** The shares of a decision come from the same functions as a
 describe's. `Versions` divides the default queue's bands, and `polled_stats` returns the
 entry of the polled version. A describe counts durable rows. A decision may not read

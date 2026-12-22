@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -20,8 +20,8 @@ use tokeira_storage::{
     CommitResult, ConflictToken, DeploymentKey, DeploymentTaskQueueType, RunRepository,
 };
 use tokeira_types::{
-    ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, NamespaceId, Payload, Payloads,
-    QueueKey, RequestContext, RunKey, TaskKind, TaskQueueName, WorkerIdentity,
+    ActivityTaskToken, ExecutionRef, NamespaceId, Payload, Payloads, QueueKey, RequestContext,
+    RunKey, TaskKind, TaskQueueName, WorkerIdentity,
 };
 
 use crate::{
@@ -63,48 +63,69 @@ impl<R> RuntimeAdapter<R> {
         })
     }
 
-    async fn promote_unversioned_backlog(
-        &self,
-        deployment: &DeploymentView,
-        build_id: &tokeira_storage::BuildId,
-    ) where
+    /// Take the tasks that already wait to the versions that a deployment's new
+    /// routing gives them, for polls that already wait there. Each task follows
+    /// its own route: setting a current version leaves a concurrent ramp its
+    /// share, and clearing one brings tasks back to unversioned workers.
+    ///
+    /// The change is committed by now, so its caller doesn't wait for this.
+    fn follow_new_routing(&self, deployment: &DeploymentView)
+    where
         R: RunRepository + 'static,
     {
-        let Some(version) = deployment
+        let queues: HashSet<_> = deployment
             .versions
             .iter()
-            .find(|version| &version.build_id == build_id)
-        else {
-            return;
-        };
-        for membership in &version.task_queues {
-            let task_kind = match membership.task_queue.task_queue_type {
-                DeploymentTaskQueueType::Workflow => TaskKind::Workflow,
-                DeploymentTaskQueueType::Activity => TaskKind::Activity,
-                DeploymentTaskQueueType::Nexus | DeploymentTaskQueueType::Unspecified => continue,
-            };
-            let target = QueueKey {
-                namespace_id: deployment.namespace_id,
-                task_queue: TaskQueueName(membership.task_queue.name.clone()),
-                task_kind,
-                deployment: Some(DeploymentId(deployment.name.0.clone())),
-                build_id: Some(BuildId(build_id.0.clone())),
-            };
-            match task_kind {
-                TaskKind::Workflow => {
-                    self.runtime
-                        .broker()
-                        .promote_unversioned_backlog(&target)
-                        .await;
+            .flat_map(|version| &version.task_queues)
+            .filter_map(|membership| {
+                let kind = match membership.task_queue.task_queue_type {
+                    DeploymentTaskQueueType::Workflow => TaskKind::Workflow,
+                    DeploymentTaskQueueType::Activity => TaskKind::Activity,
+                    DeploymentTaskQueueType::Nexus | DeploymentTaskQueueType::Unspecified => {
+                        return None;
+                    }
+                };
+                Some((membership.task_queue.name.clone(), kind))
+            })
+            .collect();
+        let (runtime, namespace_id) = (self.runtime.clone(), deployment.namespace_id);
+        let shutdown = runtime.shutdown_handle();
+        let cancel = shutdown.cancellation_token();
+        let _task = shutdown.spawn(async move {
+            let reroute = async {
+                for (name, task_kind) in queues {
+                    let queue = QueueKey {
+                        namespace_id,
+                        task_queue: TaskQueueName(name),
+                        task_kind,
+                        deployment: None,
+                        build_id: None,
+                    };
+                    reroute_waiting_tasks(&runtime, &queue).await;
                 }
-                TaskKind::Activity => {
-                    self.runtime
-                        .activity_broker()
-                        .promote_unversioned_backlog(&target)
-                        .await;
-                }
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                () = reroute => {}
             }
-        }
+        });
+    }
+}
+
+async fn reroute_waiting_tasks<R>(runtime: &TokeiraRuntime<R>, queue: &QueueKey)
+where
+    R: RunRepository + 'static,
+{
+    let rerouted = match queue.task_kind {
+        TaskKind::Workflow => runtime.reroute_waiting_workflow_tasks(queue).await,
+        TaskKind::Activity => runtime.reroute_waiting_activities(queue).await,
+    };
+    if let Err(error) = rerouted {
+        // Poll admission remains available: the durable run/dispatch
+        // state survives and a later poll or recovery sweep retries
+        // this derived-coordinate reconciliation.
+        tracing::warn!(?error, ?queue, "failed to reroute waiting tasks");
     }
 }
 
@@ -537,57 +558,8 @@ where
             .await
     }
 
-    async fn absorb_unversioned_backlog(&self, queue: &tokeira_types::QueueKey) {
-        if queue.task_kind == TaskKind::Activity {
-            if let Err(error) = self
-                .runtime
-                .reprocess_unversioned_activity_backlog(queue)
-                .await
-            {
-                // Poll admission remains available: the durable run/dispatch
-                // state survives and a later poll or recovery sweep retries
-                // this derived-coordinate reconciliation.
-                tracing::warn!(
-                    ?error,
-                    ?queue,
-                    "failed to reprocess unversioned activity backlog"
-                );
-            }
-            return;
-        }
-        let (Some(deployment), Some(build_id), Some(registry)) = (
-            queue.deployment.as_ref(),
-            queue.build_id.as_ref(),
-            self.runtime.deployment_registry(),
-        ) else {
-            return;
-        };
-        let Ok(Some(versioning)) = registry
-            .task_queue_versioning(
-                queue.namespace_id,
-                &queue.task_queue.0,
-                match queue.task_kind {
-                    TaskKind::Workflow => DeploymentTaskQueueType::Workflow,
-                    TaskKind::Activity => DeploymentTaskQueueType::Activity,
-                },
-            )
-            .await
-        else {
-            return;
-        };
-        let is_target = |version: &tokeira_storage::WorkerDeploymentVersionKey| {
-            version.deployment_name.0 == deployment.0 && version.build_id.0 == build_id.0
-        };
-        let routes_to_worker = versioning.current_version.as_ref().is_some_and(is_target)
-            || (versioning.ramping_percentage > 0.0
-                && versioning.ramping_version.as_ref().is_some_and(is_target));
-        if !routes_to_worker {
-            return;
-        }
-        self.runtime
-            .broker()
-            .promote_unversioned_backlog(queue)
-            .await;
+    async fn reroute_waiting_tasks(&self, queue: &tokeira_types::QueueKey) {
+        reroute_waiting_tasks(&self.runtime, queue).await;
     }
 
     async fn cancel_outstanding_worker_polls(
@@ -1121,16 +1093,12 @@ where
         &self,
         req: SetCurrent,
     ) -> EdgeResult<DeploymentMutationOutcome<SetCurrentOutcome>> {
-        let target_build_id = req.build_id.clone();
         let view = self
             .worker_deployment_registry()?
             .set_current_version(req)
             .await
             .map_err(registry_error_to_edge)?;
-        if let Some(build_id) = target_build_id.as_ref() {
-            self.promote_unversioned_backlog(&view.deployment, build_id)
-                .await;
-        }
+        self.follow_new_routing(&view.deployment);
         Ok(deployment_mutation_outcome(view.conflict_token, view))
     }
 
@@ -1138,17 +1106,12 @@ where
         &self,
         req: SetRamping,
     ) -> EdgeResult<DeploymentMutationOutcome<SetRampingOutcome>> {
-        let promote_all = (req.ramping_percentage - 100.0).abs() < f32::EPSILON;
-        let target_build_id = req.build_id.clone();
         let view = self
             .worker_deployment_registry()?
             .set_ramping_version(req)
             .await
             .map_err(registry_error_to_edge)?;
-        if promote_all && let Some(build_id) = target_build_id.as_ref() {
-            self.promote_unversioned_backlog(&view.deployment, build_id)
-                .await;
-        }
+        self.follow_new_routing(&view.deployment);
         Ok(deployment_mutation_outcome(view.conflict_token, view))
     }
 
@@ -1278,7 +1241,9 @@ fn deployment_mutation_outcome<T>(
 
 pub(crate) fn registry_error_to_edge(error: RegistryError) -> EdgeError {
     match error {
-        RegistryError::RoutingUnavailable => EdgeError::ServiceUnavailable(error.to_string()),
+        RegistryError::RoutingUnavailable | RegistryError::PollersUnknown(_) => {
+            EdgeError::ServiceUnavailable(error.to_string())
+        }
         // The frontend passes through the matching call's deadline status.
         // service/frontend/workflow_handler.go:3398-3404 @ v1.32.0
         RegistryError::RoutingTimedOut => EdgeError::ForwardedStatus(Box::new(

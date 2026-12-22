@@ -8,7 +8,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use tokeira_storage::{ActivityDispatchCandidate, ActivityIncarnation};
-use tokeira_types::{BuildId, NamespaceId, RunKey, TaskKind, TaskQueueName, WorkerIdentity};
+use tokeira_types::{
+    BuildId, DeploymentId, NamespaceId, RunKey, TaskKind, TaskQueueName, WorkerIdentity,
+};
 use tokio::time::Duration;
 
 fn queue() -> QueueKey {
@@ -317,6 +319,32 @@ proptest! {
             for row in &source.source.rows { assert!(broker.contains_activity_task(&row.task()).await); }
         });
     }
+}
+
+// The passes made for another version's polls leave this version's activities
+// alone, so its first poll can't wait out the period between two passes.
+#[test]
+fn a_versions_first_poll_starts_a_pass_beside_another_versions_polls() {
+    let registry = ActivityDiscoveryRegistry::default();
+    let (assignment, now) = (home(0), Instant::now());
+    let poll = |build: &str| {
+        let version = QueueKey {
+            deployment: Some(DeploymentId("deployment".into())),
+            build_id: Some(BuildId(build.into())),
+            ..queue()
+        };
+        registry
+            .register_poll(version, assignment.clone(), now)
+            .unwrap()
+    };
+    let _first = poll("old");
+    let (key, _, pass) = registry.select(now, OffsetDateTime::UNIX_EPOCH).unwrap();
+    registry.complete(&key, SliceOutcome::Complete, pass, now);
+
+    let _second = poll("old");
+    assert!(registry.select(now, OffsetDateTime::UNIX_EPOCH).is_none());
+    let _other_version = poll("new");
+    assert!(registry.select(now, OffsetDateTime::UNIX_EPOCH).is_some());
 }
 
 #[test]

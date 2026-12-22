@@ -43,8 +43,8 @@
 - [x] 4.1 In `crates/tokeira-edge/src/grpc/translate.rs`, update `proto_command_to_workflow_command` for `FailWorkflowExecutionCommandAttributes` to encode the entire proto `Failure` via `failure_to_payload` instead of extracting `message`
 - [x] 4.2 In `crates/tokeira-edge/src/grpc/translate.rs`, add `extract_retry_classification(failure) -> (Option<String>, bool)` that extracts `ApplicationFailureInfo.type` and `non_retryable` flag (NOT `Failure.source`) for retry decisions, matching Temporal's `isRetryable` semantics
 - [x] 4.3 In `crates/tokeira-edge/src/grpc/translate.rs`, update `respond_activity_failed_to_edge` to encode the entire proto `Failure` via `failure_to_payload`, extract retry classification via `extract_retry_classification`, and return all three in the DTO
-- [x] 4.4 In `crates/tokeira-edge/src/grpc/translate.rs`, update `resolve_protocol_message_body` for the `Rejection` path to encode the proto `Failure` via `failure_to_payload` into `UpdateProtocolBody::Rejected`
-- [x] 4.5 In `crates/tokeira-edge/src/grpc/translate.rs`, update `resolve_protocol_message_body` for the `Response` with `Failure` outcome path to encode the proto `Failure` via `failure_to_payload` into `UpdateProtocolBody::Rejected`
+- [x] 4.4 In `crates/tokeira-edge/src/grpc/translate.rs`, update `update_message_body` for the `Rejection` path to encode the proto `Failure` via `failure_to_payload` into `UpdateProtocolBody::Rejected`
+- [x] 4.5 In `crates/tokeira-edge/src/grpc/translate.rs`, update `update_message_body` for the `Response` with `Failure` outcome path to encode the proto `Failure` via `failure_to_payload` into `UpdateProtocolBody::Rejected`
 - [x] 4.6 In `crates/tokeira-edge/src/grpc/translate.rs`, update `workflow_command_to_proto` for `FailWorkflow` to use `payload_to_failure` to reconstruct the proto `Failure`
 - [x] 4.7 In `crates/tokeira-edge/src/grpc/translate.rs`, update `workflow_command_to_proto` for `UpdateRejected` to use `payload_to_failure` to reconstruct the proto `Failure`
 

@@ -556,6 +556,7 @@ proptest! {
                 _ => vec![message(2 * index, UpdateProtocolBody::Rejected {
                     update_id: update_id.clone(),
                     failure: Payload::new(b"rejected".to_vec()),
+                    has_request: true,
                 })],
             };
             let finished = BasicKernel
@@ -580,7 +581,7 @@ proptest! {
         admitted_updates in 0usize..6,
         completed in 0u32..8,
         total_limit in prop_oneof![Just(0usize), 1usize..20],
-        kind in 0u8..4,
+        kind in 0u8..5,
     ) {
         let mut state = with_task(open_state(0), true);
         state.completed_update_count = completed;
@@ -598,9 +599,10 @@ proptest! {
                 accepted_request: None,
                 sequencing_event_id: 1,
             },
-            2 => UpdateProtocolBody::Rejected {
+            2 | 3 => UpdateProtocolBody::Rejected {
                 update_id: "ghost".into(),
                 failure: Payload::new(b"rejected".to_vec()),
+                has_request: kind == 2,
             },
             _ => UpdateProtocolBody::Completed { update_id: "ghost".into(), result: payloads("result"), failure: None, identity: String::new(), meta_update_id: Some("ghost".into()) },
         };

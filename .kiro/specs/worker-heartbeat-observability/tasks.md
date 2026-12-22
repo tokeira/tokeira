@@ -117,7 +117,7 @@ No kernel transition and no DSQL persistence are introduced.
     - `record_worker_heartbeat`: realistic SDK payloads, empty batch, missing sub-messages, empty
       strings, store error; `shutdown_worker`: with/without heartbeat incl. best-effort store-error
       path; assert no introduced path returns `Unimplemented` and success bodies stay empty;
-      `DescribeNamespace`/`GetSystemInfo` still advertise `worker_heartbeats: true`; response proto
+      `DescribeNamespace` still advertises `worker_heartbeats: true`; response proto
       types/field numbers unchanged
     - _Requirements: 4.1.x, 4.2.x, 4.3.1, 4.3.2, 4.3.3, 8.3.1, 8.3.2, 8.3.3_
 

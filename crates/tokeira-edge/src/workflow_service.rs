@@ -31,7 +31,6 @@ use http::HeaderMap;
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 use tokeira_clock::Clock;
-use tokeira_compatibility::{FEATURE_MATRIX, FeatureState};
 use tokeira_kernel::{
     ActivityRetryPolicyPatch, CancelRequest, FieldChange, HistoryEvent, HistoryEventKind,
     LoadedRun, NexusCancellationAttemptOutcome, NexusResolution, PendingNexusOperation,
@@ -978,8 +977,9 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         self.task_queue_backlog_stats_by_priority(queue).await
     }
 
-    /// Absorb already-unversioned ready work into a promoted deployment queue.
-    async fn absorb_unversioned_backlog(&self, _queue: &tokeira_types::QueueKey) {}
+    /// Move the tasks that already wait on `queue`'s task queue to the versions
+    /// that its routing gives them now.
+    async fn reroute_waiting_tasks(&self, _queue: &tokeira_types::QueueKey) {}
 
     /// Apply the v1.31.0 worker-shutdown cancellation policy to outstanding
     /// matching polls. Returns whether the policy was enabled and applied.
@@ -1644,6 +1644,8 @@ pub struct WorkflowService {
     worker_registry: WorkerRegistry,
     /// Worker reads and observations must use the same namespace route.
     pub(crate) inventory: crate::grpc::worker_registry::Registry,
+    /// The other nodes' poll records. `None` where this node is home to every queue.
+    pub(crate) poll_records: Option<Arc<crate::grpc::version_pollers::RemotePollRecords>>,
     schedule_store: Arc<ScheduleStore>,
     task_queue_config_store: Arc<dyn TaskQueueConfigStore>,
     worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore>,
@@ -1906,48 +1908,6 @@ impl TaskQueueRateLimiter {
             .lock()
             .await
             .remove(&(namespace_id, task_queue.clone()));
-    }
-}
-
-fn system_capabilities_with_matrix_overlay(
-    mut capabilities: SystemCapabilities,
-) -> SystemCapabilities {
-    // TODO(temporal-compatibility): once the matrix covers all capabilities with
-    // conformance evidence, remove the hardcoded baseline and derive entirely
-    // from FEATURE_MATRIX. Until then, the matrix overlay only restricts
-    // capabilities that are explicitly Stubbed/Unsupported AND were already false.
-    for feature in FEATURE_MATRIX {
-        for field in feature.capability_fields() {
-            apply_matrix_capability_field(&mut capabilities, field, feature.state);
-        }
-    }
-    capabilities
-}
-
-fn apply_matrix_capability_field(
-    _capabilities: &mut SystemCapabilities,
-    field: &str,
-    state: FeatureState,
-) {
-    if !matches!(state, FeatureState::Stubbed | FeatureState::Unsupported) {
-        return;
-    }
-
-    match field {
-        "signal_and_query_header"
-        | "internal_error_differentiation"
-        | "activity_failure_include_heartbeat"
-        | "supports_schedules"
-        | "encoded_failure_attributes"
-        | "build_id_based_versioning"
-        | "upsert_memo"
-        | "eager_workflow_start"
-        | "sdk_metadata"
-        | "count_group_by_execution_status"
-        | "nexus"
-        | "server_scaled_deployments"
-        | "worker_heartbeats" => {}
-        _ => {}
     }
 }
 
@@ -2297,6 +2257,7 @@ impl WorkflowService {
             nexus_http_waiters: NexusHttpWaiterRegistry::default(),
             long_polls,
             inventory: crate::grpc::worker_registry::Registry::new(router.clone(), heartbeat_store),
+            poll_records: None,
             router,
             history_waiters,
             worker_registry,
@@ -2321,7 +2282,9 @@ impl WorkflowService {
         self
     }
 
-    fn workflow_pause_enabled(&self) -> bool {
+    /// Whether this service admits `PauseWorkflowExecution`. Namespace answers
+    /// advertise this same value, so the two always agree.
+    pub(crate) fn workflow_pause_enabled(&self) -> bool {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(enabled) = self.workflow_pause_gate {
             return enabled;
@@ -2476,6 +2439,16 @@ impl WorkflowService {
     pub fn with_heartbeat_store(mut self, heartbeat_store: Arc<dyn HeartbeatStore>) -> Self {
         self.inventory =
             crate::grpc::worker_registry::Registry::new(self.router.clone(), heartbeat_store);
+        self
+    }
+
+    /// Reach the nodes that are home to the queues of a stopping worker. Without
+    /// this, a shutdown is applied on this node only.
+    pub fn with_peer_poll_records(
+        mut self,
+        records: Option<Arc<crate::grpc::version_pollers::RemotePollRecords>>,
+    ) -> Self {
+        self.poll_records = records;
         self
     }
 
@@ -3291,7 +3264,10 @@ impl WorkflowService {
                             namespace_id,
                             deployment_name: DeploymentName(version.deployment_name.clone()),
                             build_id: tokeira_storage::BuildId(version.build_id.clone()),
-                            task_queue: req.task_queue.clone(),
+                            task_queue: registered_queue(
+                                &req.task_queue,
+                                req.normal_task_queue.as_deref(),
+                            ),
                             task_queue_type: DeploymentTaskQueueType::Nexus,
                             identity: req.worker_identity.clone(),
                         },
@@ -5989,7 +5965,10 @@ impl WorkflowService {
                             namespace_id: ctx.namespace_id()?,
                             deployment_name: DeploymentName(deployment.0.clone()),
                             build_id: tokeira_storage::BuildId(build_id.0.clone()),
-                            task_queue: req.task_queue.clone(),
+                            task_queue: registered_queue(
+                                &req.task_queue,
+                                req.normal_task_queue.as_deref(),
+                            ),
                             task_queue_type: DeploymentTaskQueueType::Workflow,
                             identity: req.worker_identity.clone(),
                         },
@@ -6014,16 +5993,16 @@ impl WorkflowService {
                 // Include time spent waiting for matching, excluding the later
                 // start commit (service/matching/task_queue_partition_manager.go:848-851 @ v1.32.0).
                 let poll_started = tokio::time::Instant::now();
-                if internal.queue.deployment.is_some() {
-                    // A start can publish before this version's first poll has
-                    // registered task-queue membership. Re-key that disposable
-                    // unversioned offer now that the authoritative registry can
-                    // route it, mirroring v1.31.0's user-data-change re-resolution
-                    // of spooled work (`task_queue_partition_manager.go @
-                    // v1.31.0`). History remains the source of the pending WFT.
-                    self.runtime
-                        .absorb_unversioned_backlog(&internal.queue)
-                        .await;
+                // A sticky queue has no routing of its own to follow.
+                if internal.queue.deployment.is_some() && !is_sticky {
+                    // A task can be offered before this version's first poll
+                    // has registered task-queue membership, or before the
+                    // version was made current or ramping. Its offer follows
+                    // the routing that the registry gives now, as v1.32.0
+                    // resolves spooled work again when user data changes
+                    // (service/matching/task_queue_partition_manager.go:889-950,2460-2487
+                    // @ v1.32.0). History remains the source of the pending WFT.
+                    self.runtime.reroute_waiting_tasks(&internal.queue).await;
                 }
                 let (activation, matched) = tokeira_runtime::scope_poll_match(
                     None,
@@ -7261,17 +7240,20 @@ impl WorkflowService {
 
             Ok(SystemInfo {
                 server_version: cluster.version,
-                capabilities: system_capabilities_with_matrix_overlay(SystemCapabilities {
+                // A flag says that the server knows the feature: an older server
+                // leaves the field out, which reads as false. v1.32.0 returns
+                // literals, except that `nexus` needs its HTTP port, and never
+                // sets the Cloud Run flag
+                // (service/frontend/workflow_handler.go:3486-3499 @ v1.32.0).
+                capabilities: SystemCapabilities {
                     server_scaled_provider_cloud_run: false,
                     signal_and_query_header: true,
                     internal_error_differentiation: true,
-                    activity_failure_include_heartbeat: false,
-                    supports_schedules: false,
+                    activity_failure_include_heartbeat: true,
+                    supports_schedules: true,
                     encoded_failure_attributes: true,
                     build_id_based_versioning: true,
-                    upsert_memo: false,
-                    // v1.31.0 advertises this capability unconditionally from
-                    // GetSystemInfo (workflow_handler.go:3385 @ v1.31.0).
+                    upsert_memo: true,
                     eager_workflow_start: true,
                     // Gates every SDK lang-flag behavior (sdkFlags.tryUse
                     // returns false without it — internal_flags.go @ sdk
@@ -7284,9 +7266,11 @@ impl WorkflowService {
                     sdk_metadata: true,
                     count_group_by_execution_status: true,
                     nexus: true,
-                    server_scaled_deployments: false,
+                    // True whether or not the worker compute controller is
+                    // enabled, as v1.32.0 answers with no provider enabled.
+                    server_scaled_deployments: true,
                     worker_heartbeats: true,
-                }),
+                },
             })
         })
         .await
@@ -9093,7 +9077,10 @@ impl WorkflowService {
                             namespace_id: ctx.namespace_id()?,
                             deployment_name: DeploymentName(deployment.0.clone()),
                             build_id: tokeira_storage::BuildId(build_id.0.clone()),
-                            task_queue: req.task_queue.clone(),
+                            task_queue: registered_queue(
+                                &req.task_queue,
+                                req.normal_task_queue.as_deref(),
+                            ),
                             task_queue_type: DeploymentTaskQueueType::Activity,
                             identity: req.worker_identity.clone(),
                         },
@@ -9128,9 +9115,7 @@ impl WorkflowService {
                 // poll wait (service/matching/task_queue_partition_manager.go:846-851 @ v1.32.0).
                 let poll_started = tokio::time::Instant::now();
                 if internal.queue.deployment.is_some() {
-                    self.runtime
-                        .absorb_unversioned_backlog(&internal.queue)
-                        .await;
+                    self.runtime.reroute_waiting_tasks(&internal.queue).await;
                 }
                 if let Some(rate) = internal.worker_rate_limit {
                     let config_key = TaskQueueConfigKey {
@@ -11721,7 +11706,9 @@ pub(crate) fn grpc_error_code(error: &EdgeError) -> &'static str {
         | EdgeError::BatchOperationAlreadyExists { .. }
         | EdgeError::NamespaceAlreadyExists(_) => "already_exists",
         EdgeError::ActivityExecutionAlreadyStarted { .. } => "already_exists",
-        EdgeError::NamespaceInvalidState { .. } => "failed_precondition",
+        EdgeError::NamespaceInvalidState { .. }
+        | EdgeError::ClientVersionNotSupported { .. }
+        | EdgeError::ServerVersionNotSupported { .. } => "failed_precondition",
         EdgeError::TooManyLongPolls => "resource_exhausted",
         EdgeError::RemoteRouteUnsupported { .. } => "unavailable",
         EdgeError::ServiceUnavailable(_) => "unavailable",
@@ -12177,6 +12164,16 @@ fn update_admitted_wait_not_supported() -> EdgeError {
 struct PinnedReactivation {
     version: tokeira_kernel::WorkerDeploymentVersionRef,
     reactivation: VersionReactivation,
+}
+
+/// The task queue that a poll registers for its version. A sticky queue belongs
+/// to the normal task queue that its poll names. Every worker process has a sticky
+/// queue of its own, so registering those would list them with the version's task
+/// queues and use up its limit of them
+/// (`service/matching/physical_task_queue_manager.go:820-822` and
+/// `common/tqid/task_queue_id.go:300-302 @ v1.32.0`).
+fn registered_queue(polled: &str, normal: Option<&str>) -> String {
+    normal.unwrap_or(polled).to_owned()
 }
 
 // The lock wait shares matching's jittered, buffered deadline even without
@@ -12910,10 +12907,9 @@ mod tests {
 
     use super::{
         EmptyVisibilityApi, ExecutionResolver, WorkflowService,
-        activity_offer_requires_rule_evaluation, apply_matrix_capability_field,
-        build_update_activity_options_command, command_target, distinct_command_targets,
-        resolve_build_id_reset_point, scoped_worker_allows_completion_targets,
-        scoped_worker_allows_task_origin, system_capabilities_with_matrix_overlay,
+        activity_offer_requires_rule_evaluation, build_update_activity_options_command,
+        command_target, distinct_command_targets, resolve_build_id_reset_point,
+        scoped_worker_allows_completion_targets, scoped_worker_allows_task_origin,
         worker_identity_from_request, worker_rate_limit_when_api_unset,
         workflow_rule_crud_admitted,
     };
@@ -12922,7 +12918,6 @@ mod tests {
     use http::HeaderMap;
     use proptest::prelude::*;
     use time::{Duration, OffsetDateTime};
-    use tokeira_compatibility::FeatureState;
     use tokeira_kernel::{
         ActivityPriorityPatch, FieldChange, ParentClosePolicy, StartRequest, WorkflowCommand,
     };
@@ -12962,8 +12957,8 @@ mod tests {
         translate::{
             ActivityOptions, ExecuteMultiOperationOutcome, ExecuteMultiOperationRequest,
             PollWorkflowTaskQueueRequest, Priority, RespondWorkflowTaskCompletedRequest,
-            SignalWorkflowExecutionRequest, SystemCapabilities, UpdateActivityOptionsRequest,
-            UpdateWaitPolicyDto, UpdateWorkflowExecutionRequest,
+            SignalWorkflowExecutionRequest, UpdateActivityOptionsRequest, UpdateWaitPolicyDto,
+            UpdateWorkflowExecutionRequest,
         },
     };
     use prost::Message as _;
@@ -13382,25 +13377,6 @@ mod tests {
                 action,
                 &origin,
             ));
-        }
-    }
-
-    fn baseline_capabilities() -> SystemCapabilities {
-        SystemCapabilities {
-            server_scaled_provider_cloud_run: false,
-            signal_and_query_header: true,
-            internal_error_differentiation: true,
-            activity_failure_include_heartbeat: false,
-            supports_schedules: false,
-            encoded_failure_attributes: true,
-            build_id_based_versioning: true,
-            upsert_memo: false,
-            eager_workflow_start: true,
-            sdk_metadata: false,
-            count_group_by_execution_status: true,
-            nexus: true,
-            server_scaled_deployments: false,
-            worker_heartbeats: true,
         }
     }
 
@@ -16835,6 +16811,7 @@ mod tests {
                 body: tokeira_kernel::UpdateProtocolBody::Rejected {
                     update_id: "update".into(),
                     failure: Payload::new(Vec::new()),
+                    has_request: true,
                 },
             }],
         );
@@ -18957,29 +18934,6 @@ mod tests {
             assert_eq!(accepted[0].1, callback_links);
         }
         Ok(())
-    }
-
-    #[test]
-    fn matrix_capability_overlay_preserves_unmapped_and_experimental_baseline() {
-        let capabilities = system_capabilities_with_matrix_overlay(baseline_capabilities());
-
-        assert!(capabilities.signal_and_query_header);
-        assert!(capabilities.build_id_based_versioning);
-        assert!(capabilities.eager_workflow_start);
-    }
-
-    #[test]
-    fn mapped_stubbed_capability_preserves_true_baseline() {
-        let mut capabilities = baseline_capabilities();
-
-        apply_matrix_capability_field(
-            &mut capabilities,
-            "signal_and_query_header",
-            FeatureState::Stubbed,
-        );
-
-        assert!(capabilities.signal_and_query_header);
-        assert!(capabilities.encoded_failure_attributes);
     }
 
     #[test]

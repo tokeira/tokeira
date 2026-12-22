@@ -2958,6 +2958,26 @@
         "type_name": ".temporal.api.taskqueue.v1.TaskQueuePartitionMetadata"
       },
       {
+        "field": "activity_task_queues",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+        "number": 5,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "activity_task_queues",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.ReadVersionQueuesRequest",
+        "number": 5,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
         "field": "activity_task_scheduled_event_attributes",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.history.v1.HistoryEvent",
@@ -3758,6 +3778,16 @@
         "type_name": ".temporal.api.namespace.v1.BadBinaries"
       },
       {
+        "field": "bands",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.TaskQueueMemory",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".tokeira.internal.runtime.v1.PriorityBand"
+      },
+      {
         "field": "base_generation",
         "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.controller.v1.RoutingDeltaMessage",
@@ -4170,6 +4200,16 @@
       {
         "field": "build_id",
         "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ReadVersionQueuesRequest",
+        "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "build_id",
+        "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.StartActivityTaskRequest",
         "number": 10,
         "oneof": 1,
@@ -4252,6 +4292,16 @@
         "label": "LABEL_REPEATED",
         "message": "temporal.api.workflowservice.v1.GetWorkerTaskReachabilityRequest",
         "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "build_ids",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+        "number": 3,
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_STRING",
@@ -5708,6 +5758,16 @@
         "type_name": ""
       },
       {
+        "field": "count",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.PriorityBand",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT64",
+        "type_name": ""
+      },
+      {
         "field": "count_group_by_execution_status",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.workflowservice.v1.GetSystemInfoResponse.Capabilities",
@@ -6691,6 +6751,26 @@
         "field": "deployment_name",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionRequest",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "deployment_name",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "deployment_name",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ReadVersionQueuesRequest",
         "number": 2,
         "oneof": null,
         "proto3_optional": false,
@@ -16350,6 +16430,16 @@
       {
         "field": "namespace_id",
         "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
+        "field": "namespace_id",
+        "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.OfferActivityTaskRequest",
         "number": 8,
         "oneof": null,
@@ -16362,6 +16452,26 @@
         "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.OfferWorkflowTaskRequest",
         "number": 5,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
+        "field": "namespace_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ReadVersionQueuesRequest",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
+        "field": "namespace_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ReleaseStickyQueueRequest",
+        "number": 1,
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_BYTES",
@@ -17148,6 +17258,26 @@
         "type_name": ".temporal.api.worker.v1.WorkerPollerInfo"
       },
       {
+        "field": "nexus_task_queues",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+        "number": 6,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "nexus_task_queues",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.ReadVersionQueuesRequest",
+        "number": 6,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
         "field": "nexus_task_slots_info",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.worker.v1.WorkerHeartbeat",
@@ -17356,6 +17486,16 @@
         "proto3_optional": false,
         "type": "TYPE_STRING",
         "type_name": ""
+      },
+      {
+        "field": "oldest_age",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.PriorityBand",
+        "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".google.protobuf.Duration"
       },
       {
         "field": "on_conflict_options",
@@ -18648,6 +18788,16 @@
         "type_name": ""
       },
       {
+        "field": "polled",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsResponse",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT32",
+        "type_name": ""
+      },
+      {
         "field": "poller_autoscaling",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.namespace.v1.NamespaceInfo.Capabilities",
@@ -19258,6 +19408,16 @@
         "type_name": ""
       },
       {
+        "field": "priority_key",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.PriorityBand",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_INT32",
+        "type_name": ""
+      },
+      {
         "field": "process_id",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.worker.v1.WorkerHostInfo",
@@ -19648,6 +19808,16 @@
         "type_name": ".temporal.api.taskqueue.v1.RateLimitConfig"
       },
       {
+        "field": "queues",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.ReadVersionQueuesResponse",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".tokeira.internal.runtime.v1.VersionQueueMemory"
+      },
+      {
         "field": "ramp_percentage",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.deployment.v1.WorkerDeploymentVersionInfo",
@@ -19812,6 +19982,16 @@
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.taskqueue.v1.TaskQueueStats",
         "number": 5,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BOOL",
+        "type_name": ""
+      },
+      {
+        "field": "rate_limiting_active",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.TaskQueueMemory",
+        "number": 2,
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_BOOL",
@@ -26650,6 +26830,16 @@
       {
         "field": "task_queue",
         "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ReleaseStickyQueueRequest",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "task_queue",
+        "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.StartActivityTaskRequest",
         "number": 8,
         "oneof": null,
@@ -26938,10 +27128,30 @@
         "type_name": ""
       },
       {
+        "field": "tasks_add_rate",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.PriorityBand",
+        "number": 4,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_FLOAT",
+        "type_name": ""
+      },
+      {
         "field": "tasks_dispatch_rate",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.taskqueue.v1.TaskQueueStats",
         "number": 4,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_FLOAT",
+        "type_name": ""
+      },
+      {
+        "field": "tasks_dispatch_rate",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.PriorityBand",
+        "number": 5,
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_FLOAT",
@@ -27706,6 +27916,16 @@
         "proto3_optional": false,
         "type": "TYPE_BOOL",
         "type_name": ""
+      },
+      {
+        "field": "unversioned",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.VersionQueueMemory",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".tokeira.internal.runtime.v1.TaskQueueMemory"
       },
       {
         "field": "update_activity_options_operation",
@@ -29028,6 +29248,16 @@
         "type_name": ""
       },
       {
+        "field": "version",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.VersionQueueMemory",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".tokeira.internal.runtime.v1.TaskQueueMemory"
+      },
+      {
         "field": "version_directive",
         "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.OfferWorkflowTaskRequest",
@@ -29621,6 +29851,16 @@
         "field": "worker_identity",
         "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.OfferStickyOrigin",
+        "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "worker_identity",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ReleaseStickyQueueRequest",
         "number": 3,
         "oneof": null,
         "proto3_optional": false,
@@ -31358,6 +31598,26 @@
         "type_name": ".temporal.api.taskqueue.v1.TaskQueuePartitionMetadata"
       },
       {
+        "field": "workflow_task_queues",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+        "number": 4,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "workflow_task_queues",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.ReadVersionQueuesRequest",
+        "number": 4,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
         "field": "workflow_task_scheduled_event_attributes",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.history.v1.HistoryEvent",
@@ -32492,6 +32752,8 @@
       "tokeira.internal.controller.v1.ScaleInCandidate",
       "tokeira.internal.controller.v1.SubscribeRoutingRequest",
       "tokeira.internal.runtime.v1.ActivityStartOrigin",
+      "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+      "tokeira.internal.runtime.v1.FindPolledBuildsResponse",
       "tokeira.internal.runtime.v1.OfferActivityTaskRequest",
       "tokeira.internal.runtime.v1.OfferActivityTaskResponse",
       "tokeira.internal.runtime.v1.OfferPriority",
@@ -32505,11 +32767,18 @@
       "tokeira.internal.runtime.v1.OutboundDeliveryResponse",
       "tokeira.internal.runtime.v1.OutboundIntentReference",
       "tokeira.internal.runtime.v1.OutboundOperationReference",
+      "tokeira.internal.runtime.v1.PriorityBand",
+      "tokeira.internal.runtime.v1.ReadVersionQueuesRequest",
+      "tokeira.internal.runtime.v1.ReadVersionQueuesResponse",
+      "tokeira.internal.runtime.v1.ReleaseStickyQueueRequest",
+      "tokeira.internal.runtime.v1.ReleaseStickyQueueResponse",
       "tokeira.internal.runtime.v1.StartActivityTaskRequest",
       "tokeira.internal.runtime.v1.StartActivityTaskResponse",
       "tokeira.internal.runtime.v1.StartWorkflowTaskRequest",
       "tokeira.internal.runtime.v1.StartWorkflowTaskResponse",
-      "tokeira.internal.runtime.v1.SystemNexusFailure"
+      "tokeira.internal.runtime.v1.SystemNexusFailure",
+      "tokeira.internal.runtime.v1.TaskQueueMemory",
+      "tokeira.internal.runtime.v1.VersionQueueMemory"
     ],
     "services": [
       {
@@ -32610,6 +32879,14 @@
       },
       {
         "client_streaming": false,
+        "input": ".tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+        "method": "FindPolledBuilds",
+        "output": ".tokeira.internal.runtime.v1.FindPolledBuildsResponse",
+        "server_streaming": false,
+        "service": "tokeira.internal.runtime.v1.WorkflowTaskDispatch"
+      },
+      {
+        "client_streaming": false,
         "input": ".tokeira.internal.runtime.v1.OfferActivityTaskRequest",
         "method": "OfferActivityTask",
         "output": ".tokeira.internal.runtime.v1.OfferActivityTaskResponse",
@@ -32631,6 +32908,22 @@
         "output": ".tokeira.internal.runtime.v1.OutboundDeliveryResponse",
         "server_streaming": false,
         "service": "tokeira.internal.runtime.v1.OutboundDelivery"
+      },
+      {
+        "client_streaming": false,
+        "input": ".tokeira.internal.runtime.v1.ReadVersionQueuesRequest",
+        "method": "ReadVersionQueues",
+        "output": ".tokeira.internal.runtime.v1.ReadVersionQueuesResponse",
+        "server_streaming": false,
+        "service": "tokeira.internal.runtime.v1.WorkflowTaskDispatch"
+      },
+      {
+        "client_streaming": false,
+        "input": ".tokeira.internal.runtime.v1.ReleaseStickyQueueRequest",
+        "method": "ReleaseStickyQueue",
+        "output": ".tokeira.internal.runtime.v1.ReleaseStickyQueueResponse",
+        "server_streaming": false,
+        "service": "tokeira.internal.runtime.v1.WorkflowTaskDispatch"
       },
       {
         "client_streaming": false,

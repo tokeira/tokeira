@@ -59,9 +59,7 @@ use tokeira_observability::{
 use tokeira_storage::{
     CommitResult, PairCommitResult, RequestRecord, RunRepository, metrics as storage_metrics,
 };
-use tokeira_types::{
-    NamespaceId, QueueKey, RunId, RunKey, ShardId, TaskKind, WorkflowId, execution_home_bundle,
-};
+use tokeira_types::{NamespaceId, RunId, RunKey, ShardId, WorkflowId, execution_home_bundle};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -169,10 +167,18 @@ pub trait DispatchPublisher: Send + Sync {
     /// resolution delivery.
     async fn submit_to_run(&self, run_key: RunKey, command: Command) -> Result<CommitResult>;
 
-    /// Reserve a poll parked at `queue` for a start's first workflow task. The
-    /// reserved poll takes no other work until the lane hands it the task or
-    /// returns it. The default reserves none.
-    async fn reserve_start_poller(&self, _queue: &QueueKey) -> Option<ReservedPoller> {
+    /// Reserve a poll for a start's first workflow task, waiting where
+    /// publication would send that task, with what the start then records.
+    /// `state` is the run as the start commits it. The reserved poll takes no
+    /// other work until the lane hands it the task or returns it.
+    ///
+    /// The start holds its lane meanwhile, so this reads no storage. A node that
+    /// doesn't hold the queue's routing reserves none, and publication routes the
+    /// task. The default reserves none.
+    async fn reserve_start_poller(
+        &self,
+        _state: &WorkflowState,
+    ) -> Option<(ReservedPoller, tokeira_kernel::ReservedStartTarget)> {
         None
     }
 
@@ -1690,6 +1696,7 @@ async fn run_activation_with_cache<K, R, P, C>(
             // a busy lane holds none.
             let reserved_poller = if message.reserve_poller {
                 reserve_start_poller(
+                    kernel,
                     publisher,
                     message
                         .replacement
@@ -2198,6 +2205,13 @@ async fn run_activation_with_cache<K, R, P, C>(
                                         workflow_timeout_tracking,
                                         wft_timeout_tracking,
                                     );
+                                    // The replacing start may have started its first task for
+                                    // a reserved poll. Select that task's updates now, as for
+                                    // the run that this message names, before the hand-over.
+                                    if let Some(command) = message.replacement.as_deref() {
+                                        update_registry
+                                            .commit_workflow_task(&state, command, None, false);
+                                    }
                                     let published = if message.replacement_reply.is_some() {
                                         publisher.publish_committed(&state, home, &dispatch).await
                                     } else {
@@ -3360,12 +3374,17 @@ fn reserved_start_has_direct_delivery(command: &Command) -> bool {
     )
 }
 
-/// Reserve a poll parked at a start's queue as its lane takes the start, and
-/// start the run's first workflow task for that poll in the start's own commit
+/// Reserve a poll for a start as its lane takes the start, and start the run's
+/// first workflow task for that poll in the start's own commit
 /// (`reserved-poll-handoff`). A start with an eager worker carries its own
 /// identity and reserves none.
-async fn reserve_start_poller<P>(publisher: &P, command: &mut Command) -> Option<ReservedPoller>
+async fn reserve_start_poller<K, P>(
+    kernel: &K,
+    publisher: &P,
+    command: &mut Command,
+) -> Option<ReservedPoller>
 where
+    K: Kernel,
     P: DispatchPublisher + ?Sized,
 {
     let request = match command {
@@ -3376,28 +3395,19 @@ where
     if request.reserved_poller_identity.is_some() {
         return None;
     }
-    let mut queue = QueueKey {
-        namespace_id: request.namespace_id,
-        task_queue: request.task_queue.clone(),
-        task_kind: TaskKind::Workflow,
-        deployment: request.deployment.clone(),
-        build_id: request.build_id.clone(),
-    };
-    // A parked poll bypasses publication. Give it the same pending target
-    // without making that target a permanent start coordinate
-    // (service/history/workflow/util.go:191-193 @ v1.32.0).
-    if let Some(target) = request
-        .versioning_override
-        .as_ref()
-        .and_then(|value| value.target())
-    {
-        queue.deployment = Some(tokeira_types::DeploymentId(target.deployment_name.clone()));
-        queue.build_id = Some(tokeira_types::BuildId(target.build_id.clone()));
-    }
-    let reserved = publisher.reserve_start_poller(&queue).await?;
+    // Publication routes the state that a start commits. Derive that state here
+    // too, so that the reservation can't follow a rule of its own. Routing never
+    // reads the input, so the draft goes without a copy of it.
+    let input = std::mem::take(&mut request.input);
+    let draft = kernel.apply(LoadedRun::Absent, Command::Start(request.clone()));
+    request.input = input;
+    let (reserved, target) = publisher
+        .reserve_start_poller(&draft.ok()?.next_state)
+        .await?;
     request.reserved_poller_identity = Some(tokeira_kernel::ReservedPollerIdentity {
         identity: reserved.worker_identity().clone(),
         worker_version: reserved.worker_version().cloned(),
+        target: Some(target),
     });
     Some(reserved)
 }
@@ -4814,8 +4824,18 @@ mod tests {
                 .unwrap_or(CommitResult::Duplicate))
         }
 
-        async fn reserve_start_poller(&self, queue: &QueueKey) -> Option<ReservedPoller> {
-            self.broker.as_ref()?.try_reserve_poller(queue).await
+        async fn reserve_start_poller(
+            &self,
+            state: &WorkflowState,
+        ) -> Option<(ReservedPoller, tokeira_kernel::ReservedStartTarget)> {
+            // A task queue that no deployment routes.
+            let routing = tokeira_storage::StoredRoutingConfig::default();
+            let (queue, target) =
+                crate::runtime::workflow_task::reserved_start_target(state, Some(&routing))?;
+            Some((
+                self.broker.as_ref()?.try_reserve_poller(&queue).await?,
+                target,
+            ))
         }
 
         async fn return_start_poller(&self, reserved: ReservedPoller) {

@@ -265,7 +265,7 @@ The `InMemoryExecutionResolver` in `workflow_service.rs` stores pre-built descri
 
 ### Component 4: Namespace and cluster info cosmetic fixes
 
-**Problem:** `namespace_to_proto` hardcodes archival state to 0 (unspecified), clusters to empty, failover_version to 0. `cluster_info_to_proto` hardcodes `supported_clients` to empty, `version_info` to None, `history_shard_count` to 0.
+**Problem:** `namespace_to_proto` hardcodes archival state to 0 (unspecified), clusters to empty. `cluster_info_to_proto` hardcodes `supported_clients` to empty, `version_info` to None, `history_shard_count` to 0.
 
 **Design:**
 
@@ -309,9 +309,9 @@ pub fn namespace_to_proto(
             clusters: vec![replication_proto::ClusterReplicationConfig {
                 cluster_name: namespace.cluster_name,
             }],
-            state: 0,
+            state: enums::ReplicationState::Normal as i32,
         }),
-        failover_version: 1, // Single-cluster, no failover
+        failover_version: 0, // Only a global namespace has one
         is_global_namespace: namespace.is_global,
         failover_history: Vec::new(),
     }
@@ -334,73 +334,31 @@ The `namespace_to_description` helper in `workflow_service.rs` that converts `Re
 
 **Cluster info:**
 
-Add fields to `ClusterInfo`:
+`ClusterInfo` holds what the node knows from its own configuration: the cluster's name, the frontend address, the server version, the shard count and the store. The engine fills it from the configuration that it starts with, and `cluster_info_to_proto` adds what is the same on every cluster.
 
-```rust
-pub struct ClusterInfo {
-    pub cluster_name: String,
-    pub version: String,
-    pub notes: Vec<String>,
-    pub shard_count: i32,                                    // NEW
-    pub supported_clients: BTreeMap<String, String>,         // NEW
-}
-```
+| Field | What v1.32.0 answers | What Tokeira answers |
+| --- | --- | --- |
+| `supported_clients` | A constant map of eight clients and their version ranges | The same map |
+| `server_version` | A constant | The running version |
+| `cluster_id` | The configured ID if it is a UUID, or a UUID made at the first start and stored in the cluster's record (`temporal/fx.go:773-811 @ v1.32.0`) | The cluster's name |
+| `version_info` | Nothing until an outside service has answered the daily check, then the current and the recommended release (`service/frontend/version_checker.go:105-185 @ v1.32.0`) | The running version, with nothing about other releases |
+| `cluster_name` | The stored name | The configured name |
+| `history_shard_count` | The stored shard count | The configured shard count |
+| `persistence_store` | The name of the execution store's plugin, such as `postgres12` | `dsql` or `in-memory` |
+| `visibility_store` | The names of the visibility stores, joined with a comma | The same as `persistence_store` |
+| `initial_failover_version` | 1 in its single-cluster configurations; zero is refused (`common/cluster/metadata.go:508-511 @ v1.32.0`) | 1 |
+| `failover_version_increment` | 10 in the same configurations (`common/config/config_template_embedded.yaml:344 @ v1.32.0`) | 10 |
 
-Update `cluster_info_to_proto`:
+**The cluster's ID.** v1.32.0 stores an ID that survives a restart. Tokeira stores no ID of its own for a cluster. Its database has one, but that names a different resource, and an in-memory cluster has no database. The configured name is the same after a restart and on every node, so it is the ID. Two clusters that are given the same name have the same ID.
 
-```rust
-pub fn cluster_info_to_proto(
-    resp: ClusterInfo,
-) -> workflowservice::GetClusterInfoResponse {
-    workflowservice::GetClusterInfoResponse {
-        supported_clients: resp.supported_clients.iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
-        server_version: resp.version.clone(),
-        cluster_id: resp.cluster_name.clone(),
-        version_info: Some(version::VersionInfo {
-            current: Some(version::ReleaseInfo {
-                version: resp.version.clone(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }),
-        cluster_name: resp.cluster_name,
-        history_shard_count: resp.shard_count,
-        persistence_store: "in-memory".to_string(),
-        visibility_store: "in-memory".to_string(),
-    }
-}
-```
-
-Update `InMemoryOperatorApi::new` to populate defaults:
-
-```rust
-pub fn new(cluster_name: impl Into<String>) -> Self {
-    let name = cluster_name.into();
-    Self {
-        cluster_info: RwLock::new(ClusterInfo {
-            cluster_name: name,
-            version: "0.1.0-dev".to_string(),
-            notes: vec!["in-memory operator api".to_string()],
-            shard_count: 1,
-            supported_clients: [
-                ("temporal-go".to_string(), "1.26.0".to_string()),
-                ("temporal-java".to_string(), "1.22.0".to_string()),
-                ("temporal-python".to_string(), "1.6.0".to_string()),
-                ("temporal-typescript".to_string(), "1.10.0".to_string()),
-            ].into_iter().collect(),
-        }),
-        attrs: RwLock::new(BTreeMap::new()),
-    }
-}
-```
+**The version check.** v1.32.0 sends its version, its platform and its cluster ID to an outside service once a day, to learn about newer releases. Tokeira sends nothing, so it leaves the recommended release and the alerts empty.
 
 **Files changed:**
 - `crates/tokeira-edge/src/translate/mod.rs` — add fields to `NamespaceDescription`
-- `crates/tokeira-edge/src/grpc/translate.rs` — update `namespace_to_proto`, `cluster_info_to_proto`
-- `crates/tokeira-edge/src/operator_service.rs` — add fields to `ClusterInfo`, update `InMemoryOperatorApi::new`
+- `crates/tokeira-edge/src/grpc/translate.rs` — `namespace_to_proto`, `cluster_info_to_proto`
+- `crates/tokeira-edge/src/operator_service.rs` — `ClusterInfo` and the failover numbers
 - `crates/tokeira-edge/src/workflow_service.rs` — update `namespace_to_description` helper
+- `crates/tokeira-engine/src/lib.rs` — `operator_catalog` fills `ClusterInfo` from the configuration
 
 ### Component 5: DescribeTaskQueue version fields
 
@@ -482,10 +440,10 @@ pub struct NamespaceDescription {
 ```rust
 pub struct ClusterInfo {
     pub cluster_name: String,
+    pub address: String,
     pub version: String,
-    pub notes: Vec<String>,
-    pub shard_count: i32,                                        // NEW
-    pub supported_clients: BTreeMap<String, String>,             // NEW
+    pub shard_count: i32,
+    pub store: String,
 }
 ```
 
@@ -547,7 +505,7 @@ No new error paths are introduced. All changes add data to existing success path
 
 - Pending entity extraction reads from `WorkflowState` fields that are always populated (the `BTreeMap`s default to empty, `Option<PendingWorkflowTask>` defaults to `None`).
 - The proto translation helpers produce valid proto messages for all input values — empty strings, zero attempts, and None timestamps all map to valid proto defaults.
-- Namespace and cluster info changes replace hardcoded values with different hardcoded values (archival disabled, failover_version 1, shard_count 1) — no runtime failure possible.
+- The namespace and cluster answers come from the configuration and from constants, so they can't fail at run time.
 - If `ChildWorkflowState` doesn't carry `workflow_type`, the `workflow_type_name` field on `PendingChildExecutionInfo` is set to empty string. This is a known limitation documented with a TODO.
 
 ## Testing Strategy
@@ -567,4 +525,4 @@ No new error paths are introduced. All changes add data to existing success path
 - `describe_response_to_proto` with pending WFT (started) produces correct `PendingWorkflowTaskInfo`
 - `describe_response_to_proto` with no pending entities produces empty lists and None
 - `namespace_to_proto` produces `history_archival_state = 1` (DISABLED) and non-empty `clusters`
-- `cluster_info_to_proto` produces non-empty `supported_clients`, non-None `version_info`, and `history_shard_count = 1`
+- `cluster_info_to_proto` sets every field of `GetClusterInfoResponse`, and `operator_catalog` fills `ClusterInfo` for each store

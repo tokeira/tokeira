@@ -190,6 +190,7 @@ async fn update_only_inline_is_virtual_and_rejection_discards_it() {
         body: UpdateProtocolBody::Rejected {
             update_id: "new".into(),
             failure: tokeira_types::Payload::new(Vec::new()),
+            has_request: true,
         },
     });
     let dropped = runtime
@@ -589,6 +590,7 @@ async fn late_speculative_refusal_preserves_successor_sticky_affinity() {
         body: UpdateProtocolBody::Rejected {
             update_id: "first".into(),
             failure: tokeira_types::Payload::new(Vec::new()),
+            has_request: true,
         },
     });
     let next = runtime
@@ -718,6 +720,79 @@ async fn inline_speculative_materializes_on_completion_and_timeout() {
         }
         stop(&runtime).await;
     }
+}
+
+/// The answer of an update whose message follows the command that closes the run.
+/// The worker has seen it, so it isn't offered to the successor of the run
+/// (`service/history/workflow/update/abort_reason.go:52-61 @ v1.32.0`).
+#[tokio::test]
+async fn a_message_after_the_close_decides_the_updates_answer() {
+    let (_store, runtime, first, _queue) = fixture().await;
+    let mut answers = Vec::new();
+    for id in ["accepted", "rejected", "unanswered"] {
+        admit(&runtime, &first, id).await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(runtime.update_registry.attach_waiter(
+            first.run_key,
+            id,
+            UpdateWaitPolicy::Completed,
+            tx,
+        ));
+        answers.push(rx);
+    }
+    let LoadedRun::Existing(state) = runtime.repo.load_run(first.run_key).await.unwrap() else {
+        panic!("missing run")
+    };
+    let mut request = completion(&first, false);
+    request.commands = vec![
+        WorkflowCommand::ContinueAsNew {
+            inherit_build_id: false,
+            new_run_id: tokeira_types::RunId::new(),
+            workflow_type: state.workflow_type.clone(),
+            task_queue: state.task_queue.clone(),
+            input: Payloads::default(),
+            memo: Default::default(),
+            search_attributes: Default::default(),
+            workflow_execution_timeout: None,
+            workflow_run_timeout: None,
+            workflow_task_timeout: state.workflow_task_timeout,
+            retry_policy: None,
+            header: None,
+            initial_versioning_behavior: Default::default(),
+            successor_versioning_info: None,
+        },
+        WorkflowCommand::ProtocolMessage {
+            message_id: "accept".into(),
+            body: UpdateProtocolBody::Accepted {
+                update_id: "accepted".into(),
+                accepted_request: None,
+                sequencing_event_id: 1,
+            },
+        },
+        WorkflowCommand::ProtocolMessage {
+            message_id: "reject".into(),
+            body: UpdateProtocolBody::Rejected {
+                update_id: "rejected".into(),
+                failure: tokeira_types::Payload::new(b"no".to_vec()),
+                has_request: true,
+            },
+        },
+    ];
+    runtime.complete_workflow_task(request).await.unwrap();
+    let mut answers = answers.into_iter();
+    assert!(matches!(
+        answers.next().unwrap().await,
+        Ok(crate::update::UpdateResolution::AbortedByClosingWorkflow)
+    ));
+    assert!(matches!(
+        answers.next().unwrap().await,
+        Ok(crate::update::UpdateResolution::Rejected { .. })
+    ));
+    assert!(matches!(
+        answers.next().unwrap().await,
+        Ok(crate::update::UpdateResolution::WorkflowContinuing)
+    ));
+    stop(&runtime).await;
 }
 
 #[tokio::test]

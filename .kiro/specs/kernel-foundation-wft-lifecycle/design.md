@@ -376,7 +376,7 @@ The kernel checks that the run is open, the task exists and has started, the seq
 | `InvalidCommandAttributes` with `START_TIMER_DUPLICATE_ID` | A validated timer ID is open. |
 | `UnknownActivity` | ActivityResolved for unknown activity |
 | `UnknownTimer` | TimerDue for an absent timer or a deadline in a later millisecond |
-| `CommandsAfterClose { index }` | A direct kernel command follows a successful close. |
+| `CommandsAfterClose { index }` | A direct kernel command other than a protocol message follows a successful close. |
 
 A direct activity resolution can also give `ActivityCancelNotRequested` or `ActivityResponseBeforeStart`. Neither error removes the pending activity.
 

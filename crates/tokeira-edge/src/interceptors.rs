@@ -6,9 +6,10 @@
 //! namespace state (common/rpc/interceptor/redirection.go:259-275 and
 //! common/rpc/interceptor/namespace.go:44-50 @ v1.32.0).
 //! A worker reply that omits the name needs its token first to
-//! identify the authorization target
+//! identify the authorization target. Last, admission checks the version of the
+//! client and the server versions that it works with
 //! (`common/rpc/interceptor/namespace_validator.go:111-155,202-217,233-257`,
-//! `service/frontend/fx.go:294-305` and
+//! `service/frontend/fx.go:285-314` and
 //! `common/authorization/interceptor.go:135-184 @ v1.32.0`).
 //!
 //! The handler keeps the returned [`EdgeContext`] and its request ID throughout
@@ -35,6 +36,7 @@ use tokeira_clock::{Clock, system_clock};
 use tokeira_types::{EventPrincipal, NamespaceId, WorkerTaskClass};
 
 use crate::{
+    client_version,
     errors::{EdgeError, EdgeResult, NAMESPACE_STATES_DEFAULT, NAMESPACE_STATES_REGISTERED},
     metrics::{
         record_authorization_denied, record_authorization_duration, record_authorization_error,
@@ -2161,6 +2163,7 @@ impl EdgeInterceptors {
             }
             check_namespace_state(ns, allowed_states)?;
         }
+        client_version::check_headers(headers, action)?;
         Ok((context, token))
     }
 

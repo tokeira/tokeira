@@ -15,9 +15,10 @@ use serde::{Deserialize, Serialize};
 use tokeira_clock::Clock;
 use tokeira_kernel::{LoadedRun, VersioningBehavior, WorkerDeploymentVersionRef, WorkflowState};
 use tokeira_storage::{
-    RunRepository, WorkflowDispatchRouting, WorkflowOfferHint, derive_workflow_dispatch,
+    RunRepository, StoredRoutingConfig, WorkflowDispatchRouting, WorkflowOfferHint,
+    derive_workflow_dispatch,
 };
-use tokeira_types::{BuildId, DeploymentId, QueueKey, ShardId, WorkflowId};
+use tokeira_types::{BuildId, DeploymentId, QueueKey, ShardId, TaskKind, WorkflowId};
 
 use crate::{
     RuntimeShutdownHandle,
@@ -61,31 +62,64 @@ pub(crate) fn workflow_task_build_id(state: &WorkflowState) -> Option<BuildId> {
         .assigned_build()
 }
 
+/// The normal queue that the run's workflow tasks are written for, before the
+/// queue's routing picks a version.
+pub(crate) fn normal_queue(state: &WorkflowState) -> QueueKey {
+    QueueKey {
+        namespace_id: state.namespace_id,
+        task_queue: state.task_queue.clone(),
+        task_kind: TaskKind::Workflow,
+        deployment: state.deployment.clone(),
+        build_id: state.build_id.clone(),
+    }
+}
+
+/// The physical queue that a workflow task waits on under `routing`. `None` is
+/// a runtime without worker deployments.
+///
+/// Publication, discovery, a start's reservation and the check at a task's start
+/// all decide here. A task that one of them sent to another worker than the
+/// others would be a task on the wrong version
+/// (service/matching/task_queue_partition_manager.go:2122-2349 @ v1.32.0).
+pub(crate) fn routed_queue(
+    routing: Option<&StoredRoutingConfig>,
+    state: &WorkflowState,
+    mut queue: QueueKey,
+) -> QueueKey {
+    if queue.deployment.is_some() {
+        return queue;
+    }
+    queue.build_id = workflow_task_build_id(state);
+    if queue.build_id.is_none()
+        && let Some(routing) = routing
+        && let Some(version) =
+            resolve_workflow_task_target_version(routing, state).deployment_version
+    {
+        queue.deployment = Some(DeploymentId(version.deployment_name));
+        queue.build_id = Some(BuildId(version.build_id));
+    }
+    queue
+}
+
 /// Resolve a normal queue from the caller's state using the start path's policy.
 /// Local publication and recovery reuse their state; deferred sender fallback reloads it.
 pub(crate) async fn fallback_target(
     registry: Option<&DeploymentRegistry>,
     state: &WorkflowState,
-    mut queue: QueueKey,
+    queue: QueueKey,
 ) -> Result<QueueKey> {
-    if queue.deployment.is_some() {
-        return Ok(queue);
-    }
-    queue.build_id = workflow_task_build_id(state);
-    if queue.build_id.is_none()
-        && let Some(registry) = registry
-    {
-        let routing = registry
-            .workflow_task_routing_config(queue.namespace_id, &queue.task_queue.0)
-            .await?;
-        if let Some(version) =
-            resolve_workflow_task_target_version(&routing, state).deployment_version
-        {
-            queue.deployment = Some(DeploymentId(version.deployment_name));
-            queue.build_id = Some(BuildId(version.build_id));
+    let routing = match registry {
+        // An exact deployment and an assigned build need no routing.
+        Some(registry) if queue.deployment.is_none() && workflow_task_build_id(state).is_none() => {
+            Some(
+                registry
+                    .workflow_task_routing_config(queue.namespace_id, &queue.task_queue.0)
+                    .await?,
+            )
         }
-    }
-    Ok(queue)
+        _ => None,
+    };
+    Ok(routed_queue(routing.as_ref(), state, queue))
 }
 
 /// Publication found that this incarnation is no longer pending.

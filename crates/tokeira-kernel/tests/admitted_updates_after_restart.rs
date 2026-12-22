@@ -348,6 +348,15 @@ fn rejected(update_id: &str) -> UpdateProtocolBody {
     UpdateProtocolBody::Rejected {
         update_id: update_id.into(),
         failure: Payload::new(b"rejected".to_vec()),
+        has_request: true,
+    }
+}
+
+fn requestless_rejection(update_id: &str) -> UpdateProtocolBody {
+    UpdateProtocolBody::Rejected {
+        update_id: update_id.into(),
+        failure: Payload::new(b"rejected".to_vec()),
+        has_request: false,
     }
 }
 
@@ -927,6 +936,263 @@ fn a_response_without_an_outcome_fails_the_task_after_its_meta() {
              *update.Response message while in state Sent"
         )
     );
+}
+
+/// A message that can't be read fails the workflow task with its own text. For an
+/// update that the run doesn't know, the total limit is checked first
+/// (`TryResurrect`, `update/registry.go:238-252 @ v1.32.0`).
+#[test]
+fn an_unreadable_message_fails_the_task_after_the_total_limit() {
+    let known = BTreeSet::from(["update".to_string()]);
+    let refusal = |update_id: Option<&str>, total_limit: usize| {
+        let state = with_task(
+            with_updates(open_state(), &known, &BTreeSet::new(), 0),
+            WorkflowTaskType::Normal,
+            true,
+        );
+        let unreadable = UpdateProtocolBody::Unreadable {
+            update_id: update_id.map(str::to_string),
+            message: "unreadable".into(),
+        };
+        BasicKernel
+            .apply(
+                LoadedRun::Existing(state.clone()),
+                completion(
+                    &state,
+                    vec![message(0, unreadable)],
+                    vec!["update".into()],
+                    total_limit,
+                ),
+            )
+            .map(|_| ())
+            .unwrap_err()
+    };
+    let own_text = Reject::BadUpdateMessage {
+        message: "unreadable".into(),
+        not_found: false,
+    };
+    assert_eq!(refusal(Some("update"), 1), own_text);
+    assert_eq!(refusal(None, 1), own_text);
+    assert_eq!(refusal(Some("other"), 2), own_text);
+    assert!(matches!(
+        refusal(Some("other"), 1),
+        Reject::UpdateLimitExceeded(_)
+    ));
+}
+
+/// A message of a type that no worker sends is refused for its type only if the
+/// run knows the update. It brings no update back
+/// (`update/registry.go:254-266`, `update/update.go:536-546 @ v1.32.0`).
+#[test]
+fn a_message_that_no_worker_sends_is_refused_after_its_update_is_looked_up() {
+    let admitted = BTreeSet::from(["admitted".to_string()]);
+    let refusal = |update_id: &str, total_limit: usize| {
+        let mut state = with_task(
+            with_updates(open_state(), &admitted, &BTreeSet::new(), 1),
+            WorkflowTaskType::Normal,
+            true,
+        );
+        state.completed_updates.insert("completed".into());
+        let unsupported = UpdateProtocolBody::Unsupported {
+            update_id: update_id.into(),
+            message: "unsupported".into(),
+        };
+        BasicKernel
+            .apply(
+                LoadedRun::Existing(state.clone()),
+                completion(
+                    &state,
+                    vec![message(0, unsupported)],
+                    vec!["admitted".into()],
+                    total_limit,
+                ),
+            )
+            .map(|_| ())
+            .unwrap_err()
+    };
+    for known in ["admitted", "accepted-0", "completed"] {
+        assert_eq!(
+            refusal(known, 1),
+            Reject::BadUpdateMessage {
+                message: "unsupported".into(),
+                not_found: false,
+            }
+        );
+    }
+    assert!(matches!(
+        refusal("other", 3),
+        Reject::BadUpdateMessage { not_found: true, message }
+            if message.starts_with("update other wasn't found on the server")
+    ));
+    assert!(matches!(
+        refusal("other", 1),
+        Reject::UpdateLimitExceeded(_)
+    ));
+}
+
+/// A rejection needs the update's request only to bring back an update that the run
+/// doesn't know, whether the task that it answers leaves a trace or not
+/// (`update/registry.go:238-265 @ v1.32.0`).
+#[test]
+fn a_rejection_of_an_unknown_update_needs_its_request() {
+    let admitted = BTreeSet::from(["admitted".to_string()]);
+    for task_type in [WorkflowTaskType::Normal, WorkflowTaskType::Speculative] {
+        let reject = |body: UpdateProtocolBody, total_limit: usize| {
+            let mut state = with_task(
+                with_updates(open_state(), &admitted, &BTreeSet::new(), 0),
+                task_type,
+                true,
+            );
+            state.completed_updates.insert("completed".into());
+            BasicKernel
+                .apply(
+                    LoadedRun::Existing(state.clone()),
+                    completion(&state, vec![message(0, body)], Vec::new(), total_limit),
+                )
+                .map(|transition| {
+                    let admitted = transition.next_state.admitted_updates;
+                    admitted.into_iter().collect::<BTreeSet<_>>()
+                })
+        };
+        assert_eq!(reject(rejected("unknown"), 2), Ok(admitted.clone()));
+        assert!(matches!(
+            reject(requestless_rejection("unknown"), 2),
+            Err(Reject::BadUpdateMessage { not_found: true, message })
+                if message.starts_with("update unknown wasn't found on the server")
+        ));
+        for body in [rejected("unknown"), requestless_rejection("unknown")] {
+            assert!(matches!(
+                reject(body, 1),
+                Err(Reject::UpdateLimitExceeded(_))
+            ));
+        }
+        assert_eq!(
+            reject(requestless_rejection("admitted"), 1),
+            Ok(BTreeSet::new())
+        );
+        assert!(matches!(
+            reject(rejected("completed"), 1),
+            Err(Reject::BadUpdateMessage { not_found: false, message })
+                if message.ends_with("*update.Rejection message while in state Completed")
+        ));
+    }
+}
+
+/// History takes the messages that no command names after the command that closes
+/// the run. Nothing can be recorded then, so they change neither the history nor the
+/// run (`update/update.go:522-534 @ v1.32.0`).
+#[test]
+fn a_message_after_the_close_records_nothing() {
+    let admitted = BTreeSet::from(["admitted".to_string(), "second".to_string()]);
+    let mut state = with_task(
+        with_updates(open_state(), &admitted, &BTreeSet::new(), 1),
+        WorkflowTaskType::Normal,
+        true,
+    );
+    state.completed_updates.insert("completed".into());
+    let complete = |bodies: Vec<UpdateProtocolBody>, total_limit: usize| {
+        let mut commands = vec![WorkflowCommand::CompleteWorkflow {
+            result: Payloads::default(),
+        }];
+        commands.extend(
+            bodies
+                .into_iter()
+                .enumerate()
+                .map(|(index, body)| message(index, body)),
+        );
+        BasicKernel.apply(
+            LoadedRun::Existing(state.clone()),
+            completion(&state, commands, vec!["admitted".into()], total_limit),
+        )
+    };
+    let responded = |update_id: &str| UpdateProtocolBody::Completed {
+        update_id: update_id.into(),
+        result: Payloads::default(),
+        failure: None,
+        identity: String::new(),
+        meta_update_id: Some(update_id.into()),
+    };
+    let requestless = |update_id: &str| UpdateProtocolBody::Accepted {
+        update_id: update_id.into(),
+        accepted_request: None,
+        sequencing_event_id: 0,
+    };
+    let unsupported = |update_id: &str| UpdateProtocolBody::Unsupported {
+        update_id: update_id.into(),
+        message: "unsupported".into(),
+    };
+    let alone = complete(Vec::new(), 0).unwrap();
+    let both = complete(
+        vec![
+            accepted("admitted"),
+            responded("admitted"),
+            responded("accepted-0"),
+            requestless("second"),
+            unsupported("completed"),
+            accepted("unknown"),
+            responded("unknown"),
+            requestless_rejection("second"),
+            rejected("unheard"),
+        ],
+        0,
+    )
+    .unwrap();
+    assert_eq!(both.history_events, alone.history_events);
+    assert_eq!(both.next_state, alone.next_state);
+
+    // What v1.32.0 refuses before it asks whether events can still be added.
+    for unknown in [
+        requestless("unknown"),
+        requestless_rejection("unknown"),
+        responded("unknown"),
+        unsupported("unknown"),
+    ] {
+        assert!(matches!(
+            complete(vec![unknown.clone()], 0).unwrap_err(),
+            Reject::BadUpdateMessage {
+                not_found: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            complete(vec![unknown], 1).unwrap_err(),
+            Reject::UpdateLimitExceeded(_)
+        ));
+    }
+    let unreadable = UpdateProtocolBody::Unreadable {
+        update_id: Some("admitted".into()),
+        message: "unreadable".into(),
+    };
+    assert_eq!(
+        complete(vec![unreadable], 0).unwrap_err(),
+        Reject::BadUpdateMessage {
+            message: "unreadable".into(),
+            not_found: false,
+        }
+    );
+}
+
+/// A message that names no protocol refuses the call, also after the command that
+/// closes the run (`workflow_task_completed_handler.go:202-207,395-398 @ v1.32.0`).
+#[test]
+fn a_message_without_a_protocol_after_the_close_refuses_the_call() {
+    let state = with_task(open_state(), WorkflowTaskType::Normal, true);
+    let commands = vec![
+        WorkflowCommand::CompleteWorkflow {
+            result: Payloads::default(),
+        },
+        WorkflowCommand::RefusedOnReceipt {
+            message: "nil message body".into(),
+            on_timeout: None,
+        },
+    ];
+    let refusal = BasicKernel
+        .apply(
+            LoadedRun::Existing(state.clone()),
+            completion(&state, commands, Vec::new(), 0),
+        )
+        .unwrap_err();
+    assert_eq!(refusal, Reject::RefusedOnReceipt("nil message body".into()));
 }
 
 /// The update's state is checked before the response's content: a response

@@ -458,10 +458,11 @@ correct its result.
 
 - Nothing at start, shard takeover or lease renewal may hold serving for a time that
   grows with stored data.
-- Converting or repairing stored data is an operator-run migration — plan, confirm,
-  apply (§4) — never work inside server start. A migration runs while the service
-  keeps answering; no upgrade stops it. Start checks a marker and, if the migration
-  hasn't run, refuses with the command to run.
+- The new release upgrades the store itself, inside its running processes, with no
+  upgrade command. Adding tables or columns may happen at start, and must not take
+  longer as data grows. Converting or repairing stored rows runs in the background and
+  never holds up start or serving. A fleet keeps answering through an upgrade. A process
+  running alone may have a gap, and the spec must say how long.
 - Every design, spec and recommendation states its availability effect in plain
   words: what stops answering, for how long, and whether that grows with data.
 

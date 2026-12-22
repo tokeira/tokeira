@@ -36,9 +36,10 @@ their source's shard owner, through an index by shard and due time"); and `spec/
 
 Dependencies:
 
-- **`online-upgrades`** owns how an existing store reaches this design: applying the schema while the older release
-  serves, the point after which no older release writes, and the online conversion of older rows. This spec defines
-  what is converted and what the new release does until the conversion completes (Requirement 14).
+- **`online-upgrades`** owns how an existing store reaches this design: adding to the schema while the older release
+  serves, moving each shard once to the new release, after which no older release writes its runs, and the data that
+  waits until no older node is left. This spec defines the conversion of older rows, and what the new release does until
+  it completes (Requirement 14). This design ships in a release after the Temporal 1.32 release.
 - **`bundle-lease-fence`** owns the lease protocol. This spec adds one lease statement, a directed takeover, and extends
   its TLA+ model with it.
 - **`dsql-derived-row-record`** owns the derived-kinds record on the same row. The deadline record follows its pattern:
@@ -252,7 +253,7 @@ v1.32.0`).
 5. while the transition of Requirement 14 lasts, start the legacy pass in the background.
 
 `sweep_shard_inner`, `RepairAcquisition` and the `Sweeping` state leave the acquisition. The repair functions stay in
-storage for the conversion that `online-upgrades` runs.
+storage for the background conversion of rows that older releases wrote (Requirement 14).
 
 `self_assign_dsql_shards` keeps relinquishing stale leases and taking every lease, then binds the listener. With
 `require_all`, it requires every lease write, not every sweep.
@@ -284,8 +285,8 @@ epoch, or is NULL. A materialization started under this ownership is left alone,
 
 - `check_registered_archetypes` no longer counts pointers at start. Loading an execution whose archetype isn't
   registered fails that request with an error naming the archetype.
-- Declared search attributes are seeded when a namespace is created, and by the release step that adds a declaration
-  (`online-upgrades`), not at start.
+- Declared search attributes are seeded when a namespace is created. A release that adds a declaration seeds the existing
+  namespaces in the background once its upgrade is finished (`online-upgrades`), not at start.
 - Namespaces load by key on a cache miss. The full refresh runs in the background, a page at a time.
 - A task queue's configuration loads on the queue's first poll or dispatch, and only queues in use are refreshed.
 

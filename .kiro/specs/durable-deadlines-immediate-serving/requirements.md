@@ -48,9 +48,9 @@ Scope:
 
 Out of scope:
 
-- how an existing store reaches this design: the schema change, the switch from today's recovery, and the conversion
-  of rows written by older releases all follow the online upgrade path that the `online-upgrades` spec defines.
-  Requirement 14 states what this feature needs from it;
+- how a store moves from one release to the next, which the `online-upgrades` spec defines: additions to the schema
+  while the older release serves, and shards that move once to the new release. Requirement 14 states what this feature
+  needs from it, and how rows written by older releases are converted;
 - the in-memory store's snapshot mode, which holds its whole data set by design.
 
 No public API behaviour changes. Where an owner change is observable, Tokeira matches Temporal v1.32.0 (AGENTS.md §8):

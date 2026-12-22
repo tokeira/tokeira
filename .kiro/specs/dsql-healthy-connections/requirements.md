@@ -290,7 +290,6 @@ Statements elsewhere that this spec replaces. Each document says what holds unde
 | projection-passes design, *Throughput* | Connections that belong to the projection class | 12.1, 12.2 |
 | durable-deadlines-immediate-serving glossary | `maintenance` is served after every other class | 12.4, 12.7 |
 | runtime-sweeper-recovery design | `maintenance` waits behind commits | 12.4, 12.7 |
-| online-upgrades: overview, target state, checkpoint | Conversions, which read in `maintenance`, run behind live traffic | 12.4, 12.7 |
 | dsql-schema-connection: introduction, glossary, design | An order of priority, a limit for each class, and refusal of the lower classes | 12.2, 12.4 |
 | Glossaries of dsql-core-persistence, dsql-shard-leasing, dsql-side-tables and dsql-storage-implementation | An order of priority or a limit for each class | 12.2, 12.4 |
 | dsql-side-tables 12, user story | Reads do not compete with commits for a connection | 12.1, 12.4 |

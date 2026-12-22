@@ -290,14 +290,17 @@ meanwhile. A query that visibility refuses as invalid fails the batch.
 Every node looks for two things, each in a loop of its own so that neither delays the
 other.
 
-- **Abandoned batches, every 10 seconds.** These are the running batches whose lease has
+- **Abandoned batches, every second.** These are the running batches whose lease has
   lapsed or was released. The store finds them through an index that holds only running
   batches, `idx_batch_operation_running`, so thousands of finished ones cost nothing here.
   A renewal or a page commit changes no column of that index. The node reads up to 1,000
   at a time, without a pause, and takes each over. Two nodes may find the same batch, and
-  the store lets one of them have it. A batch therefore goes on within about 40 seconds of
-  its node's last renewal. A node that shuts down releases its leases, and nothing tells
-  the others: its batches go on when another node looks, within about 10 seconds.
+  the store lets one of them have it. A batch therefore goes on within about 31 seconds of
+  its node's last renewal, hardly later than the workflows of that node. A node that shuts
+  down releases its leases, and nothing tells the others: its batches go on when another
+  node looks, within about a second. A batch that a node fails to take over is tried again
+  after a second, and then after waits twice as long each, up to a minute. Its request
+  may be large, so a node that can't read it must not load it with every look.
 - **Old batches, every 10 minutes.** These are the finished ones whose namespace's
   retention has passed. The node reads the whole table for them, 1,000 rows a second. A
   delay harms nobody here: `1.32.0` deletes a closed workflow up to 30 minutes after its
@@ -364,7 +367,11 @@ retried. When it is another node, the target is sent there
     its answer, so 1,000 targets of one node cost it one call every 5 seconds. Once it
     answers, all of them go on.
   - A node without peer credentials answers in the same way, and a batch waits for it
-    too. The Working_Node logs the first such answer of each node.
+    too, without an end if nobody configures them. The Working_Node can't tell the two
+    apart. It therefore logs a warning that names both, once for each node however many
+    batches wait for it.
+  - A node that refuses the credential knows the call. The targets that waited for it
+    then fail as under "A refused credential".
 
 #### One pace under load
 
@@ -401,8 +408,10 @@ target or setting of its own.
 - **Describe, list and stop** need DSQL too, and answer `UNAVAILABLE` without it.
 - **While DSQL is away** a Working_Node stops sending within 20 seconds of its last
   renewal. The batch goes on, from its last finished page, once DSQL answers.
-- **Load on DSQL.** A running batch costs one write a page, one renewal every 10 seconds
-  and one small read a second. A target on another node costs that node one small read.
+- **Load on DSQL.** A node looks for abandoned batches once a second, in an index that is
+  empty while no batch runs. A running batch costs one write a page, one renewal every 10
+  seconds and one small read a second. A target on another node costs that node one small
+  read.
 - **List** reads all records of the namespace for each page, since the table is ordered
   by job ID and the answer by time. It reads 1,000 at a time and no requests. A
   namespace has as many records as it had batches within its retention.

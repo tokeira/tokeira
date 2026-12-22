@@ -40,7 +40,7 @@ use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _
 use uuid::Uuid;
 
 use cluster::{Cluster, key, listed, queried, signal, signal_with};
-use peers::Warnings;
+use peers::{Messages, Warnings};
 use recording_runtime::{RecordedCall, RecordingRuntime};
 
 /// The workflows `wf-0000` and on that `range` covers.
@@ -374,7 +374,7 @@ async fn a_target_that_closed_before_its_page_was_recorded_is_left_alone() {
     assert_eq!(b.progress("job").await, (State::Completed, 27, 27, 0));
 }
 
-/// Another node takes a batch over within 10 s of the time its lease lapses, and not
+/// Another node takes a batch over within a second of the time its lease lapses, and not
 /// before.
 #[tokio::test(start_paused = true)]
 async fn a_batch_whose_node_died_goes_on_elsewhere() {
@@ -394,7 +394,7 @@ async fn a_batch_whose_node_died_goes_on_elsewhere() {
     }
     let waited = began.elapsed();
     assert!(
-        (Duration::from_secs(30)..=Duration::from_secs(40)).contains(&waited),
+        (Duration::from_secs(30)..=Duration::from_secs(31)).contains(&waited),
         "{waited:?}"
     );
     for node in &nodes {
@@ -432,7 +432,7 @@ async fn finished_batches_delay_no_takeover() {
     node.sweep();
     node.runtime.arrived(1).await;
     let waited = began.elapsed();
-    assert!(waited <= Duration::from_secs(40), "{waited:?}");
+    assert!(waited <= Duration::from_secs(31), "{waited:?}");
     node.finish().await;
     assert_eq!(cluster.touched(&node.runtime), names(0..3));
     assert_eq!(node.progress("job").await, (State::Completed, 3, 3, 0));
@@ -454,13 +454,58 @@ async fn an_unreadable_batch_delays_no_takeover() {
     let node = cluster.node("b", RecordingRuntime::default()).await;
     node.sweep();
     node.runtime.arrived(1).await;
-    assert!(began.elapsed() <= Duration::from_secs(40));
+    assert!(began.elapsed() <= Duration::from_secs(31));
     tokio::time::sleep(Duration::from_secs(60)).await;
     // The look for old batches met it at the start, and the look for abandoned ones once
-    // its lease had lapsed. Nothing repeats that every ten seconds.
+    // its lease had lapsed. Nothing repeats that every second.
     assert_eq!(warnings.0.load(Ordering::Relaxed), 2);
     node.finish().await;
     assert_eq!(cluster.touched(&node.runtime), names(0..3));
+    assert_eq!(node.progress("job").await, (State::Completed, 3, 3, 0));
+}
+
+/// A batch whose request can't be read is tried after waits that grow, because each try
+/// loads the request. Only the first one is a warning, and no other batch waits.
+#[tokio::test(start_paused = true)]
+async fn a_batch_that_can_not_be_taken_over_is_tried_less_and_less_often() {
+    let warnings = Warnings::default();
+    let tries = Messages::of("a batch operation can");
+    let _logs = tracing_subscriber::registry()
+        .with(warnings.clone())
+        .with(tries.clone())
+        .set_default();
+    let (cluster, _) = Cluster::with_workflows(3).await;
+    let mut row = left_behind(&cluster, DEFAULT_NAMESPACE_ID, queried("bad", signal())).await;
+    let deleted = cluster.store.delete_batch_operation(&row.version()).await;
+    assert!(deleted.expect("delete").applied().is_some());
+    row.record.incarnation = Uuid::new_v4();
+    let bad = NewBatchOperation {
+        key: row.key,
+        owner: "gone".to_owned(),
+        request: StoredBatchRequest {
+            start_request: vec![u8::MAX],
+            identity: String::new(),
+            principal: None,
+        },
+        record: row.record,
+    };
+    let began = Instant::now();
+    cluster
+        .store
+        .create_batch_operation(&bad)
+        .await
+        .expect("create");
+    left_behind(&cluster, DEFAULT_NAMESPACE_ID, queried("job", signal())).await;
+    let node = cluster.node("b", RecordingRuntime::default()).await;
+    node.sweep();
+    node.runtime.arrived(1).await;
+    assert!(began.elapsed() <= Duration::from_secs(31));
+    tokio::time::sleep(Duration::from_secs(5 * 60)).await;
+    assert_eq!(warnings.0.load(Ordering::Relaxed), 1);
+    // After 1, 2, 4, 8, 16 and 32 seconds, and then once a minute.
+    let tries = 1 + tries.count();
+    assert!((8..=12).contains(&tries), "{tries}");
+    node.finish().await;
     assert_eq!(node.progress("job").await, (State::Completed, 3, 3, 0));
 }
 

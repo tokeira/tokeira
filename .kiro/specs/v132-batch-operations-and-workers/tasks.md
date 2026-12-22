@@ -390,11 +390,12 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       `a_page_is_recorded_once_through_lost_writes`, `a_batch_acts_in_the_name_of_the_server`
       and `a_batch_starts_fifty_attempts_a_second_and_runs_five_at_a_time`.
   - [x] 6.4 Continue the batches of a node that is gone, and delete old ones
-    - `BatchHost::sweep`: abandoned batches every 10 seconds, through the index of running
+    - `BatchHost::sweep`: abandoned batches every second, through the index of running
       ones, and old batches every 10 minutes, in a loop of its own.
     - _Requirements: 17.7, 17.8, 17.18, 17.19_
     - DONE. `a_batch_whose_node_died_goes_on_elsewhere`,
       `finished_batches_delay_no_takeover`, `an_unreadable_batch_delays_no_takeover`,
+      `a_batch_that_can_not_be_taken_over_is_tried_less_and_less_often`,
       `a_slow_look_up_does_not_outlast_the_lease`,
       `a_page_that_outlasts_the_lease_stays_with_its_node`,
       `a_node_that_lost_a_batch_leaves_it_alone`,
@@ -436,5 +437,7 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - DONE. `a_node_that_does_not_know_the_call_is_recognized`,
       `a_batch_outwaits_a_node_of_the_previous_release`,
       `a_target_leaves_a_node_of_the_previous_release_with_its_shard`,
+      `a_node_that_batches_wait_for_is_logged_once`,
+      `a_node_that_learned_the_call_but_refuses_the_key_is_not_waited_for`,
       `a_batch_that_ends_waits_for_no_upgrade` and
       `property_a_page_counts_whole_or_not_at_all`.

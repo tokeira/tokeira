@@ -43,8 +43,13 @@ use crate::{
 };
 
 /// How often a node looks for running batches that nobody works. A batch whose node
-/// died goes on about this long after its lease has lapsed.
-const TAKEOVER_INTERVAL: Duration = Duration::from_secs(10);
+/// died goes on at most this long after its lease has lapsed, so hardly later than the
+/// workflows of that node.
+const TAKEOVER_INTERVAL: Duration = Duration::from_secs(1);
+/// The longest wait before a batch that could not be taken over is tried again. The first
+/// wait is [`TAKEOVER_INTERVAL`], and each one after it is twice as long. The batch's
+/// request is loaded for every try and can hold 2 MiB.
+const TAKEOVER_RETRY_LONGEST: Duration = Duration::from_secs(60);
 /// How often a node looks through all batches for old ones. v1.32.0 deletes a closed
 /// workflow up to 30 minutes after its retention has passed
 /// (`history.retentionTimerJitterDuration`,
@@ -195,6 +200,9 @@ pub struct BatchHost {
     jobs: Mutex<HashMap<BatchOperationId, HeldLease>>,
     /// The requests of batches that other nodes work, newest last.
     loaded: Mutex<VecDeque<(BatchOperationId, Arc<LoadedBatch>)>>,
+    /// The nodes that don't know how to apply a target. What one batch finds out holds for
+    /// all of them.
+    pub(super) old_nodes: OldNodes,
 }
 
 impl fmt::Debug for BatchHost {
@@ -231,6 +239,7 @@ impl BatchHost {
             forwarder: None,
             jobs: Mutex::default(),
             loaded: Mutex::default(),
+            old_nodes: OldNodes::default(),
         }
     }
 
@@ -425,7 +434,6 @@ impl BatchHost {
             id: id.clone(),
             pace: BatchPace::new(self.pace.clone(), lease.clone(), ended),
             lease,
-            old_nodes: OldNodes::default(),
             credential_refused: Once::new(),
         };
         let host = self.clone();
@@ -457,11 +465,19 @@ impl BatchHost {
         service: &WorkflowService,
         shutdown: &CancellationToken,
     ) {
-        let mut unreadable = HashSet::new();
+        let mut trouble = Trouble::default();
         loop {
-            if let Err(error) = self.take_over_pass(service, &mut unreadable).await {
-                tracing::warn!(%error, "the look for abandoned batch operations failed");
+            let looked = self.take_over_pass(service, &mut trouble).await;
+            match &looked {
+                Err(error) if !trouble.look_failed => {
+                    tracing::warn!(%error, "the look for abandoned batch operations failed");
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "the look for abandoned batch operations fails still");
+                }
+                Ok(()) => {}
             }
+            trouble.look_failed = looked.is_err();
             if !waited(TAKEOVER_INTERVAL, shutdown).await {
                 return;
             }
@@ -471,13 +487,14 @@ impl BatchHost {
     /// Take over every running batch that no node holds. The store finds them without
     /// reading a finished one, so the pages follow each other with no pause.
     ///
-    /// A batch whose record this node can't read stays for a node that can. Each is
-    /// logged when it is first met, and `unreadable` keeps the later passes quiet.
+    /// A batch whose record this node can't read stays for a node that can.
     async fn take_over_pass(
         self: &Arc<Self>,
         service: &WorkflowService,
-        unreadable: &mut HashSet<BatchOperationKey>,
+        trouble: &mut Trouble,
     ) -> Result<()> {
+        // What this pass doesn't meet again has been taken over elsewhere or is gone.
+        let mut failed = std::mem::take(&mut trouble.failed);
         let mut retentions = Retentions::default();
         let mut after = None;
         loop {
@@ -486,9 +503,9 @@ impl BatchHost {
                 .scan_unheld_batch_operations(after.as_ref(), PAGE_ROWS)
                 .await?;
             for (key, error) in page.unreadable {
-                if !unreadable.contains(&key) {
+                if !trouble.unreadable.contains(&key) {
                     warn_unreadable(&key, &error);
-                    unreadable.insert(key);
+                    trouble.unreadable.insert(key);
                 }
             }
             after = page.next;
@@ -497,9 +514,24 @@ impl BatchHost {
                     return Ok(());
                 }
                 let key = row.key.clone();
+                let before = failed.remove(&key);
+                if let Some(before) = before
+                    && before.again > Instant::now()
+                {
+                    trouble.failed.insert(key, before);
+                    continue;
+                }
                 // One bad row must not keep the others from their turn.
                 if let Err(error) = self.take_over(service, row, &mut retentions).await {
-                    tracing::warn!(%error, ?key, "a batch operation could not be taken over");
+                    let wait = if let Some(before) = before {
+                        tracing::debug!(%error, ?key, "a batch operation can't be taken over yet");
+                        (before.wait * 2).min(TAKEOVER_RETRY_LONGEST)
+                    } else {
+                        tracing::warn!(%error, ?key, "a batch operation could not be taken over");
+                        TAKEOVER_INTERVAL
+                    };
+                    let again = Instant::now() + wait;
+                    trouble.failed.insert(key, FailedTakeover { again, wait });
                 }
             }
             if after.is_none() {
@@ -703,6 +735,25 @@ fn warn_unreadable(key: &BatchOperationKey, error: &anyhow::Error) {
         "this node can't read a batch operation and leaves it to one that can: a newer \
          release may have written it"
     );
+}
+
+/// What went wrong in the earlier looks for abandoned batches. With a look every second,
+/// the log would otherwise fill with one message.
+#[derive(Default)]
+struct Trouble {
+    look_failed: bool,
+    /// The batches whose record this node can't read.
+    unreadable: HashSet<BatchOperationKey>,
+    /// The batches that could not be taken over.
+    failed: HashMap<BatchOperationKey, FailedTakeover>,
+}
+
+#[derive(Clone, Copy)]
+struct FailedTakeover {
+    /// When to try again.
+    again: Instant,
+    /// How long that was after the last try.
+    wait: Duration,
 }
 
 /// The retention of each namespace a look has met. `None` is a namespace that is gone.

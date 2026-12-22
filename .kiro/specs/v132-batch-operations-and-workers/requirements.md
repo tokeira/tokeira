@@ -799,12 +799,12 @@ workflows. It keeps a Batch_Record, and one node at a time works it under a leas
    store's clock and is renewed every 10, however long a target or a page takes. THE
    Working_Node SHALL begin no attempt in the lease's last 10 seconds by its own clock,
    and no write by an earlier Working_Node SHALL change the Batch_Record.
-8. WHEN a Working_Node dies, THE batch SHALL be continued by another node within about 40
-   seconds of the last renewal: 30 until the lease lapses, and up to 10 until a node looks
-   again. WHEN it shuts down in order, THE batch SHALL be continued within about 10
-   seconds, since the lease is free and another node only has to look. Neither time SHALL
-   grow with the number of finished batches in the store, and a batch whose record a node
-   can't read SHALL NOT keep it from taking over the others.
+8. WHEN a Working_Node dies, THE batch SHALL be continued by another node within about 31
+   seconds of the last renewal: 30 until the lease lapses, as for a workflow, and up to one
+   until a node looks again. WHEN it shuts down in order, THE batch SHALL be continued
+   within about a second, since the lease is free and another node only has to look.
+   Neither time SHALL grow with the number of finished batches in the store, and a batch
+   whose record a node can't read SHALL NOT keep it from taking over the others.
 9. WHEN a batch is continued, it SHALL begin at the first Batch_Page that was not
    finished. THE counts and the place of the next page SHALL be written together, and
    only once every target of a page has ended (`recordCompletedPages`,

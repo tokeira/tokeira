@@ -1,6 +1,7 @@
 //! Targets whose workflows other nodes own.
 
 use std::{
+    fmt,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -27,7 +28,7 @@ use tokeira_types::{DEFAULT_NAMESPACE_ID, NamespaceId, TaskKind};
 use tokio::{net::TcpListener, sync::Notify, time::Instant};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
-use tracing::{Event, Level, Subscriber};
+use tracing::{Event, Level, Subscriber, field::Field};
 use tracing_subscriber::{
     Layer,
     layer::{Context, SubscriberExt as _},
@@ -343,6 +344,37 @@ impl<S: Subscriber> Layer<S> for Warnings {
     }
 }
 
+/// Counts the events below a warning whose message begins with some text.
+#[derive(Clone)]
+pub(super) struct Messages {
+    begins: &'static str,
+    seen: Arc<AtomicUsize>,
+}
+
+impl Messages {
+    pub(super) fn of(begins: &'static str) -> Self {
+        Self {
+            begins,
+            seen: Arc::default(),
+        }
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.seen.load(Ordering::Relaxed)
+    }
+}
+
+impl<S: Subscriber> Layer<S> for Messages {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        let quiet = *event.metadata().level() > Level::WARN;
+        event.record(&mut |field: &Field, value: &dyn fmt::Debug| {
+            let found = field.name() == "message" && format!("{value:?}").starts_with(self.begins);
+            self.seen
+                .fetch_add(usize::from(quiet && found), Ordering::Relaxed);
+        });
+    }
+}
+
 /// Refuses the credential of every call.
 #[derive(Debug, Default)]
 struct OtherKey(AtomicUsize);
@@ -494,6 +526,82 @@ async fn a_target_leaves_a_node_of_the_previous_release_with_its_shard() {
     assert_eq!(a.progress("job").await, (State::Completed, 10, 10, 0));
     assert_eq!(sorted(cluster.touched(&a.runtime)), names(0..10));
     assert!(began.elapsed() < moved + Duration::from_millis(1_500));
+}
+
+/// A node without peer credentials answers like one of the previous release, and nothing but
+/// the log tells an operator why batches wait for it. The log says it once, however many
+/// batches there are.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_batches_wait_for_is_logged_once() {
+    let warnings = Warnings::default();
+    let _logs = tracing_subscriber::registry()
+        .with(warnings.clone())
+        .set_default();
+    let (cluster, targets) = Cluster::with_workflows(20).await;
+    let stays = Duration::from_secs(60);
+    let old = Upgraded::at(Instant::now() + stays);
+    let router = Arc::new(OddsElsewhere("old:7233".to_owned()));
+    let a = cluster
+        .node_with("a", RecordingRuntime::default(), router, |host| {
+            host.with_forwarder(old.clone())
+        })
+        .await;
+    let jobs = ["one", "two", "three"];
+    for job in jobs {
+        a.start(listed(job, signal(), targets.clone()))
+            .await
+            .expect("start");
+    }
+    a.finish().await;
+    for job in jobs {
+        assert_eq!(a.progress(job).await, (State::Completed, 20, 20, 0));
+    }
+    assert_eq!(warnings.0.load(Ordering::Relaxed), 1);
+    // What one batch has learned of the node keeps the others from asking it too.
+    assert!(old.asked.load(Ordering::Relaxed) <= 5 * jobs.len() + 60 / 5);
+}
+
+/// Without peer credentials until `configured`, and then with others than this node's.
+#[derive(Debug)]
+struct WrongKeyLater {
+    configured: Instant,
+}
+
+#[async_trait]
+impl BatchTargetForwarder for WrongKeyLater {
+    async fn apply(
+        &self,
+        _: &str,
+        _: &ForwardedBatchTarget,
+        _: Duration,
+    ) -> Result<(), BatchTargetError> {
+        Err(if Instant::now() < self.configured {
+            BatchTargetError::UnknownCall
+        } else {
+            BatchTargetError::CredentialRefused("no".to_owned())
+        })
+    }
+}
+
+/// A node that refuses the credential knows the call. The targets that waited for it to
+/// learn the call all go on then, and not one every five seconds.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_learned_the_call_but_refuses_the_key_is_not_waited_for() {
+    let (cluster, targets) = Cluster::with_workflows(40).await;
+    let configured = Instant::now() + Duration::from_secs(20);
+    let router = Arc::new(OddsElsewhere("other:7233".to_owned()));
+    let a = cluster
+        .node_with("a", RecordingRuntime::default(), router, |host| {
+            host.with_forwarder(Arc::new(WrongKeyLater { configured }))
+        })
+        .await;
+    a.start(listed("job", signal(), targets))
+        .await
+        .expect("start");
+    a.finish().await;
+    assert_eq!(a.progress("job").await, (State::Completed, 40, 20, 20));
+    // Each fails after 51 attempts of 200 ms, five targets at a time.
+    assert!(configured.elapsed() < Duration::from_secs(50));
 }
 
 /// Neither a stop nor a shutdown waits for a node to be upgraded.

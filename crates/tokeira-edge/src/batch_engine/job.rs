@@ -108,7 +108,6 @@ pub(super) struct BatchJob {
     pub(super) id: BatchOperationId,
     pub(super) lease: HeldLease,
     pub(super) pace: BatchPace,
-    pub(super) old_nodes: OldNodes,
     /// Whether the log has said that a node refuses this node's credential. Every target
     /// there meets the same refusal.
     pub(super) credential_refused: Once,
@@ -303,7 +302,7 @@ impl BatchJob {
         // pace, so that it takes no attempt from the others.
         let route = self.service.route_batch_target(&context, &target);
         if let Ok(RouteTarget::Remote { target: owner }) = self.pace.unless_ended(route).await?
-            && !self.old_nodes.may_ask(&owner)
+            && !self.host.old_nodes.may_ask(&owner)
         {
             return Some(ItemOutcome::Waits { retries });
         }
@@ -368,17 +367,21 @@ impl BatchJob {
     ) -> Result<(), BatchTargetError> {
         match answer {
             Err(BatchTargetError::UnknownCall) => {
-                if self.old_nodes.put_off(owner) {
-                    tracing::info!(
+                // A node of the previous release and one without peer credentials answer
+                // alike. The second is waited for without end, so this has to be seen.
+                if self.host.old_nodes.put_off(owner) {
+                    tracing::warn!(
                         owner,
                         id = ?self.id,
-                        "a node can't apply batch targets yet: those it owns wait until it is \
-                         upgraded or their shards move"
+                        "a node can't apply batch targets, and those it owns wait: upgrade it if \
+                         it runs an earlier release, or else configure its peer credentials"
                     );
                 }
                 answer
             }
             Err(error @ BatchTargetError::CredentialRefused(_)) => {
+                // It knows the call, so no target has to wait for its upgrade.
+                self.host.old_nodes.forget(owner);
                 self.credential_refused.call_once(|| {
                     tracing::warn!(
                         %error,
@@ -395,7 +398,7 @@ impl BatchJob {
             // Nothing answered there, so nothing is known of the node.
             Err(BatchTargetError::Failed(EdgeError::RemoteRouteUnsupported { .. })) => answer,
             _ => {
-                self.old_nodes.forget(owner);
+                self.host.old_nodes.forget(owner);
                 answer
             }
         }
@@ -405,8 +408,8 @@ impl BatchJob {
 /// The nodes that don't know the call, each with the time when it may be asked again.
 ///
 /// While the cluster is being upgraded, a node of the previous release can own
-/// hundreds of a page's targets. One of them at a time finds out whether the node has
-/// been replaced, and the rest wait for that without calling.
+/// hundreds of the targets of several batches. One of them at a time finds out whether the
+/// node has been replaced, and the rest wait for that without calling.
 #[derive(Debug, Default)]
 pub(super) struct OldNodes(Mutex<HashMap<String, Instant>>);
 

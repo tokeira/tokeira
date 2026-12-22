@@ -3,8 +3,8 @@
 //! One row per schedule in `tokeira_schedule`, and its large values in
 //! `tokeira_schedule_value`. Each write reads the row, decides by the shared rules and
 //! writes in one transaction. Two writers of one row can't both commit: DSQL refuses the
-//! second with SQLSTATE 40001, at the statement or at the commit. The row is then read
-//! again and judged again.
+//! second with SQLSTATE 40001, at any statement, reads included, or at the commit. The row
+//! is then read again and judged again.
 //!
 //! `now()` is the transaction's start, which is after the caller sent the write. A lease
 //! therefore ends no earlier than thirty seconds after that.
@@ -21,7 +21,10 @@ use time::OffsetDateTime;
 use tokeira_types::NamespaceId;
 use uuid::Uuid;
 
-use super::{DsqlConnectionAcquirer, DsqlConnectionDirector, DsqlRunRepository, in_operation};
+use super::{
+    DsqlConnectionAcquirer, DsqlConnectionDirector, in_operation,
+    record_write::{Attempt, finish},
+};
 use crate::{
     DbClass,
     record_lease::{LeaseClaim, RecordWrite},
@@ -256,40 +259,35 @@ impl DsqlScheduleRepository {
         for _ in 0..WRITE_ATTEMPTS {
             let mut permit = self.director.acquire(class).await?;
             let mut tx = permit.begin().await?;
-            let row = Self::read(&mut tx, name, read).await?;
-            let key = row.as_ref().map(|row| row.head.key);
-            let now = match &row {
-                Some(row) => row.head.store_time,
-                None => {
-                    sqlx::query_scalar("SELECT now()")
-                        .fetch_one(&mut *tx)
-                        .await?
-                }
-            };
-            let (written, answer) = match (decide(row, now)?, key) {
-                (Decision::Leave(answer), _) | (Decision::Remove(answer), None) => {
-                    tx.rollback().await?;
-                    return Ok(answer);
-                }
-                (Decision::Write(write, answer), key) => {
-                    let written = async {
+            let attempt: Result<Attempt<T>> = async {
+                let row = Self::read(&mut tx, name, read).await?;
+                let key = row.as_ref().map(|row| row.head.key);
+                let now = match &row {
+                    Some(row) => row.head.store_time,
+                    None => {
+                        sqlx::query_scalar("SELECT now()")
+                            .fetch_one(&mut *tx)
+                            .await?
+                    }
+                };
+                Ok(match (decide(row, now)?, key) {
+                    (Decision::Leave(answer), _) | (Decision::Remove(answer), None) => {
+                        Attempt::Unchanged(answer)
+                    }
+                    (Decision::Write(write, answer), key) => {
                         Self::write_row(&mut tx, name, key.is_some(), &write).await?;
-                        Self::write_values(&mut tx, &write).await
-                    };
-                    (written.await, answer)
-                }
-                (Decision::Remove(answer), Some(key)) => {
-                    (Self::remove(&mut tx, name, key).await, answer)
-                }
-            };
-            match written {
-                Ok(()) => match tx.commit().await {
-                    Ok(()) => return Ok(answer),
-                    Err(error) if lost(&error) => {}
-                    Err(error) => return Err(error.into()),
-                },
-                Err(error) if error.downcast_ref().is_some_and(lost) => tx.rollback().await?,
-                Err(error) => return Err(error),
+                        Self::write_values(&mut tx, &write).await?;
+                        Attempt::Written(answer)
+                    }
+                    (Decision::Remove(answer), Some(key)) => {
+                        Self::remove(&mut tx, name, key).await?;
+                        Attempt::Written(answer)
+                    }
+                })
+            }
+            .await;
+            if let Some(answer) = finish(tx, attempt).await? {
+                return Ok(answer);
             }
         }
         bail!("schedule {:?} kept changing", name.schedule_id)
@@ -303,15 +301,6 @@ impl DsqlScheduleRepository {
     }
 }
 
-/// Whether another writer of the row came first. Two creates of one ID can also meet as a
-/// duplicate key.
-fn lost(error: &sqlx::Error) -> bool {
-    DsqlRunRepository::is_serialization_failure(error)
-        || error
-            .as_database_error()
-            .is_some_and(|error| error.is_unique_violation())
-}
-
 // Every method runs in a DEBUG span named `dsql.<store>.<method>`, the operation the
 // process's statement accounting charges its round trips to
 // (`tokeira_observability::statement_accounting`).
@@ -322,25 +311,25 @@ impl ScheduleRepository for DsqlScheduleRepository {
         schedule: &NewSchedule,
         owner: Option<&str>,
     ) -> Result<ScheduleCreate> {
-        let name = &schedule.name;
-        let created = in_operation(
-            tracing::debug_span!("dsql.schedule.create_schedule"),
-            self.write(DbClass::Commit, name, RowRead::Documents, |row, now| {
-                decide_create(schedule, owner, row.as_ref(), now)
-            }),
-        )
-        .await;
+        let create = || {
+            in_operation(
+                tracing::debug_span!("dsql.schedule.create_schedule"),
+                self.write(
+                    DbClass::Commit,
+                    &schedule.name,
+                    RowRead::Documents,
+                    |row, now| decide_create(schedule, owner, row.as_ref(), now),
+                ),
+            )
+        };
+        let created = create().await;
         let Err(error) = created else {
             return created;
         };
         // The answer to the commit may have been lost after the schedule was stored. Its
-        // caller would be told that it failed while it ran.
-        match self.load_schedule(name).await {
-            Ok(ScheduleLoad::Found(stored)) if stored.head.key == schedule.key => {
-                Ok(ScheduleCreate::Created(stored.head))
-            }
-            _ => Err(error),
-        }
+        // caller would be told that it failed while it ran. The same create once more finds
+        // the schedule by its key, and says whether its lease is still the caller's.
+        create().await.map_err(|_| error)
     }
 
     async fn load_schedule(&self, name: &ScheduleName) -> Result<ScheduleLoad> {
@@ -366,25 +355,24 @@ impl ScheduleRepository for DsqlScheduleRepository {
     ) -> Result<RecordWrite<AcceptedChange>> {
         in_operation(
             tracing::debug_span!("dsql.schedule.accept_schedule_change"),
-            self.write(DbClass::Commit, &schedule.name, RowRead::Head, |row, _| {
-                decide_accept(schedule, owner, row.as_ref())
-            }),
+            self.write(
+                DbClass::Commit,
+                &schedule.name,
+                RowRead::Documents,
+                |row, _| decide_accept(schedule, owner, row.as_ref()),
+            ),
         )
         .await
     }
 
-    async fn due_schedules(
-        &self,
-        owner: &str,
-        unreadable: &[Uuid],
-    ) -> Result<Vec<ScheduleVersion>> {
+    async fn due_schedules(&self, owner: &str, left_out: &[Uuid]) -> Result<Vec<ScheduleVersion>> {
         in_operation(
             tracing::debug_span!("dsql.schedule.due_schedules"),
             async move {
                 let mut permit = self.director.acquire(DbClass::Read).await?;
                 let due = sqlx::query(SELECT_DUE.as_str())
                     .bind(owner)
-                    .bind(unreadable)
+                    .bind(left_out)
                     .fetch_all(permit.connection()?)
                     .await?
                     .iter()
@@ -461,7 +449,7 @@ impl ScheduleRepository for DsqlScheduleRepository {
         in_operation(
             tracing::debug_span!("dsql.schedule.delete_schedule"),
             self.write(DbClass::Commit, name, RowRead::Documents, |row, _| {
-                decide_delete(expected, row.as_ref())
+                decide_delete(name, expected, row.as_ref())
             }),
         )
         .await

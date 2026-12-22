@@ -4,8 +4,8 @@
 //! values in `tokeira_batch_operation_part`. Each write reads the row, decides
 //! by the shared rules and writes it back in one transaction. Two writers of
 //! one row can't both commit: DSQL refuses the second with SQLSTATE 40001, at
-//! the statement or at the commit. The row is then read again and judged again,
-//! so a caller only learns that its write no longer fits.
+//! any statement, reads included, or at the commit. The row is then read again
+//! and judged again, so a caller only learns that its write no longer fits.
 //!
 //! `now()` is the transaction's start, which is after the caller sent the
 //! write. A lease therefore ends no earlier than thirty seconds after that.
@@ -19,7 +19,10 @@ use time::OffsetDateTime;
 use tokeira_types::NamespaceId;
 use uuid::Uuid;
 
-use super::{DsqlConnectionAcquirer, DsqlConnectionDirector, DsqlRunRepository, in_operation};
+use super::{
+    DsqlConnectionAcquirer, DsqlConnectionDirector, in_operation,
+    record_write::{Attempt, finish},
+};
 use crate::{
     DbClass,
     batch_operation::{
@@ -133,7 +136,7 @@ impl DsqlBatchOperationRepository {
         incarnation: Uuid,
         part: BatchPart,
         parts: impl Iterator<Item = (i32, &[u8])>,
-    ) -> sqlx::Result<()> {
+    ) -> Result<()> {
         for (number, data) in parts {
             sqlx::query(
                 "INSERT INTO tokeira_batch_operation_part
@@ -154,7 +157,7 @@ impl DsqlBatchOperationRepository {
         connection: &mut PgConnection,
         key: &BatchOperationKey,
         columns: &BatchOperationColumns,
-    ) -> sqlx::Result<()> {
+    ) -> Result<()> {
         sqlx::query(
             "UPDATE tokeira_batch_operation
              SET version = $3, state = $4, lease_owner = $5, lease_epoch = $6,
@@ -174,7 +177,7 @@ impl DsqlBatchOperationRepository {
         Ok(())
     }
 
-    async fn remove(connection: &mut PgConnection, id: &BatchOperationId) -> sqlx::Result<()> {
+    async fn remove(connection: &mut PgConnection, id: &BatchOperationId) -> Result<()> {
         sqlx::query("DELETE FROM tokeira_batch_operation_part WHERE incarnation = $1")
             .bind(id.incarnation)
             .execute(&mut *connection)
@@ -214,20 +217,21 @@ impl DsqlBatchOperationRepository {
         for _ in 0..WRITE_ATTEMPTS {
             let mut permit = self.director.acquire(DbClass::Commit).await?;
             let mut tx = permit.begin().await?;
-            if let Some(existing) = Self::read(&mut tx, &batch.key).await? {
-                tx.rollback().await?;
-                return Ok(if existing.record.incarnation == batch.record.incarnation {
-                    BatchOperationCreate::Created(existing)
-                } else {
-                    BatchOperationCreate::AlreadyExists
-                });
-            }
-            let now: OffsetDateTime = sqlx::query_scalar("SELECT now()")
-                .fetch_one(&mut *tx)
-                .await?;
-            let row = new_row(batch, now);
-            let columns = BatchOperationColumns::encode(&row)?;
-            let written = async {
+            let attempt: Result<Attempt<BatchOperationCreate>> = async {
+                if let Some(existing) = Self::read(&mut tx, &batch.key).await? {
+                    let same = existing.record.incarnation == batch.record.incarnation;
+                    let answer = if same {
+                        BatchOperationCreate::Created(existing)
+                    } else {
+                        BatchOperationCreate::AlreadyExists
+                    };
+                    return Ok(Attempt::Unchanged(answer));
+                }
+                let now: OffsetDateTime = sqlx::query_scalar("SELECT now()")
+                    .fetch_one(&mut *tx)
+                    .await?;
+                let row = new_row(batch, now);
+                let columns = BatchOperationColumns::encode(&row)?;
                 sqlx::query(
                     "INSERT INTO tokeira_batch_operation
                      (namespace_id, job_id, version, state, lease_owner, lease_epoch,
@@ -247,25 +251,13 @@ impl DsqlBatchOperationRepository {
                 .execute(&mut *tx)
                 .await?;
                 let incarnation = batch.record.incarnation;
-                Self::write_parts(&mut tx, incarnation, BatchPart::Request, split.numbered()).await
+                Self::write_parts(&mut tx, incarnation, BatchPart::Request, split.numbered())
+                    .await?;
+                Ok(Attempt::Written(BatchOperationCreate::Created(row)))
             }
             .await;
-            // Another create can win the key while this one writes, which
-            // surfaces as either error. The next attempt then reads its row.
-            let lost = |error: &sqlx::Error| {
-                DsqlRunRepository::is_serialization_failure(error)
-                    || error
-                        .as_database_error()
-                        .is_some_and(|error| error.is_unique_violation())
-            };
-            match written {
-                Ok(()) => match tx.commit().await {
-                    Ok(()) => return Ok(BatchOperationCreate::Created(row)),
-                    Err(error) if lost(&error) => {}
-                    Err(error) => return Err(error.into()),
-                },
-                Err(error) if lost(&error) => tx.rollback().await?,
-                Err(error) => return Err(error.into()),
+            if let Some(answer) = finish(tx, attempt).await? {
+                return Ok(answer);
             }
         }
         bail!("batch operation {:?} kept changing", batch.key.job_id)
@@ -285,32 +277,23 @@ impl DsqlBatchOperationRepository {
         for _ in 0..WRITE_ATTEMPTS {
             let mut permit = self.director.acquire(class).await?;
             let mut tx = permit.begin().await?;
-            let Some(mut row) = Self::read(&mut tx, key).await? else {
-                tx.rollback().await?;
-                return Ok(RecordWrite::NotFound);
-            };
-            if !change(&mut row) {
-                tx.rollback().await?;
-                return Ok(RecordWrite::Conflict);
-            }
-            let columns = BatchOperationColumns::encode(&row)?;
-            let written = async {
+            let attempt: Result<_> = async {
+                let Some(mut row) = Self::read(&mut tx, key).await? else {
+                    return Ok(Attempt::Unchanged(RecordWrite::NotFound));
+                };
+                if !change(&mut row) {
+                    return Ok(Attempt::Unchanged(RecordWrite::Conflict));
+                }
+                let columns = BatchOperationColumns::encode(&row)?;
                 Self::write_row(&mut tx, key, &columns).await?;
                 let incarnation = row.record.incarnation;
                 Self::write_parts(&mut tx, incarnation, BatchPart::Stop, numbered_parts(added))
-                    .await
+                    .await?;
+                Ok(Attempt::Written(RecordWrite::Applied(row)))
             }
             .await;
-            match written {
-                Ok(()) => match tx.commit().await {
-                    Ok(()) => return Ok(RecordWrite::Applied(row)),
-                    Err(error) if DsqlRunRepository::is_serialization_failure(&error) => {}
-                    Err(error) => return Err(error.into()),
-                },
-                Err(error) if DsqlRunRepository::is_serialization_failure(&error) => {
-                    tx.rollback().await?;
-                }
-                Err(error) => return Err(error.into()),
+            if let Some(answer) = finish(tx, attempt).await? {
+                return Ok(answer);
             }
         }
         bail!("batch operation {:?} kept changing", key.job_id)
@@ -325,24 +308,19 @@ impl DsqlBatchOperationRepository {
         for _ in 0..WRITE_ATTEMPTS {
             let mut permit = self.director.acquire(DbClass::Maintenance).await?;
             let mut tx = permit.begin().await?;
-            let Some(row) = Self::read(&mut tx, key).await? else {
-                tx.rollback().await?;
-                return Ok(RecordWrite::NotFound);
-            };
-            if !matches(&row) {
-                tx.rollback().await?;
-                return Ok(RecordWrite::Conflict);
-            }
-            match Self::remove(&mut tx, &row.id()).await {
-                Ok(()) => match tx.commit().await {
-                    Ok(()) => return Ok(RecordWrite::Applied(())),
-                    Err(error) if DsqlRunRepository::is_serialization_failure(&error) => {}
-                    Err(error) => return Err(error.into()),
-                },
-                Err(error) if DsqlRunRepository::is_serialization_failure(&error) => {
-                    tx.rollback().await?;
+            let attempt: Result<_> = async {
+                let Some(row) = Self::read(&mut tx, key).await? else {
+                    return Ok(Attempt::Unchanged(RecordWrite::NotFound));
+                };
+                if !matches(&row) {
+                    return Ok(Attempt::Unchanged(RecordWrite::Conflict));
                 }
-                Err(error) => return Err(error.into()),
+                Self::remove(&mut tx, &row.id()).await?;
+                Ok(Attempt::Written(RecordWrite::Applied(())))
+            }
+            .await;
+            if let Some(answer) = finish(tx, attempt).await? {
+                return Ok(answer);
             }
         }
         bail!("batch operation {:?} kept changing", key.job_id)

@@ -1161,7 +1161,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 30.12_
   - [x] 26.2 Store large values once, beside the row
     - DONE. `a_write_adds_what_is_new_and_removes_what_is_left` checks which values
-      a write touches, and the contract counts the parts that each write leaves.
+      a write touches, and the contract counts the parts that each write leaves,
+      after 20 updates that nobody applies too.
       Property 35 is `the_largest_schedule_fits_its_row_and_each_write_a_transaction`.
     - _Requirements: 30.16_
   - [x] 26.3 Fence every write, and accept requests beside the holder
@@ -1169,16 +1170,20 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `dsql_schedule_contract`. The second needs a DSQL cluster. It covers leases that
       are free, lapsed, held here and held elsewhere, two claims at once, and writes
       from before a claim, a request, a delete and a new schedule under the same ID.
+      It sends a create again after another node's claim, and lets two writers of one
+      row meet in each way there is.
       Property 34 is `each_accepted_change_is_applied_once`.
-    - _Requirements: 30.13, 30.14_
+    - _Requirements: 30.13, 30.14, 30.18_
   - [x] 26.4 Find due schedules in bounded time
     - DONE. `a_look_among_many_due_schedules_is_bounded` looks among 10,000 due
-      schedules. The contract finds a schedule behind 16 that can't be read. On DSQL
+      schedules. The contract finds a schedule behind 16 that can't be read, and
+      behind 16 that the looking node drives itself. On DSQL
       it checks that the plan reads one range of `idx_schedule_wake` for each bucket.
     - _Requirements: 30.15_
   - [x] 26.5 Keep the requests of a deleted schedule
     - DONE. The contract repeats each request after a delete and after a new create,
-      and checks that the marker is removed when its time has come.
+      and checks that the marker is removed when its time has come. It deletes a
+      schedule that can't be read.
     - _Requirements: 30.17_
 
 ## Task Dependency Graph

@@ -759,67 +759,8 @@ proptest! {
         in_notes in any::<bool>(),
         new_split in 0..=REQUEST_BYTES,
     ) {
-        let largest = |split: usize| {
-            let (mut spec, rest) = (spec(), "c".repeat(REQUEST_BYTES - split));
-            if in_notes {
-                return definition(spec, split, &rest);
-            }
-            spec.structured_calendars[0].comment = rest;
-            definition(spec, split, "")
-        };
-        let id = "i".repeat(ID_BYTES);
-        let attributes = |bytes: usize| {
-            let text = SearchAttrValue::Keyword("k".repeat(bytes));
-            SearchAttributes(BTreeMap::from([("A".into(), text)]))
-        };
-        // v1.32.0 lets a schedule's search attributes take 40 KiB together
-        // (`frontend.searchAttributesTotalSizeLimit`, `common/dynamicconfig/constants.go @ v1.32.0`).
-        let attributes = attributes(40 * 1024);
-        let first = largest(split);
-        let memo = memo(REQUEST_BYTES);
-        let mut record = record(first.clone(), memo.clone());
-        record.search_attributes = attributes.clone();
-        record.namespace = id.clone();
-        record.recent_actions = vec![action_result(id.clone()); 10];
-        record.running_workflows = vec![run(id.clone()); 2];
-        record.buffered_actions = vec![buffered(); 1000];
-        record.starting = vec![
-            DecidedStart {
-                action: buffered(),
-                request_id: RequestId(Uuid::max().to_string()),
-                run_id: RunId(Uuid::max()),
-                tracked: true,
-            };
-            1000
-        ];
-        record.backfills = vec![backfill(); 1000];
-        record.due_before_change = vec![occurrence(); 1000];
-        record.search = full_record().search.map(|search| ScheduleSearch {
-            preview_prefix: vec![CREATED; 10],
-            ..search
-        });
-        let mut inbox = ScheduleInbox::new(&id);
-        for _ in 0..SCHEDULE_INBOX_LIMIT {
-            inbox.accept_trigger(trigger());
-            inbox.accept_backfill(backfill());
-        }
-        inbox.accept_pause(SchedulePause { paused: true, note: id.clone() });
-        for _ in 0..SCHEDULE_REQUEST_LIMIT {
-            inbox.requests.remember(&id);
-        }
-        let mut listing = listing(&first, memo);
-        listing.search_attributes = attributes.clone();
-        listing.recent_actions = vec![action_result(id); 5];
-        listing.future_action_times = vec![CREATED; 5];
-
-        let new = NewSchedule {
-            name: ScheduleName { namespace_id: NamespaceId(Uuid::nil()), schedule_id: "s".into() },
-            key: Uuid::nil(),
-            conflict_token: 1,
-            record,
-            inbox,
-            listing,
-        };
+        let name = ScheduleName { namespace_id: NamespaceId(Uuid::nil()), schedule_id: "s".into() };
+        let new = largest_schedule(name, largest_definition(split, in_notes));
         let mut stored = BTreeSet::new();
         let Decision::Write(write, _) = decide_create(&new, None, None, CREATED).unwrap() else {
             panic!("nothing is there");
@@ -834,29 +775,23 @@ proptest! {
         };
 
         // An update replaces every part of the definition while a list still shows the old.
-        let second = largest(new_split);
-        schedule.inbox.accept_replacement(ScheduleReplacement {
-            definition: second.clone(),
-            search_attributes: Some(attributes),
-        });
-        let Decision::Write(write, _) =
-            decide_accept(&schedule, None, Some(&row(&schedule))).unwrap()
-        else {
-            panic!("the version is right");
-        };
-        check_write(&write, &mut stored)?;
+        // Another one replaces that before anybody has applied it.
+        for split in [new_split, REQUEST_BYTES - new_split] {
+            schedule.inbox.accept_replacement(ScheduleReplacement {
+                definition: largest_definition(split, in_notes),
+                search_attributes: Some(schedule.record.search_attributes.clone()),
+            });
+            let held = row(&schedule);
+            let Decision::Write(write, _) = decide_accept(&schedule, None, Some(&held)).unwrap()
+            else {
+                panic!("the version is right");
+            };
+            check_write(&write, &mut stored)?;
+        }
 
         // Its node applies it in the commit that also stores a run's result and failure.
         let claim = LeaseClaim { owner: "a".into(), epoch: 1 };
-        let applied = schedule.inbox.applied();
-        schedule.inbox.remove_applied(&applied);
-        schedule.record.applied = applied;
-        schedule.listing.definition = super::tests::listing(&second, schedule.listing.memo.clone())
-            .definition;
-        schedule.record.definition = second;
-        schedule.record.last_completion_result =
-            Some(LargeValue::new(Payloads(vec![payload(REQUEST_BYTES)])));
-        schedule.record.continued_failure = Some(LargeValue::new(payload(REQUEST_BYTES)));
+        apply_largest_update(&mut schedule);
         let held = row(&schedule);
         let Decision::Write(write, _) =
             decide_commit(&schedule, &claim, ScheduleHandover::Keep, Some(&held)).unwrap()
@@ -865,6 +800,86 @@ proptest! {
         };
         check_write(&write, &mut stored)?;
     }
+}
+
+/// A definition as large as a request may be, with `input` bytes in its input and the rest
+/// in its notes or its spec.
+fn largest_definition(input: usize, in_notes: bool) -> ScheduleDefinition {
+    let (mut spec, rest) = (spec(), "c".repeat(REQUEST_BYTES - input));
+    if in_notes {
+        return definition(spec, input, &rest);
+    }
+    spec.structured_calendars[0].comment = rest;
+    definition(spec, input, "")
+}
+
+/// A schedule with `definition` in which everything else is as large as it can be.
+fn largest_schedule(name: ScheduleName, definition: ScheduleDefinition) -> NewSchedule {
+    let id = "i".repeat(ID_BYTES);
+    // v1.32.0 lets a schedule's search attributes take 40 KiB together
+    // (`frontend.searchAttributesTotalSizeLimit`, `common/dynamicconfig/constants.go @ v1.32.0`).
+    let text = SearchAttrValue::Keyword("k".repeat(40 * 1024));
+    let attributes = SearchAttributes(BTreeMap::from([("A".into(), text)]));
+    let memo = memo(REQUEST_BYTES);
+    let mut listing = listing(&definition, memo.clone());
+    listing.search_attributes = attributes.clone();
+    listing.recent_actions = vec![action_result(id.clone()); 5];
+    listing.future_action_times = vec![CREATED; 5];
+    let mut record = record(definition, memo);
+    record.search_attributes = attributes;
+    record.namespace = id.clone();
+    record.recent_actions = vec![action_result(id.clone()); 10];
+    record.running_workflows = vec![run(id.clone()); 2];
+    record.buffered_actions = vec![buffered(); 1000];
+    record.starting = vec![
+        DecidedStart {
+            action: buffered(),
+            request_id: RequestId(Uuid::max().to_string()),
+            run_id: RunId(Uuid::max()),
+            tracked: true,
+        };
+        1000
+    ];
+    record.backfills = vec![backfill(); 1000];
+    record.due_before_change = vec![occurrence(); 1000];
+    record.search = full_record().search.map(|search| ScheduleSearch {
+        preview_prefix: vec![CREATED; 10],
+        ..search
+    });
+    let mut inbox = ScheduleInbox::new(&id);
+    for _ in 0..SCHEDULE_INBOX_LIMIT {
+        inbox.accept_trigger(trigger());
+        inbox.accept_backfill(backfill());
+    }
+    inbox.accept_pause(SchedulePause {
+        paused: true,
+        note: id.clone(),
+    });
+    for _ in 0..SCHEDULE_REQUEST_LIMIT {
+        inbox.requests.remember(&id);
+    }
+    NewSchedule {
+        name,
+        key: Uuid::new_v4(),
+        conflict_token: 1,
+        record,
+        inbox,
+        listing,
+    }
+}
+
+/// Apply the waiting update, as its node does, and add the largest result and failure.
+fn apply_largest_update(schedule: &mut StoredSchedule) {
+    let waiting = schedule.inbox.replacement().expect("an update waits");
+    let new = waiting.definition.clone();
+    let applied = schedule.inbox.applied();
+    schedule.inbox.remove_applied(&applied);
+    schedule.record.applied = applied;
+    schedule.listing.definition = listing(&new, schedule.listing.memo.clone()).definition;
+    schedule.record.definition = new;
+    let result = Payloads(vec![payload(REQUEST_BYTES)]);
+    schedule.record.last_completion_result = Some(LargeValue::new(result));
+    schedule.record.continued_failure = Some(LargeValue::new(payload(REQUEST_BYTES)));
 }
 
 fn head() -> ScheduleHead {
@@ -884,7 +899,11 @@ fn row(schedule: &StoredSchedule) -> ScheduleRow {
     ScheduleRow {
         head: schedule.head.clone(),
         deleted: false,
-        documents: ScheduleDocuments::default(),
+        documents: ScheduleDocuments {
+            record: encode_document(RECORD_LAYOUT, &schedule.record).unwrap(),
+            inbox: encode_inbox(&schedule.inbox).unwrap(),
+            listing: encode_document(LISTING_LAYOUT, &schedule.listing).unwrap(),
+        },
         values: ValueParts::new(),
     }
 }

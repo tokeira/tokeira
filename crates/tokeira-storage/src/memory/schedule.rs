@@ -154,11 +154,12 @@ impl InMemoryStore {
         parts.filter(|(owner, _, _)| *owner == key).count()
     }
 
-    /// Make a schedule's record one that a newer release wrote.
+    /// Make a schedule's record and its inbox ones that a newer release wrote.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn damage_schedule(&self, name: &ScheduleName) {
         if let Some(row) = self.inner.lock().await.schedules.get_mut(name) {
             row.documents.record[0] = u8::MAX;
+            row.documents.inbox[0] = u8::MAX;
         }
     }
 
@@ -222,24 +223,20 @@ impl ScheduleRepository for InMemoryStore {
         schedule: &StoredSchedule,
         owner: Option<&str>,
     ) -> Result<RecordWrite<AcceptedChange>> {
-        self.change_schedule(&schedule.name, RowRead::Head, |row, _| {
+        self.change_schedule(&schedule.name, RowRead::Documents, |row, _| {
             decide_accept(schedule, owner, row.as_ref())
         })
         .await
     }
 
-    async fn due_schedules(
-        &self,
-        owner: &str,
-        unreadable: &[Uuid],
-    ) -> Result<Vec<ScheduleVersion>> {
+    async fn due_schedules(&self, owner: &str, left_out: &[Uuid]) -> Result<Vec<ScheduleVersion>> {
         let store = self.inner.lock().await;
         let now = self.clock.now();
         let mut due = Vec::new();
         for (name, row) in &store.schedules {
             if let Some(wake_at) = row.columns.wake_at
                 && row.is_due(owner, now)
-                && !unreadable.contains(&row.columns.schedule_key)
+                && !left_out.contains(&row.columns.schedule_key)
             {
                 due.push(DueSchedule {
                     bucket: wake_bucket(name),
@@ -311,7 +308,7 @@ impl ScheduleRepository for InMemoryStore {
         expected: Option<&ScheduleVersion>,
     ) -> Result<RecordWrite<()>> {
         self.change_schedule(name, RowRead::Documents, |row, _| {
-            decide_delete(expected, row.as_ref())
+            decide_delete(name, expected, row.as_ref())
         })
         .await
     }

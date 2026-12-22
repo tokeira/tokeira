@@ -2180,16 +2180,29 @@ driver was stopped from midnight until noon.
     schedule SHALL come due when its lease ends. IF a schedule can't be read,
     THEN the claim of it SHALL fail and change nothing. A node SHALL be able to
     leave such schedules out of its next look, so that every other one is still
-    found, however many can't be read.
+    found, however many can't be read. The same SHALL hold for schedules that it
+    drives itself and that a request has made due.
 16. THE schedule store SHALL store every schedule that the request limits allow,
     in one transaction. For example, a schedule with 2 MiB of input and a memo
     of 2 MiB is created, updated and committed whole. A commit SHALL write a
-    large value only if it changed, so that a firing writes a few kilobytes
-    whatever the size of the input.
+    value of more than 64 KiB only if it changed. It writes a smaller one every
+    time, so a firing SHALL write at most 64 KiB for each value that it leaves
+    as it was. For example, a schedule with 2 MiB of input fires without writing
+    that input again, and one with 50 KiB of input writes 50 KiB each time. A
+    write SHALL remove every large value that the schedule no longer names, so
+    that the schedule can be deleted in one transaction however many updates it
+    has accepted.
 17. WHEN a schedule is deleted, THE schedule store SHALL keep the request IDs it
     accepted for ten minutes and nothing else of it. Every node and every
     restart SHALL then see the same answers as criterion 9 gives. A list, a
-    claim and an accepted request SHALL treat the schedule as not found.
+    claim and an accepted request SHALL treat the schedule as not found. IF the
+    schedule or its request IDs can't be read, THEN the delete SHALL succeed all
+    the same. A repeat of one of those requests is then a new request.
+18. WHEN a create is sent again because its answer was lost, THE schedule store
+    SHALL say whether the caller holds the schedule's lease. For example, a node
+    creates a schedule, hears nothing for a minute and sends the create again.
+    If another node drives the schedule by then, the answer says that the
+    schedule exists and that the caller doesn't have its lease.
 
 ## Iteration and Feedback Notes
 

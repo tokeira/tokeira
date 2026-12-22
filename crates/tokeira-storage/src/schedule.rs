@@ -149,8 +149,14 @@ pub struct NewSchedule {
 /// The answer to a create.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduleCreate {
-    /// The schedule exists. If the caller asked for the lease, it has it.
-    Created(ScheduleHead),
+    /// The schedule exists, by this create or by an earlier write of the same one.
+    Created {
+        /// Its row.
+        head: ScheduleHead,
+        /// The lease, if the caller asked for it and has it. A repeat may find that another
+        /// node has it.
+        claim: Option<LeaseClaim>,
+    },
     /// Another schedule has the ID, or this very create made one that has been deleted
     /// since.
     Exists {
@@ -215,6 +221,8 @@ pub struct ListedSchedule {
 pub trait ScheduleRepository: std::fmt::Debug + Send + Sync + 'static {
     /// Store a new schedule in one step, leased to `owner` if one is named. If the answer
     /// to an earlier write of this same create was lost, that write is found and returned.
+    /// The lease is then claimed as [`Self::claim_schedule`] claims it, unless another node
+    /// holds it.
     async fn create_schedule(
         &self,
         schedule: &NewSchedule,
@@ -225,8 +233,9 @@ pub trait ScheduleRepository: std::fmt::Debug + Send + Sync + 'static {
     async fn load_schedule(&self, name: &ScheduleName) -> Result<ScheduleLoad>;
 
     /// Store the inbox, the listing and the token of `schedule`, and make it due. The
-    /// record is not written: it is the leaseholder's. If `owner` is named and nobody
-    /// holds the lease, not even `owner`, take it in the same write.
+    /// record is not written: it is the leaseholder's. The large values that neither it nor
+    /// the new documents name are removed. If `owner` is named and nobody holds the lease,
+    /// not even `owner`, take it in the same write.
     async fn accept_schedule_change(
         &self,
         schedule: &StoredSchedule,
@@ -238,12 +247,15 @@ pub trait ScheduleRepository: std::fmt::Debug + Send + Sync + 'static {
     /// begin at one that depends on `owner`, so that nodes which look at the same moment
     /// don't all reach for the same rows.
     ///
-    /// No document is read, so one that can't be decoded fails no look. But its schedule
-    /// can't be claimed, so it stays due, and enough of them would take every place in
-    /// their bucket. `unreadable` has the keys of those that `owner` has met, and they are
-    /// left out.
-    async fn due_schedules(&self, owner: &str, unreadable: &[Uuid])
-    -> Result<Vec<ScheduleVersion>>;
+    /// `left_out` has the keys of schedules that stay due although `owner` needs no look to
+    /// find them. Enough of them would take every place in their bucket and hide the rest.
+    /// There are two kinds:
+    ///
+    /// - Those that `owner` can't read. No document is read here, so they fail no look, but
+    ///   they can't be claimed either.
+    /// - Those that `owner` drives and that a request has made due. They stay due until
+    ///   `owner` commits, which may be after a start that takes long.
+    async fn due_schedules(&self, owner: &str, left_out: &[Uuid]) -> Result<Vec<ScheduleVersion>>;
 
     /// Take the lease if it is free, has lapsed or is `owner`'s, and read the schedule. A
     /// schedule that can't be read is not claimed. What is left of a deleted one is
@@ -271,7 +283,8 @@ pub trait ScheduleRepository: std::fmt::Debug + Send + Sync + 'static {
     ) -> Result<RecordWrite<ScheduleHead>>;
 
     /// Delete a schedule, whichever node drives it, and keep the requests it accepted. If
-    /// a version is named, delete only that one.
+    /// a version is named, delete only that one. A schedule that can't be read is deleted
+    /// too, and then its requests are forgotten if they are what can't be read.
     async fn delete_schedule(
         &self,
         name: &ScheduleName,
@@ -415,10 +428,24 @@ pub(crate) struct ScheduleRow {
 enum ValueWrite<'a> {
     /// Nothing.
     Leave,
-    /// Store those that are missing, and leave the rest alone.
-    Add(Vec<&'a dyn StoredValue>),
-    /// Store those that are missing, and remove all others.
-    Replace(Vec<&'a dyn StoredValue>),
+    /// Store those of `named` that are missing, and remove all others except `kept`. Every
+    /// write that adds a value does this, so a schedule never has more of them than its
+    /// documents can name, and removing them all fits one transaction.
+    Replace {
+        named: Vec<&'a dyn StoredValue>,
+        /// Those that a document names which this write leaves as it is.
+        kept: BTreeSet<Uuid>,
+    },
+}
+
+impl<'a> ValueWrite<'a> {
+    /// For a write of every document. `named` is all that they name.
+    fn only(named: Vec<&'a dyn StoredValue>) -> Self {
+        Self::Replace {
+            named,
+            kept: BTreeSet::new(),
+        }
+    }
 }
 
 /// A write of a row, and of the values its documents name.
@@ -449,15 +476,11 @@ impl RowWrite<'_> {
 
     /// The values to add and to remove, when `stored` are there now.
     pub(crate) fn value_changes(&self, stored: &BTreeSet<Uuid>) -> Result<ValueChanges> {
-        let (named, replace) = match &self.values {
-            ValueWrite::Leave => return Ok(ValueChanges::default()),
-            ValueWrite::Add(named) => (named, false),
-            ValueWrite::Replace(named) => (named, true),
+        let ValueWrite::Replace { named, kept } = &self.values else {
+            return Ok(ValueChanges::default());
         };
         let mut changes = ValueChanges::between(stored, named.iter().copied())?;
-        if !replace {
-            changes.removed.clear();
-        }
+        changes.removed.retain(|id| !kept.contains(id));
         Ok(changes)
     }
 }
@@ -491,6 +514,15 @@ impl ScheduleRow {
     fn requests(&self) -> Result<AcceptedRequests> {
         let inbox: ScheduleInbox = decode_document(INBOX_LAYOUT, &self.documents.inbox)?;
         Ok(inbox.requests)
+    }
+
+    /// The values that the stored record names.
+    fn record_values(&self) -> Result<BTreeSet<Uuid>> {
+        let record: ScheduleRecord = decode_document(RECORD_LAYOUT, &self.documents.record)?;
+        let values = record.values();
+        Ok(values
+            .filter_map(|value| Some(value.outside()?.id))
+            .collect())
     }
 
     fn decode(self, name: &ScheduleName) -> Result<StoredSchedule> {
@@ -530,7 +562,7 @@ pub(crate) fn decide_create<'a>(
     if let Some(row) = row.filter(|row| !row.forgotten()) {
         let same = row.head.key == new.key;
         if same && !row.deleted {
-            return Ok(Decision::Leave(ScheduleCreate::Created(row.head.clone())));
+            return Ok(decide_repeated_create(owner, row));
         }
         let requests = row.requests()?;
         // Somebody deleted what this very request had created, and a repeat doesn't bring
@@ -543,9 +575,7 @@ pub(crate) fn decide_create<'a>(
         }
     }
     let mut lease = RecordLease::default();
-    if let Some(owner) = owner {
-        lease.claim(owner, store_time);
-    }
+    let claim = owner.and_then(|owner| lease.claim(owner, store_time));
     let head = ScheduleHead {
         key: new.key,
         version: 1,
@@ -559,9 +589,26 @@ pub(crate) fn decide_create<'a>(
         record: Some(encode_document(RECORD_LAYOUT, &new.record)?),
         inbox: Some(encode_inbox(&new.inbox)?),
         listing: Some(encode_document(LISTING_LAYOUT, &new.listing)?),
-        values: ValueWrite::Replace(all_values(&new.record, &new.inbox, &new.listing)),
+        values: ValueWrite::only(all_values(&new.record, &new.inbox, &new.listing)),
     };
-    Ok(Decision::write(write, ScheduleCreate::Created(head)))
+    let answer = ScheduleCreate::Created { head, claim };
+    Ok(Decision::write(write, answer))
+}
+
+/// Answer a create that is stored already. Since then another node may have claimed the
+/// schedule, or the lease may have lapsed, so what the first write did with it says nothing.
+fn decide_repeated_create(
+    owner: Option<&str>,
+    row: &ScheduleRow,
+) -> Decision<'static, ScheduleCreate> {
+    let mut head = row.head.clone();
+    let claim = owner.and_then(|owner| head.lease.claim(owner, head.store_time));
+    if claim.is_none() {
+        return Decision::Leave(ScheduleCreate::Created { head, claim });
+    }
+    head.wake_at = lease_end(&head.lease);
+    let write = RowWrite::head(head.clone());
+    Decision::write(write, ScheduleCreate::Created { head, claim })
 }
 
 /// Answer a load.
@@ -577,7 +624,8 @@ pub(crate) fn read_schedule(name: &ScheduleName, row: Option<ScheduleRow>) -> Re
     Ok(ScheduleLoad::Found(Box::new(schedule)))
 }
 
-/// Accept a request on the version that `schedule` was read at.
+/// Accept a request on the version that `schedule` was read at. The row must have been read
+/// with its documents.
 pub(crate) fn decide_accept<'a>(
     schedule: &'a StoredSchedule,
     owner: Option<&str>,
@@ -604,13 +652,19 @@ pub(crate) fn decide_accept<'a>(
         record: None,
         inbox: Some(encode_inbox(&schedule.inbox)?),
         listing: Some(encode_document(LISTING_LAYOUT, &schedule.listing)?),
-        // The record isn't written here, so nothing here can say what it names. A value that
-        // is no longer named goes with the next commit.
-        values: ValueWrite::Add(
-            (schedule.inbox.values())
+        // An update that replaces another one leaves the values of that one unnamed. They
+        // can't wait for the next commit: with nobody to drive the schedule none comes, and
+        // in the end there would be more of them than one transaction can remove.
+        //
+        // The record isn't written here. What it names is read from the row and not from
+        // `schedule`, because a caller that changed its own copy by mistake would otherwise
+        // lose the input of every later run.
+        values: ValueWrite::Replace {
+            named: (schedule.inbox.values())
                 .chain(schedule.listing.values())
                 .collect(),
-        ),
+            kept: row.record_values()?,
+        },
     };
     let answer = RecordWrite::Applied(AcceptedChange { head, claim });
     Ok(Decision::write(write, answer))
@@ -699,7 +753,7 @@ pub(crate) fn decide_commit<'a>(
         record: Some(encode_document(RECORD_LAYOUT, &schedule.record)?),
         inbox: Some(encode_inbox(&schedule.inbox)?),
         listing: Some(encode_document(LISTING_LAYOUT, &schedule.listing)?),
-        values: ValueWrite::Replace(all_values(
+        values: ValueWrite::only(all_values(
             &schedule.record,
             &schedule.inbox,
             &schedule.listing,
@@ -708,8 +762,9 @@ pub(crate) fn decide_commit<'a>(
     Ok(Decision::write(write, RecordWrite::Applied(head)))
 }
 
-/// Turn a schedule's row into a marker.
+/// Turn a schedule's row into a marker. The row must have been read with its documents.
 pub(crate) fn decide_delete(
+    name: &ScheduleName,
     expected: Option<&ScheduleVersion>,
     row: Option<&ScheduleRow>,
 ) -> Result<Decision<'static, RecordWrite<()>>> {
@@ -723,13 +778,24 @@ pub(crate) fn decide_delete(
     head.version += 1;
     head.lease.release();
     head.wake_at = Some(head.store_time + DELETED_SCHEDULE_KEPT);
-    let inbox = ScheduleInbox::with_requests(row.requests()?);
+    // Whoever deletes a schedule that can't be read wants to be rid of it, so that may not
+    // fail for the same reason. Only a repeat of one of its requests is then a new request.
+    let requests = row.requests().unwrap_or_else(|error| {
+        tracing::warn!(
+            %error,
+            namespace_id = %name.namespace_id.0,
+            schedule_id = %name.schedule_id,
+            "the requests that a deleted schedule had accepted can't be read and are forgotten"
+        );
+        AcceptedRequests::default()
+    });
+    let inbox = ScheduleInbox::with_requests(requests);
     let write = RowWrite {
         head,
         record: Some(Vec::new()),
         inbox: Some(encode_inbox(&inbox)?),
         listing: Some(Vec::new()),
-        values: ValueWrite::Replace(Vec::new()),
+        values: ValueWrite::only(Vec::new()),
     };
     Ok(Decision::write(write, RecordWrite::Applied(())))
 }

@@ -1,8 +1,9 @@
 //! The values of a schedule that only a request's size limits.
 //!
 //! A row is written again by every change and every firing, so it must stay small. A value
-//! of up to [`INLINE_VALUE_BYTES`] is stored in the document that has it. A larger one goes
-//! to `tokeira_schedule_value`, and the document keeps a [`ValueRef`].
+//! of up to [`INLINE_VALUE_BYTES`] is stored in the document that has it, and written again
+//! with it. A larger one goes to `tokeira_schedule_value`, where only a change of the value
+//! writes it, and the document keeps a [`ValueRef`].
 //!
 //! A value's ID is a hash of its bytes. Equal values therefore share one copy, so the memo
 //! is stored once although the record and the list both name it, and a value that a write

@@ -36,6 +36,7 @@ pub mod projection_log;
 #[cfg(any(test, feature = "dsql-integration"))]
 pub mod query_plan_for_tests;
 pub(crate) mod quota;
+mod record_write;
 pub mod reservoir;
 pub mod run_repository;
 pub mod schedule;

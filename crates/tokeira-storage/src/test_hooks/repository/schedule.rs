@@ -84,11 +84,7 @@ impl<R: ScheduleRepository + ?Sized> ScheduleRepository for HookedRepository<Arc
         .await
     }
 
-    async fn due_schedules(
-        &self,
-        owner: &str,
-        unreadable: &[Uuid],
-    ) -> Result<Vec<ScheduleVersion>> {
+    async fn due_schedules(&self, owner: &str, left_out: &[Uuid]) -> Result<Vec<ScheduleVersion>> {
         let call = self.call(
             "ScheduleRepository",
             "due_schedules",
@@ -97,7 +93,7 @@ impl<R: ScheduleRepository + ?Sized> ScheduleRepository for HookedRepository<Arc
         )?;
         self.invoke(
             call,
-            self.inner.due_schedules(owner, unreadable),
+            self.inner.due_schedules(owner, left_out),
             outcomes::applied,
             faults::raw,
         )
@@ -260,7 +256,7 @@ fn named_schedule(name: &ScheduleName) -> Vec<ResourceKey> {
 
 fn created(result: &ScheduleCreate) -> StoreCompletion {
     outcomes::completion(match result {
-        ScheduleCreate::Created(_) => StoreOutcome::Applied,
+        ScheduleCreate::Created { .. } => StoreOutcome::Applied,
         ScheduleCreate::Exists { .. } => StoreOutcome::Conflict,
     })
 }

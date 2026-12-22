@@ -288,7 +288,7 @@ Statements elsewhere that this spec replaces. Each document says what holds unde
 | dsql-projection-persistence: constraints, glossary, design principle | Every operation uses `projection`, which ranks below commits and reads | 12.9, 12.15 |
 | projection-passes design, *Stripe locks*; bounded-visibility-apply design | One lock for each stripe, shared by every store and held for the whole apply | 12.17 |
 | projection-passes design, *Throughput* | Connections that belong to the projection class | 12.1, 12.2 |
-| durable-deadlines-immediate-serving glossary | `maintenance` is served after every other class | 12.4, 12.7 |
+| durable-deadlines-immediate-serving: glossary, overview, scanner constants | `maintenance` is served after every other class, and overdue work runs behind live traffic | 12.4, 12.7 |
 | runtime-sweeper-recovery design | `maintenance` waits behind commits | 12.4, 12.7 |
 | dsql-schema-connection: introduction, glossary, design | An order of priority, a limit for each class, and refusal of the lower classes | 12.2, 12.4 |
 | Glossaries of dsql-core-persistence, dsql-shard-leasing, dsql-side-tables and dsql-storage-implementation | An order of priority or a limit for each class | 12.2, 12.4 |

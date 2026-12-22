@@ -148,18 +148,12 @@ async fn every_node_describes_a_version_with_the_rates_of_its_queues_homes() {
 
     // A speculative workflow task, which isn't stored, two stored activities of
     // which the home offers one to a worker over its rate, and a Nexus task for the
-    // version.
+    // version. The serving node is the home until its shards move away, and has the
+    // same tasks but the last.
     let workflows = QueueKey {
         task_kind: TaskKind::Workflow,
         ..activities.clone()
     };
-    home.broker
-        .publish_speculative_workflow_task(
-            offer(&transition(&workflows, 0)),
-            crate::TaskSource::Default,
-            None,
-        )
-        .await;
     let item = fixture(&activities, &[3, 3], false);
     let state = item.next_state.clone();
     let owner = execution_home_bundle(
@@ -172,13 +166,22 @@ async fn every_node_describes_a_version_with_the_rates_of_its_queues_homes() {
         .commit_transition(state.run_key, item, WriteFence::Unfenced)
         .await
         .unwrap();
-    home.activity_broker
-        .publish_activity_task(rows.values().next().unwrap().task(), None)
-        .await
-        .unwrap();
-    home.activity_broker
-        .observe_worker_rate_limit(&activities)
-        .await;
+    for node in [&home, &serving] {
+        node.broker
+            .publish_speculative_workflow_task(
+                offer(&transition(&workflows, 0)),
+                crate::TaskSource::Default,
+                None,
+            )
+            .await;
+        node.activity_broker
+            .publish_activity_task(rows.values().next().unwrap().task(), None)
+            .await
+            .unwrap();
+        node.activity_broker
+            .observe_worker_rate_limit(&activities)
+            .await;
+    }
     home.nexus_task_broker()
         .publish_workflow_versioned(
             NexusQueueKey {
@@ -224,6 +227,19 @@ async fn every_node_describes_a_version_with_the_rates_of_its_queues_homes() {
             "{kind:?}"
         );
     }
+
+    // Without an answer a node shows what its own memory has, but only as the home.
+    homes.silent.store(true, Ordering::SeqCst);
+    let before = describe(&serving, namespace_id).await;
+    assert_eq!(counts(&before), counts(&at_home));
+    assert!(before.iter().any(|queue| {
+        let stats = queue.stats.unwrap();
+        stats.add_rate > 0.0 && stats.rate_limiting_active
+    }));
+    for shard in 0..8 {
+        serving.relinquish_shard(ShardId(shard)).await;
+    }
+    homes.silent.store(false, Ordering::SeqCst);
     assert_eq!(describe(&serving, namespace_id).await, at_home);
 
     // Without the home there is still what is stored.

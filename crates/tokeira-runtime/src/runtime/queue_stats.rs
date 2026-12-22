@@ -469,10 +469,18 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                         .map(|id| held.remove(id).unwrap_or_default())
                         .collect()
                 }
-                None => {
+                None if self.is_queue_home(namespace_id, &membership.task_queue.name) => {
                     self.held_stats(task_queue_type, versions.members.values())
                         .await
                 }
+                // The home gave no answer. If this node was the home before, its
+                // memory still has the rates of that time, which say nothing of
+                // the queue now.
+                None => versions
+                    .members
+                    .values()
+                    .map(|_| HeldQueueStats::default())
+                    .collect(),
             };
             let bands = self
                 .version_stats(&queue, task_queue_type, &versions, held)

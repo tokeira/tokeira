@@ -477,7 +477,10 @@ record of polls, and asks the homes of the version's other queues. It finds
 them with the placement that also decides which node accepts a poll. The
 question is one internal call, `FindPolledBuilds`, with the credentials,
 limits and handlers of a workflow task offer. It reads memory and changes
-nothing. One request holds up to 12 KiB of queue names, so that the largest
+nothing. It gives each queue with the types of task that the version
+registered for it, since Temporal looks for pollers of those types only
+(`service/worker/workerdeployment/version_activities.go:159-170 @ v1.32.0`).
+One request holds up to 12 KiB of queue names, so that the largest
 version needs a few requests to one home. All homes are asked at the same
 time, and together they have two seconds. Nothing is written when a worker
 polls, and nodes exchange nothing until a deletion needs it.
@@ -494,6 +497,10 @@ that can't wait for another node. An update that needs an answer refuses and
 notes the question. The registry then asks, reads the record again and
 validates again. A queue that a worker added in the meantime is a new
 question. So a deletion is never decided on a record that has changed since.
+The registry asks at most twice. The second time covers the new queue and
+whatever got no answer the first time. If the record then holds yet another
+queue, the deletion is refused as if a home hadn't answered. Otherwise,
+workers that keep adding queues could hold it up without end.
 
 A node that has just become a queue's home knows of no polls until a worker
 polls it. A worker polls again when its long poll ends, which is within a

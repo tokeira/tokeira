@@ -596,9 +596,10 @@ each version started serving traffic and why a requested update failed.
     `service/worker/workerdeployment/workflow.go:869-888,946-965,1031-1049,1371-1406 @ v1.32.0`).
 11. WHEN only a version's pollers can still stop its deletion, THE registry
     SHALL ask the home of each task queue registered for the version whether
-    a worker of the version polled it in the last five minutes. THE registry
-    SHALL ask all the homes at the same time and SHALL wait at most two
-    seconds for them. For example, a version whose workers all poll node A
+    a worker of the version polled it in the last five minutes. Only a poll
+    for a type of task that the version registered for that queue counts. THE
+    registry SHALL ask all the homes at the same time and SHALL wait at most
+    two seconds for them. For example, a version whose workers all poll node A
     cannot be deleted through node B
     (`service/worker/workerdeployment/version_activities.go:156-187` and
     `service/worker/workerdeployment/version_workflow.go:555-567,665-692 @ v1.32.0`).
@@ -618,6 +619,12 @@ each version started serving traffic and why a requested update failed.
     tasks. THE runtime SHALL refuse the query as having no workers only if
     that home answers that there were none
     (`service/matching/task_queue_partition_manager.go:2418-2449 @ v1.32.0`).
+16. IF a worker adds a task queue to a version while the homes are asked, THEN
+    THE registry SHALL ask once more, about that queue and about every
+    version that still lacks an answer. An answer to the second question
+    SHALL count as one to the first. THE registry SHALL NOT ask a third time,
+    and SHALL treat what is still open as a home that does not answer. One
+    request therefore waits at most four seconds for the homes.
 
 ### Requirement 11: Version compute status
 

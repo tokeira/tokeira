@@ -2958,6 +2958,16 @@
         "type_name": ".temporal.api.taskqueue.v1.TaskQueuePartitionMetadata"
       },
       {
+        "field": "activity_task_queues",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+        "number": 5,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
         "field": "activity_task_scheduled_event_attributes",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.history.v1.HistoryEvent",
@@ -17178,6 +17188,16 @@
         "type_name": ".temporal.api.worker.v1.WorkerPollerInfo"
       },
       {
+        "field": "nexus_task_queues",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+        "number": 6,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
         "field": "nexus_task_slots_info",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.worker.v1.WorkerHeartbeat",
@@ -26828,16 +26848,6 @@
         "type_name": ""
       },
       {
-        "field": "task_queues",
-        "label": "LABEL_REPEATED",
-        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
-        "number": 4,
-        "oneof": null,
-        "proto3_optional": false,
-        "type": "TYPE_STRING",
-        "type_name": ""
-      },
-      {
         "field": "task_reachability",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.taskqueue.v1.TaskQueueVersionInfo",
@@ -30958,16 +30968,6 @@
         "type_name": ""
       },
       {
-        "field": "workflow_only",
-        "label": "LABEL_OPTIONAL",
-        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
-        "number": 5,
-        "oneof": null,
-        "proto3_optional": false,
-        "type": "TYPE_BOOL",
-        "type_name": ""
-      },
-      {
         "field": "workflow_pause",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.namespace.v1.NamespaceInfo.Capabilities",
@@ -31416,6 +31416,16 @@
         "proto3_optional": false,
         "type": "TYPE_MESSAGE",
         "type_name": ".temporal.api.taskqueue.v1.TaskQueuePartitionMetadata"
+      },
+      {
+        "field": "workflow_task_queues",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
+        "number": 4,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
       },
       {
         "field": "workflow_task_scheduled_event_attributes",

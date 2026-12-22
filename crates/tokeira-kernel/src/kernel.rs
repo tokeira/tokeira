@@ -8776,11 +8776,19 @@ fn apply_workflow_command(
                     // the total limit before it reads the body
                     // (update/registry.go:238-252 @ v1.32.0).
                     if let Some(id) = &update_id
-                        && !builder.state.pending_updates.contains_key(id)
-                        && !builder.state.admitted_updates.contains(id)
-                        && !builder.state.completed_updates.contains(id)
+                        && !knows_update(&builder.state, id)
                     {
                         builder.check_resurrection(limits.total_updates)?;
+                    }
+                    return Err(Reject::BadUpdateMessage {
+                        message,
+                        not_found: false,
+                    });
+                }
+                UpdateProtocolBody::Unsupported { update_id, message } => {
+                    if !knows_update(&builder.state, &update_id) {
+                        builder.check_resurrection(limits.total_updates)?;
+                        return Err(update_not_found(&update_id));
                     }
                     return Err(Reject::BadUpdateMessage {
                         message,
@@ -8791,6 +8799,13 @@ fn apply_workflow_command(
             Ok(false)
         }
     }
+}
+
+/// Whether the run holds the update, or has completed it.
+fn knows_update(state: &WorkflowState, id: &str) -> bool {
+    state.pending_updates.contains_key(id)
+        || state.admitted_updates.contains(id)
+        || state.completed_updates.contains(id)
 }
 
 // The run may change between the runtime's read and the lane attempt.

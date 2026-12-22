@@ -937,8 +937,10 @@ impl DeploymentRegistry {
                 namespace_id,
                 &key.deployment_name,
                 &BTreeSet::from([version.build_id.clone()]),
-                &BTreeSet::from([task_queue.0.clone()]),
-                true,
+                &BTreeSet::from([VersionTaskQueue {
+                    name: task_queue.0.clone(),
+                    task_queue_type: DeploymentTaskQueueType::Workflow,
+                }]),
             )
             .await;
         // Without an answer the query goes on: a worker may be there to take it,

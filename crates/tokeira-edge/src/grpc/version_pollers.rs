@@ -14,7 +14,9 @@ use std::{
 use async_trait::async_trait;
 use tokeira_proto::internal::runtime::{FindPolledBuildsRequest, FindPolledBuildsResponse};
 use tokeira_runtime::{PeerPollRecords, PeerPolls, TokeiraRuntime};
-use tokeira_storage::{BuildId, DeploymentName, RunRepository};
+use tokeira_storage::{
+    BuildId, DeploymentName, DeploymentTaskQueueType, RunRepository, VersionTaskQueue,
+};
 use tokeira_types::{IncarnationId, NamespaceId, bundle_for_partition, workflow_queue_partition};
 use tokio::task::JoinSet;
 use tonic::{Request, Status};
@@ -96,16 +98,15 @@ impl PeerPollRecords for RemotePollRecords {
         namespace_id: NamespaceId,
         deployment: &DeploymentName,
         builds: &BTreeSet<BuildId>,
-        queues: &BTreeSet<String>,
-        workflow_only: bool,
+        queues: &BTreeSet<VersionTaskQueue>,
     ) -> PeerPolls {
         let mut answer = PeerPolls::default();
-        let mut homes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut homes: BTreeMap<String, Vec<VersionTaskQueue>> = BTreeMap::new();
         let snapshot = self.routing.snapshot();
         let placement = &snapshot.placement_config;
         for queue in queues {
             let partition =
-                workflow_queue_partition(namespace_id, queue, placement.partition_count);
+                workflow_queue_partition(namespace_id, &queue.name, placement.partition_count);
             let owner = snapshot
                 .lookup_bundle_owner(bundle_for_partition(partition, placement.bundle_count));
             if owner.is_some_and(|owner| owner.node_id == self.local_node_id) {
@@ -131,8 +132,7 @@ impl PeerPollRecords for RemotePollRecords {
                 namespace_id: namespace_id.0.as_bytes().to_vec(),
                 deployment_name: deployment.0.clone(),
                 build_ids: build_ids.clone(),
-                task_queues: Vec::new(),
-                workflow_only,
+                ..Default::default()
             };
             calls.spawn(async move {
                 let result = match call {
@@ -167,12 +167,13 @@ impl PeerPollRecords for RemotePollRecords {
 async fn ask(
     (channel, authorization): (PeerChannel, String),
     question: &FindPolledBuildsRequest,
-    queues: &[String],
+    queues: &[VersionTaskQueue],
 ) -> Result<BTreeSet<BuildId>, Status> {
     let authorization: tonic::metadata::MetadataValue<_> = authorization
         .parse()
         .map_err(|_| Status::internal("invalid peer token"))?;
     let mut client = offer_client(channel);
+    let build_ids = &question.build_ids;
     let mut polled = BTreeSet::new();
     let mut rest = queues;
     while !rest.is_empty() {
@@ -180,16 +181,24 @@ async fn ask(
         let fit = rest
             .iter()
             .take_while(|queue| {
-                bytes += queue.len();
+                bytes += queue.name.len();
                 bytes <= MAX_QUEUE_BYTES
             })
             .count();
         let (now, later) = rest.split_at(fit.max(1));
         rest = later;
-        let mut request = Request::new(FindPolledBuildsRequest {
-            task_queues: now.to_vec(),
-            ..question.clone()
-        });
+        let mut question = question.clone();
+        for queue in now {
+            match queue.task_queue_type {
+                DeploymentTaskQueueType::Workflow => &mut question.workflow_task_queues,
+                DeploymentTaskQueueType::Activity => &mut question.activity_task_queues,
+                DeploymentTaskQueueType::Nexus => &mut question.nexus_task_queues,
+                // A version registers no queue without a type.
+                DeploymentTaskQueueType::Unspecified => continue,
+            }
+            .push(queue.name.clone());
+        }
+        let mut request = Request::new(question);
         request
             .metadata_mut()
             .insert("authorization", authorization.clone());
@@ -199,8 +208,7 @@ async fn ask(
             .into_inner()
             .polled
         {
-            let build = question
-                .build_ids
+            let build = build_ids
                 .get(position as usize)
                 .ok_or_else(|| Status::internal("malformed peer response"))?;
             polled.insert(BuildId(build.clone()));
@@ -218,13 +226,31 @@ pub(super) fn answer<R: RunRepository + 'static>(
         .map(NamespaceId)
         .map_err(|_| Status::invalid_argument("malformed question about pollers"))?;
     let builds: Vec<_> = request.build_ids.into_iter().map(BuildId).collect();
+    let queues = [
+        (
+            request.workflow_task_queues,
+            DeploymentTaskQueueType::Workflow,
+        ),
+        (
+            request.activity_task_queues,
+            DeploymentTaskQueueType::Activity,
+        ),
+        (request.nexus_task_queues, DeploymentTaskQueueType::Nexus),
+    ]
+    .into_iter()
+    .flat_map(|(names, task_queue_type)| {
+        names.into_iter().map(move |name| VersionTaskQueue {
+            name,
+            task_queue_type,
+        })
+    })
+    .collect();
     let polled = runtime
         .builds_polled_here(
             namespace_id,
             &DeploymentName(request.deployment_name),
             &builds,
-            &request.task_queues,
-            request.workflow_only,
+            &queues,
         )
         .ok_or_else(|| Status::unavailable("not the home of every task queue"))?;
     let polled = (0..).zip(polled).filter(|(_, polled)| *polled);

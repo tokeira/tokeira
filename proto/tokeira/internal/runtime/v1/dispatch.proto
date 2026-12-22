@@ -141,9 +141,11 @@ message FindPolledBuildsRequest {
   bytes namespace_id = 1;
   string deployment_name = 2;
   repeated string build_ids = 3;
-  repeated string task_queues = 4;
-  // Count only polls for workflow tasks, which alone can answer a query.
-  bool workflow_only = 5;
+  // Queues by the type of task that they are asked about. A poll for another type
+  // of task doesn't count.
+  repeated string workflow_task_queues = 4;
+  repeated string activity_task_queues = 5;
+  repeated string nexus_task_queues = 6;
 }
 
 message FindPolledBuildsResponse {

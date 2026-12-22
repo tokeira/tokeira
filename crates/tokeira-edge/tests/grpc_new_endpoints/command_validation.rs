@@ -794,6 +794,60 @@ async fn an_unreadable_message_fails_the_task_only_if_it_names_a_protocol() {
     }
 }
 
+/// Go knows every message of the update package, and refuses each one that no
+/// worker sends by its type. For an update that the run doesn't know, it says so
+/// instead (service/history/workflow/update/registry.go:238-281 and
+/// service/history/workflow/update/update.go:522-546 @ v1.32.0).
+#[tokio::test]
+async fn an_update_message_that_no_worker_sends_fails_the_task() {
+    for kind in [
+        "Input",
+        "Meta",
+        "Outcome",
+        "Request",
+        "UpdateRef",
+        "WaitPolicy",
+    ] {
+        for (readable, code, text) in [
+            (
+                false,
+                tonic::Code::InvalidArgument,
+                "unable to unmarshal request: proto: cannot parse invalid wire-format data",
+            ),
+            (
+                true,
+                tonic::Code::NotFound,
+                "update update wasn't found on the server. This is most likely a transient \
+                 error which will be resolved automatically by retries",
+            ),
+        ] {
+            let grpc = service().await;
+            let run = grpc
+                .start_workflow_execution(Request::new(start_request("parent")))
+                .await
+                .unwrap()
+                .into_inner();
+            let task = legacy_poll(&grpc, false).await;
+            let mut reply = legacy_reply(task.task_token, false, vec![]);
+            let mut message = update_message(Some(&format!("temporal.api.update.v1.{kind}")));
+            if readable {
+                message.body.as_mut().unwrap().value.clear();
+            }
+            reply.messages = vec![message];
+            let error = grpc
+                .respond_workflow_task_completed(Request::new(reply))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), code, "{kind}");
+            assert!(error.message().ends_with(text), "{}", error.message());
+            assert_eq!(
+                failed_causes(&grpc, &run.run_id).await,
+                [Cause::BadUpdateWorkflowExecutionMessage as i32]
+            );
+        }
+    }
+}
+
 /// These refusals are found only after the whole reply has been translated: one by
 /// the namespace's registered attributes, the other by the run.
 #[tokio::test]

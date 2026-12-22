@@ -971,6 +971,56 @@ fn an_unreadable_message_fails_the_task_after_the_total_limit() {
     ));
 }
 
+/// A message of a type that no worker sends is refused for its type only if the
+/// run knows the update. It brings no update back
+/// (`update/registry.go:254-266`, `update/update.go:536-546 @ v1.32.0`).
+#[test]
+fn a_message_that_no_worker_sends_is_refused_after_its_update_is_looked_up() {
+    let admitted = BTreeSet::from(["admitted".to_string()]);
+    let refusal = |update_id: &str, total_limit: usize| {
+        let mut state = with_task(
+            with_updates(open_state(), &admitted, &BTreeSet::new(), 1),
+            WorkflowTaskType::Normal,
+            true,
+        );
+        state.completed_updates.insert("completed".into());
+        let unsupported = UpdateProtocolBody::Unsupported {
+            update_id: update_id.into(),
+            message: "unsupported".into(),
+        };
+        BasicKernel
+            .apply(
+                LoadedRun::Existing(state.clone()),
+                completion(
+                    &state,
+                    vec![message(0, unsupported)],
+                    vec!["admitted".into()],
+                    total_limit,
+                ),
+            )
+            .map(|_| ())
+            .unwrap_err()
+    };
+    for known in ["admitted", "accepted-0", "completed"] {
+        assert_eq!(
+            refusal(known, 1),
+            Reject::BadUpdateMessage {
+                message: "unsupported".into(),
+                not_found: false,
+            }
+        );
+    }
+    assert!(matches!(
+        refusal("other", 3),
+        Reject::BadUpdateMessage { not_found: true, message }
+            if message.starts_with("update other wasn't found on the server")
+    ));
+    assert!(matches!(
+        refusal("other", 1),
+        Reject::UpdateLimitExceeded(_)
+    ));
+}
+
 /// The update's state is checked before the response's content: a response
 /// for an update the worker never accepted answers the state error, whatever
 /// its `meta` holds (`update/update.go:771-784 @ v1.32.0`).

@@ -9,7 +9,10 @@
 //! is to route work, retry OCC conflicts, and keep the in-memory delivery and
 //! timeout machinery aligned with authoritative history.
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, RwLock},
+};
 
 use anyhow::{Result, anyhow};
 use smallvec::{SmallVec, smallvec};
@@ -27,7 +30,7 @@ use tokeira_kernel::{
 use tokeira_storage::{
     CommitResult, DeleteRunRequest, DeleteRunResult, DeploymentName, DispatchableActivityTask,
     DispatchableWorkflowTask, LeaseOutcome, LeaseRepository, ProjectionRecord, RunRepository,
-    WorkerDeploymentRepository,
+    VersionTaskQueue, WorkerDeploymentRepository,
 };
 use tokeira_types::{
     ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, ExecutionStatus, Headers,
@@ -1544,15 +1547,15 @@ where
         namespace_id: NamespaceId,
         deployment: &DeploymentName,
         builds: &[tokeira_storage::BuildId],
-        queues: &[String],
-        workflow_only: bool,
+        queues: &BTreeSet<VersionTaskQueue>,
     ) -> Option<Vec<bool>> {
         let registry = self.deployment_registry()?;
         let homes = self.discovery.1.as_ref();
-        let is_home = |queue: &String| {
+        // A queue has one home for every type of task.
+        let is_home = |queue: &VersionTaskQueue| {
             let queue = QueueKey {
                 namespace_id,
-                task_queue: TaskQueueName(queue.clone()),
+                task_queue: TaskQueueName(queue.name.clone()),
                 task_kind: TaskKind::Workflow,
                 deployment: None,
                 build_id: None,
@@ -1560,16 +1563,7 @@ where
             crate::discovery::QueueHomeProvider::local_home(homes, &queue).is_some()
         };
         let now = self.clock.now();
-        let polled = |build| {
-            registry.polled_here(
-                namespace_id,
-                deployment,
-                build,
-                queues.iter(),
-                workflow_only,
-                now,
-            )
-        };
+        let polled = |build| registry.polled_here(namespace_id, deployment, build, queues, now);
         queues
             .iter()
             .all(is_home)

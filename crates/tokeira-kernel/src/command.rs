@@ -2552,6 +2552,12 @@ pub enum UpdateProtocolBody {
         update_id: Option<String>,
         message: String,
     },
+    /// A message of a type that no worker sends, such as a request. The kernel
+    /// fails the workflow task with `message` if the run knows the update, and
+    /// otherwise because it doesn't: only an acceptance or a rejection brings an
+    /// update back (`service/history/workflow/update/registry.go:254-266` and
+    /// `service/history/workflow/update/update.go:536-546 @ v1.32.0`).
+    Unsupported { update_id: String, message: String },
 }
 
 /// Request from the timer scanner when a timer's deadline

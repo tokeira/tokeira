@@ -143,7 +143,9 @@ use crate::{
     },
 };
 use tokeira_kernel::state::ParentClosePolicy;
-use tokeira_proto::public::temporal::api::command::v1::command::Attributes;
+use tokeira_proto::public::temporal::api::{
+    command::v1::command::Attributes, update::v1 as update,
+};
 use tokeira_runtime::SYSTEM_CALLBACK_URL;
 
 const DEFAULT_STICKY_TTL: Duration = Duration::from_secs(30);
@@ -4374,7 +4376,8 @@ fn is_refused(command: &WorkflowCommand, admission: Option<&CommandAdmission>) -
             | WorkflowCommand::MissingAttributes { .. }
             | WorkflowCommand::ProtocolMessage {
                 body: tokeira_kernel::UpdateProtocolBody::UnresolvedMessage { .. }
-                    | tokeira_kernel::UpdateProtocolBody::Unreadable { .. },
+                    | tokeira_kernel::UpdateProtocolBody::Unreadable { .. }
+                    | tokeira_kernel::UpdateProtocolBody::Unsupported { .. },
                 ..
             }
             | WorkflowCommand::RefusedOnReceipt { .. }
@@ -4868,10 +4871,25 @@ pub(super) fn update_message_body(
                     }),
             })
         }
-        // Go says this of a type that the package doesn't have. For one that it has
-        // and a worker never sends, such as a request, v1.32.0 fails the task with
-        // the same cause and another text (update/update.go:536-546 @ v1.32.0).
-        _ => Err("proto: not found"),
+        _ => {
+            // Go decodes every message that its package has, and only then asks
+            // whether a worker sends it. `%T` prints the package's own name
+            // (service/history/workflow/update/update.go:522-546 @ v1.32.0).
+            match kind {
+                "Input" => update::Input::decode(value).map(drop),
+                "Meta" => update::Meta::decode(value).map(drop),
+                "Outcome" => update::Outcome::decode(value).map(drop),
+                "Request" => update::Request::decode(value).map(drop),
+                "UpdateRef" => update::UpdateRef::decode(value).map(drop),
+                "WaitPolicy" => update::WaitPolicy::decode(value).map(drop),
+                _ => return Err("proto: not found"),
+            }
+            .map_err(go_decode_reason)?;
+            Ok(tokeira_kernel::UpdateProtocolBody::Unsupported {
+                update_id: protocol_instance_id,
+                message: format!("Message type *update.{kind} not supported"),
+            })
+        }
     }
 }
 

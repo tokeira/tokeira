@@ -361,6 +361,12 @@ proptest! {
             });
         }
 
+        // Every other type of the package is named as Go names it.
+        let unsupported = crate::grpc::translate::update_message_body("Request", &body.value, "update".into()).unwrap();
+        prop_assert_eq!(unsupported, tokeira_kernel::UpdateProtocolBody::Unsupported {
+            update_id: "update".into(), message: "Message type *update.Request not supported".into(),
+        });
+
         // A reset's admitted event carries the request, and the accepted event
         // after it carries none.
         let reapplied = serialized(tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {

@@ -120,7 +120,7 @@ Any other message that can't be read SHALL fail the workflow task with
 | Body | Message |
 | --- | --- |
 | Of another protocol | `unsupported protocol type {protocol}` |
-| Of an update type other than an acceptance, a rejection or a response | `unable to unmarshal request: proto: not found` |
+| Of an update type that `temporal.api.update.v1` doesn't have | `unable to unmarshal request: proto: not found` |
 | With bytes that can't be decoded | `unable to unmarshal request: proto: cannot parse invalid wire-format data` |
 | With a string that isn't UTF-8 | `unable to unmarshal request: string field contains invalid UTF-8` |
 
@@ -128,6 +128,15 @@ An update message for an update that the run doesn't know SHALL first be checked
 limit (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:391-436`,
 `service/history/workflow/update/registry.go:238-252` and
 `service/history/workflow/update/update.go:522-525 @ v1.32.0`).
+
+2.18 WHEN a completion carries a message that can be read, of an update type that no worker sends, THEN the
+system SHALL fail the workflow task with `BadUpdateWorkflowExecutionMessage`. These types are `Request`,
+`Outcome`, `Meta`, `Input`, `UpdateRef` and `WaitPolicy`. If the run knows the update, the answer SHALL be
+`InvalidArgument` with `Message type *update.{type} not supported`. Otherwise it SHALL be the `NotFound` that a
+response to an unknown update gets, after the total update limit. For example, a worker that sends an update's
+own request back is answered `Message type *update.Request not supported`
+(`service/history/workflow/update/registry.go:238-281` and
+`service/history/workflow/update/update.go:522-546 @ v1.32.0`).
 
 ### Unchanged Behavior (Regression Prevention)
 

@@ -139,11 +139,14 @@ pub struct FindPolledBuildsRequest {
     pub deployment_name: ::prost::alloc::string::String,
     #[prost(string, repeated, tag = "3")]
     pub build_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Queues by the type of task that they are asked about. A poll for another type
+    /// of task doesn't count.
     #[prost(string, repeated, tag = "4")]
-    pub task_queues: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Count only polls for workflow tasks, which alone can answer a query.
-    #[prost(bool, tag = "5")]
-    pub workflow_only: bool,
+    pub workflow_task_queues: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "5")]
+    pub activity_task_queues: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "6")]
+    pub nexus_task_queues: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FindPolledBuildsResponse {

@@ -1,6 +1,8 @@
 //! A version whose workers poll another node, seen from the node that decides
 //! whether the version can go.
 
+use std::collections::VecDeque;
+
 use super::*;
 
 const DEPLOYMENT: &str = "d";
@@ -12,8 +14,16 @@ struct OtherNode {
     registry: DeploymentRegistry,
     silent: AtomicBool,
     asked: Mutex<Vec<(BTreeSet<String>, BTreeSet<String>)>>,
-    /// Registered and polled while the first question is on its way.
-    late: Mutex<Option<(RegisterPolledDeployment, WorkerTaskClass)>>,
+    /// What happens on this node while each question is on its way.
+    meanwhile: Mutex<VecDeque<Meanwhile>>,
+}
+
+/// A worker's poll for a new queue, if there is one, and then an answer from now on.
+#[derive(Debug)]
+struct Meanwhile {
+    poll: Option<RegisterPolledDeployment>,
+    recorded: bool,
+    answers: bool,
 }
 
 #[async_trait::async_trait]
@@ -23,18 +33,16 @@ impl PeerPollRecords for OtherNode {
         namespace_id: NamespaceId,
         deployment: &DeploymentName,
         builds: &BTreeSet<BuildId>,
-        queues: &BTreeSet<String>,
-        workflow_only: bool,
+        queues: &BTreeSet<VersionTaskQueue>,
     ) -> PeerPolls {
         self.asked.lock().unwrap().push((
             builds.iter().map(|build| build.0.clone()).collect(),
-            queues.clone(),
+            queues.iter().map(|queue| queue.name.clone()).collect(),
         ));
         let polled = |build: &&BuildId| {
             let now = self.registry.now();
-            let queues = queues.iter();
             self.registry
-                .polled_here(namespace_id, deployment, build, queues, workflow_only, now)
+                .polled_here(namespace_id, deployment, build, queues, now)
         };
         let answer = if self.silent.load(Ordering::SeqCst) {
             PeerPolls {
@@ -47,14 +55,20 @@ impl PeerPollRecords for OtherNode {
                 ..Default::default()
             }
         };
-        let late = self.late.lock().unwrap().take();
-        if let Some((poll, kind)) = late {
-            let (build, queue) = (poll.build_id.0.clone(), poll.task_queue.clone());
-            self.registry
-                .register_polled_deployment(poll)
-                .await
-                .unwrap();
-            record_poll(&self.registry, namespace_id, &build, &queue, kind);
+        let meanwhile = self.meanwhile.lock().unwrap().pop_front();
+        if let Some(meanwhile) = meanwhile {
+            self.silent.store(!meanwhile.answers, Ordering::SeqCst);
+            if let Some(poll) = meanwhile.poll {
+                let (build, queue) = (poll.build_id.0.clone(), poll.task_queue.clone());
+                self.registry
+                    .register_polled_deployment(poll)
+                    .await
+                    .unwrap();
+                if meanwhile.recorded {
+                    let kind = WorkerTaskClass::Workflow;
+                    record_poll(&self.registry, namespace_id, &build, &queue, kind);
+                }
+            }
         }
         answer
     }
@@ -86,7 +100,7 @@ impl Cluster {
             registry: home,
             silent: AtomicBool::new(false),
             asked: Mutex::default(),
-            late: Mutex::default(),
+            meanwhile: Mutex::default(),
         });
         serving.set_peer_poll_records(home.clone());
         Self {
@@ -280,8 +294,11 @@ async fn a_queue_added_while_the_home_is_asked_is_asked_about_too() {
     let poll = cluster.registration("b", "q");
     let home = &cluster.home.registry;
     home.register_polled_deployment(poll).await.unwrap();
-    let late = cluster.registration("b", "late");
-    *cluster.home.late.lock().unwrap() = Some((late, WorkerTaskClass::Workflow));
+    cluster.home.meanwhile.lock().unwrap().push_back(Meanwhile {
+        poll: Some(cluster.registration("b", "late")),
+        recorded: true,
+        answers: true,
+    });
 
     assert!(matches!(
         cluster.delete("b").await.unwrap_err(),
@@ -294,6 +311,114 @@ async fn a_queue_added_while_the_home_is_asked_is_asked_about_too() {
             (names(["b"]), names(["late", "q"])),
         ]
     );
+}
+
+#[tokio::test]
+async fn an_answer_in_the_second_round_counts() {
+    for answers in [true, false] {
+        let cluster = Cluster::new();
+        let poll = cluster.registration("b", "q");
+        let home = &cluster.home.registry;
+        home.register_polled_deployment(poll).await.unwrap();
+        cluster.home.silent.store(true, Ordering::SeqCst);
+        cluster.home.meanwhile.lock().unwrap().push_back(Meanwhile {
+            poll: Some(cluster.registration("b", "late")),
+            recorded: false,
+            answers,
+        });
+
+        let deleted = cluster.delete("b").await;
+        if answers {
+            deleted.unwrap();
+        } else {
+            assert!(matches!(deleted, Err(RegistryError::PollersUnknown(_))));
+        }
+        assert_eq!(cluster.home.asked.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_worker_that_keeps_adding_queues_costs_two_rounds() {
+    let cluster = Cluster::new();
+    let poll = cluster.registration("b", "q");
+    let home = &cluster.home.registry;
+    home.register_polled_deployment(poll).await.unwrap();
+    for queue in ["late", "later", "latest"] {
+        cluster.home.meanwhile.lock().unwrap().push_back(Meanwhile {
+            poll: Some(cluster.registration("b", queue)),
+            recorded: false,
+            answers: true,
+        });
+    }
+
+    let refused = cluster.delete("b").await.unwrap_err();
+    assert!(matches!(refused, RegistryError::PollersUnknown(_)));
+    assert_eq!(cluster.home.asked.lock().unwrap().len(), 2);
+    assert_eq!(cluster.home.meanwhile.lock().unwrap().len(), 1);
+}
+
+/// The second question repeats every version that lacks an answer. An answer about
+/// one version says nothing of another one that shares its queue.
+#[tokio::test]
+async fn the_second_round_asks_again_about_every_version_without_an_answer() {
+    let cluster = Cluster::new();
+    cluster.fill().await;
+    let home = &cluster.home.registry;
+    for build in ["b0", "b1"] {
+        let poll = cluster.registration(build, "shared");
+        home.register_polled_deployment(poll).await.unwrap();
+    }
+    record_poll(home, cluster.ns, "b1", "shared", WorkerTaskClass::Workflow);
+    cluster.home.silent.store(true, Ordering::SeqCst);
+    cluster.home.meanwhile.lock().unwrap().push_back(Meanwhile {
+        poll: Some(cluster.registration("b0", "late")),
+        recorded: true,
+        answers: true,
+    });
+
+    let create = create_version_cmd(cluster.ns, DEPLOYMENT, "new", "version-request");
+    cluster.serving.create_version(create).await.unwrap();
+    let after = cluster.record().await;
+    for (build, kept) in [("b0", true), ("b1", true), ("b2", false), ("new", true)] {
+        assert_eq!(
+            after.versions.contains_key(&BuildId(build.into())),
+            kept,
+            "{build}"
+        );
+    }
+    let asked = cluster.home.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2);
+    let mut second = asked[1].clone();
+    assert!(second.1.remove("late"));
+    assert_eq!(second, asked[0]);
+}
+
+/// v1.32.0 asks matching only for the types that the version registered for the
+/// queue (`service/worker/workerdeployment/version_activities.go:159-170 @ v1.32.0`).
+#[tokio::test]
+async fn only_a_poll_for_a_registered_type_holds_the_version() {
+    let kinds = [
+        (WorkerTaskClass::Workflow, DeploymentTaskQueueType::Workflow),
+        (WorkerTaskClass::Activity, DeploymentTaskQueueType::Activity),
+    ];
+    for on_home in [false, true] {
+        for (registered, (_, queue_type)) in kinds.into_iter().enumerate() {
+            for (polled, (kind, _)) in kinds.into_iter().enumerate() {
+                let cluster = Cluster::new();
+                let mut poll = cluster.registration("b", "q");
+                poll.task_queue_type = queue_type;
+                let home = &cluster.home.registry;
+                home.register_polled_deployment(poll).await.unwrap();
+                let node = if on_home { home } else { &cluster.serving };
+                record_poll(node, cluster.ns, "b", "q", kind);
+                assert_eq!(
+                    cluster.delete("b").await.is_err(),
+                    registered == polled,
+                    "{on_home} {queue_type:?} {kind:?}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]

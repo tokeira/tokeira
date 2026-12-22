@@ -19,7 +19,7 @@ use tokeira_runtime::{
     DeleteVersion, DeploymentRegistry, LaneConfig, RegisterPolledDeployment, RegistryError,
     TimerScannerConfig, WorkerRegistry, WorkerVersionQueue, WorkflowTimeoutScannerConfig,
 };
-use tokeira_storage::{DeploymentTaskQueueType, InMemoryStore};
+use tokeira_storage::InMemoryStore;
 use tokeira_types::{
     BundleOwner, DeploymentId, NodeEndpoint, PlacementConfig, RoutingSnapshot, ShardEpoch, ShardId,
     TaskQueueName, WorkerIdentity, WorkerTaskClass,
@@ -106,6 +106,13 @@ fn builds<const N: usize>(names: [&str; N]) -> BTreeSet<BuildId> {
     names.map(|name| BuildId(name.into())).into()
 }
 
+fn workflow_queue(name: &str) -> VersionTaskQueue {
+    VersionTaskQueue {
+        name: name.into(),
+        task_queue_type: DeploymentTaskQueueType::Workflow,
+    }
+}
+
 /// Answers "build 0" once every home has the question.
 #[derive(Clone, Debug)]
 struct Home {
@@ -166,10 +173,15 @@ impl WorkflowTaskDispatch for Home {
         if let Some(code) = self.refusal {
             return Err(Status::new(code, "refused"));
         }
-        self.queues
-            .lock()
-            .unwrap()
-            .extend(request.into_inner().task_queues);
+        let request = request.into_inner();
+        self.queues.lock().unwrap().extend(
+            [
+                request.workflow_task_queues,
+                request.activity_task_queues,
+                request.nexus_task_queues,
+            ]
+            .concat(),
+        );
         self.together.wait().await;
         Ok(Response::new(FindPolledBuildsResponse { polled: vec![0] }))
     }
@@ -206,8 +218,15 @@ async fn the_homes_are_asked_at_the_same_time_and_this_node_is_not() {
             ns,
             &DeploymentName("d".into()),
             &builds(["a", "b"]),
-            &[here, first.clone(), second.clone()].into(),
-            false,
+            &[
+                workflow_queue(&here),
+                workflow_queue(&first),
+                VersionTaskQueue {
+                    task_queue_type: DeploymentTaskQueueType::Nexus,
+                    ..workflow_queue(&second)
+                },
+            ]
+            .into(),
         )
         .await;
     assert_eq!(answer.polled, builds(["a"]));
@@ -219,7 +238,7 @@ async fn the_homes_are_asked_at_the_same_time_and_this_node_is_not() {
 #[tokio::test(start_paused = true)]
 async fn a_home_that_gives_no_answer_is_reported_in_time() {
     let ns = NamespaceId::new();
-    let queue = queue_on(ns, 1, 2);
+    let queue = workflow_queue(&queue_on(ns, 1, 2));
     // The first accepts the connection and says nothing, the second holds the
     // question, and the third is a node that doesn't know it.
     for case in 0..3 {
@@ -241,7 +260,6 @@ async fn a_home_that_gives_no_answer_is_reported_in_time() {
                 &DeploymentName("d".into()),
                 &builds(["a"]),
                 &[queue.clone()].into(),
-                false,
             )
             .await;
         assert_eq!(answer.polled, BTreeSet::new(), "{case}");
@@ -258,14 +276,13 @@ async fn a_home_without_a_route_is_reported() {
     let mut snapshot = (*routing.snapshot()).clone();
     snapshot.node_endpoints.remove(&node(1));
     routing.replace_snapshot(snapshot);
-    let queue = queue_on(ns, 1, 2);
+    let queue = workflow_queue(&queue_on(ns, 1, 2));
     let answer = records(routing, endpoint(), HashMap::new())
         .recently_polled(
             ns,
             &DeploymentName("d".into()),
             &builds(["a"]),
-            &[queue_on(ns, 0, 2), queue.clone()].into(),
-            false,
+            &[workflow_queue(&queue_on(ns, 0, 2)), queue.clone()].into(),
         )
         .await;
     assert_eq!(answer.unanswered, [queue].into());
@@ -289,8 +306,7 @@ async fn the_largest_question_fits_the_receivers_limit() {
             ns,
             &DeploymentName("d".repeat(480)),
             &builds.collect(),
-            &queues,
-            false,
+            &queues.iter().map(|queue| workflow_queue(queue)).collect(),
         )
         .await;
     assert_eq!(answer.unanswered, BTreeSet::new());

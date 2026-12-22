@@ -21,33 +21,37 @@ use std::{
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use tokeira_storage::{
-    BuildId, DeploymentKey, DeploymentName, StoredVersion, StoredWorkerDeployment,
+    BuildId, DeploymentKey, DeploymentName, DeploymentTaskQueueType, StoredVersion,
+    StoredWorkerDeployment, VersionTaskQueue,
 };
 use tokeira_types::{
     BuildId as RuntimeBuildId, DeploymentId, NamespaceId, TaskQueueName, WorkerTaskClass,
 };
 
 use super::{
-    DeploymentRegistry, MAX_CAS_ATTEMPTS, RegistryCommit, RegistryError, RegistryMutation,
-    active_poller_window,
+    DeploymentRegistry, RegistryCommit, RegistryError, RegistryMutation, active_poller_window,
 };
+
+/// How often one update asks the homes. The second time is for a queue that a
+/// worker added while they were asked the first time. A third would let workers
+/// that keep adding queues hold up the caller for as long as they do.
+const MAX_ROUNDS: usize = 2;
 
 /// Reads the poll records of the nodes that are home to a version's task queues.
 #[async_trait]
 pub trait PeerPollRecords: fmt::Debug + Send + Sync {
-    /// Find which of `builds` had a worker poll any of `queues` recently.
+    /// Find which of `builds` had a worker poll any of `queues` recently, for the
+    /// type of task that the queue is given with.
     ///
     /// This leaves out the queues whose home is this node, since the caller reads
     /// its own record. It returns within a short, fixed time and names each queue
-    /// that it has no answer for. `workflow_only` leaves out the polls that can't
-    /// answer a query.
+    /// that it has no answer for.
     async fn recently_polled(
         &self,
         namespace_id: NamespaceId,
         deployment: &DeploymentName,
         builds: &BTreeSet<BuildId>,
-        queues: &BTreeSet<String>,
-        workflow_only: bool,
+        queues: &BTreeSet<VersionTaskQueue>,
     ) -> PeerPolls;
 }
 
@@ -57,7 +61,7 @@ pub struct PeerPolls {
     /// Builds with a recent poll on one of the queues.
     pub polled: BTreeSet<BuildId>,
     /// Queues whose home didn't answer, where any build may have been polled.
-    pub unanswered: BTreeSet<String>,
+    pub unanswered: BTreeSet<VersionTaskQueue>,
 }
 
 /// What one update knows about recent polls of the deployment's versions.
@@ -68,19 +72,21 @@ pub struct PeerPolls {
 /// questions at once and is validated again.
 pub(super) struct VersionPollers<'a> {
     registry: &'a DeploymentRegistry,
-    /// The queues that each build had when its question was asked. A worker can
-    /// add a queue to its version meanwhile, which makes it a new question.
-    asked: BTreeMap<BuildId, BTreeSet<String>>,
-    unasked: BTreeMap<BuildId, BTreeSet<String>>,
-    peers: PeerPolls,
+    rounds: usize,
+    /// The queues that each build had when its question was asked, with the
+    /// answer, which is `None` while a home owes its part. A worker can add a
+    /// queue to its version meanwhile, which makes it a new question.
+    answers: BTreeMap<BuildId, (BTreeSet<VersionTaskQueue>, Option<bool>)>,
+    unasked: BTreeMap<BuildId, BTreeSet<VersionTaskQueue>>,
 }
 
 impl VersionPollers<'_> {
     /// Whether a worker polled the version recently. `None` means that a home
     /// hasn't answered, so it may have.
     ///
-    /// Only the queues registered for the version count. A sticky queue isn't
-    /// one, and its polls don't hold a version
+    /// Only the queues registered for the version count, and only for the types
+    /// that it registered. A sticky queue isn't one, and its polls don't hold a
+    /// version
     /// (service/worker/workerdeployment/version_workflow.go:665-692 and
     /// service/worker/workerdeployment/version_activities.go:156-187 @ v1.32.0).
     pub(super) fn recent(
@@ -89,19 +95,13 @@ impl VersionPollers<'_> {
         version: &StoredVersion,
         now: OffsetDateTime,
     ) -> Option<bool> {
-        let build = &version.build_id;
-        let queues: BTreeSet<String> = version
-            .polled_task_queues
-            .iter()
-            .map(|queue| queue.name.clone())
-            .collect();
+        let (build, queues) = (&version.build_id, &version.polled_task_queues);
         // A poll that this node saw counts even if the queue has moved since.
         if self.registry.polled_here(
             deployment.namespace_id,
             &deployment.name,
             build,
-            queues.iter(),
-            false,
+            queues,
             now,
         ) {
             return Some(true);
@@ -109,16 +109,12 @@ impl VersionPollers<'_> {
         if queues.is_empty() || self.registry.peer_poll_records.get().is_none() {
             return Some(false);
         }
-        if self.asked.get(build) != Some(&queues) {
-            self.unasked.insert(build.clone(), queues);
-            return None;
-        }
-        if self.peers.polled.contains(build) {
-            Some(true)
-        } else if queues.is_disjoint(&self.peers.unanswered) {
-            Some(false)
-        } else {
-            None
+        match self.answers.get(build) {
+            Some((asked, answer)) if asked == queues => *answer,
+            _ => {
+                self.unasked.insert(build.clone(), queues.clone());
+                None
+            }
         }
     }
 
@@ -127,31 +123,40 @@ impl VersionPollers<'_> {
         !self.unasked.is_empty()
     }
 
-    /// Ask what the last validation needed. Returns whether there was anything to
-    /// ask, in which case the update must be validated again.
+    /// Ask what the last validation needed, and once more what a home didn't
+    /// answer before. Returns whether it asked, in which case the update must be
+    /// validated again.
     pub(super) async fn ask(&mut self, key: &DeploymentKey) -> bool {
         let Some(records) = self
             .registry
             .peer_poll_records
             .get()
-            .filter(|_| self.must_ask())
+            .filter(|_| self.must_ask() && self.rounds < MAX_ROUNDS)
         else {
             return false;
         };
-        let builds = self.unasked.keys().cloned().collect();
-        let queues = self.unasked.values().flatten().cloned().collect();
-        let answer = records
-            .recently_polled(
-                key.namespace_id,
-                &key.deployment_name,
-                &builds,
-                &queues,
-                false,
-            )
+        self.rounds += 1;
+        let mut questions = std::mem::take(&mut self.unasked);
+        for (build, (queues, answer)) in &self.answers {
+            if answer.is_none() {
+                questions
+                    .entry(build.clone())
+                    .or_insert_with(|| queues.clone());
+            }
+        }
+        let builds = questions.keys().cloned().collect();
+        let queues = questions.values().flatten().cloned().collect();
+        let polls = records
+            .recently_polled(key.namespace_id, &key.deployment_name, &builds, &queues)
             .await;
-        self.peers.polled.extend(answer.polled);
-        self.peers.unanswered.extend(answer.unanswered);
-        self.asked.append(&mut self.unasked);
+        for (build, queues) in questions {
+            let answer = if polls.polled.contains(&build) {
+                Some(true)
+            } else {
+                queues.is_disjoint(&polls.unanswered).then_some(false)
+            };
+            self.answers.insert(build, (queues, answer));
+        }
         true
     }
 }
@@ -168,27 +173,25 @@ impl DeploymentRegistry {
     pub(super) fn version_pollers(&self) -> VersionPollers<'_> {
         VersionPollers {
             registry: self,
-            asked: BTreeMap::new(),
+            rounds: 0,
+            answers: BTreeMap::new(),
             unasked: BTreeMap::new(),
-            peers: PeerPolls::default(),
         }
     }
 
-    /// Whether this node recorded a recent poll of any of `queues` by a worker
-    /// of `build`.
-    pub(crate) fn polled_here<'q>(
+    /// Whether this node recorded a recent poll of any of `queues`, for the type
+    /// of task that it is given with, by a worker of `build`.
+    pub(crate) fn polled_here(
         &self,
         namespace_id: NamespaceId,
         deployment: &DeploymentName,
         build: &BuildId,
-        mut queues: impl Iterator<Item = &'q String>,
-        workflow_only: bool,
+        queues: &BTreeSet<VersionTaskQueue>,
         now: OffsetDateTime,
     ) -> bool {
         let deployment = DeploymentId(deployment.0.clone());
         let build = RuntimeBuildId(build.0.clone());
         let (records, window) = (&self.worker_registry, active_poller_window());
-        let kind = workflow_only.then_some(WorkerTaskClass::Workflow);
         // Each question reads the whole record. A version that nobody polls, the
         // usual one to delete, needs one and not one for each queue.
         records.has_recent_poller_for_deployment_version(
@@ -197,13 +200,21 @@ impl DeploymentRegistry {
             &build,
             now,
             window,
-        ) && queues.any(|queue| {
+        ) && queues.iter().any(|queue| {
+            let kind = match queue.task_queue_type {
+                DeploymentTaskQueueType::Workflow => WorkerTaskClass::Workflow,
+                DeploymentTaskQueueType::Activity => WorkerTaskClass::Activity,
+                // The record holds no poll of these.
+                DeploymentTaskQueueType::Nexus | DeploymentTaskQueueType::Unspecified => {
+                    return false;
+                }
+            };
             records.has_recent_poller_for_deployment_version_on_task_queue(
                 namespace_id,
                 &deployment,
                 &build,
-                Some(&TaskQueueName(queue.clone())),
-                kind,
+                Some(&TaskQueueName(queue.name.clone())),
+                Some(kind),
                 now,
                 window,
             )
@@ -226,7 +237,7 @@ impl DeploymentRegistry {
         ) -> Result<RegistryMutation<T>, RegistryError>,
     ) -> Result<RegistryCommit<T>, RegistryError> {
         let mut pollers = self.version_pollers();
-        for _ in 0..MAX_CAS_ATTEMPTS {
+        loop {
             let result = self
                 .mutate_deployment(key, |loaded, now| validate(loaded, now, &mut pollers))
                 .await;
@@ -235,8 +246,5 @@ impl DeploymentRegistry {
                 return result;
             }
         }
-        Err(RegistryError::ResourceExhausted(
-            "worker deployment registry resource exhausted".to_string(),
-        ))
     }
 }

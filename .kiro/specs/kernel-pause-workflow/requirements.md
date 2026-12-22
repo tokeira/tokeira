@@ -52,7 +52,7 @@ Complete the pause/unpause workflow feature across the Tokeira stack. The kernel
 2. WHEN the Edge receives an `UnpauseWorkflowExecutionRequest`, THE Edge SHALL translate the request into a `Command::UnpauseWorkflow` with the caller identity, reason, and request context, route it to the Runtime, and return an `UnpauseWorkflowExecutionResponse` on success.
 3. WHEN the Edge translates a `PauseWorkflowExecutionRequest` that omits the namespace or workflow execution fields, THE Edge SHALL return an `INVALID_ARGUMENT` gRPC status.
 4. THE Edge SHALL replace the current placeholder unary handlers for `pause_workflow_execution` and `unpause_workflow_execution` with real handler implementations.
-5. THE Edge SHALL report `workflow_pause: true` in namespace capabilities where Temporal exposes workflow-pause support.
+5. THE Edge SHALL report the value of the gate that admits `PauseWorkflowExecution` as `workflow_pause` in namespace capabilities. The gate is off in production and only the conformance harness turns it on (`.kiro/specs/v132-lifecycle-fidelity/requirements.md`, Requirements 10 and 11), so a production server reports `false`.
 
 ### Requirement 4: Runtime Adapter Methods
 

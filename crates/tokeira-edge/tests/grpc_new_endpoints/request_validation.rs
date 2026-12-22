@@ -3706,7 +3706,8 @@ async fn assert_command_failure_on(
                 | Attributes::WorkflowExecutionContinuedAsNewEventAttributes(_)
                 | Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(_)
                 | Attributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(_)
-                | Attributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(_),
+                | Attributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(_)
+                | Attributes::WorkflowPropertiesModifiedEventAttributes(_),
             ) => panic!("command took effect"),
             _ => None,
         })

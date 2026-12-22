@@ -26,6 +26,9 @@ This spec covers the limits on a workflow task's completion and on query results
 
 1.7 WHEN a query result in a workflow task completion, or in RespondQueryTaskCompleted, is over the blob size limit THEN the system delivers it
 
+1.8 WHEN ModifyWorkflowProperties carries no memo, or a memo with no fields THEN the system records an
+empty upsert
+
 ### Expected Behavior (Correct)
 
 2.1 WHEN a command's payload is over the blob size limit THEN the system SHALL terminate the workflow and SHALL answer the completion with `InvalidArgument` `"{cause}: {message}"`, with this cause and message (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:472-478, 705-711, 760-766, 924-930, 983-989, 1106-1112, 1188-1194`; `components/nexusoperations/workflow/commands.go:144-150 @ v1.31.0`):
@@ -81,6 +84,17 @@ and `service/history/api/command_attr_validator.go:350-367,451-453,529-531 @ v1.
 2.13 The limits SHALL be v1.31.0's default values, given in the introduction, and SHALL be fixed: Tokeira offers no setting to change them. Above the blob warn limit (512 KiB) or the memo warn limit (2 KiB) the system SHALL only log.
 
 2.14 The four causes these criteria use that Tokeira lacks, `BadFailWorkflowExecutionAttributes` (8), `BadModifyWorkflowPropertiesAttributes` (25), `BadScheduleNexusOperationAttributes` (32) and `PendingNexusOperationsLimitExceeded` (33), SHALL be appended to the persisted cause enum, so that existing values keep their encoding, and SHALL carry v1.31.0's names and proto values (`temporal/api/enums/v1/failed_cause.proto` in api-go v1.62.8).
+
+2.15 WHEN ModifyWorkflowProperties carries no memo, or a memo with no fields, THEN the system SHALL
+fail the workflow task with `BadModifyWorkflowPropertiesAttributes` before the size checks of 2.4.
+The messages are `UpsertedMemo is not set on ModifyWorkflowPropertiesCommand.` and
+`UpsertedMemo.Fields is not set on ModifyWorkflowPropertiesCommand.`. No command of the completion
+takes effect, an earlier valid one included. A field whose payload is nil or empty is a deletion, so a
+memo that holds one is not empty. For example, an upsert of `{"owner": null}` removes `owner`
+(`service/history/api/command_attr_validator.go:372-392`,
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1395-1411` and
+`common/payload/payload.go:84-94 @ v1.32.0`). A history that already holds an empty upsert SHALL still
+be read.
 
 ### Unchanged Behavior (Regression Prevention)
 

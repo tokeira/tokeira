@@ -1995,8 +1995,26 @@ async fn discovery_and_namespace_reads_via_grpc() {
         .expect("get system info should succeed")
         .into_inner();
     assert_eq!(system.server_version, "0.1.0+test0001");
-    let capabilities = system.capabilities.expect("system capabilities");
-    assert!(capabilities.eager_workflow_start);
+    // Every field is written out, so a new one needs a decision here
+    // (service/frontend/workflow_handler.go:3486-3499 @ v1.32.0).
+    assert_eq!(
+        system.capabilities.expect("system capabilities"),
+        workflowservice::get_system_info_response::Capabilities {
+            signal_and_query_header: true,
+            internal_error_differentiation: true,
+            activity_failure_include_heartbeat: true,
+            supports_schedules: true,
+            encoded_failure_attributes: true,
+            build_id_based_versioning: true,
+            upsert_memo: true,
+            eager_workflow_start: true,
+            sdk_metadata: true,
+            count_group_by_execution_status: true,
+            nexus: true,
+            server_scaled_deployments: true,
+            server_scaled_provider_cloud_run: false,
+        }
+    );
 
     let cluster = grpc
         .get_cluster_info(Request::new(workflowservice::GetClusterInfoRequest {}))
@@ -2473,6 +2491,85 @@ async fn pause_is_refused_before_validation_while_the_gate_is_off() {
         .await
         .expect_err("unpause reaches the missing workflow");
     assert_eq!(err.code(), Code::NotFound);
+}
+
+/// Every answer that describes a namespace says whether pause is available, and
+/// the pause call agrees with it
+/// (`service/frontend/namespace_handler.go:905`,
+/// `service/frontend/workflow_handler.go:7552-7554 @ v1.32.0`).
+#[tokio::test]
+async fn workflow_pause_capability_follows_the_gate_that_admits_pause() {
+    for enabled in [false, true] {
+        let store = Arc::new(InMemoryStore::default());
+        let grpc = if enabled {
+            build_grpc_with_workflow_pause(store).await
+        } else {
+            build_grpc(store).await
+        };
+        let described = grpc
+            .describe_namespace(Request::new(workflowservice::DescribeNamespaceRequest {
+                namespace: "default".to_string(),
+                ..Default::default()
+            }))
+            .await
+            .expect("describe the namespace")
+            .into_inner()
+            .namespace_info;
+        let listed = grpc
+            .list_namespaces(Request::new(
+                workflowservice::ListNamespacesRequest::default(),
+            ))
+            .await
+            .expect("list the namespaces")
+            .into_inner()
+            .namespaces
+            .remove(0)
+            .namespace_info;
+        let updated = grpc
+            .update_namespace(Request::new(workflowservice::UpdateNamespaceRequest {
+                namespace: "default".to_string(),
+                ..Default::default()
+            }))
+            .await
+            .expect("update the namespace")
+            .into_inner()
+            .namespace_info;
+        let advertised = [described, listed, updated].map(|info| {
+            info.expect("namespace info")
+                .capabilities
+                .expect("namespace capabilities")
+                .workflow_pause
+        });
+        assert_eq!(advertised, [enabled; 3]);
+
+        grpc.start_workflow_execution(Request::new(
+            workflowservice::StartWorkflowExecutionRequest {
+                namespace: "default".to_string(),
+                workflow_id: "pause-capability".to_string(),
+                workflow_type: Some(tokeira_proto::common::WorkflowType {
+                    name: "test".to_string(),
+                }),
+                task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
+                    name: "q".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("start a workflow");
+        let paused = grpc
+            .pause_workflow_execution(Request::new(pause_request("pause-capability", 8, 8, 8)))
+            .await;
+        if enabled {
+            paused.expect("the gate admits pause");
+        } else {
+            assert_eq!(
+                paused.expect_err("the gate refuses pause").code(),
+                Code::Unimplemented
+            );
+        }
+    }
 }
 
 /// An unknown namespace is refused by the interceptor chain, before the pause

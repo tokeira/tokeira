@@ -479,3 +479,84 @@ async fn model_unsolicited_cancel_by_token_and_id_leaves_activity_open() {
         assert!(state.activities.contains_key("activity"));
     }
 }
+
+/// The next attempt receives the progress that came with the failure, which is
+/// newer than the last heartbeat's
+/// (`service/history/api/respondactivitytaskfailed/api.go:87-95 @ v1.32.0`).
+#[tokio::test]
+async fn a_retry_receives_the_details_reported_with_the_failure() {
+    let details = |text: &str| {
+        Some(tokeira_proto::common::Payloads {
+            payloads: vec![tokeira_proto::common::Payload {
+                data: text.as_bytes().to_vec(),
+                ..Default::default()
+            }],
+        })
+    };
+    for by_id in [false, true] {
+        let (_store, grpc, run_id, token, _run_key) = started_activity().await;
+        grpc.record_activity_task_heartbeat(Request::new(
+            workflowservice::RecordActivityTaskHeartbeatRequest {
+                namespace: "default".into(),
+                task_token: token.clone(),
+                details: details("heartbeat"),
+                identity: "worker".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+        let failure = Some(failure::Failure {
+            failure_info: Some(failure::failure::FailureInfo::ApplicationFailureInfo(
+                failure::ApplicationFailureInfo {
+                    r#type: "retryable".into(),
+                    next_retry_delay: Some(prost_types::Duration {
+                        seconds: 0,
+                        nanos: 1,
+                    }),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        });
+        if by_id {
+            grpc.respond_activity_task_failed_by_id(Request::new(
+                RespondActivityTaskFailedByIdRequest {
+                    namespace: "default".into(),
+                    workflow_id: "cancel-retry".into(),
+                    run_id,
+                    activity_id: "activity".into(),
+                    failure,
+                    identity: "worker".into(),
+                    last_heartbeat_details: details("with the failure"),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        } else {
+            grpc.respond_activity_task_failed(Request::new(RespondActivityTaskFailedRequest {
+                namespace: "default".into(),
+                task_token: token,
+                failure,
+                identity: "worker".into(),
+                last_heartbeat_details: details("with the failure"),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        }
+        let retry = grpc
+            .poll_activity_task_queue(worker_poll(workflowservice::PollActivityTaskQueueRequest {
+                namespace: "default".into(),
+                task_queue: queue(),
+                identity: "worker".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(retry.attempt, 2);
+        assert_eq!(retry.heartbeat_details, details("with the failure"));
+    }
+}

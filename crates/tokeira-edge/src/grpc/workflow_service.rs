@@ -2040,6 +2040,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         Ok(Response::new(translate::namespace_to_proto(
             edge_resp,
             self.standalone_activities_enabled(),
+            self.inner.workflow_pause_enabled(),
         )))
     }
     async fn list_namespaces(
@@ -2051,6 +2052,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         Ok(Response::new(translate::list_namespaces_to_proto(
             edge_resp,
             self.standalone_activities_enabled(),
+            self.inner.workflow_pause_enabled(),
         )))
     }
     async fn update_namespace(
@@ -2073,6 +2075,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             translate::update_namespace_response_to_proto(
                 edge_resp,
                 self.standalone_activities_enabled(),
+                self.inner.workflow_pause_enabled(),
             ),
         ))
     }

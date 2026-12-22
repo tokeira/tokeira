@@ -110,7 +110,7 @@ workflow code observe accumulated events.
     - _Requirements: 3.4_
 
   - [x] 3.6 Report workflow pause namespace capability
-    - Set `namespace_info.capabilities.workflow_pause = true` in namespace description translation once pause/unpause is implemented.
+    - Set `namespace_info.capabilities.workflow_pause` in namespace description translation to the value of the gate that admits `PauseWorkflowExecution`.
     - Do not add a `workflow_pause` field to `GetSystemInfoResponse.Capabilities`; the v1.31 proto does not expose one there.
     - _Requirements: 3.5_
 
@@ -132,7 +132,7 @@ workflow code observe accumulated events.
     - Test proto → edge request translation round trip.
     - Test `INVALID_ARGUMENT` on missing namespace/workflow ID.
     - Test `FAILED_PRECONDITION` mappings for already-paused / not-paused errors.
-    - Test namespace capabilities include `workflow_pause: true`.
+    - Test that the namespace capability `workflow_pause` follows the gate.
     - Test DescribeWorkflowExecution status value 8 and nested `pause_info`.
     - Test QueryWorkflow returns query rejection with status Paused.
     - _Requirements: 2.4, 3.1, 3.2, 3.3, 3.5, 5.1, 5.2, 5.3, 7.6_

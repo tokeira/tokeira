@@ -1325,7 +1325,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         name: "Worker Compute Controller",
         state: FeatureState::Experimental,
         surfaces: WORKER_COMPUTE_CONTROLLER_SURFACES,
-        capability_field: None,
+        capability_field: Some("server_scaled_deployments"),
         dynamic_config_key: None,
         rpcs: EMPTY_RPCS,
         notes: "The opt-in controller activates only remote Nexus providers with the no-sync scaler and invoke-worker operation. Rate-based scaling, direct cloud providers, worker-set desired-size updates, scale-down, and proof of worker poll readiness are unavailable. Provider delivery is at least once; providers must deduplicate Action_Request_ID.",
@@ -1844,11 +1844,9 @@ mod tests {
             .collect()
     }
 
-    // v132-worker-deployments owns both compute capabilities; F1 advertises false.
-    const INTENTIONALLY_UNMAPPED_CAPABILITY_FIELDS: &[&str] = &[
-        "server_scaled_deployments",
-        "server_scaled_provider_cloud_run",
-    ];
+    // v1.32.0 never sets this one, and Tokeira has no Cloud Run provider
+    // (service/frontend/workflow_handler.go:3486-3499 @ v1.32.0).
+    const INTENTIONALLY_UNMAPPED_CAPABILITY_FIELDS: &[&str] = &["server_scaled_provider_cloud_run"];
     const FUTURE_CAPABILITY_FIELDS: &[&str] = &["workflow_update"];
 
     fn get_system_info_capability_fields() -> Vec<&'static str> {

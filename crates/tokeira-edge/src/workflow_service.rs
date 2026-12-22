@@ -31,7 +31,6 @@ use http::HeaderMap;
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 use tokeira_clock::Clock;
-use tokeira_compatibility::{FEATURE_MATRIX, FeatureState};
 use tokeira_kernel::{
     ActivityRetryPolicyPatch, CancelRequest, FieldChange, HistoryEvent, HistoryEventKind,
     LoadedRun, NexusCancellationAttemptOutcome, NexusResolution, PendingNexusOperation,
@@ -1910,48 +1909,6 @@ impl TaskQueueRateLimiter {
     }
 }
 
-fn system_capabilities_with_matrix_overlay(
-    mut capabilities: SystemCapabilities,
-) -> SystemCapabilities {
-    // TODO(temporal-compatibility): once the matrix covers all capabilities with
-    // conformance evidence, remove the hardcoded baseline and derive entirely
-    // from FEATURE_MATRIX. Until then, the matrix overlay only restricts
-    // capabilities that are explicitly Stubbed/Unsupported AND were already false.
-    for feature in FEATURE_MATRIX {
-        for field in feature.capability_fields() {
-            apply_matrix_capability_field(&mut capabilities, field, feature.state);
-        }
-    }
-    capabilities
-}
-
-fn apply_matrix_capability_field(
-    _capabilities: &mut SystemCapabilities,
-    field: &str,
-    state: FeatureState,
-) {
-    if !matches!(state, FeatureState::Stubbed | FeatureState::Unsupported) {
-        return;
-    }
-
-    match field {
-        "signal_and_query_header"
-        | "internal_error_differentiation"
-        | "activity_failure_include_heartbeat"
-        | "supports_schedules"
-        | "encoded_failure_attributes"
-        | "build_id_based_versioning"
-        | "upsert_memo"
-        | "eager_workflow_start"
-        | "sdk_metadata"
-        | "count_group_by_execution_status"
-        | "nexus"
-        | "server_scaled_deployments"
-        | "worker_heartbeats" => {}
-        _ => {}
-    }
-}
-
 impl WorkflowService {
     /// Shared allocation source; callers pass generated values into pure commands.
     pub(crate) fn identities(&self) -> &Arc<dyn tokeira_types::IdentitySource> {
@@ -2322,7 +2279,9 @@ impl WorkflowService {
         self
     }
 
-    fn workflow_pause_enabled(&self) -> bool {
+    /// Whether this service admits `PauseWorkflowExecution`. Namespace answers
+    /// advertise this same value, so the two always agree.
+    pub(crate) fn workflow_pause_enabled(&self) -> bool {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(enabled) = self.workflow_pause_gate {
             return enabled;
@@ -7262,17 +7221,20 @@ impl WorkflowService {
 
             Ok(SystemInfo {
                 server_version: cluster.version,
-                capabilities: system_capabilities_with_matrix_overlay(SystemCapabilities {
+                // A flag says that the server knows the feature: an older server
+                // leaves the field out, which reads as false. v1.32.0 returns
+                // literals, except that `nexus` needs its HTTP port, and never
+                // sets the Cloud Run flag
+                // (service/frontend/workflow_handler.go:3486-3499 @ v1.32.0).
+                capabilities: SystemCapabilities {
                     server_scaled_provider_cloud_run: false,
                     signal_and_query_header: true,
                     internal_error_differentiation: true,
-                    activity_failure_include_heartbeat: false,
-                    supports_schedules: false,
+                    activity_failure_include_heartbeat: true,
+                    supports_schedules: true,
                     encoded_failure_attributes: true,
                     build_id_based_versioning: true,
-                    upsert_memo: false,
-                    // v1.31.0 advertises this capability unconditionally from
-                    // GetSystemInfo (workflow_handler.go:3385 @ v1.31.0).
+                    upsert_memo: true,
                     eager_workflow_start: true,
                     // Gates every SDK lang-flag behavior (sdkFlags.tryUse
                     // returns false without it — internal_flags.go @ sdk
@@ -7285,9 +7247,11 @@ impl WorkflowService {
                     sdk_metadata: true,
                     count_group_by_execution_status: true,
                     nexus: true,
-                    server_scaled_deployments: false,
+                    // True whether or not the worker compute controller is
+                    // enabled, as v1.32.0 answers with no provider enabled.
+                    server_scaled_deployments: true,
                     worker_heartbeats: true,
-                }),
+                },
             })
         })
         .await
@@ -12909,10 +12873,9 @@ mod tests {
 
     use super::{
         EmptyVisibilityApi, ExecutionResolver, WorkflowService,
-        activity_offer_requires_rule_evaluation, apply_matrix_capability_field,
-        build_update_activity_options_command, command_target, distinct_command_targets,
-        resolve_build_id_reset_point, scoped_worker_allows_completion_targets,
-        scoped_worker_allows_task_origin, system_capabilities_with_matrix_overlay,
+        activity_offer_requires_rule_evaluation, build_update_activity_options_command,
+        command_target, distinct_command_targets, resolve_build_id_reset_point,
+        scoped_worker_allows_completion_targets, scoped_worker_allows_task_origin,
         worker_identity_from_request, worker_rate_limit_when_api_unset,
         workflow_rule_crud_admitted,
     };
@@ -12921,7 +12884,6 @@ mod tests {
     use http::HeaderMap;
     use proptest::prelude::*;
     use time::{Duration, OffsetDateTime};
-    use tokeira_compatibility::FeatureState;
     use tokeira_kernel::{
         ActivityPriorityPatch, FieldChange, ParentClosePolicy, StartRequest, WorkflowCommand,
     };
@@ -12961,8 +12923,8 @@ mod tests {
         translate::{
             ActivityOptions, ExecuteMultiOperationOutcome, ExecuteMultiOperationRequest,
             PollWorkflowTaskQueueRequest, Priority, RespondWorkflowTaskCompletedRequest,
-            SignalWorkflowExecutionRequest, SystemCapabilities, UpdateActivityOptionsRequest,
-            UpdateWaitPolicyDto, UpdateWorkflowExecutionRequest,
+            SignalWorkflowExecutionRequest, UpdateActivityOptionsRequest, UpdateWaitPolicyDto,
+            UpdateWorkflowExecutionRequest,
         },
     };
     use prost::Message as _;
@@ -13381,25 +13343,6 @@ mod tests {
                 action,
                 &origin,
             ));
-        }
-    }
-
-    fn baseline_capabilities() -> SystemCapabilities {
-        SystemCapabilities {
-            server_scaled_provider_cloud_run: false,
-            signal_and_query_header: true,
-            internal_error_differentiation: true,
-            activity_failure_include_heartbeat: false,
-            supports_schedules: false,
-            encoded_failure_attributes: true,
-            build_id_based_versioning: true,
-            upsert_memo: false,
-            eager_workflow_start: true,
-            sdk_metadata: false,
-            count_group_by_execution_status: true,
-            nexus: true,
-            server_scaled_deployments: false,
-            worker_heartbeats: true,
         }
     }
 
@@ -18956,29 +18899,6 @@ mod tests {
             assert_eq!(accepted[0].1, callback_links);
         }
         Ok(())
-    }
-
-    #[test]
-    fn matrix_capability_overlay_preserves_unmapped_and_experimental_baseline() {
-        let capabilities = system_capabilities_with_matrix_overlay(baseline_capabilities());
-
-        assert!(capabilities.signal_and_query_header);
-        assert!(capabilities.build_id_based_versioning);
-        assert!(capabilities.eager_workflow_start);
-    }
-
-    #[test]
-    fn mapped_stubbed_capability_preserves_true_baseline() {
-        let mut capabilities = baseline_capabilities();
-
-        apply_matrix_capability_field(
-            &mut capabilities,
-            "signal_and_query_header",
-            FeatureState::Stubbed,
-        );
-
-        assert!(capabilities.signal_and_query_header);
-        assert!(capabilities.encoded_failure_attributes);
     }
 
     #[test]

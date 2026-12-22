@@ -181,6 +181,20 @@ are available. Worker commands and completion pagination are disabled
 `common/dynamicconfig/constants.go:387-401,983-987,1808-1813,1821-1826,3622-3626 @ v1.32.0`).
 `crates/tokeira-edge/tests/capability_policy.rs` pins these answers.
 
+**Workflow pause.** `WorkflowService::workflow_pause_enabled` is the one gate. The pause
+handler asks it whether to admit the call, and the three namespace answers pass its value
+to `namespace_to_proto` beside the standalone-activities value. The answer and the call
+therefore always agree, and the conformance override changes both.
+
+**System capabilities.** `WorkflowService::get_system_info` writes each flag out as a
+literal, as `1.32.0` does. The feature matrix names the feature that owns each flag and
+does not change the answer. For example, `server_scaled_deployments` belongs to the
+experimental worker compute controller and is still `true`, because the flag says that
+the server knows compute configuration. An operator turns the controller on separately.
+`server_scaled_provider_cloud_run` has no owner in the matrix. `1.32.0` never sets it, and
+Tokeira has no Cloud Run provider
+(`service/frontend/workflow_handler.go:3483-3499 @ v1.32.0`).
+
 **Worker config.** Both calls pass namespace admission before the disabled
 command check. For example, an update in the unknown namespace `missing`
 returns `PERMISSION_DENIED` to a denied caller and `NOT_FOUND` to an allowed
@@ -446,6 +460,9 @@ value yields a decode error without a panic.
   requests exercise every admission path, including both kinds of batch.
 - Unit tests pin Time_Skipping_Refusal, the partial-update text, the pagination
   text with the namespace name, the multi-op failure shape and the limit constant.
+- In-process gRPC tests compare the whole `GetSystemInfo` answer, read `workflow_pause`
+  from all three namespace answers with the gate off and on while making the pause call,
+  and poll a failed activity again for the heartbeat details its failure carried.
 - In-process gRPC and HTTP tests in
   `crates/tokeira-edge/tests/grpc_new_endpoints/namespace_call_authorization.rs`
   check the method, namespace reads and exact refusal text for both worker config calls.

@@ -156,7 +156,7 @@ Three v1.62 surfaces that could have been deferred but are absorbed into this sp
 3. THE Surface_Audit SHALL include at minimum the following fields, each with its classification fixed by this spec:
    - `NamespaceInfo.Capabilities.worker_heartbeats` — Classification_Capability (advertise `true`; replaces the Commit_214895e backport).
    - `NamespaceInfo.Capabilities.reported_problems_search_attribute` — Classification_Capability (advertise `false` unless Tokeira gains a reported-problems search attribute; explicitly documented intent).
-   - `GetSystemInfoResponse.Capabilities.server_scaled_deployments` (field 12) — Classification_Capability (advertise `false`; Worker Deployments not yet served).
+   - `GetSystemInfoResponse.Capabilities.server_scaled_deployments` (field 12) — Classification_Capability (advertise `true`; `v132-gated-surfaces` Requirement 7 owns the value).
    - `RespondWorkflowTaskCompletedRequest.Capabilities.discard_speculative_workflow_task_with_events` — Classification_Capability (advertise `true`; speculative-task handling does not need to fabricate a history side-effect, see `request_response.proto` line 387–394 of the v1.62 vendor).
    - Any field added to `PollWorkflowTaskQueueResponse`, `PollActivityTaskQueueResponse`, `RespondWorkflowTaskCompletedRequest`, `RespondActivityTaskCompletedRequest`, `RespondActivityTaskFailedRequest`, `RespondActivityTaskCanceledRequest`, `RecordActivityTaskHeartbeatRequest`, or `StartWorkflowExecutionRequest` between v1.43 and v1.62.11 — each classified individually in the audit; Classification_WireThrough by default unless explicitly noted otherwise.
 4. FOR every field classified as Classification_Capability, THE corresponding translator in Edge_Translate SHALL emit the advertised value on every response that carries that capability message.
@@ -238,7 +238,7 @@ Three v1.62 surfaces that could have been deferred but are absorbed into this sp
 
 #### Acceptance Criteria
 
-1. THE `SystemCapabilities` struct in `crates/tokeira-edge/src/translate/mod.rs` (lines 244–256) SHALL gain a `server_scaled_deployments: bool` field with a default value of `false`.
+1. THE `SystemCapabilities` struct in `crates/tokeira-edge/src/translate/mod.rs` (lines 244–256) SHALL gain a `server_scaled_deployments: bool` field, which the service sets to `true`.
 2. THE `SystemCapabilities` struct SHALL gain a `worker_heartbeats: bool` field with a default value of `true` — the advertised value matches the `describe_namespace` capability advertisement so both GetSystemInfo and DescribeNamespace agree on SDK-facing behaviour.
 3. THE `system_info_to_proto` function in `crates/tokeira-edge/src/grpc/translate.rs` (around lines 825–848) SHALL map every field of `SystemCapabilities` into the corresponding field of `workflowservice::get_system_info_response::Capabilities` — specifically including the v1.62-added `server_scaled_deployments` flag, and any other Classification_Capability fields identified in the Surface_Audit.
 4. WHERE the `NamespaceInfo.Capabilities` message gained new fields in v1.62 beyond `worker_heartbeats` (notably `reported_problems_search_attribute`), THE `namespace_to_proto` function SHALL emit those fields with explicit documented values per Requirement 2.2.

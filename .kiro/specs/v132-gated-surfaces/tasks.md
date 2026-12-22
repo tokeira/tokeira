@@ -255,6 +255,23 @@ test task. Corpus checkpoints run the named suites on
     In-process gRPC and HTTP tests cover overlong names, denied callers,
     missing namespaces and the disabled command replies.
 
+- [x] 6. Advertise the capabilities that Tokeira has
+  - [x] 6.1 `workflow_pause` follows the pause gate
+    - _Requirements: 7.6, 7.7_
+    - DONE. `workflow_pause_capability_follows_the_gate_that_admits_pause` reads all three
+      namespace answers and makes the pause call with the gate off and on.
+      `capability_literals_match_policy_table` covers both values with each
+      standalone-activities value.
+  - [x] 6.2 `GetSystemInfo` answers as `1.32.0` does
+    - Set the four flags, remove the matrix overlay, which changed nothing, and give
+      `server_scaled_deployments` its owner in the feature matrix.
+    - _Requirements: 7.8, 7.9_
+    - DONE. `discovery_and_namespace_reads_via_grpc` compares every field.
+      `capability_mappings_match_current_get_system_info_capabilities` checks that each
+      flag but the Cloud Run one has one owner.
+      `a_retry_receives_the_details_reported_with_the_failure` covers the heartbeat
+      promise by token and by ID.
+
 ## Task Dependency Graph
 
 ```mermaid
@@ -263,5 +280,6 @@ graph TD
     B --> C["3. Event markers and reported causes"]
     A --> D["4. Admit the poll, batch start and Update-with-Start"]
     B --> E["5. Admit both worker config calls"]
+    B --> F["6. Advertise the capabilities that Tokeira has"]
     D --> E
 ```

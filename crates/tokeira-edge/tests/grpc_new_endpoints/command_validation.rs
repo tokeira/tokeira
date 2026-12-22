@@ -3,9 +3,13 @@
 
 use super::*;
 use enums::WorkflowTaskFailedCause as Cause;
-use tokeira_proto::public::temporal::api::command::v1::{
-    RequestCancelExternalWorkflowExecutionCommandAttributes as Cancel,
-    SignalExternalWorkflowExecutionCommandAttributes as Signal,
+use tokeira_proto::{
+    common::Memo,
+    public::temporal::api::command::v1::{
+        ModifyWorkflowPropertiesCommandAttributes,
+        RequestCancelExternalWorkflowExecutionCommandAttributes as Cancel,
+        SignalExternalWorkflowExecutionCommandAttributes as Signal,
+    },
 };
 
 async fn service() -> WorkflowServiceGrpc {
@@ -579,4 +583,87 @@ proptest! {
         prop_assert_eq!(actual.fairness_key, key);
         prop_assert_eq!(actual.fairness_weight, weight);
     }
+}
+
+fn upsert_memo(upserted_memo: Option<Memo>) -> Command {
+    Command {
+        command_type: enums::CommandType::ModifyWorkflowProperties as i32,
+        attributes: Some(
+            command::Attributes::ModifyWorkflowPropertiesCommandAttributes(
+                ModifyWorkflowPropertiesCommandAttributes { upserted_memo },
+            ),
+        ),
+        ..Default::default()
+    }
+}
+
+// service/history/api/command_attr_validator.go:372-392 @ v1.32.0.
+#[tokio::test]
+async fn an_empty_memo_upsert_fails_the_workflow_task() {
+    for (memo, field) in [
+        (None, "UpsertedMemo"),
+        (Some(Memo::default()), "UpsertedMemo.Fields"),
+    ] {
+        assert_command_failure_on(
+            service().await,
+            vec![schedule_on_deployment_queue(), upsert_memo(memo)],
+            Cause::BadModifyWorkflowPropertiesAttributes,
+            &format!(
+                "BadModifyWorkflowPropertiesAttributes: {field} is not set on ModifyWorkflowPropertiesCommand."
+            ),
+        )
+        .await;
+    }
+}
+
+// A field with a nil payload is a deletion, so the memo that holds it isn't empty
+// (common/payload/payload.go:84-94 @ v1.32.0).
+#[tokio::test]
+async fn a_nil_memo_field_deletes_its_key() {
+    let payload = |data: &[u8]| Payload {
+        metadata: [("encoding".to_owned(), b"json/plain".to_vec())].into(),
+        data: data.to_vec(),
+        ..Default::default()
+    };
+    let grpc = service().await;
+    let mut start = start_request("parent");
+    start.memo = Some(Memo {
+        fields: [
+            ("dropped".to_owned(), payload(b"1")),
+            ("kept".to_owned(), payload(b"2")),
+        ]
+        .into(),
+    });
+    grpc.start_workflow_execution(Request::new(start))
+        .await
+        .unwrap();
+    let task = legacy_poll(&grpc, false).await;
+    let deletion = Memo {
+        fields: [("dropped".to_owned(), payload(b"null"))].into(),
+    };
+    grpc.respond_workflow_task_completed(Request::new(legacy_reply(
+        task.task_token,
+        false,
+        vec![upsert_memo(Some(deletion))],
+    )))
+    .await
+    .unwrap();
+    let memo = grpc
+        .describe_workflow_execution(Request::new(
+            workflowservice::DescribeWorkflowExecutionRequest {
+                namespace: "default".into(),
+                execution: Some(WorkflowExecution {
+                    workflow_id: "parent".into(),
+                    run_id: String::new(),
+                }),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .workflow_execution_info
+        .unwrap()
+        .memo
+        .unwrap();
+    assert_eq!(memo.fields.keys().collect::<Vec<_>>(), ["kept"]);
 }

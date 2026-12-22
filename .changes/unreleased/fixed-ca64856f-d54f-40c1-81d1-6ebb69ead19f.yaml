@@ -1,0 +1,5 @@
+kind: fixed
+body: A workflow that updates its memo without naming any field now has its workflow task failed with Temporal's message, instead of recording an empty memo update.
+time: 2026-12-21T23:45:00+00:00
+custom:
+    Slice: ca64856f-d54f-40c1-81d1-6ebb69ead19f

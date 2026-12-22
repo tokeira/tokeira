@@ -36,7 +36,7 @@ use tokeira_edge::{
 };
 use tokeira_kernel::{
     FieldChange, MemoPatch, SearchAttributesPatch, WorkflowCommand, WorkflowIdConflictPolicy,
-    WorkflowIdReusePolicy, state::ParentClosePolicy,
+    WorkflowIdReusePolicy, WorkflowTaskFailedCause, state::ParentClosePolicy,
 };
 use tokeira_projection::{
     InMemoryVisibilityStore, VisibilityApi, VisibilityQueryService, VisibilitySnapshot,
@@ -330,21 +330,30 @@ proptest! {
             WorkflowCommand::UpsertMemo(memo) => {
                 let proto = workflow_command_to_proto(&cmd).unwrap();
                 let roundtrip = proto_command_to_workflow_command(proto, "").unwrap();
-                let expected = WorkflowCommand::UpsertMemoPatch(MemoPatch(
-                    memo.0
-                        .iter()
-                        .map(|(key, value)| {
-                            // Nil payloads represent deletion in a patch, not an
-                            // omitted key (common/payload/payload.go:84-94 @ v1.32.0).
-                            let change = if matches!(value.data.as_slice(), b"" | b"null" | b"[]") {
-                                FieldChange::Clear
-                            } else {
-                                FieldChange::Set(value.clone())
-                            };
-                            (key.clone(), change)
-                        })
-                        .collect(),
-                ));
+                // A present but empty map cannot encode an update
+                // (service/history/api/command_attr_validator.go:384-386 @ v1.32.0).
+                let expected = if memo.0.is_empty() {
+                    WorkflowCommand::MissingAttributes {
+                        cause: WorkflowTaskFailedCause::BadModifyWorkflowPropertiesAttributes,
+                        message: "UpsertedMemo.Fields is not set on ModifyWorkflowPropertiesCommand.".into(),
+                    }
+                } else {
+                    WorkflowCommand::UpsertMemoPatch(MemoPatch(
+                        memo.0
+                            .iter()
+                            .map(|(key, value)| {
+                                // Nil payloads represent deletion in a patch, not an
+                                // omitted key (common/payload/payload.go:84-94 @ v1.32.0).
+                                let change = if matches!(value.data.as_slice(), b"" | b"null" | b"[]") {
+                                    FieldChange::Clear
+                                } else {
+                                    FieldChange::Set(value.clone())
+                                };
+                                (key.clone(), change)
+                            })
+                            .collect(),
+                    ))
+                };
                 prop_assert_eq!(roundtrip, expected);
             }
             WorkflowCommand::UpsertSearchAttributes(search_attributes) => {

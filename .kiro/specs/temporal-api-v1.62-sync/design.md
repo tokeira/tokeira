@@ -132,8 +132,8 @@ pub struct SystemCapabilities {
     pub count_group_by_execution_status: bool,
     pub nexus: bool,
     // v1.62 additions:
-    /// Advertised as `false`: Worker Deployments are deferred to the
-    /// `worker-deployments` spec. See Surface_Audit row for the wire-level rationale.
+    /// Advertised as `true`: the server stores and returns a version's compute
+    /// configuration. `v132-gated-surfaces` Requirement 7 owns the value.
     pub server_scaled_deployments: bool,
     /// Advertised as `true`: heartbeat ingestion and live worker inventory are
     /// implemented by `worker-heartbeat-observability`.
@@ -283,8 +283,8 @@ SystemInfo {
     server_version: VERSION.to_string(),
     capabilities: SystemCapabilities {
         // ... existing field assignments ...
-        server_scaled_deployments: false, // Worker Deployments deferred
-        worker_heartbeats: true,          // no-op handler keeps SDK alive
+        server_scaled_deployments: true, // the server knows compute configuration
+        worker_heartbeats: true,         // no-op handler keeps SDK alive
     },
 }
 ```
@@ -666,7 +666,7 @@ This section collects the concrete Rust struct additions introduced by the desig
 ///
 /// New v1.62 fields are additive and default to values that keep SDK v0.4
 /// workers healthy: `worker_heartbeats = true` (no-op handler accepts calls),
-/// `server_scaled_deployments = false` (Worker Deployments are stubs).
+/// `server_scaled_deployments = true` (the server knows compute configuration).
 ///
 /// `Default` is implemented manually rather than derived because the
 /// derived `bool::default()` is `false`, which would silently downgrade
@@ -708,8 +708,8 @@ impl Default for SystemCapabilities {
             sdk_metadata: false,
             count_group_by_execution_status: false,
             nexus: false,
-            // Worker Deployments are stubs in this spec; advertise `false`.
-            server_scaled_deployments: false,
+            // The server stores and returns a version's compute configuration.
+            server_scaled_deployments: true,
             // Heartbeat ingestion and live inventory are implemented; the SDK
             // v0.4 worker shuts down immediately if this is `false`.
             worker_heartbeats: true,
@@ -1014,7 +1014,7 @@ Every `Classification_WireThrough` row whose Kernel, Runtime, or Projection impa
 | Field | `GetSystemInfoResponse.Capabilities.nexus` | v1.51 | Capability | Advertise `true` (Tokeira serves Nexus live RPCs) | — |
 | Field | `GetSystemInfoResponse.Capabilities.sdk_metadata` | v1.45 | Capability | Advertise `true` | — |
 | Field | `GetSystemInfoResponse.Capabilities.count_group_by_execution_status` | v1.46 | Capability | Advertise `true` | — |
-| Field | `GetSystemInfoResponse.Capabilities.server_scaled_deployments` (field 12) | v1.55 | Capability | Advertise `false` (Worker Deployments deferred) | `worker-deployments` |
+| Field | `GetSystemInfoResponse.Capabilities.server_scaled_deployments` (field 12) | v1.55 | Capability | Advertise `true` (the server knows compute configuration) | `v132-gated-surfaces` |
 | Field | `GetSystemInfoResponse.Capabilities.worker_heartbeats` | v1.48 | Capability | Advertise `true` (no-op handler accepts) | `worker-heartbeat-observability` |
 
 ### Capability fields on `NamespaceInfo.Capabilities`
@@ -1297,7 +1297,7 @@ An RPC is classified `Classification_NoOp` when clients require a successful wir
 
 ### Classification_Capability
 
-A field is classified `Classification_Capability` when it is a boolean or enum on a capability message (`GetSystemInfoResponse.Capabilities`, `NamespaceInfo.Capabilities`, or a capability sub-message on a request like `RespondWorkflowTaskCompletedRequest.Capabilities`). SDKs read these flags at startup or per-RPC and branch their code path accordingly. The principle for placement into this bucket: the field is a pure feature-detection toggle with no associated payload, and the correct value is decidable by the server at compile time (or with at most a trivial config lookup). Every capability flag this spec encounters is advertised with an explicit value chosen to match the server's actual behaviour — `worker_heartbeats = true` because the no-op handler accepts calls, `server_scaled_deployments = false` because Worker Deployments are stubs, `reported_problems_search_attribute = false` because Tokeira does not emit that attribute. The explicit value is written at the edge translator, not defaulted via `..Default::default()`, so the classification is visible at the call site.
+A field is classified `Classification_Capability` when it is a boolean or enum on a capability message (`GetSystemInfoResponse.Capabilities`, `NamespaceInfo.Capabilities`, or a capability sub-message on a request like `RespondWorkflowTaskCompletedRequest.Capabilities`). SDKs read these flags at startup or per-RPC and branch their code path accordingly. The principle for placement into this bucket: the field is a pure feature-detection toggle with no associated payload, and the correct value is decidable by the server at compile time (or with at most a trivial config lookup). Every capability flag this spec encounters is advertised with an explicit value chosen to match the server's actual behaviour — `worker_heartbeats = true` because the no-op handler accepts calls, `server_scaled_deployments = true` because the server stores and returns compute configuration, `reported_problems_search_attribute = false` because Tokeira does not emit that attribute. The explicit value is written at the edge translator, not defaulted via `..Default::default()`, so the classification is visible at the call site.
 
 ### Classification_WireThrough
 
@@ -1617,7 +1617,7 @@ Each of the six steps is independently revertible. The proto-sync step (Step 1) 
 
 The specs this spec defers to, with one-sentence pointers to what each will build on top of the baseline this spec establishes:
 
-- **`worker-deployments`** — implements the Worker Deployments RPCs (`DescribeWorkerDeployment`, `DescribeWorkerDeploymentVersion`, `SetWorkerDeploymentCurrentVersion`, `SetWorkerDeploymentRampingVersion`, `DeleteWorkerDeployment`, `DeleteWorkerDeploymentVersion`, `ListWorkerDeployments`, `UpdateWorkerDeploymentVersionMetadata`, `SetWorkerDeploymentManager`) and flips `SystemCapabilities.server_scaled_deployments` from `false` to `true`; worker inventory is owned separately by `worker-heartbeat-observability`.
+- **`worker-deployments`** — implements the Worker Deployments RPCs (`DescribeWorkerDeployment`, `DescribeWorkerDeploymentVersion`, `SetWorkerDeploymentCurrentVersion`, `SetWorkerDeploymentRampingVersion`, `DeleteWorkerDeployment`, `DeleteWorkerDeploymentVersion`, `ListWorkerDeployments`, `UpdateWorkerDeploymentVersionMetadata`, `SetWorkerDeploymentManager`); `v132-gated-surfaces` owns the value of `SystemCapabilities.server_scaled_deployments`; worker inventory is owned separately by `worker-heartbeat-observability`.
 - **`workflow-rules`** — implements the 5 Workflow Rules RPCs (`CreateWorkflowRule`, `DescribeWorkflowRule`, `DeleteWorkflowRule`, `ListWorkflowRules`, `TriggerWorkflowRule`) and consumes the `temporal.api.rules.v1` package; removes the Workflow Rules bracketed stub block.
 - **`activity-executions-first-class`** — implements the 8 Activity Executions RPCs, introduces a new kernel representation of pending activities as durable, addressable objects, and removes the Activity Executions bracketed stub block.
 - **`worker-heartbeat-observability`** — retains process-local `WorkerHeartbeat` observations, exposes runtime liveness metrics, ingests direct and Nexus-poll heartbeat batches, and implements live `DescribeWorker`/`ListWorkers` inventory reads; no kernel or projection state is involved.

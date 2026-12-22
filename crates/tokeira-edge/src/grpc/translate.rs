@@ -5189,8 +5189,9 @@ pub fn update_namespace_request_to_edge(
 pub fn update_namespace_response_to_proto(
     namespace: NamespaceDescription,
     standalone_activities: bool,
+    workflow_pause: bool,
 ) -> workflowservice::UpdateNamespaceResponse {
-    let described = namespace_to_proto(namespace, standalone_activities);
+    let described = namespace_to_proto(namespace, standalone_activities, workflow_pause);
     workflowservice::UpdateNamespaceResponse {
         namespace_info: described.namespace_info,
         config: described.config,
@@ -6142,6 +6143,7 @@ const WORKFLOW_TASK_COMPLETION_SIZE_LIMIT_ERROR: i64 = 40 * 1024 * 1024;
 pub fn namespace_to_proto(
     namespace: NamespaceDescription,
     standalone_activities: bool,
+    workflow_pause: bool,
 ) -> workflowservice::DescribeNamespaceResponse {
     workflowservice::DescribeNamespaceResponse {
         namespace_info: Some(namespace_proto::NamespaceInfo {
@@ -6168,9 +6170,9 @@ pub fn namespace_to_proto(
                 reported_problems_search_attribute: namespace
                     .capabilities
                     .reported_problems_search_attribute,
-                // Workflow pause/unpause is implemented across the kernel,
-                // runtime, and edge; advertise it so SDKs surface the feature.
-                workflow_pause: true,
+                // The same gate decides whether `PauseWorkflowExecution` is
+                // admitted (service/frontend/namespace_handler.go:905 @ v1.32.0).
+                workflow_pause,
                 // Server-uniform: reported from the effective `activity.enableStandalone`
                 // (the gRPC layer derives it from the activity bridge), not hardcoded.
                 // Ground-truth: `service/frontend/namespace_handler.go:868 @ v1.31.0`.
@@ -6236,12 +6238,13 @@ pub fn namespace_to_proto(
 pub fn list_namespaces_to_proto(
     resp: EdgeListNamespacesResponse,
     standalone_activities: bool,
+    workflow_pause: bool,
 ) -> workflowservice::ListNamespacesResponse {
     workflowservice::ListNamespacesResponse {
         namespaces: resp
             .namespaces
             .into_iter()
-            .map(|n| namespace_to_proto(n, standalone_activities))
+            .map(|n| namespace_to_proto(n, standalone_activities, workflow_pause))
             .collect(),
         next_page_token: resp
             .next_page_token
@@ -7843,13 +7846,19 @@ fn proto_command_to_workflow_command_with_identities(
             ))
         }
         Some(Attributes::ModifyWorkflowPropertiesCommandAttributes(attrs)) => {
-            Ok(WorkflowCommand::UpsertMemoPatch(
-                attrs
-                    .upserted_memo
-                    .as_ref()
-                    .map(memo_patch_to_domain)
-                    .unwrap_or_default(),
-            ))
+            // A patch cannot tell an absent memo from one with no fields, so both
+            // are refused before the conversion. A field with a nil payload is a
+            // deletion and passes
+            // (service/history/api/command_attr_validator.go:372-392 @ v1.32.0).
+            let Some(memo) = attrs.upserted_memo else {
+                return Ok(missing_memo_upsert_field("UpsertedMemo"));
+            };
+            if memo.fields.is_empty() {
+                return Ok(missing_memo_upsert_field("UpsertedMemo.Fields"));
+            }
+            Ok(WorkflowCommand::UpsertMemoPatch(memo_patch_to_domain(
+                &memo,
+            )))
         }
         Some(Attributes::CompleteWorkflowExecutionCommandAttributes(attrs)) => {
             Ok(WorkflowCommand::CompleteWorkflow {
@@ -8154,6 +8163,13 @@ fn proto_command_to_workflow_command_with_identities(
 fn missing_upsert_field(field: &str) -> WorkflowCommand {
     WorkflowCommand::InvalidSearchAttributes {
         message: format!("{field} is not set on UpsertWorkflowSearchAttributesCommand."),
+    }
+}
+
+fn missing_memo_upsert_field(field: &str) -> WorkflowCommand {
+    WorkflowCommand::MissingAttributes {
+        cause: WorkflowTaskFailedCause::BadModifyWorkflowPropertiesAttributes,
+        message: format!("{field} is not set on ModifyWorkflowPropertiesCommand."),
     }
 }
 
@@ -13957,6 +13973,7 @@ mod tests {
                 retention: time::Duration::hours(24),
             },
             false,
+            false,
         );
 
         let config = proto.config.expect("config");
@@ -14008,6 +14025,7 @@ mod tests {
                 retention: time::Duration::hours(24),
             },
             false,
+            false,
         );
 
         let replication = proto.replication_config.expect("replication");
@@ -14046,6 +14064,7 @@ mod tests {
                     retention: time::Duration::hours(24),
                 },
                 standalone,
+                false,
             )
             .namespace_info
             .unwrap()

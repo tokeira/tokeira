@@ -798,13 +798,22 @@ impl DeploymentRegistry {
 
     /// Determine whether a pinned workflow query has no eligible worker.
     ///
-    /// A drained version is blackholed only when its workflow task-queue
-    /// family has no recent workflow poller. Activity and Nexus pollers, and
-    /// pollers on a sibling task queue, cannot answer the query. This is the observable
-    /// `checkQueryBlackholed` contract from
-    /// `service/matching/task_queue_partition_manager.go:2418-2449 @ v1.32.0`, derived
-    /// here from Tokeira's durable deployment registry plus ephemeral poll
-    /// observations rather than a Temporal matching-service topology.
+    /// A drained version is blackholed when it has no recent workflow poller of
+    /// its own on this task queue. Activity and Nexus pollers, pollers on a
+    /// sibling task queue and pollers of another version cannot answer the query.
+    ///
+    /// v1.32.0 also fails such a query at once, but only when the queue has no
+    /// recent workflow poller at all, of any version or none
+    /// (`GetAllPollerInfo` and `checkQueryBlackholed`,
+    /// service/matching/task_queue_partition_manager.go:1175-1197,2418-2449 @ v1.32.0).
+    /// Otherwise the query waits for a worker of its version, until just before
+    /// its deadline (service/matching/pri_matcher.go:445-480 @ v1.32.0).
+    ///
+    /// Tokeira's check is narrower on purpose. v1.32.0's message says that the
+    /// version "is drained and has no pollers to answer the query"
+    /// (service/matching/physical_task_queue_manager.go:120 @ v1.32.0). That is
+    /// true here whatever polls for other versions, so the caller is told at
+    /// once instead of after its deadline.
     pub async fn pinned_query_is_blackholed(
         &self,
         namespace_id: NamespaceId,

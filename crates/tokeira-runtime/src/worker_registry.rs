@@ -133,8 +133,11 @@ impl WorkerRegistry {
     ///
     /// The kind filter matters for query blackhole detection: an activity or
     /// Nexus poller cannot answer a workflow query even when it shares the same
-    /// task queue family and deployment version (`checkQueryBlackholed`,
-    /// `service/matching/task_queue_partition_manager.go:2418-2449 @ v1.32.0`).
+    /// task queue family and deployment version. v1.32.0 filters by kind too, but
+    /// counts the pollers of every version of the workflow queue, and unversioned
+    /// ones (service/matching/task_queue_partition_manager.go:1175-1197,2418-2449
+    /// @ v1.32.0). Asking about one version fails a query at once when no worker
+    /// of its version can answer, instead of at its deadline.
     pub fn has_recent_poller_for_deployment_version_on_task_queue(
         &self,
         namespace_id: NamespaceId,

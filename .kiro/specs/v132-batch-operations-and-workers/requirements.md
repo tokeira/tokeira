@@ -679,8 +679,9 @@ my version of the worker has work waiting.
 6. WHEN the poll is on a sticky queue, THE statistics SHALL be the sticky queue's,
    divided by the routing of the normal queue that the poll names. With a current
    version and no ramp, nothing is left and the poll is never told to add a poller.
-   With no current version, or with no normal queue named, the sticky queue keeps all of
-   its work (`service/matching/user_data_manager.go:277-290 @ v1.32.0`).
+   With no current and no ramping version, or with no normal queue named, the sticky
+   queue keeps all of its work (`service/matching/user_data_manager.go:277-290`,
+   `service/matching/task_queue_partition_manager.go:1396-1409 @ v1.32.0`).
 7. WHEN the poll is on the queue of a legacy build that belongs to no deployment, THE
    statistics SHALL be that queue's own, less the shares that the default queue gives to
    versions (`service/matching/physical_task_queue_key.go:162-170`,

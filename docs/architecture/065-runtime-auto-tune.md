@@ -89,11 +89,10 @@ The platform should emit first-class metrics for the things it actually controls
 
 ### Connection mechanics
 
-- available permit count by class,
+- connections in use, waiters and waits by class,
 - active and idle sessions,
 - open-rate token utilization,
 - recycled session count,
-- degraded-mode duration,
 - grant utilization.
 
 ### DSQL mechanics
@@ -220,15 +219,12 @@ So, for example:
 
 ## 4. Connection auto-tune
 
-[060-connection-management](060-connection-management.md) already defines the node-local connection director and DDB-based budget allocator for DSQL session budgets.
+[060-connection-management](060-connection-management.md) already defines the node-local connection director, and the ledger from which every node books its connections.
 
 The auto-tune layer around that should adjust:
 
 - warm-pool target,
-- degraded-mode thresholds,
-- reconnect pacing,
-- projection-read throttles,
-- visibility-read throttles.
+- reconnect pacing.
 
 These actions should be driven by:
 
@@ -239,11 +235,11 @@ These actions should be driven by:
 - active sessions,
 - connection open-rate pressure.
 
-The rule is:
+It does not adjust how the operation classes share a node's connections. There is no degraded mode, and no class is throttled. Any class takes any free connection, and while every connection is in use the classes take turns ([055-admission-control](055-admission-control.md), *DSQL admission*):
 
-- protect **control** and **commit** first,
-- protect **task start** second,
-- degrade **projection** and **read-only** work before correctness work.
+- **control** takes the first turn of each round,
+- **commit**, **read** and **maintenance** take one turn each in a round, so neither commits nor reads can shut the other out,
+- **projection**, which no client waits for, takes a turn in every second round.
 
 ## 5. Projection auto-tune
 
@@ -331,11 +327,10 @@ Expected response:
 
 Expected response:
 
-1. connection director enters degraded mode,
-2. projection and read-heavy work are throttled first,
-3. commit and control classes are preserved,
-4. autoscaler may add runtime hosts if that improves queueing,
-5. if the issue is OCC contention instead of capacity, runtime requests shard rebalance and broker reduces persistence churn.
+1. every operation class keeps its turns at the node's connections, and projection takes half the turns of any other class,
+2. new starts are refused before any other work,
+3. autoscaler may add runtime hosts if that improves queueing,
+4. if the issue is OCC contention instead of capacity, runtime requests shard rebalance and broker reduces persistence churn.
 
 ### Poll storm
 
@@ -360,6 +355,8 @@ and only then threaten:
 
 6. task start latency,
 7. workflow transition commits.
+
+This is the order at the edge, in the lanes and in the broker. At DSQL's connections no class gives way entirely: the operation classes take turns, as [Connection auto-tune](#4-connection-auto-tune) says.
 
 Polls are not on this list. A poll takes work out of the engine, and refusing one under load deepens the overload.
 

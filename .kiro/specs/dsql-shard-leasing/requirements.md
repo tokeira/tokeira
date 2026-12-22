@@ -36,7 +36,7 @@ The `shard_lease` table was created by Feature 1 (`dsql-schema-connection`). The
 - **ShardEpoch**: A `u64` monotonically increasing epoch number for shard ownership fencing. `ShardEpoch::ZERO` (0) represents the state before any lease has been acquired.
 - **shard_lease**: DSQL table with columns `shard_id UUID PK`, `owner TEXT`, `epoch BIGINT`, `lease_expiry TIMESTAMPTZ`. Created by Feature 1.
 - **DsqlRunRepository**: The production DSQL storage backend in `tokeira-storage/src/dsql/run_repository.rs` that implements `RunRepository` and will also implement `LeaseRepository`.
-- **DbClass::Control**: The highest-priority connection class, used for shard lease and cluster-control operations.
+- **DbClass::Control**: The connection class of shard lease and cluster-control operations. While every connection is in use, it takes the first turn of each round ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
 - **OCC**: Optimistic Concurrency Control — DSQL's conflict detection model where transactions proceed optimistically and conflicts are detected at commit time (SQLSTATE 40001).
 - **Lease_Expiry**: A wall-clock `TIMESTAMPTZ` indicating when a lease becomes stale. The runtime uses this to detect abandoned leases and attempt takeover.
 - **Lease_Duration**: A configurable duration added to the current time to compute `lease_expiry` when acquiring or renewing a lease. Not part of the trait signature — computed internally by the implementation.

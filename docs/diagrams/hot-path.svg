@@ -104,8 +104,8 @@
   <text x="56" y="686" class="section">THE PLUMBING BENEATH THE COMMIT</text>
   <rect x="56" y="706" width="912" height="160" rx="10" fill="#FFFFFF" stroke="#1B1714" stroke-opacity=".18" stroke-width="1.3"/>
   <text x="80" y="736" class="boxtitle">Connection permits, by class</text>
-  <text x="80" y="762" class="small">The commit hop acquires a Commit-class permit — its wait is a first-class stage of your</text>
-  <text x="80" y="782" class="small">latency, isolated from reads, projection, control, and maintenance by design.</text>
+  <text x="80" y="762" class="small">The commit hop acquires a Commit-class permit — its wait is a first-class stage of your latency.</text>
+  <text x="80" y="782" class="small">It waits only when every connection is in use; then the classes take turns.</text>
   <text x="80" y="810" class="metric">tokeira_dsql_class_permit_wait_duration_seconds · _pool_class_in_use · _class_waiters</text>
   <text x="80" y="830" class="metric">tokeira_dsql_connection_leak_suspects · _connection_checkout_overdue_seconds</text>
 

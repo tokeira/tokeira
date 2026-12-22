@@ -60,7 +60,7 @@ Bad configuration says things like:
 - what sticky timeout to apply,
 - how many workflow-task pollers should exist,
 - how many runtime lanes per host should be opened,
-- how many DSQL connections should be reserved for projector reads,
+- how many DSQL connections a node should hold,
 - how large the timer bucket fanout should be,
 - which retry backoff curve to use for OCC conflicts.
 

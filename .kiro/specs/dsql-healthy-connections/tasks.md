@@ -692,15 +692,18 @@ the engine's `WallClock` and run on Tokio's paused time.
       Path and Metrics describe one pool, the turns, which classes a client's call takes, how long each
       operation waits and the class budget gauge, as delivered. They no longer say that admissions never
       outnumber the connections held.
-    - Check that the DSQL admission part of [055-admission-control](../../../docs/architecture/055-admission-control.md)
-      still says what was delivered.
+    - Check that the DSQL admission part of [055-admission-control](../../../docs/architecture/055-admission-control.md),
+      and every other document in the requirements' second table of siblings, still say what was delivered.
     - Rewrite the comments that describe reserves or the old order:
       - `connection.rs`: the module documentation, `Supply`, `ClassAdmission`, the watcher and
         `record_metrics`;
+      - `crates/tokeira-storage/src/api.rs`: `DbClass`, which gives an order of priority and separate budgets,
+        and its `Projection` and `Maintenance`, which name only part of what takes them;
       - `metrics.rs`: `record_dsql_pool_class_admission`;
       - `run_repository/leases.rs`: the single `control` permit below a target of 15;
       - `crates/tokeira-runtime/src/recovery.rs`: `REPAIRS_AT_ONCE`, where `maintenance` waits behind commits,
-        and the renewer's documentation, for a renewal that waits until its deadline.
+        and the renewer's documentation, for a renewal that waits until its deadline;
+      - `crates/tokeira-runtime/tests/dsql_lane_concurrency.rs`: the permits of the `Commit` class.
     - Then search the storage, runtime, projection and engine crates for `reserve`, `class budget` and
       `recent peak` in comments, and correct what this task made untrue.
     - _Requirements: 12.8_
@@ -743,6 +746,10 @@ the engine's `WallClock` and run on Tokio's paused time.
     - `acquire` panics, in builds with debug assertions, when the operation that asks or one around it already
       holds an admission. Add an example test. If the bar finds an operation that takes two, make it run on
       the connection it holds.
+    - Run `DsqlVisibilityStore::apply` and `apply_deletion` in `in_operation`, under the span names they have.
+      They use `#[instrument]` alone, so the check would not see an apply that asked for a second admission while
+      it held its connection, and they are the operations that gain a second lock (task 22.11).
+      `upsert_execution`, which only tests call on DSQL, moves with them.
     - `run_repository/control_permit_tests.rs` leaves one connection free, not two: `store_with_one_control_permit`
       takes `MIN_TARGET - 1` reads. With two free, a second admission would be granted and the test would pass
       without guarding anything.
@@ -760,9 +767,9 @@ the engine's `WallClock` and run on Tokio's paused time.
       start, of an upsert and of an activity's row, and the look-ups of an image that a projector applies.
     - _Requirements: 12.11, 12.16_
   - [ ] 22.10 The alert, the dashboards and the class metrics
-    - `DsqlClassBudgetSaturation` fires on a class's waiters, and its summary and description say that
-      operations wait for a DSQL connection. Change it in both shipped copies,
-      `platforms/compose/observability/alerts/observability-alerts.yaml` and
+    - `DsqlClassBudgetSaturation` fires on a class's waiters, grouped by `instance` and `class`, and its summary
+      and description name both and say that operations wait for a DSQL connection. Change it in both shipped
+      copies, `platforms/compose/observability/alerts/observability-alerts.yaml` and
       `platforms/ecs/observability/alerts/observability-alerts.yaml`.
     - In both copies of `storage-projection-health.json`, the Class Budgets panel's description says that
       waiters mean that every connection the node holds is in use.
@@ -774,8 +781,10 @@ the engine's `WallClock` and run on Tokio's paused time.
     - `complete_run_preparation` (`crates/tokeira-storage/src/dsql/run_repository/preparation/reconcile.rs`) takes
       `commit`, like the other steps of a preparation.
     - An apply takes its own store's lock for the run's stripe, then its connection, then the stripe's lock that
-      both stores share. After a write conflict it gives the last two back before it pauses. Say why in the
-      comment on `stripes`.
+      both stores share, and only then opens its transaction. Opened before the shared lock is held, the
+      transaction could read counters from before the other store's commit. `apply_single` and `flip` open it
+      straight after they acquire today, so the lock goes between the two. After a write conflict an apply gives
+      the connection and the shared lock back before it pauses. Say why in the comment on `stripes`.
     - Add example tests, each while every connection is in use:
       - an activity's row, a tombstone, a registration and the end of a preparation each join the line of
         `commit`;

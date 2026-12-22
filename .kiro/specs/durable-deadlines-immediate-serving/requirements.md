@@ -76,9 +76,10 @@ doesn't change (AGENTS.md §2).
 - **Deadline check**: the command the scanner submits for a due run. The lane loads the run and arms its deadlines in the
   runtime's trackers, which fire them.
 - **Overdue work**: deadlines that fell due while nobody owned the shard, or before the scanner reached them.
-- **Catch-up pacing**: how work that has no waiting caller is kept behind live work. The scanner reads in the DSQL
-  connection director's `Maintenance` class, which is served after every other class (`DbClass`,
-  `crates/tokeira-storage/src/api.rs`), and keeps a fixed number of deadline checks in flight per shard.
+- **Catch-up pacing**: how work that has no waiting caller is kept from crowding live work out. The scanner keeps a
+  fixed number of deadline checks in flight per shard. It reads in the DSQL connection director's `Maintenance` class,
+  which takes one turn in each round while every connection is in use, as commits and reads do
+  ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
 - **CHASM execution**: a standalone activity or other CHASM archetype execution, stored as `chasm_node` rows with a
   current pointer in `chasm_current_execution`.
 - **Home shard**: the shard that owns a run or execution, from its namespace and its workflow or business id.

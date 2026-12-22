@@ -219,9 +219,10 @@ out.
 fn commit_concurrency_ceiling(&self) -> Option<usize> { None }
 ```
 
-`DsqlRunRepository` returns the `Commit` allocation that `default_allocations` gives the reservoir's
-configured `target_ready`, the most the live target can reach. `InMemoryStore` keeps the default. The
-`Arc<T>` blanket impl and every delegating wrapper (such as the edge's `HistoryNotifyingRepository`) forward.
+`DsqlRunRepository` returns the most connections the process allows at startup, capped by the fleet ceiling
+([dsql-healthy-connections](../dsql-healthy-connections/design.md), component 5): commits take any free
+connection, so no smaller number bounds them. `InMemoryStore` keeps the default. The `Arc<T>` blanket impl
+and every delegating wrapper (such as the edge's `HistoryNotifyingRepository`) forward.
 
 ### Runtime: the node bound
 
@@ -231,11 +232,10 @@ Standalone `spawn_lane` uses `max(1, ceiling)`.
 
 Why this bound:
 
-- **`C`, the commit ceiling.** Every activation that writes needs a commit permit. Past `C`, extra activations
-  can only queue on the commit semaphore while holding a loaded image and a serving-gate permit. That adds
-  memory and makes repair's quiesce wait longer, and adds no throughput. The ceiling, not the live target, is
-  used so the slot count is fixed. When a controller lowers the live target, the commit semaphore itself
-  becomes the tighter limit.
+- **`C`, the commit ceiling.** Every activation that writes needs a connection. Past `C`, extra activations
+  can only wait for one while holding a loaded image and a serving-gate permit. That adds memory and makes
+  repair's quiesce wait longer, and adds no throughput. The ceiling, not the number of connections held, is
+  used so the slot count is fixed. When the node holds fewer, class admission is the tighter limit.
 - **The `lane_count` floor.** Today a node runs exactly one activation per lane, so with the floor no node
   runs fewer concurrent activations than it does today, even on a tiny connection budget.
 

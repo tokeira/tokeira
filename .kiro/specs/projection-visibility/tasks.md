@@ -433,7 +433,7 @@ Replace the `bail!("projection-visibility spec")` stubs in `DsqlVisibilityStore`
 - `DsqlVisibilityStore::apply` must be updated (task 8.5) to write search attributes and rollups, mirroring the generic `VisibilitySink` flow. Without this, the new tables would be unused by the live projection worker.
 - Property tests use `proptest` with minimum 100 iterations, already a dev-dependency of `tokeira-projection`.
 - Integration tests are gated behind the `dsql-integration` feature flag (defined as `dsql-integration = ["dsql"]`).
-- All DSQL operations use `DbClass::Projection` connections.
+- A client's call takes `DbClass::Read` and `DbClass::Commit` connections, and the visibility writer `DbClass::Projection` ones ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
 - 14 migration files (V029–V042) follow the one-DDL-per-transaction DSQL constraint.
 - Text tokenization in `upsert_search_attr_index` and `remove_search_attr_index` must match the `InMemoryVisibilityStore::index_text` reference implementation.
 - Default sort order uses `close_time DESC NULLS LAST` to match Rust's `Option::cmp` where `None < Some` — closed executions sort before open ones in descending order.

@@ -850,7 +850,7 @@ All capacity providers default to Graviton4 (c8g/r8g family) instance types. Gra
 | Alloy sidecar | 256 CPU / 512 MiB | Runtime generates more metrics (per-shard, per-lane, per-class) and more log volume than edge. Larger sidecar allocation. |
 | Wait-for init containers | 32 CPU / 64 MiB each | Up to two per task (controller, projection). `essential = false`; exit before primary starts. |
 | Ports | gRPC 7235 (internal), metrics 9090 | Internal-only gRPC for edge→runtime forwarding. No ALB registration. |
-| DSQL connections | 32 per node (see [060-connection-management](../../../docs/architecture/060-connection-management.md#connection-demand-analysis)) | Control: 2–3, Commit: 15, Read: 10, Projection: 3, Maintenance: 2. |
+| DSQL connections | The node's fair share of the cluster's (see [060-connection-management](../../../docs/architecture/060-connection-management.md)) | One pool. Any class takes any free connection, and none has a share of its own ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12). |
 
 #### Capacity Provider: `cp-projection`
 

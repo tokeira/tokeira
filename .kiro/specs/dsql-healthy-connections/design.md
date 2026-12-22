@@ -69,6 +69,11 @@ No Temporal behaviour is involved.
 - **[single-node-claim](../single-node-claim/bugfix.md)** owns the `tokeirad-owner` claim and the
   admission gate that holds a node's work while the claim is unconfirmed. Both are unchanged, except that the
   claim's requests state their deadlines too.
+- **[projection-visibility](../projection-visibility/requirements.md)**,
+  **[dsql-projection-persistence](../dsql-projection-persistence/requirements.md)** and
+  **[projection-passes](../projection-passes/bugfix.md)** own what the visibility store reads and writes, and how
+  an apply does it. This design decides the class each operation takes and the order in which an apply takes its
+  locks and its connection (component 5).
 - **[load-driven-admission](../load-driven-admission/requirements.md)** reads the wait for a connection permit.
   Class admission records every class's wait into the one measurement it reads. The start limit's rule is that
   spec's to set (component 5).
@@ -773,7 +778,7 @@ impl DsqlConnectionDirector {
   | A start of a standalone activity, or of an embedder's component, and every change to one: a poll that hands it to a worker, a heartbeat, a completion, a failure, a cancellation, a termination | The activity's visibility row, which `ChasmEngine::post_commit` writes before the call returns | `commit` |
   | The same calls, when the activity carries custom search attributes | One look-up for each, before the row is written | `read` |
   | `DeleteWorkflowExecution` | The run's tombstone | `commit` |
-  | `AddSearchAttributes`, `RegisterNamespace` | One registration for each attribute. A new namespace registers the 17 predefined ones, and those that an embedder declares, each after a look-up | `commit`, look-ups `read` |
+  | `AddSearchAttributes`, `RegisterNamespace` | One registration for each attribute. A new namespace registers the 17 predefined ones without a look-up, and those that an embedder declares, each after one | `commit`; an embedder's look-ups `read` |
   | `ResetWorkflowExecution` | The end of the new run's preparation (`complete_run_preparation`), whose other steps are `commit` | `commit` |
 
   - **What stays `projection`.** The projectors: reading their log, looking attributes up, applying images,
@@ -794,11 +799,12 @@ impl DsqlConnectionDirector {
     apply locks its run's stripe so that two applies in one process never conflict on a counter. If the writer
     took that lock and then waited for its turn, a client's delete of a run in the same stripe would wait out
     the turn too, whatever its own class. So an apply takes three things in this order: its own store's lock for
-    the stripe, a connection, and the stripe's lock that both stores share. Whoever holds the shared lock has a
-    connection already, so a client's apply waits there for at most one transaction of the writer's. The first
-    lock keeps each store to 16 connections for the single transactions and flips of its applies, however many
-    calls arrive. After a write conflict an apply gives the connection and the shared lock back before it
-    pauses.
+    the stripe, a connection, and the stripe's lock that both stores share. Only then does it open its
+    transaction: one opened before could read the counters as they were before the other store's commit, and
+    then conflict with it. Whoever holds the shared lock has a connection already, so a client's apply waits
+    there for at most one transaction of the writer's. The first lock keeps each store to 16 connections for the
+    single transactions and flips of its applies, however many calls arrive. After a write conflict an apply
+    gives the connection and the shared lock back before it pauses.
 - **`control` takes one turn a round, not strict priority.** With strict priority, H shards whose renewals each
   hold a connection for h, 1 s apart, take H × h ÷ (1 s + h) connections. At h = 100 ms, 110 shards take ten
   connections, and no other class would get one. With turns, `control` gets two of every nine connections that
@@ -814,7 +820,7 @@ impl DsqlConnectionDirector {
   - **Two waits in one lease.** The lease runs from the start of one renewal, so that renewal's own wait counts
     too. Two waits, the 1 s pause and each renewal's own time x, three round trips, must fit in 30 s. One wait
     and x must therefore fit in 14.5 s. For one attempt that fails after its whole wait to be survived, three
-    waits must fit, and one wait and x in 9.3 s.
+    waits must fit, and one wait and x in 9.33 s.
   - **How many shards that is.** With r connections freed a second, the leases hold while
     4n + ⌈n/2⌉ ≤ r × (14.5 s − x): about 3.2 shards for each connection freed a second, or 2 to survive a
     failed attempt. n counts every `control` operation that can wait at once. Beside the renewals those are
@@ -877,17 +883,22 @@ impl DsqlConnectionDirector {
 - **One admission for each operation** (12.13). An operation that took a second admission while holding the
   first could wait forever on itself, so an operation that runs several statements runs them on the connection
   it holds. `acquire` checks it: in builds with debug assertions, which the tests are, it panics when the
-  operation that asks, or an operation around it, already holds an admission. The scope that every storage
-  operation runs in (`in_operation`) carries what the check needs. A test that takes connections outside any
+  operation that asks, or an operation around it, already holds an admission. The scope that storage operations
+  run in (`in_operation`) carries what the check needs. `DsqlVisibilityStore::apply` and `apply_deletion` run in
+  it too, not in a plain `#[instrument]` span. They take a lock on each side of a connection, so a second
+  admission there would hold up other applies as well as itself. A test that takes connections outside any
   operation, to use them up, is not affected.
 - **What an operator sees.** Per class, `ClassAdmission` reports its connections in use, its waiters and its
   waits, on the existing class metrics (12.8). `tokeira_dsql_pool_class_budget_total` keeps its name, so
   dashboards keep working, and reports the connections the class may use: every connection the node holds, so
   the value is the same for each class.
-  - The shipped alert `DsqlClassBudgetSaturation` fires when a class has had waiters at every observation for
-    five minutes (12.14): `max by (class) (tokeira_dsql_pool_class_waiters) > 0`, for 5 minutes. A class's
-    connections in use divided by that gauge would not do: the ratio stays low when several classes share a
-    full pool, which is when work waits. `DsqlReservoirExhaustion` fires on how full the whole pool is.
+  - The shipped alert `DsqlClassBudgetSaturation` fires when a class has had waiters on one node at every
+    observation for five minutes (12.14): `max by (instance, class) (tokeira_dsql_pool_class_waiters) > 0`, for
+    5 minutes. Grouped by class alone, short waits on several nodes could pass for one long one. A class's
+    connections in use divided by the class budget gauge would not do: the ratio stays low when several classes
+    share a full pool, which is when work waits. `DsqlReservoirExhaustion` fires on how full the whole pool is.
+  - The grouping separates nodes only where each has an `instance` of its own. The ECS sidecar scrapes
+    `localhost`, so all of a service's nodes there report the same one, and the alert treats them as one node.
 - **What stops answering.** Nothing, on a node that can renew its shards' leases in time, and the change
   needs no migration and no stop. While every connection is in use, an operation waits its turn, as the
   shares above say. A node that cannot connect answers other work within about two seconds, one for the
@@ -1521,7 +1532,11 @@ are open: ready, in use, being pinged or being settled.
 10. **`maintenance` keeps a turn in every round.** It includes shard recovery, and a shard answers nothing until
     it is recovered. A turn every second round would give commits and reads each a quarter of the connections
     that free, instead of two ninths, and make a recovery under a flood of every class take almost twice as
-    long: 8 minutes for 1,000 runs, not 4.5, at 50 connections freed a second. Recommended as written.
+    long: 8 minutes for 1,000 runs, not 4.5, at 50 connections freed a second.
+    - The reason goes once [durable-deadlines-immediate-serving](../durable-deadlines-immediate-serving/requirements.md)
+      is built. A shard then answers after one lease write, and what is left in `maintenance` is work that no
+      client waits for. The share is to be decided again then.
+    - Recommended as written until then.
 11. **What a client's call reads from visibility is `read`: its lists, its counts, and every look-up of a search
     attribute.** The look-ups include those of a start that sets custom search attributes. None of them queues
     behind the visibility writer. The cost is that they take from the share of the other reads, such as loading
@@ -1543,9 +1558,14 @@ are open: ready, in use, being pinged or being settled.
 14. **What a client's call writes to visibility is `commit`, and so is the end of a reset.** The writes are a
     standalone activity's row, a deleted run's tombstone and a registered search attribute. The call waits for
     each of them, so in `projection` it would wait in the slowest line.
-    - The cost falls on commits. Each change to a standalone activity takes two `commit` connections, one after
-      the other: one for the activity's state and one for its row. Many standalone activities therefore
-      lengthen the line that workflows commit in.
+    - Standalone activities pay for it. Each change to one takes two `commit` connections, one after the other:
+      one for the activity's state and one for its row. An apply holds its own store's lock for the stripe while
+      it waits, so changes in one stripe go through the `commit` line one after another: of ten that arrive
+      together, the tenth waits ten turns. With the one lock and the `projection` line that these writes have
+      without this change, it is worse: the tenth waits ten turns of the slowest line, and behind the visibility
+      writer's applies in that stripe too.
+    - Workflows pay little. The same locks let at most 16 row writes or tombstones wait in the `commit` line at
+      once, one for each stripe, however many activities change.
     - It also costs an apply a second lock, so that a client never waits for the visibility writer's turn.
     - One alternative is to leave these writes in `projection`. Then a poll hands a standalone activity to its
       worker only after the slowest line has moved, and so do a delete and a new namespace.

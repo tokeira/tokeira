@@ -425,7 +425,7 @@ The following guidance applies to all new span and metric instrumentation in thi
 2. THE Alert_Rule system SHALL define a `DsqlOccConflictSpike` alert that fires when the rate of `tokeira_storage_dsql_occ_conflict_total` exceeds the configured threshold, defaulting to 50 per second, for the configured duration, defaulting to 1 minute.
 3. THE Alert_Rule system SHALL define a `DsqlConnectionLeakDetected` alert that fires when `tokeira_dsql_connection_leak_suspects` is greater than 0 for the configured duration, defaulting to 5 minutes.
 4. THE Alert_Rule system SHALL define a `DsqlRateLimiterThrottling` alert that fires when the rate of `tokeira_dsql_rate_limiter_throttled_total` exceeds the configured threshold, defaulting to 10 per second, for the configured duration, defaulting to 2 minutes.
-5. THE Alert_Rule system SHALL define a `DsqlClassBudgetSaturation` alert that fires when `tokeira_dsql_pool_class_waiters` of any class is greater than 0 for the configured duration, defaulting to 5 minutes ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.14).
+5. THE Alert_Rule system SHALL define a `DsqlClassBudgetSaturation` alert that fires when `tokeira_dsql_pool_class_waiters` of any class on any instance is greater than 0 for the configured duration, defaulting to 5 minutes ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.14).
 6. THE Alert_Rule system SHALL define a `ScrapeFailing` alert as described in Requirement 20.
 7. THE Alert_Rule system SHALL define a `TelemetryIngestionStalled` alert as described in Requirement 20.
 8. THE Alert_Rule system SHALL define a `ProjectionLagHigh` alert when projection lag exceeds the configured threshold for the configured duration.

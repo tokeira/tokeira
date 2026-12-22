@@ -753,16 +753,15 @@ Class pressure warnings use pending permit-wait duration, independently of utili
 metrics. The internal constants `CLASS_BUDGET_PRESSURE_AFTER = 5 seconds` and
 `CLASS_BUDGET_WARNING_COOLDOWN = 60 seconds` live in
 `crates/tokeira-storage/src/dsql/connection.rs`; they introduce no configuration fields
-and do not change embedded connection allocations.
+and set no class's connections.
 
-Ground truth for this correction: `ClassBudgets::acquire` records utilization before
-acquiring a permit, and the engine starts one projection worker per partition
-(`crates/tokeira-engine/src/lib.rs`). Idle projection polls can therefore contend for
-the single projection permit. Warning on every occupied-class observation or every
-queued waiter repeats normal polling traffic in the log.
+The engine starts one projection worker per partition (`crates/tokeira-engine/src/lib.rs`),
+and each polls while idle. While every connection is in use, those polls wait for the
+projection class's turn. Warning on every occupied-class observation or every queued
+waiter would repeat normal polling traffic in the log.
 
 Each class owns a mutex-protected, ordered multiset of monotonic waiter start times
-and its last warning time. An RAII registration surrounds a contended semaphore acquisition;
+and its last warning time. An RAII registration surrounds a contended admission;
 completion, failure, and cancellation remove exactly that registration. Each sample
 records the current waiter count and checks the longest pending wait. At 5 seconds
 or more, a sample may reserve a warning only if the last warning was at least 60
@@ -775,16 +774,15 @@ acquisition also samples the class before registering itself. With normally sche
 reporting, pressure first appears between 5 and 10 seconds after a wait begins. No
 per-waiter timer, polling loop, or background task is added. Immediately available
 permits avoid wait registration and its allocation. Recovery removes pending
-wait state but retains the last warning time. Reconfiguration replaces semaphores
-while retaining class pressure state: outstanding old-generation acquisitions remain
-accounted for, and new allocations cannot reset the cooldown. Utilization alone never
-triggers this log. Persistent idle contention may still produce a bounded warning;
-zero warnings from an idle managed cluster is not a guaranteed acceptance condition.
+wait state but retains the last warning time, and a change in the connections the node
+holds cannot reset the cooldown. Utilization alone never triggers this log. Persistent
+idle contention may still produce a bounded warning; zero warnings from an idle managed
+cluster is not a guaranteed acceptance condition.
 
 ##### Property 4: Class pressure warning eligibility and frequency
 
 *For any* sequence of waiter registrations, completions, cancellations, observations,
-and class-budget reconfigurations at monotonic times, each pressure warning SHALL
+and changes in the connections held at monotonic times, each pressure warning SHALL
 have a currently pending acquisition aged at least 5 seconds, and successive warnings
 for the same class SHALL be at least 60 seconds apart. Recovery SHALL remove stale
 pressure without erasing cooldown history; other classes SHALL remain independent.

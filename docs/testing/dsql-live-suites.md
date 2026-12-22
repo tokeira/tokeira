@@ -207,17 +207,17 @@ Run the lane-concurrency check against a **separate freshly migrated disposable
 database**, selected through `TOKEIRA_DSQL_TEST_DATABASE_URL`, or in the
 preparation-sensitive order above, before any suite that leaves a lease. It
 migrates the database, prepares eight homes and acquires all of them with
-fenced writes. Its runtime has one lane and a reservoir target whose `Commit`
-class has three permits, so the lane runs up to three activations of
-different runs at once. It starts three times that many runs and signals each
-eight times, every run concurrently with the others. It asserts that every
-submit is answered, that each run's history holds its start and every signal
-once and in order, and that same-lane commits overlapped without exceeding the
-`Commit` permits. A commit counts from its first statement to its COMMIT, which
-both run while it holds its permit. It deletes and purges every run and
-releases its homes before it ends. `--no-capture` shows one summary line: runs,
-signals, the activation bound, the `Commit` allocation, the peak of concurrent
-commits and the elapsed time.
+fenced writes. Its runtime has one lane and its store holds at most nine
+connections, so the lane runs up to nine activations of different runs at once.
+It starts three times that many runs and signals each eight times, every run
+concurrently with the others. It asserts that every submit is answered, that
+each run's history holds its start and every signal once and in order, and that
+same-lane commits overlapped without exceeding the connections held. A commit
+counts from its first statement to its COMMIT, which both run while it holds its
+connection. It deletes and purges every run and releases its homes before it
+ends. `--no-capture` shows one summary line: runs, signals, the activation
+bound, the connections held, the peak of concurrent commits, the attempts and
+the elapsed time.
 
 ```bash
 cargo nextest run -p tokeira-runtime --features dsql-integration --locked --profile dsql-live --test dsql_lane_concurrency --test-threads 1 --no-capture

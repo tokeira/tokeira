@@ -10,13 +10,13 @@ The scope is:
 
 1. **DSQL Schema DDL** — complete table definitions for all 11 tables across core, delivery, and projection domains, designed from scratch for Tokeira's architecture and DSQL constraints.
 2. **Schema Migration Tooling** — forward-only migration runner that applies DDL separately from runtime DML traffic.
-3. **Connection Pool with Reservoir Pattern** — node-local connection management layered on the official `aurora-dsql-sqlx-connector`, adding reservoir buffering, class-based budget allocation, rate-limited creation, and proactive expiry scanning.
+3. **Connection Pool with Reservoir Pattern** — node-local connection management layered on the official `aurora-dsql-sqlx-connector`, adding reservoir buffering, class-based admission, rate-limited creation, and proactive expiry scanning.
 4. **IAM Token-Refreshing Authentication** — leveraging the official connector's built-in IAM token generation with role separation for admin, runtime, and read-only workloads.
 5. **Primary Key Distribution Strategy** — UUID keys for hot-write tables, composite keys clustering by `run_key`, and fanout/hash dimensions for append-like tables.
 
 The authoritative architecture documents are [050-dsql-storage](../../../docs/architecture/050-dsql-storage.md) and [060-connection-management](../../../docs/architecture/060-connection-management.md). The schema is NOT a port of the temporal-dsql compatibility schema — it is a clean design shaped by DSQL's actual constraints (no BIGSERIAL, no CHECK, no temp tables, UUID PKs, INDEX ASYNC, 3000-row mutation limit, OCC, single database per cluster).
 
-The official `aurora-dsql-sqlx-connector` (v0.1.2) provides automatic IAM token generation, SQLx-based async PostgreSQL connectivity, connection pooling with background token refresh, and OCC retry helpers. What it does NOT provide (and this spec must deliver): reservoir pattern with proactive connection buffering, class-based connection budget allocation, rate-limited connection creation via token-bucket, proactive expiry scanning with guard window, in-flight semaphore for concurrent connection creation, and workload class degradation under pressure.
+The official `aurora-dsql-sqlx-connector` (v0.1.2) provides automatic IAM token generation, SQLx-based async PostgreSQL connectivity, connection pooling with background token refresh, and OCC retry helpers. What it does NOT provide (and this spec must deliver): reservoir pattern with proactive connection buffering, class-based connection admission, rate-limited connection creation via token-bucket, proactive expiry scanning with guard window, in-flight semaphore for concurrent connection creation, and turns for the workload classes under pressure.
 
 ### Phased Delivery
 
@@ -39,8 +39,8 @@ The official `aurora-dsql-sqlx-connector` (v0.1.2) provides automatic IAM token 
 
 - **DSQL**: Amazon Aurora DSQL — a PostgreSQL-compatible serverless distributed SQL database with fixed Repeatable Read isolation and optimistic concurrency control.
 - **DsqlStore**: The production DSQL storage backend to be implemented in `tokeira-storage`, replacing `InMemoryStore` for production deployments.
-- **ConnectionDirector**: The trait in `tokeira-storage/src/api.rs` for class-based connection budget control, enforcing per-class connection limits and open-rate budgets.
-- **DbClass**: Enumerated workload class (Control, Commit, Read, Projection, Maintenance) used for connection budget prioritization. Priority order: Control > Commit > Read > Projection > Maintenance.
+- **ConnectionDirector**: The trait in `tokeira-storage/src/api.rs` for admission to the node's connections by class, with no limit for a class.
+- **DbClass**: Enumerated workload class (Control, Commit, Read, Projection, Maintenance), by which the connection director admits operations. Any class takes any free connection, and while every connection is in use the classes take turns (Requirement 10).
 - **DbPermit**: A held connection permit scoped to a `DbClass`, returned by `ConnectionDirector::acquire`.
 - **Reservoir_Pattern**: Channel-based connection buffer with continuous refiller task, proactive expiry scanner, guard window before hard lifetime cutoff, and in-flight semaphore for managing DSQL connection lifecycle.
 - **Official_Connector**: The `aurora-dsql-sqlx-connector` crate (v0.1.2) from `awslabs/aurora-dsql-connectors` providing SQLx-based DSQL connectivity with IAM token refresh and OCC retry helpers.

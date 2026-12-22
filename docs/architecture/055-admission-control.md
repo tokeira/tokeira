@@ -143,7 +143,7 @@ Examples:
 - archival and repair scans,
 - low-priority sweep work that is not blocking correctness.
 
-This is the first class to slow, pause, or shed under storage or connection pressure.
+This is the first class to slow, pause, or shed under storage pressure. At DSQL's connections only `Projection` yields, with half the turns of any other class. `Maintenance` keeps a full turn, because it includes shard recovery.
 
 ## Edge admission
 

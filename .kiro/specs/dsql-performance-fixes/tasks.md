@@ -150,9 +150,10 @@ Eliminate the artificial serialization bottleneck in compose+DSQL deployments (5
     - Maintain `tokeira_dsql_pool_waiting` gauge (increment before acquire, decrement after)
     - _Requirements: 7.1, 7.2_
 
-  - [ ]* 8.2 Write property test for commit budget isolation (Property 9)
-    - **Property 9: Commit budget isolation from projection**
-    - Saturate projection permits, verify commit permits remain available
+  - [ ]* 8.2 Write property test for Property 9
+    - **Property 9: Projection cannot shut commits out**
+    - Flood projection while every connection is in use, verify the earliest commit is admitted by the time five
+      connections have freed
     - **Validates: Requirements 7.5**
 
 - [x] 9. Generic storage metrics from DSQL path

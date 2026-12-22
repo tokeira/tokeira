@@ -86,10 +86,18 @@ behaviour is involved: connection management is Tokeira's own.
 [shard-placement-membership](../shard-placement-membership/requirements.md) and
 [managed-embedded-dsql](../managed-embedded-dsql/requirements.md), and the class clauses of
 [dsql-performance-fixes](../dsql-performance-fixes/requirements.md),
-[dsql-schema-connection](../dsql-schema-connection/requirements.md) and
-[observability-production](../observability-production/requirements.md). The table under *Contract Policy*
-lists each one. [load-driven-admission](../load-driven-admission/requirements.md) reads the permit wait this spec
-changes. Its validation runs wait on this spec, because a fixed pool decides where `main` overloads.
+[dsql-projection-persistence](../dsql-projection-persistence/requirements.md),
+[dsql-schema-connection](../dsql-schema-connection/requirements.md),
+[dsql-storage-implementation](../dsql-storage-implementation/requirements.md),
+[lane-run-concurrency](../lane-run-concurrency/requirements.md),
+[observability-production](../observability-production/requirements.md),
+[projection-passes](../projection-passes/bugfix.md),
+[projection-visibility](../projection-visibility/requirements.md) and
+[runtime-complete-implementation](../runtime-complete-implementation/requirements.md). The first table of
+siblings under *Contract Policy* lists each one. The second lists the designs, glossaries and documentation
+pages that state the same rules. [load-driven-admission](../load-driven-admission/requirements.md) reads the
+permit wait this spec changes. Its validation runs wait on this spec, because a fixed pool decides where
+`main` overloads.
 
 ## Glossary
 
@@ -263,8 +271,39 @@ Sibling requirements this spec replaces:
 | managed-embedded-dsql | 6.5–6.12 and the default resource envelope | 1.4, 3, 5.3 |
 | managed-embedded-dsql | 6.13: permits for each class | 12 |
 | dsql-performance-fixes | 7.4, 7.5: a connection budget that only commits may use | 12.2, 12.7, 12.10 |
+| dsql-projection-persistence | 4.6: every visibility write takes a `projection` connection | 12.15, 12.16 |
 | dsql-schema-connection | 10.2, 10.3, 10.4, 13.6: class limits that sum to the node's connections, and lower classes refused first | 12 |
+| dsql-storage-implementation | 1.3.5: maintenance stops first, then projection, then reads are throttled | 12.4, 12.7, 12.9, 12.10 |
+| lane-run-concurrency | 5.2, 5.5: a bound on activations taken from the commit class's share | 12.2, and the design's `commit_concurrency_ceiling` |
 | observability-production | 14.1, 14.6, 24.5: a permit count, a saturation ratio and an alert for each class | 12.8, 12.14 |
+| projection-passes | 2.10: connections that belong to the projection class | 12.1, 12.2 |
+| projection-visibility | 6.4, 7.4, 8.7, 9.7, 10.4, 12.8, 13.6, 14.3: every operation of the visibility store takes a `projection` connection | 12.11, 12.15, 12.16 |
+| runtime-complete-implementation | CC.8.2, CC.8.3, CC.8.4: control above every other operation, and maintenance left to fall behind | 12.4, 12.7, 12.9, 14.1 |
+
+Statements elsewhere that this spec replaces. Each document says what holds under it:
+
+| Document | Statement | Replaced by |
+| --- | --- | --- |
+| projection-visibility: constraints, glossary, design, task notes | Every operation uses `projection` | 12.11, 12.15, 12.16 |
+| dsql-projection-persistence: constraints, glossary, design principle | Every operation uses `projection`, which ranks below commits and reads | 12.9, 12.15 |
+| projection-passes design, *Stripe locks*; bounded-visibility-apply design | One lock for each stripe, shared by every store and held for the whole apply | 12.17 |
+| projection-passes design, *Throughput* | Connections that belong to the projection class | 12.1, 12.2 |
+| durable-deadlines-immediate-serving glossary | `maintenance` is served after every other class | 12.4, 12.7 |
+| runtime-sweeper-recovery design | `maintenance` waits behind commits | 12.4, 12.7 |
+| online-upgrades: overview, target state, checkpoint | Conversions, which read in `maintenance`, run behind live traffic | 12.4, 12.7 |
+| dsql-schema-connection: introduction, glossary, design | An order of priority, a limit for each class, and refusal of the lower classes | 12.2, 12.4 |
+| Glossaries of dsql-core-persistence, dsql-shard-leasing, dsql-side-tables and dsql-storage-implementation | An order of priority or a limit for each class | 12.2, 12.4 |
+| dsql-side-tables 12, user story | Reads do not compete with commits for a connection | 12.1, 12.4 |
+| dsql-performance-fixes: glossary, design, task 8.2 | A number of permits for each class | 12.2, 12.4 |
+| observability-production design, *Class Budgets* | One permit for `projection`, and allocations that can change | 12.2, 12.4 |
+| lane-run-concurrency: glossary, target state, design | A number of permits for `commit` | 12.2 |
+| ecs-deployment design, runtime sizing | A node's 32 connections split among the classes | 3, 12.2 |
+| `docs/architecture/065-runtime-auto-tune.md`, *Connection auto-tune*, *DSQL pressure spike*, *Managed degradation order* | A degraded mode that throttles reads first and preserves commit and control | 12.4, 12.7, 12.9 |
+| `docs/architecture/037-dynamic-placement.md`, *Loop A* | Reserves for commits | 12.2 |
+| `docs/architecture/015-configuration.md`, *Bad configuration* | Connections reserved for projector reads | 12.2 |
+| `docs/architecture/055-admission-control.md`, *Class D*; `090-failover-and-recovery.md`, *DSQL connection failure and recovery* | Maintenance gives way first, with projection | 12.7, 12.9 |
+| `docs/testing/dsql-live-suites.md`, the lane-concurrency check | A number of permits for `commit` | 12.2 |
+| `docs/diagrams`: `connection-reservoir.svg`, `authoritative-runtime-server.svg`, `authoritative-runtime-embedded.svg`, `hot-path.svg` | An order of priority and a share for each class | 12.2, 12.4 |
 
 ## Requirements
 
@@ -528,8 +567,9 @@ idle connection and no kind of work can shut another out.
 12. THE Class_Budget SHALL NOT count a connection that is still being opened among the connections the node
     holds.
 13. THE Engine SHALL hold at most one admission at a time for one storage operation.
-14. WHEN operations of one class have waited for a connection at every observation for five minutes, THE
-    engine's shipped alert rules SHALL raise `DsqlClassBudgetSaturation` and name the class.
+14. WHEN operations of one class have waited for a connection on one node at every observation for five
+    minutes, THE engine's shipped alert rules SHALL raise `DsqlClassBudgetSaturation` and name the class and
+    the node's instance.
 15. WHEN a call that a client waits for writes to the visibility store, THE Engine SHALL take each connection
     for `commit`. Such writes are the row of a standalone activity that the call starts or changes, the
     tombstone of a run that it deletes, and the search attributes that it registers, for a new namespace too.

@@ -21,7 +21,7 @@ ever write to that run again. Only data that every node shares has to wait until
 
 Scope:
 
-- the lease mark that makes shards move one way, and the controller that moves them;
+- the marks on leases and ownership claims that make the move one way, and the controller that moves the shards;
 - schema additions made while the older release serves;
 - run data that older nodes can still read, and answers that clients can retry while releases are mixed;
 - shared data, held in its older form until the upgrade is finished;
@@ -33,7 +33,8 @@ Out of scope:
 
 - how a shard is taken over, which `durable-deadlines-immediate-serving` changes. Until then each move pays today's
   acquisition sweep;
-- offering a lost node's shards again, which the `controller-silent-node` spec owns and this spec needs;
+- offering a lost node's shards again, which the `controller-silent-node` spec owns. This work brings it into the 1.32
+  line first;
 - what 1.32 does once it serves. That is Temporal v1.32.0 behaviour, owned by the 1.32 work.
 
 Temporal v1.32.0 is the behavioural reference (AGENTS.md §8). History stays the authority (AGENTS.md §3). The kernel
@@ -59,6 +60,7 @@ doesn't change (AGENTS.md §2). No system workflow is involved: every record her
 - **Lease**: a shard's row in `shard_lease`: owner, epoch and expiry. A fleet node's writes to a run fail once the epoch
   has moved (`bundle-lease-fence`). The autoscaler holds one lease of its own to elect a leader, which covers no run.
 - **Marked lease**: a lease that records the data version of the node that took it, in a way that 0.9.x can't undo.
+- **Places free**: how many more shards a new node can recover now, out of the ten that it recovers at once.
 - **Moved shard, moved run**: a shard whose lease is marked, and a run on it.
 - **The move**: the time from the first marked lease to the last.
 - **Schema ledger**: the `schema_version` and `schema_compatibility` rows that every release checks when it starts.
@@ -66,8 +68,9 @@ doesn't change (AGENTS.md §2). No system workflow is involved: every record her
 - **State section**: an optional, tagged part of a run's stored state. A reader skips a tag it doesn't know.
 - **Refusing envelope**: a version tag on stored bytes that makes an older release refuse all of them.
 - **Finished**: said of an upgrade when every shard has moved and no old node has been heard from for 60 seconds.
-- **Ownership claim**: the row of `tokeira_control_lease` that a process running alone holds (`single-node-claim`,
-  `managed-embedded-dsql`).
+- **Ownership claim**: the row of `tokeira_control_lease` that a process running alone holds: `tokeirad-owner` for a
+  `tokeirad`, `embedded-owner` for an embedded engine (`single-node-claim`, `managed-embedded-dsql`).
+- **Marked claim**: an ownership claim in a form that 0.9.x reads as held by another process, always.
 - **Successor**: a process started beside a process running alone, to take its place.
 - **Unresolved run**: a run whose Text value the visibility pass can't recover from verified evidence.
 
@@ -89,8 +92,18 @@ Outside the documented order:
 |---|---|
 | New nodes are started before the controllers are replaced | They take no shard and report not ready. The old nodes keep serving |
 | New nodes replace old ones one at a time | The first new node reports not ready, because there are fewer new nodes than old. The rollout halts and the old nodes keep serving |
+| New nodes are started while a process running alone serves the store | They take no shard, report not ready and name that process. It keeps serving |
+| An old node stays connected to a controller of the older release | Its shards don't move, and it goes on serving them. After a minute the new nodes name the shards and the node |
 | An old node is stopped before its shards have moved | Its shards wait as they do after a crash: until its leases lapse, 30 seconds after its last renewal, then a take and a sweep |
 | The last new node is lost during the move | The shards that have moved wait for another new node. Old nodes can never take them |
+| A 0.9.x process running alone is started or is waiting when the first shard moves | It refuses. A `tokeirad` that was already waiting for its claim does so after at most 80 seconds |
+
+A shard is silent for its own move only: a new node recovers up to ten shards side by side, and a shard that has to wait
+for a place stays with its old node until there is one.
+
+Until the upgrade is finished, 1.32 also refuses a few calls with an answer that clients retry (Requirement 12.6). A
+fleet's upgrade is finished about a minute after its last old node has gone, so old nodes that are left running keep
+those calls refused. For a process running alone it is finished once it holds every shard.
 
 What stops answering when a **process running alone** is upgraded from 0.9.x is the whole service, for the sum of:
 
@@ -105,9 +118,14 @@ That is about 1 to 3 minutes. If the old process is killed or crashes before it 
 seconds until the claim expires, a fixed wait of 5 minutes, and the sweep: about 6 to 8 minutes. An embedded engine has
 the same gap when its host is replaced.
 
-**The point of no return** is the write that records 1.32's migrations in the ledger, just before the first marked
-lease. Before it, removing 1.32 is enough and 0.9.x carries on. After it, 0.9.x refuses to start, and going back means
-restoring a backup and losing what was written since.
+Two things come before that gap. Behind a load balancer, a successor that is ready gets a share of the calls while the
+old process still serves, and answers UNAVAILABLE, so those calls are retried and take longer. And on one host the two
+processes need ports of their own. Where there is only one port, the old process has to stop first, and the start of the
+new one adds to the gap.
+
+**The point of no return** is the write that records 1.32's migrations in the ledger and marks both ownership claims,
+just before the first marked lease. Before it, removing 1.32 is enough and 0.9.x carries on. After it, no 0.9.x process
+can start serving, and going back means restoring a backup and losing what was written since.
 
 ## Evidence From Current Code
 
@@ -121,8 +139,8 @@ tip". All of it comes from reading code, except the times, which come from live 
   `RENEW_LEASE`, `RELEASE_LEASE`, `crates/tokeira-storage/src/dsql/run_repository/leases.rs`). A node's owner name is a
   random id made at each start.
 - **A process running alone releases every lease when it starts,** whoever holds it, by reading each owner and epoch
-  first (`self_assign_dsql_shards`, `crates/tokeira-engine/src/lib.rs`). So a mark alone doesn't stop such a process.
-  The schema ledger does, because it is checked earlier.
+  first (`self_assign_dsql_shards`, `crates/tokeira-engine/src/lib.rs`). So a mark on the lease alone doesn't stop such
+  a process. Its ownership claim has to.
 - **The controller offers only shards without an owner,** and spreads them over every node that has registered, whatever
   its release (`compute_desired_placement`, `crates/tokeira-controller/src/placement.rs`). It never asks a node to give
   a shard up, although nodes obey such a request (`apply_desired_placement`,
@@ -131,6 +149,16 @@ tip". All of it comes from reading code, except the times, which come from live 
   `crates/tokeira-controller/src/membership.rs`; `shard-placement-membership` requirement 1.1).
 - **A node reports its release when it registers,** in `RuntimeRegistration.version`, and nothing uses it. No message
   tells a node which release its controller runs (`proto/tokeira/internal/controller/v1/controller.proto`).
+- **A node reads its next message only when the last one is done.** Its stream loop waits for every take and sweep of a
+  directive, and sends no heartbeat meanwhile. A refused take ends the stream, and the wait before the next one doubles
+  up to 30 seconds and never starts again. A node gives shards up one after another (`run_stream`,
+  `apply_desired_placement`, `crates/tokeira-runtime/src/membership.rs`; the same loop at the tip and at `a721223f`).
+- **A node whose stream ends without an error never connects again** (`MembershipClient::run`, same file; the same at
+  the tip and at `a721223f`). Today's controller never ends one that way. It waits for open streams when it stops
+  (`serve_with_graceful_shutdown`, `apps/tokeira-controller/src/main.rs`), and they never end, so it runs until the
+  platform kills it and the node sees a broken connection.
+- **With `controller-silent-node`, a lease row with an owner counts as owned** until it has stood unchanged for 30
+  seconds, whatever its expiry says (`LapseWatch`, `crates/tokeira-controller/src/placement.rs` at `a721223f`).
 - **Writes to a run are fenced.** Each reads its lease row `FOR KEY SHARE` and checks owner and epoch (`FENCE_READ`,
   `crates/tokeira-storage/src/dsql/run_repository/mod.rs`). A process running alone writes without a fence.
 
@@ -145,7 +173,8 @@ tip". All of it comes from reading code, except the times, which come from live 
 - **Routes can be 30 seconds old.** The controller sends one snapshot and ends the stream, and the node reconnects after
   1 to 30 seconds (`subscribe_routing`, `crates/tokeira-controller/src/connect_service.rs`;
   `crates/tokeira-edge/src/routing_cache.rs`). With no route, a node treats the run as its own (`route_workflow`,
-  `crates/tokeira-edge/src/routing.rs`; the same at the tip).
+  `crates/tokeira-edge/src/routing.rs`; the same at the tip). A node that is told "not the owner" drops that shard's
+  route (`invalidate_bundle`, `crates/tokeira-edge/src/routing_cache.rs`).
 - **Some calls make no ownership check,** for example activity options, pause and reset, activity replies by ID, and
   workflow options (`crates/tokeira-edge/src/workflow_service.rs`).
 - **A write loads the run before it checks ownership** (`command_home`, `crates/tokeira-runtime/src/runtime/commit.rs`).
@@ -157,6 +186,15 @@ tip". All of it comes from reading code, except the times, which come from live 
 - **State.** It reads the `TKW4` envelope and earlier, and skips a state section whose tag it doesn't know
   (`apply_state_extension`, `crates/tokeira-storage/src/codec.rs`). At the tip every close writes `TKW6`, and some open
   runs write `TKW5` or `TKW6` (`HotState`, same file). Both are refusing envelopes, and no release has written either.
+- **Payload metadata.** It decodes each value as text, so one value that isn't UTF-8 makes it refuse the whole record.
+  At the tip a value is kept as bytes (`crates/tokeira-types/src/payload.rs`). Payloads sit in a run's state (memo,
+  heartbeat details, last failure, last result, signal input), in a projection entry and a visibility row (the memo),
+  and in a worker deployment (version metadata, compute configuration). One such projection entry stops its partition,
+  and one such row fails the whole list (`decode_projection_rows`, `crates/tokeira-storage/src/dsql/projection_log.rs`;
+  `row_to_execution`, `crates/tokeira-projection/src/dsql_store.rs`). 0.9.1 itself replaces such bytes with replacement
+  characters when it accepts the payload (`payload_to_domain`, `crates/tokeira-proto/src/conversions/common.rs`).
+- **Versioning overrides.** It refuses a state that holds one of the two kinds the tip adds: one-time, and pinned with a
+  behaviour the server doesn't recognise (`VersioningOverride`, `crates/tokeira-kernel/src/state.rs` at the tip).
 - **History.** It reads `TKH2` and earlier. At the tip, a run whose worker sends its version, as the Go SDK's does, has
   `TKH3` batches.
 - **Workflow task discovery stops at a run it can't read.** The error ends the page, and the next pass starts again at
@@ -167,8 +205,16 @@ tip". All of it comes from reading code, except the times, which come from live 
   (`crates/tokeira-runtime/src/outbound/driver.rs`).
 - **Namespaces.** It reads document version 1 only, and one version 2 row fails the whole listing. At the tip every
   create or update writes version 2, and the version 1 encoder still exists (`crates/tokeira-storage/src/namespace.rs`).
-- **Standalone activities have no shard.** Every node works on all of them
-  (`crates/tokeira-runtime/src/chasm/rebuild.rs`).
+- **Standalone activities have no shard.** Every node works on all of them, and writes them back
+  (`crates/tokeira-runtime/src/chasm/rebuild.rs`, `crates/tokeira-runtime/src/chasm/engine.rs`). The tip writes a
+  failure to a new field, tag 45, and clears the one that 0.9.1 reads, tag 24. 0.9.1 then answers with the message
+  alone, and drops every field it doesn't know, tags 41 to 47, when it writes the activity back
+  (`crates/tokeira-chasm-activity/src/state.rs` and `statemachine.rs`, both releases).
+- **Worker deployments.** It reads one that the tip wrote, and drops the suffix with per-queue routes and the public
+  conflict token when it writes the deployment back. It does the same to the last provider check of a compute controller
+  (`crates/tokeira-storage/src/dsql/codec.rs`, both releases).
+- **Schedules and batch operations.** 1.32 stores them in SQL tables of their own, which 0.9.1 never reads, so they
+  can't stop its start.
 
 **The schema**
 
@@ -185,9 +231,16 @@ tip". All of it comes from reading code, except the times, which come from live 
   its claim (`crates/tokeira-engine/src/lib.rs`). A worker poll lasts up to 60 seconds
   (`crates/tokeira-edge/src/long_poll.rs`). A stopping fleet node still obeys its controller until its open requests
   end.
-- **How the claim changes hands.** It lasts 60 seconds. A new process tries every 5 seconds for 80 seconds, then
-  refuses. Whoever takes a claim that expired waits 5 minutes before it admits work (`EXPIRED_TAKEOVER_QUIESCENCE`,
-  `crates/tokeira-storage/src/dsql/control_lease.rs`; `crates/tokeira-engine/src/node_claim.rs`).
+- **How the claim changes hands.** It lasts 60 seconds. A new `tokeirad` tries every 5 seconds for 80 seconds, then
+  refuses. An embedded engine tries once and refuses. Whoever takes a claim that expired waits 5 minutes before it
+  admits work (`EXPIRED_TAKEOVER_QUIESCENCE`, `crates/tokeira-storage/src/dsql/control_lease.rs`;
+  `crates/tokeira-engine/src/node_claim.rs`; `acquire_embedded_ownership`, `crates/tokeira-engine/src/lib.rs`).
+- **The ledger is checked before the claim, and not again.** So a `tokeirad` that is waiting for the claim when the
+  ledger changes would still take a claim that is released to it, then every lease, and serve
+  (`check_distributed_schema` and `take_node_claim`, `crates/tokeira-engine/src/lib.rs`).
+- **A held claim** is a row with an owner whose `expires_at` hasn't passed (`acquisition_outcome`,
+  `crates/tokeira-storage/src/dsql/control_lease.rs`). A fleet doesn't look at it. A process running alone doesn't renew
+  its leases, so 30 seconds after its start they look abandoned, although it goes on writing.
 
 **Everything else this spec relies on**
 
@@ -241,16 +294,28 @@ older controller, no restart and no late node can undo a move.
 1. WHEN a node of 1.32 or later takes a shard's lease, THE node SHALL record its data version in the row, keep the real
    expiry in a column that 0.9.x doesn't read, and leave in `lease_expiry` a time that 0.9.x never sees pass.
 2. WHEN that node renews the lease, THE node SHALL move only the real expiry.
-3. WHEN that node releases the lease, THE node SHALL leave an owner name in the row, and let the real expiry pass at
-   once.
+3. WHEN that node releases the lease, THE node SHALL leave an owner name in the row, clear its endpoint, and set the
+   real expiry to one fixed past date. EVERY reader of 1.32 SHALL take that date to mean that the lease is free now, so
+   that no clock and no waiting is involved.
 4. THE node SHALL take a lease only if the lease's data version is at or below its own, and the lease has no owner or
    its expiry has passed. For a marked lease that is the real expiry.
 5. EVERY take SHALL advance the epoch, except an owner's own refresh of a lease that hasn't expired. Every write of a
    fleet node to a run SHALL CONTINUE TO be fenced by owner and epoch.
-6. WHILE a lease is marked, no take of 0.9.x SHALL change the row, and no refresh, renewal or release of 0.9.x SHALL
-   change it unless it names the marked lease's own owner.
+6. WHILE a lease is marked, no 0.9.x process SHALL change the row. The row itself SHALL refuse every take of 0.9.x, and
+   every refresh, renewal and release under another owner's name. Criterion 10 SHALL keep out the one 0.9.x process that
+   releases leases under the owner names it reads: one running alone.
 7. THE data version of a lease SHALL never fall.
 8. THE autoscaler's leader lease SHALL NOT be marked.
+9. WHEN 1.32 records its migrations in the ledger, THE same transaction SHALL mark both ownership claims,
+   `tokeirad-owner` and `embedded-owner`: an owner name that is never cleared again, an `expires_at` that 0.9.x never
+   sees pass, and the real expiry and the data version in columns that 0.9.x doesn't read.
+10. WHILE a claim is marked, no 0.9.x process SHALL take it, and a process that passed its schema check before the
+    ledger changed SHALL be refused like any other. A process of 1.32 or later SHALL take it only if its data version is
+    at or below the process's own.
+11. WHILE another process holds either ownership claim, and for 5 minutes after either has expired without a release,
+    1.32 SHALL NOT record the ledger, and so SHALL take no marked lease.
+12. THE 1.32 release SHALL treat the two ownership claims as one: a process running alone SHALL take its own only while
+    no other process holds either.
 
 ### Requirement 3: The point of no return is one recorded moment
 
@@ -260,10 +325,11 @@ the release before it and have a backup ready after it.
 #### Acceptance Criteria
 
 1. UNTIL 1.32's migrations are recorded in the ledger, THE store SHALL hold nothing that stops 0.9.x, and 0.9.x SHALL
-   start and serve on it.
+   start and serve on it. An ownership claim that 1.32 takes and releases before then SHALL keep the form of 0.9.x.
 2. BEFORE any node takes a marked lease on a store from 0.9.x, THE node SHALL make sure that every migration of its
    release is recorded in the ledger.
-3. WHEN those rows are recorded, 0.9.x SHALL refuse to start. Its own check does this for any migration above V136.
+3. WHEN those rows are recorded, 0.9.x SHALL refuse to start. Its own check does this for any migration above V136, and
+   the marked claims do it for a process running alone that had already passed the check.
 4. WHEN several nodes record those rows at once, or one is interrupted, THE ledger SHALL end with the same rows as if
    one node had recorded them.
 5. WHEN a process is about to record them, THE process SHALL log that from now on going back means restoring a backup.
@@ -295,31 +361,43 @@ schema change adds nothing to the time that a shard or a process is silent.
 10. THE 1.32 release SHALL NOT drop a table, a column or an index. A later release SHALL drop one only after its own
     upgrade is finished.
 
-### Requirement 5: The controller moves shards one way
+### Requirement 5: Shards move one way, side by side
 
-**User Story:** As an operator, I want the controller to move every shard to the new nodes in one sweep, so that
-releases are mixed for minutes and no new node is left to carry the whole load.
+**User Story:** As an operator, I want the controllers to move every shard to the new nodes in one sweep, several at a
+time, so that releases are mixed for minutes, no new node is left to carry the whole load, and no shard waits behind
+another.
 
 #### Acceptance Criteria
 
 1. WHEN a node of 1.32 or later registers, THE node SHALL report its data version. A node that reports none SHALL count
    as an old node.
-2. THE controller SHALL record in the store each node that is connected to it, with its data version and the time, by
-   the store's clock, at which it was last heard from.
+2. THE controller SHALL record in the store each node that is connected to it, with its data version, its places free,
+   and the time, by the store's clock, at which it was last heard from.
 3. EVERY controller SHALL take its decisions about the move from those rows and the lease rows, so that controllers
    running side by side decide alike.
-4. WHILE no lease is marked and the store shows fewer live new nodes than live old nodes, THE controller SHALL offer no
-   shard to a new node, and SHALL place shards on the old nodes as 0.9.1's controller does.
-5. WHEN the store has shown at least as many live new nodes as live old nodes for 30 seconds, or a live old node is lost
-   in that time, or no old node is live, THE controller SHALL begin the move.
+4. WHILE no lease is marked, and the store shows fewer live new nodes than live old nodes or an ownership claim that
+   Requirement 2.11 waits for, THE controller SHALL offer no shard to a new node, and SHALL place shards on the old
+   nodes as 0.9.1's controller does.
+5. WHEN neither has been so for 30 seconds, or a live old node is lost in that time, or no old node is live, THE
+   controller SHALL begin the move, unless such a claim is held.
 6. WHEN the move has begun, THE controller SHALL offer shards to new nodes only, until every shard has moved, and SHALL
    NOT go back.
-7. THE controller SHALL ask an old node to give up a shard only when the shard's next owner has a place free among the
-   shards it takes at once.
-8. WHEN a shard is given up or its lease lapses during the move, THE controller SHALL offer it to its next owner within
-   250 milliseconds.
+7. THE controller SHALL ask each old node that it hears to give up a shard only when the shard's next owner has a place
+   free, whichever controller hears that next owner.
+8. WHEN a shard is given up or its lease lapses during the move, THE controller that hears its next owner SHALL offer it
+   to that node within 250 milliseconds. IF the shard is still free after 2 seconds, THEN every controller SHALL offer
+   it to a new node of its own with a place free. At any other time, THE controller SHALL offer a shard that was given
+   up on its next pass.
 9. IF an old node is stopped or lost while it owns shards, THEN THE controller SHALL offer them to new nodes once their
    leases have lapsed, as `controller-silent-node` requires for any lost node.
+10. WHEN a 1.32 node is offered shards, THE node SHALL take and recover up to ten side by side, none waiting for
+    another's recovery, and SHALL go on reading its stream and sending heartbeats.
+11. IF a take is refused, THEN THE node SHALL drop that offer, keep its stream, and show in its next heartbeat which
+    shards it owns.
+12. WHEN a node's stream ends for any reason but the node's own stop, with an error or without one, THE 1.32 node SHALL
+    connect again. THE wait before that SHALL start from its shortest after a stream that worked.
+13. THE 1.32 controller SHALL end a node's stream only with an error status, when it stops as well, because a 0.9.1 node
+    that sees a stream end without one never connects again.
 
 ### Requirement 6: A new node takes nothing from an older controller
 
@@ -342,15 +420,17 @@ retries and not the length of the rollout.
 
 #### Acceptance Criteria
 
-1. WHILE the store shows fewer live new nodes than live old nodes and no lease is marked, THE new nodes SHALL report not
-   ready, and give both counts as the reason.
-2. WHEN there are enough new nodes, THE new nodes SHALL report ready, so that a load balancer sends them clients before
-   the first shard moves.
+1. WHILE no lease is marked, and the store shows fewer live new nodes than live old nodes or an ownership claim that
+   Requirement 2.11 waits for, THE new nodes SHALL report not ready, and give both counts or the claim's holder as the
+   reason.
+2. WHEN neither is so, THE new nodes SHALL report ready, so that a load balancer sends them clients before the first
+   shard moves.
 3. THE upgrade documentation SHALL say that the old nodes must stay until the new release reports that every shard has
    moved, that up to twice the nodes run in that time, and what a platform that removes them earlier costs.
 4. WHEN a shard's owner changes, THE controller SHALL send the change on every open routing stream at once.
 5. WHILE a shard is between owners, THE controller SHALL name its next owner in the routes, so that an old node answers
-   UNAVAILABLE and doesn't treat the shard's runs as its own.
+   UNAVAILABLE and doesn't treat the shard's runs as its own. WHEN the next owner has taken the shard, THE controller
+   SHALL send its route again, because a node that asked too early has dropped it.
 6. WHILE no upgrade is under way, THE node's readiness SHALL CONTINUE TO mean what it means today.
 
 ### Requirement 8: The operator sees where the upgrade stands
@@ -362,11 +442,13 @@ I know when to act without running a command.
 
 1. THE nodes and THE controller SHALL export as metrics the number of shards, the number of shards that have moved, and
    whether the upgrade is finished.
-2. WHILE an upgrade is under way, THE readiness answer SHALL say what is awaited: new controllers, more new nodes, or
-   the shards that haven't moved.
+2. WHILE an upgrade is under way, THE readiness answer SHALL say what is awaited: new controllers, more new nodes, the
+   end of a process running alone, or the shards that haven't moved.
 3. THE process SHALL log when it prepares the schema, when it passes the point of no return, when every shard has moved,
    and when the upgrade is finished.
 4. WHEN every shard has moved, THE log SHALL say that the old nodes can be removed.
+5. WHEN no shard has moved for a minute while some haven't, THE readiness answer and a log line SHALL name the shards
+   left and their owners, and say of each owner whether a controller of the new release hears it.
 
 ### Requirement 9: Old nodes can read moved runs
 
@@ -377,15 +459,19 @@ shards and task discovery go on while releases are mixed.
 
 1. THE 1.32 release SHALL store every new part of a run's state in optional state sections, and SHALL NOT write a
    refusing envelope for state.
-2. WHEN 0.9.1's decoder reads a state that 1.32 wrote, THE decoder SHALL return the state without the new sections.
-   Requirement 12 holds back the values that have no 0.9.1 form, and a buffered event of a new kind is the one
-   exception.
+2. WHEN 0.9.1's decoder reads a state that 1.32 wrote before the upgrade was finished, THE decoder SHALL return the
+   state without the new sections. Requirement 12.6 holds back the values that have no 0.9.1 form, criterion 7 gives
+   payload metadata one, and a state with a buffered event of a new kind is the only one that 0.9.1 refuses.
 3. WHERE a state derives a workflow task row, THE state SHALL be one that 0.9.1's decoder reads, so that no run can stop
    an old node's task discovery.
 4. THE 1.32 release SHALL write new forms of history events at once.
 5. THE 1.32 release SHALL read every form that 0.9.x wrote.
 6. WHEN a 1.32 node has taken a shard, THE shard's work rows SHALL be the ones that 1.32 derives from each run's state,
    whatever 0.9.1 had written.
+7. WHILE the upgrade isn't finished, THE 1.32 release SHALL store a payload metadata value that isn't UTF-8 as the text
+   that 0.9.1 makes of it, wherever 0.9.1 reads payloads from a run's state, a projection entry or a visibility row, and
+   SHALL keep the exact bytes in a state section. Every answer of a 1.32 node from the run's state or history SHALL give
+   the exact bytes.
 
 ### Requirement 10: Work between shards is late and never lost
 
@@ -414,7 +500,8 @@ never looks like a permanent failure.
    UNAVAILABLE.
 4. A process running alone SHALL CONTINUE TO treat every shard as its own.
 5. THE upgrade documentation SHALL say that while releases are mixed, an old node can answer INTERNAL to a history read
-   of a moved run, for up to 30 seconds after the controllers are replaced.
+   of a moved run while its route is old or missing: for up to 30 seconds after the controller that it used has ended,
+   and for a moment while that shard moves.
 
 ### Requirement 12: Shared data waits until the upgrade is finished
 
@@ -425,18 +512,39 @@ that one write from a new node can't stop the old ones.
 
 1. THE upgrade of a fleet SHALL be finished when both of these hold: every shard's lease is marked with the new data
    version, and no controller has heard from an old node for 60 seconds.
-2. ONLY a controller that has itself been running for at least 60 seconds SHALL judge the second fact.
+2. ONLY a controller that has itself been running for at least 180 seconds SHALL judge the second fact. That covers a
+   stop timeout of up to 120 seconds, after which a platform kills a 0.9.x controller, and the 30 seconds that its nodes
+   may take to connect to another. THE upgrade documentation SHALL give the 120 seconds as the longest stop timeout for
+   the older controllers.
 3. THE upgrade of a process running alone SHALL be finished when it holds the ownership claim and every shard's lease is
    marked.
 4. WHEN the upgrade is finished, THE release SHALL record that once, in a row guarded by compare-and-swap, and SHALL
    never withdraw it.
 5. WHILE the upgrade isn't finished, THE 1.32 release SHALL write namespace documents in version 1.
-6. WHILE the upgrade isn't finished, THE 1.32 release SHALL refuse to deprecate a namespace, to start a standalone
-   activity with a start delay, to remove a search attribute, and to set a one-time versioning override.
+6. WHILE the upgrade isn't finished, THE 1.32 release SHALL refuse a call that would:
+   - deprecate a namespace;
+   - start a standalone activity with a start delay;
+   - remove a search attribute;
+   - set a one-time versioning override, or a pinned one with a behaviour that 1.32 doesn't recognise;
+   - set the current or the ramping version of a worker deployment (`SetWorkerDeploymentCurrentVersion`,
+     `SetWorkerDeploymentRampingVersion`), if a task queue would keep a route that 0.9.1's form of the deployment can't
+     hold;
+   - store payload metadata that isn't UTF-8 in a worker deployment version (`CreateWorkerDeploymentVersion`,
+     `UpdateWorkerDeploymentVersionMetadata`, `UpdateWorkerDeploymentVersionComputeConfig`);
+   - check the stored compute configuration of a worker deployment version
+     (`ValidateWorkerDeploymentVersionComputeConfig` without changes), because its result has to be stored.
 7. EACH of those refusals SHALL be UNAVAILABLE, and say that the upgrade isn't finished.
 8. WHILE the upgrade isn't finished, THE 1.32 release SHALL record a workflow task failure that a worker reports with
    the cause that 0.9.1 records for it.
 9. WHEN the upgrade is finished, THE nodes SHALL use the new forms within 5 seconds, without a restart.
+10. WHILE the upgrade isn't finished, THE 1.32 release SHALL store the failure of a standalone activity that closes in
+    the field that 0.9.1 reads as well, so that an old node answers and calls back with the whole failure. AFTER an old
+    node has written the activity back, 1.32 SHALL give the same outcome, and SHALL treat what 0.9.1 has dropped as it
+    treats an activity that 0.9.1 ran.
+11. WHILE the upgrade isn't finished, THE 1.32 release SHALL write worker deployments and compute controllers in 0.9.1's
+    form, which an old node can write back without loss, and SHALL answer from them as 0.9.1 does: a deployment's
+    conflict token changes with every write, a task queue's route comes from the deployment's own fields, and no compute
+    provider is checked.
 
 ### Requirement 13: Visibility is rebuilt while serving
 
@@ -490,13 +598,15 @@ holds back the store.
 3. WHILE a successor waits, THE successor SHALL try to take the claim every 250 milliseconds, SHALL NOT give up, and
    SHALL say that it is waiting for the old process to stop.
 4. WHEN a successor is prepared, THE successor SHALL listen and report ready, so that a platform that waits for the new
-   process can stop the old one, and SHALL answer UNAVAILABLE for each shard that it hasn't recovered.
-5. WHEN the successor holds the claim, THE successor SHALL record the ledger rows, take the leases, and answer for each
-   shard as soon as that shard is recovered.
+   process can stop the old one, and SHALL answer UNAVAILABLE for each shard that it hasn't recovered. THE upgrade
+   documentation SHALL say that a load balancer then sends it calls that fail and are retried before the gap begins, and
+   that two processes on one host need ports of their own.
+5. WHEN the successor holds the claim, THE successor SHALL record the ledger rows with the marks on both claims, take
+   the leases, and answer for each shard as soon as that shard is recovered.
 6. WHILE another process holds the claim, a process that wasn't started as a successor SHALL CONTINUE TO refuse after
    its acquire window, so that an accidental start doesn't upgrade a store in use.
 7. WHEN a claim expired without a release, THE process that takes it SHALL CONTINUE TO wait 5 minutes before it admits
-   work.
+   work, and before it records the ledger.
 8. THE upgrade documentation SHALL tell the operator to allow the old process at least 100 seconds to stop, and what a
    kill before that costs.
 9. THE upgrade documentation SHALL say that starting 1.32 on a store that no process is using upgrades it, with no
@@ -510,12 +620,20 @@ so that the long wait for open polls happens once.
 
 #### Acceptance Criteria
 
-1. WHEN a successor finds the claim held by a process of 1.32 or later, THE successor SHALL write a handover request on
-   the claim row.
-2. WHEN a process of 1.32 or later sees a handover request on its next renewal, or is asked to stop, THE process SHALL
-   stop admitting work, end its open worker polls with an empty answer, drain its commits for at most 5 seconds, close
-   its listener and release the claim.
-3. AT most one process SHALL admit work at any time.
+1. WHEN a successor starts while a process of 1.32 or later, of an older release than its own, holds the claim, THE
+   successor SHALL write a handover request on the claim row, and SHALL write the request's time again every 5 seconds
+   while it waits.
+2. THE successor SHALL ask only the process that held the claim when the successor started. IF another process takes the
+   claim before it, THEN THE successor SHALL wait and ask nobody.
+3. WHEN a process of 1.32 or later sees on a renewal a request that is at most 15 seconds old by the store's clock, or
+   is asked to stop, THE process SHALL stop admitting work, end its open worker polls with an empty answer, drain its
+   commits for at most 5 seconds, close its listener and release the claim. IT SHALL ignore an older request, and any
+   request while its own recovery of the shards isn't over.
+4. WHEN a process takes the claim, THE same write SHALL clear the request.
+5. WHEN a process has released the claim because of a request, THE process SHALL keep running, report not ready, admit
+   nothing and ask nobody, until it is stopped. IF nobody has taken the claim 10 seconds after that release, THEN THE
+   process SHALL take it back and serve. A process that was asked to stop SHALL exit.
+6. AT most one process SHALL admit work at any time.
 
 ### Requirement 17: Schedules and batch operations of 0.9.x end with their process
 
@@ -536,6 +654,9 @@ won't survive, so that I can save them and create them again.
 5. THE documentation SHALL say that a batch operation that is cut short leaves the runs it has reached changed, and that
    a repeated one can act on those runs again.
 6. THE 1.32 release SHALL NOT read schedules or batch operations from a 0.9.x process.
+7. THE 1.32 release SHALL keep its own schedules and batch operations in tables that 0.9.x doesn't read, so that none of
+   them stops a start of 0.9.x. THE documentation SHALL say that 0.9.x doesn't see a schedule created on 1.32, should
+   1.32 be withdrawn before the point of no return.
 
 ### Requirement 18: The conversions from before 0.7.0 are retired
 
@@ -563,7 +684,7 @@ on one mechanism.
    and SHALL list each new form in its spec.
 2. A release that does neither SHALL keep the data version, so that a fleet can move to it and back freely.
 3. WHEN a release raises the data version, Requirements 2 to 12 SHALL hold for it, with the release before it in the
-   place of 0.9.x.
+   place of 0.9.x. What they say about 0.9.1's own forms and code SHALL be read as that release's.
 4. IF the upgrade to the data version before its own isn't finished, THEN a process SHALL refuse to start and name that
    upgrade.
 5. THE test suite SHALL read what the release writes with the previous release's own decoders, and SHALL fail when a new
@@ -577,10 +698,12 @@ work relies on it, so that the design rests on evidence.
 #### Acceptance Criteria
 
 1. THE implementation SHALL show, on a throwaway cluster deleted afterwards, that no statement of 0.9.1's lease code
-   changes a marked lease under an owner name other than its own, in any order with a 1.32 take, renewal and release.
+   changes a marked lease under an owner name other than its own, in any order with a 1.32 take, renewal and release,
+   and that no statement of its claim code takes a marked claim, in any order with the transaction that marks it.
 2. THE implementation SHALL show there that a write fenced by the epoch from before a take fails after it.
 3. THE implementation SHALL show there that `v0.9.1` binaries start and serve while 1.32's migrations are being prepared
-   and afterwards, and how many of their transactions are retried.
+   and afterwards, how many of their transactions are retried, whether a node gives up a shard, and how many connections
+   the cluster holds.
 4. THE results SHALL be recorded in the design before any later task relies on them.
 
 ### Requirement 21: The upgrade is proven from a real 0.9.1
@@ -601,8 +724,10 @@ so that its first run isn't on an operator's data.
 4. AFTER the upgrade, runs that 0.9.1 started SHALL complete under 1.32, their histories SHALL read back unchanged, and
    no work between shards SHALL be missing or doubled.
 5. THE proof SHALL make each mistake that the Target State lists, and check its effect: new nodes before the
-   controllers, one node at a time, an old node stopped early, a `v0.9.1` node restarted during the move, a second
-   controller, and a process running alone that is killed.
+   controllers, one node at a time, new nodes while a process running alone serves, an old node stopped early, a
+   `v0.9.1` node restarted during the move, an old node that only a `v0.9.1` controller hears, and a process running
+   alone that is killed. IT SHALL also run two controllers with the old nodes on one and the new nodes on the other, and
+   a second `v0.9.1` process that waits for the claim when the successor takes it.
 6. THE proof SHALL withdraw 1.32 before the point of no return and show that 0.9.1 carries on, and SHALL restore a
    backup after it and show that 0.9.1 serves it.
 

@@ -8,13 +8,17 @@ upgrade command. One rule makes it safe: **a shard moves to the new release once
 The parts, and what each one is for:
 
 1. **A mark on the lease row** keeps every older node off a moved shard, whatever an old controller or a late node does.
-2. **The controller** moves the shards, and starts only when enough new nodes are running to carry them.
+   A mark on the two ownership claims keeps out an older process running alone.
+2. **The controllers** move the shards, and start only when enough new nodes are running to carry them. A new node takes
+   up to ten side by side.
 3. **The schema grows early and its ledger rows come last.** Older nodes can restart until the first shard moves.
 4. **New run data goes into sections that 0.9.1 skips.** Old nodes can still read a moved run, which they need for work
    between shards and for task discovery.
-5. **Data that every node shares keeps its 0.9.1 form** until two facts in the store say that no old node is left.
+5. **Data that every node shares keeps its 0.9.1 form** until two facts in the store say that no old node is left. Until
+   then a few calls are refused with an answer that clients retry (Requirement 12.6).
 6. **Visibility is rebuilt in the background** after the last shard has moved.
-7. **A process running alone** can't use the first two parts. Its successor prepares beside it and waits for its claim.
+7. **A process running alone** has nobody to move its shards to. Its successor prepares beside it and waits for its
+   claim.
 
 A fleet keeps answering, except for each shard during its own move. A process running alone and an embedded engine have
 a gap of about 1 to 3 minutes when they leave 0.9.x (Requirement 15).
@@ -27,10 +31,11 @@ What is stated here about 0.9.1 and about the campaign branch comes from reading
 **Needs:**
 
 - **`controller-silent-node`**, so that a lost node's shards are offered again once their leases lapse, about 35 seconds
-  after its last renewal. 0.9.1's controller never offers them.
+  after its last renewal. 0.9.1's controller never offers them. The first task of group 2 brings it into the 1.32 line.
 - **`bundle-lease-fence`** and **`single-node-claim`**: the epoch fence, the claim and its waits.
 - **`bounded-visibility-apply`**, whose recovery and ordered-word steps become the background pass.
-- **1.32's durable schedules and batch operations**, so that schedules created on 1.32 survive its restarts.
+- **1.32's durable schedules and batch operations**, so that schedules created on 1.32 survive its restarts. Each has
+  SQL tables of its own: batch operations V137 and V138, schedules the versions after them.
 
 **Non-goals:**
 
@@ -40,18 +45,6 @@ What is stated here about 0.9.1 and about the campaign branch comes from reading
   sweep that grows with the shard's runs.
 - **Upgrading from releases before 0.9.0.** Such a store goes to 0.9.1 first.
 - **A new dependency, a kernel change, dynamic configuration or a system workflow.**
-
-### Where this departs from the repository's rules
-
-AGENTS.md §13 says that converting stored data is "an operator-run migration — plan, confirm, apply (§4) — never work
-inside server start", and that "no upgrade stops it". This design departs in three places. That rule's text needs the
-owner's decision before the work that relies on them merges:
-
-| Departure | Why |
-|---|---|
-| A starting node adds tables and columns | It only adds, takes no time that grows with stored data, and writes nothing that an older release refuses |
-| The visibility pass runs by itself, with no plan and confirmation | It runs behind live traffic, invents nothing, and no start waits for it. `repair`, which changes a run that the pass couldn't resolve, keeps plan and apply |
-| A process running alone has a gap | 0.9.x can't hand over, and two processes can't share the store |
 
 ## Architecture
 
@@ -65,7 +58,7 @@ sequenceDiagram
     participant N as New nodes
     participant S as Store
     Op->>C: replace the controllers
-    O->>C: reconnect, within 30 s
+    O->>C: reconnect, within 30 s of the old controller's end
     Note over C,O: Placement as before. Run data hasn't changed
     Op->>N: start as many new nodes as old ones
     N->>S: prepare the migrations, not in the ledger
@@ -73,7 +66,7 @@ sequenceDiagram
     C->>S: sightings: old and new nodes
     Note over N: Not ready until there are enough new nodes, then ready
     Note over C: 30 s later the move begins
-    N->>S: record the ledger rows (point of no return)
+    N->>S: record the ledger rows, mark both claims (point of no return)
     loop each shard, ten at once on each new node
         C->>O: give up this shard
         C->>N: take this shard
@@ -97,8 +90,12 @@ node of 1.32 with a random id. That leaves two ways round, and each is closed el
 
 - **An old controller** offers only shards without an owner. A marked shard always has one.
 - **An old process running alone** reads each lease's owner and epoch when it starts, and releases the lease with them.
-  It doesn't get that far: the ledger rows are recorded before the first mark, and it checks the ledger first and
-  refuses.
+  No mark on the lease stops that. It has to hold its ownership claim first, so the claim is marked as well, in the
+  transaction that records the ledger. The ledger alone isn't enough: such a process checks it once, then waits up to 80
+  seconds for the claim, and doesn't look again.
+
+The same transaction refuses to go on while another process holds either claim. So a fleet can't start its move beside a
+process that runs alone and writes without a fence.
 
 An old fleet node that held the shard until a moment ago may still try to write. Its write names the epoch from before
 the take, and the fence refuses it, as it does for any lost shard today.
@@ -111,8 +108,11 @@ the take, and the fence refuses it, as it does for any lost shard today.
 | A call without one: activity options, pause and reset, replies by ID, workflow options | It reads the run, then ABORTED on the write. Nothing is written |
 | A worker's reply to a workflow task, and task offers and starts between nodes | Forwarded to the owner, in messages that haven't changed |
 | Workflow and activity task discovery | It reads the state, which it can decode, and offers the task |
+| Visibility lists, and publishing the entries of a partition it still owns | It reads the memo, whose metadata is text in the form that 0.9.1 gives it |
+| A standalone activity that 1.32 has worked on | It reads the failure in the field it knows, and answers or calls back with all of it. Writing the activity back drops the fields it doesn't know |
+| A worker deployment that 1.32 has written | It reads and rewrites it without loss, because 1.32 keeps to its form |
 | Accepting or sending work between shards | It works when the state and the one history batch can be read. Otherwise the work waits and is tried again |
-| A history read, when the node has no route or an old one | INTERNAL if the page holds a new history form. The controller's open route stream keeps this to the first 30 seconds after the controllers are replaced |
+| A history read, when the node has no route or an old one | INTERNAL if the page holds a new history form. The controller's open route stream keeps this to 30 seconds after the node's controller has ended, and to a moment while the shard moves |
 | A scheduled start from its own memory | It fails and that occurrence is lost, as it is today for a workflow on another node's shard |
 
 ### A process running alone
@@ -129,7 +129,7 @@ sequenceDiagram
     Note over P,X: The gap begins
     P->>P: wait for open requests, up to 60 s, then drain
     P->>S: release the claim
-    X->>S: take the claim, record the ledger rows, take the leases
+    X->>S: take the claim, record the ledger rows, mark both claims, take the leases
     loop each shard, ten at once
         X->>S: sweep
         Note over X: this shard answers
@@ -137,8 +137,9 @@ sequenceDiagram
 ```
 
 The successor listens before the old process stops, because many platforms stop the old process only when the new one is
-ready. Until its shards are recovered it answers UNAVAILABLE. A client that a load balancer sends to it early retries,
-and reaches the old process or waits.
+ready. Until its shards are recovered it answers UNAVAILABLE. So as soon as a load balancer counts it in, a share of the
+calls fails and is retried, before the gap begins. On one host the two need ports of their own. Where there is only one
+port, the operator stops the old process first, and the new one's start adds to the gap.
 
 ## Components and Interfaces
 
@@ -153,7 +154,9 @@ pub const DATA_VERSION: DataVersion = DataVersion(1);
 It isn't the release number, so patch releases that store nothing new can be mixed and taken back. `tokeira-types` is
 already a dependency of the storage, runtime, controller and engine crates.
 
-### 2. The marked lease (`crates/tokeira-storage/src/dsql/run_repository/leases.rs`)
+### 2. The marked lease and the marked claims
+
+**The lease** (`crates/tokeira-storage/src/dsql/run_repository/leases.rs`).
 
 Two nullable columns, `held_until` and `data_version`, join `shard_lease`. All of 1.32's statements write both, and
 `lease_expiry` gets the constant `FAR_EXPIRY`, 1 January 2200. It is a real date and not `infinity`, because 0.9.1 reads
@@ -169,8 +172,9 @@ WHERE shard_id = $1
 RETURNING epoch;
 
 -- Release: the owner stays, so that 0.9.1's `owner IS NULL` never matches.
+-- $free is a constant, 1 January 1970: free now, by anybody's clock.
 UPDATE shard_lease
-SET epoch = epoch + 1, held_until = $4
+SET epoch = epoch + 1, held_until = $free, node_endpoint = NULL
 WHERE shard_id = $1 AND owner = $2 AND epoch = $3
 RETURNING epoch;
 ```
@@ -180,10 +184,34 @@ RETURNING epoch;
 - `BundleLease` gets `data_version` and one accessor for the expiry, `COALESCE(held_until, lease_expiry)`. Every reader
   of `lease_expiry` uses it, the placement read in `crates/tokeira-storage/src/dsql/run_repository/placement.rs`
   included.
+- **"Free" is one more accessor:** no owner, or `held_until` equal to `$free`. Placement and routes ask it. Without it
+  the controller would take a released row for an owned one, wait for it to stand unchanged for 30 seconds, and send
+  clients to the node that has left, at every clean restart from 1.32 on.
 - The in-memory repository follows the same rules.
 - **The autoscaler's leader lease** (`ShardId(u32::MAX)`) covers no run and isn't marked, so either release's autoscaler
   can take it. "Every shard" below means the store's shard count, without this row.
 - **The commit fence doesn't change.** It reads owner and epoch.
+
+**The claims** (`crates/tokeira-storage/src/dsql/control_lease.rs`). `tokeira_control_lease` gets the same two nullable
+columns, `held_until` and `data_version`.
+
+- **Marking** is part of the transaction that records the ledger (component 3). It reads both rows, `tokeirad-owner` and
+  `embedded-owner`, `FOR UPDATE`, and inserts one that is missing. Each row gets `expires_at = $far`. A row that nobody
+  holds gets the owner name `released` and `held_until = $free`. The recording process's own row keeps its owner and
+  puts its real expiry into `held_until`.
+- **It refuses** while another process holds either row, and for 5 minutes after one has expired without a release,
+  because a 0.9.1 process running alone writes without looking at its claim. The caller tries again.
+- **A 0.9.1 process that takes the claim at the same moment** updates the same row, so DSQL lets one of the two commit.
+  If 0.9.1 wins, the marking sees a held claim. If the marking wins, 0.9.1 finds a claim that is held until the year
+  2200, and refuses after its window.
+- **After the marks** every take, renewal and release of 1.32 keeps the marked form, and a take needs a data version at
+  or below its own. A release sets `held_until` to `$free` and leaves an owner name, as with a lease. **Before them**
+  1.32 writes the claim as 0.9.1 does, so that 1.32 can still be withdrawn.
+- **Both rows count as one claim.** A process running alone takes its own row only while no other process holds either.
+  In 0.9.1 a `tokeirad` and an embedded engine don't see each other's.
+- **The store's identity.** `embedded-owner` holds the cluster's id and ARN, which a `tokeirad` doesn't know. If the
+  marking has to insert that row, it leaves them empty, and the first embedded engine of 1.32 that takes the claim fills
+  them in. 0.9.1's engine refuses such a row as another cluster's, which is a refusal too.
 
 ### 3. The schema: prepare early, record last (`crates/tokeira-storage/src/dsql/migration.rs`)
 
@@ -193,7 +221,9 @@ RETURNING epoch;
 pub async fn prepare(&self) -> Result<Prepared>;
 
 /// Copies the prepared rows to `schema_version`, with this release's
-/// `schema_compatibility` row, in one transaction. A repeat writes nothing.
+/// `schema_compatibility` row, and marks both ownership claims, in one
+/// transaction. Fails with `ClaimHeld` while another process holds a claim.
+/// A repeat writes nothing.
 pub async fn record_prepared(&self) -> Result<Recorded>;
 ```
 
@@ -224,11 +254,18 @@ pub struct UpgradeView {
     /// Live nodes, from the sightings and from unexpired unmarked leases.
     pub old_nodes: u32,
     pub new_nodes: u32,
+    /// Live new nodes and the places each has free, from the sightings.
+    pub places_free: BTreeMap<IncarnationId, u32>,
+    /// Shards that haven't moved: owner, and whether a controller of this
+    /// release hears that owner.
+    pub waiting: Vec<WaitingShard>,
+    /// The holder of an ownership claim that the first mark has to wait for.
+    pub claim: Option<ClaimHolder>,
     pub old_node_heard: Option<Timestamp>,
     pub finished: bool,
 }
 
-pub enum MoveStage { WaitingForNodes, Settling { since: Timestamp }, Moving, AllMoved, Finished }
+pub enum MoveStage { Waiting, Settling { since: Timestamp }, Moving, AllMoved, Finished }
 
 /// `before` is the stage and the count of old nodes at the previous read.
 pub fn stage(view: &UpgradeView, before: &StageSeen, now: Timestamp) -> MoveStage;
@@ -237,36 +274,65 @@ pub fn stage(view: &UpgradeView, before: &StageSeen, now: Timestamp) -> MoveStag
 - The **controller** reads it on each placement pass, and at least every 250 milliseconds while shards are moving.
 - A **node** reads it every 5 seconds, from its start until the upgrade is finished. It takes its readiness, its metrics
   and the switch of the shared forms from it. After that nothing reads it.
+- **`Waiting`** lasts while there are fewer live new nodes than old, or while `claim` names somebody.
 - **`Settling` lasts 30 seconds,** so that load balancers have added the new nodes before their first shard answers
   there. It ends early when a live old node goes away, because the platform is then already stopping them.
+- **`before` is kept in memory,** so a controller that restarts counts its 30 seconds again, and two controllers can be
+  in different stages for that long. The one that is behind may give a free shard back to an old node. That costs one
+  more move and nothing else. Once a lease is marked, the rows decide alone.
 - **An old node counts even if no new controller hears it,** as long as it holds a lease. So a forgotten 0.9.1
   controller can't make the move begin with too few new nodes.
 
 ### 5. The controller (`crates/tokeira-controller`)
 
 **Sightings.** On registration, and every 10 seconds, a controller writes one `node_sighting` row for each connected
-node: its id, its data version, 0 if it gave none, and the store's time. The same write deletes rows older than a day.
+node: its id, its data version, 0 if it gave none, its places free, and the store's time. While shards move it writes a
+new node's row at once when its places change, by an offer or by a heartbeat. The same write deletes rows older than a
+day.
 
-**Placement.** `compute_desired_placement` becomes a function of the leases, the connected nodes and the stage:
+**Placement.** `compute_desired_placement` becomes a function of the leases, the sightings, the connected nodes and the
+stage:
 
 | Stage | Placement |
 |---|---|
-| `WaitingForNodes`, `Settling` | Free shards go to old nodes, as 0.9.1 places them. New nodes get none |
-| `Moving` | Free shards go to new nodes. Each new node with places free is given the next shards, fewest first, and their old owners are asked to give them up |
+| `Waiting`, `Settling` | Free shards go to old nodes, as 0.9.1 places them. New nodes get none |
+| `Moving` | Free shards go to new nodes. Each new node with places free is planned to get the next shards, fewest first, and their old owners are asked to give them up |
 | `AllMoved`, `Finished` | Free shards go to new nodes, as today |
 
 - **Places free.** A node recovers ten shards at once (`SHARDS_RECOVERED_AT_ONCE`,
   `crates/tokeira-runtime/src/recovery.rs`). A shard counts against them from the offer until the node reports that it
   serves it. Today's heartbeat lists a shard as owned before it is recovered, so 1.32's nodes also report which of their
   shards serve.
-- **Two controllers.** Each asks only its own connected nodes to give up shards or to take them. If both offer one
-  shard, only one take succeeds, and the other node drops the offer.
+- **Two controllers work from one plan.** The plan gives each shard that hasn't moved its next owner. It is computed
+  from the lease rows and the sightings alone, in a fixed order, so controllers that read the same rows get the same
+  plan. Free shards come first, so a shard that was given up keeps its place. Each controller then does its own part. It
+  asks the old nodes that it hears, and offers a free shard if it hears the planned owner. So a shard moves from an old
+  node on one controller to a new node on the other.
+- **When the rows differ for a moment,** both controllers may offer one shard. One take succeeds, and the other node
+  drops its offer. If the controller of the planned owner has gone, the shard stays free, and after 2 seconds any
+  controller offers it to a new node of its own.
+- **An old node that no 1.32 controller hears** can't be asked. Its shards stay where they are and are served. After a
+  minute without a move the new nodes name them (component 7). They move when the operator stops the older controller or
+  that node.
 - **The pass** runs again when a heartbeat reports that a shard was given up, and at most 250 milliseconds later in any
-  case while shards move. Otherwise it keeps its 5 seconds.
+  case while shards move. Otherwise it keeps its 5 seconds. A released shard is offered on the next pass, because a
+  released row counts as free (component 2).
 
 **Routes.** `subscribe_routing` keeps the stream open. It sends the snapshot, then each change at once. For a shard
-between owners it names the next owner. 0.9.1's client applies such updates already (`RoutingSnapshot::apply_delta`,
-`crates/tokeira-types/src/routing.rs`), so its nodes learn each move without a change to them.
+between owners it names the next owner, and `RefreshBundle` does the same. 0.9.1's client applies such updates already
+(`RoutingSnapshot::apply_delta`, `crates/tokeira-types/src/routing.rs`), so its nodes learn each move without a change
+to them.
+
+- **Generations belong to a stream.** The client takes a change only if its base is the generation it holds, and drops
+  the stream otherwise. So each stream numbers its own: the snapshot is 1 and each change adds one. A snapshot replaces
+  whatever the client held, so a client that connects to another controller, or again to the same one, starts afresh.
+- **A client may drop a route.** If it forwards a call to the next owner before that node has taken the shard, the
+  answer is "not the owner", and 0.9.1's cache removes the route. The take advances the epoch, so the shard's entry has
+  changed and is sent again. Until then the node has no route for the shard and treats its runs as its own.
+
+**The end of a stream.** A 1.32 controller that stops ends each membership stream with the status UNAVAILABLE at once,
+and then drains its other calls. It never ends one without an error. 0.9.1's client returns for good on a clean end, and
+would then work on standalone activities unheard by anybody.
 
 **Messages** (`proto/tokeira/internal/controller/v1/controller.proto`), all additions that 0.9.1 ignores:
 
@@ -285,18 +351,39 @@ ready.
 The check and the registration may reach different controllers behind one address. So an acquire directive without a
 data version, or with a lower one, is refused whole, and the client closes the connection and starts again.
 
+**Offers don't block the stream.** The controller frees shards one by one, so a node gets its ten in several directives.
+The stream's loop hands each offered shard to a task of its own, up to ten at once, and goes on reading and sending
+heartbeats. A shard that is already being taken isn't taken twice. So each shard is silent for its own take and sweep,
+and the node stays live in the sightings while it sweeps.
+
+- **A refused take** ends that task and nothing else. The next heartbeat doesn't list the shard, and the controller
+  plans again.
+- **The wait before reconnecting** starts from its shortest after a stream on which a directive arrived. It doubles only
+  while no stream works.
+- **A stream that ends without an error** is reconnected like any other. `MembershipClient::run` returns only when the
+  node stops.
+
+**Old nodes keep 0.9.1's client.** They give shards up one after another, in the order asked, each with one short
+statement.
+
 ### 7. Readiness and the operator's view (`crates/tokeira-engine/src/observability.rs`)
 
 | State of the store | `/readyz` of a new node | Reason it gives |
 |---|---|---|
 | Only older controllers answer | 503 | `waiting for controllers of this release` |
+| A process running alone holds its claim, and no shard has moved | 503 | `waiting for the process that holds tokeirad-owner to stop: <owner>` |
 | Fewer live new nodes than old | 503 | `waiting for nodes: 1 of 3 on this release` |
 | Settling, or moving | 200 | `moving: 12 of 32 shards on this release` |
+| Moving, and no shard has moved for a minute | 200 | `stalled: 12 of 32 shards on this release; shards 3 and 7 stay on node <id>, which no controller of this release hears` |
 | Every shard moved | 200 | `every shard has moved; the older nodes can be removed` |
 | Finished, or no upgrade | 200 | as today |
 
 - Metrics: `tokeira_upgrade_shards`, `tokeira_upgrade_shards_moved` and `tokeira_upgrade_finished`.
-- One log line each for preparing, the point of no return, every shard moved, and finished.
+- One log line each for preparing, the point of no return, a stalled move, every shard moved, and finished. Each node
+  counts the minute itself, from the last time it saw the number of moved shards grow.
+- A stalled move keeps 200, because the new nodes hold shards that only they can answer for.
+- A process running alone reports ready while it waits as a successor, and `handed over to <owner>` with 503 after it
+  has handed over (component 13).
 - **An old node's readiness doesn't change.** It stays ready with no shards, so removing the old nodes is a step for the
   operator or the platform, once every shard has moved.
 
@@ -316,14 +403,25 @@ they aren't needed, and no release has written them.
 - Children keep 0.9.1's layout, as at the tip.
 - Values that have no 0.9.1 form are held back until the upgrade is finished (component 9). After that no old node reads
   anything.
+- **Payload metadata that isn't UTF-8.** 0.9.1 decodes each value as text and refuses the whole record otherwise. While
+  the upgrade isn't finished, the positional part of the state holds the text that 0.9.1 itself makes of such a value
+  (`payload_to_domain`, `crates/tokeira-proto/src/conversions/common.rs`), and a section holds the exact bytes with the
+  payload's place in the state. 1.32 puts them back on load. The memo in a projection entry and in a visibility row gets
+  the text only. A list shows that text for a run published in this time until the run is published again, and
+  `DescribeWorkflowExecution` on a 1.32 node shows the exact bytes. History keeps the exact bytes, and a batch that
+  holds such a value counts among the new history forms.
 - A buffered event of a new kind makes 0.9.1 refuse the state. A run buffers events only while a worker holds its
   workflow task, so the run then has no task row for an old node to discover. Work that an old node sends to the run in
   that time waits.
 - History keeps `TKH3` for what `TKH2` can't hold. Old nodes read the history of a moved run only through an old route,
   or for the one batch that holds an event sent between shards.
+- **Successor intents in version 2** are new too, and 0.9.1 can't read them. It never meets one, because only the owner
+  of the run's shard reads them, and that shard has moved.
 
-**The test** copies 0.9.1's types and decoders for state, history and namespaces into
-`crates/tokeira-storage/src/previous_release/`, under `#[cfg(test)]`, and reads everything 1.32 writes with them.
+**The test** copies 0.9.1's types, decoders and encoders for state, history, namespaces, standalone activities, worker
+deployments, projection entries and visibility memos into `crates/tokeira-storage/src/previous_release/`, under
+`#[cfg(test)]`. It reads everything 1.32 writes with them. For what an old node also writes back, it does that too, and
+reads the result with 1.32.
 
 ### 9. Shared data (`SharedForms`)
 
@@ -339,15 +437,35 @@ pub enum SharedForms { Previous, Current }
 | `DeprecateNamespace`, and an update to the deprecated state | UNAVAILABLE: a version 1 document can't hold the state |
 | A standalone activity with a start delay | UNAVAILABLE: an old node would start it at once, because every node works on every standalone activity |
 | `RemoveSearchAttributes` | UNAVAILABLE |
-| A one-time versioning override | UNAVAILABLE |
+| A one-time versioning override, or a pinned one with a behaviour that 1.32 doesn't recognise, in any call that sets one | UNAVAILABLE: 0.9.1 refuses the run's whole state |
+| `SetWorkerDeploymentCurrentVersion` and `SetWorkerDeploymentRampingVersion`, when a task queue would keep a route that the deployment's own fields don't give | UNAVAILABLE. Example: a ramp to unversioned workers moves to a build that doesn't serve every queue of the current version. Where all versions serve the same queues, both calls work |
+| `CreateWorkerDeploymentVersion`, `UpdateWorkerDeploymentVersionMetadata` and `UpdateWorkerDeploymentVersionComputeConfig`, with payload metadata that isn't UTF-8 | UNAVAILABLE: 0.9.1 couldn't list the namespace's deployments |
+| Any other write of a worker deployment, a worker's poll included | without the suffix that 0.9.1 drops. A queue's route comes from the deployment's fields, and the conflict token changes with every write, both as in 0.9.1 |
+| `ValidateWorkerDeploymentVersionComputeConfig` without changes | UNAVAILABLE: it stores the result of its check before it answers |
+| Compute controllers | format 1. The regular check of their providers waits |
+| The failure of a standalone activity that closes | in tag 45, and in tag 24 as well, which 0.9.1 reads |
 | A workflow task failure with the cause that a worker reports | recorded with the cause that 0.9.1 records |
-| Search attribute additions, worker deployments, Nexus endpoints, messages between nodes | as `Current`: 0.9.1 reads them |
-| Schedules, batch operations and standalone activities that a client starts on 1.32 | to be settled by task 3.4. If 0.9.1's loops over all stored executions, or its start, can't pass over what 1.32 stores for them, the call waits like the ones above |
+| Search attribute additions, Nexus endpoints, messages between nodes | as `Current`: 0.9.1 reads them |
+| Schedules and batch operations that a client starts on 1.32 | as `Current`: in tables that 0.9.1 never reads. If 1.32 is withdrawn before the point of no return, 0.9.1 doesn't see them |
+
+**What an old node drops from a standalone activity** when it writes it back, tags 41 to 47, and what 1.32 then answers:
+
+| Dropped | After that |
+|---|---|
+| The failure (45) | the same outcome, from tag 24. For an attempt that is being retried, the message alone |
+| The retry state (44) | none, as for an activity that 0.9.1 closed |
+| The SDK's name and version (42, 43) | none until the next pickup |
+| The heartbeat count (46) | it starts again from zero |
+| The links of its start requests (47) | gone. A repeated start request attaches its links again, once |
+| The start delay (41) | never set in this time |
 
 **Finished** is one row, `store_upgrade(data_version, finished_at)`, inserted if absent. A controller that has been
-running for 60 seconds inserts it when both facts hold: every shard is marked, and `old_node_heard` is at least 60
-seconds ago. The 60 seconds of its own are needed because old nodes take up to 30 seconds to reconnect to a new
-controller. A process running alone inserts it when it holds the claim and every shard.
+running for 180 seconds inserts it when both facts hold: every shard is marked, and `old_node_heard` is at least 60
+seconds ago. The 180 seconds cover the time in which an old node may still be on its way to a new controller. A 0.9.x
+controller doesn't end its node streams when it is told to stop, so the platform kills it after its stop timeout, which
+the runbook keeps at 120 seconds or less. Its nodes then take up to 30 seconds to connect again. A 1.32 controller ends
+its streams at once, so later restarts fit in the 60 seconds. A process running alone inserts the row when it holds the
+claim and every shard.
 
 **What this can't see** is an old node that is cut off from every new controller and owns no shard, but still reaches
 the store. It could start a delayed standalone activity early, or fail to list namespaces. It can't change a run. The
@@ -394,14 +512,34 @@ item could wait out a retry interval of up to 64 seconds after nothing stands in
   nothing.
 - **Waiting** tries the claim every 250 milliseconds with one single-row statement, and logs the holder every 10
   seconds.
-- **Taking over** takes the claim, records the ledger rows, takes the leases, recovers ten shards at once and admits
-  each shard as it is recovered. It frees each lease by the owner and epoch that it reads, as today, because holding the
-  claim shows that their owner has stopped. Then it takes the lease, marked. A claim that expired without a release
-  keeps today's 5 minutes before anything is admitted. 0.9.1 writes to runs without checking its claim, so nothing
-  shorter is safe.
-- **The handover from 1.32 on.** The successor writes its id into `handover_requested_by` on the claim row. The holder
-  sees it on its next renewal, ends its open polls with an empty answer, drains for at most 5 seconds and releases the
-  claim. A process that is told to stop does the same, successor or not.
+- **Taking over** takes the claim, records the ledger rows with the marks on both claims, takes the leases, recovers ten
+  shards at once and admits each shard as it is recovered. It frees each lease by the owner and epoch that it reads, as
+  today, because holding the claim shows that their owner has stopped. Then it takes the lease, marked. If the ledger
+  can't be recorded, because the other claim is held, the successor releases its own and waits again. A claim that
+  expired without a release keeps today's 5 minutes before the ledger is recorded or anything is admitted. 0.9.1 writes
+  to runs without checking its claim, so nothing shorter is safe.
+
+**The handover from 1.32 on.** The claim row gets three more nullable columns: the holder's release, and the id and time
+of a request.
+
+- **Who asks.** A successor that finds, at its start, a holder of 1.32 or later whose release is older than its own. It
+  writes its id and the store's time, and writes the time again every 5 seconds while it waits. It asks that holder and
+  nobody else.
+- **Who listens.** The holder reads the request with its renewal, every 20 seconds. It ignores one that is more than 15
+  seconds old, whose writer has gone, and any that comes before its own recovery is over.
+- **What it does.** It ends its open polls with an empty answer, drains for at most 5 seconds, closes its listener and
+  releases the claim. A process that is told to stop does the same, request or not, and then exits.
+- **Afterwards** the old process stays up, not ready and idle, so that a supervisor has nothing to restart. It watches
+  the claim for 10 seconds. If nobody takes it, the successor has died, and the process takes the claim back by the same
+  path as a successor.
+- **A take clears the request** in the same write.
+
+| What goes wrong | What the rules make of it |
+|---|---|
+| Two successors are started for one upgrade | One takes the claim. The other didn't start under that holder, and waits without asking |
+| A supervisor or a reboot starts the old process again | It finds a holder of a newer release, and waits without asking |
+| The successor dies after it has asked | Its request grows old and is ignored. If the holder had already released, it takes the claim back after 10 seconds |
+| Two processes of the same release | Neither asks. Telling the old one to stop gives the same short gap |
 
 ### 14. The conversions that go
 
@@ -412,9 +550,10 @@ instead, and refuses a store on which one is incomplete.
 ### 15. The upgrade after 1.32
 
 The next release that changes stored data raises `DATA_VERSION` to 2 and follows the same path. The marks hold a number,
-so 1.32's own take refuses a lease marked 2. Its nodes answer UNAVAILABLE where 0.9.1 answers INTERNAL, and hand over
-when they run alone. A release that removes the acquisition sweep also needs a background conversion of older work rows,
-because then no take rebuilds them. That conversion belongs to that release's spec.
+so 1.32's own take refuses a lease or a claim marked 2, and a 1.32 process that was already waiting for the claim
+refuses then. Its nodes answer UNAVAILABLE where 0.9.1 answers INTERNAL, and hand over when they run alone. A release
+that removes the acquisition sweep also needs a background conversion of older work rows, because then no take rebuilds
+them. That conversion belongs to that release's spec.
 
 ## Data Models
 
@@ -422,9 +561,11 @@ because then no take rebuilds them. That conversion belongs to that release's sp
 |---|---|---|
 | `shard_lease.held_until timestamptz`, `shard_lease.data_version integer` | nullable columns | every take, refresh, renewal and release of 1.32 |
 | `prepared_migration(version integer primary key, name text, checksum text, prepared_at timestamptz)` | table | `prepare` |
-| `node_sighting(node_id uuid primary key, data_version integer, heard_at timestamptz)` | table | controllers |
+| `node_sighting(node_id uuid primary key, data_version integer, places_free integer, heard_at timestamptz)` | table | controllers |
 | `store_upgrade(data_version integer primary key, finished_at timestamptz)` | table | a controller, or a process running alone, once |
-| `tokeira_control_lease.handover_requested_by text` | nullable column | a successor |
+| `tokeira_control_lease.held_until timestamptz`, `tokeira_control_lease.data_version integer` | nullable columns | the transaction that records the ledger, then every take, renewal and release of 1.32 |
+| `tokeira_control_lease.holder_release text` | nullable column | a process that takes the claim |
+| `tokeira_control_lease.handover_requested_by text`, `tokeira_control_lease.handover_requested_at timestamptz` | nullable columns | a successor. A take clears them |
 | `visibility_unresolved(namespace_id, workflow_id, run_id, published_version, reason)`, keyed by run | table | the visibility pass |
 
 `prepare` creates `prepared_migration` itself, outside the numbered migrations, because nothing can be noted in it
@@ -436,26 +577,31 @@ builds an index over rows that exist. The position of the visibility pass uses i
 - **Autoscaling.** The operator stops the autoscaler before the upgrade and starts 1.32's after it, because the
   autoscaler picks nodes to remove without knowing the stage. If that is forgotten, a node that it removes in the middle
   costs what any stopped node costs.
-- **Draining.** A new node that drains during the move gives its shards to other new nodes. An old one gives its shards
-  to new nodes once the move has begun.
+- **Draining.** A new node that drains gives its shards to other new nodes, each on the controller's next pass. An old
+  one gives its shards to new nodes once the move has begun.
+- **DSQL connections.** Up to twice the nodes run during the move. Both releases keep their connection counts in the
+  same DynamoDB table, and 1.32's may not count 0.9.1's. Tasks 6.4 and 10.3 record how many are open.
 - **Continue-as-new, retries and resets** stay on the run's shard. A child on another shard is work between shards.
-- **Standalone activities** run on whichever node reaches them first, old or new, and keep their 0.9.1 form until
-  finished.
-- **Schedules and batch operations.** 1.32 stores its own durably from the start. Those of 0.9.x stay in its processes
-  until they stop. Creating the schedules on 1.32 before that would start each action twice.
+- **Standalone activities** run on whichever node reaches them first, old or new. A closing failure is stored where both
+  releases read it until the upgrade is finished (component 9).
+- **Schedules and batch operations.** 1.32 stores its own durably from the start, in tables that 0.9.1 never reads, so
+  they can't stop a start of 0.9.1. Those of 0.9.x stay in its processes until they stop. Creating the schedules on 1.32
+  before that would start each action twice.
 - **Admission.** Preparing, the pass and the sweeps run in the connection classes they use today.
 - **Embedded engine.** It is a process running alone. Its host makes the two calls of Requirement 15, and the gap is the
   time between the old engine's shutdown call and `take_over`'s first recovered shard.
 
 ## Correctness Properties
 
-### Property 1: No statement of 0.9.1 takes a marked lease
+### Property 1: No statement of 0.9.1 takes a marked lease or a marked claim
 
 *For any* sequence of 1.32's takes, refreshes, renewals and releases on a lease, with 0.9.1's insert, take, refresh,
 renewal and release statements between them in any order and at any time, no 0.9.1 statement that names an owner other
-than the marked lease's own changes a marked row. The row's data version never falls.
+than the marked lease's own changes a marked row. The same holds for a marked ownership claim and 0.9.1's claim
+statements. The data version of neither falls. A lease or a claim that 1.32 has released can be taken by 1.32 at once,
+whatever the clocks of the two processes say.
 
-**Validates: Requirements 2.1, 2.2, 2.3, 2.6, 2.7, 2.8**
+**Validates: Requirements 2.1, 2.2, 2.3, 2.6, 2.7, 2.8, 2.9, 2.10**
 
 ### Property 2: No commit from an old node lands on a moved run
 
@@ -467,10 +613,12 @@ under the old epoch is before the take, and none is after it.
 ### Property 3: The ledger is complete before the first mark
 
 *For any* number of nodes that prepare, record and take leases together, interrupted at any point, no lease is marked
-while the ledger lacks a migration of that release. The ledger ends with the rows that one uninterrupted node writes.
-0.9.1's own check accepts the store until the rows are recorded, and refuses it from then on.
+while the ledger lacks a migration of that release. The ledger ends with the rows that one uninterrupted node writes,
+and they appear together with the marks on both ownership claims. That never happens while another process holds either
+claim, or within 5 minutes after one expired without a release. 0.9.1's own check accepts the store until the rows are
+recorded, and refuses it from then on.
 
-**Validates: Requirements 3.1, 3.2, 3.3, 3.4, 4.3, 4.4**
+**Validates: Requirements 2.9, 2.11, 3.1, 3.2, 3.3, 3.4, 4.3, 4.4**
 
 ### Property 4: Preparing the schema carries on where it stopped
 
@@ -481,20 +629,22 @@ checksum, and a store that was empty ends as one created by the release.
 
 ### Property 5: 0.9.1 reads every state that 1.32 writes before the upgrade is finished
 
-*For any* run state that the kernel can reach with `SharedForms::Previous`, 0.9.1's decoder reads the stored bytes,
-skips every section it doesn't know and returns the state without them. The one exception is a state with a buffered
-event of a new kind, and such a state derives no workflow task row.
+*For any* run state that the kernel can reach with `SharedForms::Previous`, payload metadata of any bytes included,
+0.9.1's decoder reads the stored bytes, skips every section it doesn't know and returns the state without them. 1.32
+reads the exact metadata back. 0.9.1 also reads the projection entry and the visibility memo of every such state. The
+one state that it refuses is one with a buffered event of a new kind, and such a state derives no workflow task row.
 
-**Validates: Requirements 9.1, 9.2, 9.3**
+**Validates: Requirements 9.1, 9.2, 9.3, 9.7**
 
 ### Property 6: Shared data keeps its older form until both facts hold
 
 *For any* interleaving of takes, sightings, controller restarts and writes of shared data, no write of a new form, and
 no accepted call from the list, comes before a time at which every shard was marked and no old node had been heard from
 for 60 seconds. The finished record is written once and never withdrawn. 0.9.1's decoders read every shared value
-written before it.
+written before it. When 0.9.1 writes such a value back, 1.32 reads the same worker deployment and the same outcome of a
+closed standalone activity as before.
 
-**Validates: Requirements 12.1, 12.2, 12.3, 12.4, 12.5, 12.6, 12.8**
+**Validates: Requirements 12.1, 12.2, 12.3, 12.4, 12.5, 12.6, 12.8, 12.10, 12.11**
 
 ### Property 7: Work between shards is late, and never lost or doubled
 
@@ -507,11 +657,12 @@ within 5 seconds.
 ### Property 8: Shards move one way, whichever controllers run
 
 *For any* number of controllers, each connected to any part of the nodes, and any order of registrations, losses,
-restarts and lapsed leases, no new node is offered a shard before the move has begun, and no old node is offered one
-after it. An old node is asked to give up a shard only for a new node with a place free. Every shard ends on a new node
-if one stays alive.
+restarts and lapsed leases, no new node is offered a shard before the move has begun, and none while a process running
+alone holds its claim. No old node is offered a shard once a lease is marked. An old node is asked to give up a shard
+only for a new node with a place free. Every shard whose owner some controller hears, or whose lease lapses, ends on a
+new node if one stays alive. One named case has every old node on one controller and every new node on another.
 
-**Validates: Requirements 5.1, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9**
+**Validates: Requirements 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9**
 
 ### Property 9: A new node takes nothing from an older controller
 
@@ -522,17 +673,20 @@ only from a directive that carries its own data version or a higher one.
 
 ### Property 10: Routes always name someone during the move
 
-*For any* order of moves, a route cache that applies the controller's stream with 0.9.1's rules holds, for every shard,
-its owner or its next owner, and never a node that has given it up.
+*For any* order of moves, reconnects between controllers, and calls that are refused as "not the owner", a route cache
+that follows 0.9.1's rules accepts every change on every stream. For every shard it holds the owner or the next owner,
+and never a node that has given the shard up. It holds no route only from a refused call until that shard is taken.
 
 **Validates: Requirements 7.4, 7.5**
 
 ### Property 11: Readiness follows the stage
 
 *For any* sequence of views of the store, a new node is not ready exactly while only older controllers answer, or while
-there are fewer live new nodes than old and no lease is marked. Every answer during an upgrade names what is awaited.
+no lease is marked and there are fewer live new nodes than old or a process running alone holds its claim. Every answer
+during an upgrade names what is awaited. When no shard has moved for a minute and some are left, it names those shards,
+their owners, and which of the owners no controller of the new release hears.
 
-**Validates: Requirements 7.1, 7.2, 7.6, 8.2**
+**Validates: Requirements 7.1, 7.2, 7.6, 8.2, 8.5**
 
 ### Property 12: Ownership is checked before the run is read
 
@@ -558,11 +712,19 @@ completes only after every run has been reached.
 
 ### Property 15: One process admits work at a time
 
-*For any* timing of a request, a stop, a kill, a renewal and an expiry, between a 0.9.1 process and a successor or
-between two of 1.32's, no two processes admit work at one time. No commit of the earlier process lands after the later
-one's first take.
+*For any* timing of requests, stops, kills, restarts, renewals and expiries among any number of processes, of 0.9.1 and
+of releases from 1.32 on, no two processes admit work at one time. No commit of an earlier process lands after a later
+one's first take. Once the ledger is recorded, no 0.9.1 process admits work, whenever it passed its schema check. A
+process of 1.32 or later gives up the claim only when it is told to stop, or on a request that a newer release has
+refreshed within 15 seconds. When processes stop being started, killed and stopped, and one is left that holds the
+claim, waits as a successor, or gave the claim up on a request that nobody followed, one of them serves. The named cases
+are:
 
-**Validates: Requirements 15.2, 15.3, 15.5, 15.6, 15.7, 16.1, 16.2, 16.3**
+- a 0.9.1 process is waiting for the claim while the successor takes it, records the ledger, and releases the claim;
+- a supervisor starts the old process again after a handover, and two successors are started for one upgrade;
+- a successor dies after it has asked, before and after the holder has released.
+
+**Validates: Requirements 2.10, 2.12, 15.2, 15.3, 15.5, 15.6, 15.7, 16.1, 16.2, 16.3, 16.4, 16.5, 16.6**
 
 ### Property 16: A store that can't be upgraded is refused without a write
 
@@ -579,25 +741,40 @@ exactly the rows that 1.32 derives.
 
 **Validates: Requirements 9.5, 9.6**
 
+### Property 18: A node takes its shards side by side
+
+*For any* sequence of directives, sweep lengths, refused takes and stream ends, a node begins every offered take while
+fewer than ten are going, whatever the others are doing, and never two for one shard. Heartbeats leave on time. A
+refused take ends neither the stream nor another take. After every end of a stream that isn't the node's own stop, with
+an error or without, the node connects again, after its shortest wait if the stream had worked.
+
+**Validates: Requirements 5.10, 5.11, 5.12**
+
 ## Error Handling
 
 | Condition | Internal handling | External effect |
 |---|---|---|
 | A new node reaches only older controllers | Doesn't register, asks again | Not ready: `waiting for controllers of this release` |
 | Fewer new nodes than old | No shard moves | New nodes not ready, with both counts. Old nodes serve |
+| A process running alone still holds its claim when a fleet starts | No shard moves, and the ledger isn't recorded | New nodes not ready, naming that process. It serves |
+| No 1.32 controller hears the owner of the shards that are left | Those shards don't move | They are served by their old node. After a minute, `stalled`, with the shards and the node |
+| Another node took an offered shard first | The offer is dropped | None. The next heartbeat shows it |
 | An acquire directive without a data version | Refused whole, connection closed | None |
 | A schema statement conflicts with live transactions | DSQL answers 40001. Both sides retry | A short burst of retries |
 | Preparing is interrupted | The next process carries on | Not ready, or not started, until it is done |
 | A prepared migration's checksum differs | Start refuses | Names the migration. The old release serves |
 | The ledger can't be recorded | The take fails and is offered again | The shard waits if its old owner has already given it up |
 | 0.9.x starts after the point of no return | Its own check refuses `FutureSchema` | It says that a later release migrated the store |
+| A 0.9.x process running alone was waiting for its claim at that point | The marked claim is busy for ever | It refuses after at most 80 seconds and names the holder. An embedded engine refuses at once |
 | The last new node is lost in the middle | Its shards stay marked and are offered to the next new node | Those shards answer nothing until one registers |
 | An old node can't read what a delivery needs | The item stays and is retried | The effect is late |
 | A call that shared data can't take yet | Refused before any write | UNAVAILABLE: the upgrade isn't finished |
 | The visibility pass can't recover a value | The run is recorded as unresolved | That run misses Text matches until it changes or is repaired |
 | A successor's old process never stops | It waits and says for whom | The old process keeps serving |
 | The old process is killed | The claim expires after 60 seconds, then the 5 minutes run | The service is silent for about 6 to 8 minutes |
-| A process running alone is started on a fleet's store | It takes every shard, as 0.9.x does | The fleet's nodes lose them. The runbook warns of it |
+| A successor dies after asking for a handover | The holder ignores the request once it is 15 seconds old, or takes the claim back 10 seconds after its release | None, or a gap of those 10 seconds, the drain and a recovery |
+| A 1.32 process running alone is started on a fleet's store | It takes every shard, as 0.9.x does | The fleet's nodes lose them. The runbook warns of it |
+| A 0.9.x process running alone is started on a fleet's store | Before the first move it does the same, as today. After it, it refuses | As the row says |
 | A served store older than V136, or a marker incomplete | Start refuses, writing nothing | Says to upgrade through 0.9.1 first |
 
 ## Departures From Temporal v1.32.0
@@ -617,36 +794,38 @@ This design relies on each of these. None is proven, and the task named here set
 
 | What | Why it matters | Task |
 |---|---|---|
-| 0.9.1 reads `FAR_EXPIRY` without an error, in its placement read, its renewal loop and its start | A read that failed would stop the old nodes | 1.7 |
-| 0.9.1's statements lose every race with a 1.32 take on DSQL | The one-way rule rests on it | 1.7 |
-| A real 0.9.1 node follows moves over a route stream that stays open | Otherwise its routes are up to 30 seconds old | 2.8 |
-| 0.9.1's serving nodes ride out schema changes on `shard_lease` and other busy tables | The schema grows beside them | 6.4 |
+| 0.9.1 reads `FAR_EXPIRY` without an error, in its placement read, its renewal loop, its start and its claim | A read that failed would stop the old nodes | 1.8 |
+| 0.9.1's statements lose every race with a 1.32 take on DSQL, and its claim code with the transaction that marks the claims | The one-way rule rests on it | 1.8 |
+| A real 0.9.1 node follows moves over a route stream that stays open, and connects again when a 1.32 controller stops | Otherwise its routes are up to 30 seconds old, or nobody hears it again | 2.10 |
+| 0.9.1's serving nodes ride out schema changes on `shard_lease` and other busy tables, and give up no shard. 0.9.1 gives one up after more than three failed renewals in a row, one a second | The schema grows beside them | 6.4 |
 | How many migrations 1.32 adds and of what kind, and how long they take | A start waits for them | 6.4 |
+| How many DSQL connections both releases hold together, and whether 1.32's count in DynamoDB includes 0.9.1's | Up to twice the nodes run, and the cluster has a limit | 6.4, 10.3 |
 | Every stored form that the 1.32 lanes have added is one that 0.9.1 reads or that this design holds back | A missed form stops old nodes' task discovery | 3.4 |
-| 0.9.1's loops and its start pass over the schedules, batch operations and standalone activities that 1.32 stores | Every old node works through these, whoever owns the shards | 3.4 |
 | 0.9.1 never writes the state behind the three differences in derived work rows | Otherwise a take could leave a wrong row | 3.5 |
 | How long the visibility pass takes, and its effect on live traffic | It goes into the runbook | 7.7 |
-| How long recovery takes on small stores | It is most of the gap of a process running alone | 8.7 |
+| How long recovery takes on small stores | It is most of the gap of a process running alone | 8.8 |
 | How a load balancer's timing fits the 30 seconds of settling, and what early stops of old nodes cost | Clients must reach the new nodes when the first shard moves | 10.3 |
 | How the Java SDK treats INTERNAL on a history read | It goes into the runbook. Go's treats it as permanent and the Rust core retries it | 10.3 |
 
 ## Testing Strategy
 
 - **Property-based tests** (`proptest`), each tagged `// Feature: online-upgrades, Property N`:
-  - Properties 1 to 4 and 16 in `crates/tokeira-storage`, against a model of the lease rows and the ledger that runs
-    0.9.1's statements as well as 1.32's;
+  - Properties 1 to 4 and 16 in `crates/tokeira-storage`, against a model of the lease rows, the claims and the ledger
+    that runs 0.9.1's statements as well as 1.32's;
   - Properties 5, 6 and 17 there and in `crates/tokeira-runtime`, over states that the kernel generates, with 0.9.1's
-    copied decoders;
+    copied decoders and encoders;
   - Properties 8 and 10 in `crates/tokeira-controller`, over the pure placement function;
-  - Properties 7, 9, 11 and 15 in `crates/tokeira-runtime` and `crates/tokeira-engine`, with the in-memory store and a
-    paused clock;
+  - Properties 7, 9, 11, 15 and 18 in `crates/tokeira-runtime` and `crates/tokeira-engine`, with the in-memory store and
+    a paused clock;
   - Property 12 in `crates/tokeira-edge`;
   - Properties 13 and 14 in `crates/tokeira-projection`.
 - **Model check.** `spec/tla/31_one_way_lease.tla` models takes, renewals, releases, fenced writes and starts of both
-  releases, with the ledger. Negative configurations show what breaks when a release clears the owner, when the expiry
-  isn't far ahead, and when the mark comes before the ledger rows.
+  releases, with the ledger and the ownership claims. A start is two steps, the schema check and the claim, so that a
+  0.9.1 process can wait between them. Negative configurations show what breaks when a release clears the owner, when
+  the expiry isn't far ahead, when the mark comes before the ledger rows, when the claims aren't marked, and when a
+  fleet marks beside a held claim.
 - **Live DSQL runs,** each on throwaway clusters that are deleted afterwards:
-  - old and new lease statements racing (group 1);
+  - old and new lease and claim statements racing (group 1);
   - schema changes beside serving `v0.9.1` nodes (group 6);
   - the visibility pass on 100,000 runs (group 7);
   - a handover from a `v0.9.1` process (group 8);
@@ -660,21 +839,24 @@ This design relies on each of these. None is proven, and the task named here set
 
 - **`docs/operations/upgrades.md`** (new). The steps for a fleet and for a process running alone. For each: what stops
   answering, for how long, whether that grows with stored data, what refuses and why, and measured times. It starts with
-  what doesn't survive, 0.9.x's schedules and running batch operations, and with the way back.
+  what doesn't survive, 0.9.x's schedules and running batch operations, and with the way back. It lists the calls that
+  are refused until the upgrade is finished, and gives the longest stop timeout for the older controllers.
 - **`docs/operations/visibility-upgrade.md`:** the background pass, `status` and `repair`.
 - **`docs/operations/outbound-recovery-cutover.md`:** removed.
 - **`docs/architecture/035-placement-and-membership.md`, `037-dynamic-placement.md` and
   `090-failover-and-recovery.md`:** the data version, the one-way move and pushed routes.
 - **`docs/architecture/050-dsql-storage.md`:** marked leases, prepared migrations and shared forms.
 - **`crates/tokeira-storage/AGENTS.md`:** migrations only add, the ledger is recorded at the first move, and a new part
-  of a run's state is a section.
-- **AGENTS.md §13:** needs the owner's decision, as "Where this departs from the repository's rules" says. No task edits
-  it.
+  of a run's state is a section. Its sentence "only version 2 is written", about namespace documents, becomes: version 1
+  until the store's upgrade is finished, and version 2 from then on.
 - **Specs:**
-  - `bundle-lease-fence` and `shard-placement-membership`: the mark, the data version and the one-way move;
+  - `bundle-lease-fence` and `shard-placement-membership`: the mark, the data version, the one-way move, offers taken
+    side by side, and the end of a stream;
+  - `controller-silent-node`: a released row counts as free, and a controller that stops ends its node streams;
   - `distributed-schema-startup-check` and `managed-embedded-dsql-schema-bootstrap`: listener nodes prepare, and the
     ledger comes later;
-  - `single-node-claim` and `managed-embedded-dsql`: the successor and the handover;
+  - `single-node-claim` and `managed-embedded-dsql`: the marked claims, both of them read as one, the successor and the
+    handover;
   - `bounded-visibility-apply`: the stopped upgrade and the copy retire;
   - `outbound-dispatch-recovery`: its cutover retires;
   - `durable-deadlines-immediate-serving`: its conversion ships in a release after 1.32 and follows this path.

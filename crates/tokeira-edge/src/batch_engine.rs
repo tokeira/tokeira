@@ -40,7 +40,7 @@ mod pace;
 #[cfg(test)]
 mod tests;
 
-pub use host::{BatchHost, BatchTargetForwarder, ForwardedBatchTarget};
+pub use host::{BatchHost, BatchTargetError, BatchTargetForwarder, ForwardedBatchTarget};
 pub(crate) use host::{BatchStopOutcome, LoadedBatch, store_error};
 use pace::BatchPace;
 
@@ -212,7 +212,8 @@ fn is_without_owner(error: &EdgeError) -> bool {
 
 /// Make one attempt's call, retrying a load refusal as `client` would, until
 /// the call succeeds, fails otherwise, or the next wait would reach `deadline`.
-/// `None` if the batch ended here first.
+/// `None` if the batch ended here first. A node that doesn't know the call ends the
+/// attempt at once.
 ///
 /// The SDK waits 200 ms × 2ⁿ before its n-th retry, never longer than one tenth
 /// of the time the call had left when it began nor shorter than 200 ms, and
@@ -233,10 +234,10 @@ async fn call_with_client_retry<F, Fut>(
     mut deadline: Instant,
     pace: &BatchPace,
     mut call: F,
-) -> Option<EdgeResult<()>>
+) -> Option<Result<(), BatchTargetError>>
 where
     F: FnMut(Instant) -> Fut,
-    Fut: Future<Output = EdgeResult<()>>,
+    Fut: Future<Output = Result<(), BatchTargetError>>,
 {
     let longest_wait = (deadline.saturating_duration_since(Instant::now()) / 10)
         .max(CLIENT_RETRY_INITIAL_INTERVAL);
@@ -251,8 +252,8 @@ where
         deadline += asked.elapsed();
         let result = call(deadline).await;
         let without_owner = match &result {
-            Err(error) if is_without_owner(error) => true,
-            Err(error) if client.retries(error) => false,
+            Err(BatchTargetError::Failed(error)) if is_without_owner(error) => true,
+            Err(BatchTargetError::Failed(error)) if client.retries(error) => false,
             _ => return Some(result),
         };
         retries += 1;
@@ -272,17 +273,22 @@ where
     }
 }
 
-/// How one item ended.
+/// How one item ended, or why it hasn't yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ItemOutcome {
     Complete,
     Failed,
+    /// The node that owns the target's workflow doesn't know the call. The item gives up
+    /// its place and is looked at again later, with the `retries` it had used before.
+    Waits {
+        retries: u32,
+    },
 }
 
-/// Apply one item in attempts until it completes, fails without retry or spends
-/// [`ITEM_RETRY_LIMIT`]. `None` if this node had to let go of the batch first. The
-/// item then counts for nothing here, and a node that takes the batch over begins it
-/// again.
+/// Apply one item in attempts until it completes, fails without retry, spends
+/// [`ITEM_RETRY_LIMIT`] or has to wait for another node. `retries` are those it used
+/// before such a wait. `None` if this node had to let go of the batch first. The item
+/// then counts for nothing here, and a node that takes the batch over begins it again.
 ///
 /// Each attempt waits for the batch's own pace inside its [`ITEM_ATTEMPT_TIMEOUT`],
 /// as v1.32.0's attempt waits on the batch rate limiter inside its bounded context
@@ -291,14 +297,14 @@ pub(crate) enum ItemOutcome {
 async fn run_item<F, Fut>(
     params: &BatchOperationParams,
     pace: &BatchPace,
+    mut retries: u32,
     mut attempt: F,
 ) -> Option<ItemOutcome>
 where
     F: FnMut(Instant) -> Fut,
-    Fut: Future<Output = EdgeResult<()>>,
+    Fut: Future<Output = Result<(), BatchTargetError>>,
 {
     let client = BatchClient::for_params(params);
-    let mut retries: u32 = 0;
     loop {
         if !pace.wait_to_begin().await {
             return None;
@@ -307,7 +313,11 @@ where
         if !pace.wait_for_own_turn().await {
             return None;
         }
-        let result = call_with_client_retry(client, deadline, pace, &mut attempt).await?;
+        let result = match call_with_client_retry(client, deadline, pace, &mut attempt).await? {
+            Ok(()) => Ok(()),
+            Err(BatchTargetError::Failed(error)) => Err(error),
+            Err(BatchTargetError::UnknownCall) => return Some(ItemOutcome::Waits { retries }),
+        };
         match classify(&result, params) {
             AttemptVerdict::Complete => return Some(ItemOutcome::Complete),
             AttemptVerdict::Retryable if retries < ITEM_RETRY_LIMIT => retries += 1,

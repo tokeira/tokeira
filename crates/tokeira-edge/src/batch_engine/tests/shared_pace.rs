@@ -92,8 +92,8 @@ async fn waiting_for_the_shared_pace_costs_a_target_nothing() {
             let (node, params, attempts) = (node.clone(), params.clone(), attempts.clone());
             local.spawn_local(async move {
                 let (pace, _ended) = batch_on(&node);
-                apply_page((0..10).collect(), |_: usize| {
-                    run_item(&params, &pace, |deadline| {
+                apply_page(&pace, (0..10).collect(), |_: usize, retries| {
+                    run_item(&params, &pace, retries, |deadline| {
                         attempts.set(attempts.get() + 1);
                         assert!(deadline - Instant::now() > Duration::from_secs(29));
                         std::future::ready(Ok(()))
@@ -127,8 +127,8 @@ async fn a_small_batch_finishes_beside_a_large_one() {
     let ((large, ended), (small, _b)) = (batch_on(&node), batch_on(&node));
     let began = Instant::now();
     let params = signal();
-    let whole = apply_page((0..1000).collect(), |_: usize| {
-        run_item(&params, &large, |_| std::future::ready(Ok(())))
+    let whole = apply_page(&large, (0..1000).collect(), |_: usize, retries| {
+        run_item(&params, &large, retries, |_| std::future::ready(Ok(())))
     });
     let quick = async {
         tokio::time::sleep(Duration::from_millis(500)).await;

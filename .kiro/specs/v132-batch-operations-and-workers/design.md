@@ -320,6 +320,21 @@ retried. When it is another node, the target is sent there
   target whose owner never returns holds one of the batch's five places for those 20
   minutes, as a refused terminate does in `1.32.0`. A stop still ends the batch within a
   second.
+- **A node of the previous release.** During a rolling upgrade the owner of a workflow
+  may not know the call. Its server then answers `UNIMPLEMENTED`, which says nothing
+  about the target. A refusal of the operation itself comes inside a response, so the two
+  can't be confused. The target gives up its place and keeps the attempts it has left. A
+  batch can therefore wait for the end of the upgrade, however long that takes, and
+  completes then. The page is recorded only when all its targets have ended, so a node
+  that takes the batch over meanwhile sends the page's targets again with the same
+  request IDs.
+  - Each waiting target's owner is looked up again every second. That reads the routes
+    this node holds and takes no attempt from the batch's 50 a second.
+  - One target every 5 seconds asks a node that didn't know the call. The others wait for
+    its answer, so 1,000 targets of one node cost it one call every 5 seconds. Once it
+    answers, all of them go on.
+  - A node without peer credentials answers in the same way, and a batch waits for it
+    too. The Working_Node logs the first such answer of each node.
 
 #### One pace under load
 
@@ -364,9 +379,9 @@ target or setting of its own.
 - **Memory.** A batch holds its request and one page of targets, however many it has.
 - **A node's start** waits for nothing here. Its first sweep is one bounded read, in the
   background.
-- **Waiting.** A batch that waits for its pace, a retry, its lease or visibility holds no
-  database connection and no lock that another batch or a call needs. A shutdown ends
-  all of these waits.
+- **Waiting.** A batch that waits for its pace, a retry, its lease, visibility or a node's
+  upgrade holds no database connection and no lock that another batch or a call needs. A
+  shutdown ends all of these waits.
 
 ### Worker registry (Requirements 6–9)
 
@@ -614,13 +629,14 @@ exactly once, in the order of Requirement 4.3, and every page but the last is fu
 ### Property 5: Item counts follow the attempt outcomes
 
 *For any* batch of items, each with a generated outcome sequence over {Ok, NotFound,
-load refusal, other error, non-retryable update-options error}, and any point at which
-the batch ends, the page's counts equal the reference: an item is complete if its first
-non-retryable outcome within 51 attempts is Ok or NotFound, failed otherwise; the two
-counts add up to the number of items; and a page in which any item was given up counts
-for nothing.
+load refusal, other error, non-retryable update-options error}, any number of calls in
+between that reach a node which doesn't know them, and any point at which the batch ends,
+the page's counts equal the reference: an item is complete if its first non-retryable
+outcome within 51 attempts is Ok or NotFound, failed otherwise; calls that a node doesn't
+know count for nothing; the two counts add up to the number of items; and a page in which
+any item was given up counts for nothing.
 
-**Validates: Requirements 5.1–5.6, 16.3, 17.9**
+**Validates: Requirements 5.1–5.6, 16.3, 17.9, 17.21**
 
 ### Property 5a: Retries inside an attempt follow the client timings
 

@@ -11,6 +11,7 @@
 //! costs the memory of a page.
 
 use std::{
+    collections::{HashMap, VecDeque},
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
@@ -21,12 +22,12 @@ use tokeira_storage::{
     BatchCursor, BatchOperationId, BatchOperationRecord, BatchOperationRepository,
     BatchOperationState, LeaseAfterWrite, RecordWrite, StoredBatchOperation,
 };
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     ItemOutcome, apply_operation,
-    host::{BatchHost, ForwardedBatchTarget, LoadedBatch},
+    host::{BatchHost, BatchTargetError, ForwardedBatchTarget, LoadedBatch},
     pace::BatchPace,
     run_item, target_query,
 };
@@ -52,6 +53,14 @@ const COMMIT_RETRY: Duration = Duration::from_secs(1);
 /// How often the working node looks whether the batch is still its own. A stop that
 /// reached another node ends the work here within this time.
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long a target whose owner doesn't know the call waits before it is looked at
+/// again, in case its shard has moved.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
+/// How long a node that doesn't know the call is left alone. After that one target
+/// asks it again.
+const ASK_AGAIN: Duration = Duration::from_secs(5);
 
 /// Keep the lease of `id`, and watch for a stop, until this node has to let go of the
 /// batch or is done with it. Then cancel `ended`.
@@ -99,6 +108,7 @@ pub(super) struct BatchJob {
     pub(super) id: BatchOperationId,
     pub(super) lease: HeldLease,
     pub(super) pace: BatchPace,
+    pub(super) old_nodes: OldNodes,
 }
 
 /// Some targets, and where the next page begins. No cursor means that this is the
@@ -157,7 +167,8 @@ impl BatchJob {
                     }
                 }
             };
-            let counts = apply_page(page.targets, |target| self.run_target(target)).await?;
+            let run = |target, retries| self.run_target(target, retries);
+            let counts = apply_page(&self.pace, page.targets, run).await?;
             let mut record = row.record.clone();
             record.completed += counts.completed;
             record.failed += counts.failed;
@@ -282,12 +293,21 @@ impl BatchJob {
             .context(self.id.key.namespace_id, self.id.incarnation, target)
     }
 
-    /// Bring one target to its end.
-    async fn run_target(&self, target: WorkflowExecutionRef) -> Option<ItemOutcome> {
+    /// Bring one target to its end, or find that it has to wait for another node.
+    async fn run_target(&self, target: WorkflowExecutionRef, retries: u32) -> Option<ItemOutcome> {
         let context = self.context_for(&target);
+        // Hundreds of targets may wait for one node. Looking at them comes before the
+        // pace, so that it takes no attempt from the others.
+        let route = self.service.route_batch_target(&context, &target);
+        if let Ok(RouteTarget::Remote { target: owner }) = self.pace.unless_ended(route).await?
+            && !self.old_nodes.may_ask(&owner)
+        {
+            return Some(ItemOutcome::Waits { retries });
+        }
         run_item(
             &self.batch.request.operation_params,
             &self.pace,
+            retries,
             |deadline| self.send(&target, &context, deadline),
         )
         .await
@@ -300,11 +320,11 @@ impl BatchJob {
         target: &WorkflowExecutionRef,
         context: &BatchDispatchContext,
         deadline: Instant,
-    ) -> EdgeResult<()> {
+    ) -> Result<(), BatchTargetError> {
         let route = self.service.route_batch_target(context, target).await?;
         match (route, self.host.forwarder()) {
             (RouteTarget::Local, _) => {
-                apply_operation(&self.service, context, &self.batch.request, target).await
+                Ok(apply_operation(&self.service, context, &self.batch.request, target).await?)
             }
             (RouteTarget::Remote { target: owner }, Some(forwarder)) => {
                 let forwarded = ForwardedBatchTarget {
@@ -315,19 +335,78 @@ impl BatchJob {
                 let left = deadline.saturating_duration_since(Instant::now());
                 // The other node applies the target whether or not its answer is
                 // awaited, so a batch that ends here doesn't wait for a silent peer.
-                self.pace
+                let answer = self
+                    .pace
                     .unless_ended(forwarder.apply(&owner, &forwarded, left))
                     .await
                     .unwrap_or_else(|| {
                         Err(EdgeError::ServiceUnavailable(
                             "the batch operation is no longer worked here".to_owned(),
-                        ))
-                    })
+                        )
+                        .into())
+                    });
+                match &answer {
+                    Err(BatchTargetError::UnknownCall) => {
+                        if self.old_nodes.put_off(&owner) {
+                            tracing::info!(
+                                owner,
+                                id = ?self.id,
+                                "a node can't apply batch targets yet: those it owns wait \
+                                 until it is upgraded or their shards move"
+                            );
+                        }
+                    }
+                    // Nothing answered there, so nothing is known of the node.
+                    Err(BatchTargetError::Failed(EdgeError::RemoteRouteUnsupported { .. })) => {}
+                    _ => self.old_nodes.forget(&owner),
+                }
+                answer
             }
             (RouteTarget::Remote { target }, None) => {
-                Err(EdgeError::RemoteRouteUnsupported { target })
+                Err(EdgeError::RemoteRouteUnsupported { target }.into())
             }
         }
+    }
+}
+
+/// The nodes that don't know the call, each with the time when it may be asked again.
+///
+/// While the cluster is being upgraded, a node of the previous release can own
+/// hundreds of a page's targets. One of them at a time finds out whether the node has
+/// been replaced, and the rest wait for that without calling.
+#[derive(Debug, Default)]
+pub(super) struct OldNodes(Mutex<HashMap<String, Instant>>);
+
+impl OldNodes {
+    /// Whether to call `owner` now. Once its time has come, only the first to ask here
+    /// may, and the time moves on for the others.
+    fn may_ask(&self, owner: &str) -> bool {
+        let now = Instant::now();
+        match self.lock().get_mut(owner) {
+            Some(again) if *again > now => false,
+            Some(again) => {
+                *again = now + ASK_AGAIN;
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// Leave `owner` alone for a while. Whether this is news.
+    fn put_off(&self, owner: &str) -> bool {
+        let again = Instant::now() + ASK_AGAIN;
+        self.lock().insert(owner.to_owned(), again).is_none()
+    }
+
+    /// `owner` knows the call.
+    fn forget(&self, owner: &str) {
+        self.lock().remove(owner);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+        self.0
+            .lock()
+            .expect("nothing can panic while a node is looked up or noted")
     }
 }
 
@@ -354,27 +433,72 @@ pub(super) struct PageCounts {
     pub(super) failed: u64,
 }
 
+/// The targets of a page that hold no place.
+struct Queue<T> {
+    fresh: std::vec::IntoIter<T>,
+    /// Those that wait for another node, each with the time when it is looked at again
+    /// and the retries it has used. The next one is at the front.
+    waiting: VecDeque<(Instant, T, u32)>,
+}
+
+impl<T> Queue<T> {
+    /// The target that takes a free place: one whose time has come, else a new one,
+    /// else the one whose time comes next. The place is then free anyway.
+    fn next(&mut self) -> Option<(Option<Instant>, T, u32)> {
+        let now = Instant::now();
+        let due = self
+            .waiting
+            .front()
+            .is_some_and(|(again, ..)| *again <= now);
+        if !due && let Some(target) = self.fresh.next() {
+            return Some((None, target, 0));
+        }
+        let (again, target, retries) = self.waiting.pop_front()?;
+        Some(((!due).then_some(again), target, retries))
+    }
+}
+
 /// Run every target of a page, five at a time in the page's order
 /// (`BatcherConcurrency`, `common/dynamicconfig/constants.go:3443-3447 @ v1.32.0`).
-/// `None` if any target was given up: such a page counts for nothing.
-pub(super) async fn apply_page<T, F>(targets: Vec<T>, run: impl Fn(T) -> F) -> Option<PageCounts>
+/// `run` gets a target and the retries it has used. One that has to wait gives its place
+/// to the next, and comes back after [`LOOK_AGAIN`], as often as it takes. `None` if the
+/// batch ended here first: such a page counts for nothing.
+pub(super) async fn apply_page<T, F>(
+    pace: &BatchPace,
+    targets: Vec<T>,
+    run: impl Fn(T, u32) -> F,
+) -> Option<PageCounts>
 where
+    T: Clone,
     F: Future<Output = Option<ItemOutcome>>,
 {
-    let targets = Mutex::new(targets.into_iter());
+    let queue = Mutex::new(Queue {
+        fresh: targets.into_iter(),
+        waiting: VecDeque::new(),
+    });
+    let queue = || {
+        queue
+            .lock()
+            .expect("nothing can panic while a target is taken or put back")
+    };
     let worker = || async {
         let mut counts = PageCounts::default();
         loop {
-            let next = targets
-                .lock()
-                .expect("nothing can panic while the next target is taken")
-                .next();
-            let Some(target) = next else {
+            // A place that finds nothing stays free. A target that waits after that is
+            // looked after by the place it held.
+            let Some((again, target, retries)) = queue().next() else {
                 return Some(counts);
             };
-            match run(target).await? {
+            if let Some(again) = again {
+                pace.unless_ended(sleep_until(again)).await?;
+            }
+            match run(target.clone(), retries).await? {
                 ItemOutcome::Complete => counts.completed += 1,
                 ItemOutcome::Failed => counts.failed += 1,
+                ItemOutcome::Waits { retries } => {
+                    let again = Instant::now() + LOOK_AGAIN;
+                    queue().waiting.push_back((again, target, retries));
+                }
             }
         }
     };

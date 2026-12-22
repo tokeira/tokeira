@@ -1,11 +1,18 @@
 //! Targets whose workflows other nodes own.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use tokeira_auth::peer::{PeerMaterial, PeerVerifier};
 use tokeira_edge::{
-    BatchTargetForwarder, EdgeError, EdgeResult, EdgeRouter, ForwardedBatchTarget, RouteTarget,
+    BatchTargetError, BatchTargetForwarder, EdgeError, EdgeResult, EdgeRouter,
+    ForwardedBatchTarget, RouteTarget,
     grpc::{
         batch_delivery::{BatchDeliveryGrpc, RemoteBatchTargets},
         workflow_offer::PeerOfferEndpoint,
@@ -184,7 +191,12 @@ async fn an_owner_applies_only_what_a_running_batch_asks_for() {
     for refused in [&later, &other_life, &unknown] {
         let answer = calls.apply(&owner, refused, limit).await;
         assert!(
-            matches!(answer, Err(EdgeError::RemoteRouteUnsupported { .. })),
+            matches!(
+                answer,
+                Err(BatchTargetError::Failed(
+                    EdgeError::RemoteRouteUnsupported { .. }
+                ))
+            ),
             "{answer:?}"
         );
     }
@@ -195,7 +207,11 @@ async fn an_owner_applies_only_what_a_running_batch_asks_for() {
     for node in [&owner, &nobody] {
         let answer = calls.apply(node, &asked, limit).await;
         assert!(
-            matches!(&answer, Err(EdgeError::RemoteRouteUnsupported { target }) if target == node),
+            matches!(
+                &answer,
+                Err(BatchTargetError::Failed(EdgeError::RemoteRouteUnsupported { target }))
+                    if target == node
+            ),
             "{answer:?}"
         );
     }
@@ -208,7 +224,12 @@ struct SilentPeer(Notify);
 
 #[async_trait]
 impl BatchTargetForwarder for SilentPeer {
-    async fn apply(&self, _: &str, _: &ForwardedBatchTarget, _: Duration) -> EdgeResult<()> {
+    async fn apply(
+        &self,
+        _: &str,
+        _: &ForwardedBatchTarget,
+        _: Duration,
+    ) -> Result<(), BatchTargetError> {
         self.0.notify_one();
         std::future::pending().await
     }
@@ -275,4 +296,124 @@ async fn a_target_without_a_reachable_owner_fails_alone() {
         .expect("start");
     a.finish().await;
     assert_eq!(a.progress("job").await, (State::Completed, 2, 1, 1));
+}
+
+/// A node of the previous release, which doesn't know the call, until `replaced`. The
+/// node that then has its address applies what it is sent.
+#[derive(Debug)]
+struct Upgraded {
+    replaced: Instant,
+    asked: AtomicUsize,
+    applied: Mutex<Vec<String>>,
+}
+
+impl Upgraded {
+    fn at(replaced: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            replaced,
+            asked: AtomicUsize::default(),
+            applied: Mutex::default(),
+        })
+    }
+}
+
+#[async_trait]
+impl BatchTargetForwarder for Upgraded {
+    async fn apply(
+        &self,
+        _: &str,
+        target: &ForwardedBatchTarget,
+        _: Duration,
+    ) -> Result<(), BatchTargetError> {
+        if Instant::now() < self.replaced {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            return Err(BatchTargetError::UnknownCall);
+        }
+        self.applied
+            .lock()
+            .expect("no test panics with this lock")
+            .push(target.target.workflow_id.clone());
+        Ok(())
+    }
+}
+
+/// A batch outwaits a node that doesn't know the call, however long the node stays. No
+/// target fails by it, and the targets of other nodes don't wait.
+#[tokio::test(start_paused = true)]
+async fn a_batch_outwaits_a_node_of_the_previous_release() {
+    let (cluster, targets) = Cluster::with_workflows(200).await;
+    let began = Instant::now();
+    let stays = Duration::from_secs(2 * 3600);
+    let old = Upgraded::at(began + stays);
+    let router = Arc::new(OddsElsewhere("old:7233".to_owned()));
+    let a = cluster
+        .node_with("a", RecordingRuntime::default(), router, |host| {
+            host.with_forwarder(old.clone())
+        })
+        .await;
+    a.start(listed("job", signal(), targets))
+        .await
+        .expect("start");
+    // At 50 a second, 100 targets of this node take two.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(cluster.touched(&a.runtime).len(), 100);
+    a.finish().await;
+    assert_eq!(a.progress("job").await, (State::Completed, 200, 200, 0));
+    assert!(began.elapsed() < stays + Duration::from_secs(10));
+    let odds: Vec<_> = names(0..200).into_iter().skip(1).step_by(2).collect();
+    let applied = old.applied.lock().expect("no test panics with this lock");
+    assert_eq!(sorted(applied.clone()), odds);
+    // The first five targets ask at once, and after that one does every five seconds.
+    assert!(old.asked.load(Ordering::Relaxed) <= 5 + 2 * 3600 / 5);
+}
+
+/// A target that waits for its owner to be upgraded goes on as soon as its shard has
+/// another owner.
+#[tokio::test(start_paused = true)]
+async fn a_target_leaves_a_node_of_the_previous_release_with_its_shard() {
+    let (cluster, targets) = Cluster::with_workflows(10).await;
+    let began = Instant::now();
+    let moved = Duration::from_millis(62_500);
+    let never = Upgraded::at(began + Duration::from_secs(365 * 24 * 3600));
+    let router = Arc::new(OddsMoveHere { at: began + moved });
+    let a = cluster
+        .node_with("a", RecordingRuntime::default(), router, |host| {
+            host.with_forwarder(never.clone())
+        })
+        .await;
+    a.start(listed("job", signal(), targets))
+        .await
+        .expect("start");
+    a.finish().await;
+    assert_eq!(a.progress("job").await, (State::Completed, 10, 10, 0));
+    assert_eq!(sorted(cluster.touched(&a.runtime)), names(0..10));
+    assert!(began.elapsed() < moved + Duration::from_millis(1_500));
+}
+
+/// Neither a stop nor a shutdown waits for a node to be upgraded.
+#[tokio::test(start_paused = true)]
+async fn a_batch_that_ends_waits_for_no_upgrade() {
+    for shut_down in [true, false] {
+        let (cluster, targets) = Cluster::with_workflows(20).await;
+        let never = Upgraded::at(Instant::now() + Duration::from_secs(365 * 24 * 3600));
+        let router = Arc::new(OddsElsewhere("old:7233".to_owned()));
+        let a = cluster
+            .node_with("a", RecordingRuntime::default(), router, |host| {
+                host.with_forwarder(never.clone())
+            })
+            .await;
+        a.start(listed("job", signal(), targets))
+            .await
+            .expect("start");
+        tokio::time::sleep(Duration::from_millis(30_300)).await;
+        let ended = Instant::now();
+        if shut_down {
+            a.shut_down().await;
+        } else {
+            a.stop("job").await.expect("stop");
+            a.finish().await;
+        }
+        assert!(ended.elapsed() < Duration::from_millis(100));
+        assert_eq!(cluster.touched(&a.runtime).len(), 10);
+    }
 }

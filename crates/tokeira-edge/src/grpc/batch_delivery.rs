@@ -30,7 +30,9 @@ use super::{
     workflow_offer::{OfferGate, OfferResponseLimit, PeerOfferEndpoint},
 };
 use crate::{
-    batch_engine::{BatchTargetForwarder, ForwardedBatchTarget, ITEM_ATTEMPT_TIMEOUT},
+    batch_engine::{
+        BatchTargetError, BatchTargetForwarder, ForwardedBatchTarget, ITEM_ATTEMPT_TIMEOUT,
+    },
     errors::{EdgeError, EdgeResult},
     workflow_service::WorkflowService,
 };
@@ -151,16 +153,19 @@ impl BatchTargetForwarder for RemoteBatchTargets {
         owner: &str,
         target: &ForwardedBatchTarget,
         limit: Duration,
-    ) -> EdgeResult<()> {
-        match self.call(owner, target, limit.min(BATCH_TIMEOUT)).await {
-            Ok(response) => decode_response(owner, response),
-            // Nothing here is an answer of the operation. The owner may have gone, or
-            // not know the method, so the batch looks for it again.
-            Err(error) => {
-                tracing::debug!(%error, owner, "a batch target did not reach its workflow's owner");
-                Err(without_owner(owner))
-            }
+    ) -> Result<(), BatchTargetError> {
+        let error = match self.call(owner, target, limit.min(BATCH_TIMEOUT)).await {
+            Ok(response) => return Ok(decode_response(owner, response)?),
+            Err(error) => error,
+        };
+        // A refusal of the operation arrives inside a response, whatever its code. This
+        // code is therefore the server's own: it has no such method.
+        let status = error.downcast_ref::<Status>();
+        if status.is_some_and(|status| status.code() == Code::Unimplemented) {
+            return Err(BatchTargetError::UnknownCall);
         }
+        tracing::debug!(%error, owner, "a batch target did not reach its workflow's owner");
+        Err(without_owner(owner).into())
     }
 }
 

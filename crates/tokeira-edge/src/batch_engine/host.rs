@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use super::{
     apply_operation,
-    job::{BatchJob, guard},
+    job::{BatchJob, OldNodes, guard},
     pace::{BatchPace, NodePace},
     target_request_id,
 };
@@ -74,18 +74,29 @@ pub struct ForwardedBatchTarget {
     pub target: WorkflowExecutionRef,
 }
 
+/// Why a call for a target brought no success.
+#[derive(Debug, thiserror::Error)]
+pub enum BatchTargetError {
+    /// The operation's own error, or `RemoteRouteUnsupported` when no node answered as
+    /// the workflow's owner: the batch then looks the owner up again.
+    #[error(transparent)]
+    Failed(#[from] EdgeError),
+    /// The node there doesn't have this call, as one of the previous release. That says
+    /// nothing about the target.
+    #[error("the node doesn't know how to apply a batch target")]
+    UnknownCall,
+}
+
 /// Sends one attempt at a target to the node that owns the target's workflow.
 #[async_trait]
 pub trait BatchTargetForwarder: fmt::Debug + Send + Sync + 'static {
-    /// Apply `target` on the node at `owner`, within `limit`. An error is that of the
-    /// operation there, or `RemoteRouteUnsupported` when the call itself got no such
-    /// answer: the caller then looks the owner up again.
+    /// Apply `target` on the node at `owner`, within `limit`.
     async fn apply(
         &self,
         owner: &str,
         target: &ForwardedBatchTarget,
         limit: Duration,
-    ) -> EdgeResult<()>;
+    ) -> Result<(), BatchTargetError>;
 }
 
 /// A batch's request, ready to be applied.
@@ -405,6 +416,7 @@ impl BatchHost {
             id: id.clone(),
             pace: BatchPace::new(self.pace.clone(), lease.clone(), ended),
             lease,
+            old_nodes: OldNodes::default(),
         };
         let host = self.clone();
         let _job = self.tasks.spawn(async move {

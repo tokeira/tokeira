@@ -60,6 +60,10 @@ fn answer(outcome: Outcome) -> EdgeResult<()> {
     }
 }
 
+fn attempt(outcome: Outcome) -> Result<(), BatchTargetError> {
+    Ok(answer(outcome)?)
+}
+
 fn signal() -> BatchOperationParams {
     BatchOperationParams::Signal {
         signal_name: "s".to_owned(),
@@ -168,7 +172,7 @@ async fn a_busy_terminate_is_retried_inside_one_attempt() {
         |_| {
             calls.borrow_mut().push(began.elapsed());
             let busy = began.elapsed() < Duration::from_secs(5);
-            std::future::ready(answer(if busy { Outcome::Busy } else { Outcome::Ok }))
+            std::future::ready(attempt(if busy { Outcome::Busy } else { Outcome::Ok }))
         },
     )
     .await;
@@ -189,7 +193,7 @@ async fn only_the_frontend_client_retries_an_internal_answer() {
         let deadline = Instant::now() + ITEM_ATTEMPT_TIMEOUT;
         let result = call_with_client_retry(client, deadline, &pace, |_| {
             calls.set(calls.get() + 1);
-            std::future::ready(answer(if calls.get() == 1 {
+            std::future::ready(attempt(if calls.get() == 1 {
                 Outcome::Internal
             } else {
                 Outcome::Ok
@@ -230,7 +234,7 @@ async fn an_attempt_looks_for_an_owner_until_its_deadline() {
                     call_with_client_retry(client, began + ITEM_ATTEMPT_TIMEOUT, &pace, |_| {
                         made.set(made.get() + 1);
                         let owned = began.elapsed() >= Duration::from_secs(back);
-                        std::future::ready(if owned { Ok(()) } else { Err(error()) })
+                        std::future::ready(if owned { Ok(()) } else { Err(error().into()) })
                     })
                     .await
                     .expect("the batch goes on");
@@ -315,7 +319,7 @@ proptest! {
             let result = call_with_client_retry(client, began + ITEM_ATTEMPT_TIMEOUT, &pace, |_| {
                 let next = instants.borrow().len();
                 instants.borrow_mut().push(began.elapsed());
-                std::future::ready(answer(script.get(next).copied().unwrap_or(Outcome::Ok)))
+                std::future::ready(attempt(script.get(next).copied().unwrap_or(Outcome::Ok)))
             })
             .await
             .expect("the batch goes on");
@@ -413,25 +417,40 @@ proptest! {
         options in any::<bool>(),
         takes in 0u64..200,
         stop_after in proptest::option::of(1usize..200),
+        // Before the attempt with this index, so many calls reach a node that doesn't
+        // know them.
+        unknown in proptest::collection::vec((0usize..55, 0usize..3), 12),
     ) {
         let params = if options { update_options() } else { signal() };
         let expected: Vec<_> = items.iter().map(|item| item.reference(options)).collect();
-        let expected_calls: usize = expected.iter().map(|(calls, _)| calls).sum();
+        let expected_calls: usize = expected
+            .iter()
+            .zip(&unknown)
+            .map(|((calls, _), (before, times))| calls + if before < calls { *times } else { 0 })
+            .sum();
         let (page, observed, attempts) = paused(async {
             let (pace, ended) = alone();
             let observed = Observed::default();
             let attempts: Vec<_> = items.iter().map(|_| Cell::new(0)).collect();
-            let page = apply_page((0..items.len()).collect(), |index| {
-                let (params, pace, ended) = (&params, &pace, &ended);
-                let (observed, attempts, items) = (&observed, &attempts, &items);
+            let absent: Vec<_> = items.iter().map(|_| Cell::new(0)).collect();
+            let page = apply_page(&pace, (0..items.len()).collect(), |index: usize, retries| {
+                let (params, pace, ended, unknown) = (&params, &pace, &ended, &unknown);
+                let (observed, attempts, absent, items) = (&observed, &attempts, &absent, &items);
                 async move {
-                    run_item(params, pace, |_| async move {
-                        let attempt = attempts[index].replace(attempts[index].get() + 1);
+                    run_item(params, pace, retries, |_| async move {
                         if stop_after == Some(observed.calls() + 1) {
                             ended.cancel();
                         }
+                        let made = attempts[index].get();
+                        let (before, times) = unknown[index];
+                        if made == before && absent[index].get() < times {
+                            absent[index].set(absent[index].get() + 1);
+                            observed.call(Duration::from_millis(takes)).await;
+                            return Err(BatchTargetError::UnknownCall);
+                        }
+                        attempts[index].set(made + 1);
                         observed.call(Duration::from_millis(takes)).await;
-                        answer(items[index].attempt(attempt))
+                        attempt(items[index].attempt(made))
                     })
                     .await
                 }
@@ -467,10 +486,10 @@ async fn an_options_batch_the_merge_refuses_fails_each_item_after_51_attempts() 
     let (pace, _ended) = alone();
     let calls = Cell::new(0);
     let params = update_options();
-    let counts = apply_page(vec![(); 3], |()| {
-        run_item(&params, &pace, |_| {
+    let counts = apply_page(&pace, vec![(); 3], |(), retries| {
+        run_item(&params, &pace, retries, |_| {
             calls.set(calls.get() + 1);
-            std::future::ready(answer(Outcome::Other))
+            std::future::ready(attempt(Outcome::Other))
         })
     })
     .await;
@@ -488,8 +507,8 @@ async fn an_options_batch_the_merge_refuses_fails_each_item_after_51_attempts() 
 /// how many attempts each needed.
 async fn send(pace: Arc<BatchPace>, targets: usize, takes: Duration, seen: Observed) -> usize {
     let params = signal();
-    let counts = apply_page((0..targets).collect(), |_| {
-        run_item(&params, &pace, |_| async {
+    let counts = apply_page(&pace, (0..targets).collect(), |_, retries| {
+        run_item(&params, &pace, retries, |_| async {
             seen.call(takes).await;
             Ok(())
         })
@@ -543,7 +562,7 @@ async fn an_attempt_is_not_charged_for_a_pause_of_the_lease() {
         |deadline| {
             calls.borrow_mut().push((began.elapsed(), deadline - began));
             let busy = began.elapsed() < Duration::from_secs(25);
-            std::future::ready(answer(if busy { Outcome::Busy } else { Outcome::Ok }))
+            std::future::ready(attempt(if busy { Outcome::Busy } else { Outcome::Ok }))
         },
     );
     let renewal = async {

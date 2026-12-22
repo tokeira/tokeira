@@ -867,3 +867,13 @@ workflows. It keeps a Batch_Record, and one node at a time works it under a leas
 
 20. A batch SHALL hold no lock and no database connection while it waits, and none of its
     waits SHALL delay another batch, a client's call or a node's shutdown.
+
+**While the cluster is upgraded**
+
+21. WHILE the node that owns a target's workflow doesn't know the call of criterion 12,
+    THE target SHALL give up its place to the next target of the page and SHALL NOT use
+    up an attempt. THE Working_Node SHALL try it again when the workflow has another
+    owner, and otherwise ask that node again every 5 seconds, without a limit. The other
+    targets of the page SHALL go on meanwhile. A stop SHALL end the batch as it does at
+    any other time. Example: in a rolling upgrade that takes two hours, a batch finishes
+    after the last node has been replaced, and counts no target as a failure.

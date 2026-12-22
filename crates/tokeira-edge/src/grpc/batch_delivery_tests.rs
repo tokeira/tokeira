@@ -1,7 +1,10 @@
 //! What the gate lets through, how long a call waits for a slot, and how an answer
 //! reads on the other side. `tests/batch_operations.rs` runs a batch across two nodes.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    io,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -9,10 +12,12 @@ use proptest::prelude::*;
 use prost::Message;
 use tokeira_auth::peer::{PeerMaterial, PeerVerifier};
 use tokeira_types::{ShardEpoch, ShardId};
-use tokio::sync::Semaphore;
-use tonic::{body::Body, codegen::Service};
+use tokio::sync::{Semaphore, mpsc};
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tonic::{body::Body, codegen::Service, service::Routes, transport::Server};
 
 use super::*;
+use crate::grpc::peer_transport::test_io::ClientIo;
 
 /// Counts the calls it is handed, and holds each until `release` has a permit for it.
 #[derive(Clone, Debug)]
@@ -228,6 +233,46 @@ async fn a_busy_owner_lets_calls_wait() {
     }
 }
 
+/// Calls to a node that serves `routes`, over connections in memory.
+fn calls_to(routes: Routes, peer: Arc<PeerOfferEndpoint>) -> RemoteBatchTargets {
+    let (connect, connected) = mpsc::unbounded_channel();
+    let server = Server::builder().add_routes(routes);
+    tokio::spawn(server.serve_with_incoming(UnboundedReceiverStream::new(connected)));
+    RemoteBatchTargets::new(peer).with_peer_connector(Arc::new(move |endpoint| {
+        let connect = connect.clone();
+        endpoint.connect_with_connector_lazy(tower::service_fn(move |_| {
+            let (client, server) = tokio::io::duplex(4096);
+            connect
+                .send(Ok::<_, io::Error>(server))
+                .expect("the server runs");
+            std::future::ready(Ok::<_, io::Error>(ClientIo(client)))
+        }))
+    }))
+}
+
+/// A server that has no such method says so, and that is no answer about the target.
+#[tokio::test]
+async fn a_node_that_does_not_know_the_call_is_recognized() {
+    let peer = endpoint();
+    let handler = Handler::new(1);
+    let without_credentials = Routes::new(gate(&handler, None));
+    for routes in [Routes::default(), without_credentials] {
+        let calls = calls_to(routes, peer.clone());
+        let answer = calls
+            .apply("old:7233", &target("wf".to_owned(), None), BATCH_TIMEOUT)
+            .await;
+        assert!(
+            matches!(answer, Err(BatchTargetError::UnknownCall)),
+            "{answer:?}"
+        );
+    }
+    let current = calls_to(Routes::new(gate(&handler, Some(peer.clone()))), peer);
+    current
+        .apply("new:7233", &target("wf".to_owned(), None), BATCH_TIMEOUT)
+        .await
+        .expect("this node applies the target");
+}
+
 /// Only what the operation answered counts against a target as such. Anything else
 /// means that the owner wasn't found there.
 #[test]
@@ -268,12 +313,20 @@ fn answers_keep_their_meaning_across_nodes() {
         read(Some(Err(EdgeError::NamespaceNotFound("ns".to_owned())))),
         Err(EdgeError::NamespaceNotFound(_))
     ));
-    let refused = read(Some(Err(EdgeError::BadRequest("why".to_owned()))));
-    let Err(EdgeError::ForwardedStatus(status)) = refused else {
-        panic!("{refused:?}");
-    };
-    assert_eq!(
-        (status.code(), status.message()),
-        (Code::InvalidArgument, "why")
-    );
+    for (error, code) in [
+        (
+            EdgeError::BadRequest("why".to_owned()),
+            Code::InvalidArgument,
+        ),
+        (
+            EdgeError::Unimplemented("why".to_owned()),
+            Code::Unimplemented,
+        ),
+    ] {
+        let refused = read(Some(Err(error)));
+        let Err(EdgeError::ForwardedStatus(status)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!((status.code(), status.message()), (code, "why"));
+    }
 }

@@ -423,3 +423,11 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       `waiting_for_the_shared_pace_costs_a_target_nothing`,
       `a_small_batch_finishes_beside_a_large_one` and
       `a_stop_ends_the_wait_for_the_shared_pace`.
+  - [x] 6.8 Wait for a node that doesn't know the call
+    - `BatchTargetError::UnknownCall`; a target that waits gives its place to the next.
+    - _Requirements: 17.21_
+    - DONE. `a_node_that_does_not_know_the_call_is_recognized`,
+      `a_batch_outwaits_a_node_of_the_previous_release`,
+      `a_target_leaves_a_node_of_the_previous_release_with_its_shard`,
+      `a_batch_that_ends_waits_for_no_upgrade` and
+      `property_a_page_counts_whole_or_not_at_all`.

@@ -19,13 +19,13 @@ use crate::{
     InMemoryStore,
     record_lease::{LeaseClaim, RecordWrite},
     schedule::{
-        AcceptedChange, Decision, DueSchedule, ListedSchedule, NewSchedule, RowRead, RowWrite,
-        SCHEDULE_ASKED_LIMIT, SCHEDULE_DUE_PER_BUCKET, SCHEDULE_LIST_LIMIT, SCHEDULE_WAKE_BUCKETS,
-        ScheduleColumns, ScheduleCreate, ScheduleDocuments, ScheduleHandover, ScheduleHead,
-        ScheduleLoad, ScheduleName, ScheduleRepository, ScheduleRow, ScheduleVersion,
-        StoredSchedule, ValueParts, decide_accept, decide_claim, decide_commit, decide_create,
-        decide_delete, decide_renew, decode_listing, fill_values, node_number, order_due,
-        read_schedule, wake_bucket,
+        AcceptedChange, Decision, DueSchedule, FoundSchedule, ListedSchedule, NewSchedule, RowRead,
+        RowWrite, SCHEDULE_ASKED_LIMIT, SCHEDULE_DUE_PER_BUCKET, SCHEDULE_LIST_LIMIT,
+        SCHEDULE_WAKE_BUCKETS, ScheduleColumns, ScheduleCreate, ScheduleDocuments,
+        ScheduleHandover, ScheduleHead, ScheduleLoad, ScheduleName, ScheduleRepository,
+        ScheduleRow, ScheduleVersion, StoredSchedule, ValueParts, decide_accept, decide_claim,
+        decide_commit, decide_create, decide_delete, decide_renew, decode_listing, fill_values,
+        node_number, order_due, read_schedule, wake_bucket,
     },
     value_parts::numbered_parts,
 };
@@ -215,37 +215,34 @@ impl ScheduleRepository for InMemoryStore {
         .await
     }
 
-    async fn due_schedules(&self, owner: &str) -> Result<Vec<ScheduleVersion>> {
+    async fn due_schedules(&self, owner: &str) -> Result<Vec<FoundSchedule>> {
         let store = self.inner.lock().await;
         let now = self.clock.now();
         let node = Some(node_number(owner));
         let (mut asked, mut due) = (Vec::new(), Vec::new());
         for (name, row) in &store.schedules {
             let columns = &row.columns;
-            let version = || {
-                anyhow::Ok(ScheduleVersion {
-                    name: name.clone(),
-                    key: columns.schedule_key,
-                    version: u64::try_from(columns.version)?,
-                })
+            let found = || FoundSchedule {
+                name: name.clone(),
+                key: columns.schedule_key,
             };
             if columns.asked_node == node {
                 let own = columns.lease_owner.as_deref() == Some(owner);
-                asked.push((columns.asked_at, own, version()?));
+                asked.push((columns.asked_at, own, found()));
             }
             // The wake time is the only condition, as it is on DSQL.
             if let Some(wake_at) = columns.wake_at.filter(|wake_at| *wake_at <= now) {
                 due.push(DueSchedule {
                     bucket: wake_bucket(name),
                     wake_at,
-                    version: version()?,
+                    found: found(),
                 });
             }
         }
         asked.sort_by_key(|(asked_at, _, _)| *asked_at);
         asked.truncate(SCHEDULE_ASKED_LIMIT);
         let asked = asked.into_iter().filter(|(_, own, _)| *own);
-        let asked = asked.map(|(_, _, version)| version).collect();
+        let asked = asked.map(|(_, _, found)| found).collect();
         due.sort_by_key(|due| due.wake_at);
         let mut room = [SCHEDULE_DUE_PER_BUCKET; SCHEDULE_WAKE_BUCKETS as usize];
         due.retain(|due| {

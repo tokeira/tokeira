@@ -127,7 +127,16 @@ fn a_row_that_disagrees_with_its_record_is_refused() {
     state.state = "completed".into();
     let mut lease = columns;
     lease.lease_expires_at = None;
-    for damaged in [state, lease] {
+    let mut released = row;
+    released.lease.release();
+    let columns = BatchOperationColumns::encode(&released).unwrap();
+    assert_eq!(columns.lease_expires_at, Some(STARTED));
+    let decoded = columns.clone().decode(key.clone(), STARTED);
+    assert_eq!(decoded.unwrap(), released);
+    // No look would find such a job.
+    let mut lost = columns;
+    lost.lease_expires_at = None;
+    for damaged in [state, lease, lost] {
         assert!(damaged.decode(key.clone(), STARTED).is_err());
     }
 }
@@ -466,13 +475,9 @@ async fn longest_id_contract(backend: &dyn Backend) {
         create(repository, &batch(&other, "a", Vec::new())).await;
         let loaded = repository.load_batch_request(&key).await.unwrap();
         assert!(loaded.unwrap().1 == new.request);
+        assert!(!unheld(backend, 100).await.0.contains(&key));
         backend.lapse(&key).await;
-        let before = BatchOperationKey {
-            job_id: String::new(),
-            ..key.clone()
-        };
-        let found = repository.scan_unheld_batch_operations(Some(&before), 1);
-        assert_eq!(found.await.unwrap().jobs[0].key, key);
+        assert!(unheld(backend, 100).await.0.contains(&key));
         let claimed = repository.claim_batch_operation(&row.id(), "b").await;
         let version = claimed.unwrap().applied().unwrap().version();
         let long = stop(&"r".repeat(PART_BYTES));
@@ -608,6 +613,31 @@ async fn range_contract(backend: &dyn Backend) {
     assert_eq!(left.await.unwrap(), ids.len());
 }
 
+/// The jobs that a node finds when it looks for work in pages of `limit`, and those among
+/// them that it can't read. Each page lies behind the one before it, so the jobs that have
+/// been free the longest come first.
+async fn unheld(
+    backend: &dyn Backend,
+    limit: usize,
+) -> (Vec<BatchOperationKey>, Vec<BatchOperationKey>) {
+    let (mut found, mut unreadable) = (Vec::new(), Vec::new());
+    let mut after = None;
+    loop {
+        let page = backend
+            .repository()
+            .scan_unheld_batch_operations(after.as_ref(), limit);
+        let page = page.await.unwrap();
+        assert!(page.jobs.len() + page.unreadable.len() <= limit);
+        found.extend(page.jobs.into_iter().map(|row| row.key));
+        unreadable.extend(page.unreadable.into_iter().map(|(key, _)| key));
+        if page.next.is_none() {
+            return (found, unreadable);
+        }
+        assert!(page.next > after);
+        after = page.next;
+    }
+}
+
 // Of all jobs, a node that looks for work gets the running ones that nobody holds.
 async fn unheld_contract(backend: &dyn Backend) {
     let repository = backend.repository();
@@ -645,22 +675,13 @@ async fn unheld_contract(backend: &dyn Backend) {
         expected.extend([released, lapsed]);
     }
     expected.sort_by_key(store_order);
-    let mut found = Vec::new();
-    let mut after = None;
-    loop {
-        let page = repository.scan_unheld_batch_operations(after.as_ref(), 4);
-        let page = page.await.unwrap();
-        assert!(page.jobs.len() <= 4);
-        found.extend(page.jobs.into_iter().map(|row| row.key));
-        after = page.next;
-        if after.is_none() {
-            break;
-        }
+    for limit in [1, 4, 100] {
+        let (mut found, _) = unheld(backend, limit).await;
+        // Other tests may share a live cluster's table.
+        found.retain(|key| key.namespace_id == namespace_id);
+        found.sort_by_key(store_order);
+        assert_eq!(found, expected, "{limit}");
     }
-    assert!(found.is_sorted_by_key(store_order));
-    // Other tests may share a live cluster's table.
-    found.retain(|key| key.namespace_id == namespace_id);
-    assert_eq!(found, expected);
     let left = repository.delete_namespace_batch_operations(namespace_id, 100);
     assert_eq!(left.await.unwrap(), 12);
 }
@@ -680,30 +701,27 @@ async fn unreadable_contract(backend: &dyn Backend) {
         backend.lapse(key).await;
     }
     backend.damage(&keys[1]).await;
-    for unheld in [true, false] {
-        let (mut found, mut unreadable) = (Vec::new(), Vec::new());
-        let mut after = Some(BatchOperationKey {
-            namespace_id,
-            job_id: String::new(),
-        });
-        while after
-            .as_ref()
-            .is_some_and(|after| after.namespace_id == namespace_id)
-        {
-            let page = if unheld {
-                repository.scan_unheld_batch_operations(after.as_ref(), 1)
-            } else {
-                repository.scan_batch_operations(after.as_ref(), 1)
-            };
-            let page = page.await.unwrap();
-            found.extend(page.jobs.into_iter().map(|row| row.key));
-            unreadable.extend(page.unreadable.into_iter().map(|(key, _)| key));
-            after = page.next;
-        }
+    let (mut found, mut unreadable) = (Vec::new(), Vec::new());
+    let mut after = Some(BatchOperationKey {
+        namespace_id,
+        job_id: String::new(),
+    });
+    while after
+        .as_ref()
+        .is_some_and(|after| after.namespace_id == namespace_id)
+    {
+        let page = repository.scan_batch_operations(after.as_ref(), 1);
+        let page = page.await.unwrap();
+        found.extend(page.jobs.into_iter().map(|row| row.key));
+        unreadable.extend(page.unreadable.into_iter().map(|(key, _)| key));
+        after = page.next;
+    }
+    for (mut found, mut unreadable) in [(found, unreadable), unheld(backend, 1).await] {
         found.retain(|key| key.namespace_id == namespace_id);
         unreadable.retain(|key| key.namespace_id == namespace_id);
-        assert_eq!(found, [keys[0].clone(), keys[2].clone()], "{unheld}");
-        assert_eq!(unreadable, [keys[1].clone()], "{unheld}");
+        found.sort_by_key(store_order);
+        assert_eq!(found, [keys[0].clone(), keys[2].clone()]);
+        assert_eq!(unreadable, [keys[1].clone()]);
     }
     let listed = repository.list_batch_operations(namespace_id, None, 10);
     assert!(listed.await.is_err());
@@ -741,12 +759,13 @@ async fn memory_batch_operation_contract() {
 mod live {
     //! The contract on an ephemeral DSQL cluster, and writers that race there.
 
-    use sqlx::{PgPool, Postgres, QueryBuilder};
+    use sqlx::{Arguments as _, PgPool, Postgres, QueryBuilder, postgres::PgArguments};
 
     use super::*;
     use crate::dsql::{
         DsqlBatchOperationRepository, DsqlPoolConfig, DsqlStore, MigrationRunner, ReservoirConfig,
-        batch_operation::SCAN_UNHELD,
+        batch_operation::SELECT_UNHELD,
+        look_plan_tests::{Look, check_looks},
     };
 
     struct Dsql {
@@ -854,66 +873,108 @@ mod live {
         }
     }
 
-    // Among thousands of finished jobs, the look for work goes through the index that
-    // has none of them.
+    /// Ways to the rest of an unheld job's row, which the index doesn't have.
+    const OTHER_FORMS: [&str; 2] = [
+        "SELECT version FROM tokeira_batch_operation
+         WHERE state = 'running' AND lease_expires_at <= now()
+         ORDER BY lease_expires_at, namespace_id, job_key LIMIT 16",
+        "WITH found AS MATERIALIZED (
+             SELECT lease_expires_at, namespace_id, job_key FROM tokeira_batch_operation
+             WHERE state = 'running' AND lease_expires_at <= now()
+             ORDER BY lease_expires_at, namespace_id, job_key LIMIT 16)
+         SELECT job.version FROM found
+         JOIN tokeira_batch_operation AS job USING (namespace_id, job_key)
+         ORDER BY found.lease_expires_at, namespace_id, job_key",
+    ];
+
+    // Among 4,000 finished jobs and 1,000 that nodes hold, the look for work reads only
+    // those of the 40 others that fit into its page. The index has none of the finished ones,
+    // and the held ones come after the present.
     async fn plan_contract(backend: &Dsql) -> Result<()> {
+        const LIMIT: usize = 16;
         let namespace_id = NamespaceId::new();
-        let mut finished = new_row(&batch(&new_key("done"), "a", Vec::new()), STARTED);
+        let now = OffsetDateTime::now_utc();
+        let mut held = new_row(&batch(&new_key("planned"), "a", Vec::new()), now);
+        let mut unheld = held.clone();
+        unheld.lease.release();
+        let mut finished = unheld.clone();
         finished.record.state = BatchOperationState::Completed;
-        finished.lease.release();
-        let columns = BatchOperationColumns::encode(&finished)?;
-        for block in 0..8 {
+        held.lease.holder.as_mut().unwrap().expires_at = now + Duration::hours(1);
+        let [held, unheld, finished] =
+            [&held, &unheld, &finished].map(|row| BatchOperationColumns::encode(row).unwrap());
+        for block in 0..11 {
             let mut insert = QueryBuilder::<Postgres>::new(
                 "INSERT INTO tokeira_batch_operation
-                 (namespace_id, job_key, job_id, version, state, lease_epoch, request_data,
-                  record_data) ",
+                 (namespace_id, job_key, job_id, version, state, lease_owner, lease_epoch,
+                  lease_expires_at, request_data, record_data) ",
             );
-            insert.push_values(0..500, |mut row, index| {
-                let job_id = format!("done-{block}-{index}");
+            let (columns, rows) = match block {
+                0..8 => (&finished, 500),
+                8..10 => (&held, 500),
+                _ => (&unheld, 40),
+            };
+            insert.push_values(0..rows, |mut row, index| {
+                let job_id = format!("{block:02}-{index}");
+                // More than a page of them became free at the same moment.
+                let earlier = Duration::minutes(1 + index / 20);
                 row.push_bind(namespace_id.0)
                     .push_bind(job_key(&job_id))
                     .push_bind(job_id)
                     .push_bind(columns.version)
                     .push_bind(&columns.state)
+                    .push_bind(&columns.lease_owner)
                     .push_bind(columns.lease_epoch)
+                    .push_bind(columns.lease_expires_at.map(|free| {
+                        if columns.lease_owner.is_some() {
+                            free
+                        } else {
+                            free - earlier
+                        }
+                    }))
                     .push_bind(vec![0u8])
                     .push_bind(&columns.record_data);
             });
             insert.build().execute(&backend.pool).await?;
         }
-        sqlx::query("ANALYZE tokeira_batch_operation")
-            .execute(&backend.pool)
-            .await?;
-        let mut explain = QueryBuilder::<Postgres>::new("EXPLAIN ANALYZE ");
-        explain.push(SCAN_UNHELD);
-        let plan: Vec<String> = explain
-            .build_query_scalar()
-            .bind(Uuid::nil())
-            .bind("")
-            .bind(1000i64)
-            .fetch_all(&backend.pool)
-            .await?;
-        assert!(
-            plan.iter()
-                .any(|line| line.contains("using idx_batch_operation_running")),
-            "{plan:#?}"
-        );
-        assert!(
-            !plan
-                .iter()
-                .any(|line| line.contains("batch_operation_pkey")),
-            "{plan:#?}"
-        );
-        sqlx::query(
-            "DELETE FROM tokeira_batch_operation WHERE namespace_id = $1 AND job_id < 'done-4'",
-        )
-        .bind(namespace_id.0)
-        .execute(&backend.pool)
-        .await?;
-        sqlx::query("DELETE FROM tokeira_batch_operation WHERE namespace_id = $1")
+        let repository = backend.repository();
+        let page = repository.scan_unheld_batch_operations(None, LIMIT).await?;
+        assert_eq!(page.jobs.len(), LIMIT);
+        let after = page.next.expect("more than one page");
+        let from = |start: OffsetDateTime| {
+            let mut arguments = PgArguments::default();
+            let error = anyhow::Error::from_boxed;
+            arguments.add(start).map_err(error)?;
+            arguments.add(i64::try_from(LIMIT)?).map_err(error)?;
+            Ok(arguments)
+        };
+        let first = || from(OffsetDateTime::UNIX_EPOCH);
+        let later = || from(after.free_since);
+        let pages: [&dyn Fn() -> Result<PgArguments>; 2] = [&first, &later];
+        let looks = pages.map(|arguments| Look {
+            sql: SELECT_UNHELD,
+            arguments,
+            index: "idx_batch_operation_running",
+            ranges: 1,
+            bounds: &["lease_expires_at"],
+            limit: LIMIT,
+        });
+        let table = "tokeira_batch_operation";
+        check_looks(&backend.pool, table, &looks, &OTHER_FORMS).await?;
+
+        let (mut found, _) = super::unheld(backend, LIMIT).await;
+        found.retain(|key| key.namespace_id == namespace_id);
+        assert_eq!(found.len(), 40);
+        for block in 0..11 {
+            sqlx::query(
+                "DELETE FROM tokeira_batch_operation
+                 WHERE namespace_id = $1 AND job_id >= $2 AND job_id < $3",
+            )
             .bind(namespace_id.0)
+            .bind(format!("{block:02}-"))
+            .bind(format!("{block:02}."))
             .execute(&backend.pool)
             .await?;
+        }
         Ok(())
     }
 

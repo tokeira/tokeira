@@ -17,10 +17,10 @@ use crate::{
     InMemoryStore,
     batch_operation::{
         BatchOperationColumns, BatchOperationCreate, BatchOperationId, BatchOperationKey,
-        BatchOperationPage, BatchOperationRecord, BatchOperationRepository, BatchOperationState,
-        BatchOperationVersion, BatchPart, BatchStop, NewBatchOperation, StoredBatchOperation,
-        StoredBatchRequest, StoredBatchStop, check_job, decode_request, encode_request, job_key,
-        join_stop, new_row, store_stop,
+        BatchOperationPage, BatchOperationRecord, BatchOperationRepository, BatchOperationVersion,
+        BatchPart, BatchStop, NewBatchOperation, StoredBatchOperation, StoredBatchRequest,
+        StoredBatchStop, UnheldPosition, behind, check_job, decode_request, encode_request,
+        job_key, join_stop, new_row, store_stop,
     },
     record_lease::{LeaseAfterWrite, LeaseClaim, RecordWrite},
     value_parts::{join, numbered_parts, split},
@@ -152,14 +152,12 @@ impl InMemoryStore {
         }
     }
 
-    /// Read up to `limit` rows after `start`, of one namespace if one is named, that
-    /// `wanted` picks at this moment.
+    /// Read up to `limit` rows after `start`, of one namespace if one is named.
     async fn batch_page(
         &self,
         start: Bound<BatchRowKey>,
         namespace: Option<NamespaceId>,
         limit: usize,
-        wanted: impl Fn(&BatchOperationColumns, OffsetDateTime) -> bool,
     ) -> Vec<(BatchOperationKey, Result<StoredBatchOperation>)> {
         let now = self.clock.now();
         self.inner
@@ -168,7 +166,6 @@ impl InMemoryStore {
             .batch_operations
             .range((start, Bound::Unbounded))
             .take_while(|((id, _), _)| namespace.is_none_or(|namespace| namespace == *id))
-            .filter(|(_, row)| wanted(&row.columns, now))
             .take(limit)
             .map(|((id, _), row)| (row.key(*id), row.read(*id, now)))
             .collect()
@@ -262,7 +259,7 @@ impl BatchOperationRepository for InMemoryStore {
         limit: usize,
     ) -> Result<Vec<StoredBatchOperation>> {
         let start = Bound::Excluded((namespace_id, job_key(after.unwrap_or_default())));
-        self.batch_page(start, Some(namespace_id), limit, |_, _| true)
+        self.batch_page(start, Some(namespace_id), limit)
             .await
             .into_iter()
             .map(|(_, row)| row)
@@ -275,24 +272,41 @@ impl BatchOperationRepository for InMemoryStore {
         limit: usize,
     ) -> Result<BatchOperationPage> {
         let start = after.map_or(Bound::Unbounded, |after| Bound::Excluded(row_key(after)));
-        let rows = self.batch_page(start, None, limit, |_, _| true).await;
-        Ok(BatchOperationPage::new(rows, limit))
+        let rows = self.batch_page(start, None, limit).await;
+        let next = behind(&rows, limit, |(key, _)| key.clone());
+        Ok(BatchOperationPage::new(rows, next))
     }
 
     async fn scan_unheld_batch_operations(
         &self,
-        after: Option<&BatchOperationKey>,
+        after: Option<&UnheldPosition>,
         limit: usize,
-    ) -> Result<BatchOperationPage> {
-        let start = after.map_or(Bound::Unbounded, |after| Bound::Excluded(row_key(after)));
-        let unheld = |row: &BatchOperationColumns, now| {
-            row.state == BatchOperationState::Running.to_db()
-                && row
-                    .lease_expires_at
-                    .is_none_or(|expires_at| expires_at <= now)
+    ) -> Result<BatchOperationPage<UnheldPosition>> {
+        let now = self.clock.now();
+        let store = self.inner.lock().await;
+        let mut found: Vec<_> = store
+            .batch_operations
+            .iter()
+            .filter(|(_, row)| row.columns.is_unheld(now))
+            .filter_map(|((namespace_id, job_key), row)| {
+                let position = UnheldPosition {
+                    free_since: row.columns.lease_expires_at?,
+                    namespace_id: *namespace_id,
+                    job_key: job_key.clone(),
+                };
+                Some((position, row))
+            })
+            .filter(|(position, _)| after.is_none_or(|after| position > after))
+            .collect();
+        found.sort_by(|(one, _), (other, _)| one.cmp(other));
+        found.truncate(limit);
+        let next = behind(&found, limit, |(position, _)| position.clone());
+        let read = |(position, row): (UnheldPosition, &BatchRow)| {
+            let id = position.namespace_id;
+            (row.key(id), row.read(id, now))
         };
-        let rows = self.batch_page(start, None, limit, unheld).await;
-        Ok(BatchOperationPage::new(rows, limit))
+        let rows = found.into_iter().map(read).collect();
+        Ok(BatchOperationPage::new(rows, next))
     }
 
     async fn claim_batch_operation(

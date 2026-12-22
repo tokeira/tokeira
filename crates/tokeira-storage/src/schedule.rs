@@ -92,6 +92,15 @@ pub struct ScheduleVersion {
     pub version: u64,
 }
 
+/// A schedule that a look has found. Its version isn't known before it is read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundSchedule {
+    /// The schedule.
+    pub name: ScheduleName,
+    /// Drawn when it was created.
+    pub key: Uuid,
+}
+
 /// What a schedule's row holds beside its documents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduleHead {
@@ -269,7 +278,7 @@ pub trait ScheduleRepository: std::fmt::Debug + Send + Sync + 'static {
     ///   `owner`, so that nodes which look at the same moment don't all reach for the same
     ///   rows. A claim takes each out of the way of the ones behind it, whether it succeeds
     ///   or finds that the schedule can't be read.
-    async fn due_schedules(&self, owner: &str) -> Result<Vec<ScheduleVersion>>;
+    async fn due_schedules(&self, owner: &str) -> Result<Vec<FoundSchedule>>;
 
     /// Take the lease if it is free, has lapsed or is `owner`'s, and read the schedule. One
     /// that can't be read is not claimed: this fails, and the schedule is due again after
@@ -350,24 +359,24 @@ pub(crate) fn node_number(owner: &str) -> i16 {
 pub(crate) struct DueSchedule {
     pub(crate) bucket: i16,
     pub(crate) wake_at: OffsetDateTime,
-    pub(crate) version: ScheduleVersion,
+    pub(crate) found: FoundSchedule,
 }
 
 /// Put what a look has found in the order in which `owner` should turn to it.
 pub(crate) fn order_due(
     owner: &str,
-    asked: Vec<ScheduleVersion>,
+    asked: Vec<FoundSchedule>,
     mut due: Vec<DueSchedule>,
-) -> Vec<ScheduleVersion> {
+) -> Vec<FoundSchedule> {
     // A request can wait on a schedule whose lease has lapsed since.
     let keys: BTreeSet<Uuid> = asked.iter().map(|asked| asked.key).collect();
-    due.retain(|due| !keys.contains(&due.version.key));
+    due.retain(|due| !keys.contains(&due.found.key));
     let first = bucket(&[owner.as_bytes()]);
     due.sort_by_key(|due| {
         let turn = (due.bucket - first).rem_euclid(SCHEDULE_WAKE_BUCKETS);
         (turn, due.wake_at)
     });
-    let due = due.into_iter().map(|due| due.version);
+    let due = due.into_iter().map(|due| due.found);
     asked.into_iter().chain(due).collect()
 }
 

@@ -20,9 +20,9 @@ use super::{
 use crate::{
     LeaseClaim, RecordWrite,
     schedule::{
-        AcceptedChange, ListedSchedule, NewSchedule, ScheduleCreate, ScheduleHandover,
-        ScheduleHead, ScheduleLoad, ScheduleName, ScheduleRepository, ScheduleVersion,
-        StoredSchedule,
+        AcceptedChange, FoundSchedule, ListedSchedule, NewSchedule, ScheduleCreate,
+        ScheduleHandover, ScheduleHead, ScheduleLoad, ScheduleName, ScheduleRepository,
+        ScheduleVersion, StoredSchedule,
     },
 };
 
@@ -84,7 +84,7 @@ impl<R: ScheduleRepository + ?Sized> ScheduleRepository for HookedRepository<Arc
         .await
     }
 
-    async fn due_schedules(&self, owner: &str) -> Result<Vec<ScheduleVersion>> {
+    async fn due_schedules(&self, owner: &str) -> Result<Vec<FoundSchedule>> {
         let call = self.call(
             "ScheduleRepository",
             "due_schedules",

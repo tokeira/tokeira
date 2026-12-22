@@ -21,7 +21,7 @@ use crate::{
     BatchOperationCreate, BatchOperationId, BatchOperationKey, BatchOperationPage,
     BatchOperationRecord, BatchOperationRepository, BatchOperationVersion, BatchStop,
     LeaseAfterWrite, LeaseClaim, NewBatchOperation, RecordWrite, StoredBatchOperation,
-    StoredBatchRequest,
+    StoredBatchRequest, UnheldPosition,
 };
 
 #[async_trait]
@@ -142,9 +142,9 @@ impl<R: BatchOperationRepository + ?Sized> BatchOperationRepository for HookedRe
 
     async fn scan_unheld_batch_operations(
         &self,
-        after: Option<&BatchOperationKey>,
+        after: Option<&UnheldPosition>,
         limit: usize,
-    ) -> Result<BatchOperationPage> {
+    ) -> Result<BatchOperationPage<UnheldPosition>> {
         let call = self.call(
             "BatchOperationRepository",
             "scan_unheld_batch_operations",

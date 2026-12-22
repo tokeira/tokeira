@@ -334,27 +334,33 @@ impl StoredBatchOperation {
 /// A record can come from a newer release, or be damaged. A scan sets such a job aside,
 /// because it looks for work: one job must not keep all those behind it from being found.
 #[derive(Debug)]
-pub struct BatchOperationPage {
-    /// The jobs, in the store's order.
+pub struct BatchOperationPage<P = BatchOperationKey> {
+    /// The jobs, in the order of the scan.
     pub jobs: Vec<StoredBatchOperation>,
     /// The jobs whose rows can't be read, and why.
     pub unreadable: Vec<(BatchOperationKey, anyhow::Error)>,
-    /// The key to go on after. `None` if this is the last page.
-    pub next: Option<BatchOperationKey>,
+    /// What to go on after. `None` if this is the last page.
+    pub next: Option<P>,
 }
 
-impl BatchOperationPage {
-    /// The page of a scan that asked for `limit` rows and got `rows`.
+/// Where a scan of the running jobs that nobody holds goes on. The order of the fields is
+/// that of the scan.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnheldPosition {
+    pub(crate) free_since: OffsetDateTime,
+    pub(crate) namespace_id: NamespaceId,
+    pub(crate) job_key: String,
+}
+
+impl<P> BatchOperationPage<P> {
     pub(crate) fn new(
         rows: Vec<(BatchOperationKey, Result<StoredBatchOperation>)>,
-        limit: usize,
+        next: Option<P>,
     ) -> Self {
-        // Counted before any row is set aside, or a full page would look like the last.
-        let last = rows.last().filter(|_| rows.len() == limit);
         let mut page = Self {
-            next: last.map(|(key, _)| key.clone()),
             jobs: Vec::new(),
             unreadable: Vec::new(),
+            next,
         };
         for (key, row) in rows {
             match row {
@@ -364,6 +370,12 @@ impl BatchOperationPage {
         }
         page
     }
+}
+
+/// Where a scan goes on that asked for `limit` rows and got `rows`. Pass all that it got:
+/// with one left out, a full page would look like the last.
+pub(crate) fn behind<T, P>(rows: &[T], limit: usize, position: impl Fn(&T) -> P) -> Option<P> {
+    rows.last().filter(|_| rows.len() == limit).map(position)
 }
 
 /// The store of batch operations.
@@ -419,14 +431,15 @@ pub trait BatchOperationRepository: std::fmt::Debug + Send + Sync + 'static {
         limit: usize,
     ) -> Result<BatchOperationPage>;
 
-    /// As [`Self::scan_batch_operations`], but only running jobs whose lease is free
-    /// or has lapsed. It reads the running jobs to find them and never a finished
-    /// one, so its cost doesn't grow with how many of those are kept.
+    /// Read up to `limit` running jobs of any namespace whose lease has lapsed or was
+    /// released, after `after`, those that have been free the longest first. Reads no
+    /// request, and no job that is held or finished, so its cost doesn't grow with how many
+    /// of those there are.
     async fn scan_unheld_batch_operations(
         &self,
-        after: Option<&BatchOperationKey>,
+        after: Option<&UnheldPosition>,
         limit: usize,
-    ) -> Result<BatchOperationPage>;
+    ) -> Result<BatchOperationPage<UnheldPosition>>;
 
     /// Take a running job's lease if it is free, has lapsed or is `owner`'s.
     async fn claim_batch_operation(
@@ -502,6 +515,8 @@ pub(crate) struct BatchOperationColumns {
     pub(crate) state: String,
     pub(crate) lease_owner: Option<String>,
     pub(crate) lease_epoch: i64,
+    /// When any node may take the job, by which a scan finds it. If nobody holds a running
+    /// job, this is the time of the write that released it. A finished one has none.
     pub(crate) lease_expires_at: Option<OffsetDateTime>,
     pub(crate) record_data: Vec<u8>,
 }
@@ -509,14 +524,24 @@ pub(crate) struct BatchOperationColumns {
 impl BatchOperationColumns {
     pub(crate) fn encode(row: &StoredBatchOperation) -> Result<Self> {
         let holder = row.lease.holder.as_ref();
+        let running = row.record.state == BatchOperationState::Running;
         Ok(Self {
             version: i64::try_from(row.version)?,
             state: row.record.state.to_db().to_owned(),
             lease_owner: holder.map(|holder| holder.owner.clone()),
             lease_epoch: i64::try_from(row.lease.epoch)?,
-            lease_expires_at: holder.map(|holder| holder.expires_at),
+            lease_expires_at: holder
+                .map(|holder| holder.expires_at)
+                .or_else(|| running.then_some(row.store_time)),
             record_data: encode_document(RECORD_VERSION, &row.record)?,
         })
+    }
+
+    /// Whether any node may take the job at `now`. It can be told of a job whose record
+    /// can't be read.
+    pub(crate) fn is_unheld(&self, now: OffsetDateTime) -> bool {
+        self.state == BatchOperationState::Running.to_db()
+            && self.lease_expires_at.is_some_and(|free| free <= now)
     }
 
     pub(crate) fn decode(
@@ -533,9 +558,11 @@ impl BatchOperationColumns {
             record.state.to_db(),
             self.state
         );
+        let running = record.state == BatchOperationState::Running;
         let holder = match (self.lease_owner, self.lease_expires_at) {
             (Some(owner), Some(expires_at)) => Some(LeaseHolder { owner, expires_at }),
-            (None, None) => None,
+            // Without the time, no node would ever find a running one.
+            (None, free_since) if free_since.is_some() == running => None,
             _ => bail!("{name} has half a lease"),
         };
         Ok(StoredBatchOperation {

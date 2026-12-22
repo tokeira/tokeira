@@ -394,7 +394,8 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       and `a_batch_starts_fifty_attempts_a_second_and_runs_five_at_a_time`.
   - [x] 6.4 Continue the batches of a node that is gone, and delete old ones
     - `BatchHost::sweep`: abandoned batches every second, through the index of running
-      ones, and old batches every 10 minutes, in a loop of its own.
+      ones by the time when any node may take them, and old batches every 10 minutes, in a
+      loop of its own.
     - _Requirements: 17.7, 17.8, 17.18, 17.19_
     - DONE. `a_batch_whose_node_died_goes_on_elsewhere`,
       `finished_batches_delay_no_takeover`, `an_unreadable_batch_delays_no_takeover`,

@@ -33,14 +33,18 @@ struct Table {
 }
 
 impl Table {
+    /// Read the part of a statement in lower case behind the first parenthesis, with a column
+    /// or the key on each line.
     fn parse(body: &str) -> Self {
         let mut table = Self::default();
         for line in body.lines() {
             let line = line.trim().trim_end_matches(',');
-            if let Some(columns) = line.strip_prefix("PRIMARY KEY ") {
+            if let Some(columns) = line.strip_prefix("primary key ") {
                 table.primary_key = names(columns);
             } else if let Some((column, rest)) = line.split_once(' ') {
-                assert!(!rest.contains("PRIMARY KEY"), "put the key on its own line");
+                if rest.contains("primary key") {
+                    table.primary_key = vec![column.to_owned()];
+                }
                 let kind = rest.split(' ').next().unwrap_or_default();
                 table.columns.insert(column.to_owned(), kind.to_owned());
             }
@@ -51,11 +55,11 @@ impl Table {
 
     fn bytes(&self, table: &str, columns: &[String]) -> usize {
         let bytes = |column: &String| match self.columns[column].as_str() {
-            "SMALLINT" => 2,
-            "INTEGER" => 4,
-            "BIGINT" | "TIMESTAMPTZ" => 8,
-            "UUID" => 16,
-            "TEXT" => {
+            "smallint" => 2,
+            "integer" => 4,
+            "bigint" | "timestamptz" => 8,
+            "uuid" => 16,
+            "text" => {
                 let known = TEXT_BYTES
                     .iter()
                     .find(|known| (known.0, known.1) == (table, column));
@@ -75,7 +79,35 @@ fn names(list: &str) -> Vec<String> {
     list.split(',').map(|name| name.trim().to_owned()).collect()
 }
 
-/// The statements of the migrations from [`FIRST_VERSION`] on, in order.
+/// The bytes of the primary key of each table that `statements` create, and those of each
+/// entry of an index on one of them. The columns that an index only includes are no part of
+/// its key. An index of an older table is left out.
+fn key_sizes(statements: &[String]) -> (BTreeMap<String, usize>, BTreeMap<String, usize>) {
+    let mut tables = BTreeMap::new();
+    let (mut keys, mut indexes) = (BTreeMap::new(), BTreeMap::new());
+    for statement in statements {
+        if let Some(rest) = statement.strip_prefix("create table if not exists ") {
+            let (name, body) = rest.split_once(" (").unwrap();
+            let table = Table::parse(body);
+            keys.insert(name.to_owned(), table.bytes(name, &table.primary_key));
+            tables.insert(name.to_owned(), table);
+        } else if statement.contains(" index async ") {
+            let words: Vec<_> = statement.split_whitespace().collect();
+            let on = words.iter().position(|word| *word == "on").unwrap();
+            let (index, name) = (words[on - 1], words[on + 1]);
+            let start = statement.find('(').unwrap();
+            let end = statement.find(')').unwrap();
+            let columns = names(&statement[start..=end]);
+            if let Some(table) = tables.get(name) {
+                let entry = table.bytes(name, &columns) + table.bytes(name, &table.primary_key);
+                indexes.insert(index.to_owned(), entry);
+            }
+        }
+    }
+    (keys, indexes)
+}
+
+/// The statements of the migrations from [`FIRST_VERSION`] on, in order and in lower case.
 fn statements() -> Vec<String> {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     let mut files = BTreeMap::new();
@@ -88,8 +120,10 @@ fn statements() -> Vec<String> {
         if let Some(version) = version.and_then(|(version, _)| version.parse::<u32>().ok())
             && version >= FIRST_VERSION
         {
-            let sql = fs::read_to_string(&path).unwrap();
-            let lines = sql.lines().filter(|line| !line.starts_with("--"));
+            let sql = fs::read_to_string(&path).unwrap().to_lowercase();
+            let lines = sql
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("--"));
             files.insert(version, lines.collect::<Vec<_>>().join("\n"));
         }
     }
@@ -97,29 +131,25 @@ fn statements() -> Vec<String> {
 }
 
 #[test]
+fn a_key_is_read_however_the_table_names_it() {
+    let own_line = "create table if not exists one (\n    id uuid,\n    at timestamptz not null,\n    \
+                    primary key (id, at)\n);";
+    let column_line = "create table if not exists two (\n    number integer primary key,\n    \
+                       at timestamptz\n);";
+    let index = "create index async if not exists idx_two\non two (at)\ninclude (number);";
+    let older = "create index async if not exists idx_old on old (name);";
+    let statements = [own_line, column_line, index, older].map(str::to_owned);
+    let (keys, indexes) = key_sizes(&statements);
+    assert_eq!(
+        keys,
+        BTreeMap::from([("one".into(), 24), ("two".into(), 4)])
+    );
+    assert_eq!(indexes, BTreeMap::from([("idx_two".into(), 12)]));
+}
+
+#[test]
 fn the_longest_ids_fit_every_key() {
-    let mut tables = BTreeMap::new();
-    let (mut keys, mut indexes) = (BTreeMap::new(), BTreeMap::new());
-    for statement in statements() {
-        if let Some(rest) = statement.strip_prefix("CREATE TABLE IF NOT EXISTS ") {
-            let (name, body) = rest.split_once(" (").unwrap();
-            let table = Table::parse(body);
-            keys.insert(name.to_owned(), table.bytes(name, &table.primary_key));
-            tables.insert(name.to_owned(), table);
-        } else if statement.contains(" INDEX ASYNC ") {
-            let words: Vec<_> = statement.split_whitespace().collect();
-            let on = words.iter().position(|word| *word == "ON").unwrap();
-            let (index, name) = (words[on - 1], words[on + 1]);
-            let start = statement.find('(').unwrap();
-            let end = statement.find(')').unwrap();
-            let columns = names(&statement[start..=end]);
-            // An index of an older table is not checked here.
-            if let Some(table) = tables.get(name) {
-                let entry = table.bytes(name, &columns) + table.bytes(name, &table.primary_key);
-                indexes.insert(index.to_owned(), entry);
-            }
-        }
-    }
+    let (keys, indexes) = key_sizes(&statements());
     for table in [
         "tokeira_batch_operation",
         "tokeira_batch_operation_part",

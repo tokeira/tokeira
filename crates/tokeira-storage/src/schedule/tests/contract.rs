@@ -1172,11 +1172,12 @@ mod live {
     //! The contract on an ephemeral DSQL cluster, and the plan of the look for due work. Only
     //! there do two writers of one row really meet.
 
-    use sqlx::{PgPool, Postgres, QueryBuilder};
+    use sqlx::{Arguments as _, PgPool, Postgres, QueryBuilder, postgres::PgArguments};
 
     use super::*;
     use crate::dsql::{
         DsqlPoolConfig, DsqlScheduleRepository, DsqlStore, MigrationRunner, ReservoirConfig,
+        look_plan_tests::{Look, check_looks},
         schedule::{SELECT_ASKED, SELECT_DUE},
     };
 
@@ -1254,36 +1255,19 @@ mod live {
         bucket == 0 && turn % 2 == 0 && turn < 200
     }
 
-    /// The rows that a line of a plan says its step returned.
-    fn actual_rows(line: &str) -> Option<usize> {
-        let (_, rows) = line.split_once("(actual ")?.1.split_once("rows=")?;
-        let digits = rows.split(|c: char| !c.is_ascii_digit()).next()?;
-        digits.parse().ok()
-    }
-
-    /// Check that `plan` reads `ranges` ranges of `index`, that each is bounded by all of
-    /// `columns` and that no step of it reads more than `limit` rows.
-    fn check_plan(plan: &[String], index: &str, ranges: usize, columns: &[&str], limit: usize) {
-        let lines = |text: &str| {
-            let found = plan.iter().filter(|line| line.contains(text));
-            found.cloned().collect::<Vec<_>>()
-        };
-        let used = lines(&format!("using {index}"));
-        assert_eq!(used.len(), ranges, "{plan:#?}");
-        // As a filter, a column would leave the range open.
-        let conditions = lines("Index Cond:");
-        assert!(conditions.len() >= ranges, "{plan:#?}");
-        let bounded = |line: &String| columns.iter().all(|column| line.contains(column));
-        assert!(conditions.iter().all(bounded), "{plan:#?}");
-        assert!(
-            lines("Filter").is_empty() && lines("Sort").is_empty(),
-            "{plan:#?}"
-        );
-        let steps = [lines("Scan"), lines("Lookup")].concat();
-        let read: Vec<_> = steps.iter().filter_map(|line| actual_rows(line)).collect();
-        assert!(read.len() >= ranges, "{plan:#?}");
-        assert!(read.iter().all(|rows| *rows <= limit), "{plan:#?}");
-    }
+    /// Two ways to the versions of the schedules that are due, which the index doesn't have.
+    const OTHER_FORMS: [&str; 2] = [
+        "SELECT version FROM tokeira_schedule
+         WHERE wake_bucket = 2::SMALLINT AND wake_at <= now()
+         ORDER BY wake_at LIMIT 16",
+        "WITH found AS MATERIALIZED (
+             SELECT wake_at, namespace_id, schedule_id FROM tokeira_schedule
+             WHERE wake_bucket = 2::SMALLINT AND wake_at <= now()
+             ORDER BY wake_at LIMIT 16)
+         SELECT schedule.version FROM found
+         JOIN tokeira_schedule AS schedule USING (namespace_id, schedule_id)
+         ORDER BY found.wake_at",
+    ];
 
     // Among 10,000 schedules, a look reads one short range of the index for each bucket. It
     // ends at the present, or a bucket whose schedules come due later would be read whole. It
@@ -1322,15 +1306,30 @@ mod live {
             });
             insert.build().execute(&backend.pool).await?;
         }
-        sqlx::query("ANALYZE tokeira_schedule")
-            .execute(&backend.pool)
-            .await?;
-        let mut explain = QueryBuilder::<Postgres>::new("EXPLAIN ANALYZE ");
-        explain.push(SELECT_DUE.as_str());
-        let plan: Vec<String> = explain
-            .build_query_scalar()
-            .fetch_all(&backend.pool)
-            .await?;
+        let due = Look {
+            sql: SELECT_DUE.as_str(),
+            arguments: &|| Ok(PgArguments::default()),
+            index: "idx_schedule_wake",
+            ranges: 16,
+            bounds: &["wake_bucket", "wake_at"],
+            limit: SCHEDULE_DUE_PER_BUCKET,
+        };
+        let node_a = || {
+            let mut arguments = PgArguments::default();
+            let number = node_number("a");
+            arguments.add(number).map_err(anyhow::Error::from_boxed)?;
+            Ok(arguments)
+        };
+        let asked = Look {
+            sql: SELECT_ASKED.as_str(),
+            arguments: &node_a,
+            index: "idx_schedule_asked",
+            ranges: 1,
+            bounds: &["asked_node"],
+            limit: SCHEDULE_ASKED_LIMIT,
+        };
+        let looks = [due, asked];
+        check_looks(&backend.pool, "tokeira_schedule", &looks, &OTHER_FORMS).await?;
         // A lease that an earlier part of the contract left can lapse now. Its schedule comes
         // after all of these.
         let found = async |owner: &str| {
@@ -1342,21 +1341,8 @@ mod live {
             )
         };
         let due = found("nobody").await?;
-        assert_eq!(due, 5 + 14 * SCHEDULE_DUE_PER_BUCKET, "{plan:#?}");
-        let columns = ["wake_bucket", "wake_at"];
-        let limit = SCHEDULE_DUE_PER_BUCKET;
-        check_plan(&plan, "idx_schedule_wake", 16, &columns, limit);
-
-        let mut explain = QueryBuilder::<Postgres>::new("EXPLAIN ANALYZE ");
-        explain.push(SELECT_ASKED.as_str());
-        let plan: Vec<String> = explain
-            .build_query_scalar()
-            .bind(node_number("a"))
-            .fetch_all(&backend.pool)
-            .await?;
-        assert_eq!(found("a").await?, SCHEDULE_ASKED_LIMIT + due, "{plan:#?}");
-        let limit = SCHEDULE_ASKED_LIMIT;
-        check_plan(&plan, "idx_schedule_asked", 1, &["asked_node"], limit);
+        assert_eq!(due, 5 + 14 * SCHEDULE_DUE_PER_BUCKET);
+        assert_eq!(found("a").await?, SCHEDULE_ASKED_LIMIT + due);
         for block in 0..20 {
             sqlx::query(
                 "DELETE FROM tokeira_schedule

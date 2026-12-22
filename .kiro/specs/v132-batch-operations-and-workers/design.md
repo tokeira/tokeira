@@ -71,7 +71,7 @@ The three binding constraints:
   decides what a run does. Batch item effects are ordinary fenced transitions.
 - **The kernel stays pure (`AGENTS.md` §2).** No kernel file changes.
 - **Storage (`crates/tokeira-storage/AGENTS.md`).** Two migrations add a table each,
-  `V137` and `V138`. No existing table or stored type changes.
+  `V137` and `V138`, and `V139` an index. No existing table or stored type changes.
   `tokeira_types::WorkerHeartbeat` derives `Serialize` but is never persisted.
 
 ## Architecture
@@ -293,16 +293,21 @@ Every node looks for two things, each in a loop of its own so that neither delay
 other.
 
 - **Abandoned batches, every second.** These are the running batches whose lease has
-  lapsed or was released. The store finds them through an index that holds only running
-  batches, `idx_batch_operation_running`, so thousands of finished ones cost nothing here.
-  A renewal or a page commit changes no column of that index. The node reads up to 1,000
-  at a time, without a pause, and takes each over. Two nodes may find the same batch, and
-  the store lets one of them have it. A batch therefore goes on within about 31 seconds of
-  its node's last renewal, hardly later than the workflows of that node. A node that shuts
-  down releases its leases, and nothing tells the others: its batches go on when another
-  node looks, within about a second. A batch that a node fails to take over is tried again
-  after a second, and then after waits twice as long each, up to a minute. Its request
-  may be large, so a node that can't read it must not load it with every look.
+  lapsed or was released. The store finds them through `idx_batch_operation_running`,
+  which has only running batches, in the order in which any node may take them. A batch
+  that a node holds comes after the present there, so a look reads neither the finished
+  ones nor those that go on. One that was released has the time of the release. Each
+  renewal and each page commit writes one entry of that index. The look takes only keys
+  from it, and then reads each batch by its primary key. With one more column to look up,
+  DSQL's planner would read the whole table for as long as it takes that for a small one.
+  The node reads up to 100 batches at a time, without a pause, and takes each over. Two
+  nodes may find the same batch, and the store lets one of them have it. A batch therefore
+  goes on within about 31 seconds of its node's last renewal, hardly later than the
+  workflows of that node. A node that shuts down releases its leases, and nothing tells
+  the others: its batches go on when another node looks, within about a second. A batch
+  that a node fails to take over is tried again after a second, and then after waits twice
+  as long each, up to a minute. Its request may be large, so a node that can't read it
+  must not load it with every look.
 - **Old batches, every 10 minutes.** These are the finished ones whose namespace's
   retention has passed. The node reads the whole table for them, 1,000 rows a second. A
   delay harms nobody here: `1.32.0` deletes a closed workflow up to 30 minutes after its
@@ -410,8 +415,9 @@ target or setting of its own.
 - **Describe, list and stop** need DSQL too, and answer `UNAVAILABLE` without it.
 - **While DSQL is away** a Working_Node stops sending within 20 seconds of its last
   renewal. The batch goes on, from its last finished page, once DSQL answers.
-- **Load on DSQL.** A node looks for abandoned batches once a second, in an index that is
-  empty while no batch runs. A running batch costs one write a page, one renewal every 10
+- **Load on DSQL.** A node looks for abandoned batches once a second, in an index range
+  that is empty while nobody has to take one over. A running batch costs one write a page,
+  one renewal every 10
   seconds and one small read a second. A target on another node costs that node one small
   read.
 - **List** reads all records of the namespace for each page, since the table isn't ordered
@@ -420,8 +426,8 @@ target or setting of its own.
 - **Memory.** A batch holds its request and one page of targets, however many it has.
 - **A node's start** waits for nothing here. Both of its first looks run in the
   background.
-- **A takeover** doesn't wait for finished batches, however many are stored. A look reads
-  each running batch once, and needs a few store calls for each batch that it takes over.
+- **A takeover** doesn't wait for finished batches or for those that go on, however many
+  there are. A look needs a few store calls for each batch that it takes over.
 - **Waiting.** A batch that waits for its pace, a retry, its lease, visibility or a node's
   upgrade holds no database connection and no lock that another batch or a call needs. A
   shutdown ends all of these waits.
@@ -623,7 +629,7 @@ current contract: `1.32.0` never populates either field.
 | Type | Change | Persisted? |
 |---|---|---|
 | `tokeira_types::WorkerHeartbeat` | `+ system_worker: bool` | No (process-local) |
-| `tokeira_batch_operation`, `tokeira_batch_operation_part` | new tables (`V137`, `V138`) | Yes |
+| `tokeira_batch_operation`, `tokeira_batch_operation_part` | new tables (`V137`, `V138`), and an index of the running jobs (`V139`) | Yes |
 | `tokeira_storage::StoredBatchRequest`, `BatchOperationRecord` | new, each encoded behind a version byte | Yes |
 | `tokeira_storage::RecordLease` | new: owner, epoch and expiry of a leased record | Yes, as columns |
 | `tokeira.internal.runtime.v1.BatchDelivery` | new service between nodes | No |
@@ -805,5 +811,5 @@ root partition; and every other kind does not.
 
 ## Migration and Rollout
 
-`V137` and `V138` create the tables of the batches. Nothing that is already stored
+`V137` and `V138` create the tables of the batches, and `V139` an index. Nothing that is already stored
 changes. The `compat/temporal-1.32` branch carries the change; `main` keeps `1.31.0` behaviour until the umbrella's claim flip.

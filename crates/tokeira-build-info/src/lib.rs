@@ -166,7 +166,7 @@ mod tests {
         assert_eq!(info.schema_max_readable_version, 143);
         assert_eq!(
             info.schema_migration_set_digest,
-            "sha256:edbd7142c41b0a1a53b6c8fc524c8bbd0193a943f824e84224e72ed362715b7b"
+            "sha256:fd90a704608b11297a06699e955ca128962bb647feda6752f45937fc3872830c"
         );
     }
 

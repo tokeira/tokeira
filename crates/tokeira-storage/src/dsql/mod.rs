@@ -27,6 +27,8 @@ pub(crate) mod key_codec;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod large_value_tests;
 pub(crate) mod ledger;
+#[cfg(test)]
+pub(crate) mod look_plan_tests;
 pub mod migration;
 pub mod namespace;
 pub mod operation;

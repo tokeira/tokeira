@@ -29,8 +29,8 @@ use crate::{
         BatchOperationColumns, BatchOperationCreate, BatchOperationId, BatchOperationKey,
         BatchOperationPage, BatchOperationRecord, BatchOperationRepository, BatchOperationVersion,
         BatchPart, BatchStop, NewBatchOperation, StoredBatchOperation, StoredBatchRequest,
-        StoredBatchStop, check_job, decode_request, encode_request, job_key, join_stop, new_row,
-        store_stop,
+        StoredBatchStop, UnheldPosition, behind, check_job, decode_request, encode_request,
+        job_key, join_stop, new_row, store_stop,
     },
     record_lease::{LeaseAfterWrite, LeaseClaim, RecordWrite},
     value_parts::{join, numbered_parts, split},
@@ -46,8 +46,8 @@ const SELECT_ROW: &str = "SELECT namespace_id, job_id, version, state, lease_own
      FROM tokeira_batch_operation
      WHERE namespace_id = $1 AND job_key = $2";
 
-// The first condition of both scans gives the key range its start. The nil namespace
-// holds no job, so it begins the first page.
+// The first condition gives the key range its start. The nil namespace holds no job, so it
+// begins the first page.
 const SCAN: &str = "SELECT namespace_id, job_id, version, state, lease_owner, lease_epoch,
             lease_expires_at, record_data, now() AS store_time
      FROM tokeira_batch_operation
@@ -55,18 +55,21 @@ const SCAN: &str = "SELECT namespace_id, job_id, version, state, lease_owner, le
      ORDER BY namespace_id, job_key
      LIMIT $3";
 
-/// The state is written out, not bound: only so can the planner see that
-/// `idx_batch_operation_running` has every row it needs. The rest is
-/// [`RecordLease::is_held`](crate::RecordLease::is_held).
-pub(crate) const SCAN_UNHELD: &str =
-    "SELECT namespace_id, job_id, version, state, lease_owner, lease_epoch,
-            lease_expires_at, record_data, now() AS store_time
+/// The running jobs that any node may take, from those on that have been free since `$1`.
+///
+/// This names no column that `idx_batch_operation_running` doesn't have. With one more, the
+/// planner would read the whole table by its primary key for as long as it takes that for a
+/// small one. The state is written out, not bound: only so can the planner see that the index
+/// has every row it needs.
+///
+/// The time is the only bound. DSQL doesn't take a comparison of three columns at once as the
+/// start of a range. One range for each column would be no better: with the namespace given,
+/// the planner can take the primary key for it, and read all the finished jobs there.
+pub(crate) const SELECT_UNHELD: &str = "SELECT lease_expires_at, namespace_id, job_key
      FROM tokeira_batch_operation
-     WHERE state = 'running'
-       AND (lease_expires_at IS NULL OR lease_expires_at <= now())
-       AND namespace_id >= $1 AND (namespace_id, job_key) > ($1, $2)
-     ORDER BY namespace_id, job_key
-     LIMIT $3";
+     WHERE state = 'running' AND lease_expires_at >= $1 AND lease_expires_at <= now()
+     ORDER BY lease_expires_at, namespace_id, job_key
+     LIMIT $2";
 
 /// Batch operations sharing the server's DSQL connection director.
 #[derive(Debug)]
@@ -87,17 +90,19 @@ impl DsqlBatchOperationRepository {
         })
     }
 
-    fn decode(row: &PgRow) -> Result<StoredBatchOperation> {
-        let key = Self::key(row)?;
-        let columns = BatchOperationColumns {
+    fn columns(row: &PgRow) -> sqlx::Result<BatchOperationColumns> {
+        Ok(BatchOperationColumns {
             version: row.try_get("version")?,
             state: row.try_get("state")?,
             lease_owner: row.try_get("lease_owner")?,
             lease_epoch: row.try_get("lease_epoch")?,
             lease_expires_at: row.try_get("lease_expires_at")?,
             record_data: row.try_get("record_data")?,
-        };
-        columns.decode(key, row.try_get("store_time")?)
+        })
+    }
+
+    fn decode(row: &PgRow) -> Result<StoredBatchOperation> {
+        Self::columns(row)?.decode(Self::key(row)?, row.try_get("store_time")?)
     }
 
     async fn read(
@@ -192,12 +197,11 @@ impl DsqlBatchOperationRepository {
 
     async fn scan(
         &self,
-        sql: &'static str,
         after: Option<&BatchOperationKey>,
         limit: usize,
     ) -> Result<BatchOperationPage> {
         let mut permit = self.director.acquire(DbClass::Maintenance).await?;
-        let rows = sqlx::query(sql)
+        let rows: Vec<_> = sqlx::query(SCAN)
             .bind(after.map_or(Uuid::nil(), |after| after.namespace_id.0))
             .bind(after.map_or(String::new(), |after| job_key(&after.job_id)))
             .bind(i64::try_from(limit)?)
@@ -206,7 +210,64 @@ impl DsqlBatchOperationRepository {
             .iter()
             .map(|row| Ok((Self::key(row)?, Self::decode(row))))
             .collect::<Result<_>>()?;
-        Ok(BatchOperationPage::new(rows, limit))
+        let next = behind(&rows, limit, |(key, _)| key.clone());
+        Ok(BatchOperationPage::new(rows, next))
+    }
+
+    async fn scan_unheld(
+        &self,
+        after: Option<&UnheldPosition>,
+        limit: usize,
+    ) -> Result<BatchOperationPage<UnheldPosition>> {
+        let mut permit = self.director.acquire(DbClass::Maintenance).await?;
+        let start = after.map_or(OffsetDateTime::UNIX_EPOCH, |after| after.free_since);
+        // The job at the position can still be there, and is no part of this page.
+        let mut asked = limit + 1;
+        let (mut found, full) = loop {
+            let mut found = sqlx::query(SELECT_UNHELD)
+                .bind(start)
+                .bind(i64::try_from(asked)?)
+                .fetch_all(permit.connection()?)
+                .await?
+                .iter()
+                .map(|row| {
+                    Ok(UnheldPosition {
+                        free_since: row.try_get("lease_expires_at")?,
+                        namespace_id: NamespaceId(row.try_get("namespace_id")?),
+                        job_key: row.try_get("job_key")?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let full = found.len() == asked;
+            found.retain(|position| after.is_none_or(|after| position > after));
+            if !full || !found.is_empty() {
+                break (found, full);
+            }
+            // More jobs than that became free at the very same moment, and an earlier page
+            // had them.
+            asked *= 2;
+        };
+        let more = full || found.len() > limit;
+        found.truncate(limit);
+        let next = found.last().filter(|_| more).cloned();
+        // One read each, and no join: the planner could answer that with the whole table
+        // too. There is mostly nothing to read, and a node reads each job that it takes over
+        // again in any case.
+        let mut rows = Vec::new();
+        for position in &found {
+            let row = sqlx::query(SELECT_ROW)
+                .bind(position.namespace_id.0)
+                .bind(&position.job_key)
+                .fetch_optional(permit.connection()?)
+                .await?;
+            // Another node may have taken it since.
+            if let Some(row) = row
+                && Self::columns(&row)?.is_unheld(row.try_get("store_time")?)
+            {
+                rows.push((Self::key(&row)?, Self::decode(&row)));
+            }
+        }
+        Ok(BatchOperationPage::new(rows, next))
     }
 
     /// Insert the job, or say what is there. The connection goes back to the
@@ -474,19 +535,19 @@ impl BatchOperationRepository for DsqlBatchOperationRepository {
     ) -> Result<BatchOperationPage> {
         in_operation(
             tracing::debug_span!("dsql.batch_operation.scan_batch_operations"),
-            self.scan(SCAN, after, limit),
+            self.scan(after, limit),
         )
         .await
     }
 
     async fn scan_unheld_batch_operations(
         &self,
-        after: Option<&BatchOperationKey>,
+        after: Option<&UnheldPosition>,
         limit: usize,
-    ) -> Result<BatchOperationPage> {
+    ) -> Result<BatchOperationPage<UnheldPosition>> {
         in_operation(
             tracing::debug_span!("dsql.batch_operation.scan_unheld_batch_operations"),
-            self.scan(SCAN_UNHELD, after, limit),
+            self.scan_unheld(after, limit),
         )
         .await
     }

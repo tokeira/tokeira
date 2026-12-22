@@ -1895,22 +1895,30 @@ for each look of each node. So whatever must not be found has a later `wake_at` 
 This costs an index entry with each renewal, one for each schedule that a node drives every
 10 seconds.
 
-A look returns names and versions and no document, so one damaged schedule can't stop the
-rest. When a claim finds that it can't read a schedule, it leaves the lease free and moves
-`wake_at` a minute ahead. Otherwise 16 of them in one bucket would hide every other
-schedule there. After the minute a node of another release may be able to read it. A node
-starts at a bucket that depends on its own name, so that nodes don't all reach for the
-same rows.
+The index has a copy of everything that a look returns: the schedule's name and its key.
+For any other column DSQL would have to look each row up. Its planner takes a table for a
+small one long after many rows have come, and then finds it cheaper to read all of the
+primary key, which has every column. The name and the key of a schedule never change, so
+the copies cost no write of their own. The version does change with every write, so a look
+doesn't return it.
+
+A look returns no document, so one damaged schedule can't stop the rest. When a claim
+finds that it can't read a schedule, it leaves the lease free and moves `wake_at` a minute
+ahead. Otherwise 16 of them in one bucket would hide every other schedule there. After the
+minute a node of another release may be able to read it. A node starts at a bucket that
+depends on its own name, so that nodes don't all reach for the same rows.
 
 *Finding what a node is asked.* A second statement reads up to 64 rows of the index on
 `(asked_node, asked_at)`: the node's own schedules with a request it hasn't read, the
 longest waiting first. An index with the node's name would be too large beside the longest
 schedule ID, so the number has two bytes. Two nodes can have the same number, and a look
-drops the rows whose lease names another node.
+drops the rows whose lease names another node. This index has a copy of what the look
+returns too, and of the lease's owner. Only a schedule with such a request has an entry.
 
 *Key sizes.* DSQL allows a key 1 KiB, and it refused one of 1,016 bytes. The longest
 schedule ID has 977 bytes, which makes a primary key of 993 bytes and, with the primary
-key counted in, index entries of up to 1,003. A live cluster has taken both.
+key counted in, index entries of up to 1,003. A live cluster has taken both. The columns
+that an index only has a copy of are no part of its key.
 `the_longest_ids_fit_every_key` computes the size of each key from the migrations and
 fails if one is larger than those.
 

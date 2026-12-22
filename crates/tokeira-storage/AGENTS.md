@@ -50,11 +50,13 @@ Migration* (the root keeps the name and points here). The rules:
   with one deleted flag, still decodes; only version 2 is written, and no column changed.
   V137–V139 add the durable batch operations: one row per job with its lease and progress,
   the parts of a request or stop reason too large for the row, and an index of the jobs
-  that still run. V140–V143 add the durable schedules: one row per schedule with its
+  that still run, by when any node may take them. V140–V143 add the durable schedules: one row per schedule with its
   lease, wake time and three documents, the index of wake times by bucket, the values
   too large for the row, and the index of requests that a schedule's node hasn't seen.
   The keys of these tables stay below the size that DSQL refuses
-  (`src/key_size_tests.rs`).
+  (`src/key_size_tests.rs`). A look that every node repeats reads nothing that its index
+  doesn't have: while DSQL's planner takes a table for a small one, it prefers the whole
+  primary key to an index with a lookup (`src/dsql/look_plan_tests.rs`).
   The next schema change is V144. The
   release target must include every migration needed by unconditional startup,
   including CHASM backfill with activity gates off.

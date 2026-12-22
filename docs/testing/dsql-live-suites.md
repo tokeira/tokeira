@@ -692,8 +692,9 @@ own, reads each back, and checks that a deletion leaves no part. It stores two j
 1,000 bytes, the longest there are, that differ only in the last one. It pages through one
 namespace, through the whole table, and through the running jobs that nobody holds. Two
 callers then create, claim and stop one job at the same moment, and exactly one of each
-pair must succeed without an error to the other. Last, among 4,000 finished jobs, the look
-for running ones must go through `idx_batch_operation_running`.
+pair must succeed without an error to the other. Last, among 4,000 finished jobs and 1,000
+that nodes hold, the look for the 40 others must read one range of
+`idx_batch_operation_running` and nothing else.
 
 ```bash
 cargo nextest run -p tokeira-storage --features dsql --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(dsql_batch_operation_contract)'
@@ -718,6 +719,11 @@ schedules, the look for due ones must read one range of `idx_schedule_wake` for 
 the 16 buckets, and the look for a node's own requests one range of `idx_schedule_asked`.
 No step of either plan may filter, or read more rows than its limit: 16 for each bucket
 and 64 for the node.
+
+Both contracts check these plans twice, with the planner's statistics as they are after
+the rows were written, and again after `ANALYZE`. Set `TOKEIRA_LOOK_PLAN_OUTPUT` to a file
+to keep every plan, with the number of rows that the planner expects and the plans of some
+statements that no node sends. A failure prints the same.
 
 ```bash
 cargo nextest run -p tokeira-storage --features dsql --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(dsql_schedule_contract)'

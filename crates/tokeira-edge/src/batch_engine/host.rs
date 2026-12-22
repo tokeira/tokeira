@@ -57,8 +57,11 @@ const TAKEOVER_RETRY_LONGEST: Duration = Duration::from_secs(60);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// The pause between two pages of that look.
 const CLEANUP_NEXT_PAGE: Duration = Duration::from_secs(1);
-/// The rows of one page of either look.
-const PAGE_ROWS: usize = 1000;
+/// The rows of one page of that look.
+const CLEANUP_PAGE_ROWS: usize = 1000;
+/// The batches of one page of the look for batches that nobody works. The store reads each
+/// one on its own.
+const TAKEOVER_PAGE_ROWS: usize = 100;
 /// How many batches of other nodes a node keeps the requests of. A request can hold
 /// 2 MiB, and the working node sends up to 50 targets of it a second.
 const LOADED_REQUESTS: usize = 16;
@@ -485,7 +488,7 @@ impl BatchHost {
     }
 
     /// Take over every running batch that no node holds. The store finds them without
-    /// reading a finished one, so the pages follow each other with no pause.
+    /// reading any other, so the pages follow each other with no pause.
     ///
     /// A batch whose record this node can't read stays for a node that can.
     async fn take_over_pass(
@@ -500,7 +503,7 @@ impl BatchHost {
         loop {
             let page = self
                 .repository
-                .scan_unheld_batch_operations(after.as_ref(), PAGE_ROWS)
+                .scan_unheld_batch_operations(after.as_ref(), TAKEOVER_PAGE_ROWS)
                 .await?;
             for (key, error) in page.unreadable {
                 if !trouble.unreadable.contains(&key) {
@@ -604,7 +607,7 @@ impl BatchHost {
     ) -> Result<Option<BatchOperationKey>> {
         let page = self
             .repository
-            .scan_batch_operations(after, PAGE_ROWS)
+            .scan_batch_operations(after, CLEANUP_PAGE_ROWS)
             .await?;
         for (key, error) in &page.unreadable {
             warn_unreadable(key, error);

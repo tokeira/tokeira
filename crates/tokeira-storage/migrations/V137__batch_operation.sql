@@ -7,6 +7,9 @@
 -- key. `job_key` is the SHA-256 of the job ID in hexadecimal. The ID itself may have 1,000
 -- bytes, and DSQL refuses a key as long as that. `job_id` has it whole, and whoever finds a
 -- row by its key compares the ID, so that no job is ever taken for another.
+--
+-- `lease_expires_at` says when any node may take a running job. One that its node has
+-- released has the time of the release and no `lease_owner`. A finished job has neither.
 CREATE TABLE IF NOT EXISTS tokeira_batch_operation (
     namespace_id UUID NOT NULL,
     job_key TEXT NOT NULL,

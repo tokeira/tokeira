@@ -29,13 +29,13 @@ use crate::{
     DbClass,
     record_lease::{LeaseClaim, RecordWrite},
     schedule::{
-        AcceptedChange, Decision, DueSchedule, ListedSchedule, NewSchedule, RowRead, RowWrite,
-        SCHEDULE_ASKED_LIMIT, SCHEDULE_DUE_PER_BUCKET, SCHEDULE_LIST_LIMIT, SCHEDULE_WAKE_BUCKETS,
-        ScheduleColumns, ScheduleCreate, ScheduleDocuments, ScheduleHandover, ScheduleHead,
-        ScheduleLoad, ScheduleName, ScheduleRepository, ScheduleRow, ScheduleVersion,
-        StoredSchedule, ValueParts, decide_accept, decide_claim, decide_commit, decide_create,
-        decide_delete, decide_renew, decode_listing, fill_values, node_number, order_due,
-        read_schedule, wake_bucket,
+        AcceptedChange, Decision, DueSchedule, FoundSchedule, ListedSchedule, NewSchedule, RowRead,
+        RowWrite, SCHEDULE_ASKED_LIMIT, SCHEDULE_DUE_PER_BUCKET, SCHEDULE_LIST_LIMIT,
+        SCHEDULE_WAKE_BUCKETS, ScheduleColumns, ScheduleCreate, ScheduleDocuments,
+        ScheduleHandover, ScheduleHead, ScheduleLoad, ScheduleName, ScheduleRepository,
+        ScheduleRow, ScheduleVersion, StoredSchedule, ValueParts, decide_accept, decide_claim,
+        decide_commit, decide_create, decide_delete, decide_renew, decode_listing, fill_values,
+        node_number, order_due, read_schedule, wake_bucket,
     },
     value_parts::numbered_parts,
 };
@@ -64,10 +64,14 @@ const SELECT_ROW: &str = "SELECT schedule_key, version, conflict_token, wake_at,
 /// condition in the index, and with one that it can't, on the lease for example, it reads
 /// and looks up all that is due. A schedule that nobody may take has a later wake time
 /// instead.
+///
+/// The index has every column that this returns. With one more, the planner would read the
+/// whole table by its primary key for as long as it takes that for a small one. The version
+/// is left out, because each write of a schedule would then write the index too.
 pub(crate) static SELECT_DUE: LazyLock<String> = LazyLock::new(|| {
     let bucket = |bucket| {
         format!(
-            "(SELECT wake_bucket, wake_at, namespace_id, schedule_id, schedule_key, version
+            "(SELECT wake_bucket, wake_at, namespace_id, schedule_id, schedule_key
               FROM tokeira_schedule
               WHERE wake_bucket = {bucket}::SMALLINT AND wake_at <= now()
               ORDER BY wake_at
@@ -78,10 +82,11 @@ pub(crate) static SELECT_DUE: LazyLock<String> = LazyLock::new(|| {
     buckets.join(" UNION ALL ")
 });
 
-/// One range of `idx_schedule_asked`. The name isn't a condition, for the same reason.
+/// One range of `idx_schedule_asked`, which has every column that this returns. The node's
+/// name isn't a condition, for the same reason as above.
 pub(crate) static SELECT_ASKED: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT namespace_id, schedule_id, schedule_key, version, lease_owner
+        "SELECT namespace_id, schedule_id, schedule_key, lease_owner
          FROM tokeira_schedule
          WHERE asked_node = $1
          ORDER BY asked_at
@@ -314,14 +319,13 @@ impl DsqlScheduleRepository {
         bail!("schedule {:?} kept changing", name.schedule_id)
     }
 
-    fn found(row: &PgRow) -> Result<ScheduleVersion> {
-        Ok(ScheduleVersion {
+    fn found(row: &PgRow) -> Result<FoundSchedule> {
+        Ok(FoundSchedule {
             name: ScheduleName {
                 namespace_id: NamespaceId(row.try_get("namespace_id")?),
                 schedule_id: row.try_get("schedule_id")?,
             },
             key: row.try_get("schedule_key")?,
-            version: u64::try_from(row.try_get::<i64, _>("version")?)?,
         })
     }
 
@@ -397,7 +401,7 @@ impl ScheduleRepository for DsqlScheduleRepository {
         .await
     }
 
-    async fn due_schedules(&self, owner: &str) -> Result<Vec<ScheduleVersion>> {
+    async fn due_schedules(&self, owner: &str) -> Result<Vec<FoundSchedule>> {
         in_operation(
             tracing::debug_span!("dsql.schedule.due_schedules"),
             async move {
@@ -420,7 +424,7 @@ impl ScheduleRepository for DsqlScheduleRepository {
                         Ok(DueSchedule {
                             bucket: row.try_get("wake_bucket")?,
                             wake_at: row.try_get("wake_at")?,
-                            version: Self::found(row)?,
+                            found: Self::found(row)?,
                         })
                     })
                     .collect::<Result<_>>()?;

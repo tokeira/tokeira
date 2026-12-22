@@ -448,20 +448,19 @@ fn due_schedules_begin_at_the_owners_bucket() {
     let due = |bucket, second| DueSchedule {
         bucket,
         wake_at: CREATED + Duration::seconds(second),
-        version: ScheduleVersion {
+        found: FoundSchedule {
             name: ScheduleName {
                 namespace_id: NamespaceId(Uuid::nil()),
                 schedule_id: format!("{bucket}-{second}"),
             },
             key: Uuid::from_u64_pair(u64::from(bucket as u16), second as u64),
-            version: 1,
         },
     };
     // The bucket of "node-a" is 6.
     let found = vec![due(5, 0), due(7, 2), due(6, 9), due(7, 1), due(15, 0)];
     let order: Vec<_> = order_due("node-a", Vec::new(), found)
         .into_iter()
-        .map(|version| version.name.schedule_id)
+        .map(|found| found.name.schedule_id)
         .collect();
     assert_eq!(order, ["6-9", "7-1", "7-2", "15-0", "5-0"]);
 }

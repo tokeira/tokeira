@@ -1,0 +1,5 @@
+kind: fixed
+body: Refuse the SDK, CLI and UI versions that v1.32.0 doesn't support, a client version that can't be read, and clients that don't support this server.
+time: 2026-12-22T02:22:06+00:00
+custom:
+    Slice: edce8e81-4671-47be-8b39-f203b30e35b4

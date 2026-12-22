@@ -102,6 +102,7 @@ use workflow::{
 
 use super::payload_limits;
 use crate::{
+    client_version::SUPPORTED_CLIENTS,
     namespace_cache::NamespaceState,
     operator_service::{FAILOVER_VERSION_INCREMENT, INITIAL_FAILOVER_VERSION},
     text_admission::{check_text, check_version},
@@ -6165,19 +6166,6 @@ fn activity_execution_list_info_from_summary(
         execution_duration,
     }
 }
-
-/// The clients that v1.32.0 names, with the versions that it supports. It names no
-/// Python SDK (common/headers/version_checker.go:44-53 @ v1.32.0).
-const SUPPORTED_CLIENTS: [(&str, &str); 8] = [
-    ("temporal-go", "<2.0.0"),
-    ("temporal-java", "<2.0.0"),
-    ("temporal-php", "<2.0.0"),
-    ("temporal-typescript", "<2.0.0"),
-    ("temporal-cli", "<2.0.0"),
-    ("temporal-server", "<2.0.0"),
-    ("temporal-ui", "<3.0.0"),
-    ("Nexus-go-sdk", "<2.0.0"),
-];
 
 /// Answer `GetClusterInfo` (service/frontend/workflow_handler.go:3450-3471
 /// @ v1.32.0).

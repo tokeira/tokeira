@@ -1,4 +1,5 @@
 use prost::Message as _;
+use tokeira_build_info::TEMPORAL_SERVER_COMPAT;
 use tokeira_proto::{
     conversions::ProtoConversionError,
     public::temporal::api::{
@@ -6,8 +7,9 @@ use tokeira_proto::{
             NamespaceState as ProtoNamespaceState, ResourceExhaustedCause, ResourceExhaustedScope,
         },
         errordetails::v1::{
-            NamespaceAlreadyExistsFailure, NamespaceInvalidStateFailure, PermissionDeniedFailure,
-            ResourceExhaustedFailure,
+            ClientVersionNotSupportedFailure, NamespaceAlreadyExistsFailure,
+            NamespaceInvalidStateFailure, PermissionDeniedFailure, ResourceExhaustedFailure,
+            ServerVersionNotSupportedFailure,
         },
     },
 };
@@ -80,6 +82,8 @@ impl From<EdgeError> for Status {
                 state,
                 allowed,
             } => namespace_invalid_state_status(namespace, state, allowed),
+            error @ (EdgeError::ClientVersionNotSupported { .. }
+            | EdgeError::ServerVersionNotSupported { .. }) => version_not_supported_status(error),
             error @ EdgeError::NamespaceAlreadyExists(_) => {
                 namespace_already_exists_status(error.to_string())
             }
@@ -246,6 +250,52 @@ pub(crate) fn namespace_invalid_state_status(
         code: Code::FailedPrecondition as i32,
         message: message.clone(),
         details: vec![detail],
+    };
+    Status::with_details_and_metadata(
+        Code::FailedPrecondition,
+        message,
+        rpc_status.encode_to_vec().into(),
+        MetadataMap::new(),
+    )
+}
+
+/// Build v1.32.0's refusal of a client or server version: `FailedPrecondition` with
+/// a typed detail that repeats the versions
+/// (`serviceerror/client_version_not_supported.go:46-62`,
+/// `serviceerror/server_version_not_supported.go:37-50 @ go.temporal.io/api v1.62.8`).
+fn version_not_supported_status(error: EdgeError) -> Status {
+    let message = error.to_string();
+    let (kind, value) = match error {
+        EdgeError::ClientVersionNotSupported {
+            version,
+            name,
+            supported,
+        } => (
+            "ClientVersionNotSupportedFailure",
+            ClientVersionNotSupportedFailure {
+                client_version: version,
+                client_name: name,
+                supported_versions: supported.to_owned(),
+            }
+            .encode_to_vec(),
+        ),
+        EdgeError::ServerVersionNotSupported { supported } => (
+            "ServerVersionNotSupportedFailure",
+            ServerVersionNotSupportedFailure {
+                server_version: TEMPORAL_SERVER_COMPAT.to_owned(),
+                client_supported_server_versions: supported,
+            }
+            .encode_to_vec(),
+        ),
+        _ => return Status::failed_precondition(message),
+    };
+    let rpc_status = RpcStatus {
+        code: Code::FailedPrecondition as i32,
+        message: message.clone(),
+        details: vec![ProtoAny {
+            type_url: format!("type.googleapis.com/temporal.api.errordetails.v1.{kind}"),
+            value,
+        }],
     };
     Status::with_details_and_metadata(
         Code::FailedPrecondition,

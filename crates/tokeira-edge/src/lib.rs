@@ -108,6 +108,7 @@
 //!   `from_internal` / `nexus` / `schedule` / `history_serializer`).
 //! - [`errors`] — [`errors::EdgeError`], the edge's failure vocabulary.
 //! - [`interceptors`] — the authz/observability seam (`begin`, [`interceptors::Action`]).
+//! - `client_version` — which client versions the server takes calls from.
 //! - [`long_poll`] / [`history_wait`] — long-poll admission and wait primitives.
 //! - [`routing`] / [`routing_cache`] — shard-ownership-aware request forwarding.
 //! - [`namespace_cache`] — name↔id resolution and namespace metadata.
@@ -137,6 +138,7 @@
 pub mod batch_engine;
 pub mod chasm_activity;
 pub mod chasm_executors;
+mod client_version;
 pub mod conformance;
 pub mod errors;
 pub mod grpc;

@@ -1761,13 +1761,25 @@ mod tests {
                     .headers
                     .push(("nexus-operation-token".into(), "x".repeat(4097)));
                 assert_eq!(denied.handle(request.clone()).await.status, 403);
-                let response = handler.handle(request).await;
+                let response = handler.handle(request.clone()).await;
                 assert_eq!(response.status, 400);
                 assert!(
                     String::from_utf8(response.body)
                         .unwrap()
                         .contains("operation token length exceeds allowed limit (4097/4096)")
                 );
+                // The client's version stands between access and the token's length
+                // (service/frontend/nexus_completion_http_handler.go:201-210,668-671 @ v1.32.0).
+                request
+                    .headers
+                    .push(("User-Agent".into(), "Nexus-go-sdk/v2.0.0".into()));
+                assert_eq!(denied.handle(request.clone()).await.status, 403);
+                let response = handler.handle(request).await;
+                assert_eq!(response.status, 400);
+                assert!(String::from_utf8(response.body).unwrap().contains(
+                    "Client version 2.0.0 is not supported. Server supports Nexus-go-sdk \
+                     versions: <2.0.0"
+                ));
             }
             assert!(probe.report().counts.is_empty(), "{:?}", probe.report());
         }

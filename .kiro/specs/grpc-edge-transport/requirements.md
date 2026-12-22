@@ -210,3 +210,20 @@ the outer event (`event.Links`), all at v1.31.0.
 3. THE gRPC server SHALL leave untouched a call that carries no `grpc-timeout` or one it cannot read, a call to a service outside `temporal.api`, such as the node-to-node services, and a gRPC-Web or HTTP API call.
 
 Tokeira always sends `DEADLINE_EXCEEDED` to give public gRPC calls a consistent deadline status. When the deadline passes during a handler, the v1.32.0 server also resets the stream. The reset races the handler's status (`internal/transport/http2_server.go:602-609` and `status/status.go:151-157` in google.golang.org/grpc v1.83.2). A call made in process without a listener has no deadline timer.
+
+### Requirement 14: A Client of an Unsupported Version
+
+**User Story:** As a Temporal user, I want a client that is too new for the server, or that works only with other servers, to be refused with the reason, so that I learn of the mismatch at the first call and not from a later fault.
+
+A client names itself in `client-name`, its version in `client-version`, and the server versions it works with in `supported-server-versions`. v1.32.0 knows eight clients, each with the versions it supports. `GetClusterInfo` lists them (`common/headers/version_checker.go:44-53 @ v1.32.0`).
+
+#### Acceptance Criteria
+
+1. WHEN a call names one of the eight clients with a version outside that client's range, THE edge SHALL refuse it with `FAILED_PRECONDITION`, a `ClientVersionNotSupportedFailure` detail and the message "Client version {version} is not supported. Server supports {client} versions: {range}". For example, `temporal-go` `2.0.0` is refused because the range is `<2.0.0`, and `temporal-ui` `2.40.0` passes.
+2. WHEN the version of one of the eight clients cannot be read, THE edge SHALL refuse the call with `INVALID_ARGUMENT` "Unable to parse client version: {reason}".
+3. WHEN a call that names a client and its version also names server versions that do not include the server version Tokeira matches, THE edge SHALL refuse it with `FAILED_PRECONDITION`, a `ServerVersionNotSupportedFailure` detail and the message "Server version {version} is not supported. Client supports server versions: {range}". Server versions that cannot be read SHALL get `INVALID_ARGUMENT` "Unable to parse supported server versions: {reason}".
+4. THE edge SHALL let every other caller pass: one that names no client or no version, and one of another client whatever its version. Python's SDK is not among the eight.
+5. THE edge SHALL read versions and ranges as `github.com/blang/semver/v4` does. A pre-release compares below its release, so `2.0.0-rc.1` is within `<2.0.0`.
+6. THE check SHALL come after authorization and after the namespace's state, and before the handler. It SHALL cover every gRPC and HTTP API call of the Temporal services (`common/rpc/interceptor/sdk_version.go:34-49` and `service/frontend/fx.go:285-314 @ v1.32.0`).
+7. THE four batch operation calls that start, stop, describe and list SHALL check the server versions even if the caller names no client (`service/frontend/workflow_handler.go:5737,6043,6086,6216 @ v1.32.0`).
+8. THE Nexus dispatch and completion endpoints SHALL check the client that a `User-Agent` of the form `{client}/v{version}` names. They SHALL refuse it with a Nexus `BAD_REQUEST` that carries the same message, and complete or dispatch nothing (`service/frontend/nexus_handler.go:139-155,247` and `service/frontend/nexus_completion_http_handler.go:514-526,668-671 @ v1.32.0`).

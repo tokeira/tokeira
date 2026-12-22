@@ -11697,7 +11697,9 @@ pub(crate) fn grpc_error_code(error: &EdgeError) -> &'static str {
         | EdgeError::BatchOperationAlreadyExists { .. }
         | EdgeError::NamespaceAlreadyExists(_) => "already_exists",
         EdgeError::ActivityExecutionAlreadyStarted { .. } => "already_exists",
-        EdgeError::NamespaceInvalidState { .. } => "failed_precondition",
+        EdgeError::NamespaceInvalidState { .. }
+        | EdgeError::ClientVersionNotSupported { .. }
+        | EdgeError::ServerVersionNotSupported { .. } => "failed_precondition",
         EdgeError::TooManyLongPolls => "resource_exhausted",
         EdgeError::RemoteRouteUnsupported { .. } => "unavailable",
         EdgeError::ServiceUnavailable(_) => "unavailable",

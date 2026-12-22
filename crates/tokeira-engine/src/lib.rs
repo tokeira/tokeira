@@ -2613,6 +2613,7 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
 
         let response = handle_nexus_callback_with_start(
             runtime.as_ref(),
+            None,
             Some(token),
             Some(operation_token),
             Some(state),
@@ -5589,6 +5590,7 @@ async fn nexus_callback_response(
     };
     let callback: CallbackResponse = handle_nexus_callback_with_start(
         runtime,
+        header("user-agent").as_deref(),
         token.as_deref(),
         operation_token.as_deref(),
         state.as_deref(),

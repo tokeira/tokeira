@@ -8,6 +8,7 @@
 
 use http::StatusCode;
 use thiserror::Error;
+use tokeira_build_info::TEMPORAL_SERVER_COMPAT;
 use tokeira_storage::NamespaceState;
 use tokeira_types::{BundleId, IncarnationId, ShardEpoch};
 
@@ -202,6 +203,29 @@ pub enum EdgeError {
     #[error("Namespace {} already exists", tokeira_runtime::go_quote::go_quote(.0))]
     NamespaceAlreadyExists(String),
 
+    /// The caller is a client that the server knows, at a version outside the range
+    /// that it supports. The transport adds a typed `ClientVersionNotSupportedFailure`
+    /// (`serviceerror/client_version_not_supported.go:22-62
+    /// @ go.temporal.io/api v1.62.8`).
+    #[error(
+        "Client version {version} is not supported. Server supports {name} versions: {supported}"
+    )]
+    ClientVersionNotSupported {
+        version: String,
+        name: String,
+        supported: &'static str,
+    },
+
+    /// The caller works only with other server versions. The transport adds a typed
+    /// `ServerVersionNotSupportedFailure`
+    /// (`serviceerror/server_version_not_supported.go:21-50
+    /// @ go.temporal.io/api v1.62.8`).
+    #[error(
+        "Server version {} is not supported. Client supports server versions: {supported}",
+        TEMPORAL_SERVER_COMPAT
+    )]
+    ServerVersionNotSupported { supported: String },
+
     #[error("workflow not found: {namespace}/{workflow_id}")]
     WorkflowNotFound {
         namespace: String,
@@ -342,7 +366,9 @@ impl EdgeError {
             | EdgeError::WorkflowStartRejected { .. }
             | EdgeError::BatchOperationAlreadyExists { .. } => StatusCode::CONFLICT,
             EdgeError::ActivityExecutionAlreadyStarted { .. } => StatusCode::CONFLICT,
-            EdgeError::NamespaceInvalidState { .. } => StatusCode::PRECONDITION_FAILED,
+            EdgeError::NamespaceInvalidState { .. }
+            | EdgeError::ClientVersionNotSupported { .. }
+            | EdgeError::ServerVersionNotSupported { .. } => StatusCode::PRECONDITION_FAILED,
             EdgeError::NamespaceAlreadyExists(_) => StatusCode::CONFLICT,
             EdgeError::TooManyLongPolls => StatusCode::TOO_MANY_REQUESTS,
             EdgeError::RemoteRouteUnsupported { .. } => StatusCode::BAD_GATEWAY,
@@ -386,6 +412,8 @@ impl EdgeError {
             EdgeError::Forbidden { .. } => "forbidden",
             EdgeError::NamespaceNotFound(_) => "namespace_not_found",
             EdgeError::NamespaceInvalidState { .. } => "namespace_invalid_state",
+            EdgeError::ClientVersionNotSupported { .. } => "client_version_not_supported",
+            EdgeError::ServerVersionNotSupported { .. } => "server_version_not_supported",
             EdgeError::NamespaceAlreadyExists(_) => "namespace_already_exists",
             EdgeError::WorkflowNotFound { .. } => "workflow_not_found",
             EdgeError::ActivityNotFound { .. } => "activity_not_found",

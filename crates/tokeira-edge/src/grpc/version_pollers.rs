@@ -30,7 +30,7 @@ use crate::RoutingCache;
 
 #[cfg(test)]
 #[path = "version_pollers_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 /// Exact route of the question, behind the offer gate.
 pub(super) const FIND_PATH: &str =
@@ -38,7 +38,7 @@ pub(super) const FIND_PATH: &str =
 
 /// How long all homes together have to answer. A healthy one answers from memory
 /// in a few milliseconds, so this mostly allows for a new connection.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The queue names in one request. A deployment has at most 100 builds with names
 /// of up to about 480 bytes, and the receiver takes 64 KiB
@@ -46,7 +46,7 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 /// common/worker_versioning/worker_versioning.go:52-61,617-621 @ v1.32.0).
 const MAX_QUEUE_BYTES: usize = 12 * 1024;
 
-/// Reads the poll records of the other nodes of a controller's placement.
+/// Reaches the poll records of the other nodes of a controller's placement.
 #[derive(Debug)]
 pub struct RemotePollRecords {
     routing: Arc<RoutingCache>,
@@ -76,7 +76,29 @@ impl RemotePollRecords {
         self
     }
 
-    fn call(&self, authority: &str) -> Result<(PeerChannel, String), Status> {
+    /// The address of the node that is home to `queue`, or `None` if that is this
+    /// node. It is an error if no node is known to be the home.
+    pub(super) fn remote_home(
+        &self,
+        namespace_id: NamespaceId,
+        queue: &str,
+    ) -> Result<Option<String>, Status> {
+        let snapshot = self.routing.snapshot();
+        let placement = &snapshot.placement_config;
+        let partition = workflow_queue_partition(namespace_id, queue, placement.partition_count);
+        let owner =
+            snapshot.lookup_bundle_owner(bundle_for_partition(partition, placement.bundle_count));
+        if owner.is_some_and(|owner| owner.node_id == self.local_node_id) {
+            return Ok(None);
+        }
+        owner
+            .and_then(|owner| snapshot.lookup_node_endpoint(owner.node_id))
+            .map(|home| Some(home.as_authority()))
+            // common/membership/interfaces.go:18 @ v1.32.0.
+            .ok_or_else(|| Status::unavailable("Not enough hosts to serve the request"))
+    }
+
+    pub(super) fn call(&self, authority: &str) -> Result<(PeerChannel, String), Status> {
         let channel = self.channels.get(authority)?;
         let now = self
             .peer
@@ -102,22 +124,11 @@ impl PeerPollRecords for RemotePollRecords {
     ) -> PeerPolls {
         let mut answer = PeerPolls::default();
         let mut homes: BTreeMap<String, Vec<VersionTaskQueue>> = BTreeMap::new();
-        let snapshot = self.routing.snapshot();
-        let placement = &snapshot.placement_config;
         for queue in queues {
-            let partition =
-                workflow_queue_partition(namespace_id, &queue.name, placement.partition_count);
-            let owner = snapshot
-                .lookup_bundle_owner(bundle_for_partition(partition, placement.bundle_count));
-            if owner.is_some_and(|owner| owner.node_id == self.local_node_id) {
-                continue;
-            }
-            match owner.and_then(|owner| snapshot.lookup_node_endpoint(owner.node_id)) {
-                Some(home) => homes
-                    .entry(home.as_authority())
-                    .or_default()
-                    .push(queue.clone()),
-                None => {
+            match self.remote_home(namespace_id, &queue.name) {
+                Ok(None) => {}
+                Ok(Some(home)) => homes.entry(home).or_default().push(queue.clone()),
+                Err(_) => {
                     answer.unanswered.insert(queue.clone());
                 }
             }

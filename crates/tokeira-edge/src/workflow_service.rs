@@ -1644,6 +1644,8 @@ pub struct WorkflowService {
     worker_registry: WorkerRegistry,
     /// Worker reads and observations must use the same namespace route.
     pub(crate) inventory: crate::grpc::worker_registry::Registry,
+    /// The other nodes' poll records. `None` where this node is home to every queue.
+    pub(crate) poll_records: Option<Arc<crate::grpc::version_pollers::RemotePollRecords>>,
     schedule_store: Arc<ScheduleStore>,
     task_queue_config_store: Arc<dyn TaskQueueConfigStore>,
     worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore>,
@@ -2255,6 +2257,7 @@ impl WorkflowService {
             nexus_http_waiters: NexusHttpWaiterRegistry::default(),
             long_polls,
             inventory: crate::grpc::worker_registry::Registry::new(router.clone(), heartbeat_store),
+            poll_records: None,
             router,
             history_waiters,
             worker_registry,
@@ -2436,6 +2439,16 @@ impl WorkflowService {
     pub fn with_heartbeat_store(mut self, heartbeat_store: Arc<dyn HeartbeatStore>) -> Self {
         self.inventory =
             crate::grpc::worker_registry::Registry::new(self.router.clone(), heartbeat_store);
+        self
+    }
+
+    /// Reach the nodes that are home to the queues of a stopping worker. Without
+    /// this, a shutdown is applied on this node only.
+    pub fn with_peer_poll_records(
+        mut self,
+        records: Option<Arc<crate::grpc::version_pollers::RemotePollRecords>>,
+    ) -> Self {
+        self.poll_records = records;
         self
     }
 

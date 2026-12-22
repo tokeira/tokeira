@@ -849,6 +849,124 @@ async fn grpc_dropped_acknowledgement_recovered_by_sweep() {
     sticky_case(false, 3).await;
 }
 
+// A task waits in a sticky queue, and its worker stops through a node that isn't the
+// queue's home. The next worker gets the task long before its deadline.
+#[tokio::test]
+async fn grpc_shutdown_hands_a_waiting_sticky_task_to_another_worker() {
+    let clock = TestClock::new();
+    let store = Arc::new(InMemoryStore::with_shard_count(8).with_clock(clock.clone()));
+    let (_directory, config) = credential();
+    let mut owner = node(store.clone(), "stop-execution", &config, clock.clone()).await;
+    let sticky_node = node(store.clone(), "stop-sticky", &config, clock.clone()).await;
+    let normal_node = node(store.clone(), "stop-normal", &config, clock.clone()).await;
+    let req = request(19, &clock);
+    let (home, normal) = (execution(&req), normal_queue(&req));
+    let normal_home = queue_home(&normal);
+    let sticky = (0..100)
+        .map(|i| QueueKey {
+            task_queue: TaskQueueName(format!("sticky-{i}")),
+            ..normal.clone()
+        })
+        .find(|q| queue_home(q) != home && queue_home(q) != normal_home)
+        .unwrap();
+    let sticky_home = queue_home(&sticky);
+    let mut homes = Vec::new();
+    for (index, (node, home)) in [
+        (&owner, home),
+        (&sticky_node, sticky_home),
+        (&normal_node, normal_home),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        homes.push((home, index, node.runtime.acquire_shard(home).await.unwrap()));
+    }
+    route(&[&owner, &sticky_node, &normal_node], &homes);
+    owner.runtime.start_workflow(req.clone()).await.unwrap();
+    assert_eq!(
+        owner.receipt().await.outcome,
+        Ok(WorkflowOfferOutcome::Admitted)
+    );
+    let first = normal_node.poll(&normal, None).await;
+    // A poll that has just ended keeps the sticky queue in use.
+    sticky_node
+        .runtime
+        .broker()
+        .poll_workflow_task(
+            &sticky,
+            &WorkerIdentity("integration-worker".into()),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    let mut public = WorkflowServiceClient::connect(format!("http://{}", owner.address))
+        .await
+        .unwrap();
+    let mut complete = tonic::Request::new(
+        tokeira_proto::workflowservice::RespondWorkflowTaskCompletedRequest {
+            namespace: "default".into(),
+            task_token: first.task_token,
+            identity: "integration-worker".into(),
+            force_create_new_workflow_task: true,
+            sticky_attributes: Some(
+                tokeira_proto::public::temporal::api::taskqueue::v1::StickyExecutionAttributes {
+                    worker_task_queue: Some(TaskQueue {
+                        name: sticky.task_queue.0.clone(),
+                        kind: 2,
+                        normal_name: normal.task_queue.0.clone(),
+                    }),
+                    schedule_to_start_timeout: Some(prost_types::Duration {
+                        seconds: 600,
+                        nanos: 0,
+                    }),
+                },
+            ),
+            ..Default::default()
+        },
+    );
+    let credential = "Bearer integration-worker";
+    complete
+        .metadata_mut()
+        .insert("authorization", credential.parse().unwrap());
+    public
+        .respond_workflow_task_completed(complete)
+        .await
+        .unwrap();
+    let waiting = owner.receipt().await;
+    assert_eq!(waiting.destination, sticky_home);
+    assert_eq!(waiting.outcome, Ok(WorkflowOfferOutcome::Admitted));
+
+    let mut stop = tonic::Request::new(tokeira_proto::workflowservice::ShutdownWorkerRequest {
+        namespace: "default".into(),
+        sticky_task_queue: sticky.task_queue.0.clone(),
+        identity: "integration-worker".into(),
+        ..Default::default()
+    });
+    stop.metadata_mut()
+        .insert("authorization", credential.parse().unwrap());
+    public.shutdown_worker(stop).await.unwrap();
+
+    // The execution home's next pass over its sticky tasks.
+    clock.advance(2);
+    owner.repo.sticky.release();
+    let refused = owner.receipt().await;
+    assert_eq!(refused.destination, sticky_home);
+    assert_eq!(
+        refused.outcome,
+        Ok(WorkflowOfferOutcome::StickyUnavailable(
+            tokeira_runtime::StickyUnavailableReason::NoRecentPoller
+        ))
+    );
+    let moved = owner.receipt().await;
+    assert_eq!(moved.destination, normal_home);
+    assert_eq!(moved.outcome, Ok(WorkflowOfferOutcome::Admitted));
+    assert!(moved.offer.hint.task.sticky_deadline.unwrap() > clock.now());
+    assert!(!normal_node.poll(&normal, None).await.task_token.is_empty());
+    normal_node.stop().await;
+    sticky_node.stop().await;
+    owner.stop().await;
+}
+
 #[tokio::test]
 async fn grpc_peer_policy_capacity_statuses_and_retirement() {
     let clock = TestClock::new();

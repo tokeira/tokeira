@@ -11,8 +11,8 @@ use std::{
 
 use tokeira_auth::peer::{PeerMaterial, PeerVerifier};
 use tokeira_proto::internal::runtime::{
-    OfferWorkflowTaskRequest, OfferWorkflowTaskResponse, StartWorkflowTaskRequest,
-    StartWorkflowTaskResponse,
+    OfferWorkflowTaskRequest, OfferWorkflowTaskResponse, ReleaseStickyQueueRequest,
+    ReleaseStickyQueueResponse, StartWorkflowTaskRequest, StartWorkflowTaskResponse,
     workflow_task_dispatch_server::{WorkflowTaskDispatch, WorkflowTaskDispatchServer},
 };
 use tokeira_runtime::{
@@ -39,9 +39,10 @@ use crate::{
     },
 };
 
-type Connections = HashMap<String, tokio::sync::mpsc::UnboundedSender<io::Result<DuplexStream>>>;
+pub(in crate::grpc) type Connections =
+    HashMap<String, tokio::sync::mpsc::UnboundedSender<io::Result<DuplexStream>>>;
 
-fn endpoint() -> Arc<PeerOfferEndpoint> {
+pub(in crate::grpc) fn endpoint() -> Arc<PeerOfferEndpoint> {
     let material = PeerMaterial::generate().unwrap();
     Arc::new(PeerOfferEndpoint::new(
         PeerVerifier::new(material.profile().clone()).unwrap(),
@@ -49,12 +50,12 @@ fn endpoint() -> Arc<PeerOfferEndpoint> {
     ))
 }
 
-fn node(id: u32) -> IncarnationId {
+pub(in crate::grpc) fn node(id: u32) -> IncarnationId {
     IncarnationId(Uuid::from_u128(u128::from(id)))
 }
 
 /// `nodes` nodes own one bundle each. This node is node 0.
-fn routing(nodes: u32) -> Arc<RoutingCache> {
+pub(in crate::grpc) fn routing(nodes: u32) -> Arc<RoutingCache> {
     let placement = PlacementConfig {
         shard_count: nodes,
         bundle_count: nodes,
@@ -80,14 +81,14 @@ fn routing(nodes: u32) -> Arc<RoutingCache> {
 }
 
 /// A queue whose home is `node` among `nodes`.
-fn queue_on(ns: NamespaceId, node: u32, nodes: u32) -> String {
+pub(in crate::grpc) fn queue_on(ns: NamespaceId, node: u32, nodes: u32) -> String {
     (0..)
         .map(|index| format!("q{index}"))
         .find(|queue| workflow_queue_partition(ns, queue, nodes).0 == node)
         .unwrap()
 }
 
-fn records(
+pub(in crate::grpc) fn records(
     routing: Arc<RoutingCache>,
     peer: Arc<PeerOfferEndpoint>,
     homes: Connections,
@@ -115,7 +116,7 @@ fn workflow_queue(name: &str) -> VersionTaskQueue {
 
 /// Answers "build 0" once every home has the question.
 #[derive(Clone, Debug)]
-struct Home {
+pub(in crate::grpc) struct Home {
     together: Arc<Barrier>,
     refusal: Option<Code>,
     queues: Arc<Mutex<Vec<String>>>,
@@ -123,7 +124,7 @@ struct Home {
 }
 
 impl Home {
-    fn new(homes: usize) -> Self {
+    pub(in crate::grpc) fn new(homes: usize) -> Self {
         Self {
             together: Arc::new(Barrier::new(homes)),
             refusal: None,
@@ -132,7 +133,14 @@ impl Home {
         }
     }
 
-    fn serve(self, peer: &Arc<PeerOfferEndpoint>) -> Connections {
+    pub(in crate::grpc) fn refusing(code: Code) -> Self {
+        Self {
+            refusal: Some(code),
+            ..Self::new(1)
+        }
+    }
+
+    pub(in crate::grpc) fn serve(self, peer: &Arc<PeerOfferEndpoint>) -> Connections {
         let service = WorkflowTaskDispatchServer::new(self)
             .max_decoding_message_size(MAX_OFFER_REQUEST_BYTES);
         serve(OfferGate::new(service, Some(peer.clone())))
@@ -140,7 +148,7 @@ impl Home {
 }
 
 /// Serve node 1. Other nodes can be added to the connections.
-fn serve<S>(service: S) -> Connections
+pub(in crate::grpc) fn serve<S>(service: S) -> Connections
 where
     S: tower::Service<
             http::Request<tonic::body::Body>,
@@ -184,6 +192,17 @@ impl WorkflowTaskDispatch for Home {
         );
         self.together.wait().await;
         Ok(Response::new(FindPolledBuildsResponse { polled: vec![0] }))
+    }
+
+    async fn release_sticky_queue(
+        &self,
+        _: Request<ReleaseStickyQueueRequest>,
+    ) -> Result<Response<ReleaseStickyQueueResponse>, Status> {
+        if let Some(code) = self.refusal {
+            return Err(Status::new(code, "refused"));
+        }
+        self.together.wait().await;
+        Ok(Response::new(ReleaseStickyQueueResponse {}))
     }
 
     async fn start_workflow_task(
@@ -315,7 +334,10 @@ async fn the_largest_question_fits_the_receivers_limit() {
     assert_eq!(home.calls.load(Ordering::SeqCst), 9);
 }
 
-fn runtime(store: &Arc<InMemoryStore>, placement: u32) -> Arc<TokeiraRuntime<InMemoryStore>> {
+pub(in crate::grpc) fn runtime(
+    store: &Arc<InMemoryStore>,
+    placement: u32,
+) -> Arc<TokeiraRuntime<InMemoryStore>> {
     Arc::new(
         TokeiraRuntime::new(
             store.clone(),
@@ -329,11 +351,18 @@ fn runtime(store: &Arc<InMemoryStore>, placement: u32) -> Arc<TokeiraRuntime<InM
     )
 }
 
-fn dispatch(
+pub(in crate::grpc) fn dispatch(
     runtime: Arc<TokeiraRuntime<InMemoryStore>>,
     peer: Arc<PeerOfferEndpoint>,
 ) -> WorkflowTaskDispatchGrpc<InMemoryStore> {
-    let namespaces = Arc::new(InMemoryNamespaceCache::new());
+    let (interceptors, workflow) = edge(&runtime, Arc::new(InMemoryNamespaceCache::new()));
+    WorkflowTaskDispatchGrpc::new(runtime, interceptors, workflow).with_peer(Some(peer))
+}
+
+pub(in crate::grpc) fn edge(
+    runtime: &Arc<TokeiraRuntime<InMemoryStore>>,
+    namespaces: Arc<InMemoryNamespaceCache>,
+) -> (Arc<EdgeInterceptors>, WorkflowService) {
     let interceptors = Arc::new(EdgeInterceptors::permissive(namespaces.clone()));
     let workflow = WorkflowService::new_with_buffered_queries_and_history_wait_registry(
         Arc::new(RuntimeAdapter::new(runtime.clone())),
@@ -351,7 +380,7 @@ fn dispatch(
         Arc::new(crate::LocalOnlyRouter),
         crate::HistoryWaitRegistry::default(),
     );
-    WorkflowTaskDispatchGrpc::new(runtime, interceptors, workflow).with_peer(Some(peer))
+    (interceptors, workflow)
 }
 
 #[tokio::test]

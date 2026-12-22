@@ -154,6 +154,19 @@ pub struct FindPolledBuildsResponse {
     #[prost(uint32, repeated, tag = "1")]
     pub polled: ::prost::alloc::vec::Vec<u32>,
 }
+/// Sent to the sticky queue's home, the only node that offers the queue's tasks
+/// to the worker. A receiver that is no longer the home releases it all the same.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReleaseStickyQueueRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub task_queue: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub worker_identity: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReleaseStickyQueueResponse {}
 /// Every enum rejects UNSPECIFIED and unknown values at the receiver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -514,6 +527,36 @@ pub mod workflow_task_dispatch_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Gives a stopping worker's sticky queue nothing more. Nothing is stored.
+        pub async fn release_sticky_queue(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ReleaseStickyQueueRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReleaseStickyQueueResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/ReleaseStickyQueue",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "tokeira.internal.runtime.v1.WorkflowTaskDispatch",
+                        "ReleaseStickyQueue",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -549,6 +592,14 @@ pub mod workflow_task_dispatch_server {
             request: tonic::Request<super::FindPolledBuildsRequest>,
         ) -> std::result::Result<
             tonic::Response<super::FindPolledBuildsResponse>,
+            tonic::Status,
+        >;
+        /// Gives a stopping worker's sticky queue nothing more. Nothing is stored.
+        async fn release_sticky_queue(
+            &self,
+            request: tonic::Request<super::ReleaseStickyQueueRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReleaseStickyQueueResponse>,
             tonic::Status,
         >;
     }
@@ -763,6 +814,55 @@ pub mod workflow_task_dispatch_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = FindPolledBuildsSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/ReleaseStickyQueue" => {
+                    #[allow(non_camel_case_types)]
+                    struct ReleaseStickyQueueSvc<T: WorkflowTaskDispatch>(pub Arc<T>);
+                    impl<
+                        T: WorkflowTaskDispatch,
+                    > tonic::server::UnaryService<super::ReleaseStickyQueueRequest>
+                    for ReleaseStickyQueueSvc<T> {
+                        type Response = super::ReleaseStickyQueueResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ReleaseStickyQueueRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as WorkflowTaskDispatch>::release_sticky_queue(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ReleaseStickyQueueSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

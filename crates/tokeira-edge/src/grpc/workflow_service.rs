@@ -2941,15 +2941,25 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let unload = async {
             // Workers that never cached a workflow can omit the sticky queue
             // (service/frontend/workflow_handler.go:3051-3059 @ v1.32.0).
-            if !req.sticky_task_queue.is_empty() {
-                self.inner
-                    .broker()
-                    .deny_worker(
-                        namespace_id,
-                        TaskQueueName(req.sticky_task_queue.clone()),
-                        WorkerIdentity(req.identity.clone()),
-                    )
-                    .await;
+            if req.sticky_task_queue.is_empty() {
+                return Ok(());
+            }
+            let queue = TaskQueueName(req.sticky_task_queue.clone());
+            let worker = WorkerIdentity(req.identity.clone());
+            // Also on this node when it isn't the queue's home. A worker that has
+            // said that it is stopping gets nothing more, although v1.32.0 lets it
+            // poll by default (common/dynamicconfig/constants.go:3597).
+            self.inner
+                .broker()
+                .deny_worker(namespace_id, queue.clone(), worker.clone())
+                .await;
+            match &self.inner.poll_records {
+                Some(homes) => {
+                    homes
+                        .release_sticky_queue(namespace_id, &queue, &worker)
+                        .await
+                }
+                None => Ok(()),
             }
         };
         let cancel = async {
@@ -2985,11 +2995,13 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             }
             Ok::<_, Status>(())
         };
-        let ((), (), result) = tokio::join!(unload, cancel, record);
-        if let Err(error) = result {
+        let (released, (), recorded) = tokio::join!(unload, cancel, record);
+        if let Err(error) = recorded {
             tracing::warn!(?error, "failed to store shutdown worker heartbeat");
         }
-        Ok(Response::new(workflowservice::ShutdownWorkerResponse {}))
+        // Of the three, only the sticky queue's error reaches the caller
+        // (service/frontend/workflow_handler.go:3030-3066 @ v1.32.0).
+        released.map(|()| Response::new(workflowservice::ShutdownWorkerResponse {}))
     }
     async fn describe_task_queue(
         &self,

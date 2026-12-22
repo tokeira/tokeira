@@ -16408,6 +16408,16 @@
         "type_name": ""
       },
       {
+        "field": "namespace_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ReleaseStickyQueueRequest",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
         "field": "namespace_info",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.workflowservice.v1.DescribeNamespaceResponse",
@@ -26710,6 +26720,16 @@
       {
         "field": "task_queue",
         "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ReleaseStickyQueueRequest",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "task_queue",
+        "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.StartActivityTaskRequest",
         "number": 8,
         "oneof": null,
@@ -29690,6 +29710,16 @@
       {
         "field": "worker_identity",
         "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ReleaseStickyQueueRequest",
+        "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "worker_identity",
+        "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.StartActivityTaskRequest",
         "number": 12,
         "oneof": null,
@@ -32577,6 +32607,8 @@
       "tokeira.internal.runtime.v1.OutboundDeliveryResponse",
       "tokeira.internal.runtime.v1.OutboundIntentReference",
       "tokeira.internal.runtime.v1.OutboundOperationReference",
+      "tokeira.internal.runtime.v1.ReleaseStickyQueueRequest",
+      "tokeira.internal.runtime.v1.ReleaseStickyQueueResponse",
       "tokeira.internal.runtime.v1.StartActivityTaskRequest",
       "tokeira.internal.runtime.v1.StartActivityTaskResponse",
       "tokeira.internal.runtime.v1.StartWorkflowTaskRequest",
@@ -32711,6 +32743,14 @@
         "output": ".tokeira.internal.runtime.v1.OutboundDeliveryResponse",
         "server_streaming": false,
         "service": "tokeira.internal.runtime.v1.OutboundDelivery"
+      },
+      {
+        "client_streaming": false,
+        "input": ".tokeira.internal.runtime.v1.ReleaseStickyQueueRequest",
+        "method": "ReleaseStickyQueue",
+        "output": ".tokeira.internal.runtime.v1.ReleaseStickyQueueResponse",
+        "server_streaming": false,
+        "service": "tokeira.internal.runtime.v1.WorkflowTaskDispatch"
       },
       {
         "client_streaming": false,

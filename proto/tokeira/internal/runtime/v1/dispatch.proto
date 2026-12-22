@@ -10,6 +10,8 @@ service WorkflowTaskDispatch {
   rpc OfferWorkflowTask(OfferWorkflowTaskRequest) returns (OfferWorkflowTaskResponse);
   // Reads the receiver's memory of recent polls and changes nothing.
   rpc FindPolledBuilds(FindPolledBuildsRequest) returns (FindPolledBuildsResponse);
+  // Gives a stopping worker's sticky queue nothing more. Nothing is stored.
+  rpc ReleaseStickyQueue(ReleaseStickyQueueRequest) returns (ReleaseStickyQueueResponse);
 }
 
 // Every enum rejects UNSPECIFIED and unknown values at the receiver.
@@ -152,3 +154,13 @@ message FindPolledBuildsResponse {
   // Positions in build_ids, so that long names cannot exceed the reply limit.
   repeated uint32 polled = 1;
 }
+
+// Sent to the sticky queue's home, the only node that offers the queue's tasks
+// to the worker. A receiver that is no longer the home releases it all the same.
+message ReleaseStickyQueueRequest {
+  bytes namespace_id = 1;
+  string task_queue = 2;
+  string worker_identity = 3;
+}
+
+message ReleaseStickyQueueResponse {}

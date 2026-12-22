@@ -46,6 +46,22 @@ The broker denies sticky deliveries by namespace, sticky queue and worker
 identity. The normal queue selects workflow and activity polls by default
 and selects Nexus only when requested.
 
+A sticky queue has one home, the node that decides whether a task goes
+there. The home needs a poll of the queue that waits or is less than ten
+seconds old, by a worker that it doesn't deny. The node that serves
+`ShutdownWorker` is usually another one. It denies the worker itself and
+then calls `ReleaseStickyQueue` on the home, which does the same. The call
+is one unary message on the internal dispatch service, with the peers,
+credentials and limits of a workflow task offer. It writes nothing to
+storage, and repeating it changes nothing.
+
+The home then answers the next offer to the sticky queue with
+"unavailable", so the task goes to the normal queue at once. A task that
+already waits in the sticky queue is offered again by the sweep that runs
+every second. It gets the same answer and moves too. If the home has just
+lost the queue, the queue's new home has seen no poll of the worker, so
+the call needn't find it.
+
 When the runtime applies shutdown cancellation,
 `WorkflowService::cancel_outstanding_worker_polls` removes the identity
 from the edge's poller history and the runtime's worker registry. A
@@ -60,6 +76,10 @@ and `service/matching/matching_engine.go:1211-1219,1243-1248 @ v1.32.0`).
   checks each disabled response and decodes its trailer.
   `deployment_handlers_return_unimplemented_messages` checks all five
   deprecated Deployment responses. These tests cover Requirement 1.
+- `grpc_shutdown_hands_a_waiting_sticky_task_to_another_worker` in
+  `crates/tokeira-engine/src/peer/delivery_tests.rs` and the tests in
+  `crates/tokeira-edge/src/grpc/sticky_release_tests.rs` cover a sticky
+  queue whose home is another node.
 - `shutdown_worker_is_idempotent_and_blocks_workflow_delivery`,
   `cancelled_poll_keeps_admission_observation` and
   `shutdown_cancelled_poll_removes_admission_observation` cover

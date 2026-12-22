@@ -249,10 +249,14 @@ where
         let offer = request.uri().path() == OFFER_PATH;
         let outbound = request.uri().path() == OUTBOUND_PATH;
         let activity_start = request.uri().path() == super::activity_dispatch::START_PATH;
-        // Another node's question about pollers has an offer's credentials,
-        // deadline and share of the handlers.
-        let find = request.uri().path() == super::version_pollers::FIND_PATH;
-        if !offer && !activity_offer && !outbound && !activity_start && !find {
+        // Another node's question about pollers, or its news that one has stopped,
+        // has an offer's credentials, deadline and share of the handlers.
+        let pollers = [
+            super::version_pollers::FIND_PATH,
+            super::sticky_release::RELEASE_PATH,
+        ]
+        .contains(&request.uri().path());
+        if !offer && !activity_offer && !outbound && !activity_start && !pollers {
             return Box::pin(self.inner.call(request));
         }
         let start = tokio::time::Instant::now();
@@ -385,7 +389,8 @@ where
             OFFER_PATH
             | OUTBOUND_PATH
             | super::activity_dispatch::offer::OFFER_PATH
-            | super::version_pollers::FIND_PATH => Some(MAX_OFFER_RESPONSE_BYTES),
+            | super::version_pollers::FIND_PATH
+            | super::sticky_release::RELEASE_PATH => Some(MAX_OFFER_RESPONSE_BYTES),
             super::activity_dispatch::START_PATH => Some(super::activity_dispatch::MAX_RESPONSE),
             _ => None,
         };
@@ -541,7 +546,8 @@ mod tests {
     use tokeira_auth::peer::PeerMaterial;
     use tokeira_proto::internal::runtime::{
         FindPolledBuildsRequest, FindPolledBuildsResponse, OfferRouting, OfferVersionDirective,
-        StartWorkflowTaskRequest, StartWorkflowTaskResponse,
+        ReleaseStickyQueueRequest, ReleaseStickyQueueResponse, StartWorkflowTaskRequest,
+        StartWorkflowTaskResponse,
         workflow_task_dispatch_server::{WorkflowTaskDispatch, WorkflowTaskDispatchServer},
     };
 
@@ -620,6 +626,13 @@ mod tests {
             _: tonic::Request<FindPolledBuildsRequest>,
         ) -> Result<tonic::Response<FindPolledBuildsResponse>, Status> {
             Ok(tonic::Response::new(FindPolledBuildsResponse::default()))
+        }
+
+        async fn release_sticky_queue(
+            &self,
+            _: tonic::Request<ReleaseStickyQueueRequest>,
+        ) -> Result<tonic::Response<ReleaseStickyQueueResponse>, Status> {
+            Ok(tonic::Response::new(ReleaseStickyQueueResponse {}))
         }
 
         async fn start_workflow_task(

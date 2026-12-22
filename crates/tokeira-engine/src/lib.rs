@@ -4710,6 +4710,7 @@ where
         interceptors.with_task_owner(engine_tasks.clone())
     };
     let interceptors = Arc::new(interceptors);
+    let mut peer_poll_records = None;
     let router: Arc<dyn tokeira_edge::EdgeRouter> = if let Some(controller_endpoint) =
         effective_config
             .infrastructure
@@ -4795,9 +4796,11 @@ where
             runtime.set_activity_offer_sink(Arc::new(activity_offer_sink));
             runtime.set_activity_task_starter(Arc::new(activity_starter));
             runtime.set_outbound_delivery_transport(Arc::new(outbound_delivery));
+            let poll_records = Arc::new(poll_records);
             if let Some(registry) = runtime.deployment_registry() {
-                registry.set_peer_poll_records(Arc::new(poll_records));
+                registry.set_peer_poll_records(poll_records.clone());
             }
+            peer_poll_records = Some(poll_records);
         }
         Arc::new(CacheBackedRouter::new(routing_cache, node_id))
     } else {
@@ -4924,6 +4927,7 @@ where
         .with_nexus_http_waiters(nexus_http_waiters.clone())
         .with_worker_task_provenance(worker_task_provenance)
         .with_scoped_worker_sessions(ScopedWorkerSessionRegistry::default())
+        .with_peer_poll_records(peer_poll_records)
         .with_worker_deployment_runtime(runtime_adapter);
     // The Nexus endpoint admin shares the dispatch store, gated through the operator
     // interceptor (create/update/delete = OperatorWrite, get/list = OperatorRead).

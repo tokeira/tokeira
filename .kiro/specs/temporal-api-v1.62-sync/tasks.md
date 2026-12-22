@@ -137,7 +137,7 @@ Target crates and files:
 
 - [x] 5. Capability advertisement in edge translators (§11 Migration Step 2, part 2; §3 Capability advertisement)
   - [x] 5.1 Update `system_info_to_proto` to emit v1.62 capability flags
-    - In `crates/tokeira-edge/src/grpc/translate.rs` around lines 825–848, extend the returned `workflowservice::get_system_info_response::Capabilities` with `server_scaled_deployments: sys.capabilities.server_scaled_deployments` and `worker_heartbeats: sys.capabilities.worker_heartbeats`.
+    - In `crates/tokeira-edge/src/grpc/translate.rs` around lines 825–848, extend the returned `workflowservice::get_system_info_response::Capabilities` with `server_scaled_deployments: sys.capabilities.server_scaled_deployments`. That message has no `worker_heartbeats` field; sub-task 5.2 sends the flag for a namespace.
     - Drive values from the `SystemCapabilities` DTO, not from literals; flipping a flag is a one-line change at the construction site in sub-task 5.3.
     - Populate any additional Classification_Capability fields identified in the Surface_Audit (e.g. `nexus`, `sdk_metadata`, `count_group_by_execution_status`) from the DTO where not already wired.
     - (Req 4.1.3)
@@ -147,7 +147,7 @@ Target crates and files:
     - Update the rationale comment to reference `temporal-api-v1.62-sync` and name `worker-heartbeat-observability` as the spec owning real observability. Do NOT rely on `..Default::default()` for new capability flags — write the values out verbatim so the classification is visible at the call site.
     - (Req 3.3.1, 3.3.2, 3.3.3, 4.1.4)
   - [x] 5.3 Update the `SystemInfo` construction site in `workflow_service.rs`
-    - In `crates/tokeira-edge/src/workflow_service.rs` around lines 2283–2288, populate the new `SystemCapabilities` fields explicitly: `server_scaled_deployments: true` (the server knows compute configuration) and `worker_heartbeats: true` (no-op handler keeps the SDK alive). Do NOT use `..Default::default()` for these fields.
+    - In `crates/tokeira-edge/src/workflow_service.rs` around lines 2283–2288, populate the new `SystemCapabilities` fields explicitly: `server_scaled_deployments: true` (the server knows compute configuration) and `worker_heartbeats: true` (what the namespaces advertise; `GetSystemInfo` does not send it). Do NOT use `..Default::default()` for these fields.
     - (Req 4.1.5, 3.5.2)
 
 - [x] 6. `CountSchedules` implementation (§11 Migration Step 2, part 3; §4 CountSchedules impl)
@@ -310,7 +310,7 @@ Target crates and files:
 
 - [x] 16. v0.4 SDK integration test (§11 Migration Step 5; §3 component 10)
   - [x] 16.1 Write `apps/tokeira-bench/tests/v0_4_integration.rs`
-    - Landed at `apps/tokeira-bench/tests/v0_4_integration.rs`: `v0_4_sdk_echo_roundtrip_against_post_sync_tokeirad` spawns `TokeiradHandle::start_in_memory`, constructs a v0.4 `temporalio_client::Client` via `ConnectionOptions::new(target_url)`, asserts `capabilities.worker_heartbeats == true` on the cached `GetSystemInfo` capabilities, asserts the same on `DescribeNamespace("default")`, brings up a v0.4 `Worker` registered with `EchoWorkflow`, starts a workflow with input `"hello"`, awaits `get_result` with a 30s per-workflow timeout, and asserts the echo round-trip equals the input.
+    - Landed at `apps/tokeira-bench/tests/v0_4_integration.rs`: `v0_4_sdk_echo_roundtrip_against_post_sync_tokeirad` spawns `TokeiradHandle::start_in_memory`, constructs a v0.4 `temporalio_client::Client` via `ConnectionOptions::new(target_url)`, asserts `capabilities.worker_heartbeats == true` on `DescribeNamespace("default")`, brings up a v0.4 `Worker` registered with `EchoWorkflow`, starts a workflow with input `"hello"`, awaits `get_result` with a 30s per-workflow timeout, and asserts the echo round-trip equals the input.
     - (Req 7.1.2, 7.1.3, 7.1.4, 7.1.5, 7.1.6, 7.2.2)
   - [x] 16.2 Use `tokio::sync::Notify` for synchronisation; no explicit sleeps
     - All synchronisation uses `tokio::sync::Notify` (worker-ready signal) and `tokio::time::timeout` (per-workflow and overall-deadline budgets). No `tokio::time::sleep` or `std::thread::sleep` anywhere per AGENTS.md Rule 1. Overall deadline: 120 s; per-workflow: 30 s.

@@ -568,15 +568,15 @@ A Dagger build mode for CI and release artefacts. Requires a clean git commit, r
 
 ### Requirement 25: Upstream capability flags
 
-**User Story:** As a Temporal SDK, I want upstream capability flags to reflect implemented SDK-visible behaviour, so that client behaviour remains safe.
+**User Story:** As a Temporal SDK, I want each upstream capability flag to have the value that the targeted release gives it, so that I use the features the server has and don't warn about ones it has.
 
 #### Acceptance Criteria
 
-1. WHEN standard `GetSystemInfo` is called, THE response SHALL populate upstream capability fields from the feature matrix.
-2. WHERE a feature is `Implemented` and maps to an upstream capability field, THE capability flag SHALL be `true`.
-3. WHERE a feature is `Stubbed` and maps to an upstream capability field, THE capability flag SHALL be `false`.
-4. WHERE a feature is `Unsupported` and maps to an upstream capability field, THE capability flag SHALL be `false`.
-5. WHERE a feature is `Experimental` and maps to an upstream capability field, THE default standard handshake SHALL return `false` unless the feature is globally enabled for standard SDK use.
+1. WHEN standard `GetSystemInfo` is called, THE response SHALL set every upstream capability field to the value that the targeted release returns. `v132-gated-surfaces` criterion 7.8 lists them. For example, `supports_schedules` is `true` and `server_scaled_provider_cloud_run` is `false` (`service/frontend/workflow_handler.go:3486-3499 @ v1.32.0`).
+2. A `true` flag SHALL mean that the server knows the feature, whether or not an operator has turned it on. For example, `server_scaled_deployments` is `true` while the worker compute controller is off.
+3. THE handler SHALL NOT compute a flag from a feature's state in `FEATURE_MATRIX` or from dynamic configuration.
+4. THE feature matrix SHALL name the feature that owns each upstream capability field, as Requirement 27 checks. A feature's state there says how complete Tokeira's support is, and it does not change the flag.
+5. WHEN a capability field is added upstream, THE handler SHALL NOT build until the field has a value, so that no flag is left at `false` by omission.
 6. THE standard `GetSystemInfo` handler SHALL NOT expose namespace-specific capability differences.
 7. THE standard `GetSystemInfo` handler SHALL NOT include Tokeira build metadata.
 8. THE standard `GetSystemInfo` handler SHALL NOT include Tokeira feature-state maps.

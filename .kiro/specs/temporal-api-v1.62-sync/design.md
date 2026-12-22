@@ -54,7 +54,7 @@ graph TD
 
     subgraph "Live observation / capability"
         SVCIMPL -->|"RecordWorkerHeartbeat<br/>DescribeWorker<br/>ListWorkers"| RWH["process-local HeartbeatStore<br/>lossless inventory<br/>query + pagination"]
-        SVCIMPL -->|"GetSystemInfo"| SYSCAP["SystemCapabilities<br/>+ server_scaled_deployments<br/>+ worker_heartbeats"]
+        SVCIMPL -->|"GetSystemInfo"| SYSCAP["SystemCapabilities<br/>+ server_scaled_deployments"]
         SVCIMPL -->|"DescribeNamespace"| NSCAP["NamespaceInfo.Capabilities<br/>+ worker_heartbeats: true<br/>+ reported_problems_search_attribute: false"]
     end
 
@@ -135,8 +135,8 @@ pub struct SystemCapabilities {
     /// Advertised as `true`: the server stores and returns a version's compute
     /// configuration. `v132-gated-surfaces` Requirement 7 owns the value.
     pub server_scaled_deployments: bool,
-    /// Advertised as `true`: heartbeat ingestion and live worker inventory are
-    /// implemented by `worker-heartbeat-observability`.
+    /// Not sent: `GetSystemInfoResponse.Capabilities` has no such field. A
+    /// namespace advertises the same value in `NamespaceCapabilities`.
     pub worker_heartbeats: bool,
 }
 // impl Default for SystemCapabilities — see §Data Models for the body.
@@ -150,7 +150,8 @@ pub struct SystemCapabilities {
 /// `SystemCapabilities`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NamespaceCapabilities {
-    /// Advertised as `true`: same semantics as `SystemCapabilities.worker_heartbeats`.
+    /// Advertised as `true`: heartbeat ingestion and live worker inventory are
+    /// implemented by `worker-heartbeat-observability`.
     pub worker_heartbeats: bool,
     /// Advertised as `false`: Tokeira does not emit reported-problems search
     /// attributes. Flipping to `true` requires a projection migration (deferred).
@@ -257,10 +258,11 @@ pub fn system_info_to_proto(
         // rather than literals, so flipping them is a one-line change in
         // `workflow_service.rs` around the `SystemInfo` construction.
         server_scaled_deployments: sys.capabilities.server_scaled_deployments,
-        worker_heartbeats: sys.capabilities.worker_heartbeats,
     }
 }
 ```
+
+This message has no `worker_heartbeats` field. An SDK learns from `DescribeNamespace` that a namespace takes worker heartbeats, so only `namespace_to_proto` sends that flag.
 
 **`namespace_to_proto`** in the same file around line 865:
 
@@ -606,8 +608,6 @@ async fn v0_4_sdk_worker_round_trip() -> anyhow::Result<()> {
         .target_url(format!("http://{server_addr}"))
         .build()
         .await?;
-    let sys_info = client.get_system_info().await?;
-    assert!(sys_info.capabilities.worker_heartbeats);
     let ns = client.describe_namespace("default").await?;
     assert!(ns.capabilities.worker_heartbeats, "worker_heartbeats must be advertised");
 
@@ -668,12 +668,12 @@ This section collects the concrete Rust struct additions introduced by the desig
 /// workers healthy: `worker_heartbeats = true` (no-op handler accepts calls),
 /// `server_scaled_deployments = true` (the server knows compute configuration).
 ///
+/// The upstream message has no `worker_heartbeats` field, so that one is not
+/// sent. It keeps the value that each namespace advertises.
+///
 /// `Default` is implemented manually rather than derived because the
-/// derived `bool::default()` is `false`, which would silently downgrade
-/// `worker_heartbeats` to `false` anywhere the struct is constructed via
-/// `SystemCapabilities::default()`. Failing the v0.4 liveness contract at
-/// the default construction site is exactly the regression this spec
-/// exists to prevent.
+/// derived `bool::default()` is `false`, which would differ from what the
+/// namespaces advertise.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SystemCapabilities {
     pub signal_and_query_header: bool,
@@ -710,8 +710,7 @@ impl Default for SystemCapabilities {
             nexus: false,
             // The server stores and returns a version's compute configuration.
             server_scaled_deployments: true,
-            // Heartbeat ingestion and live inventory are implemented; the SDK
-            // v0.4 worker shuts down immediately if this is `false`.
+            // As `NamespaceCapabilities` advertises it.
             worker_heartbeats: true,
         }
     }
@@ -1015,7 +1014,6 @@ Every `Classification_WireThrough` row whose Kernel, Runtime, or Projection impa
 | Field | `GetSystemInfoResponse.Capabilities.sdk_metadata` | v1.45 | Capability | Advertise `true` | — |
 | Field | `GetSystemInfoResponse.Capabilities.count_group_by_execution_status` | v1.46 | Capability | Advertise `true` | — |
 | Field | `GetSystemInfoResponse.Capabilities.server_scaled_deployments` (field 12) | v1.55 | Capability | Advertise `true` (the server knows compute configuration) | `v132-gated-surfaces` |
-| Field | `GetSystemInfoResponse.Capabilities.worker_heartbeats` | v1.48 | Capability | Advertise `true` (no-op handler accepts) | `worker-heartbeat-observability` |
 
 ### Capability fields on `NamespaceInfo.Capabilities`
 

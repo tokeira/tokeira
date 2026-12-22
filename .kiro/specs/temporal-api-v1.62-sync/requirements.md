@@ -239,8 +239,8 @@ Three v1.62 surfaces that could have been deferred but are absorbed into this sp
 #### Acceptance Criteria
 
 1. THE `SystemCapabilities` struct in `crates/tokeira-edge/src/translate/mod.rs` (lines 244–256) SHALL gain a `server_scaled_deployments: bool` field, which the service sets to `true`.
-2. THE `SystemCapabilities` struct SHALL gain a `worker_heartbeats: bool` field with a default value of `true` — the advertised value matches the `describe_namespace` capability advertisement so both GetSystemInfo and DescribeNamespace agree on SDK-facing behaviour.
-3. THE `system_info_to_proto` function in `crates/tokeira-edge/src/grpc/translate.rs` (around lines 825–848) SHALL map every field of `SystemCapabilities` into the corresponding field of `workflowservice::get_system_info_response::Capabilities` — specifically including the v1.62-added `server_scaled_deployments` flag, and any other Classification_Capability fields identified in the Surface_Audit.
+2. THE `SystemCapabilities` struct SHALL gain a `worker_heartbeats: bool` field with a default value of `true`, the value that `describe_namespace` advertises. `GetSystemInfoResponse.Capabilities` has no such field, so `GetSystemInfo` does not send it.
+3. THE `system_info_to_proto` function in `crates/tokeira-edge/src/grpc/translate.rs` (around lines 825–848) SHALL map every field of `SystemCapabilities` that `workflowservice::get_system_info_response::Capabilities` also has into that field — specifically including the v1.62-added `server_scaled_deployments` flag, and any other Classification_Capability fields identified in the Surface_Audit.
 4. WHERE the `NamespaceInfo.Capabilities` message gained new fields in v1.62 beyond `worker_heartbeats` (notably `reported_problems_search_attribute`), THE `namespace_to_proto` function SHALL emit those fields with explicit documented values per Requirement 2.2.
 5. THE `SystemInfo` construction in `crates/tokeira-edge/src/workflow_service.rs` around lines 2283–2288 SHALL populate the new capability flags consistent with the defaults declared in Requirement 4.1.1 and 4.1.2.
 

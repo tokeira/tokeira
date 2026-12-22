@@ -61,6 +61,10 @@ Measure what each command of a workflow task completion carries at the edge, che
   - DONE. `an_empty_memo_upsert_fails_the_workflow_task` covers both messages through gRPC, `a_nil_memo_field_deletes_its_key` covers a deletion, and `property_workflow_command_roundtrip` covers the translation.
   - _Requirements: 2.15_
 
+- [x] 8. Translate nothing after a refused command
+  - DONE. `is_refused` ends the loop in `translate_checked_completion`. One gRPC test for each kind of refusal compares the answer with the one that the command gets alone, while a later command names a message that can't be decoded and while no command names it.
+  - _Requirements: 2.16_
+
 ## Notes
 
 - Property tests use `proptest`, tagged `// Feature: workflow-task-command-limits, Property N: <title>`.

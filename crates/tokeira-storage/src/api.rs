@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use time::OffsetDateTime;
 use tokeira_kernel::{
-    ActivityOp, DispatchOp, HistoryEvent, LoadedRun, RequestIdInfo, RetiredField, TimerOp,
-    Transition, WorkflowState,
+    ActivityOp, CurrentRunSeen, DispatchOp, HistoryEvent, LoadedRun, RequestIdInfo, RetiredField,
+    TimerOp, Transition, WorkflowState,
     state::{
         NexusOperationCancellationState, Priority, VersioningBehavior, VersioningOverride,
         WorkerDeploymentVersionRef,
@@ -139,23 +139,21 @@ pub enum CommitResult {
     /// `transition_seq` has moved past the expected
     /// value. The runtime should reload and retry.
     Conflict { reason: String },
-    /// A start collided with an existing OPEN current execution for the same
-    /// `(namespace, workflow_id)`. Unlike [`Conflict`](Self::Conflict) — a
-    /// transient OCC/CAS collision the runtime retries — this is a
-    /// **non-retryable** current-execution conflict: the runtime resolves it by
-    /// the request's `WorkflowIdConflictPolicy` (Fail → already-started;
-    /// UseExisting → attach; TerminateExisting → terminate+start). It carries the
-    /// incumbent's identity and its request-id map so the runtime/edge can build
-    /// the already-started error (and its request-id detail) without a second
-    /// load. This is an internal commit outcome; it MUST NOT reach a client.
+    /// A start was refused for the workflow's current run: one that is open, or
+    /// a closed one that the start's caller didn't see
+    /// ([`tokeira_kernel::CurrentRunSeen`]). Unlike
+    /// [`Conflict`](Self::Conflict) — a transient OCC/CAS collision the runtime
+    /// retries — the same start would be refused again: the runtime applies the
+    /// request's ID and its conflict or reuse policy to that run. This is an
+    /// internal commit outcome; it MUST NOT reach a client.
     CurrentExecutionConflict {
         /// Run that currently owns the `(namespace, workflow_id)` pointer.
         existing_run_key: RunKey,
-        /// Lifecycle status of the incumbent (always open here).
-        existing_status: ExecutionStatus,
+        /// Whether that run was open in the refusing transaction.
+        existing_open: bool,
         /// The incumbent's request-id → authoring-event map, for the
         /// already-started error detail (`WorkflowExecutionInfo.request_ids @
-        /// v1.31.0`).
+        /// v1.31.0`). The DSQL store leaves it empty; read the run instead.
         request_ids: Vec<(String, RequestIdInfo)>,
     },
     /// A request with the same dedupe key was already
@@ -2476,6 +2474,24 @@ pub enum CurrentExecutionConflictPolicy {
     /// Allow the new start only after the existing
     /// execution has closed.
     AllowAfterClose,
+}
+
+/// Whether the start of `proposed` is refused for `current`, the workflow's
+/// current run in the committing transaction. Both stores ask this.
+///
+/// v1.32.0 refuses a new run while the workflow has any current run, open or
+/// closed, except the closed run that the new one names as its predecessor
+/// (`common/persistence/sql/execution.go:108-165 @ v1.32.0`). A start whose
+/// caller looked at no run (`seen` is `None`) is refused only for an open one.
+/// When no current run is recorded there is nothing to refuse for: the run that
+/// the caller saw has been deleted, and a second look would find none.
+pub(crate) fn current_run_refuses(
+    seen: Option<CurrentRunSeen>,
+    proposed: RunKey,
+    current: RunKey,
+    open: bool,
+) -> bool {
+    current != proposed && (open || seen.is_some_and(|seen| seen != CurrentRunSeen::Run(current)))
 }
 
 /// A timer whose `fire_at` deadline has been reached.

@@ -10,8 +10,8 @@ use crate::{
 use proptest::prelude::*;
 use time::Duration;
 use tokeira_kernel::{
-    Command, Kernel, RetryState, StartRequest, VersionTarget, WorkflowExecutionTimedOutRequest,
-    WorkflowTimeoutType,
+    Command, CurrentRunSeen, Kernel, RetryState, StartRequest, VersionTarget,
+    WorkflowExecutionTimedOutRequest, WorkflowTimeoutType,
 };
 use tokeira_types::RequestContext;
 
@@ -212,7 +212,7 @@ proptest! {
 
     // Feature: outbound-dispatch-recovery, Property 14: Successor fallback preserves the chain claim
     #[test]
-    fn reservation_survives_restart_and_blocks_competing_pointer_writers(kind in 0u8..4, bytes in 0usize..4096, restart in any::<bool>(), lose_reply in any::<bool>()) {
+    fn reservation_survives_restart_and_blocks_competing_pointer_writers(kind in 0u8..4, seen in 0u8..3, bytes in 0usize..4096, restart in any::<bool>(), lose_reply in any::<bool>()) {
         block_on(|| async {
             let (store, before, close, start, successor) = crate::pin_case(|| fixture(kind, bytes)).await;
             let closed = applied(store.commit_successor_fallback(before.run_key, close.clone(), Box::new(start.clone()), WriteFence::Unfenced).await.unwrap());
@@ -227,7 +227,9 @@ proptest! {
             let key = page.rows.iter().find(|r| r.key.kind == IntentKind::Successor).unwrap().key;
             let mut competitor = start.clone(); competitor.run_id = RunId::new();
             competitor.run_key = RunKey::derive(competitor.namespace_id, &competitor.workflow_id, competitor.run_id);
-            let competing = BasicKernel.apply(LoadedRun::Absent, Command::Start(competitor.clone())).unwrap();
+            let mut competing = BasicKernel.apply(LoadedRun::Absent, Command::Start(competitor.clone())).unwrap();
+            // Whatever its caller saw, a start waits for the reserved successor.
+            competing.current_run_seen = [None, Some(CurrentRunSeen::Absent), Some(CurrentRunSeen::Run(before.run_key))][usize::from(seen)];
             let original = store.snapshot().await.unwrap();
             let error = store.commit_transition(competitor.run_key, competing.clone(), WriteFence::Unfenced).await.unwrap_err();
             prop_assert!(matches!(error.downcast_ref::<RecoveryError>(), Some(RecoveryError::SuccessorReserved { .. })), "competing start is retryable");
@@ -236,6 +238,7 @@ proptest! {
             prop_assert!(store.retire_intent(IntentRetirement { key, outcome: DefinitiveOutcome::Absent }, WriteFence::Unfenced).await.is_err(), "generic retirement cannot release reservation");
             prop_assert_eq!(store.snapshot().await.unwrap(), original);
 
+            competing.current_run_seen = None;
             let competing_reset = RunPreparation { request_key: "competing-reset".into(), expected_current: Some(before.run_key), participants: Vec::new(), new_run: Box::new(competing), successor_intent: None };
             let reset_token = store.prepare_run_publication(Box::new(competing_reset), WriteFence::Unfenced).await.unwrap();
             let error = store.publish_prepared_run(reset_token.clone(), WriteFence::Unfenced).await.unwrap_err();

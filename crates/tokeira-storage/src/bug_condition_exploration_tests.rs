@@ -146,6 +146,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         }
     }
 
@@ -244,6 +245,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
 
         // Runtime A (stale) calls commit_transition_for_bundle with its old fence.
@@ -348,7 +350,7 @@ mod tests {
                     dispatch_ops: Default::default(),
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
-                    growth_limits: None,
+                    growth_limits: None, current_run_seen: None,
                 };
 
                 // Stale caller uses commit_transition_for_bundle with its old

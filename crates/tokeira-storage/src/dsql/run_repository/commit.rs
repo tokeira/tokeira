@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     ProjectionImageKey,
+    api::current_run_refuses,
     dsql::{
         projection_image_parts,
         value_parts::{self, Split},
@@ -179,31 +180,41 @@ impl DsqlRunRepository {
                         "current_execution_check",
                         started.elapsed(),
                     );
-                    // Both Reject and AllowAfterClose reject when an open execution
-                    // exists for a different run. When is_open is false under
-                    // AllowAfterClose, the code intentionally falls through — the
-                    // write set will replace the closed row via upsert_current_execution_start.
+                    // A start that passes writes this row too
+                    // (`upsert_current_execution_start`), as do a racing start
+                    // and the close of its run. A write after this read
+                    // therefore fails the commit with a serialization conflict,
+                    // and the retry reads the row again. The comparison is
+                    // settled by the commit and costs no statement of its own.
                     if let Some((existing_run_key, is_open)) = row
-                        && is_open
-                        && existing_run_key != run_key.0
+                        && current_run_refuses(
+                            transition.current_run_seen,
+                            run_key,
+                            RunKey(existing_run_key),
+                            is_open,
+                        )
                         && matches!(
                             self.conflict_policy,
                             CurrentExecutionConflictPolicy::Reject
                                 | CurrentExecutionConflictPolicy::AllowAfterClose
                         )
                     {
+                        // A closed run with a reserved successor is no longer
+                        // the answer: the successor is current as soon as it is
+                        // published. Only this lost race reads the reservation
+                        // here; a start that passes reads it when it writes.
+                        if !is_open {
+                            super::successor::guard_pointer(&mut tx, &state).await?;
+                        }
                         tx.rollback().await?;
                         // Report the current-execution collision so the runtime
-                        // applies the request's WorkflowIdConflictPolicy (Fail /
-                        // UseExisting / TerminateExisting); distinct from a transient
-                        // `Conflict` so the lane does not OCC-retry it. The incumbent
-                        // is open here (is_open), so its status is Running; DSQL does
-                        // not eagerly load the incumbent's request-id map (the
-                        // already-started error's request-id detail is best-effort and
-                        // can be loaded by a follow-up if needed).
+                        // applies the request's ID and policies to that run;
+                        // distinct from a transient `Conflict` so the lane does not
+                        // OCC-retry it. DSQL does not load the incumbent's
+                        // request-id map: a caller that needs it reads the run.
                         return Ok(CommitResult::CurrentExecutionConflict {
                             existing_run_key: RunKey(existing_run_key),
-                            existing_status: ExecutionStatus::Running,
+                            existing_open: is_open,
                             request_ids: Vec::new(),
                         });
                     }

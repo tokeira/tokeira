@@ -1,0 +1,5 @@
+kind: fixed
+body: A start no longer creates a second run after another caller has created and closed one at the same moment; it applies its request ID and reuse policy to that run.
+time: 2026-12-22T13:30:00+00:00
+custom:
+    Slice: 75becb7c-0f91-4ca0-ba44-d53fd760c0cc

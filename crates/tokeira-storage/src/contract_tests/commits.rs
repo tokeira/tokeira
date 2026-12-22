@@ -5,8 +5,8 @@ use std::{num::NonZeroU32, sync::Arc};
 
 use time::Duration;
 use tokeira_kernel::{
-    ActivityOp, ChildWorkflowState, DispatchOp, HistoryEventKind, OperationKind, ParentClosePolicy,
-    PendingExternalSignal, RequestDedupeOp, TimerOp, TimerState,
+    ActivityOp, ChildWorkflowState, CurrentRunSeen, DispatchOp, HistoryEventKind, OperationKind,
+    ParentClosePolicy, PendingExternalSignal, RequestDedupeOp, TimerOp, TimerState,
 };
 use tokeira_types::{
     EventPrincipal, ExecutionRef, ExecutionStatus, Payloads, QueueKey, RequestId, ShardEpoch,
@@ -454,12 +454,12 @@ pub(crate) async fn outcomes(
                 3,
                 CommitResult::CurrentExecutionConflict {
                     existing_run_key,
-                    existing_status,
+                    existing_open,
                     request_ids,
                 },
             ) => {
                 ensure!(
-                    existing_run_key == state.run_key && existing_status == state.status,
+                    existing_run_key == state.run_key && existing_open,
                     "wrong incumbent"
                 );
                 equal(
@@ -484,6 +484,105 @@ pub(crate) async fn outcomes(
     scoped(backend, &scope, action).await
 }
 
+/// What the workflow's current run is when a start commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Current {
+    None,
+    Open,
+    Closed,
+}
+
+/// What the start says about the current run that its caller saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// The caller looked at no run.
+    Unsaid,
+    Absent,
+    Current,
+    Another,
+}
+
+pub(crate) fn starts_strategy() -> impl Strategy<Value = (Current, Seen, bool)> {
+    (
+        prop_oneof![
+            Just(Current::None),
+            Just(Current::Open),
+            Just(Current::Closed)
+        ],
+        prop_oneof![
+            Just(Seen::Unsaid),
+            Just(Seen::Absent),
+            Just(Seen::Current),
+            Just(Seen::Another)
+        ],
+        any::<bool>(),
+    )
+}
+
+// Feature: v132-lifecycle-fidelity, Property 37: A start is refused for a current run that its caller didn't see
+pub(crate) async fn starts(
+    backend: &impl ContractBackend,
+    (current, seen, bundle): (Current, Seen, bool),
+) -> Result<()> {
+    let mut scope = FixtureScope::new(3);
+    scope.place(0, HOMES[0]);
+    scope.states[1].workflow_id = scope.states[0].workflow_id.clone();
+    let action = Box::pin(async {
+        if current != Current::None {
+            let state = apply(backend, start(&scope.states[0])).await?;
+            if current == Current::Closed {
+                let mut closing = following(&state);
+                close(&mut closing);
+                apply(backend, closing).await?;
+            }
+        }
+        let mut attempt = start(&scope.states[1]);
+        attempt.current_run_seen = match seen {
+            Seen::Unsaid => None,
+            Seen::Absent => Some(CurrentRunSeen::Absent),
+            Seen::Current => Some(CurrentRunSeen::Run(scope.key(0))),
+            Seen::Another => Some(CurrentRunSeen::Run(scope.key(2))),
+        };
+        // An open run always refuses. A closed one refuses unless the caller
+        // saw it, or looked at none. Without a current run nothing refuses.
+        let refused = match current {
+            Current::None => false,
+            Current::Open => true,
+            Current::Closed => matches!(seen, Seen::Absent | Seen::Another),
+        };
+        let before = observe(backend, &scope).await?;
+        let result = commit(backend, attempt, bundle, HOMES[0], WriteFence::Unfenced).await?;
+        let latest = backend
+            .repo()
+            .find_latest_run(scope.states[0].namespace_id, &scope.states[0].workflow_id)
+            .await?;
+        match result {
+            CommitResult::Applied { .. } => {
+                ensure!(!refused, "{current:?} {seen:?}: the start was accepted");
+                equal(&latest, &Some(scope.key(1)), "current run")?;
+            }
+            CommitResult::CurrentExecutionConflict {
+                existing_run_key,
+                existing_open,
+                ..
+            } => {
+                ensure!(refused, "{current:?} {seen:?}: the start was refused");
+                equal(&existing_run_key, &scope.key(0), "run it was refused for")?;
+                equal(&existing_open, &(current == Current::Open), "openness")?;
+                equal(&latest, &Some(scope.key(0)), "current run")?;
+                equal(
+                    &observe(backend, &scope).await?,
+                    &before,
+                    "refused start changed storage",
+                )?;
+            }
+            other => anyhow::bail!("{current:?} {seen:?}: unexpected {other:?}"),
+        }
+        Ok(())
+    });
+    scoped(backend, &scope, action).await
+}
+
 // Feature: storage-contract-tests, Property 6: Competing writers leave one coherent winner
 pub(crate) async fn competing(
     backend: &(impl ContractBackend + Clone + Send + 'static),
@@ -499,16 +598,21 @@ pub(crate) async fn competing(
         } else {
             Some(apply(backend, start(&scope.states[0])).await?)
         };
-        let first = effects(
+        let mut first = effects(
             base.as_ref()
                 .map_or_else(|| start(&scope.states[0]), following),
             marker,
         );
-        let second = effects(
+        let mut second = effects(
             base.as_ref()
                 .map_or_else(|| start(&scope.states[1]), following),
             marker + 100,
         );
+        if starts {
+            // Both callers saw a workflow without a run.
+            first.current_run_seen = Some(CurrentRunSeen::Absent);
+            second.current_run_seen = Some(CurrentRunSeen::Absent);
+        }
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let write = |transition: Transition| {
             let backend = (*backend).clone();

@@ -736,6 +736,13 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       a call that only loses, and a delivery whose answer is lost. Property 6
       covers a rejection without a failure.
     - _Requirements: 4.1, 21.4, 21.5_
+  - [x] 25.4 Refuse a start for a current run that its caller didn't see.
+    - DONE. Property 37 runs over both stores' create rule and over the three client
+      calls with every policy pair and every way that a winner holds the ID. Further
+      checks cover a schedule's action, a replacement whose start commits alone, a
+      start after a closed run without a race, and a reserved successor. The DSQL
+      store's cases need an ephemeral cluster and have not run.
+    - _Requirements: 21.6_
 
 ## Task Dependency Graph
 
@@ -765,7 +772,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "12.4": [], "12.5": [], "12.6": ["11.8"], "12.7": ["12.1", "12.2"],
   "12.8": ["12.4"], "12.9": ["12.7"], "12.10": ["12.7"], "12.11": ["12.9"],
   "13.1": [], "13.2": ["13.1"], "13.3": ["13.2"],
-  "25.1": ["1.30"], "25.2": ["1.29"], "25.3": ["25.1"]
+  "25.1": ["1.30"], "25.2": ["1.29"], "25.3": ["25.1"],
+  "25.4": ["25.1"]
 }
 ```
 

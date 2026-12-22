@@ -644,6 +644,7 @@ async fn noop_commit_observes_without_inventing_a_new_run_write() {
         events_numbered_at_close: 0,
         workflow_task_heartbeat_timed_out: false,
         growth_limits: None,
+        current_run_seen: None,
     };
     assert!(transition.is_noop());
     in_task(

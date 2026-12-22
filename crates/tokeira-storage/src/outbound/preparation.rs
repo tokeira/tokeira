@@ -310,6 +310,9 @@ impl StoredTransition {
             dispatch_ops: self.dispatches.into(),
             events_numbered_at_close: self.numbered_at_close,
             workflow_task_heartbeat_timed_out: false,
+            // A successor follows the run that reserved it, so no caller's view of
+            // the current run is stored with it.
+            current_run_seen: None,
             growth_limits: self
                 .growth_limits
                 .map(|v| tokeira_kernel::limits::RunGrowthLimits {

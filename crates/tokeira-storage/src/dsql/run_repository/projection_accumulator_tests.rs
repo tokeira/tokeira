@@ -17,7 +17,7 @@ use tokeira_kernel::{
     RequestDedupeOp,
     limits::{RunLimit, RunLimitExceeded},
 };
-use tokeira_types::SearchAttrValue;
+use tokeira_types::{ExecutionStatus, SearchAttrValue};
 use tokio::{runtime::Runtime, sync::oneshot};
 use tracing::{
     Event, Subscriber,

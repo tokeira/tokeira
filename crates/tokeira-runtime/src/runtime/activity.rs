@@ -1217,6 +1217,7 @@ where
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: Some(crate::run_growth::run_growth_limits()),
+                current_run_seen: None,
             };
 
             let (bundle, fence) = {
@@ -2902,6 +2903,7 @@ where
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: Some(crate::run_growth::run_growth_limits()),
+            current_run_seen: None,
         };
 
         // Same fence as start_activity_task (`bundle-lease-fence`).
@@ -3221,6 +3223,7 @@ async fn prepare_activity_dispatch<R: RunRepository + 'static>(
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: Some(crate::run_growth::run_growth_limits()),
+            current_run_seen: None,
         };
         captured.validate(&deps.shard_owner)?;
         let bundle = captured.acquisition.shard_id;
@@ -3649,6 +3652,7 @@ pub(crate) mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         repo.commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
@@ -3803,6 +3807,7 @@ pub(crate) mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         repo.commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
@@ -4651,7 +4656,7 @@ pub(crate) mod tests {
                 }
                 repo.commit_transition(state.run_key, Transition { expected_seq, next_state: state.clone(), history_events: SmallVec::new(),
                     event_principals: SmallVec::new(), request_dedupe_ops: SmallVec::new(), activity_ops: SmallVec::new(), timer_ops: SmallVec::new(),
-                    dispatch_ops: SmallVec::new(), events_numbered_at_close: 0, workflow_task_heartbeat_timed_out: false, growth_limits: None }, WriteFence::Unfenced).await.unwrap();
+                    dispatch_ops: SmallVec::new(), events_numbered_at_close: 0, workflow_task_heartbeat_timed_out: false, growth_limits: None, current_run_seen: None }, WriteFence::Unfenced).await.unwrap();
                 runtime.activity_tracking.refresh_eligibility(&state, ShardId(0), runtime.clock.now());
                 repo.create_workflow_rule(state.namespace_id, pause_rule("bounded", "BackoffInterval = 2"), 10).await.unwrap();
                 let deps = runtime.activity_retry_deps();
@@ -4771,6 +4776,7 @@ pub(crate) mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         repo.commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
@@ -5379,6 +5385,7 @@ pub(crate) mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         repo.commit_transition(token.run_key, transition, WriteFence::Unfenced)
             .await
@@ -5914,6 +5921,7 @@ pub(crate) mod tests {
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             },
             WriteFence::Unfenced,
         )
@@ -6086,6 +6094,7 @@ pub(crate) mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         repo.commit_transition(zombie_run, zombie_transition, WriteFence::Unfenced)
             .await
@@ -6375,6 +6384,7 @@ pub(crate) mod tests {
                             events_numbered_at_close: 0,
                             workflow_task_heartbeat_timed_out: false,
                             growth_limits: None,
+                            current_run_seen: None,
                         },
                         WriteFence::Unfenced,
                     )
@@ -6522,6 +6532,7 @@ pub(crate) mod tests {
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
                     growth_limits: None,
+                    current_run_seen: None,
                 },
                 WriteFence::Unfenced,
             )
@@ -7015,6 +7026,7 @@ pub(crate) mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         repo.commit_transition(token.run_key, transition, WriteFence::Unfenced)
             .await

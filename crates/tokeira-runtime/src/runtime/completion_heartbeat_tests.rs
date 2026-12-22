@@ -49,6 +49,7 @@ async fn heartbeat_origin_survives_owner_reload_and_legacy_stays_absent() {
                         events_numbered_at_close: 0,
                         workflow_task_heartbeat_timed_out: false,
                         growth_limits: None,
+                        current_run_seen: None,
                     },
                     tokeira_storage::WriteFence::Unfenced,
                 )

@@ -4444,6 +4444,7 @@ async fn legacy_build_continue_routes_and_rejects_opt_out_before_and_after_rebui
                 dispatch_ops: Default::default(),
                 events_numbered_at_close: 0,
                 growth_limits: None,
+                current_run_seen: None,
             },
             tokeira_storage::WriteFence::Unfenced,
         )

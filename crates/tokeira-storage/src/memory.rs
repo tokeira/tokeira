@@ -5041,6 +5041,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         }
     }
 
@@ -5191,7 +5192,7 @@ mod tests {
                                 dispatch_ops: Default::default(),
                                 events_numbered_at_close: 0,
                                 workflow_task_heartbeat_timed_out: false,
-                                growth_limits: None,
+                                growth_limits: None, current_run_seen: None,
                             },
                             WriteFence::Unfenced,
                         )
@@ -5277,6 +5278,7 @@ mod tests {
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
                     growth_limits: None,
+                    current_run_seen: None,
                 },
                 WriteFence::Unfenced,
             )
@@ -6689,7 +6691,7 @@ mod tests {
                     dispatch_ops: Default::default(),
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
-                    growth_limits: None,
+                    growth_limits: None, current_run_seen: None,
                 };
                 delete_transition.next_state.transition_seq = TransitionSeq(2);
                 delete_transition
@@ -6748,7 +6750,7 @@ mod tests {
                     dispatch_ops: Default::default(),
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
-                    growth_limits: None,
+                    growth_limits: None, current_run_seen: None,
                 };
                 conflict.next_state.namespace_id = queue.namespace_id;
                 conflict.next_state.transition_seq = TransitionSeq(2);
@@ -7020,7 +7022,7 @@ mod tests {
                     dispatch_ops: Default::default(),
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
-                    growth_limits: None,
+                    growth_limits: None, current_run_seen: None,
                 };
                 delete.next_state.transition_seq = TransitionSeq(2);
                 delete.activity_ops.push(ActivityOp::Delete { activity_id });
@@ -7058,7 +7060,7 @@ mod tests {
                     dispatch_ops: Default::default(),
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
-                    growth_limits: None,
+                    growth_limits: None, current_run_seen: None,
                 };
                 close.next_state.namespace_id = namespace_id;
                 close.next_state.workflow_id = workflow_id.clone();
@@ -7339,6 +7341,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         close.next_state.namespace_id = namespace_id;
         close.next_state.workflow_id = workflow_id.clone();
@@ -7625,6 +7628,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         duplicate.next_state.namespace_id = namespace_id;
         duplicate.next_state.workflow_id = workflow_id;
@@ -8232,7 +8236,7 @@ mod tests {
                         dispatch_ops: Default::default(),
                         events_numbered_at_close: 0,
                         workflow_task_heartbeat_timed_out: false,
-                        growth_limits: None,
+                        growth_limits: None, current_run_seen: None,
                     };
                     t2.next_state.transition_seq =
                         TransitionSeq(2);
@@ -8535,6 +8539,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         store
             .commit_transition(run_key, close, WriteFence::Unfenced)
@@ -10662,6 +10667,7 @@ mod tests {
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: Some(growth_limits),
+                current_run_seen: None,
             }
         }
 

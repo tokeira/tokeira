@@ -1288,6 +1288,26 @@ reused id never starts a second run.
    (`client/history/client.go:33-34, 287-289 @ v1.32.0`). `1.32.0` begins again at once
    each time. Tokeira does so five times and then pauses, for at most 64 milliseconds
    each time, so that a call that only loses doesn't load the store.
+6. WHEN a call that starts a run commits it, THE start SHALL be refused if the
+   workflow's current run is open, or is a closed run other than the one that the call
+   applied its request id and policies to. THE call SHALL then apply them to that
+   current run, and criteria 2, 4 and 5 and Requirement 3.10 say what it answers.
+   `1.32.0` refuses a new run while any run of the workflow is current, open or closed,
+   and a run that follows a closed one names it
+   (`common/persistence/sql/execution.go:108-165`;
+   `service/history/api/startworkflow/api.go:304-424`;
+   `service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:259-313
+   @ v1.32.0`). For example, a start with `REJECT_DUPLICATE` finds no run; before it
+   commits, another caller starts a run and terminates it; the first start answers
+   already-started, where it would otherwise start a second run. This holds for
+   `StartWorkflowExecution`, `SignalWithStartWorkflowExecution` on both endpoints, the
+   start of an update-with-start, a schedule's action, and the start that follows a
+   `TERMINATE_EXISTING` termination in a commit of its own. A start that follows the
+   closed run it applied its policies to SHALL NOT be refused. IF the closed current
+   run's successor is reserved and not yet published, THEN the call SHALL fail with
+   `UNAVAILABLE`, so that its retry meets the successor. A child's start, a reset and
+   the successor of a run that continues as new, retries or follows a cron schedule
+   already compare the current run in the transaction that starts them.
 
 ### Requirement 22: Reserved per-namespace task queues on the activity surfaces
 

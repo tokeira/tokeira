@@ -11493,6 +11493,7 @@ impl TransitionBuilder {
             events_numbered_at_close: u32::try_from(events_numbered_at_close).unwrap_or(u32::MAX),
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         }
     }
 
@@ -11521,6 +11522,7 @@ impl TransitionBuilder {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         }
     }
 }

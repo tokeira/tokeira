@@ -143,14 +143,18 @@ where
         allow_eager_response: bool,
     ) -> Result<StartCommitOutcome> {
         prepare_start_request(&mut request, allow_eager_response)?;
-        self.start_workflow_prepared(request, update_fold, None)
+        self.start_workflow_prepared(request, update_fold, None, None)
             .await
     }
 
+    /// `replacement` names the open run that the start ends in the same commit.
+    /// Any other start passes what the caller saw as `seen`
+    /// ([`submit_start`](Self::submit_start)).
     async fn start_workflow_prepared(
         &self,
         mut request: StartRequest,
         update_fold: Option<String>,
+        seen: Option<CurrentRunSeen>,
         replacement: Option<RunKey>,
     ) -> Result<StartCommitOutcome> {
         let eager_worker_identity = request.eager_execution_accepted.then(|| {
@@ -180,7 +184,7 @@ where
                 Box::pin(self.replace_running_run(incumbent, command, reserve_poller, None)).await?
             }
             None => {
-                self.submit_start(request.run_key, command, reserve_poller, None)
+                self.submit_start(request.run_key, command, seen, reserve_poller, None)
                     .await?
             }
         };
@@ -307,14 +311,14 @@ where
                 )
                 .await?;
             match resolution {
-                ConflictResolution::Absent | ConflictResolution::ClosedAllowReuse => {
+                ConflictResolution::StartNew { seen } => {
                     refuse_new_run()?;
                     self.admit_new_run(start_call, &mut admitted)?;
                     let StartCommitOutcome {
                         commit_result,
                         eager_workflow_task,
                     } = self
-                        .start_workflow_prepared(request.clone(), None, None)
+                        .start_workflow_prepared(request.clone(), None, Some(seen), None)
                         .await?;
                     match commit_result {
                         CommitResult::Applied { new_state } => {
@@ -335,8 +339,9 @@ where
                             tracing::warn!(%reason, "workflow start conflicted");
                             return Err(anyhow!("workflow start conflicted"));
                         }
-                        // Lost the start race; the incumbent is now committed, so
-                        // re-resolve and apply the conflict policy against it.
+                        // Lost the start race; the winner is now committed, open
+                        // or closed, so re-resolve and apply the request's ID and
+                        // policies to it.
                         CommitResult::CurrentExecutionConflict { .. } => continue,
                     }
                 }
@@ -364,7 +369,7 @@ where
                         commit_result,
                         eager_workflow_task,
                     } = self
-                        .start_workflow_prepared(request.clone(), None, Some(run_key))
+                        .start_workflow_prepared(request.clone(), None, None, Some(run_key))
                         .await?;
                     match commit_result {
                         CommitResult::Applied { new_state } => {
@@ -899,7 +904,7 @@ where
                 VersionReactivation::Skip
             };
             match resolution {
-                ConflictResolution::Absent | ConflictResolution::ClosedAllowReuse => {
+                ConflictResolution::StartNew { seen } => {
                     refuse(&refusals.own)?;
                     admit()?;
                     match self
@@ -910,6 +915,7 @@ where
                             update_timeout,
                             wait_policy.clone(),
                             update_request_bytes,
+                            Some(seen),
                             None,
                         )
                         .await?
@@ -929,6 +935,7 @@ where
                             update_timeout,
                             wait_policy.clone(),
                             update_request_bytes,
+                            None,
                             Some(run_key),
                         )
                         .await?
@@ -1079,6 +1086,7 @@ where
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
+        seen: Option<CurrentRunSeen>,
         replacement: Option<RunKey>,
     ) -> Result<Option<MultiOperationResult>> {
         let mut request = request.clone();
@@ -1093,7 +1101,12 @@ where
             wait_tx,
         );
         match self
-            .start_workflow_prepared(request.clone(), Some(update_id.to_string()), replacement)
+            .start_workflow_prepared(
+                request.clone(),
+                Some(update_id.to_string()),
+                seen,
+                replacement,
+            )
             .await
         {
             Ok(StartCommitOutcome {
@@ -1273,9 +1286,9 @@ where
                 };
                 return Ok(answer);
             }
-            let incumbent = match resolution {
-                ConflictResolution::Absent | ConflictResolution::ClosedAllowReuse => None,
-                ConflictResolution::TerminateAndStart { run_key } => Some(run_key),
+            let (incumbent, seen) = match resolution {
+                ConflictResolution::StartNew { seen } => (None, Some(seen)),
+                ConflictResolution::TerminateAndStart { run_key } => (Some(run_key), None),
                 ConflictResolution::UseExisting {
                     run_key,
                     run_id,
@@ -1384,7 +1397,7 @@ where
                 }
                 None => {
                     match self
-                        .submit_start(request.run_key, command, false, outbound.clone())
+                        .submit_start(request.run_key, command, seen, false, outbound.clone())
                         .await
                     {
                         // Both deliveries can select absence before the first
@@ -2341,7 +2354,11 @@ where
         };
         if let Some(run_key) = self.repo.resolve_execution(&current_execution).await? {
             let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
-                return Ok(ConflictResolution::Absent);
+                // The pointer outlived its run. It is still what the commit
+                // compares, or a start could never pass it.
+                return Ok(ConflictResolution::StartNew {
+                    seen: CurrentRunSeen::Run(run_key),
+                });
             };
             let start_request_id = read_start_request_id(self.repo.as_ref(), &state).await?;
             if state.status.is_open() {
@@ -2386,10 +2403,17 @@ where
         }
 
         let Some(run_key) = self.repo.find_latest_run(namespace_id, workflow_id).await? else {
-            return Ok(ConflictResolution::Absent);
+            return Ok(ConflictResolution::StartNew {
+                seen: CurrentRunSeen::Absent,
+            });
+        };
+        // The policies below are applied to this run alone, so the start's
+        // commit is refused if another run has become current by then.
+        let start_new = ConflictResolution::StartNew {
+            seen: CurrentRunSeen::Run(run_key),
         };
         let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
-            return Ok(ConflictResolution::Absent);
+            return Ok(start_new);
         };
         let start_request_id = read_start_request_id(self.repo.as_ref(), &state).await?;
         if state.status.is_open() {
@@ -2451,7 +2475,7 @@ where
             // TERMINATE_EXISTING conflict policy before the kernel start); a
             // CLOSED-run conflict simply allows reuse, like AllowDuplicate.
             WorkflowIdReusePolicy::AllowDuplicate | WorkflowIdReusePolicy::TerminateIfRunning => {
-                ConflictResolution::ClosedAllowReuse
+                start_new
             }
             WorkflowIdReusePolicy::AllowDuplicateFailedOnly => {
                 if matches!(
@@ -2461,7 +2485,7 @@ where
                         | tokeira_types::ExecutionStatus::Terminated
                         | tokeira_types::ExecutionStatus::TimedOut
                 ) {
-                    ConflictResolution::ClosedAllowReuse
+                    start_new
                 } else {
                     ConflictResolution::Rejected {
                         run_key,
@@ -2664,8 +2688,11 @@ where
             )
             .await
         {
+            // The incumbent closed in a commit of its own, so another call can
+            // start and even close a run before this start commits.
             Err(error) if error.is::<ReplacementSizeFallback>() => {
-                self.submit_start(new_key, command, reserve_poller, outbound)
+                let seen = Some(CurrentRunSeen::Run(incumbent));
+                self.submit_start(new_key, command, seen, reserve_poller, outbound)
                     .await
             }
             Err(error)

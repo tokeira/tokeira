@@ -212,7 +212,7 @@ mod tests {
 
     use proptest::prelude::*;
     use tokeira_kernel::ParentClosePolicy;
-    use tokeira_types::{ExecutionStatus, NamespaceId, RunId, WorkflowType};
+    use tokeira_types::{NamespaceId, RunId, WorkflowType};
 
     use super::*;
 
@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(
             Submitted::from_result(Ok(CommitResult::CurrentExecutionConflict {
                 existing_run_key: incumbent,
-                existing_status: ExecutionStatus::Running,
+                existing_open: true,
                 request_ids: Vec::new(),
             })),
             Submitted::CurrentExecution(incumbent)

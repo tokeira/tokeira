@@ -1,7 +1,8 @@
-//! A signal-with-start whose create the store refuses in favour of another run.
+//! A call whose create the store refuses in favour of another run.
 //!
 //! The winner is committed straight to the store between the caller's policy
-//! check and its create, so the caller's lane never has to run it.
+//! check and its create, so the caller's lane never has to run it. It can also
+//! close there, before the create or before the caller hears of the refusal.
 
 use super::*;
 use tokeira_kernel::{
@@ -10,11 +11,35 @@ use tokeira_kernel::{
     TerminateRequest, UpdateExecutionOptionsRequest, UpdateProtocolBody, VersioningOverrideChange,
     WorkflowIdReusePolicy,
 };
-use tokeira_runtime::{SignalWithStartResult, StartRejectReason};
+use tokeira_runtime::{
+    MultiOperationError, ScheduleAction, ScheduleEntry, ScheduleId, ScheduleInfo, SchedulePolicies,
+    ScheduleSpec, ScheduleState, ScheduleStore, SignalWithStartResult, StartRejectReason,
+    StartWorkflowAction, UpdateWaitPolicy, WorkflowExecutionStatus, trigger_schedule_action,
+};
 use tokeira_types::{ShardEpoch, WorkflowTaskToken};
 
 /// The request ID of the call that loses its create.
-const ID: &str = "signal-with-start";
+const ID: &str = "losing-call";
+
+/// A call that starts a run under the workflow ID policies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Call {
+    Start,
+    UpdateWithStart,
+    SignalWithStart,
+}
+
+const CALLS: [Call; 3] = [Call::Start, Call::UpdateWithStart, Call::SignalWithStart];
+
+/// When the winner closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closes {
+    Never,
+    /// Before the losing create reaches the store.
+    BeforeTheCreate,
+    /// After the store refuses the create and before the caller hears.
+    AfterTheRefusal,
+}
 
 /// How the winning run holds [`ID`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,37 +251,159 @@ enum Answer {
     /// Its own new run.
     Started,
     Refused(StartRejectReason),
+    /// The start is deduplicated, which leaves an update-with-start no run.
+    NotStarted,
 }
 
 /// A winner that records the ID as its start's, an attached start's or an
-/// update's answers the call under every policy, open or closed, with its first
-/// run ID and no signal. Any other winner meets the policies
+/// update's answers the call whether it is open or closed. Any other winner
+/// meets the policies. A signal-with-start is then answered under every policy
+/// with the winner's first run ID and no signal
 /// (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:291-305`;
-/// `service/history/handler.go:1014-1042 @ v1.32.0`).
+/// `service/history/api/startworkflow/api.go:324-385`;
+/// `service/history/api/multioperation/api.go:189-232, 345-367 @ v1.32.0`).
 fn expected(
+    call: Call,
     conflict: WorkflowIdConflictPolicy,
     reuse: WorkflowIdReusePolicy,
     holding: Holding,
-    closes: bool,
+    closes: Closes,
 ) -> Answer {
-    match (holding, closes) {
-        (Holding::Start | Holding::SignalWithStart | Holding::Attached | Holding::Update, _) => {
-            Answer::Winner
-        }
-        (Holding::Signal | Holding::Nothing, true) => match reuse {
-            WorkflowIdReusePolicy::RejectDuplicate => {
-                Answer::Refused(StartRejectReason::ReuseRejectDuplicate)
+    let open = closes == Closes::Never;
+    match holding {
+        Holding::Start | Holding::SignalWithStart | Holding::Attached | Holding::Update => {
+            // A running workflow takes the update for the start's own ID or
+            // under USE_EXISTING.
+            let updated = open
+                && (matches!(holding, Holding::Start | Holding::SignalWithStart)
+                    || conflict == WorkflowIdConflictPolicy::UseExisting);
+            if call == Call::UpdateWithStart && !updated {
+                Answer::NotStarted
+            } else {
+                Answer::Winner
             }
-            _ => Answer::Started,
-        },
-        (Holding::Signal | Holding::Nothing, false) => match conflict {
+        }
+        Holding::Signal | Holding::Nothing if open => match conflict {
             WorkflowIdConflictPolicy::Fail => {
                 Answer::Refused(StartRejectReason::ConflictPolicyFail)
             }
             WorkflowIdConflictPolicy::TerminateExisting => Answer::Started,
             _ => Answer::Winner,
         },
+        Holding::Signal | Holding::Nothing => match reuse {
+            WorkflowIdReusePolicy::RejectDuplicate => {
+                Answer::Refused(StartRejectReason::ReuseRejectDuplicate)
+            }
+            _ => Answer::Started,
+        },
     }
+}
+
+/// `loser` as a plain start.
+fn as_start(loser: &SignalWithStartRequest) -> StartRequest {
+    let mut start = start_request(loser.namespace_id, loser.workflow_id.clone(), ID);
+    start.run_id = loser.run_id;
+    start.run_key = loser.run_key;
+    start.original_execution_run_id = Some(loser.run_id);
+    start.now = loser.now;
+    start.conflict_policy = loser.conflict_policy;
+    start.reuse_policy = loser.reuse_policy;
+    start
+}
+
+/// Make `call` as `loser` describes it. The answer names a run and, where the
+/// call reports one, that run's first run.
+async fn make(
+    caller: &TokeiraRuntime<ExplorationRepo>,
+    call: Call,
+    loser: &SignalWithStartRequest,
+) -> Result<(Answer, Option<(RunKey, RunId)>)> {
+    Ok(match call {
+        Call::Start => match Box::pin(caller.start_workflow_with_policy(as_start(loser))).await? {
+            StartWorkflowResult::Started {
+                run_key,
+                first_execution_run_id,
+                ..
+            } => (Answer::Started, Some((run_key, first_execution_run_id))),
+            StartWorkflowResult::Deduped {
+                run_key,
+                first_execution_run_id,
+                ..
+            }
+            | StartWorkflowResult::UsedExisting {
+                run_key,
+                first_execution_run_id,
+                ..
+            } => (Answer::Winner, Some((run_key, first_execution_run_id))),
+            StartWorkflowResult::Rejected {
+                run_key,
+                first_execution_run_id,
+                reason,
+                ..
+            } => (
+                Answer::Refused(reason),
+                Some((run_key, first_execution_run_id)),
+            ),
+        },
+        Call::UpdateWithStart => {
+            let result = Box::pin(caller.execute_multi_operation(
+                as_start(loser),
+                AdmittedUpdateRequest::new("losing-update", "handler", Payloads::default()),
+                RequestContext::unattributed(loser.now),
+                Duration::seconds(1),
+                UpdateWaitPolicy::Admitted,
+                0,
+                false,
+            ))
+            .await;
+            match result {
+                Ok(result) => (
+                    if result.started {
+                        Answer::Started
+                    } else {
+                        Answer::Winner
+                    },
+                    Some((result.run_key, result.first_execution_run_id)),
+                ),
+                Err(error) => match error.downcast::<MultiOperationError>()? {
+                    MultiOperationError::StartRejected {
+                        run_key,
+                        first_execution_run_id,
+                        reason,
+                        ..
+                    } => (
+                        Answer::Refused(reason),
+                        Some((run_key, first_execution_run_id)),
+                    ),
+                    MultiOperationError::StartDeduped => (Answer::NotStarted, None),
+                    other => return Err(other.into()),
+                },
+            }
+        }
+        Call::SignalWithStart => {
+            match Box::pin(caller.signal_with_start_workflow(loser.clone())).await? {
+                SignalWithStartResult::Started {
+                    run_key,
+                    first_execution_run_id,
+                    ..
+                } => (Answer::Started, Some((run_key, first_execution_run_id))),
+                SignalWithStartResult::Signaled {
+                    run_key,
+                    first_execution_run_id,
+                    ..
+                } => (Answer::Winner, Some((run_key, first_execution_run_id))),
+                SignalWithStartResult::Rejected {
+                    run_key,
+                    first_execution_run_id,
+                    reason,
+                    ..
+                } => (
+                    Answer::Refused(reason),
+                    Some((run_key, first_execution_run_id)),
+                ),
+            }
+        }
+    })
 }
 
 /// The call that loses its creates.
@@ -275,66 +422,76 @@ fn losing_call(
     loser
 }
 
-async fn lose_create(
-    conflict: WorkflowIdConflictPolicy,
-    reuse: WorkflowIdReusePolicy,
+/// Queue a loss of `loser`'s next create to a new run, and return that run.
+fn lose_to(
+    repo: &ExplorationRepo,
+    loser: &SignalWithStartRequest,
+    first: Option<RunId>,
     holding: Holding,
-    closes: bool,
-    chained: bool,
-) -> Result<()> {
-    let case = format!("{conflict:?} {reuse:?} {holding:?} closes={closes} chained={chained}");
-    let repo = Arc::new(ExplorationRepo::default());
-    let caller = runtime(repo.clone());
-    let loser = losing_call(conflict, reuse);
-
+    closes: Closes,
+) -> RunKey {
     let run_id = RunId::new();
     let run_key = RunKey::derive(loser.namespace_id, &loser.workflow_id, run_id);
-    let first = chained.then(RunId::new);
-    let store = repo.inner.clone();
     let now = loser.now;
-    let (seen, winner) = oneshot::channel();
+    let end = move |store: InMemoryStore| async move {
+        let run = store.load_run(run_key).await?;
+        commit(&store, run, terminate(now)).await?;
+        anyhow::Ok(())
+    };
+    let (store, winner) = (repo.inner.clone(), loser.clone());
+    let refused = repo.inner.clone();
     repo.lose_next_create(
-        commit_winner(repo.inner.clone(), loser.clone(), run_id, first, holding),
         async move {
-            if closes {
-                let run = store.load_run(run_key).await?;
-                commit(&store, run, terminate(now)).await?;
+            commit_winner(store.clone(), winner, run_id, first, holding).await?;
+            if closes == Closes::BeforeTheCreate {
+                end(store).await?;
             }
-            let _ = seen.send(image(&store, run_key).await?);
+            Ok(())
+        },
+        async move {
+            if closes == Closes::AfterTheRefusal {
+                end(refused).await?;
+            }
             Ok(())
         },
     );
-    let answer = Box::pin(caller.signal_with_start_workflow(loser.clone())).await?;
+    run_key
+}
 
-    let before = winner.await?;
-    assert_eq!(before.0.status.is_open(), !closes, "{case}");
-    let expected = expected(conflict, reuse, holding, closes);
-    match (&answer, expected) {
-        (
-            SignalWithStartResult::Signaled {
-                run_key: key,
-                run_id: id,
-                first_execution_run_id,
-            },
-            Answer::Winner,
-        ) => assert_eq!(
-            (*key, *id, *first_execution_run_id),
-            (run_key, run_id, first.unwrap_or(run_id)),
-            "{case}"
-        ),
-        (SignalWithStartResult::Started { run_key: key, .. }, Answer::Started) => {
-            assert_eq!(*key, loser.run_key, "{case}");
+async fn lose_create(
+    call: Call,
+    conflict: WorkflowIdConflictPolicy,
+    reuse: WorkflowIdReusePolicy,
+    holding: Holding,
+    closes: Closes,
+    chained: bool,
+) -> Result<()> {
+    let case = format!("{call:?} {conflict:?} {reuse:?} {holding:?} {closes:?} chained={chained}");
+    let repo = Arc::new(ExplorationRepo::default());
+    let caller = runtime(repo.clone());
+    let loser = losing_call(conflict, reuse);
+    let first = chained.then(RunId::new);
+    let winner = lose_to(&repo, &loser, first, holding, closes);
+    let (answer, run) = make(&caller, call, &loser).await?;
+
+    let expected = expected(call, conflict, reuse, holding, closes);
+    assert_eq!(answer, expected, "{case}");
+    let after = image(&repo.inner, winner).await?;
+    match run {
+        Some(run) if answer == Answer::Started => {
+            assert_eq!(run, (loser.run_key, loser.run_id), "{case}");
         }
-        (
-            SignalWithStartResult::Rejected {
-                run_key: key,
-                reason,
-                ..
-            },
-            Answer::Refused(refusal),
-        ) => assert_eq!((*key, *reason), (run_key, refusal), "{case}"),
-        _ => panic!("{case}: expected {expected:?}, got {answer:?}"),
+        Some(run) => assert_eq!(run, (winner, first.unwrap_or(after.0.run_id)), "{case}"),
+        None => assert_eq!(answer, Answer::NotStarted, "{case}"),
     }
+    assert_eq!(
+        repo.start_conflicts
+            .lock()
+            .expect("conflict log poisoned")
+            .as_slice(),
+        [(loser.run_key, winner)],
+        "{case}"
+    );
 
     let runs = repo
         .inner
@@ -345,40 +502,53 @@ async fn lose_create(
         if expected == Answer::Started { 2 } else { 1 },
         "{case}"
     );
-    let after = image(&repo.inner, run_key).await?;
-    if expected == Answer::Started && !closes {
-        assert_eq!(after.0.status, ExecutionStatus::Terminated, "{case}");
-    } else if expected == Answer::Winner && holding == Holding::Nothing {
-        assert_eq!(after.0.signal_count, before.0.signal_count + 1, "{case}");
-    } else {
-        assert_eq!(after, before, "{case}");
-    }
+    let replaced = expected == Answer::Started && closes == Closes::Never;
+    assert_eq!(
+        after.0.status.is_open(),
+        closes == Closes::Never && !replaced,
+        "{case}"
+    );
+    // A signal is delivered only where the policies chose the winner.
+    let held = u64::from(matches!(
+        holding,
+        Holding::Signal | Holding::SignalWithStart
+    ));
+    let signaled =
+        call == Call::SignalWithStart && answer == Answer::Winner && holding == Holding::Nothing;
+    assert_eq!(after.0.signal_count, held + u64::from(signaled), "{case}");
     Ok(())
 }
 
 // Feature: v132-lifecycle-fidelity, Property 26: a lost create is answered from the run that records its ID
+// Feature: v132-lifecycle-fidelity, Property 37: a start is refused for a current run that its caller didn't see
 #[tokio::test(start_paused = true)]
-async fn lost_create_is_answered_from_the_run_that_records_its_request_id() -> Result<()> {
-    for conflict in [
-        WorkflowIdConflictPolicy::UseExisting,
-        WorkflowIdConflictPolicy::Fail,
-        WorkflowIdConflictPolicy::TerminateExisting,
-    ] {
-        for reuse in [
-            WorkflowIdReusePolicy::AllowDuplicate,
-            WorkflowIdReusePolicy::RejectDuplicate,
+async fn lost_create_applies_the_calls_request_id_and_policies_to_its_winner() -> Result<()> {
+    for call in CALLS {
+        for conflict in [
+            WorkflowIdConflictPolicy::UseExisting,
+            WorkflowIdConflictPolicy::Fail,
+            WorkflowIdConflictPolicy::TerminateExisting,
         ] {
-            for holding in [
-                Holding::Start,
-                Holding::SignalWithStart,
-                Holding::Attached,
-                Holding::Update,
-                Holding::Signal,
-                Holding::Nothing,
+            for reuse in [
+                WorkflowIdReusePolicy::AllowDuplicate,
+                WorkflowIdReusePolicy::RejectDuplicate,
             ] {
-                for closes in [false, true] {
-                    for chained in [false, true] {
-                        lose_create(conflict, reuse, holding, closes, chained).await?;
+                for holding in [
+                    Holding::Start,
+                    Holding::SignalWithStart,
+                    Holding::Attached,
+                    Holding::Update,
+                    Holding::Signal,
+                    Holding::Nothing,
+                ] {
+                    for closes in [
+                        Closes::Never,
+                        Closes::BeforeTheCreate,
+                        Closes::AfterTheRefusal,
+                    ] {
+                        for chained in [false, true] {
+                            lose_create(call, conflict, reuse, holding, closes, chained).await?;
+                        }
                     }
                 }
             }
@@ -387,28 +557,182 @@ async fn lost_create_is_answered_from_the_run_that_records_its_request_id() -> R
     Ok(())
 }
 
-/// Queue a loss of `loser`'s next create to a new run, and return that run.
-fn lose_to(
-    repo: &ExplorationRepo,
-    loser: &SignalWithStartRequest,
-    holding: Holding,
-    closes: bool,
-) -> RunKey {
-    let run_id = RunId::new();
-    let run_key = RunKey::derive(loser.namespace_id, &loser.workflow_id, run_id);
-    let store = repo.inner.clone();
-    let now = loser.now;
-    repo.lose_next_create(
-        commit_winner(repo.inner.clone(), loser.clone(), run_id, None, holding),
-        async move {
-            if closes {
-                let run = store.load_run(run_key).await?;
-                commit(&store, run, terminate(now)).await?;
+/// A TERMINATE_EXISTING call whose close and start don't fit in one commit ends
+/// the running workflow first. Another run can start and close before its own
+/// start commits, and is not the run that the call replaced.
+#[tokio::test(start_paused = true)]
+async fn separate_start_of_a_replacement_loses_to_a_closed_winner() -> Result<()> {
+    for call in CALLS {
+        for holding in [Holding::Start, Holding::Nothing] {
+            let case = format!("{call:?} {holding:?}");
+            let repo = Arc::new(ExplorationRepo::default());
+            let caller = runtime(repo.clone());
+            let loser = losing_call(
+                WorkflowIdConflictPolicy::TerminateExisting,
+                WorkflowIdReusePolicy::AllowDuplicate,
+            );
+            let mut old = as_start(&loser);
+            old.run_id = RunId::new();
+            old.run_key = RunKey::derive(old.namespace_id, &old.workflow_id, old.run_id);
+            old.request.request_id = RequestId("old".into());
+            caller.start_workflow(old.clone()).await?;
+            *repo.pair_mode.lock().expect("pair mode poisoned") = 1;
+            let winner = lose_to(&repo, &loser, None, holding, Closes::BeforeTheCreate);
+            let (answer, run) = make(&caller, call, &loser).await?;
+            // A signal-with-start has no refused create to answer from here, so
+            // it applies its policies to the winner.
+            let expected = match (holding, call) {
+                (Holding::Nothing, _) | (_, Call::SignalWithStart) => Answer::Started,
+                (_, Call::UpdateWithStart) => Answer::NotStarted,
+                _ => Answer::Winner,
+            };
+            assert_eq!(answer, expected, "{case}");
+            if let Some((run, _)) = run {
+                let named = if expected == Answer::Started {
+                    loser.run_key
+                } else {
+                    winner
+                };
+                assert_eq!(run, named, "{case}");
             }
-            Ok(())
-        },
+            assert_eq!(
+                existing(&repo.inner, old.run_key).await?.status,
+                ExecutionStatus::Terminated,
+                "{case}"
+            );
+            assert_eq!(
+                repo.start_conflicts
+                    .lock()
+                    .expect("conflict log poisoned")
+                    .as_slice(),
+                [(loser.run_key, winner)],
+                "{case}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Without a race, a call follows a closed run at its first try.
+#[tokio::test(start_paused = true)]
+async fn start_after_a_closed_run_is_not_refused() -> Result<()> {
+    for call in CALLS {
+        for replaced in [false, true] {
+            let repo = Arc::new(ExplorationRepo::default());
+            let caller = runtime(repo.clone());
+            let loser = losing_call(
+                WorkflowIdConflictPolicy::TerminateExisting,
+                WorkflowIdReusePolicy::AllowDuplicate,
+            );
+            let now = loser.now;
+            let mut old = as_start(&loser);
+            old.run_id = RunId::new();
+            old.run_key = RunKey::derive(old.namespace_id, &old.workflow_id, old.run_id);
+            old.request.request_id = RequestId("old".into());
+            let run = commit(&repo.inner, LoadedRun::Absent, Command::Start(old)).await?;
+            if replaced {
+                *repo.pair_mode.lock().expect("pair mode poisoned") = 1;
+            } else {
+                commit(&repo.inner, run, terminate(now)).await?;
+            }
+            let (answer, run) = make(&caller, call, &loser).await?;
+            assert_eq!(answer, Answer::Started, "{call:?} {replaced}");
+            assert_eq!(
+                run,
+                Some((loser.run_key, loser.run_id)),
+                "{call:?} {replaced}"
+            );
+            assert_eq!(
+                repo.start_conflicts
+                    .lock()
+                    .expect("conflict log poisoned")
+                    .as_slice(),
+                []
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A schedule's action starts its run through the same check, and its policies
+/// let it follow a closed winner.
+#[tokio::test(start_paused = true)]
+async fn scheduled_start_follows_a_closed_winner_that_it_has_seen() -> Result<()> {
+    let repo = Arc::new(ExplorationRepo::default());
+    let caller = runtime(repo.clone());
+    let loser = losing_call(
+        WorkflowIdConflictPolicy::Fail,
+        WorkflowIdReusePolicy::AllowDuplicate,
     );
-    run_key
+    let winner = lose_to(
+        &repo,
+        &loser,
+        None,
+        Holding::Nothing,
+        Closes::BeforeTheCreate,
+    );
+    let schedules = ScheduleStore::new();
+    let schedule_id = ScheduleId("schedule".into());
+    schedules.create(ScheduleEntry {
+        schedule_id: schedule_id.clone(),
+        namespace_id: loser.namespace_id,
+        namespace: "default".into(),
+        spec: ScheduleSpec::default(),
+        action: ScheduleAction {
+            start_workflow: StartWorkflowAction {
+                workflow_id: loser.workflow_id.clone(),
+                workflow_type: loser.workflow_type.clone(),
+                task_queue: loser.task_queue.clone(),
+                input: Payloads::default(),
+                header: None,
+                workflow_execution_timeout: None,
+                workflow_run_timeout: None,
+                workflow_task_timeout: None,
+                retry_policy: None,
+                memo: Memo::default(),
+                search_attributes: SearchAttributes::default(),
+                search_attribute_clears: Default::default(),
+                user_metadata: None,
+            },
+        },
+        policies: SchedulePolicies {
+            keep_original_workflow_id: true,
+            ..SchedulePolicies::default()
+        },
+        state: ScheduleState::default(),
+        info: ScheduleInfo::new(loser.now),
+        memo: Memo::default(),
+        search_attributes: SearchAttributes::default(),
+        last_completion_result: None,
+        continued_failure: None,
+        conflict_token: Vec::new(),
+    })?;
+    trigger_schedule_action(
+        &schedules,
+        &caller,
+        loser.namespace_id,
+        &schedule_id,
+        loser.now,
+        loser.now,
+        false,
+    )
+    .await?;
+    let info = schedules.describe(loser.namespace_id, &schedule_id)?.info;
+    let action = info.recent_actions.last().expect("the action is recorded");
+    assert_eq!(
+        action.start_workflow_status,
+        WorkflowExecutionStatus::Running
+    );
+    let run = info.running_workflows.first().expect("the action's run");
+    assert_eq!(
+        repo.start_conflicts
+            .lock()
+            .expect("conflict log poisoned")
+            .as_slice(),
+        [(run.run_key, winner)]
+    );
+    assert!(existing(&repo.inner, run.run_key).await?.status.is_open());
+    Ok(())
 }
 
 /// A create lost in a late round is answered like one lost in the first
@@ -423,9 +747,15 @@ async fn create_lost_in_a_late_round_is_answered_from_its_winner() -> Result<()>
             WorkflowIdReusePolicy::AllowDuplicate,
         );
         for _ in 0..earlier {
-            lose_to(&repo, &loser, Holding::Nothing, true);
+            lose_to(
+                &repo,
+                &loser,
+                None,
+                Holding::Nothing,
+                Closes::AfterTheRefusal,
+            );
         }
-        let winner = lose_to(&repo, &loser, Holding::Start, false);
+        let winner = lose_to(&repo, &loser, None, Holding::Start, Closes::Never);
         let answer = Box::pin(caller.signal_with_start_workflow(loser)).await?;
         assert!(
             matches!(answer, SignalWithStartResult::Signaled { run_key, .. } if run_key == winner),
@@ -448,7 +778,13 @@ async fn a_call_that_only_loses_creates_ends_at_its_deadline() -> Result<()> {
         WorkflowIdReusePolicy::AllowDuplicate,
     );
     for _ in 0..RACES {
-        lose_to(&repo, &loser, Holding::Nothing, true);
+        lose_to(
+            &repo,
+            &loser,
+            None,
+            Holding::Nothing,
+            Closes::BeforeTheCreate,
+        );
     }
     let begin = tokio::time::Instant::now();
     let error = Box::pin(caller.signal_with_start_workflow(loser))

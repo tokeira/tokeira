@@ -49,8 +49,8 @@ use async_trait::async_trait;
 use smallvec::SmallVec;
 use tokeira_clock::{Clock, system_clock};
 use tokeira_kernel::{
-    ActivityOp, Command, DispatchOp, HistoryEvent, HistoryEventKind, Kernel, LoadedRun,
-    StartRequest, WorkflowState,
+    ActivityOp, Command, CurrentRunSeen, DispatchOp, HistoryEvent, HistoryEventKind, Kernel,
+    LoadedRun, StartRequest, WorkflowState,
 };
 use tokeira_observability::{
     ChannelTraceContext, ErrorBiasedSamplingReason, NotShardOwnerOperationLabel, RetryOutcomeLabel,
@@ -773,6 +773,9 @@ pub(crate) enum WorkflowCheck {
     Completion(crate::CompletionDeployment),
     /// A late refusal must never clear a successor's sticky cache.
     ResetSpeculativeSticky(tokeira_types::WorkflowTaskToken),
+    /// The run that a start's caller saw as the workflow's current one. It joins
+    /// the start's transition, and the store compares it in the commit.
+    Create(CurrentRunSeen),
     /// Only inferred pins depend on a particular pre-merge run image.
     /// An eligible request can reactivate the committed target even if the
     /// mask selects only priority.
@@ -817,7 +820,9 @@ impl WorkflowCheck {
                 }
                 Ok(())
             }
-            Self::Options {
+            // No loaded image answers this: the current run is another run's.
+            Self::Create(_)
+            | Self::Options {
                 inferred_at: None, ..
             } => Ok(()),
             Self::Options {
@@ -1544,6 +1549,7 @@ pub(crate) async fn verify_system_target<R: RunRepository + 'static>(
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         });
         submission.attempt.validate(owner)?;
         let result = single_commit(
@@ -3064,6 +3070,9 @@ where
         // The store checks the commit's growth against these limits and writes
         // nothing of a commit over one (`run-growth-limits`).
         transition.growth_limits = Some(crate::run_growth::run_growth_limits());
+        if let Some(WorkflowCheck::Create(seen)) = workflow_check {
+            transition.current_run_seen = Some(*seen);
+        }
         transition_span.record("tokeira.run_id", transition.next_state.run_id.0.to_string());
         transition_span.record(
             "tokeira.workflow_type",
@@ -3274,7 +3283,7 @@ where
             }
             CommitResult::CurrentExecutionConflict {
                 existing_run_key,
-                existing_status,
+                existing_open,
                 request_ids,
             } => {
                 // A current-execution conflict is terminal, not a stale-base OCC
@@ -3283,7 +3292,7 @@ where
                 // the start path resolves it by the request's conflict policy.
                 return Ok(LaneOutcome::bare(CommitResult::CurrentExecutionConflict {
                     existing_run_key,
-                    existing_status,
+                    existing_open,
                     request_ids,
                 }));
             }
@@ -4113,6 +4122,7 @@ mod tests {
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
                     growth_limits: None,
+                    current_run_seen: None,
                 });
             }
 
@@ -4164,6 +4174,7 @@ mod tests {
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             })
         }
     }
@@ -5000,6 +5011,7 @@ mod tests {
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             })
         }
     }
@@ -5037,6 +5049,7 @@ mod tests {
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             })
         }
     }

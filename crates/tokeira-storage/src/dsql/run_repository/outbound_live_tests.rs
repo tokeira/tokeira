@@ -15,8 +15,8 @@ use crate::{
     },
 };
 use tokeira_kernel::{
-    BasicKernel, Command, HistoryEventKind, Kernel, OperationKind, PendingExternalSignal,
-    TerminateRequest,
+    BasicKernel, Command, CurrentRunSeen, HistoryEventKind, Kernel, OperationKind,
+    PendingExternalSignal, TerminateRequest,
 };
 use tokeira_types::{Payload, Payloads, RequestContext};
 
@@ -525,15 +525,24 @@ async fn outbound_live_successor_reservation_and_interrupted_publication() -> Re
         &competing.workflow_id,
         competing.run_id,
     );
-    let transition = BasicKernel.apply(LoadedRun::Absent, Command::Start(competing.clone()))?;
-    let error = repo
-        .commit_transition(competing.run_key, transition, WriteFence::Unfenced)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<RecoveryError>(),
-        Some(RecoveryError::SuccessorReserved { .. })
-    ));
+    // Whatever its caller saw, a start waits for the reserved successor.
+    for seen in [
+        None,
+        Some(CurrentRunSeen::Absent),
+        Some(CurrentRunSeen::Run(source.run_key)),
+    ] {
+        let mut transition =
+            BasicKernel.apply(LoadedRun::Absent, Command::Start(competing.clone()))?;
+        transition.current_run_seen = seen;
+        let error = repo
+            .commit_transition(competing.run_key, transition, WriteFence::Unfenced)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<RecoveryError>(),
+            Some(RecoveryError::SuccessorReserved { .. })
+        ));
+    }
     let manifest = RunPreparation {
         request_key: key.storage_id(),
         expected_current: Some(source.run_key),

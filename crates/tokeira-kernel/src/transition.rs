@@ -58,6 +58,25 @@ pub struct Transition {
     /// leaves them empty and the runtime sets them before it commits; a commit
     /// without them isn't checked (`run-growth-limits`).
     pub growth_limits: Option<RunGrowthLimits>,
+    /// For a new run, the workflow's current run as its caller saw it. The
+    /// kernel leaves it empty and the runtime sets it before it commits. `None`
+    /// is a start whose caller looked at no run.
+    pub current_run_seen: Option<CurrentRunSeen>,
+}
+
+/// The current run that a start's caller saw when it decided that a new run may
+/// start.
+///
+/// The request ID and the ID policies were applied to this run alone. A store
+/// refuses the start when the workflow's current run is another by then, even a
+/// closed one, so that the caller applies them to that run too
+/// (`common/persistence/sql/execution.go:108-165 @ v1.32.0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurrentRunSeen {
+    /// The workflow had no run.
+    Absent,
+    /// The run that was current, closed or about to be replaced.
+    Run(RunKey),
 }
 
 impl Transition {

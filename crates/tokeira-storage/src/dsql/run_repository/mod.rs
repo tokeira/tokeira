@@ -16,9 +16,9 @@ use tokeira_kernel::{
     BasicKernel, HistoryEvent, LoadedRun, ReplayContext, TimerOp, Transition, WorkflowState,
 };
 use tokeira_types::{
-    BuildId, DeploymentId, ExecutionRef, ExecutionStatus, NamespaceId, QueueKey, RequestId, RunId,
-    RunKey, ShardEpoch, ShardId, TaskKind, TaskQueueName, TransitionSeq, WorkflowId,
-    WorkflowRuleRecord, dsql_spread_uuid,
+    BuildId, DeploymentId, ExecutionRef, NamespaceId, QueueKey, RequestId, RunId, RunKey,
+    ShardEpoch, ShardId, TaskKind, TaskQueueName, TransitionSeq, WorkflowId, WorkflowRuleRecord,
+    dsql_spread_uuid,
 };
 use tracing::{Instrument, instrument};
 use uuid::Uuid;
@@ -2718,6 +2718,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         }
     }
 

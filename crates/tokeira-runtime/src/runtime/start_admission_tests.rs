@@ -114,6 +114,7 @@ async fn close(
         events_numbered_at_close: 0,
         workflow_task_heartbeat_timed_out: false,
         growth_limits: None,
+        current_run_seen: None,
     };
     store
         .commit_transition(run_key, transition, WriteFence::Unfenced)

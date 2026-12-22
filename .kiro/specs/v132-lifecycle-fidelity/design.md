@@ -615,6 +615,19 @@ takes the record over. `request_held_by`
 the run itself. No record of the answer is written, so a delivery whose answer was
 lost runs the whole call again (Req 21.4).
 
+Every start under the policies tells the store which run it applied them to (Req 21.6).
+`resolve_conflict` returns that as `CurrentRunSeen` with
+`ConflictResolution::StartNew`, and the lane puts it on the start's transition
+(`Transition::current_run_seen`, `crates/tokeira-kernel/src/transition.rs`). It is never
+stored. Both stores ask `current_run_refuses` (`crates/tokeira-storage/src/api.rs`) in
+the transaction that writes the start. The DSQL store compares the `current_execution`
+row that each start already reads, so an ordinary start costs no further statement. The
+start writes that row too, as do a racing start and the close of its run. A write that
+comes between the read and the commit therefore fails the commit with a serialization
+conflict, and the retry reads the new row. Only a start refused for a closed run reads
+more: the successor's reservation. A start whose caller applied no policies carries
+nothing and is refused only for an open run.
+
 `signal_with_start_body` goes round until it has an answer. `pause_before_round` ends
 it at the 30 seconds that `1.32.0` allows, and a caller's own deadline drops the call
 sooner (Req 21.5).
@@ -1182,6 +1195,8 @@ starts at the original failure, so its twentieth cause can still keep text
 |---|---|---|
 | `StartWorkflowResult`, `SignalWithStartResult` (runtime) | `+ first_execution_run_id: RunId`; `Rejected` also `+ start_request_id: String` | `WorkflowExecutionStartedEventAttributes.first_execution_run_id`; `WorkflowExecutionAlreadyStartedFailure` |
 | `WorkflowCommand::ContinueAsNewWithBackoff` (kernel) | `{ command: Box<WorkflowCommand>, backoff: Duration }`, wrapping `ContinueAsNew` only | `ContinueAsNewWorkflowExecutionCommandAttributes.backoff_start_interval` |
+| `Transition` (kernel) | `+ current_run_seen: Option<CurrentRunSeen>`, set by the runtime on a start and not stored | `common/persistence/sql/execution.go:108-165` |
+| `CommitResult::CurrentExecutionConflict` (storage) | `existing_open: bool` in place of the run's status, which the DSQL store doesn't read | `common/persistence/sql/errors.go:10-41` |
 | Update registry entry (runtime) | `+ distinct_update_count` per run | `history.maxTotalUpdates` |
 | `AdmittedUpdateRequest` (kernel) | the admitted `update.v1.Request`: `update_id`, `identity`, `update_name`, `header` and `input` (each optional), `request_id`, `completion_callbacks` and `links`, the last two as encoded messages | `update.v1.Request` |
 | `UpdateRegistryEntry` (runtime) | holds `request: AdmittedUpdateRequest`, which is also what the registry hands out for delivery | `update/update.go:320-352` |
@@ -1597,6 +1612,18 @@ the newer version exactly when it holds an empty outcome or another part that ne
 it.
 
 **Validates: Requirements 20.13**
+
+### Property 37: A start is refused for a current run that its caller didn't see
+
+*For any* current run, open, closed or none, and *for any* run that the caller of a
+start says it saw, both stores refuse the start exactly when the current run is open,
+or is closed and not the one seen, and a refused start changes nothing. *For any*
+conflict and reuse policy and any winner that closes before the start commits, a
+start, an update-with-start and a signal-with-start answer as they do for a winner
+that closes later. A schedule's action follows such a winner in a second try. Without a
+race, a start after a closed run is not refused.
+
+**Validates: Requirements 21.6**
 
 ## Outbound delivery and Describe
 

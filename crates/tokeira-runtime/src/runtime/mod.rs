@@ -20,9 +20,9 @@ use time::{Duration, OffsetDateTime};
 use tokeira_clock::{Clock, system_clock};
 use tokeira_kernel::{
     ActivityControlTarget, ActivityOp, ActivityResolution, ActivityResolvedRequest,
-    ActivityRetryPolicyPatch, BasicKernel, Command, CronContinuation, DispatchOp, FieldChange,
-    HistoryEventKind, LoadedRun, PauseActivityRequest, PauseWorkflowRequest, RetryState,
-    SignalRequest, SignalWithStartRequest, StartRequest, StartWorkflowTaskRequest,
+    ActivityRetryPolicyPatch, BasicKernel, Command, CronContinuation, CurrentRunSeen, DispatchOp,
+    FieldChange, HistoryEventKind, LoadedRun, PauseActivityRequest, PauseWorkflowRequest,
+    RetryState, SignalRequest, SignalWithStartRequest, StartRequest, StartWorkflowTaskRequest,
     TerminateRequest, Transition, UnpauseWorkflowRequest, UpdateExecutionOptionsRequest,
     UpdateRequest, VersioningOverrideChange, WorkflowCommand, WorkflowIdConflictPolicy,
     WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest, merge_priority,
@@ -665,7 +665,12 @@ impl Default for RuntimeConfig {
 
 #[derive(Clone, Debug, PartialEq)]
 enum ConflictResolution {
-    Absent,
+    /// The call may start a run: the workflow has none, or a closed one that
+    /// the reuse policy lets another follow.
+    StartNew {
+        /// What the decision was made on. The start's commit compares it.
+        seen: CurrentRunSeen,
+    },
     UseExisting {
         run_key: RunKey,
         run_id: RunId,
@@ -675,7 +680,6 @@ enum ConflictResolution {
     TerminateAndStart {
         run_key: RunKey,
     },
-    ClosedAllowReuse,
     Rejected {
         run_key: RunKey,
         run_id: RunId,
@@ -3607,6 +3611,7 @@ pub(crate) mod tests {
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             },
             WriteFence::Unfenced,
         )

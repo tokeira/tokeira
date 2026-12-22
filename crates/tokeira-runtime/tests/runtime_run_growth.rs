@@ -144,6 +144,7 @@ async fn the_history_count_terminates_the_run_one_write_after_the_limit() -> Res
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             },
             WriteFence::Unfenced,
         )
@@ -234,6 +235,7 @@ async fn projection_accumulator_growth_breach_terminates_through_the_lane() -> R
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             },
             WriteFence::Unfenced,
         )
@@ -521,6 +523,7 @@ async fn seed_history_size_over_the_limit(store: &InMemoryStore, run_key: RunKey
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             },
             WriteFence::Unfenced,
         )

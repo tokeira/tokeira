@@ -2064,6 +2064,16 @@ async fn run_activation_with_cache<K, R, P, C>(
                                                 failure: failure.clone(),
                                             }
                                         }
+                                        // The payloads only wake the waiter: it
+                                        // reads the empty outcome from the
+                                        // committed event, as every completed
+                                        // waiter does
+                                        // (`wait_for_update_stage_with_receiver`).
+                                        tokeira_kernel::UpdateEventOutcome::Empty => {
+                                            UpdateResolution::Completed {
+                                                result: Default::default(),
+                                            }
+                                        }
                                     };
                                     update_registry.notify(message.run_key, update_id, resolution);
                                 }

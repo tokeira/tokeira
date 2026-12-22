@@ -2543,7 +2543,7 @@ pub enum UpdateProtocolBody {
     /// [`Self::Completed`] gets, then fails the workflow task, as `1.32.0`
     /// checks the outcome last (`validateResponseMsg`,
     /// `service/history/workflow/update/validation.go:80-88 @ v1.32.0`). No
-    /// stored type holds this enum; the variant still comes last, so that no
+    /// stored type holds this enum; variants are still appended, so that no
     /// other variant's index in an index-based serialization can move.
     ResponseWithoutOutcome {
         update_id: String,
@@ -2567,6 +2567,17 @@ pub enum UpdateProtocolBody {
     /// update back (`service/history/workflow/update/registry.go:254-266` and
     /// `service/history/workflow/update/update.go:536-546 @ v1.32.0`).
     Unsupported { update_id: String, message: String },
+    /// A worker's response whose `outcome` is set but holds neither a success
+    /// nor a failure. It completes the update as [`Self::Completed`] does,
+    /// because v1.32.0 checks only that the outcome is set (`validateResponseMsg`,
+    /// `service/history/workflow/update/validation.go:80-88 @ v1.32.0`).
+    CompletedWithEmptyOutcome {
+        update_id: String,
+        /// As [`Self::Completed`]'s `identity`.
+        identity: String,
+        /// As [`Self::Completed`]'s `meta_update_id`.
+        meta_update_id: Option<String>,
+    },
 }
 
 /// Request from the timer scanner when a timer's deadline

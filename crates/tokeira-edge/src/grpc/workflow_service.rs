@@ -3551,6 +3551,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 }),
                 tokeira_proto::enums::UpdateWorkflowExecutionLifecycleStage::Completed as i32,
             ),
+            // The update has completed with an outcome that holds no value. An
+            // absent outcome, below, means that it has not completed.
+            Some(tokeira_runtime::UpdateOutcome::CompletedEmpty { .. }) => (
+                Some(update::Outcome { value: None }),
+                tokeira_proto::enums::UpdateWorkflowExecutionLifecycleStage::Completed as i32,
+            ),
             None => (None, update_lifecycle_stage_to_proto(result.stage)),
         };
 

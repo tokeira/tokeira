@@ -1003,6 +1003,9 @@ where
                                 failure,
                             }
                         }
+                        tokeira_kernel::UpdateEventOutcome::Empty => {
+                            UpdateOutcome::CompletedEmpty { accepted_event_id }
+                        }
                     };
                     return Ok(UpdateLookup::Found(UpdateLifecycleSnapshot {
                         workflow_execution: workflow_execution.clone(),

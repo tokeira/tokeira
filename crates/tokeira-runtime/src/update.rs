@@ -104,6 +104,11 @@ pub enum UpdateOutcome {
     /// errors_failures.go:18-25 @ v1.31.0). Surfaces as a COMPLETED-stage
     /// response with a failure outcome (no RPC error), never redelivered.
     RejectedUnprocessed,
+    /// The worker's response set an outcome that holds neither a success nor a
+    /// failure. The update is COMPLETED, and the caller reads the outcome as it
+    /// was sent: set, with no value
+    /// (`service/history/workflow/mutable_state_impl.go:1535-1580 @ v1.32.0`).
+    CompletedEmpty { accepted_event_id: i64 },
 }
 
 /// How long the caller wants to wait.
@@ -443,6 +448,7 @@ impl UpdateRegistry {
             body:
                 UpdateProtocolBody::Accepted { update_id, .. }
                 | UpdateProtocolBody::Completed { update_id, .. }
+                | UpdateProtocolBody::CompletedWithEmptyOutcome { update_id, .. }
                 | UpdateProtocolBody::ResponseWithoutOutcome { update_id, .. }
                 | UpdateProtocolBody::Unsupported { update_id, .. },
             ..

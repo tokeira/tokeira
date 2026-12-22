@@ -52,6 +52,7 @@ proptest! {
         ],
         fork in 0i64..7,
         exclude_update in any::<bool>(),
+        empty_outcome in any::<bool>(),
     ) {
         let payloads = Payloads(vec![Payload::new(extra.clone())]);
         let base = history(vec![
@@ -76,7 +77,11 @@ proptest! {
                 identity: "worker".into(),
                 update_name: "handler".into(),
                 accepted_event_id: 3,
-                outcome: UpdateEventOutcome::Success(payloads.clone()),
+                outcome: if empty_outcome {
+                    UpdateEventOutcome::Empty
+                } else {
+                    UpdateEventOutcome::Success(payloads.clone())
+                },
             },
             HistoryEventKind::WorkflowExecutionUpdateAccepted {
                 update_id: "earlier-accepted".into(),

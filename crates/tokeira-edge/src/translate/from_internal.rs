@@ -334,6 +334,9 @@ pub fn update_response(
         tokeira_runtime::UpdateOutcome::RejectedUnprocessed => {
             crate::translate::UpdateOutcomeDto::RejectedUnprocessed
         }
+        tokeira_runtime::UpdateOutcome::CompletedEmpty { accepted_event_id } => {
+            crate::translate::UpdateOutcomeDto::CompletedEmpty { accepted_event_id }
+        }
     });
     crate::translate::UpdateWorkflowExecutionResponse {
         update_ref: crate::translate::UpdateRefDto {

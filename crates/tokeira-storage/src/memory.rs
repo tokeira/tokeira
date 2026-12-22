@@ -10219,6 +10219,47 @@ mod tests {
         assert_snapshot_version_disagreement(&store, bytes).await;
     }
 
+    #[tokio::test]
+    async fn only_an_empty_update_outcome_selects_snapshot_9() {
+        let key = RunKey(uuid::Uuid::nil());
+        for audit in [false, true] {
+            for (outcome, version) in [
+                (
+                    tokeira_kernel::UpdateEventOutcome::Success(Default::default()),
+                    SNAPSHOT_V8,
+                ),
+                (tokeira_kernel::UpdateEventOutcome::Empty, SNAPSHOT_V9),
+            ] {
+                let store = InMemoryStore::from_snapshot(&released_snapshot_8(key, false)).unwrap();
+                {
+                    let mut inner = store.inner.lock().await;
+                    let events = if audit {
+                        &mut inner.transition_audit.get_mut(&key).unwrap()[0].history_events
+                    } else {
+                        inner.history.get_mut(&key).unwrap()
+                    };
+                    events[0].kind = HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                        update_id: "u".into(),
+                        identity: "worker".into(),
+                        update_name: "set".into(),
+                        accepted_event_id: 7,
+                        outcome,
+                    };
+                }
+                let bytes = store.snapshot().await.unwrap();
+                assert_eq!(u32::from(bytes[0]), version);
+                let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+                assert_eq!(restored.snapshot().await.unwrap(), bytes);
+                let (inner, restored) = (store.inner.lock().await, restored.inner.lock().await);
+                assert_eq!(restored.history[&key], inner.history[&key]);
+                assert_eq!(
+                    restored.transition_audit[&key][0].history_events,
+                    inner.transition_audit[&key][0].history_events
+                );
+            }
+        }
+    }
+
     #[test]
     fn from_snapshot_refuses_other_format_versions() {
         let bytes = postcard::to_allocvec(&(SNAPSHOT_FORMAT_VERSION + 1)).unwrap();

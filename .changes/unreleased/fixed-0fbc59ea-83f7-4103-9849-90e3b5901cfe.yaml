@@ -1,0 +1,5 @@
+kind: fixed
+body: A workflow update whose worker sets an empty outcome now completes and returns that outcome instead of failing the worker's call, as in v1.32.0.
+time: 2026-12-22T11:50:49+00:00
+custom:
+    Slice: 0fbc59ea-83f7-4103-9849-90e3b5901cfe

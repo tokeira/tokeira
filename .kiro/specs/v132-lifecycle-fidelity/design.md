@@ -745,7 +745,12 @@ callback header name in the caller's case. The kernel never reads inside them.
   the update's state allows a response, the kernel refuses one without `meta`, with
   an empty id or with another update's id, failing the workflow task with `1.32.0`'s
   texts (Req 20.12; `update/validation.go:80-88 @ v1.32.0`). The event's update id is
-  therefore both the update's own and the one the response named.
+  therefore both the update's own and the one the response named. A response whose
+  outcome is set but holds neither a success nor a failure becomes
+  `UpdateProtocolBody::CompletedWithEmptyOutcome`, which completes the update through
+  the same `complete_update` and records `UpdateEventOutcome::Empty` (Req 20.13). The
+  runtime answers it as `UpdateOutcome::CompletedEmpty`, which the edge renders as an
+  `Outcome` with no value.
 - *Reset.* `collect_reset_reapply` (`crates/tokeira-runtime/src/lane.rs`) turns each
   accepted event that carries a request into an admitted event with origin `REAPPLY`,
   copies an admitted event, and skips an accepted event without a request (Req 20.6).
@@ -768,7 +773,12 @@ callback header name in the caller's case. The kernel never reads inside them.
   from its id, name and arguments. No table or column changes, and the history batch
   envelope keeps its version. A release without the three variants fails to decode a
   batch that holds one, with postcard's unknown-variant error (Req 20.9): a history
-  written by this release cannot be read by an earlier one.
+  written by this release cannot be read by an earlier one. An empty outcome is a
+  third variant of `UpdateEventOutcome`, which the frozen TKH2 events also hold.
+  `requires_v3` (`crates/tokeira-storage/src/codec.rs`) therefore writes a batch that
+  has one as TKH3, and a snapshot that has one as version 9, so a release that knows
+  only the first two variants refuses it by its version. Every other completion keeps
+  its bytes (Req 20.13).
 - *Outside D6.* The request's callbacks are not registered, as in stock `1.32.0`,
   where update callbacks are off (`mutable_state_impl.go:3355-3372 @ v1.32.0`). A request's
   `meta` and `input` are always rendered: `1.32.0` admits no request without them
@@ -1164,7 +1174,8 @@ starts at the original failure, so its twentieth cause can still keep text
 | `UpdateRegistryEntry` (runtime) | holds `request: AdmittedUpdateRequest`, which is also what the registry hands out for delivery | `update/update.go:320-352` |
 | `UpdateWorkflowExecutionRequest` (edge DTO) | `+ header`, `+ identity`, `+ completion_callbacks`, `+ links`, shared by the update operation of `ExecuteMultiOperationRequest` | `update.v1.Request` |
 | `HistoryEventKind` (kernel) | `+ WorkflowExecutionUpdateAcceptedV2`, `+ WorkflowExecutionUpdateAdmittedV2`, `+ WorkflowExecutionUpdateCompletedV3`, appended; the earlier update variants are read and not written | `historybuilder/event_factory.go:432-474` |
-| `UpdateProtocolBody` (kernel command) | `Accepted` carries `accepted_request: Option<AdmittedUpdateRequest>`; `Completed` `+ identity` | `update.v1.Acceptance.accepted_request`, `update.v1.Response.meta` |
+| `UpdateProtocolBody` (kernel command) | `Accepted` carries `accepted_request: Option<AdmittedUpdateRequest>`; `Completed` `+ identity`; `+ CompletedWithEmptyOutcome` | `update.v1.Acceptance.accepted_request`, `update.v1.Response.meta`, `update.v1.Outcome` |
+| `UpdateEventOutcome` (kernel) | `+ Empty`, appended; stored only in TKH3 batches and in snapshots from version 9 | `update/validation.go:80-88` |
 | `MultiOperationError` (runtime) | `+ StartDeduped` | `StartOutcome` `StartDeduped` (`startworkflow/api.go:887-900`) |
 | Request-id info (runtime) | signal entries `{event_type: SIGNALED, event_id: Option, buffered: bool}` behind the override, in the one map that holds start and update ids; start deduplication passes over them, where `1.32.0` keeps two maps that describe merges | `WorkflowExtendedInfo.request_id_infos`; `describeworkflow/api.go:173-182, 295-310` |
 | `BufferedAction` (runtime) | `+ manual: bool`; `handle_due_action` takes an `ActionOrigin` | `workflow.go:727, 750-753, 1376-1414` |
@@ -1558,6 +1569,18 @@ for open deadlines, eviction and pending work SHALL agree with a walk
 of the entries after every change.
 
 **Validates: Requirements 30.1, 30.2, 30.3, 30.4, 30.6**
+
+### Property 36: Every reader gets the outcome that the worker sent
+
+*For any* accepted update, a response whose outcome is set but empty leaves the run in
+the state that a success leaves it in, and only the recorded outcome differs. The
+event, the waiting caller, a repeat of the update and a poll after a restart each
+return an `Outcome` that is set and has no value. A replay rebuilds the same run, and
+a reset reapplies nothing for the completed event. A stored batch or snapshot takes
+the newer version exactly when it holds an empty outcome or another part that needs
+it.
+
+**Validates: Requirements 20.13**
 
 ## Outbound delivery and Describe
 

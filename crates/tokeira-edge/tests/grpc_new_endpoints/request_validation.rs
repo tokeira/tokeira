@@ -59,6 +59,9 @@ mod keyword_list_presence;
 #[path = "time_skipping.rs"]
 mod time_skipping;
 
+#[path = "update_outcomes.rs"]
+mod update_outcomes;
+
 const TIME_SKIPPING: &str = "The Time-Skipping feature is not enabled for namespace.";
 const QUEUE: &str = "validation";
 #[cfg(feature = "test-support")]

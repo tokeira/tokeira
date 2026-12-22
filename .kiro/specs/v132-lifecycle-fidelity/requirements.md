@@ -1196,6 +1196,19 @@ that replay, reset and history readers see the update that ran.
     `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE` with that message, and history records no
     completed event; with no meta as well, the message is `invalid *update.Response:
     meta is not set`.
+13. WHEN a worker's response for an accepted update has an `outcome` that holds neither
+    a success nor a failure, THE update SHALL complete, since `1.32.0` checks only that
+    the outcome is set (`service/history/workflow/update/validation.go:80-88 @
+    v1.32.0`). THE completed event, the reply to each caller that waits, a repeat of
+    the update and a poll SHALL each return the outcome as the worker sent it: set, and
+    with no value (`service/history/workflow/update/update.go:775-816`;
+    `service/history/workflow/mutable_state_impl.go:1535-1580 @ v1.32.0`). It is not a
+    failure, so the update response's link names the accepted event
+    (`service/history/api/updateworkflow/api.go:276-311 @ v1.32.0`). For example, a
+    worker that accepts `u1` and answers it with `outcome {}` completes `u1`, and a
+    client that waits for completion gets stage `COMPLETED` with `outcome {}`, not a
+    success without payloads. THE stored history SHALL hold such an event only in a
+    batch, or a snapshot, whose version an earlier release refuses.
 
 ### Requirement 21: Start deduplication against the run's request ids
 

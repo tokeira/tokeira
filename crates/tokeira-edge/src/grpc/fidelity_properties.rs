@@ -33,7 +33,10 @@ fn update_response(run: RunId, workflow_id: &str, outcome: u8) -> UpdateWorkflow
                 failure: tokeira_types::Payload::new(b"failure".to_vec()),
             }),
             3 => Some(UpdateOutcomeDto::AcceptedRunClosed),
-            _ => Some(UpdateOutcomeDto::RejectedUnprocessed),
+            4 => Some(UpdateOutcomeDto::RejectedUnprocessed),
+            _ => Some(UpdateOutcomeDto::CompletedEmpty {
+                accepted_event_id: 5,
+            }),
         },
     }
 }
@@ -116,7 +119,7 @@ proptest! {
     // both links (service/history/api/multioperation/api.go:193-205, 333-339;
     // service/history/api/startworkflow/api.go:543-549 @ v1.32.0).
     #[test]
-    fn start_leg_shape_follows_how_it_resolved(leg in 0u8..3, outcome in 0u8..5, run in any::<u128>(), chain in any::<u128>(), namespace in "[a-z]{1,20}", workflow_id in "[a-z]{1,20}") {
+    fn start_leg_shape_follows_how_it_resolved(leg in 0u8..3, outcome in 0u8..6, run in any::<u128>(), chain in any::<u128>(), namespace in "[a-z]{1,20}", workflow_id in "[a-z]{1,20}") {
         let run = RunId(Uuid::from_u128(run));
         let chain = RunId(Uuid::from_u128(chain));
         let (started, update_already_completed) = (leg == 0, leg == 2);
@@ -147,14 +150,18 @@ proptest! {
     }
 
     // Feature: v132-lifecycle-fidelity, Property 6: update response link by outcome
-    // Completed failures name the workflow; accepted/success outcomes name the
-    // request's acceptance (service/history/api/updateworkflow/api.go:277-303 @ v1.32.0).
+    // Completed failures name the workflow; accepted, successful and empty
+    // outcomes name the request's acceptance. A completed update always has an
+    // outcome, which an empty one sets without a value
+    // (service/history/api/updateworkflow/api.go:276-311 @ v1.32.0).
     #[test]
-    fn update_link_matches_outcome(outcome in 0u8..5, run in any::<u128>(), namespace in "[a-z]{1,20}", workflow_id in "[a-z]{1,20}", id in "[a-z]{0,32}") {
+    fn update_link_matches_outcome(outcome in 0u8..6, run in any::<u128>(), namespace in "[a-z]{1,20}", workflow_id in "[a-z]{1,20}", id in "[a-z]{0,32}") {
         let run = RunId(Uuid::from_u128(run));
         let response = update_response_to_proto(update_response(run, &workflow_id, outcome), &namespace, &id);
+        prop_assert_eq!(response.outcome.is_some(), outcome > 0);
+        prop_assert_eq!(response.outcome == Some(update::Outcome { value: None }), outcome == 5);
         let link = response.link.unwrap();
-        if outcome >= 2 {
+        if (2..5).contains(&outcome) {
             let Some(proto_common::link::Variant::Workflow(workflow)) = link.variant else { panic!("workflow link") };
             prop_assert_eq!(workflow.namespace, namespace);
             prop_assert_eq!(workflow.workflow_id, workflow_id);
@@ -341,25 +348,32 @@ proptest! {
             prop_assert_eq!(body, tokeira_kernel::UpdateProtocolBody::Completed {
                 update_id: "update".into(), result: Default::default(), failure: None,
                 identity: meta.as_ref().map(|meta| meta.identity.clone()).unwrap_or_default(),
-                meta_update_id: meta.map(|meta| meta.update_id),
+                meta_update_id: meta.as_ref().map(|meta| meta.update_id.clone()),
             });
-        }
-        // A response without an outcome, or with an empty one, goes to the run,
-        // which fails the workflow task after the meta checks
-        // (update/validation.go:80-88 @ v1.32.0).
-        for outcome in [None, Some(update::Outcome { value: None })] {
-            let response = update::Response {
-                meta: Some(update::Meta { update_id: message.id.clone(), identity: "worker".into() }),
-                outcome,
-            };
+            // An outcome that is set but holds nothing is an outcome.
+            let response = update::Response { meta: meta.clone(), outcome: Some(update::Outcome { value: None }) };
             let body = crate::grpc::translate::update_message_body(
                 "Response", &response.encode_to_vec(), "update".into(),
             ).unwrap();
-            prop_assert_eq!(body, tokeira_kernel::UpdateProtocolBody::ResponseWithoutOutcome {
+            prop_assert_eq!(body, tokeira_kernel::UpdateProtocolBody::CompletedWithEmptyOutcome {
                 update_id: "update".into(),
-                meta_update_id: Some(message.id.clone()),
+                identity: meta.as_ref().map(|meta| meta.identity.clone()).unwrap_or_default(),
+                meta_update_id: meta.map(|meta| meta.update_id),
             });
         }
+        // A response without an outcome goes to the run, which fails the
+        // workflow task after the meta checks (update/validation.go:80-88 @ v1.32.0).
+        let response = update::Response {
+            meta: Some(update::Meta { update_id: message.id.clone(), identity: "worker".into() }),
+            outcome: None,
+        };
+        let without_outcome = crate::grpc::translate::update_message_body(
+            "Response", &response.encode_to_vec(), "update".into(),
+        ).unwrap();
+        prop_assert_eq!(without_outcome, tokeira_kernel::UpdateProtocolBody::ResponseWithoutOutcome {
+            update_id: "update".into(),
+            meta_update_id: Some(message.id.clone()),
+        });
 
         // Every other type of the package is named as Go names it.
         let unsupported = crate::grpc::translate::update_message_body("Request", &body.value, "update".into()).unwrap();

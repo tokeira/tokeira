@@ -34,12 +34,19 @@ The following concerns should stay as ordinary services or loops, not durable wo
 
 These are short-cycle control problems. They need low-latency response and should not depend on going through the durable execution engine to keep the durable execution engine healthy.
 
+### Batch operations
+
+A batch operation is long-running work, and it is a plain record all the same: a row in DSQL with the request that started it, its counts and the place where its next page of targets begins (`crates/tokeira-storage/src/batch_operation.rs`). Every node can start, stop, describe and list batches, because each of these reads or writes that row.
+
+One node at a time works a batch, under a lease of 30 seconds that it renews every 10 (`crates/tokeira-edge/src/batch_engine/`). It lists up to 1,000 matching runs, applies the operation to each as an ordinary fenced transition, on the node that owns the run, and then records the page in one write. If the node dies, another one finds the lapsed lease within 10 seconds and lists that page again. Every target keeps its request ID, so nothing is applied twice.
+
+A batch starts at most 50 attempts a second. While a node is overloaded, all the batches it works share that one pace. A finished batch is deleted after its namespace's retention. The [batch specification](../../.kiro/specs/v132-batch-operations-and-workers/design.md#durable-batches-requirement-17) has the details.
+
 ## What should become system workflows
 
 The following concerns are a good fit for durable internal workflows:
 
 - namespace bootstrap or delayed namespace teardown,
-- batch operations that span many executions,
 - archival orchestration,
 - history/export verification and repair,
 - large projection backfills,
@@ -164,8 +171,7 @@ The first internal workflows I would actually implement are:
 
 1. archival orchestration,
 2. large visibility/projection backfills,
-3. batch workflow operations,
-4. namespace decommission jobs.
+3. namespace decommission jobs.
 
 These are all jobs where progress tracking and resumability matter more than raw dispatch latency.
 

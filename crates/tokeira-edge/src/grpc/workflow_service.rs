@@ -3293,10 +3293,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let context = self
             .admit_namespace_request(&headers, &req.namespace, Action::StartBatchOperation, false)
             .await?;
+        // Kept as it arrived, for whichever node has to read it again.
+        let start_request = req.encode_to_vec();
         let edge_req =
             batch::start_batch_request_to_edge(req).map_err(batch_translate_error_status)?;
         self.inner
-            .start_batch_operation_admitted(&headers, edge_req, context)
+            .start_batch_operation_admitted(&headers, start_request, edge_req, context)
             .await?;
         Ok(Response::new(
             workflowservice::StartBatchOperationResponse::default(),
@@ -6841,7 +6843,7 @@ mod tests {
                 heartbeat_store.clone(),
                 Arc::new(tokeira_runtime::ScheduleStore::default()),
                 Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
-                Arc::new(tokeira_runtime::BatchOperationStore::default()),
+                Arc::new(crate::batch_engine::BatchHost::default()),
             )
             .with_scoped_worker_sessions(sessions.clone());
         (
@@ -6886,7 +6888,7 @@ mod tests {
                 Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
                 Arc::new(tokeira_runtime::ScheduleStore::default()),
                 Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
-                Arc::new(tokeira_runtime::BatchOperationStore::default()),
+                Arc::new(crate::batch_engine::BatchHost::default()),
             );
         WorkflowServiceGrpc::new(service)
     }
@@ -6957,7 +6959,7 @@ mod tests {
                 Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
                 Arc::new(tokeira_runtime::ScheduleStore::default()),
                 store,
-                Arc::new(tokeira_runtime::BatchOperationStore::default()),
+                Arc::new(crate::batch_engine::BatchHost::default()),
             );
         WorkflowServiceGrpc::new(service)
     }
@@ -7387,7 +7389,7 @@ mod tests {
                 Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
                 Arc::new(tokeira_runtime::ScheduleStore::default()),
                 Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
-                Arc::new(tokeira_runtime::BatchOperationStore::default()),
+                Arc::new(crate::batch_engine::BatchHost::default()),
             )
             .with_nexus_http_waiters(nexus_http_waiters);
         (WorkflowServiceGrpc::new(service), nexus_broker)

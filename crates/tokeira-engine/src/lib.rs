@@ -314,9 +314,9 @@ use tokeira_runtime::{
     run_schedule_engine, system_callback_post_url,
 };
 use tokeira_storage::{
-    ConnectionDirector, DbClass, InMemoryWorkerComputeRepository, LeaseOutcome, LeaseRepository,
-    ProjectionLog, RunRepository, TaskQueueConfigRepository, WorkerComputeRepository,
-    WorkerDeploymentRepository, WorkerTaskProvenanceStore,
+    BatchOperationRepository, ConnectionDirector, DbClass, InMemoryWorkerComputeRepository,
+    LeaseOutcome, LeaseRepository, ProjectionLog, RunRepository, TaskQueueConfigRepository,
+    WorkerComputeRepository, WorkerDeploymentRepository, WorkerTaskProvenanceStore,
     dsql::{
         ConnectionControlLeaseRepository, ControlLeaseAcquireOutcome, ControlLeaseAcquireRequest,
         ControlLeaseClusterIdentity, ControlLeaseError, DsqlAuthConfig, DsqlConnectionDirector,
@@ -3712,6 +3712,9 @@ async fn build_dsql_stack(
     let worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore> = Arc::new(
         tokeira_storage::dsql::DsqlWorkerTaskProvenanceStore::new(director.clone()),
     );
+    let batches: Arc<dyn BatchOperationRepository> = Arc::new(
+        tokeira_storage::dsql::DsqlBatchOperationRepository::new(director.clone()),
+    );
     // The tick loop reads the commit and permit measurements every DSQL
     // surface records through this director (`load-driven-admission`).
     let storage_signals = Some(director.signals());
@@ -3727,6 +3730,7 @@ async fn build_dsql_stack(
         task_queue_config_repository,
         namespace_repository,
         worker_task_provenance,
+        batches,
         projection_log,
         visibility_store.clone(),
         {
@@ -3827,7 +3831,8 @@ async fn build_in_memory_stack_with_construction(
     // no-hook fixtures retain the production repository type and forwarding cost.
     macro_rules! build {
         ($run_repository:expr, $deployments:expr, $compute:expr, $queues:expr,
-         $provenance:expr, $log:expr, $chasm:expr, $visibility:expr, $sink:expr) => {
+         $provenance:expr, $batches:expr, $log:expr, $chasm:expr, $visibility:expr,
+         $sink:expr) => {
             build_service_stack_with_storage(
                 transport,
                 effective_config,
@@ -3837,6 +3842,7 @@ async fn build_in_memory_stack_with_construction(
                 $queues,
                 namespace_repository,
                 $provenance,
+                $batches,
                 $log,
                 $visibility,
                 $sink,
@@ -3857,6 +3863,10 @@ async fn build_in_memory_stack_with_construction(
     }
     #[cfg(any(test, feature = "test-support"))]
     if let Some(hook) = construction.store_hook().cloned() {
+        let batches = tokeira_storage::test_hooks::repository::HookedRepository::new(
+            Arc::new(store.clone()),
+            hook.clone(),
+        );
         let repository =
             tokeira_storage::test_hooks::repository::HookedRepository::new(store, hook.clone());
         let chasm = Arc::new(
@@ -3881,6 +3891,7 @@ async fn build_in_memory_stack_with_construction(
             compute,
             Arc::new(repository.clone()),
             Arc::new(repository.clone()),
+            Arc::new(batches),
             repository,
             chasm,
             tokeira_projection::test_hooks::HookedVisibility::new(
@@ -3905,6 +3916,7 @@ async fn build_in_memory_stack_with_construction(
         worker_compute_repository,
         Arc::new(store.clone()),
         worker_task_provenance,
+        Arc::new(store.clone()),
         store,
         chasm_node_repo,
         visibility_store.clone(),
@@ -4102,6 +4114,7 @@ async fn build_service_stack_with_storage<R, L, S, V, F>(
     task_queue_config_repository: Arc<dyn TaskQueueConfigRepository>,
     namespace_repository: Arc<dyn NamespaceRepository>,
     worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore>,
+    batches: Arc<dyn BatchOperationRepository>,
     projection_log: L,
     visibility_query_store: V,
     projection_sink: F,
@@ -4682,6 +4695,7 @@ where
         interceptors.with_task_owner(engine_tasks.clone())
     };
     let interceptors = Arc::new(interceptors);
+    let mut batch_targets = None;
     let router: Arc<dyn tokeira_edge::EdgeRouter> = if let Some(controller_endpoint) =
         effective_config
             .infrastructure
@@ -4739,6 +4753,8 @@ where
                     routing_cache.clone(),
                     peer.clone(),
                 );
+            let mut remote_targets =
+                tokeira_edge::grpc::batch_delivery::RemoteBatchTargets::new(peer.clone());
             let mut offer_sink =
                 tokeira_edge::grpc::workflow_offer::delivery::PeerWorkflowOfferSink::new(
                     routing_cache.clone(),
@@ -4756,11 +4772,13 @@ where
                 activity_offer_sink = activity_offer_sink.with_peer_connector(connector.clone());
                 activity_starter = activity_starter.with_peer_connector(connector.clone());
                 outbound_delivery = outbound_delivery.with_peer_connector(connector.clone());
+                remote_targets = remote_targets.with_peer_connector(connector.clone());
             }
             runtime.set_workflow_offer_sink(Arc::new(offer_sink));
             runtime.set_activity_offer_sink(Arc::new(activity_offer_sink));
             runtime.set_activity_task_starter(Arc::new(activity_starter));
             runtime.set_outbound_delivery_transport(Arc::new(outbound_delivery));
+            batch_targets = Some(Arc::new(remote_targets));
         }
         Arc::new(CacheBackedRouter::new(routing_cache, node_id))
     } else {
@@ -4866,6 +4884,16 @@ where
         ))
     };
 
+    // Batches run in the edge's tasks, which a shutdown ends before the runtime that
+    // applies their operations.
+    let mut batches =
+        tokeira_edge::BatchHost::new(batches, node_id.to_string(), engine_tasks.clone())
+            .with_start_limit(start_limit.clone());
+    if let Some(targets) = batch_targets {
+        batches = batches.with_forwarder(targets);
+    }
+    let batches = Arc::new(batches);
+
     let nexus_http_waiters = tokeira_edge::nexus_http::NexusHttpWaiterRegistry::default()
         .with_identity_source(identities.clone());
     let workflow_service =
@@ -4889,13 +4917,17 @@ where
             runtime.heartbeat_store(),
             schedule_store,
             task_queue_config_store,
-            Arc::new(tokeira_runtime::BatchOperationStore::default()),
+            batches.clone(),
         )
         .with_nexus_registry(nexus_registry.clone())
         .with_nexus_http_waiters(nexus_http_waiters.clone())
         .with_worker_task_provenance(worker_task_provenance)
         .with_scoped_worker_sessions(ScopedWorkerSessionRegistry::default())
         .with_worker_deployment_runtime(runtime_adapter);
+    if background {
+        let _batch_sweep =
+            engine_tasks.spawn(batches.sweep(workflow_service.clone(), background_cancel.clone()));
+    }
     // The Nexus endpoint admin shares the dispatch store, gated through the operator
     // interceptor (create/update/delete = OperatorWrite, get/list = OperatorRead).
     // Limits come from config (raise, never hardcode); the namespace resolver backs
@@ -4930,6 +4962,10 @@ where
             interceptors.clone(),
             peer.clone(),
         );
+    let batch_grpc = tokeira_edge::grpc::batch_delivery::BatchDeliveryGrpc::new(
+        workflow_service.clone(),
+        peer.clone(),
+    );
     let outbound_grpc =
         tokeira_edge::grpc::outbound_delivery::OutboundDeliveryGrpc::new(runtime.clone(), peer);
     // The operator service owns this handle for the lifetime of the frontend.
@@ -5337,6 +5373,7 @@ where
                     .add_service(dispatch_grpc.into_service())
                     .add_service(activity_dispatch_grpc.into_service())
                     .add_service(outbound_grpc.into_service())
+                    .add_service(batch_grpc.into_service())
                     .add_service(reflection_v1)
                     .add_service(reflection_v1alpha)
                     .serve_with_incoming_shutdown(incoming, shutdown_signal)
@@ -5358,6 +5395,7 @@ where
                     .add_service(dispatch_grpc.into_service())
                     .add_service(activity_dispatch_grpc.into_service())
                     .add_service(outbound_grpc.into_service())
+                    .add_service(batch_grpc.into_service())
                     .add_service(reflection_v1)
                     .add_service(reflection_v1alpha)
                     .serve_with_incoming_shutdown(incoming, shutdown_signal)

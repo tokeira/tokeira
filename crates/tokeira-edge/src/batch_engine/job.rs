@@ -1,0 +1,393 @@
+//! Working one batch, from the page after its last finished one to its end.
+//!
+//! A page is up to 1,000 targets (`service/worker/batcher/activities.go:40
+//! @ v1.32.0`). The record moves on only when every target of a page has ended, in
+//! one write with the counts, so a batch that another node takes over continues at a
+//! page's start. Targets of that page that were already done are sent again, with the
+//! request ID they had before. That is how v1.32.0's batcher resumes from its
+//! heartbeat (`activities.go:146-154, 421-428 @ v1.32.0`).
+//!
+//! One page is worked at a time and none is held longer, so a batch of any size
+//! costs the memory of a page.
+
+use std::{
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use tokeira_runtime::{WorkflowExecutionRef, record_lease::HeldLease};
+use tokeira_storage::{
+    BatchCursor, BatchOperationId, BatchOperationRecord, BatchOperationRepository,
+    BatchOperationState, LeaseAfterWrite, RecordWrite, StoredBatchOperation,
+};
+use tokio::time::{Instant, sleep};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    ItemOutcome, apply_operation,
+    host::{BatchHost, ForwardedBatchTarget, LoadedBatch},
+    pace::BatchPace,
+    run_item, target_query,
+};
+use crate::{
+    errors::{EdgeError, EdgeResult},
+    routing::RouteTarget,
+    workflow_service::{BatchDispatchContext, WorkflowService},
+};
+
+/// The targets of one page (`service/worker/batcher/activities.go:40 @ v1.32.0`).
+pub(super) const PAGE_SIZE: usize = 1000;
+
+/// The waits after a list or a count that failed: those of the activity v1.32.0's
+/// batcher runs in, which is retried without end
+/// (`service/worker/batcher/workflow.go:123-135 @ v1.32.0`).
+const LOOKUP_RETRY_FIRST: Duration = Duration::from_secs(10);
+const LOOKUP_RETRY_FACTOR: f64 = 1.7;
+const LOOKUP_RETRY_LONGEST: Duration = Duration::from_secs(5 * 60);
+
+/// The pause after a write to the record that got no answer.
+const COMMIT_RETRY: Duration = Duration::from_secs(1);
+
+/// How often the working node looks whether the batch is still its own. A stop that
+/// reached another node ends the work here within this time.
+const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Keep the lease of `id`, and watch for a stop, until this node has to let go of the
+/// batch or is done with it. Then cancel `ended`.
+///
+/// This runs beside the work, so that nothing the work waits for can hold up a
+/// renewal.
+pub(super) async fn guard(
+    repository: Arc<dyn BatchOperationRepository>,
+    id: BatchOperationId,
+    lease: HeldLease,
+    ended: CancellationToken,
+) {
+    let claim = lease.claim().clone();
+    let renewals = lease.keep(|| repository.renew_batch_operation(&id, &claim));
+    let watch = async {
+        loop {
+            sleep(WATCH_INTERVAL).await;
+            match repository.load_batch_operation(&id.key).await {
+                Ok(Some(row))
+                    if row.record.incarnation == id.incarnation
+                        && row.record.state == BatchOperationState::Running
+                        && row.lease.epoch == claim.epoch => {}
+                Ok(_) => return,
+                // The lease settles how long this node may go on without the store.
+                Err(error) => tracing::debug!(%error, ?id, "a batch could not be looked up"),
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        // A shutdown keeps the lease, so that the job can pass it on.
+        () = ended.cancelled() => return,
+        () = renewals => {}
+        () = watch => lease.end(),
+    }
+    ended.cancel();
+}
+
+/// One batch that this node works. Every method that returns an `Option` answers
+/// `None` once this node has to let go of the batch.
+pub(super) struct BatchJob {
+    pub(super) service: WorkflowService,
+    pub(super) host: Arc<BatchHost>,
+    pub(super) batch: Arc<LoadedBatch>,
+    pub(super) id: BatchOperationId,
+    pub(super) lease: HeldLease,
+    pub(super) pace: BatchPace,
+}
+
+/// Some targets, and where the next page begins. No cursor means that this is the
+/// last page.
+struct Page {
+    targets: Vec<WorkflowExecutionRef>,
+    next: Option<BatchCursor>,
+}
+
+impl BatchJob {
+    /// Work the batch from `row` until it ends or this node lets go of it.
+    pub(super) async fn run(self, mut row: StoredBatchOperation) {
+        if self.work(&mut row).await.is_none() {
+            self.pass_on(&row).await;
+        }
+        self.lease.end();
+    }
+
+    async fn work(&self, row: &mut StoredBatchOperation) -> Option<()> {
+        let namespace_id = self.id.key.namespace_id;
+        let query = target_query(&self.batch.request);
+        if row.record.total.is_none() {
+            let count = || {
+                self.service
+                    .count_workflows_batch_internal(namespace_id, query.clone())
+            };
+            let mut record = row.record.clone();
+            match self.look_up(count).await? {
+                Ok(total) => record.total = Some(total),
+                Err(error) => return self.give_up(row, &error).await,
+            }
+            self.commit(row, record).await?;
+        }
+        while row.record.state == BatchOperationState::Running {
+            let page = match &self.batch.request.executions {
+                Some(targets) => listed_page(targets, &row.record.cursor),
+                None => {
+                    let token = row.record.cursor.page_token.clone();
+                    let read = || {
+                        self.service.list_workflows_batch_internal(
+                            namespace_id,
+                            query.clone(),
+                            &token,
+                            PAGE_SIZE,
+                        )
+                    };
+                    match self.look_up(read).await? {
+                        Ok((targets, next)) => Page {
+                            targets,
+                            next: next.map(|page_token| BatchCursor {
+                                page_token,
+                                index: 0,
+                            }),
+                        },
+                        Err(error) => return self.give_up(row, &error).await,
+                    }
+                }
+            };
+            let counts = apply_page(page.targets, |target| self.run_target(target)).await?;
+            let mut record = row.record.clone();
+            record.completed += counts.completed;
+            record.failed += counts.failed;
+            match page.next {
+                Some(cursor) => record.cursor = cursor,
+                None => self.close(&mut record, BatchOperationState::Completed),
+            }
+            self.commit(row, record).await?;
+        }
+        Some(())
+    }
+
+    /// Fail the batch for an error that no retry would mend.
+    async fn give_up(&self, row: &mut StoredBatchOperation, error: &EdgeError) -> Option<()> {
+        tracing::warn!(%error, id = ?self.id, "a batch operation can't find its targets");
+        let mut record = row.record.clone();
+        self.close(&mut record, BatchOperationState::Failed);
+        self.commit(row, record).await
+    }
+
+    fn close(&self, record: &mut BatchOperationRecord, state: BatchOperationState) {
+        record.state = state;
+        // Another node may have started the batch, by a clock that is ahead.
+        record.close_time = Some(self.service.clock().now().max(record.start_time));
+    }
+
+    /// Read from visibility until it answers. A read it refuses as invalid is refused
+    /// for good (`service/worker/batcher/activities.go:187-199, 475-484 @ v1.32.0`).
+    /// The batch keeps its lease through the waits.
+    async fn look_up<T, F>(&self, mut read: impl FnMut() -> F) -> Option<EdgeResult<T>>
+    where
+        F: Future<Output = EdgeResult<T>>,
+    {
+        let mut wait = LOOKUP_RETRY_FIRST;
+        loop {
+            match self.pace.unless_ended(read()).await? {
+                Err(error) if !matches!(error, EdgeError::BadRequest(_)) => {
+                    tracing::warn!(%error, id = ?self.id, "a batch operation waits for visibility");
+                }
+                answer => return Some(answer),
+            }
+            self.pace.unless_ended(sleep(wait)).await?;
+            wait = wait.mul_f64(LOOKUP_RETRY_FACTOR).min(LOOKUP_RETRY_LONGEST);
+        }
+    }
+
+    /// Write `record` over `row`'s, and take the answer as the new `row`.
+    ///
+    /// The lease alone decides whether this may still be written. A page that was
+    /// finished as the node began to shut down is therefore not done twice.
+    async fn commit(
+        &self,
+        row: &mut StoredBatchOperation,
+        record: BatchOperationRecord,
+    ) -> Option<()> {
+        let repository = self.host.repository();
+        while self.lease.wait_to_send().await {
+            let sent = Instant::now();
+            let written = repository
+                .commit_batch_operation(
+                    &row.version(),
+                    self.lease.claim(),
+                    &record,
+                    LeaseAfterWrite::Keep,
+                )
+                .await;
+            let found = match written {
+                Ok(RecordWrite::Applied(after)) => {
+                    self.lease.confirm(sent);
+                    *row = after;
+                    return Some(());
+                }
+                Ok(RecordWrite::NotFound) => return None,
+                // Either the batch is no longer this node's, or an earlier try of this
+                // very write arrived and its answer was lost.
+                Ok(RecordWrite::Conflict) => repository.load_batch_operation(&self.id.key).await,
+                Err(error) => Err(error),
+            };
+            match found {
+                Ok(Some(after))
+                    if after.version == row.version + 1
+                        && after.lease.epoch == row.lease.epoch
+                        && after.record == record =>
+                {
+                    *row = after;
+                    return Some(());
+                }
+                Ok(_) => return None,
+                Err(error) => {
+                    tracing::warn!(%error, id = ?self.id, "a batch's progress got no answer");
+                }
+            }
+            sleep(COMMIT_RETRY).await;
+        }
+        None
+    }
+
+    /// Free the lease if it is still held, which it is when the node shuts down.
+    /// Another node then goes on without waiting for it to lapse.
+    async fn pass_on(&self, row: &StoredBatchOperation) {
+        if !self.lease.may_send() {
+            return;
+        }
+        let passed_on = self
+            .host
+            .repository()
+            .commit_batch_operation(
+                &row.version(),
+                self.lease.claim(),
+                &row.record,
+                LeaseAfterWrite::Release,
+            )
+            .await;
+        if let Err(error) = passed_on {
+            // Nothing is lost by it: the lease lapses by itself.
+            tracing::debug!(%error, id = ?self.id, "a batch's lease was not released");
+        }
+    }
+
+    fn context_for(&self, target: &WorkflowExecutionRef) -> BatchDispatchContext {
+        self.batch
+            .context(self.id.key.namespace_id, self.id.incarnation, target)
+    }
+
+    /// Bring one target to its end.
+    async fn run_target(&self, target: WorkflowExecutionRef) -> Option<ItemOutcome> {
+        let context = self.context_for(&target);
+        run_item(
+            &self.batch.request.operation_params,
+            &self.pace,
+            |deadline| self.send(&target, &context, deadline),
+        )
+        .await
+    }
+
+    /// Make one call for `target`, on the node that owns its workflow at this moment.
+    /// Ownership may move while a target is retried, so each call looks it up.
+    async fn send(
+        &self,
+        target: &WorkflowExecutionRef,
+        context: &BatchDispatchContext,
+        deadline: Instant,
+    ) -> EdgeResult<()> {
+        let route = self.service.route_batch_target(context, target).await?;
+        match (route, self.host.forwarder()) {
+            (RouteTarget::Local, _) => {
+                apply_operation(&self.service, context, &self.batch.request, target).await
+            }
+            (RouteTarget::Remote { target: owner }, Some(forwarder)) => {
+                let forwarded = ForwardedBatchTarget {
+                    batch: self.id.clone(),
+                    epoch: self.lease.claim().epoch,
+                    target: target.clone(),
+                };
+                let left = deadline.saturating_duration_since(Instant::now());
+                // The other node applies the target whether or not its answer is
+                // awaited, so a batch that ends here doesn't wait for a silent peer.
+                self.pace
+                    .unless_ended(forwarder.apply(&owner, &forwarded, left))
+                    .await
+                    .unwrap_or_else(|| {
+                        Err(EdgeError::ServiceUnavailable(
+                            "the batch operation is no longer worked here".to_owned(),
+                        ))
+                    })
+            }
+            (RouteTarget::Remote { target }, None) => {
+                Err(EdgeError::RemoteRouteUnsupported { target })
+            }
+        }
+    }
+}
+
+/// The page of `targets` that begins at `cursor`.
+fn listed_page(targets: &[WorkflowExecutionRef], cursor: &BatchCursor) -> Page {
+    let rest = usize::try_from(cursor.index)
+        .ok()
+        .and_then(|index| targets.get(index..))
+        .unwrap_or_default();
+    let page = &rest[..rest.len().min(PAGE_SIZE)];
+    Page {
+        targets: page.to_vec(),
+        next: (page.len() < rest.len()).then(|| BatchCursor {
+            page_token: Vec::new(),
+            index: cursor.index + page.len() as u64,
+        }),
+    }
+}
+
+/// How the targets of a page ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PageCounts {
+    pub(super) completed: u64,
+    pub(super) failed: u64,
+}
+
+/// Run every target of a page, five at a time in the page's order
+/// (`BatcherConcurrency`, `common/dynamicconfig/constants.go:3443-3447 @ v1.32.0`).
+/// `None` if any target was given up: such a page counts for nothing.
+pub(super) async fn apply_page<T, F>(targets: Vec<T>, run: impl Fn(T) -> F) -> Option<PageCounts>
+where
+    F: Future<Output = Option<ItemOutcome>>,
+{
+    let targets = Mutex::new(targets.into_iter());
+    let worker = || async {
+        let mut counts = PageCounts::default();
+        loop {
+            let next = targets
+                .lock()
+                .expect("nothing can panic while the next target is taken")
+                .next();
+            let Some(target) = next else {
+                return Some(counts);
+            };
+            match run(target).await? {
+                ItemOutcome::Complete => counts.completed += 1,
+                ItemOutcome::Failed => counts.failed += 1,
+            }
+        }
+    };
+    let workers: [Pin<Box<_>>; 5] = std::array::from_fn(|_| Box::pin(worker()));
+    let [a, b, c, d, e] = workers;
+    let ended: [Option<PageCounts>; 5] = tokio::join!(a, b, c, d, e).into();
+    ended
+        .into_iter()
+        .try_fold(PageCounts::default(), |sum, counts| {
+            let counts = counts?;
+            Some(PageCounts {
+                completed: sum.completed + counts.completed,
+                failed: sum.failed + counts.failed,
+            })
+        })
+}

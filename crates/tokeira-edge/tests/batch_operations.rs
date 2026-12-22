@@ -1,1223 +1,744 @@
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+//! Whole batches, on one node and across nodes that share a store.
+//!
+//! Time is tokio's paused clock, for the store's leases too, so a minute passes at
+//! once. Only the test that calls another node over a socket uses real time.
 
-use anyhow::{Result, anyhow};
-use async_trait::async_trait;
-use http::HeaderMap;
-use tokeira_edge::{
-    BatchDispatchContext, EdgeContext, EdgeInterceptors, EmptyVisibilityApi,
-    InMemoryExecutionResolver, InMemoryNamespaceCache, InMemoryOperatorApi,
-    ListWorkflowExecutionsRequest, ListWorkflowExecutionsResponse, LocalOnlyRouter, LongPollGate,
-    NamespaceCache, PendingQueryStore, PollerRegistry, RequestId, ResolvedNamespace, VisibilityApi,
-    WorkflowExecutionSummary, WorkflowMutationOutcome, WorkflowRuntimeApi, WorkflowService,
-    batch_engine,
-    translate::batch::{
-        DescribeBatchOperationRequest, ListBatchOperationsRequest, StartBatchOperationRequest,
-        StopBatchOperationRequest,
-    },
-};
-use tokeira_kernel::{
-    CancelRequest, NexusResolution, ResetRequest, SignalRequest, StartRequest, TerminateRequest,
-    WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowTaskCompletedRequest,
-};
-use tokeira_runtime::{
-    AdmittedUpdateRequest, BatchOperationEntry, BatchOperationParams, BatchOperationState,
-    BatchOperationStore, BatchOperationType, BatchProgressCounters, BatchResetTarget,
-    BufferedQueryRegistry, DeleteWorkflowRequest, InMemoryBroker, JobId, LaneConfig, QueryResult,
-    ResetWorkflowResult, ScheduleStore, SignalWithStartResult, StartWorkflowResult,
-    TimerScannerConfig, TokeiraRuntime, UpdateLifecycleSnapshot, UpdateTransportResolution,
-    UpdateWaitPolicy, WorkerRegistry, WorkflowDeletion, WorkflowExecutionRef,
-    WorkflowTimeoutScannerConfig,
-};
-use tokeira_storage::{InMemoryStore, ProjectionContext, ProjectionRecord};
-use tokeira_types::{
-    ActivityTaskToken, ArchetypeId, BuildId, ExecutionRef, ExecutionStatus, Memo, Payload,
-    Payloads, QueueKey, RequestContext, RequestId as DomainRequestId, RunId, RunKey,
-    SearchAttributes, TaskKind, TaskQueueName, TransitionSeq, VisibilityLifecycleState,
-    WorkerIdentity, WorkflowId, WorkflowType,
-};
-use tokio::sync::{Mutex, Notify};
+#[path = "batch_operations/cluster.rs"]
+mod cluster;
+#[cfg(feature = "test-support")]
+#[path = "batch_operations/faults.rs"]
+mod faults;
+#[path = "batch_operations/peers.rs"]
+mod peers;
+#[path = "batch_operations/recording_runtime.rs"]
+mod recording_runtime;
 
-#[derive(Clone, Debug, PartialEq)]
-enum RecordedCall {
-    Terminate {
-        run_key: RunKey,
-        identity: String,
-        reason: String,
+use std::{collections::BTreeSet, sync::atomic::Ordering, time::Duration};
+
+use prost::Message as _;
+use tokeira_edge::{ResolvedNamespace, batch_engine, operator_service::NamespaceDeletionApi as _};
+use tokeira_kernel::{VersioningOverride, VersioningOverrideChange};
+use tokeira_proto::{
+    public::temporal::api::{
+        batch::v1 as batch,
+        common::v1::{ResetOptions, WorkflowExecution, reset_options::Target},
+        enums::v1::BatchOperationState as State,
+        workflow::v1 as workflow,
     },
-    Cancel {
-        run_key: RunKey,
-        reason: String,
-    },
-    Signal {
-        run_key: RunKey,
-        signal_name: String,
-        request_id: String,
-    },
-    Reset {
-        execution: ExecutionRef,
-        fork_event_id: i64,
-        reason: String,
-        post_reset_versioning_overrides: Vec<tokeira_kernel::VersioningOverrideChange>,
-        request_id: String,
-        reapply_exclude_signal: bool,
-        reapply_exclude_update: bool,
-    },
+    workflowservice::{StartBatchOperationRequest, start_batch_operation_request::Operation},
+};
+use tokeira_runtime::BatchOperationState;
+use tokeira_storage::{
+    BatchCursor, BatchOperationCreate, BatchOperationKey, BatchOperationRecord,
+    BatchOperationRepository as _, BatchOperationType, NewBatchOperation, StoredBatchOperation,
+    StoredBatchRequest,
+};
+use tokeira_types::{DEFAULT_NAMESPACE_ID, NamespaceId};
+use tokio::time::Instant;
+use tonic::Code;
+use uuid::Uuid;
+
+use cluster::{Cluster, key, listed, queried, signal, signal_with};
+use recording_runtime::{RecordedCall, RecordingRuntime};
+
+/// The workflows `wf-0000` and on that `range` covers.
+fn names(range: std::ops::Range<usize>) -> Vec<String> {
+    range.map(|index| format!("wf-{index:04}")).collect()
 }
 
-#[derive(Default)]
-struct RecordingRuntime {
-    calls: Mutex<Vec<RecordedCall>>,
-    block_mutations: bool,
-    /// Signals refused as busy before one is accepted.
-    busy_signals: std::sync::atomic::AtomicUsize,
-    started: Notify,
-    release: Notify,
+fn sorted(mut names: Vec<String>) -> Vec<String> {
+    names.sort();
+    names
 }
 
-impl RecordingRuntime {
-    fn blocking() -> Self {
-        Self {
-            block_mutations: true,
-            ..Self::default()
-        }
-    }
-
-    async fn calls(&self) -> Vec<RecordedCall> {
-        self.calls.lock().await.clone()
-    }
-
-    async fn wait_started(&self) {
-        self.started.notified().await;
-    }
-
-    fn release(&self) {
-        self.release.notify_waiters();
-    }
-
-    async fn record(&self, call: RecordedCall) {
-        self.calls.lock().await.push(call);
-        self.started.notify_waiters();
-        if self.block_mutations {
-            self.release.notified().await;
-        }
-    }
+fn cancel() -> Operation {
+    Operation::CancellationOperation(batch::BatchOperationCancellation::default())
 }
 
-#[async_trait]
-impl WorkflowRuntimeApi for RecordingRuntime {
-    async fn start_workflow(&self, _req: StartRequest) -> Result<WorkflowMutationOutcome> {
-        unreachable!()
-    }
+/// Run one batch on a node of its own, and return what it asked of the runtime with
+/// its state, total, completed and failed targets.
+async fn run(
+    cluster: &Cluster,
+    runtime: RecordingRuntime,
+    request: StartBatchOperationRequest,
+) -> (Vec<RecordedCall>, (State, i64, i64, i64)) {
+    let node = cluster.node("node", runtime).await;
+    let job_id = request.job_id.clone();
+    node.start(request).await.expect("start");
+    node.finish().await;
+    (node.runtime.calls(), node.progress(&job_id).await)
+}
 
-    async fn start_workflow_with_policy(&self, _req: StartRequest) -> Result<StartWorkflowResult> {
-        unreachable!()
-    }
-
-    async fn start_workflow_with_policy_and_callback_limit(
-        &self,
-        _req: StartRequest,
-        _completion_callback_limit: usize,
-    ) -> Result<StartWorkflowResult> {
-        unreachable!()
-    }
-
-    async fn signal_with_start_workflow(
-        &self,
-        _req: tokeira_kernel::SignalWithStartRequest,
-    ) -> Result<SignalWithStartResult> {
-        unreachable!()
-    }
-
-    async fn signal_workflow(
-        &self,
-        run_key: RunKey,
-        req: SignalRequest,
-    ) -> Result<WorkflowMutationOutcome> {
-        self.record(RecordedCall::Signal {
-            run_key,
-            signal_name: req.signal_name,
-            request_id: req.request.request_id.0.clone(),
-        })
-        .await;
-        let refuse = self
-            .busy_signals
-            .try_update(
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-                |left| left.checked_sub(1),
-            )
-            .is_ok();
-        if refuse {
-            return Err(anyhow::Error::new(tokeira_runtime::WorkflowBusy));
-        }
-        Ok(outcome())
-    }
-
-    async fn poll_workflow_task(
-        &self,
-        _queue: QueueKey,
-        _worker_identity: WorkerIdentity,
-        _timeout: Duration,
-    ) -> Result<Option<tokeira_runtime::StartedWorkflowTask>> {
-        unreachable!()
-    }
-
-    async fn complete_workflow_task(
-        &self,
-        _req: WorkflowTaskCompletedRequest,
-    ) -> Result<WorkflowMutationOutcome> {
-        unreachable!()
-    }
-
-    async fn poll_activity_task(
-        &self,
-        _queue: QueueKey,
-        _worker_identity: WorkerIdentity,
-        _timeout: Duration,
-    ) -> Result<Option<tokeira_runtime::StartedActivityTask>> {
-        unreachable!()
-    }
-
-    async fn complete_activity_task(
-        &self,
-        _token: ActivityTaskToken,
-        _result: Payloads,
-        _worker_identity: Option<WorkerIdentity>,
-        _request: RequestContext,
-    ) -> Result<WorkflowMutationOutcome> {
-        unreachable!()
-    }
-
-    async fn fail_activity_task(
-        &self,
-        _token: ActivityTaskToken,
-        _failure: Payload,
-        _failure_classification: tokeira_runtime::retry::ActivityFailure,
-        _last_heartbeat_details: Option<Payloads>,
-        _worker_identity: Option<WorkerIdentity>,
-        _request: RequestContext,
-    ) -> Result<()> {
-        unreachable!()
-    }
-
-    async fn record_activity_heartbeat(
-        &self,
-        _token: ActivityTaskToken,
-        _details: Option<Payloads>,
-        _identity: Option<tokeira_types::WorkerIdentity>,
-    ) -> Result<tokeira_runtime::ActivityHeartbeatOutcome> {
-        unreachable!()
-    }
-
-    async fn terminate_workflow(
-        &self,
-        run_key: RunKey,
-        req: TerminateRequest,
-    ) -> Result<WorkflowMutationOutcome> {
-        self.record(RecordedCall::Terminate {
-            run_key,
-            identity: req.identity,
-            reason: req.reason,
-        })
-        .await;
-        Ok(outcome())
-    }
-
-    async fn delete_workflow(
-        &self,
-        run_key: RunKey,
-        _request: DeleteWorkflowRequest,
-    ) -> Result<WorkflowDeletion> {
-        self.record(RecordedCall::Terminate {
-            run_key,
-            identity: "history-service".to_string(),
-            reason: String::new(),
-        })
-        .await;
-        let run_id = RunId::new();
-        Ok(WorkflowDeletion {
-            tombstone: ProjectionRecord {
-                partition_id: 0,
-                fanout: 1,
-                run_key,
-                transition_seq: TransitionSeq(2),
-                context: ProjectionContext {
-                    archetype_id: ArchetypeId::WORKFLOW,
-                    namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
-                    business_id: "deleted".to_string(),
-                    authority_epoch: 0,
-                    status_keyword: "Terminated".to_string(),
-                    lifecycle_state: VisibilityLifecycleState::Deleted,
-                    workflow_id: WorkflowId("deleted".to_string()),
-                    run_id,
-                    workflow_type: WorkflowType("test".to_string()),
-                    task_queue: TaskQueueName("queue".to_string()),
-                    execution_status: ExecutionStatus::Terminated,
-                    start_time: time::OffsetDateTime::UNIX_EPOCH,
-                    update_time: time::OffsetDateTime::UNIX_EPOCH,
-                    execution_time: None,
-                    close_time: Some(time::OffsetDateTime::UNIX_EPOCH),
-                    history_length: 0,
-                    execution_duration: Some(0),
-                    state_transition_count: 2,
-                    transition_count: 2,
-                    history_size_bytes: 0,
-                    parent_workflow_id: None,
-                    parent_run_id: None,
-                    root_workflow_id: Some(WorkflowId("deleted".to_string())),
-                    root_run_id: Some(run_id),
-                    search_attr_generation: 2,
-                    memo: Memo::default(),
-                    search_attributes: SearchAttributes::default(),
-                },
+/// A batch as a node that died right after the start left it.
+async fn left_behind(
+    cluster: &Cluster,
+    namespace_id: NamespaceId,
+    request: StartBatchOperationRequest,
+) -> StoredBatchOperation {
+    let now = cluster.now();
+    let created = cluster
+        .store
+        .create_batch_operation(&NewBatchOperation {
+            key: BatchOperationKey {
+                namespace_id,
+                job_id: request.job_id.clone(),
             },
-        })
-    }
-
-    async fn cancel_workflow(
-        &self,
-        run_key: RunKey,
-        req: CancelRequest,
-    ) -> Result<WorkflowMutationOutcome> {
-        self.record(RecordedCall::Cancel {
-            run_key,
-            reason: req.reason,
-        })
-        .await;
-        Ok(outcome())
-    }
-
-    async fn pause_workflow(
-        &self,
-        _run_key: RunKey,
-        _req: tokeira_kernel::PauseWorkflowRequest,
-    ) -> Result<WorkflowMutationOutcome> {
-        Ok(outcome())
-    }
-
-    async fn unpause_workflow(
-        &self,
-        _run_key: RunKey,
-        _req: tokeira_kernel::UnpauseWorkflowRequest,
-    ) -> Result<WorkflowMutationOutcome> {
-        Ok(outcome())
-    }
-
-    async fn reset_workflow(
-        &self,
-        execution: ExecutionRef,
-        req: ResetRequest,
-    ) -> Result<ResetWorkflowResult> {
-        self.record(RecordedCall::Reset {
-            execution,
-            fork_event_id: req.fork_event_id,
-            reason: req.reason,
-            post_reset_versioning_overrides: req.post_reset_versioning_overrides,
-            request_id: req.request.request_id.0,
-            reapply_exclude_signal: req.reapply_exclude_signal,
-            reapply_exclude_update: req.reapply_exclude_update,
-        })
-        .await;
-        Ok(ResetWorkflowResult {
-            successor_run_key: RunKey::new(),
-            successor_run_id: RunId::new(),
-        })
-    }
-
-    async fn query_workflow(
-        &self,
-        _execution: ExecutionRef,
-        _query_type: String,
-        _query_args: Payloads,
-        _timeout: Duration,
-    ) -> Result<QueryResult> {
-        unreachable!()
-    }
-
-    async fn update_workflow(
-        &self,
-        _execution: ExecutionRef,
-        _update: tokeira_runtime::AdmittedUpdateRequest,
-        _request: RequestContext,
-        _timeout: Duration,
-        _wait_policy: UpdateWaitPolicy,
-        _request_bytes: u64,
-        _callbacks_without_request_id: bool,
-    ) -> Result<UpdateLifecycleSnapshot> {
-        unreachable!()
-    }
-
-    async fn pending_update_transports(
-        &self,
-        _run_key: RunKey,
-        _include_sent: bool,
-    ) -> Result<Vec<AdmittedUpdateRequest>> {
-        Ok(Vec::new())
-    }
-
-    async fn resolve_update_transport(
-        &self,
-        _run_key: RunKey,
-        _update_id: String,
-        _resolution: UpdateTransportResolution,
-    ) -> Result<bool> {
-        Ok(false)
-    }
-
-    async fn peek_update_info(
-        &self,
-        _run_key: RunKey,
-        _update_id: String,
-    ) -> Result<Option<AdmittedUpdateRequest>> {
-        Ok(None)
-    }
-
-    async fn resolve_nexus_operation(
-        &self,
-        _run_key: RunKey,
-        _operation_id: String,
-        _scheduled_event_id: i64,
-        _expected_attempt: Option<u32>,
-        _resolution: NexusResolution,
-    ) -> Result<bool> {
-        Ok(false)
-    }
-
-    async fn record_nexus_cancellation_attempt(
-        &self,
-        _run_key: RunKey,
-        _operation_id: String,
-        _scheduled_event_id: i64,
-        _requested_event_id: i64,
-        _expected_attempt: u32,
-        _outcome: tokeira_kernel::NexusCancellationAttemptOutcome,
-    ) -> Result<bool> {
-        Ok(false)
-    }
-}
-
-struct ScriptedVisibility {
-    responses: Mutex<VecDeque<Result<ListWorkflowExecutionsResponse>>>,
-    deleted: Mutex<Vec<RunKey>>,
-}
-
-impl ScriptedVisibility {
-    fn from_responses(responses: Vec<Result<ListWorkflowExecutionsResponse>>) -> Self {
-        Self {
-            responses: Mutex::new(responses.into()),
-            deleted: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-#[async_trait]
-impl VisibilityApi for ScriptedVisibility {
-    async fn list_workflows(
-        &self,
-        _req: ListWorkflowExecutionsRequest,
-    ) -> Result<ListWorkflowExecutionsResponse> {
-        self.responses.lock().await.pop_front().unwrap_or_else(|| {
-            Ok(ListWorkflowExecutionsResponse {
-                executions: Vec::new(),
-                next_page_token: None,
-            })
-        })
-    }
-
-    async fn count_workflows(
-        &self,
-        _req: tokeira_edge::CountWorkflowExecutionsRequest,
-    ) -> Result<tokeira_edge::CountWorkflowExecutionsResponse> {
-        Ok(tokeira_edge::CountWorkflowExecutionsResponse {
-            total_count: 0,
-            groups: Vec::new(),
-        })
-    }
-
-    async fn list_activities(
-        &self,
-        _archetype_id: tokeira_types::ArchetypeId,
-        _req: tokeira_edge::ListActivityExecutionsRequest,
-    ) -> Result<tokeira_edge::ListActivityExecutionsResponse> {
-        Ok(tokeira_edge::ListActivityExecutionsResponse {
-            executions: Vec::new(),
-            next_page_token: None,
-        })
-    }
-
-    async fn count_activities(
-        &self,
-        _archetype_id: tokeira_types::ArchetypeId,
-        _req: tokeira_edge::CountActivityExecutionsRequest,
-    ) -> Result<tokeira_edge::CountActivityExecutionsResponse> {
-        Ok(tokeira_edge::CountActivityExecutionsResponse {
-            total_count: 0,
-            groups: Vec::new(),
-        })
-    }
-
-    async fn apply_deletion(&self, tombstone: tokeira_storage::ProjectionRecord) -> Result<()> {
-        self.deleted.lock().await.push(tombstone.run_key);
-        Ok(())
-    }
-}
-
-fn outcome() -> WorkflowMutationOutcome {
-    WorkflowMutationOutcome {
-        completion: None,
-        transition_seq: 1,
-        last_event_id: 1,
-        was_duplicate: false,
-        execution_status: ExecutionStatus::Running,
-        new_run_id: None,
-        run_id: None,
-    }
-}
-
-fn edge_context() -> EdgeContext {
-    EdgeContext {
-        request_id: RequestId::new("req-batch"),
-        claims: None,
-        auth_principal: None,
-        namespace: Some(ResolvedNamespace::default()),
-        received_at: time::OffsetDateTime::UNIX_EPOCH,
-        is_long_poll: false,
-    }
-}
-
-async fn build_service(
-    runtime: Arc<dyn WorkflowRuntimeApi>,
-    visibility: Arc<dyn VisibilityApi>,
-    repo: Arc<InMemoryStore>,
-) -> WorkflowService {
-    let namespaces = Arc::new(InMemoryNamespaceCache::new());
-    namespaces
-        .insert(ResolvedNamespace::default())
-        .await
-        .expect("namespace insert");
-    WorkflowService::new_with_stores_and_buffered_queries_and_history_wait_registry(
-        runtime,
-        Arc::new(InMemoryExecutionResolver::new()),
-        visibility,
-        repo,
-        Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001")),
-        namespaces.clone(),
-        Arc::new(EdgeInterceptors::permissive(namespaces)),
-        PollerRegistry::default(),
-        PendingQueryStore::default(),
-        BufferedQueryRegistry::default(),
-        InMemoryBroker::default(),
-        tokeira_runtime::NexusTaskBroker::default(),
-        LongPollGate::new(None),
-        Arc::new(LocalOnlyRouter),
-        tokeira_edge::HistoryWaitRegistry::default(),
-        WorkerRegistry::default(),
-        Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
-        Arc::new(ScheduleStore::default()),
-        Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
-        Arc::new(BatchOperationStore::default()),
-    )
-}
-
-async fn seed_workflow(
-    repo: Arc<InMemoryStore>,
-    workflow_id: &str,
-    build_id: Option<&str>,
-    start_first_wft: bool,
-) -> WorkflowExecutionRef {
-    let runtime = Arc::new(TokeiraRuntime::new(
-        repo.clone(),
-        4,
-        LaneConfig::default(),
-        TimerScannerConfig::default(),
-        WorkflowTimeoutScannerConfig::default(),
-    ));
-    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
-    let run_key = RunKey::new();
-    let run_id = RunId::new();
-    let now = time::OffsetDateTime::now_utc();
-    let queue = TaskQueueName("queue".to_string());
-    runtime
-        .start_workflow_with_policy(StartRequest {
-            advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
-            initiator: None,
-            run_key,
-            namespace_id,
-            workflow_id: WorkflowId(workflow_id.to_string()),
-            run_id,
-            workflow_type: WorkflowType("test".to_string()),
-            task_queue: queue.clone(),
-            input: Payloads::default(),
-            header: None,
-            memo: Memo::default(),
-            search_attributes: SearchAttributes::default(),
-            workflow_execution_timeout: None,
-            workflow_run_timeout: None,
-            workflow_task_timeout: time::Duration::seconds(10),
-            retry_policy: None,
-            conflict_policy: WorkflowIdConflictPolicy::Fail,
-            reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
-            deployment: None,
-            build_id: build_id.map(|value| BuildId(value.to_string())),
-            versioning_override: None,
-            workflow_start_delay: None,
-            client_cron_schedule: None,
-            completion_callbacks: Vec::new(),
-            user_metadata: None,
-            links: Vec::new(),
-            on_conflict_options: None,
-            priority: None,
-            attempt: 1,
-            continued_execution_run_id: None,
-            first_execution_run_id: None,
-            parent_run_key: None,
-            parent_workflow_id: None,
-            parent_run_id: None,
-            parent_namespace_id: None,
-            parent_namespace_name: None,
-            parent_initiated_event_id: 0,
-            root_workflow_id: None,
-            root_run_id: None,
-            original_execution_run_id: None,
-            continued_failure: None,
-            last_completion_result: None,
-            first_run_started_at: None,
-            request: RequestContext {
-                request_id: DomainRequestId(format!("seed-{workflow_id}")),
-                caller_identity: Some("seed".to_string()),
+            owner: "gone".to_owned(),
+            request: StoredBatchRequest {
+                start_request: request.encode_to_vec(),
+                identity: "starter".to_owned(),
                 principal: None,
-                received_at: now,
             },
-            now,
-            cron_schedule: None,
-            reserved_poller_identity: None,
-            eager_execution_accepted: false,
-            inherited_versioning_info: None,
-        })
-        .await
-        .expect("seed workflow");
-
-    if start_first_wft {
-        let poll = runtime
-            .poll_workflow_task(
-                QueueKey {
-                    namespace_id,
-                    task_queue: queue,
-                    task_kind: TaskKind::Workflow,
-                    deployment: None,
-                    build_id: build_id.map(|value| BuildId(value.to_string())),
-                },
-                WorkerIdentity("worker".to_string()),
-                Duration::from_millis(10),
-            )
-            .await
-            .expect("poll workflow task");
-        assert!(
-            poll.is_some(),
-            "seeded workflow should yield a workflow task"
-        );
-    }
-
-    WorkflowExecutionRef {
-        workflow_id: workflow_id.to_string(),
-        run_id: Some(run_id.0.to_string()),
-    }
-}
-
-async fn wait_for_state(
-    store: Arc<BatchOperationStore>,
-    namespace_id: tokeira_types::NamespaceId,
-    job_id: &JobId,
-    expected: BatchOperationState,
-) {
-    for _ in 0..100 {
-        if let Ok(snapshot) = store.describe(namespace_id, job_id)
-            && snapshot.state == expected
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("timed out waiting for state {expected:?}");
-}
-
-#[tokio::test]
-async fn start_batch_operation_creates_running_entry_and_duplicate_rejected() {
-    let repo = Arc::new(InMemoryStore::default());
-    let workflow = seed_workflow(repo.clone(), "wf-start", None, false).await;
-    let runtime = Arc::new(RecordingRuntime::blocking());
-    let service = build_service(runtime.clone(), Arc::new(EmptyVisibilityApi), repo).await;
-    let headers = HeaderMap::new();
-
-    service
-        .start_batch_operation(
-            &headers,
-            StartBatchOperationRequest {
-                namespace: "default".to_string(),
-                job_id: JobId("job-running".to_string()),
-                reason: "batch reason".to_string(),
-                visibility_query: None,
-                executions: Some(vec![workflow]),
-                max_operations_per_second: 10.0,
-                operation_type: BatchOperationType::Cancel,
-                operation_params: BatchOperationParams::Cancel {
-                    identity: String::new(),
-                },
-            },
-        )
-        .await
-        .expect("start batch");
-
-    runtime.wait_started().await;
-
-    let snapshot = service
-        .describe_batch_operation(
-            &headers,
-            DescribeBatchOperationRequest {
-                namespace: "default".to_string(),
-                job_id: JobId("job-running".to_string()),
-            },
-        )
-        .await
-        .expect("describe batch");
-    assert_eq!(snapshot.state, BatchOperationState::Running);
-    assert_eq!(snapshot.reason, "batch reason");
-    assert_eq!(snapshot.identity, "root");
-
-    let duplicate = service
-        .start_batch_operation(
-            &headers,
-            StartBatchOperationRequest {
-                namespace: "default".to_string(),
-                job_id: JobId("job-running".to_string()),
-                reason: "other".to_string(),
-                visibility_query: Some("WorkflowType = 'test'".to_string()),
-                executions: None,
-                max_operations_per_second: 1.0,
-                operation_type: BatchOperationType::Cancel,
-                operation_params: BatchOperationParams::Cancel {
-                    identity: "caller".to_string(),
-                },
-            },
-        )
-        .await
-        .expect_err("duplicate job id must fail");
-    assert!(matches!(
-        duplicate,
-        tokeira_edge::EdgeError::BatchOperationAlreadyExists { .. }
-    ));
-
-    runtime.release();
-    wait_for_state(
-        service.batch_store(),
-        tokeira_types::DEFAULT_NAMESPACE_ID,
-        &JobId("job-running".to_string()),
-        BatchOperationState::Completed,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn stop_describe_and_list_handlers_work() {
-    let repo = Arc::new(InMemoryStore::default());
-    let workflow = seed_workflow(repo.clone(), "wf-stop", None, false).await;
-    let runtime = Arc::new(RecordingRuntime::blocking());
-    let service = build_service(runtime.clone(), Arc::new(EmptyVisibilityApi), repo).await;
-    let headers = HeaderMap::new();
-    let job_id = JobId("job-stop".to_string());
-
-    service
-        .start_batch_operation(
-            &headers,
-            StartBatchOperationRequest {
-                namespace: "default".to_string(),
-                job_id: job_id.clone(),
-                reason: "reason".to_string(),
-                visibility_query: None,
-                executions: Some(vec![workflow]),
-                max_operations_per_second: 1.0,
-                operation_type: BatchOperationType::Cancel,
-                operation_params: BatchOperationParams::Cancel {
-                    identity: "starter".to_string(),
-                },
-            },
-        )
-        .await
-        .expect("start batch");
-
-    runtime.wait_started().await;
-
-    service
-        .stop_batch_operation(
-            &headers,
-            StopBatchOperationRequest {
-                namespace: "default".to_string(),
-                job_id: job_id.clone(),
-                reason: "user stop".to_string(),
-                identity: "operator".to_string(),
-            },
-        )
-        .await
-        .expect("stop batch");
-
-    let described = service
-        .describe_batch_operation(
-            &headers,
-            DescribeBatchOperationRequest {
-                namespace: "default".to_string(),
-                job_id: job_id.clone(),
-            },
-        )
-        .await
-        .expect("describe batch");
-    assert_eq!(described.reason, "user stop");
-
-    let (entries, _) = service
-        .list_batch_operations(
-            &headers,
-            ListBatchOperationsRequest {
-                namespace: "default".to_string(),
-                page_size: 10,
-                next_page_token: Vec::new(),
-            },
-        )
-        .await
-        .expect("list batches");
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].job_id, job_id);
-
-    runtime.release();
-    wait_for_state(
-        service.batch_store(),
-        tokeira_types::DEFAULT_NAMESPACE_ID,
-        &job_id,
-        BatchOperationState::Completed,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn run_batch_operation_processes_explicit_executions_and_counts_progress() {
-    let repo = Arc::new(InMemoryStore::default());
-    let wf1 = seed_workflow(repo.clone(), "wf-explicit-1", None, false).await;
-    let wf2 = seed_workflow(repo.clone(), "wf-explicit-2", None, false).await;
-    let runtime = Arc::new(RecordingRuntime::default());
-    let service = build_service(runtime.clone(), Arc::new(EmptyVisibilityApi), repo).await;
-    let store = service.batch_store();
-    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
-    let job_id = JobId("job-explicit".to_string());
-    let cancellation = tokio_util::sync::CancellationToken::new();
-
-    store
-        .create(BatchOperationEntry {
-            job_id: job_id.clone(),
-            namespace_id,
-            operation_type: BatchOperationType::Cancel,
-            operation_params: BatchOperationParams::Cancel {
-                identity: "starter".to_string(),
-            },
-            state: BatchOperationState::Running,
-            start_time: time::OffsetDateTime::now_utc(),
-            close_time: None,
-            counters: Arc::new(BatchProgressCounters::default()),
-            visibility_query: None,
-            executions: Some(vec![wf1, wf2]),
-            reason: "reason".to_string(),
-            identity: "starter".to_string(),
-            max_operations_per_second: 1000.0,
-            cancellation_token: cancellation.clone(),
-            stop_reason: None,
-            stop_identity: None,
-        })
-        .expect("create batch");
-
-    batch_engine::run_batch_operation(
-        store.clone(),
-        service,
-        BatchDispatchContext {
-            namespace_id,
-            namespace_name: "default".to_string(),
-            identity: "starter".to_string(),
-            edge_context: edge_context(),
-        },
-        namespace_id,
-        job_id.clone(),
-        cancellation,
-    )
-    .await;
-
-    let snapshot = store.describe(namespace_id, &job_id).expect("snapshot");
-    assert_eq!(snapshot.state, BatchOperationState::Completed);
-    assert_eq!(snapshot.total_operation_count, 2);
-    assert_eq!(snapshot.complete_operation_count, 2);
-    assert_eq!(snapshot.failure_operation_count, 0);
-    assert_eq!(runtime.calls().await.len(), 2);
-}
-
-#[tokio::test]
-async fn run_batch_operation_fails_on_visibility_error() {
-    let repo = Arc::new(InMemoryStore::default());
-    let visibility = Arc::new(ScriptedVisibility::from_responses(vec![Err(anyhow!(
-        "visibility boom"
-    ))]));
-    let runtime = Arc::new(RecordingRuntime::default());
-    let service = build_service(runtime, visibility, repo).await;
-    let store = service.batch_store();
-    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
-    let job_id = JobId("job-fail".to_string());
-    let cancellation = tokio_util::sync::CancellationToken::new();
-
-    store
-        .create(BatchOperationEntry {
-            job_id: job_id.clone(),
-            namespace_id,
-            operation_type: BatchOperationType::Signal,
-            operation_params: BatchOperationParams::Signal {
-                signal_name: "sig".to_string(),
-                input: None,
-                identity: "starter".to_string(),
-            },
-            state: BatchOperationState::Running,
-            start_time: time::OffsetDateTime::now_utc(),
-            close_time: None,
-            counters: Arc::new(BatchProgressCounters::default()),
-            visibility_query: Some("WorkflowType = 'test'".to_string()),
-            executions: None,
-            reason: "reason".to_string(),
-            identity: "starter".to_string(),
-            max_operations_per_second: 1.0,
-            cancellation_token: cancellation.clone(),
-            stop_reason: None,
-            stop_identity: None,
-        })
-        .expect("create batch");
-
-    batch_engine::run_batch_operation(
-        store.clone(),
-        service,
-        BatchDispatchContext {
-            namespace_id,
-            namespace_name: "default".to_string(),
-            identity: "starter".to_string(),
-            edge_context: edge_context(),
-        },
-        namespace_id,
-        job_id.clone(),
-        cancellation,
-    )
-    .await;
-
-    let snapshot = store.describe(namespace_id, &job_id).expect("snapshot");
-    assert_eq!(snapshot.state, BatchOperationState::Failed);
-}
-
-#[tokio::test]
-async fn run_batch_operation_stops_on_cancellation_without_rollback() {
-    let repo = Arc::new(InMemoryStore::default());
-    let wf1 = seed_workflow(repo.clone(), "wf-cancel-1", None, false).await;
-    let wf2 = seed_workflow(repo.clone(), "wf-cancel-2", None, false).await;
-    let runtime = Arc::new(RecordingRuntime::blocking());
-    let service = build_service(runtime.clone(), Arc::new(EmptyVisibilityApi), repo).await;
-    let store = service.batch_store();
-    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
-    let job_id = JobId("job-cancel".to_string());
-    let cancellation = tokio_util::sync::CancellationToken::new();
-
-    store
-        .create(BatchOperationEntry {
-            job_id: job_id.clone(),
-            namespace_id,
-            operation_type: BatchOperationType::Cancel,
-            operation_params: BatchOperationParams::Cancel {
-                identity: "starter".to_string(),
-            },
-            state: BatchOperationState::Running,
-            start_time: time::OffsetDateTime::now_utc(),
-            close_time: None,
-            counters: Arc::new(BatchProgressCounters::default()),
-            visibility_query: None,
-            executions: Some(vec![wf1, wf2]),
-            reason: "reason".to_string(),
-            identity: "starter".to_string(),
-            max_operations_per_second: 1000.0,
-            cancellation_token: cancellation.clone(),
-            stop_reason: None,
-            stop_identity: None,
-        })
-        .expect("create batch");
-
-    let task = tokio::spawn(batch_engine::run_batch_operation(
-        store.clone(),
-        service,
-        BatchDispatchContext {
-            namespace_id,
-            namespace_name: "default".to_string(),
-            identity: "starter".to_string(),
-            edge_context: edge_context(),
-        },
-        namespace_id,
-        job_id.clone(),
-        cancellation.clone(),
-    ));
-
-    runtime.wait_started().await;
-    cancellation.cancel();
-    runtime.release();
-    task.await.expect("engine join");
-
-    let snapshot = store.describe(namespace_id, &job_id).expect("snapshot");
-    assert_eq!(snapshot.state, BatchOperationState::Completed);
-    assert_eq!(snapshot.total_operation_count, 2);
-    assert!(snapshot.complete_operation_count + snapshot.failure_operation_count <= 1);
-}
-
-#[tokio::test]
-async fn run_batch_operation_uses_visibility_pagination() {
-    let repo = Arc::new(InMemoryStore::default());
-    let wf1 = seed_workflow(repo.clone(), "wf-page-1", None, false).await;
-    let wf2 = seed_workflow(repo.clone(), "wf-page-2", None, false).await;
-    let visibility = Arc::new(ScriptedVisibility::from_responses(vec![
-        Ok(ListWorkflowExecutionsResponse {
-            executions: vec![WorkflowExecutionSummary {
-                namespace: "default".to_string(),
-                workflow_id: wf1.workflow_id.clone(),
-                run_id: RunId(uuid::Uuid::parse_str(wf1.run_id.as_deref().unwrap()).unwrap()),
-                workflow_type: "test".to_string(),
-                task_queue: "queue".to_string(),
-                status: ExecutionStatus::Running,
-                start_time: None,
-                execution_time: None,
+            record: BatchOperationRecord {
+                incarnation: Uuid::new_v4(),
+                operation_type: BatchOperationType::Signal,
+                state: BatchOperationState::Running,
+                start_time: now,
                 close_time: None,
-                history_length: 0,
-                state_transition_count: 0,
-                parent_workflow_id: None,
-                parent_run_id: None,
-                root_workflow_id: tokeira_types::WorkflowId(wf1.workflow_id.clone()),
-                root_run_id: RunId(uuid::Uuid::parse_str(wf1.run_id.as_deref().unwrap()).unwrap()),
-                memo: Memo::default(),
-                search_attributes: SearchAttributes::default(),
-            }],
-            next_page_token: Some("page-2".to_string()),
-        }),
-        Ok(ListWorkflowExecutionsResponse {
-            executions: vec![WorkflowExecutionSummary {
-                namespace: "default".to_string(),
-                workflow_id: wf2.workflow_id.clone(),
-                run_id: RunId(uuid::Uuid::parse_str(wf2.run_id.as_deref().unwrap()).unwrap()),
-                workflow_type: "test".to_string(),
-                task_queue: "queue".to_string(),
-                status: ExecutionStatus::Running,
-                start_time: None,
-                execution_time: None,
-                close_time: None,
-                history_length: 0,
-                state_transition_count: 0,
-                parent_workflow_id: None,
-                parent_run_id: None,
-                root_workflow_id: tokeira_types::WorkflowId(wf2.workflow_id.clone()),
-                root_run_id: RunId(uuid::Uuid::parse_str(wf2.run_id.as_deref().unwrap()).unwrap()),
-                memo: Memo::default(),
-                search_attributes: SearchAttributes::default(),
-            }],
-            next_page_token: None,
-        }),
-    ]));
-    let runtime = Arc::new(RecordingRuntime::default());
-    let service = build_service(runtime.clone(), visibility, repo).await;
-    let store = service.batch_store();
-    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
-    let job_id = JobId("job-pages".to_string());
-    let cancellation = tokio_util::sync::CancellationToken::new();
-
-    store
-        .create(BatchOperationEntry {
-            job_id: job_id.clone(),
-            namespace_id,
-            operation_type: BatchOperationType::Signal,
-            operation_params: BatchOperationParams::Signal {
-                signal_name: "sig".to_string(),
-                input: None,
-                identity: "starter".to_string(),
+                total: None,
+                completed: 0,
+                failed: 0,
+                cursor: BatchCursor::default(),
+                stop: None,
             },
-            state: BatchOperationState::Running,
-            start_time: time::OffsetDateTime::now_utc(),
-            close_time: None,
-            counters: Arc::new(BatchProgressCounters::default()),
-            visibility_query: Some("WorkflowType = 'test'".to_string()),
-            executions: None,
-            reason: "reason".to_string(),
-            identity: "starter".to_string(),
-            max_operations_per_second: 1000.0,
-            cancellation_token: cancellation.clone(),
-            stop_reason: None,
-            stop_identity: None,
         })
-        .expect("create batch");
-
-    batch_engine::run_batch_operation(
-        store.clone(),
-        service,
-        BatchDispatchContext {
-            namespace_id,
-            namespace_name: "default".to_string(),
-            identity: "starter".to_string(),
-            edge_context: edge_context(),
-        },
-        namespace_id,
-        job_id.clone(),
-        cancellation,
-    )
-    .await;
-
-    let snapshot = store.describe(namespace_id, &job_id).expect("snapshot");
-    assert_eq!(snapshot.total_operation_count, 2);
-    assert_eq!(runtime.calls().await.len(), 2);
+        .await
+        .expect("create");
+    let BatchOperationCreate::Created(row) = created else {
+        panic!("the job exists");
+    };
+    row
 }
 
-#[tokio::test]
-async fn run_batch_operation_dispatches_delete_and_reset() {
-    let repo = Arc::new(InMemoryStore::default());
-    let delete_wf = seed_workflow(repo.clone(), "wf-delete", None, false).await;
-    let reset_wf = seed_workflow(repo.clone(), "wf-reset", None, true).await;
-    let visibility = Arc::new(EmptyVisibilityApi);
-    let runtime = Arc::new(RecordingRuntime::default());
-    let service = build_service(runtime.clone(), visibility, repo).await;
-    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
+#[tokio::test(start_paused = true)]
+async fn a_batch_is_visible_while_it_runs_and_its_job_id_is_taken() {
+    let (cluster, targets) = Cluster::with_workflows(2).await;
+    let node = cluster.node("a", RecordingRuntime::holding_after(0)).await;
+    node.start(listed("job", cancel(), targets))
+        .await
+        .expect("start");
+    node.runtime.arrived(1).await;
 
-    let delete_job = JobId("job-delete".to_string());
-    let delete_store = service.batch_store();
-    let delete_token = tokio_util::sync::CancellationToken::new();
-    delete_store
-        .create(BatchOperationEntry {
-            job_id: delete_job.clone(),
-            namespace_id,
-            operation_type: BatchOperationType::Delete,
-            operation_params: BatchOperationParams::Delete {
-                identity: "starter".to_string(),
-            },
-            state: BatchOperationState::Running,
-            start_time: time::OffsetDateTime::now_utc(),
-            close_time: None,
-            counters: Arc::new(BatchProgressCounters::default()),
-            visibility_query: None,
-            executions: Some(vec![delete_wf]),
-            reason: "reason".to_string(),
-            identity: "starter".to_string(),
-            max_operations_per_second: 1000.0,
-            cancellation_token: delete_token.clone(),
-            stop_reason: None,
-            stop_identity: None,
-        })
-        .expect("create delete batch");
+    let running = node.describe("job").await.expect("describe");
+    assert_eq!(running.state(), State::Running);
+    assert_eq!(running.reason, "cleanup after deploy");
+    assert_eq!(running.identity, "root");
+    assert_eq!(running.close_time, None);
+    assert_eq!(running.total_operation_count, 2);
 
-    batch_engine::run_batch_operation(
-        delete_store.clone(),
-        service.clone(),
-        BatchDispatchContext {
-            namespace_id,
-            namespace_name: "default".to_string(),
-            identity: "starter".to_string(),
-            edge_context: edge_context(),
-        },
-        namespace_id,
-        delete_job.clone(),
-        delete_token,
-    )
-    .await;
+    let again = node.start(queried("job", signal())).await;
+    assert_eq!(again.expect_err("taken").code(), Code::AlreadyExists);
 
-    let reset_job = JobId("job-reset".to_string());
-    let reset_token = tokio_util::sync::CancellationToken::new();
-    delete_store
-        .create(BatchOperationEntry {
-            job_id: reset_job.clone(),
-            namespace_id,
-            operation_type: BatchOperationType::Reset,
-            operation_params: BatchOperationParams::Reset {
-                identity: "starter".to_string(),
-                target: BatchResetTarget::FirstWorkflowTask,
-                reason: "reset reason".to_string(),
-                post_reset_overrides: Ok(vec![tokeira_runtime::BatchPostResetOverride {
-                    change: tokeira_kernel::VersioningOverrideChange::Set(
-                        tokeira_kernel::VersioningOverride::AutoUpgrade,
-                    ),
-                    checks_membership: false,
-                }]),
-                reapply_exclusions: Ok((true, false, false)),
-            },
-            state: BatchOperationState::Running,
-            start_time: time::OffsetDateTime::now_utc(),
-            close_time: None,
-            counters: Arc::new(BatchProgressCounters::default()),
-            visibility_query: None,
-            // The same execution twice: both resets carry one request id,
-            // so the second deduplicates against the first.
-            executions: Some(vec![reset_wf.clone(), reset_wf.clone()]),
-            reason: "reason".to_string(),
-            identity: "starter".to_string(),
-            max_operations_per_second: 1000.0,
-            cancellation_token: reset_token.clone(),
-            stop_reason: None,
-            stop_identity: None,
-        })
-        .expect("create reset batch");
-
-    batch_engine::run_batch_operation(
-        delete_store.clone(),
-        service.clone(),
-        BatchDispatchContext {
-            namespace_id,
-            namespace_name: "default".to_string(),
-            identity: "starter".to_string(),
-            edge_context: edge_context(),
-        },
-        namespace_id,
-        reset_job.clone(),
-        reset_token,
-    )
-    .await;
-
-    let calls = runtime.calls().await;
+    node.runtime.open();
+    node.finish().await;
+    assert_eq!(node.progress("job").await, (State::Completed, 2, 2, 0));
     assert!(
-        calls
-            .iter()
-            .any(|call| matches!(call, RecordedCall::Terminate { .. }))
+        node.describe("job")
+            .await
+            .expect("describe")
+            .close_time
+            .is_some()
     );
-    // Each workflow's reset carries the batch's post-reset operations, as a
-    // direct reset with the same operations does.
-    assert!(calls.iter().any(|call| matches!(call, RecordedCall::Reset { fork_event_id, reason, post_reset_versioning_overrides, .. } if *fork_event_id > 0 && reason == "reset reason" && *post_reset_versioning_overrides == [tokeira_kernel::VersioningOverrideChange::Set(tokeira_kernel::VersioningOverride::AutoUpgrade)])));
-    // Each reset forwards the batch's reapply settings and resets with the id
-    // the batcher derives from the job and the listed execution.
-    let expected_request_id = batch_engine::deterministic_request_id(
-        "job-reset",
-        &[
-            "reset",
-            &reset_wf.workflow_id,
-            reset_wf.run_id.as_deref().unwrap_or_default(),
-        ],
-    );
-    let resets: Vec<_> = calls
-        .iter()
-        .filter_map(|call| match call {
-            RecordedCall::Reset {
-                request_id,
-                reapply_exclude_signal,
-                reapply_exclude_update,
-                ..
-            } => Some((
-                request_id.clone(),
-                *reapply_exclude_signal,
-                *reapply_exclude_update,
-            )),
-            _ => None,
-        })
-        .collect();
+    let again = node.start(queried("job", signal())).await;
+    assert_eq!(again.expect_err("taken").code(), Code::AlreadyExists);
+}
+
+/// A stop reaches the working node whichever node it was sent to, and every node then
+/// shows the batch as failed, with the reason it was started for
+/// (`service/frontend/workflow_handler.go:6036-6078, 6155-6199 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_batch_is_stopped_from_any_node() {
+    for same_node in [true, false] {
+        let (cluster, targets) = Cluster::with_workflows(20).await;
+        let a = cluster.node("a", RecordingRuntime::holding_after(0)).await;
+        let b = cluster.node("b", RecordingRuntime::default()).await;
+        a.start(listed("job", signal(), targets))
+            .await
+            .expect("start");
+        a.runtime.arrived(5).await;
+        if same_node {
+            a.stop("job").await.expect("stop");
+        } else {
+            b.stop("job").await.expect("stop");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        for node in [&a, &b] {
+            let stopped = node.describe("job").await.expect("describe");
+            assert_eq!(stopped.state(), State::Failed);
+            assert_eq!(stopped.reason, "cleanup after deploy");
+            assert!(stopped.close_time.is_some());
+            let list = node.list().await;
+            assert_eq!(list.len(), 1);
+            assert_eq!(
+                (list[0].job_id.as_str(), list[0].state()),
+                ("job", State::Failed)
+            );
+            let again = node.stop("job").await.expect_err("finished");
+            assert_eq!(again.code(), Code::NotFound);
+            assert_eq!(again.message(), "workflow execution already completed");
+            let unknown = node.stop("other").await.expect_err("unknown");
+            assert_eq!(unknown.code(), Code::NotFound);
+            assert_eq!(unknown.message(), "workflow not found for ID: other");
+        }
+        a.runtime.open();
+        a.finish().await;
+        assert_eq!(a.runtime.calls().len(), 5, "same node: {same_node}");
+        assert_eq!(a.progress("job").await, (State::Failed, 20, 0, 0));
+    }
+}
+
+/// The job ID is a workflow ID in v1.32.0, with that limit
+/// (`common/dynamicconfig/constants.go:494-496 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_job_id_that_no_batch_can_have_is_refused() {
+    let cluster = Cluster::new();
+    let node = cluster.node("a", RecordingRuntime::default()).await;
+    for (job_id, message) in [
+        ("j".repeat(1001), "WorkflowId exceeds length limit."),
+        ("a\0b".to_owned(), ""),
+    ] {
+        let refused = node.start(queried(&job_id, signal())).await;
+        let refused = refused.expect_err("refused");
+        assert_eq!(refused.code(), Code::InvalidArgument);
+        assert!(refused.message().contains(message), "{refused}");
+        let unknown = node.describe(&job_id).await.expect_err("unknown");
+        assert_eq!(unknown.code(), Code::NotFound);
+    }
+    let longest = "j".repeat(1000);
+    node.start(queried(&longest, signal()))
+        .await
+        .expect("start");
+    node.finish().await;
+    assert_eq!(node.progress(&longest).await, (State::Completed, 0, 0, 0));
+}
+
+/// A long list is worked a page of 1,000 at a time and in its order, at 50 targets a
+/// second, by the node that started it alone.
+#[tokio::test(start_paused = true)]
+async fn a_long_list_is_worked_once_in_its_order() {
+    let (cluster, targets) = Cluster::with_workflows(2_050).await;
+    let a = cluster.node("a", RecordingRuntime::default()).await;
+    let b = cluster.node("b", RecordingRuntime::default()).await;
+    b.sweep();
+    let began = Instant::now();
+    a.start(listed("job", signal(), targets))
+        .await
+        .expect("start");
+    a.runtime.arrived(1_001).await;
+    let first_page = cluster.stored("job").await.expect("stored").record;
     assert_eq!(
-        resets,
-        [
-            (expected_request_id.clone(), true, false),
-            (expected_request_id, true, false),
-        ]
+        (first_page.completed, first_page.cursor.index),
+        (1_000, 1_000)
     );
+    a.finish().await;
+    assert!(began.elapsed() >= Duration::from_millis(2_049 * 20));
+    assert_eq!(cluster.touched(&a.runtime), names(0..2_050));
+    assert_eq!(a.progress("job").await, (State::Completed, 2_050, 2_050, 0));
+    b.finish().await;
+    assert_eq!(b.runtime.calls(), []);
+}
+
+/// Nothing a page waits for holds up the lease.
+#[tokio::test(start_paused = true)]
+async fn a_page_that_outlasts_the_lease_stays_with_its_node() {
+    let (cluster, targets) = Cluster::with_workflows(200).await;
+    let slow = RecordingRuntime::taking(Duration::from_secs(2));
+    let a = cluster.node("a", slow).await;
+    let b = cluster.node("b", RecordingRuntime::default()).await;
+    b.sweep();
+    let began = Instant::now();
+    a.start(listed("job", signal(), targets))
+        .await
+        .expect("start");
+    a.finish().await;
+    assert!(began.elapsed() >= Duration::from_secs(80));
+    assert_eq!(a.progress("job").await, (State::Completed, 200, 200, 0));
+    b.finish().await;
+    assert_eq!(b.runtime.calls(), []);
+}
+
+/// A query batch reads each page only when it gets there, and sends what v1.32.0's
+/// batcher sends (`service/worker/batcher/activities.go:157-228, 530-549 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_query_is_read_page_by_page() {
+    let (cluster, _) = Cluster::with_workflows(30).await;
+    cluster.visibility.page.store(10, Ordering::Relaxed);
+    let node = cluster.node("a", RecordingRuntime::holding_after(9)).await;
+    node.start(queried("job", signal())).await.expect("start");
+    node.runtime.arrived(10).await;
+    assert_eq!(cluster.visibility.lists.lock().unwrap().len(), 1);
+    node.runtime.open();
+    node.finish().await;
+    assert_eq!(cluster.touched(&node.runtime), names(0..30));
+    assert_eq!(node.progress("job").await, (State::Completed, 30, 30, 0));
+    let query = "(WorkflowType = 'test') AND \
+                 (ExecutionStatus='Running' OR ExecutionStatus='Paused')";
+    let tokens = [None, Some("wf-0009"), Some("wf-0019"), Some("wf-0029")];
+    let expected = tokens.map(|token| (Some(query.to_owned()), token.map(str::to_owned)));
+    assert_eq!(*cluster.visibility.lists.lock().unwrap(), expected);
+}
+
+/// The batch waits for visibility as v1.32.0's activity does, 10 s and then 17 s
+/// (`service/worker/batcher/workflow.go:123-135 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_batch_outwaits_visibility() {
+    let (cluster, _) = Cluster::with_workflows(3).await;
+    cluster.visibility.errors.lock().unwrap().extend([
+        anyhow::anyhow!("visibility is away"),
+        anyhow::anyhow!("visibility is away"),
+    ]);
+    let node = cluster.node("a", RecordingRuntime::default()).await;
+    let began = Instant::now();
+    node.start(queried("job", signal())).await.expect("start");
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(node.progress("job").await, (State::Running, 0, 0, 0));
+    node.runtime.arrived(1).await;
+    assert_eq!(began.elapsed(), Duration::from_secs(27));
+    node.finish().await;
+    assert_eq!(node.progress("job").await, (State::Completed, 3, 3, 0));
+}
+
+/// A query that visibility refuses would be refused again
+/// (`service/worker/batcher/activities.go:187-199 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_batch_fails_on_a_query_that_visibility_refuses() {
+    let (cluster, _) = Cluster::with_workflows(3).await;
+    let refusal = tokeira_projection::InvalidVisibilityQuery("no such attribute".to_owned());
+    cluster
+        .visibility
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(refusal.into());
+    let (calls, progress) = run(
+        &cluster,
+        RecordingRuntime::default(),
+        queried("job", signal()),
+    )
+    .await;
+    assert_eq!(calls, []);
+    assert_eq!(progress, (State::Failed, 0, 0, 0));
+}
+
+/// A node that shuts down lets the calls on their way end, and leaves the batch free.
+/// The next node goes on from the last finished page: it repeats no target of an
+/// earlier one, and repeats those of the open page with the request IDs they had.
+#[tokio::test(start_paused = true)]
+async fn a_batch_goes_on_from_its_last_finished_page() {
+    let (cluster, _) = Cluster::with_workflows(30).await;
+    cluster.visibility.page.store(10, Ordering::Relaxed);
+    let a = cluster.node("a", RecordingRuntime::holding_after(13)).await;
+    a.start(queried("job", signal())).await.expect("start");
+    a.runtime.arrived(18).await;
+    let stopping = Instant::now();
+    a.shut_down().await;
+    assert_eq!(cluster.touched(&a.runtime), names(0..18));
+    assert_eq!(a.progress("job").await, (State::Running, 30, 10, 0));
+
+    let b = cluster.node("b", RecordingRuntime::default()).await;
+    b.sweep();
+    b.runtime.arrived(20).await;
+    assert!(stopping.elapsed() < Duration::from_secs(1));
+    b.finish().await;
+    assert_eq!(cluster.touched(&b.runtime), names(10..30));
+    assert_eq!(b.progress("job").await, (State::Completed, 30, 30, 0));
+    let ids = |calls: Vec<(String, String)>| calls.into_iter().collect::<BTreeSet<_>>();
+    let (first, second) = (
+        ids(cluster.signalled(&a.runtime)),
+        ids(cluster.signalled(&b.runtime)),
+    );
+    // 30 targets, 30 request IDs, however often each was sent.
+    assert_eq!(first.union(&second).count(), 30);
+}
+
+/// The open page is read again, so what closed meanwhile isn't sent again and isn't
+/// counted, as in v1.32.0 (`service/worker/batcher/activities.go:421-428 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_target_that_closed_before_its_page_was_recorded_is_left_alone() {
+    let (cluster, _) = Cluster::with_workflows(30).await;
+    cluster.visibility.page.store(10, Ordering::Relaxed);
+    let a = cluster.node("a", RecordingRuntime::holding_after(13)).await;
+    a.start(queried("job", signal())).await.expect("start");
+    a.runtime.arrived(18).await;
+    a.shut_down().await;
+    for workflow_id in names(10..13) {
+        cluster.visibility.close(&workflow_id);
+    }
+    let b = cluster.node("b", RecordingRuntime::default()).await;
+    b.sweep();
+    b.runtime.arrived(17).await;
+    b.finish().await;
+    assert_eq!(cluster.touched(&b.runtime), names(13..30));
+    assert_eq!(b.progress("job").await, (State::Completed, 27, 27, 0));
+}
+
+/// Another node takes a batch over within 10 s of the time its lease lapses, and not
+/// before.
+#[tokio::test(start_paused = true)]
+async fn a_batch_whose_node_died_goes_on_elsewhere() {
+    let (cluster, _) = Cluster::with_workflows(3).await;
+    let began = Instant::now();
+    left_behind(&cluster, DEFAULT_NAMESPACE_ID, queried("job", signal())).await;
+    let nodes = [
+        cluster.node("b", RecordingRuntime::default()).await,
+        cluster.node("c", RecordingRuntime::default()).await,
+    ];
+    for node in &nodes {
+        node.sweep();
+    }
+    tokio::select! {
+        () = nodes[0].runtime.arrived(1) => {}
+        () = nodes[1].runtime.arrived(1) => {}
+    }
+    let waited = began.elapsed();
+    assert!(
+        (Duration::from_secs(30)..=Duration::from_secs(40)).contains(&waited),
+        "{waited:?}"
+    );
+    for node in &nodes {
+        node.finish().await;
+    }
+    let touched = nodes.iter().flat_map(|node| cluster.touched(&node.runtime));
+    assert_eq!(sorted(touched.collect()), names(0..3));
+    assert_eq!(nodes[0].progress("job").await, (State::Completed, 3, 3, 0));
+}
+
+/// A node that lost its lease without knowing it, because its clock or its network
+/// stood still, adds nothing to what the new owner does.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_lost_a_batch_leaves_it_alone() {
+    let (cluster, _) = Cluster::with_workflows(30).await;
+    cluster.visibility.page.store(10, Ordering::Relaxed);
+    let a = cluster.node("a", RecordingRuntime::holding_after(13)).await;
+    a.start(queried("job", signal())).await.expect("start");
+    a.runtime.arrived(18).await;
+    cluster.store.lapse_batch_operation_lease(&key("job")).await;
+    let b = cluster.node("b", RecordingRuntime::holding_after(5)).await;
+    b.sweep();
+    b.runtime.arrived(10).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    a.runtime.open();
+    a.finish().await;
+    assert_eq!(a.runtime.calls().len(), 18);
+    assert_eq!(b.progress("job").await, (State::Running, 30, 10, 0));
+    b.runtime.open();
+    b.finish().await;
+    assert_eq!(cluster.touched(&b.runtime), names(10..30));
+    assert_eq!(b.progress("job").await, (State::Completed, 30, 30, 0));
+}
+
+/// A job that is deleted and started again is another batch, which the node of the
+/// first one doesn't touch.
+#[tokio::test(start_paused = true)]
+async fn a_node_leaves_a_later_batch_of_the_same_name_alone() {
+    let (cluster, targets) = Cluster::with_workflows(30).await;
+    let a = cluster.node("a", RecordingRuntime::holding_after(0)).await;
+    a.start(queried("job", signal())).await.expect("start");
+    a.runtime.arrived(5).await;
+    let first = cluster.stored("job").await.expect("stored");
+    cluster
+        .store
+        .delete_batch_operation(&first.version())
+        .await
+        .expect("delete")
+        .applied()
+        .expect("current");
+    let b = cluster.node("b", RecordingRuntime::holding_after(0)).await;
+    b.start(listed("job", signal(), targets[20..23].to_vec()))
+        .await
+        .expect("start");
+    b.runtime.arrived(3).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    a.runtime.open();
+    a.finish().await;
+    assert_eq!(a.runtime.calls().len(), 5);
+    assert_eq!(b.progress("job").await, (State::Running, 3, 0, 0));
+    b.runtime.open();
+    b.finish().await;
+    assert_eq!(b.progress("job").await, (State::Completed, 3, 3, 0));
+}
+
+/// A request larger than the store takes in one value outlives the node it was sent
+/// to.
+#[tokio::test(start_paused = true)]
+async fn a_large_request_outlives_its_node() {
+    let (cluster, targets) = Cluster::with_workflows(8).await;
+    let size = 3 * 512 * 1024;
+    let a = cluster.node("a", RecordingRuntime::holding_after(0)).await;
+    a.start(listed("job", signal_with(vec![7; size]), targets))
+        .await
+        .expect("start");
+    a.runtime.arrived(5).await;
+    a.shut_down().await;
+    let b = cluster.node("b", RecordingRuntime::default()).await;
+    b.sweep();
+    b.runtime.arrived(8).await;
+    b.finish().await;
+    for call in b.runtime.calls() {
+        assert!(matches!(call, RecordedCall::Signal { input_bytes, .. } if input_bytes == size));
+    }
+    assert_eq!(b.progress("job").await, (State::Completed, 8, 8, 0));
+}
+
+/// A finished batch can be read for as long as its namespace keeps closed workflows,
+/// and then goes with all of its parts.
+#[tokio::test(start_paused = true)]
+async fn a_finished_batch_is_deleted_after_the_retention() {
+    let (cluster, targets) = Cluster::with_workflows(1).await;
+    let a = cluster.node("a", RecordingRuntime::default()).await;
+    let big = signal_with(vec![7; 1024 * 1024]);
+    a.start(listed("job", big, targets.clone()))
+        .await
+        .expect("start");
+    a.finish().await;
+    assert!(cluster.store.batch_operation_part_count(&key("job")).await > 0);
+
+    let b = cluster.node("b", RecordingRuntime::default()).await;
+    b.sweep();
+    let retention = ResolvedNamespace::default().retention.unsigned_abs();
+    let tick = Duration::from_secs(10);
+    tokio::time::advance(retention - 2 * tick).await;
+    tokio::time::sleep(tick).await;
+    assert_eq!(b.progress("job").await, (State::Completed, 1, 1, 0));
+    tokio::time::sleep(3 * tick).await;
+    let gone = b.describe("job").await.expect_err("deleted");
+    assert_eq!(gone.code(), Code::NotFound);
+    assert_eq!(
+        cluster.store.batch_operation_part_count(&key("job")).await,
+        0
+    );
+    b.start(listed("job", signal(), targets))
+        .await
+        .expect("the job ID is free");
+    b.finish().await;
+}
+
+/// A deleted namespace takes its batches with it, and the node that works one stops.
+#[tokio::test(start_paused = true)]
+async fn a_deleted_namespace_takes_its_batches_with_it() {
+    let cluster = Cluster::new();
+    // Both batches wait for visibility, so the namespace has no run to delete.
+    let away = || anyhow::anyhow!("visibility is away");
+    let errors = std::iter::repeat_with(away).take(100);
+    cluster.visibility.errors.lock().unwrap().extend(errors);
+    let a = cluster.node("a", RecordingRuntime::default()).await;
+    let b = cluster.node("b", RecordingRuntime::default()).await;
+    a.start(queried("one", signal())).await.expect("start");
+    b.start(queried("two", signal())).await.expect("start");
+    let began = Instant::now();
+    b.service
+        .reclaim_namespace_runs(DEFAULT_NAMESPACE_ID)
+        .await
+        .expect("reclaim");
+    a.finish().await;
+    b.finish().await;
+    assert!(began.elapsed() <= Duration::from_secs(1));
+    for job_id in ["one", "two"] {
+        assert_eq!(cluster.stored(job_id).await, None);
+    }
+}
+
+/// A batch that was started as its namespace went away is found and deleted.
+#[tokio::test(start_paused = true)]
+async fn a_batch_without_a_namespace_is_deleted() {
+    let (cluster, _) = Cluster::with_workflows(1).await;
+    let elsewhere = NamespaceId(Uuid::from_u128(99));
+    let row = left_behind(&cluster, elsewhere, queried("job", signal())).await;
+    let node = cluster.node("a", RecordingRuntime::default()).await;
+    node.sweep();
+    tokio::time::sleep(Duration::from_secs(41)).await;
+    let found = cluster.store.load_batch_operation(&row.key).await;
+    assert_eq!(found.expect("load"), None);
+    node.finish().await;
+    assert_eq!(node.runtime.calls(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delete_batch_deletes_each_workflow() {
+    let (cluster, targets) = Cluster::with_workflows(1).await;
+    let delete = Operation::DeletionOperation(batch::BatchOperationDeletion::default());
+    let (calls, progress) = run(
+        &cluster,
+        RecordingRuntime::default(),
+        listed("job", delete, targets),
+    )
+    .await;
+    assert!(
+        matches!(&calls[..], [RecordedCall::Terminate { identity, .. }] if identity == "history-service")
+    );
+    assert_eq!(progress, (State::Completed, 1, 1, 0));
+}
+
+fn update_options(
+    version_override: workflow::versioning_override::Override,
+) -> workflow::PostResetOperation {
+    let options = workflow::WorkflowExecutionOptions {
+        versioning_override: Some(workflow::VersioningOverride {
+            r#override: Some(version_override),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    workflow::PostResetOperation {
+        variant: Some(
+            workflow::post_reset_operation::Variant::UpdateWorkflowOptions(
+                workflow::post_reset_operation::UpdateWorkflowOptions {
+                    workflow_execution_options: Some(options),
+                    update_mask: Some(prost_types::FieldMask {
+                        paths: vec!["versioning_override".to_owned()],
+                    }),
+                },
+            ),
+        ),
+    }
+}
+
+fn reset(operations: Vec<workflow::PostResetOperation>, exclude: Vec<i32>) -> Operation {
+    Operation::ResetOperation(batch::BatchOperationReset {
+        identity: "starter".to_owned(),
+        options: Some(ResetOptions {
+            target: Some(Target::FirstWorkflowTask(())),
+            reset_reapply_exclude_types: exclude,
+            ..Default::default()
+        }),
+        post_reset_operations: operations,
+        ..Default::default()
+    })
+}
+
+/// Each reset carries the batch's post-reset operations and reapply settings, and the
+/// ID the batcher derives from the job and the listed execution. The same execution
+/// twice is therefore the same request twice.
+#[tokio::test(start_paused = true)]
+async fn a_reset_batch_sends_its_options_and_one_id_for_each_target() {
+    let cluster = Cluster::new();
+    let target = cluster.seed("wf", 1, true).await.remove(0);
+    let auto_upgrade = workflow::versioning_override::Override::AutoUpgrade(true);
+    let operation = reset(vec![update_options(auto_upgrade)], vec![1]);
+    let (calls, progress) = run(
+        &cluster,
+        RecordingRuntime::default(),
+        listed("job", operation, vec![target.clone(); 2]),
+    )
+    .await;
+    assert_eq!(progress, (State::Completed, 2, 2, 0));
+    let parts = ["reset", &target.workflow_id, &target.run_id];
+    let expected_id = batch_engine::deterministic_request_id("job", &parts);
+    assert_eq!(calls.len(), 2);
+    for call in calls {
+        let RecordedCall::Reset {
+            fork_event_id,
+            reason,
+            post_reset_versioning_overrides,
+            request_id,
+            reapply_exclude_signal,
+            reapply_exclude_update,
+            ..
+        } = call
+        else {
+            panic!("expected a reset, got {call:?}");
+        };
+        assert!(fork_event_id > 0);
+        assert_eq!(reason, "cleanup after deploy");
+        assert_eq!(
+            post_reset_versioning_overrides,
+            [VersioningOverrideChange::Set(
+                VersioningOverride::AutoUpgrade
+            )]
+        );
+        assert_eq!(request_id, expected_id);
+        assert!(reapply_exclude_signal && !reapply_exclude_update);
+    }
+}
+
+/// A batch whose options every reset refuses still starts. Each workflow then fails
+/// by them, and none is reset
+/// (`service/worker/batcher/activities.go:739-750 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_reset_batch_with_refused_options_fails_each_workflow() {
+    let no_version = workflow::versioning_override::Override::Pinned(
+        workflow::versioning_override::PinnedOverride {
+            behavior: workflow::versioning_override::PinnedOverrideBehavior::Pinned as i32,
+            version: None,
+        },
+    );
+    let mut unknown_type = reset(Vec::new(), Vec::new());
+    if let Operation::ResetOperation(reset) = &mut unknown_type {
+        #[expect(deprecated, reason = "v1.32.0 still reads it")]
+        let reapply = &mut reset.options.get_or_insert_default().reset_reapply_type;
+        *reapply = 42;
+    }
+    for operation in [
+        reset(vec![update_options(no_version)], Vec::new()),
+        unknown_type,
+    ] {
+        let cluster = Cluster::new();
+        let targets = cluster.seed("wf", 2, true).await;
+        let (calls, progress) = run(
+            &cluster,
+            RecordingRuntime::default(),
+            listed("job", operation, targets),
+        )
+        .await;
+        assert_eq!(calls, []);
+        assert_eq!(progress, (State::Completed, 2, 0, 2));
+    }
+}
+
+/// A terminate batch sends its own reason to each workflow
+/// (`service/worker/batcher/activities.go:680-684 @ v1.32.0`). A cancel batch sends
+/// none, as the SDK's `CancelWorkflow` builds its request without one
+/// (`service/worker/batcher/activities.go:687 @ v1.32.0`;
+/// `internal/internal_workflow_client.go:2568-2582` at sdk v1.44.0).
+#[tokio::test(start_paused = true)]
+async fn a_terminate_batch_sends_its_reason_and_a_cancel_batch_none() {
+    let (cluster, targets) = Cluster::with_workflows(1).await;
+    let terminate = Operation::TerminationOperation(batch::BatchOperationTermination::default());
+    let runtime = RecordingRuntime::default();
+    let (calls, _) = run(&cluster, runtime, listed("one", terminate, targets.clone())).await;
+    assert!(
+        matches!(&calls[..], [RecordedCall::Terminate { reason, .. }] if reason == "cleanup after deploy")
+    );
+    let runtime = RecordingRuntime::default();
+    let (calls, _) = run(&cluster, runtime, listed("two", cancel(), targets)).await;
+    assert!(matches!(&calls[..], [RecordedCall::Cancel { reason, .. }] if reason.is_empty()));
+}
+
+/// A target that is gone needs nothing any more
+/// (`service/worker/batcher/activities.go:972-975 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_missing_workflow_counts_as_done() {
+    let cluster = Cluster::new();
+    let missing = WorkflowExecution {
+        workflow_id: "none".to_owned(),
+        run_id: String::new(),
+    };
+    let (calls, progress) = run(
+        &cluster,
+        RecordingRuntime::default(),
+        listed("job", signal(), vec![missing]),
+    )
+    .await;
+    assert_eq!(calls, []);
+    assert_eq!(progress, (State::Completed, 1, 1, 0));
+}
+
+/// A signal refused as busy is retried in place, every attempt with the job's one
+/// request ID, and the target counts once
+/// (`service/worker/batcher/activities.go:605-615, 886-930 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_busy_signal_is_retried_with_the_same_request_id() {
+    let (cluster, targets) = Cluster::with_workflows(1).await;
+    let parts = ["signal", "wf-0000", &targets[0].run_id.clone(), "poke"];
+    let node = cluster.node("a", RecordingRuntime::busy_for(3)).await;
+    node.start(listed("job", signal(), targets))
+        .await
+        .expect("start");
+    node.finish().await;
+    assert_eq!(node.progress("job").await, (State::Completed, 1, 1, 0));
+    let request_id = batch_engine::deterministic_request_id("job", &parts);
+    let expected = vec![("wf-0000".to_owned(), request_id); 4];
+    assert_eq!(cluster.signalled(&node.runtime), expected);
 }
 
 // The batcher's request id is the version 5 UUID of `job:part:...` in the
@@ -1243,262 +764,4 @@ fn deterministic_request_id_matches_the_batcher() {
         batch_engine::deterministic_request_id("job-a", &["reset", "workflow-id", "run-id"]),
         batch_engine::deterministic_request_id("job-b", &["reset", "workflow-id", "run-id"])
     );
-}
-
-// A post-reset operation every reset refuses still starts the batch; each
-// workflow's reset fails with it and no reset is made
-// (service/worker/batcher/activities.go:739-750 @ v1.32.0).
-#[tokio::test]
-async fn batch_reset_fails_each_workflow_on_a_refused_post_reset_operation() {
-    assert_batch_reset_refused(BatchOperationParams::Reset {
-        identity: "starter".to_string(),
-        target: BatchResetTarget::FirstWorkflowTask,
-        reason: "reset reason".to_string(),
-        post_reset_overrides: Err("must provide version if override is pinned.".to_string()),
-        reapply_exclusions: Ok((false, false, false)),
-    })
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn batch_reset_fails_each_workflow_on_an_unknown_reapply_type() {
-    assert_batch_reset_refused(BatchOperationParams::Reset {
-        identity: "starter".to_string(),
-        target: BatchResetTarget::FirstWorkflowTask,
-        reason: "reset reason".to_string(),
-        post_reset_overrides: Ok(Vec::new()),
-        reapply_exclusions: Err("unknown reset reapply type: 42".to_string()),
-    })
-    .await;
-}
-
-async fn assert_batch_reset_refused(operation_params: BatchOperationParams) {
-    let repo = Arc::new(InMemoryStore::default());
-    let first = seed_workflow(repo.clone(), "wf-reset-a", None, true).await;
-    let second = seed_workflow(repo.clone(), "wf-reset-b", None, true).await;
-    let runtime = Arc::new(RecordingRuntime::default());
-    let service = build_service(runtime.clone(), Arc::new(EmptyVisibilityApi), repo).await;
-    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
-    let store = service.batch_store();
-    let job_id = JobId("job-refused".to_string());
-    let token = tokio_util::sync::CancellationToken::new();
-    store
-        .create(explicit_batch(
-            &job_id,
-            BatchOperationType::Reset,
-            operation_params,
-            vec![first, second],
-            token.clone(),
-        ))
-        .expect("create reset batch");
-
-    batch_engine::run_batch_operation(
-        store.clone(),
-        service.clone(),
-        BatchDispatchContext {
-            namespace_id,
-            namespace_name: "default".to_string(),
-            identity: "starter".to_string(),
-            edge_context: edge_context(),
-        },
-        namespace_id,
-        job_id.clone(),
-        token,
-    )
-    .await;
-
-    let snapshot = store.describe(namespace_id, &job_id).expect("snapshot");
-    assert_eq!(snapshot.state, BatchOperationState::Completed);
-    assert_eq!(snapshot.total_operation_count, 2);
-    assert_eq!(snapshot.failure_operation_count, 2);
-    assert_eq!(snapshot.complete_operation_count, 0);
-    assert!(
-        !runtime
-            .calls()
-            .await
-            .iter()
-            .any(|call| matches!(call, RecordedCall::Reset { .. }))
-    );
-}
-
-#[test]
-fn compute_sleep_duration_defaults_to_fifty_ops_per_second() {
-    assert_eq!(
-        batch_engine::compute_sleep_duration(0.0),
-        Duration::from_millis(20)
-    );
-}
-
-fn explicit_batch(
-    job_id: &JobId,
-    operation_type: BatchOperationType,
-    operation_params: BatchOperationParams,
-    executions: Vec<WorkflowExecutionRef>,
-    cancellation: tokio_util::sync::CancellationToken,
-) -> BatchOperationEntry {
-    BatchOperationEntry {
-        job_id: job_id.clone(),
-        namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
-        operation_type,
-        operation_params,
-        state: BatchOperationState::Running,
-        start_time: time::OffsetDateTime::now_utc(),
-        close_time: None,
-        counters: Arc::new(BatchProgressCounters::default()),
-        visibility_query: None,
-        executions: Some(executions),
-        reason: "cleanup after deploy".to_string(),
-        identity: "starter".to_string(),
-        max_operations_per_second: 1000.0,
-        cancellation_token: cancellation,
-        stop_reason: None,
-        stop_identity: None,
-    }
-}
-
-fn dispatch_context() -> BatchDispatchContext {
-    BatchDispatchContext {
-        namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
-        namespace_name: "default".to_string(),
-        identity: "starter".to_string(),
-        edge_context: edge_context(),
-    }
-}
-
-/// A terminate batch sends its own reason to each workflow
-/// (service/worker/batcher/activities.go:680-684 @ v1.32.0).
-#[tokio::test]
-async fn a_terminate_batch_sends_its_reason() {
-    let repo = Arc::new(InMemoryStore::default());
-    let workflow = seed_workflow(repo.clone(), "wf-terminate-reason", None, false).await;
-    let runtime = Arc::new(RecordingRuntime::default());
-    let service = build_service(runtime.clone(), Arc::new(EmptyVisibilityApi), repo).await;
-    let store = service.batch_store();
-    let job_id = JobId("job-terminate-reason".to_string());
-    let cancellation = tokio_util::sync::CancellationToken::new();
-    store
-        .create(explicit_batch(
-            &job_id,
-            BatchOperationType::Terminate,
-            BatchOperationParams::Terminate {
-                details: None,
-                identity: "starter".to_string(),
-            },
-            vec![workflow],
-            cancellation.clone(),
-        ))
-        .expect("create batch");
-
-    batch_engine::run_batch_operation(
-        store,
-        service,
-        dispatch_context(),
-        tokeira_types::DEFAULT_NAMESPACE_ID,
-        job_id,
-        cancellation,
-    )
-    .await;
-
-    let calls = runtime.calls().await;
-    assert!(matches!(
-        calls.as_slice(),
-        [RecordedCall::Terminate { reason, .. }] if reason == "cleanup after deploy"
-    ));
-}
-
-/// A cancel batch sends no reason, as the SDK's `CancelWorkflow` builds its
-/// request without one (service/worker/batcher/activities.go:687 @ v1.32.0;
-/// internal/internal_workflow_client.go:2568-2582 at sdk v1.44.0).
-#[tokio::test]
-async fn a_cancel_batch_sends_no_reason() {
-    let repo = Arc::new(InMemoryStore::default());
-    let workflow = seed_workflow(repo.clone(), "wf-cancel-reason", None, false).await;
-    let runtime = Arc::new(RecordingRuntime::default());
-    let service = build_service(runtime.clone(), Arc::new(EmptyVisibilityApi), repo).await;
-    let store = service.batch_store();
-    let job_id = JobId("job-cancel-reason".to_string());
-    let cancellation = tokio_util::sync::CancellationToken::new();
-    store
-        .create(explicit_batch(
-            &job_id,
-            BatchOperationType::Cancel,
-            BatchOperationParams::Cancel {
-                identity: "starter".to_string(),
-            },
-            vec![workflow],
-            cancellation.clone(),
-        ))
-        .expect("create batch");
-
-    batch_engine::run_batch_operation(
-        store,
-        service,
-        dispatch_context(),
-        tokeira_types::DEFAULT_NAMESPACE_ID,
-        job_id,
-        cancellation,
-    )
-    .await;
-
-    let calls = runtime.calls().await;
-    assert!(matches!(
-        calls.as_slice(),
-        [RecordedCall::Cancel { reason, .. }] if reason.is_empty()
-    ));
-}
-
-/// A signal refused as busy is retried in place, every attempt with the job's
-/// one request ID, and the item counts once as complete
-/// (service/worker/batcher/activities.go:608-615, 886-930 @ v1.32.0).
-#[tokio::test]
-async fn a_busy_signal_is_retried_with_the_same_request_id() {
-    let repo = Arc::new(InMemoryStore::default());
-    let workflow = seed_workflow(repo.clone(), "wf-busy-signal", None, false).await;
-    let runtime = Arc::new(RecordingRuntime {
-        busy_signals: std::sync::atomic::AtomicUsize::new(3),
-        ..Default::default()
-    });
-    let service = build_service(runtime.clone(), Arc::new(EmptyVisibilityApi), repo).await;
-    let store = service.batch_store();
-    let job_id = JobId("job-busy-signal".to_string());
-    let cancellation = tokio_util::sync::CancellationToken::new();
-    store
-        .create(explicit_batch(
-            &job_id,
-            BatchOperationType::Signal,
-            BatchOperationParams::Signal {
-                signal_name: "poke".to_string(),
-                input: None,
-                identity: "starter".to_string(),
-            },
-            vec![workflow],
-            cancellation.clone(),
-        ))
-        .expect("create batch");
-
-    batch_engine::run_batch_operation(
-        store.clone(),
-        service,
-        dispatch_context(),
-        tokeira_types::DEFAULT_NAMESPACE_ID,
-        job_id.clone(),
-        cancellation,
-    )
-    .await;
-
-    let snapshot = store
-        .describe(tokeira_types::DEFAULT_NAMESPACE_ID, &job_id)
-        .expect("snapshot");
-    assert_eq!(snapshot.complete_operation_count, 1);
-    assert_eq!(snapshot.failure_operation_count, 0);
-    let request_ids: Vec<_> = runtime
-        .calls()
-        .await
-        .into_iter()
-        .map(|call| match call {
-            RecordedCall::Signal { request_id, .. } => request_id,
-            other => panic!("expected a signal, got {other:?}"),
-        })
-        .collect();
-    assert_eq!(request_ids, vec!["req-batch".to_string(); 4]);
 }

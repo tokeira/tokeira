@@ -1,0 +1,5 @@
+kind: added
+body: Batch operations are stored and survive a restart. If the node that works one stops, another node continues it from the last page of targets that was finished.
+time: 2026-12-22T01:00:00+00:00
+custom:
+    Slice: 86f15aa9-a863-452e-8141-3dd81103c54e

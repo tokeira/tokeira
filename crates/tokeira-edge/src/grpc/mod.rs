@@ -1,5 +1,6 @@
 pub mod activity_dispatch;
 pub mod admin_service;
+pub mod batch_delivery;
 pub mod deadline;
 pub mod errors;
 pub mod metadata;

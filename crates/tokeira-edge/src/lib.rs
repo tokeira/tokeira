@@ -102,8 +102,8 @@
 //! - [`operator_service`] / [`nexus_endpoint`] — OperatorService: search-attribute
 //!   admin, cluster info, and Nexus endpoint CRUD.
 //! - [`chasm_activity`] — the standalone-activity bridge over the CHASM engine.
-//! - [`batch_engine`] — the edge-side driver loop for batch operations (visibility
-//!   discovery + per-execution fan-out; the runtime owns persisted progress).
+//! - [`batch_engine`] — batch operations: one node at a time works each, page by page,
+//!   from a record in the store that every node can read.
 //! - [`translate`] — edge DTOs and proto↔domain conversion (`to_internal` /
 //!   `from_internal` / `nexus` / `schedule` / `history_serializer`).
 //! - [`errors`] — [`errors::EdgeError`], the edge's failure vocabulary.

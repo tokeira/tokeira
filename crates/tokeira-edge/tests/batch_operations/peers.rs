@@ -1,0 +1,225 @@
+//! Targets whose workflows other nodes own.
+
+use std::{sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use tokeira_auth::peer::{PeerMaterial, PeerVerifier};
+use tokeira_edge::{
+    BatchTargetForwarder, EdgeError, EdgeResult, EdgeRouter, ForwardedBatchTarget, RouteTarget,
+    grpc::{
+        batch_delivery::{BatchDeliveryGrpc, RemoteBatchTargets},
+        workflow_offer::PeerOfferEndpoint,
+    },
+};
+use tokeira_proto::public::temporal::api::{
+    common::v1::WorkflowExecution, enums::v1::BatchOperationState as State,
+};
+use tokeira_runtime::WorkflowExecutionRef;
+use tokeira_storage::BatchOperationRepository as _;
+use tokeira_types::{DEFAULT_NAMESPACE_ID, NamespaceId, TaskKind};
+use tokio::{net::TcpListener, sync::Notify, time::Instant};
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::transport::Server;
+use uuid::Uuid;
+
+use super::{
+    cluster::{Cluster, Node, key, listed, queried, signal},
+    left_behind, names,
+    recording_runtime::RecordingRuntime,
+    sorted,
+};
+
+/// Another node owns every workflow whose ID ends with an odd digit.
+struct OddsElsewhere(String);
+
+#[async_trait]
+impl EdgeRouter for OddsElsewhere {
+    async fn route_workflow(
+        &self,
+        _namespace_id: NamespaceId,
+        workflow_id: &str,
+    ) -> EdgeResult<RouteTarget> {
+        let odd = workflow_id.ends_with(['1', '3', '5', '7', '9']);
+        Ok(if odd {
+            RouteTarget::Remote {
+                target: self.0.clone(),
+            }
+        } else {
+            RouteTarget::Local
+        })
+    }
+
+    async fn route_task_queue(
+        &self,
+        _namespace_id: NamespaceId,
+        _task_queue: &str,
+        _task_kind: TaskKind,
+    ) -> EdgeResult<RouteTarget> {
+        Ok(RouteTarget::Local)
+    }
+}
+
+fn peer() -> Arc<PeerOfferEndpoint> {
+    let material = PeerMaterial::generate().expect("material");
+    Arc::new(PeerOfferEndpoint::new(
+        PeerVerifier::new(material.profile().clone()).expect("verifier"),
+        material.signer(material.profile()).expect("signer"),
+    ))
+}
+
+/// Serve `node`'s end of the call on a socket, and return its address.
+async fn serve(node: &Node, peer: Arc<PeerOfferEndpoint>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address").to_string();
+    let service = BatchDeliveryGrpc::new(node.service.clone(), Some(peer)).into_service();
+    let server = Server::builder().add_service(service);
+    tokio::spawn(server.serve_with_incoming(TcpListenerStream::new(listener)));
+    address
+}
+
+/// One node works the batch and sends each target to the owner of its workflow, with
+/// the request ID that it would send itself.
+#[tokio::test]
+async fn a_batch_reaches_the_workflows_of_other_nodes() {
+    let (cluster, mut targets) = Cluster::with_workflows(8).await;
+    targets.push(WorkflowExecution {
+        workflow_id: "gone-9".to_owned(),
+        run_id: String::new(),
+    });
+    let peer = peer();
+    let b = cluster.node("b", RecordingRuntime::default()).await;
+    let owner = serve(&b, peer.clone()).await;
+    let router = Arc::new(OddsElsewhere(owner));
+    let a = cluster
+        .node_with("a", RecordingRuntime::default(), router, |host| {
+            host.with_forwarder(Arc::new(RemoteBatchTargets::new(peer)))
+        })
+        .await;
+    let request = listed("job", signal(), targets);
+    a.start(request.clone()).await.expect("start");
+    a.finish().await;
+    assert_eq!(a.progress("job").await, (State::Completed, 9, 9, 0));
+    let (at_a, at_b) = (cluster.signalled(&a.runtime), cluster.signalled(&b.runtime));
+    let evens = ["wf-0000", "wf-0002", "wf-0004", "wf-0006"].map(str::to_owned);
+    assert_eq!(sorted(cluster.touched(&a.runtime)), evens);
+    assert_eq!(at_b.len(), 4);
+
+    let row = cluster.stored("job").await.expect("stored");
+    let deleted = cluster.store.delete_batch_operation(&row.version()).await;
+    deleted.expect("delete").applied().expect("current");
+    let alone = cluster.node("c", RecordingRuntime::default()).await;
+    alone.start(request).await.expect("start");
+    alone.finish().await;
+    let sort = |mut calls: Vec<(String, String)>| {
+        calls.sort();
+        calls
+    };
+    assert_eq!(
+        sort(at_a.into_iter().chain(at_b).collect()),
+        sort(cluster.signalled(&alone.runtime))
+    );
+}
+
+/// The owner of a workflow reads from the store whether the batch is still worked
+/// under the caller's lease. A caller that is late, or makes something up, changes
+/// nothing.
+#[tokio::test]
+async fn an_owner_applies_only_what_a_running_batch_asks_for() {
+    let (cluster, _) = Cluster::with_workflows(1).await;
+    let row = left_behind(&cluster, DEFAULT_NAMESPACE_ID, queried("job", signal())).await;
+    let peer = peer();
+    let b = cluster.node("b", RecordingRuntime::default()).await;
+    let owner = serve(&b, peer.clone()).await;
+    let calls = RemoteBatchTargets::new(peer);
+    let asked = ForwardedBatchTarget {
+        batch: row.id(),
+        epoch: row.lease.epoch,
+        target: WorkflowExecutionRef {
+            workflow_id: "wf-0000".to_owned(),
+            run_id: None,
+        },
+    };
+    let limit = Duration::from_secs(20);
+    calls
+        .apply(&owner, &asked, limit)
+        .await
+        .expect("the batch is worked under this lease");
+    assert_eq!(b.runtime.calls().len(), 1);
+
+    let mut later = asked.clone();
+    later.epoch += 1;
+    let mut other_life = asked.clone();
+    other_life.batch.incarnation = Uuid::from_u128(5);
+    let mut unknown = asked.clone();
+    unknown.batch.key = key("other");
+    for refused in [&later, &other_life, &unknown] {
+        let answer = calls.apply(&owner, refused, limit).await;
+        assert!(
+            matches!(answer, Err(EdgeError::ServiceUnavailable(_))),
+            "{answer:?}"
+        );
+    }
+    cluster.store.lapse_batch_operation_lease(&key("job")).await;
+    let answer = calls.apply(&owner, &asked, limit).await;
+    assert!(
+        matches!(answer, Err(EdgeError::ServiceUnavailable(_))),
+        "{answer:?}"
+    );
+    assert_eq!(b.runtime.calls().len(), 1);
+}
+
+/// Takes every target and never answers.
+#[derive(Debug, Default)]
+struct SilentPeer(Notify);
+
+#[async_trait]
+impl BatchTargetForwarder for SilentPeer {
+    async fn apply(&self, _: &str, _: &ForwardedBatchTarget, _: Duration) -> EdgeResult<()> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// Neither a shutdown nor a stop waits for the answer of another node.
+#[tokio::test(start_paused = true)]
+async fn a_batch_that_ends_waits_for_no_other_node() {
+    for shut_down in [true, false] {
+        let (cluster, targets) = Cluster::with_workflows(2).await;
+        let silent = Arc::new(SilentPeer::default());
+        let router = Arc::new(OddsElsewhere("silent:7233".to_owned()));
+        let a = cluster
+            .node_with("a", RecordingRuntime::default(), router, |host| {
+                host.with_forwarder(silent.clone())
+            })
+            .await;
+        a.start(listed("job", signal(), targets))
+            .await
+            .expect("start");
+        silent.0.notified().await;
+        let began = Instant::now();
+        if shut_down {
+            a.shut_down().await;
+        } else {
+            a.stop("job").await.expect("stop");
+            a.finish().await;
+        }
+        assert!(began.elapsed() < Duration::from_millis(100));
+        assert_eq!(cluster.touched(&a.runtime), names(0..1));
+    }
+}
+
+/// A target whose owner can't be reached is retried like any other, and fails by
+/// itself after its last attempt.
+#[tokio::test(start_paused = true)]
+async fn a_target_without_a_reachable_owner_fails_alone() {
+    let (cluster, targets) = Cluster::with_workflows(2).await;
+    let router = Arc::new(OddsElsewhere("nowhere:7233".to_owned()));
+    let a = cluster
+        .node_with("a", RecordingRuntime::default(), router, |host| host)
+        .await;
+    a.start(listed("job", signal(), targets))
+        .await
+        .expect("start");
+    a.finish().await;
+    assert_eq!(a.progress("job").await, (State::Completed, 2, 1, 1));
+}

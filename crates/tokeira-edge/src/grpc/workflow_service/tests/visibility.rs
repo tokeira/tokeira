@@ -386,32 +386,20 @@ async fn schedule_field_with_nul_is_unknown_without_a_registry_read() {
 
 #[tokio::test]
 async fn batch_list_handles_nul_and_preserves_persistence_limits_during_attribute_lookup() {
-    let ctx = crate::BatchDispatchContext {
-        namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
-        namespace_name: "default".into(),
-        identity: "batch".into(),
-        edge_context: crate::EdgeContext {
-            request_id: crate::RequestId::new("list-batch"),
-            claims: None,
-            auth_principal: None,
-            namespace: Some(crate::ResolvedNamespace::default()),
-            received_at: time::OffsetDateTime::UNIX_EPOCH,
-            is_long_poll: false,
-        },
-    };
+    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let online = service(Arc::new(VisibilityQueryService::new(
         InMemoryVisibilityStore::default(),
     )));
-    let page = online
+    let (targets, _) = online
         .inner
-        .list_workflows_batch_internal(&ctx, Some(r"WorkflowId = 'a\0b'".into()), None)
+        .list_workflows_batch_internal(namespace_id, Some(r"WorkflowId = 'a\0b'".into()), b"", 10)
         .await
         .unwrap();
-    assert!(page.executions.is_empty());
+    assert!(targets.is_empty());
     let error = FailingStore::AtCapacity
         .service()
         .inner
-        .list_workflows_batch_internal(&ctx, Some("Custom = 1".into()), None)
+        .list_workflows_batch_internal(namespace_id, Some("Custom = 1".into()), b"", 10)
         .await
         .unwrap_err();
     assert!(matches!(error, crate::EdgeError::PersistenceLimitExceeded));

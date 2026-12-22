@@ -59,20 +59,21 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       `pub(crate)`).
     - _Requirements: 4.1, 4.2_
     - DONE 2026-12-12. `list_batch_request_to_edge` maps the page size; pinned by
-      `property_a_default_list_returns_every_job_up_to_the_cap`.
+      `property_a_page_size_out_of_range_means_a_full_page`.
   - [x] 1.8 Property test: Property 4 — a default list returns every job up to the cap
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 4: a default list returns every job up to the cap`
     - _Requirements: 4.1_
-    - DONE 2026-12-12. `property_a_default_list_returns_every_job_up_to_the_cap` in
-      `translate/batch.rs`.
+    - DONE. `property_a_page_size_out_of_range_means_a_full_page` in `translate/batch.rs`
+      covers the size, and `property_pages_show_every_batch_once_in_order` in
+      `batch_engine/tests.rs` the pages and their order.
   - [x] 1.9 Retry a failed item before counting it
     - Pure `classify` over `(EdgeResult<()>, &BatchOperationParams)`; in-place loop with
       pacing on every attempt; `ITEM_RETRY_LIMIT = 50` with its ground-truth comment;
       NOT_FOUND counts as complete; reset with no workflow task is non-retryable; stop
       retrying on cancellation; every attempt for one item keeps one request ID.
     - _Requirements: 5.1–5.8_
-    - DONE 2026-12-12. `classify`, `run_item` and `run_items` in `batch_engine.rs`; pinned by
-      `classify_follows_the_batcher`, `property_item_counts_follow_the_attempt_outcomes`
+    - DONE 2026-12-12. `classify` and `run_item` in `batch_engine.rs`; pinned by
+      `classify_follows_the_batcher`, `property_a_page_counts_whole_or_not_at_all`
       and, through the service, `a_busy_signal_is_retried_with_the_same_request_id`.
   - [x] 1.9a Retry a load refusal inside one attempt
     - `call_with_client_retry` with `ITEM_ATTEMPT_TIMEOUT = 30 s` and the two client
@@ -88,7 +89,7 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 5a: retries inside an attempt follow the client timings`
     - _Requirements: 5.9_
     - DONE 2026-12-12. `property_retries_inside_an_attempt_follow_the_client_timings` in
-      `batch_engine.rs`.
+      `batch_engine/tests.rs`.
   - [x] 1.9c Send the batch's reason on terminate; start options batches the merge refuses
     - The terminate arm passes the entry's `reason`; remove the start-time `merge_fault`
       refusal in `translate/batch.rs`, so the item's own options update refuses; update
@@ -97,7 +98,7 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - _Requirements: 16.1, 16.2, 16.3_
     - DONE 2026-12-12. The options faults travel with the batch as `BatchOptionsFaults` and each
       item raises them in the update's order. Pinned by
-      `a_terminate_batch_sends_its_reason`,
+      `a_terminate_batch_sends_its_reason_and_a_cancel_batch_none`,
       `a_batchs_options_operation_reads_the_mask_as_the_call_does` and
       `an_options_batch_the_merge_refuses_fails_each_item_after_51_attempts`.
   - [x] 1.10 Property test: Property 5 — item counts follow the attempt outcomes
@@ -106,9 +107,9 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       options merge's `INVALID_ARGUMENT`.
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 5: item counts follow the attempt outcomes`
     - _Requirements: 5.1–5.6, 5.8, 16.3_
-    - DONE 2026-12-12. `property_item_counts_follow_the_attempt_outcomes` in
-      `batch_engine.rs`; the request ID is pinned through the service by
-      `a_busy_signal_is_retried_with_the_same_request_id`.
+    - DONE. `property_a_page_counts_whole_or_not_at_all` in `batch_engine/tests.rs`. The
+      request IDs are pinned by `each_target_keeps_its_request_id_for_the_life_of_the_job`
+      and, through the service, by `a_busy_signal_is_retried_with_the_same_request_id`.
   - [x] 1.11 Changelog fragment and transport-spec cross-reference
     - One `fixed` fragment for the batch types, selector, echo, texts, paging and retries;
       one `fixed` fragment for the terminate reason and the options-batch start.
@@ -354,3 +355,69 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       polling, admission, rejection metrics and background capacity.
       A peer that ignores the marker leaves a queued task for a worker.
     - _Requirements: 6.6–6.13_
+
+- [x] 6. Durable batches
+  - [x] 6.1 Store a batch, its request and its lease
+    - `V137` and `V138`; `BatchOperationRepository` for DSQL and in memory; the request
+      split into parts; every write conditional on the incarnation, and on the version or
+      the lease's epoch.
+    - _Requirements: 17.1, 17.7, 17.9, 17.18, 17.19_
+    - DONE. One contract runs on both stores: `memory_batch_operation_contract`, and
+      `dsql_batch_operation_contract` in the live suite, where two writers also race.
+      `a_stored_request_keeps_its_bytes` and `a_stored_record_keeps_its_bytes` pin the
+      stored forms.
+  - [x] 6.2 Hold a lease by the node's own clock
+    - `RecordLease` (the store's rules) and `HeldLease` (the holder's), neither tied to
+      batches: 30 seconds, renewed every 10, no sending in the last 10.
+    - Tag: `// Feature: v132-batch-operations-and-workers, Property 5b: only the newest claim ever holds the lease`
+    - _Requirements: 17.7_
+    - DONE. `only_the_newest_claim_ever_holds_the_lease` in
+      `crates/tokeira-storage/src/record_lease.rs`, and the tests of
+      `crates/tokeira-runtime/src/record_lease.rs`, such as
+      `renewals_every_ten_seconds_keep_a_lease_through_long_work` and
+      `one_renewal_without_an_answer_costs_nothing_and_two_pause_the_work`.
+  - [x] 6.3 Work a batch page by page and record each page
+    - `BatchHost` and `BatchJob` in `crates/tokeira-edge/src/batch_engine/`; five targets
+      at a time; counts and cursor in one write after the page; look-ups repeated until
+      they answer.
+    - _Requirements: 17.9–17.11, 17.13, 17.14, 17.20_
+    - DONE. `a_batch_goes_on_from_its_last_finished_page`,
+      `a_target_that_closed_before_its_page_was_recorded_is_left_alone`,
+      `a_long_list_is_worked_once_in_its_order`, `a_query_is_read_page_by_page`,
+      `a_batch_outwaits_visibility`, `a_batch_fails_on_a_query_that_visibility_refuses`,
+      `a_page_is_recorded_once_through_lost_writes`, `a_batch_acts_in_the_name_of_the_server`
+      and `a_batch_starts_fifty_attempts_a_second_and_runs_five_at_a_time`.
+  - [x] 6.4 Continue the batches of a node that is gone, and delete old ones
+    - `BatchHost::sweep`: 1,000 rows a tick, with a cursor.
+    - _Requirements: 17.7, 17.8, 17.18, 17.19_
+    - DONE. `a_batch_whose_node_died_goes_on_elsewhere`,
+      `a_page_that_outlasts_the_lease_stays_with_its_node`,
+      `a_node_that_lost_a_batch_leaves_it_alone`,
+      `a_node_leaves_a_later_batch_of_the_same_name_alone`,
+      `a_large_request_outlives_its_node`,
+      `a_finished_batch_is_deleted_after_the_retention`,
+      `a_deleted_namespace_takes_its_batches_with_it` and
+      `a_batch_without_a_namespace_is_deleted`.
+  - [x] 6.5 Start, stop, describe and list from any node
+    - _Requirements: 4.3, 4.4, 17.1–17.6_
+    - DONE. `a_batch_is_visible_while_it_runs_and_its_job_id_is_taken`,
+      `a_batch_is_stopped_from_any_node`, `a_start_without_an_answer_is_unavailable`,
+      `property_pages_show_every_batch_once_in_order` and
+      `a_list_refuses_a_token_it_did_not_give`.
+  - [x] 6.6 Apply a target on the node that owns its workflow
+    - `BatchDelivery.ApplyBatchTarget`, with a token purpose and handler slots of its own.
+    - _Requirements: 17.12_
+    - DONE. `a_batch_reaches_the_workflows_of_other_nodes`,
+      `an_owner_applies_only_what_a_running_batch_asks_for`,
+      `a_batch_that_ends_waits_for_no_other_node`,
+      `a_target_without_a_reachable_owner_fails_alone`, `a_busy_owner_lets_calls_wait` and
+      `answers_keep_their_meaning_across_nodes`.
+  - [x] 6.7 Share one pace while the node is overloaded
+    - `NodePace` in `batch_engine/pace.rs`, which follows `StartLimit::is_open`.
+    - _Requirements: 2.10, 17.15–17.17_
+    - DONE. `batches_share_one_pace_until_the_node_recovers`,
+      `one_batch_keeps_its_pace_on_an_overloaded_node`,
+      `a_limit_in_shadow_mode_shares_the_pace_and_no_limit_does_not`,
+      `waiting_for_the_shared_pace_costs_a_target_nothing`,
+      `a_small_batch_finishes_beside_a_large_one` and
+      `a_stop_ends_the_wait_for_the_shared_pace`.

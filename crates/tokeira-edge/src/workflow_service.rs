@@ -47,14 +47,13 @@ use tokeira_proto::{
     },
 };
 use tokeira_runtime::{
-    ActivityTokenResolutionError, AdmittedUpdateRequest, BatchActivityOptionsPatch, BatchError,
-    BatchOperationEntry, BatchOperationStore, BatchProgressCounters, BatchResetTarget,
-    BufferedQueryRegistry, CreateDeployment, CreateVersion, DeleteDeployment, DeleteVersion,
-    DeleteWorkflowRequest, DeploymentPage, DeploymentView, DescribeVersion, InMemoryBroker,
-    ListDeployments, MultiOperationError, MultiOperationResult, NexusQueueKey, NexusTask,
-    NexusTaskBroker, NexusTaskCorrelation, NexusTaskToken, NexusWorkflowTaskKind, QueryResult,
-    RegisterPolledDeployment, ResetWorkflowResult, SchedulePatch, ScheduleStore, SetCurrent,
-    SetCurrentOutcome, SetManager, SetManagerOutcome, SetRamping, SetRampingOutcome,
+    ActivityTokenResolutionError, AdmittedUpdateRequest, BatchActivityOptionsPatch,
+    BatchResetTarget, BufferedQueryRegistry, CreateDeployment, CreateVersion, DeleteDeployment,
+    DeleteVersion, DeleteWorkflowRequest, DeploymentPage, DeploymentView, DescribeVersion,
+    InMemoryBroker, ListDeployments, MultiOperationError, MultiOperationResult, NexusQueueKey,
+    NexusTask, NexusTaskBroker, NexusTaskCorrelation, NexusTaskToken, NexusWorkflowTaskKind,
+    QueryResult, RegisterPolledDeployment, ResetWorkflowResult, SchedulePatch, ScheduleStore,
+    SetCurrent, SetCurrentOutcome, SetManager, SetManagerOutcome, SetRamping, SetRampingOutcome,
     SignalWithStartResult, StartWorkflowResult, StartedActivityTask, StartedWorkflowTask,
     TaskQueueConfigEntry, TaskQueueConfigKey, TaskQueueConfigKind, TaskQueueConfigStore,
     TaskQueueConfigStoreError, TaskQueueVersioningView, UpdateActivitiesOptionsRequest,
@@ -64,22 +63,26 @@ use tokeira_runtime::{
     WorkflowActivation, WorkflowDeletion, WorkflowDeletionNotFound, WorkflowExecution,
 };
 use tokeira_storage::{
-    AttributedHistoryEvent, ConflictToken, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
-    RunRepository, WorkerTaskProvenance, WorkerTaskProvenanceError, WorkerTaskProvenanceStore,
+    AttributedHistoryEvent, BatchCursor, BatchOperationKey, BatchOperationRecord,
+    BatchOperationState, BatchStop, ConflictToken, DeploymentKey, DeploymentName,
+    DeploymentTaskQueueType, NewBatchOperation, RunRepository, StoredBatchRequest,
+    WorkerTaskProvenance, WorkerTaskProvenanceError, WorkerTaskProvenanceStore,
     worker_task_token_digest,
 };
 use tokeira_types::{
-    ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, ExecutionStatus, HeartbeatStore,
-    Payload, Payloads, QueueKey, RequestContext, RequestId, RunId, RunKey, TaskKind, TaskQueueName,
-    WorkerIdentity, WorkerInstanceKey, WorkflowId,
+    ActivityTaskToken, BuildId, DeploymentId, EventPrincipal, ExecutionRef, ExecutionStatus,
+    HeartbeatStore, Payload, Payloads, QueueKey, RequestContext, RequestId, RunId, RunKey,
+    TaskKind, TaskQueueName, WorkerIdentity, WorkerInstanceKey, WorkflowId,
 };
 use uuid::Uuid;
 
 use crate::{
-    batch_engine::{resolve_reset_target_from_history, run_batch_operation},
+    batch_engine::{
+        BatchHost, BatchStopOutcome, LoadedBatch, resolve_reset_target_from_history, store_error,
+    },
     chasm_activity::{ActivityBridge, ActivityTaskToken as StandaloneToken, PolledActivityTask},
     errors::{EdgeError, EdgeResult, NAMESPACE_STATES_DEFAULT},
-    grpc::tracing_interceptor,
+    grpc::{tracing_interceptor, translate::MAX_ID_LENGTH_LIMIT},
     history_wait::HistoryWaitRegistry,
     interceptors::{Action, EdgeContext, EdgeInterceptors, cross_namespace_commands_enabled},
     long_poll::{LongPollGate, LongPollPermit, activity_poll_cap, task_poll_cap},
@@ -92,7 +95,7 @@ use crate::{
     operator_service::{ClusterInfo, OperatorApi, SearchAttributeDefinition},
     pending_queries::{LEGACY_QUERY_ID, PendingQueryStore},
     poller_registry::{ActivePoller, PollerRegistry},
-    routing::{EdgeRouter, ensure_local},
+    routing::{EdgeRouter, RouteTarget, ensure_local},
     scoped_worker_session::{
         ScopedWorkerPollSession, ScopedWorkerSessionKey, ScopedWorkerSessionRegistry,
     },
@@ -168,24 +171,41 @@ fn activity_offer_requires_rule_evaluation(_crud_gate_at_poll_admission: bool) -
     true
 }
 
+/// Whose call an attempt at one target of a batch is.
 #[derive(Clone, Debug)]
 pub struct BatchDispatchContext {
+    /// The namespace the batch runs in.
     pub namespace_id: tokeira_types::NamespaceId,
+    /// Its name, for messages.
     pub namespace_name: String,
+    /// Recorded as the caller of each change.
     pub identity: String,
-    pub edge_context: EdgeContext,
+    /// The principal its events carry, if they carry one.
+    pub principal: Option<EventPrincipal>,
+    /// Shared by every attempt at the target, so that its run applies one of them.
+    pub request_id: RequestId,
+}
+
+impl BatchDispatchContext {
+    /// The context of a call made at `now`.
+    pub(crate) fn request(&self, now: OffsetDateTime) -> RequestContext {
+        RequestContext {
+            request_id: self.request_id.clone(),
+            caller_identity: Some(self.identity.clone()),
+            principal: self.principal.clone(),
+            received_at: now,
+        }
+    }
 }
 
 /// One workflow's reset in a batch reset: what the batch carries for every
-/// workflow, with the fork event and request id resolved for this one.
+/// workflow, with the fork event resolved for this one.
 #[derive(Debug)]
 pub(crate) struct BatchResetItem<'a> {
     /// The workflow-task event the reset forks after.
     pub(crate) fork_event_id: i64,
     /// The batch's reason, recorded on the reset.
     pub(crate) reason: String,
-    /// The id the runtime deduplicates this reset by.
-    pub(crate) request_id: String,
     /// Whether the reset leaves signals out of its reapply.
     pub(crate) reapply_exclude_signal: bool,
     /// Whether the reset leaves updates out of its reapply.
@@ -1644,7 +1664,7 @@ pub struct WorkflowService {
     schedule_store: Arc<ScheduleStore>,
     task_queue_config_store: Arc<dyn TaskQueueConfigStore>,
     worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore>,
-    batch_store: Arc<BatchOperationStore>,
+    batches: Arc<BatchHost>,
     workflow_rules: WorkflowRuleStore,
     task_queue_rate_limiter: TaskQueueRateLimiter,
     /// Fixture-only replacement for the workflow-pause gate. Production and
@@ -2147,7 +2167,7 @@ impl WorkflowService {
             Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
             Arc::new(ScheduleStore::default()),
             Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
-            Arc::new(BatchOperationStore::default()),
+            Arc::new(BatchHost::default()),
         )
     }
 
@@ -2186,7 +2206,7 @@ impl WorkflowService {
             Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
             Arc::new(ScheduleStore::default()),
             Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
-            Arc::new(BatchOperationStore::default()),
+            Arc::new(BatchHost::default()),
         )
     }
 
@@ -2225,7 +2245,7 @@ impl WorkflowService {
             Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
             Arc::new(ScheduleStore::default()),
             Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
-            Arc::new(BatchOperationStore::default()),
+            Arc::new(BatchHost::default()),
         )
     }
 
@@ -2249,7 +2269,7 @@ impl WorkflowService {
         heartbeat_store: Arc<dyn HeartbeatStore>,
         schedule_store: Arc<ScheduleStore>,
         task_queue_config_store: Arc<dyn TaskQueueConfigStore>,
-        batch_store: Arc<BatchOperationStore>,
+        batches: Arc<BatchHost>,
     ) -> Self {
         let workflow_rules = WorkflowRuleStore::new(repo.clone());
         Self {
@@ -2277,7 +2297,7 @@ impl WorkflowService {
             schedule_store,
             task_queue_config_store,
             worker_task_provenance: Arc::new(tokeira_storage::InMemoryStore::default()),
-            batch_store,
+            batches,
             workflow_rules,
             task_queue_rate_limiter: TaskQueueRateLimiter::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -2753,8 +2773,9 @@ impl WorkflowService {
         self.task_queue_config_store.clone()
     }
 
-    pub fn batch_store(&self) -> Arc<BatchOperationStore> {
-        self.batch_store.clone()
+    /// This node's part in batch operations.
+    pub fn batches(&self) -> &Arc<BatchHost> {
+        &self.batches
     }
 
     /// Return the shared namespace workflow-rule registry.
@@ -4083,40 +4104,35 @@ impl WorkflowService {
         .await
     }
 
-    /// Admit an already translated batch under the same policy as a wire request.
-    pub async fn start_batch_operation(
-        &self,
-        headers: &HeaderMap,
-        req: crate::translate::batch::StartBatchOperationRequest,
-    ) -> EdgeResult<()> {
-        let ctx = self
-            .admit_request(
-                headers,
-                Some(&req.namespace),
-                Action::StartBatchOperation,
-                false,
-            )
-            .await?;
-        self.start_batch_operation_admitted(headers, req, ctx).await
-    }
-
-    /// Use the caller admitted before batch translation for attribution and
-    /// dispatch, so policy cannot change between validation and the write.
+    /// Start the batch that `start_request`, the call as it arrived, translates to.
+    /// `ctx` is the admission from before the translation, so policy can't change
+    /// between the checks and the write.
     pub(crate) async fn start_batch_operation_admitted(
         &self,
         headers: &HeaderMap,
-        req: crate::translate::batch::StartBatchOperationRequest,
+        start_request: Vec<u8>,
+        request: crate::translate::batch::StartBatchOperationRequest,
         ctx: EdgeContext,
     ) -> EdgeResult<()> {
-        let namespace_label = req.namespace.clone();
+        let namespace_label = request.namespace.clone();
+        let namespace = request.namespace.clone();
         self.observe_edge_call(
             headers,
             "start_batch_operation",
             Some(namespace_label.as_str()),
             None,
             async move {
-                let namespace_id = ctx.namespace_id()?;
-                let identity = if req.operation_params.identity().trim().is_empty() {
+                // The job ID is a workflow ID in v1.32.0, and history refuses a longer
+                // one (service/history/api/create_workflow_util.go,
+                // common/dynamicconfig/constants.go:494-496 @ v1.32.0).
+                if request.job_id.0.len() > MAX_ID_LENGTH_LIMIT {
+                    return Err(EdgeError::BadRequest(
+                        "WorkflowId exceeds length limit.".to_owned(),
+                    ));
+                }
+                crate::text_admission::check_text("JobId", &request.job_id.0)
+                    .map_err(EdgeError::BadRequest)?;
+                let identity = if request.operation_params.identity().trim().is_empty() {
                     ctx.claims
                         .as_ref()
                         .map(|claims| claims.subject.clone())
@@ -4127,51 +4143,58 @@ impl WorkflowService {
                         // durable attribution principal.
                         .unwrap_or_else(|| "root".to_owned())
                 } else {
-                    req.operation_params.identity().to_string()
+                    request.operation_params.identity().to_owned()
                 };
-                let cancellation_token = tokio_util::sync::CancellationToken::new();
-                let entry = BatchOperationEntry {
-                    job_id: req.job_id.clone(),
-                    namespace_id,
-                    operation_type: req.operation_type,
-                    operation_params: req.operation_params,
-                    state: tokeira_runtime::BatchOperationState::Running,
-                    start_time: self.clock().now(),
-                    close_time: None,
-                    counters: Arc::new(BatchProgressCounters::default()),
-                    visibility_query: req.visibility_query,
-                    executions: req.executions,
-                    reason: req.reason,
-                    identity: identity.clone(),
-                    max_operations_per_second: req.max_operations_per_second,
-                    cancellation_token: cancellation_token.clone(),
-                    stop_reason: None,
-                    stop_identity: None,
+                let principal = ctx.event_principal();
+                let batch = LoadedBatch::new(request, identity.clone(), principal.as_ref());
+                let new = NewBatchOperation {
+                    key: BatchOperationKey {
+                        namespace_id: ctx.namespace_id()?,
+                        job_id: batch.request.job_id.0.clone(),
+                    },
+                    owner: self.batches.node().to_owned(),
+                    request: StoredBatchRequest {
+                        start_request,
+                        identity,
+                        principal,
+                    },
+                    record: BatchOperationRecord {
+                        incarnation: self.identities().next_uuid(),
+                        operation_type: batch.request.operation_type,
+                        state: BatchOperationState::Running,
+                        start_time: self.clock().now(),
+                        close_time: None,
+                        // A query's targets are counted once the batch runs.
+                        total: batch
+                            .request
+                            .executions
+                            .as_ref()
+                            .map(|targets| targets.len() as u64),
+                        completed: 0,
+                        failed: 0,
+                        cursor: BatchCursor::default(),
+                        stop: None,
+                    },
                 };
-                self.batch_store
-                    .create(entry)
-                    .map_err(|err| batch_error_to_edge(err, &req.namespace, &req.job_id))?;
-
-                let dispatch_ctx = BatchDispatchContext {
-                    namespace_id,
-                    namespace_name: req.namespace,
-                    identity,
-                    edge_context: ctx,
-                };
-                self.interceptors.spawn_request(run_batch_operation(
-                    self.batch_store.clone(),
-                    self.clone(),
-                    dispatch_ctx,
-                    namespace_id,
-                    req.job_id,
-                    cancellation_token,
-                ));
-                Ok(())
+                let started = self
+                    .batches
+                    .start(self, &new, batch)
+                    .await
+                    .map_err(store_error)?;
+                if started {
+                    Ok(())
+                } else {
+                    Err(EdgeError::BatchOperationAlreadyExists {
+                        namespace,
+                        job_id: new.key.job_id,
+                    })
+                }
             },
         )
         .await
     }
 
+    /// Stop a running batch, whichever node works it.
     pub async fn stop_batch_operation(
         &self,
         headers: &HeaderMap,
@@ -4193,14 +4216,34 @@ impl WorkflowService {
                         false,
                     )
                     .await?;
-                self.batch_store
-                    .stop(ctx.namespace_id()?, &req.job_id, req.reason, req.identity)
-                    .map_err(|err| batch_error_to_edge(err, &req.namespace, &req.job_id))
+                let key = BatchOperationKey {
+                    namespace_id: ctx.namespace_id()?,
+                    job_id: req.job_id.0,
+                };
+                let stop = BatchStop {
+                    reason: req.reason,
+                    identity: req.identity,
+                };
+                let stopped = self.batches.stop(&key, &stop, self.clock().now()).await?;
+                match stopped {
+                    BatchStopOutcome::Stopped => Ok(()),
+                    // v1.32.0 stops a batch by terminating its workflow
+                    // (service/frontend/workflow_handler.go:6061-6076;
+                    // service/history/consts/const.go:50-51 @ v1.32.0).
+                    BatchStopOutcome::Finished => Err(EdgeError::NotFound(
+                        "workflow execution already completed".to_owned(),
+                    )),
+                    BatchStopOutcome::NotFound => Err(EdgeError::BatchOperationNotFound {
+                        namespace: req.namespace,
+                        job_id: key.job_id,
+                    }),
+                }
             },
         )
         .await
     }
 
+    /// Describe a batch, whichever node works it.
     pub async fn describe_batch_operation(
         &self,
         headers: &HeaderMap,
@@ -4222,14 +4265,23 @@ impl WorkflowService {
                         false,
                     )
                     .await?;
-                self.batch_store
-                    .describe(ctx.namespace_id()?, &req.job_id)
-                    .map_err(|err| batch_error_to_edge(err, &req.namespace, &req.job_id))
+                let key = BatchOperationKey {
+                    namespace_id: ctx.namespace_id()?,
+                    job_id: req.job_id.0,
+                };
+                self.batches
+                    .describe(&key)
+                    .await?
+                    .ok_or(EdgeError::BatchOperationNotFound {
+                        namespace: req.namespace,
+                        job_id: key.job_id,
+                    })
             },
         )
         .await
     }
 
+    /// List a namespace's batches, whichever nodes work them.
     pub async fn list_batch_operations(
         &self,
         headers: &HeaderMap,
@@ -4251,29 +4303,85 @@ impl WorkflowService {
                         false,
                     )
                     .await?;
-                Ok(self
-                    .batch_store
-                    .list(ctx.namespace_id()?, req.page_size, &req.next_page_token))
+                self.batches
+                    .list(ctx.namespace_id()?, req.page_size, &req.next_page_token)
+                    .await
             },
         )
         .await
     }
 
-    pub(crate) async fn list_workflows_batch_internal(
+    /// How long the namespace keeps what has closed. `None` once the namespace itself
+    /// is gone.
+    pub(crate) async fn batch_retention(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+    ) -> Result<Option<time::Duration>> {
+        let namespace = self
+            .namespaces
+            .load_by_id(&namespace_id.0.to_string())
+            .await?;
+        Ok(namespace.map(|namespace| namespace.retention))
+    }
+
+    /// Which node owns the workflow of a batch's target now.
+    pub(crate) async fn route_batch_target(
         &self,
         ctx: &BatchDispatchContext,
+        target: &tokeira_runtime::WorkflowExecutionRef,
+    ) -> EdgeResult<RouteTarget> {
+        self.router
+            .route_workflow(ctx.namespace_id, &target.workflow_id)
+            .await
+    }
+
+    /// Count the targets a batch's query finds.
+    pub(crate) async fn count_workflows_batch_internal(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
         query: Option<String>,
-        next_page_token: Option<String>,
-    ) -> EdgeResult<ListWorkflowExecutionsResponse> {
-        self.visibility
-            .list_workflows(ListWorkflowExecutionsRequest {
-                namespace: ctx.namespace_id.0.to_string(),
+    ) -> EdgeResult<u64> {
+        let counted = self
+            .visibility
+            .count_workflows(CountWorkflowExecutionsRequest {
+                namespace: namespace_id.0.to_string(),
                 query,
-                page_size: 100,
-                next_page_token,
             })
             .await
-            .map_err(EdgeError::from)
+            .map_err(EdgeError::from)?;
+        Ok(u64::try_from(counted.total_count).unwrap_or_default())
+    }
+
+    /// Read one page of the targets a batch's query finds, and the token of the next.
+    pub(crate) async fn list_workflows_batch_internal(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        query: Option<String>,
+        page_token: &[u8],
+        page_size: usize,
+    ) -> EdgeResult<(Vec<tokeira_runtime::WorkflowExecutionRef>, Option<Vec<u8>>)> {
+        let next_page_token = String::from_utf8(page_token.to_vec())
+            .map_err(|_| EdgeError::BadRequest("a batch's page token is not text".to_owned()))?;
+        let page = self
+            .visibility
+            .list_workflows(ListWorkflowExecutionsRequest {
+                namespace: namespace_id.0.to_string(),
+                query,
+                page_size,
+                next_page_token: Some(next_page_token).filter(|token| !token.is_empty()),
+            })
+            .await
+            .map_err(EdgeError::from)?;
+        let targets = page
+            .executions
+            .into_iter()
+            .map(|execution| tokeira_runtime::WorkflowExecutionRef {
+                workflow_id: execution.workflow_id,
+                run_id: Some(execution.run_id.0.to_string()),
+            })
+            .collect();
+        let next = page.next_page_token.filter(|token| !token.is_empty());
+        Ok((targets, next.map(String::into_bytes)))
     }
 
     pub(crate) async fn terminate_workflow_batch_internal(
@@ -4290,6 +4398,7 @@ impl WorkflowService {
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
+        let now = self.clock().now();
         let outcome = self
             .runtime
             .terminate_workflow(
@@ -4303,8 +4412,8 @@ impl WorkflowService {
                     details,
                     identity,
                     links: Vec::new(),
-                    request: batch_request_context(ctx),
-                    now: self.clock().now(),
+                    request: ctx.request(now),
+                    now,
                 },
             )
             .await
@@ -4325,6 +4434,7 @@ impl WorkflowService {
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
+        let now = self.clock().now();
         let outcome = self
             .runtime
             .cancel_workflow(
@@ -4340,8 +4450,8 @@ impl WorkflowService {
                     external_initiator: None,
                     external_initiated_event_id: 0,
                     links: Vec::new(),
-                    request: batch_request_context(ctx),
-                    now: self.clock().now(),
+                    request: ctx.request(now),
+                    now,
                 },
             )
             .await
@@ -4364,6 +4474,7 @@ impl WorkflowService {
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
+        let now = self.clock().now();
         let outcome = self
             .runtime
             .signal_workflow(
@@ -4373,8 +4484,8 @@ impl WorkflowService {
                     input,
                     header: None,
                     links: Vec::new(),
-                    request: batch_request_context(ctx),
-                    now: self.clock().now(),
+                    request: ctx.request(now),
+                    now,
                 },
             )
             .await
@@ -4396,13 +4507,14 @@ impl WorkflowService {
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
+        let now = self.clock().now();
         let deletion = self
             .runtime
             .delete_workflow(
                 run_key,
                 DeleteWorkflowRequest {
-                    request: batch_request_context(ctx),
-                    now: self.clock().now(),
+                    request: ctx.request(now),
+                    now,
                     // A batch purges each run before it deletes the next, so
                     // the work it leaves queued stays bounded.
                     purge_inline: true,
@@ -4482,7 +4594,6 @@ impl WorkflowService {
         let BatchResetItem {
             fork_event_id,
             reason,
-            request_id,
             reapply_exclude_signal,
             reapply_exclude_update,
             reapply_exclude_all,
@@ -4520,6 +4631,7 @@ impl WorkflowService {
             )
             .await?;
         let new_run_id = RunId(self.identities().next_uuid());
+        let now = self.clock().now();
         let result = self
             .runtime
             .reset_workflow(
@@ -4534,13 +4646,8 @@ impl WorkflowService {
                     // The runtime reads the current pointer when it admits the reset.
                     expected_current_run_key: None,
                     reason,
-                    // The item's own id, not the batch request's: the runtime
-                    // deduplicates a reset by it.
-                    request: RequestContext {
-                        request_id: RequestId(request_id),
-                        ..batch_request_context(ctx)
-                    },
-                    now: self.clock().now(),
+                    request: ctx.request(now),
+                    now,
                 },
             )
             .await
@@ -4603,7 +4710,7 @@ impl WorkflowService {
                     reset_attempts,
                     reset_heartbeat,
                     jitter,
-                    request: batch_request_context(ctx),
+                    request: ctx.request(now),
                     now,
                 },
             )
@@ -4675,7 +4782,7 @@ impl WorkflowService {
                 run_key,
                 versioning_override,
                 priority,
-                batch_request_context(ctx),
+                ctx.request(self.clock().now()),
                 implied_pin,
                 reactivation,
             )
@@ -4713,7 +4820,7 @@ impl WorkflowService {
                     retry_policy: patch.retry_policy,
                     priority: patch.priority,
                     restore_original_options: patch.restore_original_options,
-                    request: batch_request_context(ctx),
+                    request: ctx.request(now),
                     now,
                 },
             )
@@ -5000,7 +5107,7 @@ impl WorkflowService {
             Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
             Arc::new(ScheduleStore::default()),
             Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
-            Arc::new(BatchOperationStore::default()),
+            Arc::new(BatchHost::default()),
         )
     }
 
@@ -10941,6 +11048,8 @@ impl WorkflowService {
 #[async_trait]
 impl crate::operator_service::NamespaceDeletionApi for WorkflowService {
     async fn reclaim_namespace_runs(&self, namespace_id: tokeira_types::NamespaceId) -> Result<()> {
+        // First, so that no batch goes on working on runs that are being deleted.
+        self.batches.delete_namespace(namespace_id).await?;
         loop {
             let run_keys = self.repo.list_runs_for_namespace(namespace_id).await?;
             if run_keys.is_empty() {
@@ -11614,16 +11723,6 @@ fn validate_reset_target(history: &[HistoryEvent], fork_event_id: i64) -> EdgeRe
     )))
 }
 
-/// Attribute a batch item to its admitted caller, including the event principal.
-pub(crate) fn batch_request_context(ctx: &BatchDispatchContext) -> RequestContext {
-    RequestContext {
-        request_id: RequestId(ctx.edge_context.request_id.as_str().to_string()),
-        caller_identity: Some(ctx.identity.clone()),
-        principal: ctx.edge_context.event_principal(),
-        received_at: ctx.edge_context.received_at,
-    }
-}
-
 // Even a priority-only mask must resolve an implied version and check
 // membership before reporting a merge error (service/history/api/updateworkflowoptions/api.go:55-91 @ v1.32.0).
 fn options_pin_check(
@@ -11829,24 +11928,6 @@ fn map_workflow_deletion_error(
         };
     }
     EdgeError::from(error)
-}
-
-fn batch_error_to_edge(
-    error: BatchError,
-    namespace: &str,
-    job_id: &tokeira_runtime::JobId,
-) -> EdgeError {
-    match error {
-        BatchError::AlreadyExists => EdgeError::BatchOperationAlreadyExists {
-            namespace: namespace.to_string(),
-            job_id: job_id.0.clone(),
-        },
-        BatchError::NotFound => EdgeError::BatchOperationNotFound {
-            namespace: namespace.to_string(),
-            job_id: job_id.0.clone(),
-        },
-        BatchError::InvalidArgument(message) => EdgeError::BadRequest(message),
-    }
 }
 
 fn workflow_rule_error_to_edge(error: WorkflowRuleError) -> EdgeError {
@@ -13319,7 +13400,8 @@ mod tests {
             namespace_id,
             namespace_name: "default".into(),
             identity: "batch".into(),
-            edge_context: test_edge_context(),
+            principal: None,
+            request_id: tokeira_types::RequestId("item".into()),
         };
         let upper_urn = format!("URN:UUID:{}", run_id.0.to_string().to_uppercase());
         let listed = crate::translate::batch::start_batch_request_to_edge(
@@ -13374,7 +13456,8 @@ mod tests {
             namespace_id,
             namespace_name: "default".into(),
             identity: "batch".into(),
-            edge_context: test_edge_context(),
+            principal: None,
+            request_id: tokeira_types::RequestId("item".into()),
         };
         let item = tokeira_runtime::WorkflowExecutionRef {
             workflow_id: workflow_id.0.clone(),

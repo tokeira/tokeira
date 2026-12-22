@@ -1,0 +1,5 @@
+kind: fixed
+body: A batch operation now reaches workflows that other nodes own, instead of counting them as failures.
+time: 2026-12-22T01:00:00+00:00
+custom:
+    Slice: 46d4ca96-1f02-40a4-9827-0e3d348db064

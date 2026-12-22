@@ -234,8 +234,8 @@ mod tests {
     }
 
     proptest! {
-        // Whatever nodes do, at most one claim holds the lease at a time, and
-        // it is the newest one.
+        // Feature: v132-batch-operations-and-workers, Property 5b: only the newest
+        // claim ever holds the lease, whatever nodes do.
         #[test]
         fn only_the_newest_claim_ever_holds_the_lease(steps in steps()) {
             let mut lease = RecordLease::default();

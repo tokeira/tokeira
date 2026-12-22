@@ -10,7 +10,7 @@ The parts, and what each one is for:
 1. **A mark on the lease row** keeps every older node off a moved shard, whatever an old controller or a late node does.
    A mark on the two ownership claims keeps out an older process running alone.
 2. **The controllers** move the shards, and start only when enough new nodes are running to carry them. A new node takes
-   up to ten side by side.
+   up to ten side by side, and an old node is asked for a shard only when a new node has a place for it.
 3. **The schema grows early and its ledger rows come last.** Older nodes can restart until the first shard moves.
 4. **New run data goes into sections that 0.9.1 skips.** Old nodes can still read a moved run, which they need for work
    between shards and for task discovery.
@@ -35,7 +35,7 @@ What is stated here about 0.9.1 and about the campaign branch comes from reading
 - **`bundle-lease-fence`** and **`single-node-claim`**: the epoch fence, the claim and its waits.
 - **`bounded-visibility-apply`**, whose recovery and ordered-word steps become the background pass.
 - **1.32's durable schedules and batch operations**, so that schedules created on 1.32 survive its restarts. Each has
-  SQL tables of its own: batch operations V137 and V138, schedules the versions after them.
+  SQL tables of its own. Batch operations take V137 and V138, and schedules the versions after V138.
 
 **Non-goals:**
 
@@ -60,6 +60,7 @@ sequenceDiagram
     Op->>C: replace the controllers
     O->>C: reconnect, within 30 s of the old controller's end
     Note over C,O: Placement as before. Run data hasn't changed
+    Note over Op: The last older controller has ended
     Op->>N: start as many new nodes as old ones
     N->>S: prepare the migrations, not in the ledger
     N->>C: ask for the data version, then register
@@ -68,7 +69,8 @@ sequenceDiagram
     Note over C: 30 s later the move begins
     N->>S: record the ledger rows, mark both claims (point of no return)
     loop each shard, ten at once on each new node
-        C->>O: give up this shard
+        C->>O: give up this shard, once a new node has a place for it
+        C->>S: that place is taken
         C->>N: take this shard
         N->>S: marked lease, new epoch, then the sweep
         C-->>O: new route
@@ -243,7 +245,8 @@ pub async fn record_prepared(&self) -> Result<Recorded>;
 
 ### 4. What the store says about the upgrade (`crates/tokeira-storage/src/upgrade_view.rs`)
 
-One read gives every decision below its input. The decisions are pure functions, so the property tests run them without
+One read-only transaction gives every decision below its input, so the leases and the sightings in it are of the same
+moment. The decisions are pure functions, so the property tests run them without
 a store.
 
 ```rust
@@ -254,7 +257,8 @@ pub struct UpgradeView {
     /// Live nodes, from the sightings and from unexpired unmarked leases.
     pub old_nodes: u32,
     pub new_nodes: u32,
-    /// Live new nodes and the places each has free, from the sightings.
+    /// The places each new node has free, for nodes heard from in the last
+    /// 10 seconds.
     pub places_free: BTreeMap<IncarnationId, u32>,
     /// Shards that haven't moved: owner, and whether a controller of this
     /// release hears that owner.
@@ -285,10 +289,16 @@ pub fn stage(view: &UpgradeView, before: &StageSeen, now: Timestamp) -> MoveStag
 
 ### 5. The controller (`crates/tokeira-controller`)
 
-**Sightings.** On registration, and every 10 seconds, a controller writes one `node_sighting` row for each connected
-node: its id, its data version, 0 if it gave none, its places free, and the store's time. While shards move it writes a
-new node's row at once when its places change, by an offer or by a heartbeat. The same write deletes rows older than a
-day.
+**Sightings.** A controller writes one `node_sighting` row for each connected node: its id, its data version, 0 if it
+gave none, its places free, and when it was last heard. It writes on registration and every 10 seconds, and with every
+heartbeat while shards move. A new node then sends a heartbeat at least every 5 seconds, whatever
+`heartbeat_interval_ms` says. The same write deletes rows older than a day.
+
+- **When a node was last heard** is the store's time less the age of the last heartbeat. So a controller that has
+  stopped hearing a node can't make it look alive.
+- **A late write loses.** A new node numbers its streams from its start, and the row keeps the number. A write from an
+  earlier stream is dropped, and the time never goes back. So a node's previous controller can't undo what its present
+  one has written. A 0.9.1 node gives no number, and for it only the time matters.
 
 **Placement.** `compute_desired_placement` becomes a function of the leases, the sightings, the connected nodes and the
 stage:
@@ -296,27 +306,47 @@ stage:
 | Stage | Placement |
 |---|---|
 | `Waiting`, `Settling` | Free shards go to old nodes, as 0.9.1 places them. New nodes get none |
-| `Moving` | Free shards go to new nodes. Each new node with places free is planned to get the next shards, fewest first, and their old owners are asked to give them up |
+| `Moving` | Free shards go to new nodes. Each place that is still free after them is planned for the next shard, nodes with the fewest shards first, and that shard's old owner is asked to give it up |
 | `AllMoved`, `Finished` | Free shards go to new nodes, as today |
 
 - **Places free.** A node recovers ten shards at once (`SHARDS_RECOVERED_AT_ONCE`,
-  `crates/tokeira-runtime/src/recovery.rs`). A shard counts against them from the offer until the node reports that it
-  serves it. Today's heartbeat lists a shard as owned before it is recovered, so 1.32's nodes also report which of their
-  shards serve.
-- **Two controllers work from one plan.** The plan gives each shard that hasn't moved its next owner. It is computed
-  from the lease rows and the sightings alone, in a fixed order, so controllers that read the same rows get the same
-  plan. Free shards come first, so a shard that was given up keeps its place. Each controller then does its own part. It
-  asks the old nodes that it hears, and offers a free shard if it hears the planned owner. So a shard moves from an old
-  node on one controller to a new node on the other.
+  `crates/tokeira-runtime/src/recovery.rs`). The controller that hears the node counts: ten, less the takes that the
+  node lists as under way, less its own offers on this stream that no heartbeat has answered. A heartbeat answers an
+  offer by naming the shard as being taken, as serving or as failed. So one that the node sent before the offer arrived
+  gives no place back. The count is 0 until a stream's first heartbeat, from the moment the node drains or stops, and at
+  once when its stream ends.
+- **A place is taken before it is used.** The controller commits the lower count, and only then sends the offer. Every
+  controller reads leases and sightings in one snapshot. So whoever sees that a shard has moved also sees that its place
+  is gone, and asks for no shard on it.
+- **What that costs.** One more commit of a single row before each batch of offers to a node, at most one for each
+  shard. The shard is silent while it runs. In a live run, commits of whole runs, which write far more, took 70
+  milliseconds at the median and 537 at the 95th percentile (`docs/readiness/outbound-recovery.md`). Task 10.3 records
+  what this one takes.
+- **Two controllers work from one plan.** The plan gives each free place a shard. It is computed from the snapshot
+  alone, in a fixed order, so controllers that read the same rows get the same plan. Free shards come first, so a shard
+  that was given up keeps its place. A shard whose old owner no 1.32 controller hears is left out, so it can't hold a
+  place that nobody can fill. Each controller then does its own part. It asks the old nodes that it hears, and offers a
+  free shard if it hears the planned owner. So a shard moves from an old node on one controller to a new node on the
+  other.
 - **When the rows differ for a moment,** both controllers may offer one shard. One take succeeds, and the other node
-  drops its offer. If the controller of the planned owner has gone, the shard stays free, and after 2 seconds any
-  controller offers it to a new node of its own.
+  says that its take failed. If the controller of the planned owner has gone, the shard stays free, and after 2 seconds
+  any controller offers it to a new node of its own with a place free.
+- **No shard is asked for while another waits.** A place counts only if its node was heard from in the last 10 seconds.
+  And once a controller has seen any shard free for more than 2 seconds, by its own clock, it asks for no other until
+  that one is taken.
+- **What a loss costs.** Those rules make a shard wait only for its own move while no node and no controller is lost or
+  stopped. If a controller's host goes silent, the shards asked for just before, on places of its new nodes, have nobody
+  to offer them. That is up to ten for each of those nodes. The nodes notice within 15 seconds (component 6), connect
+  again about a second later, and get the shards from the controller that their address then leads to. If a new node is
+  lost or stopped, up to ten shards that were given up for it wait for places on the others, about one sweep. A shard of
+  a lost old node goes before those that still serve, so a shard asked for at that moment can wait as well.
 - **An old node that no 1.32 controller hears** can't be asked. Its shards stay where they are and are served. After a
   minute without a move the new nodes name them (component 7). They move when the operator stops the older controller or
   that node.
 - **The pass** runs again when a heartbeat reports that a shard was given up, and at most 250 milliseconds later in any
   case while shards move. Otherwise it keeps its 5 seconds. A released shard is offered on the next pass, because a
-  released row counts as free (component 2).
+  released row counts as free (component 2). Reserving places is for the move only. At other times nobody is asked to
+  give up a shard for another node, so there is nothing to reserve for.
 
 **Routes.** `subscribe_routing` keeps the stream open. It sends the snapshot, then each change at once. For a shard
 between owners it names the next owner, and `RefreshBundle` does the same. 0.9.1's client applies such updates already
@@ -338,9 +368,11 @@ would then work on standalone activities unheard by anybody.
 
 - `rpc DescribeController(DescribeControllerRequest) returns (DescribeControllerResponse)`, with the controller's
   `data_version`. 0.9.1 answers UNIMPLEMENTED;
-- `RuntimeRegistration.data_version`;
+- `RuntimeRegistration.data_version`, and `RuntimeRegistration.stream`, the number of the stream since the node started;
 - `DesiredPlacementDirective.data_version`, the sending controller's;
-- `RuntimeHeartbeat.serving_bundles`.
+- `RuntimeHeartbeat.serving_bundles`, `taking_bundles` and `failed_bundles`: the shards that answer, those being taken,
+  and those whose take has failed since the last heartbeat. Today's `owned_bundles` lists a shard before it is
+  recovered.
 
 ### 6. The membership client of a node (`crates/tokeira-runtime/src/membership.rs`)
 
@@ -356,12 +388,27 @@ The stream's loop hands each offered shard to a task of its own, up to ten at on
 heartbeats. A shard that is already being taken isn't taken twice. So each shard is silent for its own take and sweep,
 and the node stays live in the sightings while it sweeps.
 
-- **A refused take** ends that task and nothing else. The next heartbeat doesn't list the shard, and the controller
-  plans again.
+- **A refused or failed take** ends that task and nothing else. The node names the shard in a heartbeat at once, and the
+  controller gives the place back and plans again.
 - **The wait before reconnecting** starts from its shortest after a stream on which a directive arrived. It doubles only
   while no stream works.
 - **A stream that ends without an error** is reconnected like any other. `MembershipClient::run` returns only when the
   node stops.
+- **A controller whose host has gone silent** is found by a ping, as the controller finds such a node: after 5 seconds
+  without traffic, with 10 seconds for the answer. The node then connects again. The library's simple client has no such
+  setting, so both the membership and the routing connection use its HTTP/2 connection builder
+  (`Http2Connection::builder`), which is no new dependency.
+
+**A drain or a stop during a take.** This is a rule of the node, in this release and every later one, whether or not
+shards are moving. Without it a take that finishes after the drain would leave the node with a shard for which it
+refuses starts and signals, and nobody would ask for the shard again.
+
+1. The node reports itself as draining, for a stop as well, so no controller counts a place on it.
+2. It refuses every offer that hasn't started, and every later one.
+3. A take whose lease statement is on its way is awaited, because only its answer says whether the node owns the shard.
+   A sweep under way is ended. Both are short, so a drain doesn't wait for a recovery.
+4. It releases every shard that it owns, those included, each by its own epoch.
+5. Only when no take is under way may it judge itself safe to terminate, or end its process.
 
 **Old nodes keep 0.9.1's client.** They give shards up one after another, in the order asked, each with one short
 statement.
@@ -407,9 +454,10 @@ they aren't needed, and no release has written them.
   the upgrade isn't finished, the positional part of the state holds the text that 0.9.1 itself makes of such a value
   (`payload_to_domain`, `crates/tokeira-proto/src/conversions/common.rs`), and a section holds the exact bytes with the
   payload's place in the state. 1.32 puts them back on load. The memo in a projection entry and in a visibility row gets
-  the text only. A list shows that text for a run published in this time until the run is published again, and
-  `DescribeWorkflowExecution` on a 1.32 node shows the exact bytes. History keeps the exact bytes, and a batch that
-  holds such a value counts among the new history forms.
+  the text only. A list shows that text for a run published in this time until the run is published again. A run that
+  closed in this time isn't published again, so lists keep the text for it for good. `DescribeWorkflowExecution` on a
+  1.32 node shows the exact bytes for both. History keeps the exact bytes, and a batch that holds such a value counts
+  among the new history forms.
 - A buffered event of a new kind makes 0.9.1 refuse the state. A run buffers events only while a worker holds its
   workflow task, so the run then has no task row for an old node to discover. Work that an old node sends to the run in
   that time waits.
@@ -445,7 +493,7 @@ pub enum SharedForms { Previous, Current }
 | Compute controllers | format 1. The regular check of their providers waits |
 | The failure of a standalone activity that closes | in tag 45, and in tag 24 as well, which 0.9.1 reads |
 | A workflow task failure with the cause that a worker reports | recorded with the cause that 0.9.1 records |
-| Search attribute additions, Nexus endpoints, messages between nodes | as `Current`: 0.9.1 reads them |
+| Search attribute additions, Nexus endpoints, messages between nodes | as `Current`: 0.9.1 reads them. An endpoint's description is kept as the protobuf bytes of its payload in both releases, so its metadata may hold any bytes |
 | Schedules and batch operations that a client starts on 1.32 | as `Current`: in tables that 0.9.1 never reads. If 1.32 is withdrawn before the point of no return, 0.9.1 doesn't see them |
 
 **What an old node drops from a standalone activity** when it writes it back, tags 41 to 47, and what 1.32 then answers:
@@ -464,12 +512,15 @@ running for 180 seconds inserts it when both facts hold: every shard is marked, 
 seconds ago. The 180 seconds cover the time in which an old node may still be on its way to a new controller. A 0.9.x
 controller doesn't end its node streams when it is told to stop, so the platform kills it after its stop timeout, which
 the runbook keeps at 120 seconds or less. Its nodes then take up to 30 seconds to connect again. A 1.32 controller ends
-its streams at once, so later restarts fit in the 60 seconds. A process running alone inserts the row when it holds the
-claim and every shard.
+its streams at once, so later restarts fit in the 60 seconds. The 180 seconds count from the judging controller's own
+start, so the runbook has the operator start the new nodes only when the last older controller has ended. A process
+running alone inserts the row when it holds the claim and every shard.
 
 **What this can't see** is an old node that is cut off from every new controller and owns no shard, but still reaches
-the store. It could start a delayed standalone activity early, or fail to list namespaces. It can't change a run. The
-runbook has the operator check that no old process is left.
+the store. It could start a delayed standalone activity early, or fail to list namespaces. It can't change a run. A stop
+timeout of more than 120 seconds can lead there: an old node without shards stays with an older controller that outlives
+the others by a minute. While an old node owns a shard, no stop timeout can finish the upgrade early, because that lease
+isn't marked. The runbook says so, and has the operator check that no old process is left.
 
 ### 10. Answers that clients can retry (`crates/tokeira-edge`, `crates/tokeira-runtime`)
 
@@ -530,8 +581,12 @@ of a request.
 - **What it does.** It ends its open polls with an empty answer, drains for at most 5 seconds, closes its listener and
   releases the claim. A process that is told to stop does the same, request or not, and then exits.
 - **Afterwards** the old process stays up, not ready and idle, so that a supervisor has nothing to restart. It watches
-  the claim for 10 seconds. If nobody takes it, the successor has died, and the process takes the claim back by the same
-  path as a successor.
+  the claim for 10 seconds. If nobody takes it, the successor has died or is slow. The process then takes the claim back
+  under the same owner id, opens its listener again and recovers its shards, by the same path as a successor. The id has
+  to be the same, because a successor asks only the holder that it found, and 0.9.1's code makes a new id for each take
+  (`new_owner_id`, `crates/tokeira-engine/src/node_claim.rs`).
+- **Once a successor has taken the claim,** the old process stays idle for good. It doesn't step in if the successor
+  stops an hour later. The runbook says so.
 - **A take clears the request** in the same write.
 
 | What goes wrong | What the rules make of it |
@@ -539,6 +594,7 @@ of a request.
 | Two successors are started for one upgrade | One takes the claim. The other didn't start under that holder, and waits without asking |
 | A supervisor or a reboot starts the old process again | It finds a holder of a newer release, and waits without asking |
 | The successor dies after it has asked | Its request grows old and is ignored. If the holder had already released, it takes the claim back after 10 seconds |
+| The successor needs more than 10 seconds to take the claim | The old process takes it back. The successor asks again within 5 seconds, and the old process hands over once more when its recovery is over. That costs one gap more than planned: the drain, 10 seconds and a recovery |
 | Two processes of the same release | Neither asks. Telling the old one to stop gives the same short gap |
 
 ### 14. The conversions that go
@@ -561,7 +617,7 @@ them. That conversion belongs to that release's spec.
 |---|---|---|
 | `shard_lease.held_until timestamptz`, `shard_lease.data_version integer` | nullable columns | every take, refresh, renewal and release of 1.32 |
 | `prepared_migration(version integer primary key, name text, checksum text, prepared_at timestamptz)` | table | `prepare` |
-| `node_sighting(node_id uuid primary key, data_version integer, places_free integer, heard_at timestamptz)` | table | controllers |
+| `node_sighting(node_id uuid primary key, data_version integer, stream bigint, places_free integer, heard_at timestamptz)` | table | controllers |
 | `store_upgrade(data_version integer primary key, finished_at timestamptz)` | table | a controller, or a process running alone, once |
 | `tokeira_control_lease.held_until timestamptz`, `tokeira_control_lease.data_version integer` | nullable columns | the transaction that records the ledger, then every take, renewal and release of 1.32 |
 | `tokeira_control_lease.holder_release text` | nullable column | a process that takes the claim |
@@ -577,8 +633,9 @@ builds an index over rows that exist. The position of the visibility pass uses i
 - **Autoscaling.** The operator stops the autoscaler before the upgrade and starts 1.32's after it, because the
   autoscaler picks nodes to remove without knowing the stage. If that is forgotten, a node that it removes in the middle
   costs what any stopped node costs.
-- **Draining.** A new node that drains gives its shards to other new nodes, each on the controller's next pass. An old
-  one gives its shards to new nodes once the move has begun.
+- **Draining.** A new node that drains gives its shards to other new nodes, each on the controller's next pass, those of
+  its takes under way included (component 6). From then on it has no place for another. An old one gives its shards to
+  new nodes once the move has begun.
 - **DSQL connections.** Up to twice the nodes run during the move. Both releases keep their connection counts in the
   same DynamoDB table, and 1.32's may not count 0.9.1's. Tasks 6.4 and 10.3 record how many are open.
 - **Continue-as-new, retries and resets** stay on the run's shard. A child on another shard is work between shards.
@@ -656,13 +713,21 @@ within 5 seconds.
 
 ### Property 8: Shards move one way, whichever controllers run
 
-*For any* number of controllers, each connected to any part of the nodes, and any order of registrations, losses,
-restarts and lapsed leases, no new node is offered a shard before the move has begun, and none while a process running
-alone holds its claim. No old node is offered a shard once a lease is marked. An old node is asked to give up a shard
-only for a new node with a place free. Every shard whose owner some controller hears, or whose lease lapses, ends on a
-new node if one stays alive. One named case has every old node on one controller and every new node on another.
+*For any* number of controllers, each connected to any part of the nodes, and any order of registrations, heartbeats,
+losses, restarts and lapsed leases, no new node is offered a shard before the move has begun, and none while a process
+running alone holds its claim. No old node is offered a shard once a lease is marked. An old node is asked to give up a
+shard only for a new node with a place free. While no node and no controller is lost, drained or stopped, every shard
+that is given up finds its place still free, and no node has more than ten offers and takes. No write from an earlier
+stream changes a row. Every shard whose owner some controller hears, or whose lease lapses, ends on a new node if one
+stays alive. The named cases are:
 
-**Validates: Requirements 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9**
+- every old node is on one controller and every new node on another, and the new node has one place left. Its take
+  commits before, between and after the two controllers' passes, and a heartbeat crosses the offer on its way;
+- the host of the controller that hears all the new nodes goes silent in the middle. No more than ten shards for each of
+  them are free, no other is asked for once one has been free for 2 seconds, and all of them move after the nodes have
+  connected to the other controller.
+
+**Validates: Requirements 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9, 5.14**
 
 ### Property 9: A new node takes nothing from an older controller
 
@@ -722,7 +787,8 @@ are:
 
 - a 0.9.1 process is waiting for the claim while the successor takes it, records the ledger, and releases the claim;
 - a supervisor starts the old process again after a handover, and two successors are started for one upgrade;
-- a successor dies after it has asked, before and after the holder has released.
+- a successor dies after it has asked, before and after the holder has released;
+- a successor is too slow to take the claim within 10 seconds, and asks the same process again.
 
 **Validates: Requirements 2.10, 2.12, 15.2, 15.3, 15.5, 15.6, 15.7, 16.1, 16.2, 16.3, 16.4, 16.5, 16.6**
 
@@ -743,12 +809,14 @@ exactly the rows that 1.32 derives.
 
 ### Property 18: A node takes its shards side by side
 
-*For any* sequence of directives, sweep lengths, refused takes and stream ends, a node begins every offered take while
-fewer than ten are going, whatever the others are doing, and never two for one shard. Heartbeats leave on time. A
-refused take ends neither the stream nor another take. After every end of a stream that isn't the node's own stop, with
-an error or without, the node connects again, after its shortest wait if the stream had worked.
+*For any* sequence of directives, sweep lengths, refused takes, drains, stops and stream ends, a node begins every
+offered take while fewer than ten are going, whatever the others are doing, and never two for one shard. Heartbeats
+leave on time. A refused take ends neither the stream nor another take, and the next heartbeat names it. After every end
+of a stream that isn't the node's own stop, with an error, without one or by silence, the node connects again, after its
+shortest wait if the stream had worked. Once a drain or a stop has begun, wherever each take is, no take begins, and the
+node owns no shard when it reports itself safe to terminate or ends.
 
-**Validates: Requirements 5.10, 5.11, 5.12**
+**Validates: Requirements 5.10, 5.11, 5.12, 5.15**
 
 ## Error Handling
 
@@ -758,7 +826,11 @@ an error or without, the node connects again, after its shortest wait if the str
 | Fewer new nodes than old | No shard moves | New nodes not ready, with both counts. Old nodes serve |
 | A process running alone still holds its claim when a fleet starts | No shard moves, and the ledger isn't recorded | New nodes not ready, naming that process. It serves |
 | No 1.32 controller hears the owner of the shards that are left | Those shards don't move | They are served by their old node. After a minute, `stalled`, with the shards and the node |
-| Another node took an offered shard first | The offer is dropped | None. The next heartbeat shows it |
+| Another node took an offered shard first | The offer is dropped, and the place is given back when the node says so | None |
+| A 1.32 controller is lost without closing its connections | Its nodes' pings go unanswered, and they connect to another one. Its places count for 10 seconds at most, and nobody asks for another shard while one waits | Up to ten shards for each of its new nodes may have been given up already. They answer nothing for about 15 to 20 seconds, and then for their own move. Any other shard keeps answering |
+| A new node is lost or stopped during the move | Its places are gone at once, or after 10 seconds if its host went silent. Its shards are offered to the others | Up to ten shards wait for a place, about one sweep. If it was lost, those that it had taken wait for their leases to lapse first |
+| A node drains or stops during a take | The take is ended and the shard released | The shard is offered again within 250 milliseconds in a move, and on the next pass otherwise |
+| A controller's host is lost while a 0.9.1 node is connected to it | 0.9.1 sends no ping. It keeps its old routes until it is stopped, and its membership until its TCP connection fails, about 15 minutes with Linux defaults (not measured) | Calls that it forwards by an old route are refused, and clients retry on other nodes. It serves its own shards, but they don't move, and the new nodes name it as `stalled`. Stopping that node moves them on, at the cost of an early stop |
 | An acquire directive without a data version | Refused whole, connection closed | None |
 | A schema statement conflicts with live transactions | DSQL answers 40001. Both sides retry | A short burst of retries |
 | Preparing is interrupted | The next process carries on | Not ready, or not started, until it is done |
@@ -805,6 +877,7 @@ This design relies on each of these. None is proven, and the task named here set
 | How long the visibility pass takes, and its effect on live traffic | It goes into the runbook | 7.7 |
 | How long recovery takes on small stores | It is most of the gap of a process running alone | 8.8 |
 | How a load balancer's timing fits the 30 seconds of settling, and what early stops of old nodes cost | Clients must reach the new nodes when the first shard moves | 10.3 |
+| How long the commit that takes a place adds to a shard's silence | It is paid once for each batch of offers to a node | 10.3 |
 | How the Java SDK treats INTERNAL on a history read | It goes into the runbook. Go's treats it as permanent and the Rust core retries it | 10.3 |
 
 ## Testing Strategy
@@ -814,7 +887,8 @@ This design relies on each of these. None is proven, and the task named here set
     that runs 0.9.1's statements as well as 1.32's;
   - Properties 5, 6 and 17 there and in `crates/tokeira-runtime`, over states that the kernel generates, with 0.9.1's
     copied decoders and encoders;
-  - Properties 8 and 10 in `crates/tokeira-controller`, over the pure placement function;
+  - Properties 8 and 10 in `crates/tokeira-controller`, over the pure placement function and a model of the rows,
+    streams and passes of several controllers;
   - Properties 7, 9, 11, 15 and 18 in `crates/tokeira-runtime` and `crates/tokeira-engine`, with the in-memory store and
     a paused clock;
   - Property 12 in `crates/tokeira-edge`;
@@ -831,7 +905,8 @@ This design relies on each of these. None is proven, and the task named here set
   - a handover from a `v0.9.1` process (group 8);
   - the whole upgrade of a fleet from `v0.9.1` (group 10).
 - **Simulation.** A turmoil scenario runs two controllers, three old and three new nodes with lost and restarted ones,
-  and checks Properties 2, 7 and 8 end to end.
+  hosts that go silent without closing a connection, and drains during a take. It checks Properties 2, 7, 8 and 18 end
+  to end.
 - **The previous release's decoders** stay in the test suite. When a release is cut, its own are copied in, for the next
   upgrade (Requirement 19).
 
@@ -840,7 +915,10 @@ This design relies on each of these. None is proven, and the task named here set
 - **`docs/operations/upgrades.md`** (new). The steps for a fleet and for a process running alone. For each: what stops
   answering, for how long, whether that grows with stored data, what refuses and why, and measured times. It starts with
   what doesn't survive, 0.9.x's schedules and running batch operations, and with the way back. It lists the calls that
-  are refused until the upgrade is finished, and gives the longest stop timeout for the older controllers.
+  are refused until the upgrade is finished. It gives the longest stop timeout for the older controllers and what a
+  longer one can cost, and has the operator start the new nodes when the last of them has ended. It says that a process
+  that has handed over doesn't step in again, and that lists keep 0.9.1's text for a memo of a run that closed in
+  between.
 - **`docs/operations/visibility-upgrade.md`:** the background pass, `status` and `repair`.
 - **`docs/operations/outbound-recovery-cutover.md`:** removed.
 - **`docs/architecture/035-placement-and-membership.md`, `037-dynamic-placement.md` and
@@ -851,8 +929,9 @@ This design relies on each of these. None is proven, and the task named here set
   until the store's upgrade is finished, and version 2 from then on.
 - **Specs:**
   - `bundle-lease-fence` and `shard-placement-membership`: the mark, the data version, the one-way move, offers taken
-    side by side, and the end of a stream;
-  - `controller-silent-node`: a released row counts as free, and a controller that stops ends its node streams;
+    side by side, a drain or a stop during a take, and the end of a stream;
+  - `controller-silent-node`: a released row counts as free, a controller that stops ends its node streams, and a node
+    pings its controller;
   - `distributed-schema-startup-check` and `managed-embedded-dsql-schema-bootstrap`: listener nodes prepare, and the
     ledger comes later;
   - `single-node-claim` and `managed-embedded-dsql`: the marked claims, both of them read as one, the successor and the

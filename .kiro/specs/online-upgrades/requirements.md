@@ -60,7 +60,9 @@ doesn't change (AGENTS.md §2). No system workflow is involved: every record her
 - **Lease**: a shard's row in `shard_lease`: owner, epoch and expiry. A fleet node's writes to a run fail once the epoch
   has moved (`bundle-lease-fence`). The autoscaler holds one lease of its own to elect a leader, which covers no run.
 - **Marked lease**: a lease that records the data version of the node that took it, in a way that 0.9.x can't undo.
-- **Places free**: how many more shards a new node can recover now, out of the ten that it recovers at once.
+- **Places free**: how many more shards a new node can recover now, out of the ten that it recovers at once. A place is
+  taken from the moment a shard is about to be offered until the node says that the shard serves or that the take
+  failed.
 - **Moved shard, moved run**: a shard whose lease is marked, and a run on it.
 - **The move**: the time from the first marked lease to the last.
 - **Schema ledger**: the `schema_version` and `schema_compatibility` rows that every release checks when it starts.
@@ -82,7 +84,7 @@ What stops answering when a **fleet** is upgraded in the documented order:
 |---|---|---|---|
 | Replacing the controllers | Nothing | — | — |
 | Starting the new nodes, which add tables and columns | Nothing. Transactions that meet a schema change are retried | About 9 seconds a migration on an empty cluster | No |
-| Moving the shards | Each shard, for its own move | Release, take and today's acquisition sweep. The sweep took about 24 seconds a shard with 4,700 open runs each | Yes, until `durable-deadlines-immediate-serving` removes the sweep |
+| Moving the shards | Each shard, for its own move | Release, at most 250 milliseconds until the pass that offers it, one commit that reserves its place, take, and today's acquisition sweep. The sweep took about 24 seconds a shard with 4,700 open runs each | Yes, until `durable-deadlines-immediate-serving` removes the sweep |
 | Removing the old nodes after the move | Nothing | — | — |
 | The visibility pass | Nothing. Text queries match as 0.9.1 does until it ends | Not measured yet | The pass's length, never an answer |
 
@@ -95,11 +97,14 @@ Outside the documented order:
 | New nodes are started while a process running alone serves the store | They take no shard, report not ready and name that process. It keeps serving |
 | An old node stays connected to a controller of the older release | Its shards don't move, and it goes on serving them. After a minute the new nodes name the shards and the node |
 | An old node is stopped before its shards have moved | Its shards wait as they do after a crash: until its leases lapse, 30 seconds after its last renewal, then a take and a sweep |
+| A new node is lost or stopped during the move | Up to ten shards that were given up or taken for it wait for places on the other new nodes, about one more sweep. If it was lost, those that it had taken wait for its leases to lapse first |
+| A 1.32 controller's host is lost during the move | Up to ten shards for each new node connected to it may have been given up already. They wait until those nodes have noticed and connected to another controller, about 15 to 20 seconds if the controllers' address leads to one by then, and then for their own move. No other shard is asked for in that time |
 | The last new node is lost during the move | The shards that have moved wait for another new node. Old nodes can never take them |
 | A 0.9.x process running alone is started or is waiting when the first shard moves | It refuses. A `tokeirad` that was already waiting for its claim does so after at most 80 seconds |
 
-A shard is silent for its own move only: a new node recovers up to ten shards side by side, and a shard that has to wait
-for a place stays with its old node until there is one.
+While no node and no controller is lost or stopped, a shard is silent for its own move only. A new node recovers up to
+ten shards side by side, and an old node is asked for a shard only when a new node has a place for it. Until then the
+shard stays where it is and is served. A loss or a stop in the middle can make shards wait as the table says.
 
 Until the upgrade is finished, 1.32 also refuses a few calls with an answer that clients retry (Requirement 12.6). A
 fleet's upgrade is finished about a minute after its last old node has gone, so old nodes that are left running keep
@@ -157,6 +162,15 @@ tip". All of it comes from reading code, except the times, which come from live 
   the tip and at `a721223f`). Today's controller never ends one that way. It waits for open streams when it stops
   (`serve_with_graceful_shutdown`, `apps/tokeira-controller/src/main.rs`), and they never end, so it runs until the
   platform kills it and the node sees a broken connection.
+- **A node doesn't notice a controller whose host has gone silent.** It connects without a ping
+  (`HttpClient::plaintext`, `crates/tokeira-runtime/src/membership.rs` and `crates/tokeira-edge/src/routing_cache.rs`;
+  the same at the tip), and only the controller pings, from `a721223f` on (`MEMBERSHIP_KEEPALIVE_INTERVAL`,
+  `apps/tokeira-controller/src/main.rs`). A 0.9.1 node opens a new routing stream every 1 to 30 seconds, because its
+  controller ends each one. On a stream that stays open it only reads, so it would wait there until it is stopped.
+- **A drain releases the shards that the node owns at that moment** (`apply_drain`,
+  `crates/tokeira-runtime/src/membership.rs`), and a take doesn't look at it. That is safe today because the loop
+  handles one directive after the other. A draining node refuses starts, signals and the like for the shards it has
+  (`crates/tokeira-runtime/src/runtime/commit.rs`), and nothing asks it for a shard again.
 - **With `controller-silent-node`, a lease row with an owner counts as owned** until it has stood unchanged for 30
   seconds, whatever its expiry says (`LapseWatch`, `crates/tokeira-controller/src/placement.rs` at `a721223f`).
 - **Writes to a run are fenced.** Each reads its lease row `FOR KEY SHARE` and checks owner and epoch (`FENCE_READ`,
@@ -372,9 +386,11 @@ another.
 1. WHEN a node of 1.32 or later registers, THE node SHALL report its data version. A node that reports none SHALL count
    as an old node.
 2. THE controller SHALL record in the store each node that is connected to it, with its data version, its places free,
-   and the time, by the store's clock, at which it was last heard from.
-3. EVERY controller SHALL take its decisions about the move from those rows and the lease rows, so that controllers
-   running side by side decide alike.
+   and the time, by the store's clock, at which it was last heard from. WHILE shards move, THE controller SHALL do so
+   with each heartbeat, and a new node SHALL send one at least every 5 seconds. A record from an earlier stream of a
+   node SHALL NOT replace one from a later stream, and the time SHALL never go back.
+3. EVERY controller SHALL take its decisions about the move from those rows and the lease rows, read in one snapshot, so
+   that controllers running side by side decide alike.
 4. WHILE no lease is marked, and the store shows fewer live new nodes than live old nodes or an ownership claim that
    Requirement 2.11 waits for, THE controller SHALL offer no shard to a new node, and SHALL place shards on the old
    nodes as 0.9.1's controller does.
@@ -383,21 +399,32 @@ another.
 6. WHEN the move has begun, THE controller SHALL offer shards to new nodes only, until every shard has moved, and SHALL
    NOT go back.
 7. THE controller SHALL ask each old node that it hears to give up a shard only when the shard's next owner has a place
-   free, whichever controller hears that next owner.
+   free, whichever controller hears that next owner. Only the places of a node that was heard from in the last 10
+   seconds SHALL count. WHILE any shard has been free for more than 2 seconds, THE controller SHALL ask for no other.
 8. WHEN a shard is given up or its lease lapses during the move, THE controller that hears its next owner SHALL offer it
    to that node within 250 milliseconds. IF the shard is still free after 2 seconds, THEN every controller SHALL offer
    it to a new node of its own with a place free. At any other time, THE controller SHALL offer a shard that was given
    up on its next pass.
 9. IF an old node is stopped or lost while it owns shards, THEN THE controller SHALL offer them to new nodes once their
    leases have lapsed, as `controller-silent-node` requires for any lost node.
-10. WHEN a 1.32 node is offered shards, THE node SHALL take and recover up to ten side by side, none waiting for
-    another's recovery, and SHALL go on reading its stream and sending heartbeats.
-11. IF a take is refused, THEN THE node SHALL drop that offer, keep its stream, and show in its next heartbeat which
-    shards it owns.
+10. WHEN a node of 1.32 or later is offered shards, in an upgrade or at any other time, THE node SHALL take and recover
+    up to ten side by side, none waiting for another's recovery, and SHALL go on reading its stream and sending
+    heartbeats. WHEN the node is told to drain or to stop, THE node SHALL say so in its heartbeats, refuse every offer
+    that hasn't started and every later one, end or await the takes under way, and release every shard that they took.
+    THE node SHALL NOT report that it is safe to terminate while a take is under way.
+11. IF a take fails or is refused, THEN THE node SHALL drop that offer, keep its stream, and name the shard in a
+    heartbeat at once.
 12. WHEN a node's stream ends for any reason but the node's own stop, with an error or without one, THE 1.32 node SHALL
     connect again. THE wait before that SHALL start from its shortest after a stream that worked.
 13. THE 1.32 controller SHALL end a node's stream only with an error status, when it stops as well, because a 0.9.1 node
     that sees a stream end without one never connects again.
+14. BEFORE a controller offers a shard during the move, THE controller SHALL commit that the place is taken. It SHALL
+    give the place back only when the node says that the shard serves or that the take failed, and never because one
+    heartbeat doesn't name the shard. WHEN a node's stream ends, or the node says that it drains or stops, THE
+    controller SHALL record that the node has no place, at once.
+15. WHILE a node of 1.32 or later is connected to a controller, THE node SHALL ping the membership connection and the
+    routing connection after 5 seconds without traffic, and SHALL take 10 seconds without an answer as the end of the
+    stream.
 
 ### Requirement 6: A new node takes nothing from an older controller
 
@@ -471,7 +498,8 @@ shards and task discovery go on while releases are mixed.
 7. WHILE the upgrade isn't finished, THE 1.32 release SHALL store a payload metadata value that isn't UTF-8 as the text
    that 0.9.1 makes of it, wherever 0.9.1 reads payloads from a run's state, a projection entry or a visibility row, and
    SHALL keep the exact bytes in a state section. Every answer of a 1.32 node from the run's state or history SHALL give
-   the exact bytes.
+   the exact bytes. THE upgrade documentation SHALL say that a list shows that text for a memo published in this time:
+   until the run is published again, and for good if the run has closed.
 
 ### Requirement 10: Work between shards is late and never lost
 
@@ -515,7 +543,8 @@ that one write from a new node can't stop the old ones.
 2. ONLY a controller that has itself been running for at least 180 seconds SHALL judge the second fact. That covers a
    stop timeout of up to 120 seconds, after which a platform kills a 0.9.x controller, and the 30 seconds that its nodes
    may take to connect to another. THE upgrade documentation SHALL give the 120 seconds as the longest stop timeout for
-   the older controllers.
+   the older controllers, say what a longer one can cost, and have the operator start the new nodes only when the last
+   older controller has ended.
 3. THE upgrade of a process running alone SHALL be finished when it holds the ownership claim and every shard's lease is
    marked.
 4. WHEN the upgrade is finished, THE release SHALL record that once, in a row guarded by compare-and-swap, and SHALL
@@ -623,8 +652,8 @@ so that the long wait for open polls happens once.
 1. WHEN a successor starts while a process of 1.32 or later, of an older release than its own, holds the claim, THE
    successor SHALL write a handover request on the claim row, and SHALL write the request's time again every 5 seconds
    while it waits.
-2. THE successor SHALL ask only the process that held the claim when the successor started. IF another process takes the
-   claim before it, THEN THE successor SHALL wait and ask nobody.
+2. THE successor SHALL ask only the process that held the claim when the successor started, known by its owner id. IF
+   another process takes the claim before it, THEN THE successor SHALL wait and ask nobody.
 3. WHEN a process of 1.32 or later sees on a renewal a request that is at most 15 seconds old by the store's clock, or
    is asked to stop, THE process SHALL stop admitting work, end its open worker polls with an empty answer, drain its
    commits for at most 5 seconds, close its listener and release the claim. IT SHALL ignore an older request, and any
@@ -632,7 +661,9 @@ so that the long wait for open polls happens once.
 4. WHEN a process takes the claim, THE same write SHALL clear the request.
 5. WHEN a process has released the claim because of a request, THE process SHALL keep running, report not ready, admit
    nothing and ask nobody, until it is stopped. IF nobody has taken the claim 10 seconds after that release, THEN THE
-   process SHALL take it back and serve. A process that was asked to stop SHALL exit.
+   process SHALL take it back under the same owner id, open its listener again and serve. Once a successor has taken the
+   claim, THE process SHALL stay idle whatever becomes of the successor, and THE upgrade documentation SHALL say so. A
+   process that was asked to stop SHALL exit.
 6. AT most one process SHALL admit work at any time.
 
 ### Requirement 17: Schedules and batch operations of 0.9.x end with their process

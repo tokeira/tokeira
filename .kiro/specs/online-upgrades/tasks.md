@@ -71,8 +71,9 @@ relies on it. If the fact turns out otherwise, the work stops there and the desi
   - [ ] 2.1 Bring the `controller-silent-node` work into the 1.32 line, with its spec, and run its tests there. Confirm
     that a lost node's shards are offered again once their leases lapse.
     - _Requirements: 5.9_
-  - [ ] 2.2 Add the `node_sighting` and `store_upgrade` migrations, `RuntimeRegistration.data_version`, and the write of
-    sightings with the places free. Write `UpgradeView` and `stage` as pure code, with live old nodes taken from the
+  - [ ] 2.2 Add the `node_sighting` and `store_upgrade` migrations, `RuntimeRegistration.data_version` and `stream`, and
+    the write of sightings with the places free: with every heartbeat while shards move, dropped when it comes from an
+    earlier stream. Write `UpgradeView` and `stage` as pure code over one snapshot, with live old nodes taken from the
     lease rows as well, and with the holder of an ownership claim. Read the new tables only once `prepared_migration`
     shows them.
     - _Requirements: 5.1, 5.2, 5.3_
@@ -80,26 +81,34 @@ relies on it. If the fact turns out otherwise, the work stops there and the desi
     it registers, and refuse an offer without a version or with a lower one.
     - _Requirements: 6.1, 6.2, 6.3, 6.4_
   - [ ] 2.4 Move takes and recovery out of the membership client's stream loop: up to ten shards at once, each in a task
-    of its own, while the loop reads and sends heartbeats. Drop a refused take without ending the stream. Connect again
-    after every end of a stream but the node's own stop, with an error or without, and start from the shortest wait
-    after a stream that worked. Have a controller that stops end each node stream with UNAVAILABLE at once.
-    - _Requirements: 5.10, 5.11, 5.12, 5.13_
+    of its own, while the loop reads and sends heartbeats. List the shards that serve, are being taken or have failed in
+    `RuntimeHeartbeat`, and send one at once for a failed take. On a drain or a stop, report it, refuse the offers that
+    haven't started, await the lease statements under way, end the sweeps, release what was taken, and only then judge
+    "safe to terminate". Ping the controller, connect again after every end of a stream but the node's own stop, and
+    start from the shortest wait after a stream that worked. Have a controller that stops end each node stream with
+    UNAVAILABLE at once.
+    - _Requirements: 5.10, 5.11, 5.12, 5.13, 5.15_
   - [ ] 2.5 Make placement a function of the leases, the sightings, the connected nodes and the stage, with one plan for
-    all controllers. Add `RuntimeHeartbeat.serving_bundles`, count the places free from it, and run the pass within 250
-    milliseconds while shards move. Offer a shard that is still free after 2 seconds to a new node of the
-    controller's own. Read a released row as free, in `LapseWatch` too, and keep the rule for a lost node in every
-    stage.
-    - _Requirements: 2.3, 2.11, 5.2, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9_
+    all controllers. Commit that a place is taken before the offer is sent, and give it back only when the node says
+    that the shard serves or the take failed. Set a node's places to 0 when its stream ends or it drains. Count only the
+    places of nodes heard from in the last 10 seconds, and ask for no shard while another has been free for 2 seconds.
+    Run the pass within 250 milliseconds while shards move, and offer a shard that is still free after 2 seconds to a
+    new node of the controller's own. Read a released row as free, in `LapseWatch` too, and keep the rule for a lost
+    node in every stage.
+    - _Requirements: 2.3, 2.11, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9, 5.14_
   - [ ] 2.6 Keep the routing stream open, number each stream's generations by itself, send each change at once, and name
-    the next owner of a shard between owners, in `RefreshBundle` as well.
-    - _Requirements: 7.4, 7.5_
+    the next owner of a shard between owners, in `RefreshBundle` as well. Have 1.32's routing client ping its controller
+    and connect again.
+    - _Requirements: 5.15, 7.4, 7.5_
   - [ ] 2.7 Give `/readyz` its reasons, the held claim and the stalled move included. Add the three metrics and the log
     lines, and read the view every 5 seconds until the upgrade is finished.
     - _Requirements: 7.1, 7.2, 7.6, 8.1, 8.2, 8.3, 8.4, 8.5_
-  - [ ] 2.8 Write property test for one-way placement by several controllers, with every old node on one controller and
-    every new node on another as a named case
+  - [ ] 2.8 Write property test for one-way placement by several controllers. The named cases have every old node on one
+    controller and every new node on another: once with one place left, the take's commit at every point between the two
+    controllers' passes and a heartbeat crossing the offer, and once with the new nodes' controller going silent in the
+    middle.
     - **Property 8: Shards move one way, whichever controllers run**
-    - **Validates: Requirements 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9**
+    - **Validates: Requirements 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9, 5.14**
   - [ ] 2.9 Write property test for the check before registration
     - **Property 9: A new node takes nothing from an older controller**
     - **Validates: Requirements 6.1, 6.2, 6.3, 6.4**
@@ -113,13 +122,16 @@ relies on it. If the fact turns out otherwise, the work stops there and the desi
   - [ ] 2.12 Write property test for readiness
     - **Property 11: Readiness follows the stage**
     - **Validates: Requirements 7.1, 7.2, 7.6, 8.2, 8.5**
-  - [ ] 2.13 Write property test for a node's takes and reconnects
+  - [ ] 2.13 Write property test for a node's takes, drains and reconnects. Drains and stops come at every point of a
+    take.
     - **Property 18: A node takes its shards side by side**
-    - **Validates: Requirements 5.10, 5.11, 5.12**
+    - **Validates: Requirements 5.10, 5.11, 5.12, 5.15**
   - [ ] 2.14 Checkpoint: a move of every shard between in-process nodes passes with one controller, with the old nodes
     on one controller and the new ones on another, and with an old node that only a controller of `v0.9.1` hears until
-    that controller stops. No shard's silence contains another shard's sweep.
-    - _Requirements: 5.3, 5.6, 5.7, 5.8, 5.10_
+    that controller stops. In these no shard's silence contains another shard's sweep. It also passes when the new
+    nodes' controller goes silent, with no more shards waiting than the design gives, and when a new node drains during
+    a take.
+    - _Requirements: 5.3, 5.6, 5.7, 5.8, 5.10, 5.14, 5.15_
 
 - [ ] 3. Run data that 0.9.1 can read
   - [ ] 3.1 Move what the `TKW5` and `TKW6` envelopes carry into optional state sections, and write `TKW4` always. Keep
@@ -254,12 +266,12 @@ relies on it. If the fact turns out otherwise, the work stops there and the desi
     request older than 15 seconds, or one before its own recovery is over. A take clears the request.
     - _Requirements: 16.1, 16.2, 16.3, 16.4_
   - [ ] 8.5 Shorten the stop: open polls end with an empty answer, the drain lasts at most 5 seconds, and the claim is
-    released. After a handover the process stays up, not ready and idle, and takes the claim back if nobody has taken it
-    within 10 seconds.
+    released. After a handover the process stays up, not ready and idle. If nobody has taken the claim within 10
+    seconds, it takes it back under the same owner id, opens its listener and serves.
     - _Requirements: 16.3, 16.5, 16.6_
   - [ ] 8.6 Add `Engine::prepare_successor` and `take_over` for embedded hosts, over the same code.
     - _Requirements: 15.10_
-  - [ ] 8.7 Write property test for the change of process, with the three named cases
+  - [ ] 8.7 Write property test for the change of process, with the four named cases
     - **Property 15: One process admits work at a time**
     - **Validates: Requirements 2.10, 2.12, 15.2, 15.3, 15.5, 15.6, 15.7, 16.1, 16.2, 16.3, 16.4, 16.5, 16.6**
   - [ ] 8.8 **Live DSQL run, on a throwaway cluster deleted afterwards.** Take over from a `v0.9.1` process with waiting
@@ -289,11 +301,12 @@ relies on it. If the fact turns out otherwise, the work stops there and the desi
 
 - [ ] 10. The whole upgrade from a real `v0.9.1`, and the documents
   - [ ] 10.1 Write `docs/operations/upgrades.md` and the release notes. Begin with what doesn't survive and with the
-    backup. Give the fleet's steps, the longest stop timeout for the older controllers, the calls that are refused until
-    the upgrade is finished, the gap of a process running alone with each of its parts, what each mistake costs, how to
-    save the schedules from every node and create them after the last old process has stopped, and what the operator
-    must check in person.
-    - _Requirements: 1.4, 3.6, 7.3, 11.5, 12.2, 15.1, 15.4, 15.8, 15.9, 17.1, 17.2, 17.3, 17.4, 17.5, 17.7_
+    backup. Give the fleet's steps, the longest stop timeout for the older controllers, what a longer one can cost, the
+    start of the new nodes only after the last older controller has ended, the calls that are refused until the upgrade
+    is finished, the gap of a process running alone with each of its parts, what each mistake costs, that a process that
+    has handed over doesn't step in again, the memo text that lists keep, how to save the schedules from every node and
+    create them after the last old process has stopped, and what the operator must check in person.
+    - _Requirements: 1.4, 3.6, 7.3, 9.7, 11.5, 12.2, 15.1, 15.4, 15.8, 15.9, 16.5, 17.1, 17.2, 17.3, 17.4, 17.5, 17.7_
   - [ ] 10.2 Update the other documents and specs that the design lists. In `crates/tokeira-storage/AGENTS.md`, replace
     "only version 2 is written", about namespace documents, with the rule that holds until the upgrade is finished and
     after it.
@@ -302,7 +315,8 @@ relies on it. If the fact turns out otherwise, the work stops there and the desi
     three `v0.9.1` nodes, keep load on it, and upgrade it by following 10.1 word for word, behind a load balancer. Then
     do it again with each mistake that the requirements list for a fleet, and with two controllers that share the nodes
     as in Property 8's named case. Record how long each shard didn't answer, the answers that clients got, a Java
-    worker's included, each old node's routes, and the connections open while both releases run.
+    worker's included, each old node's routes, the time of the commits that take a place, and the connections open while
+    both releases run.
     - _Requirements: 1.1, 1.2, 7.3, 11.5, 21.1, 21.2, 21.3, 21.4, 21.5_
   - [ ] 10.4 **Live DSQL run, on a throwaway cluster deleted afterwards.** Upgrade a `v0.9.1` process running alone on a
     store that it filled, by following 10.1, again with the old process killed, and again with a second `v0.9.1` process
@@ -311,8 +325,8 @@ relies on it. If the fact turns out otherwise, the work stops there and the desi
   - [ ] 10.5 **Live DSQL run, on a throwaway cluster deleted afterwards.** Withdraw 1.32 before the first move and show
     that `v0.9.1` carries on. Restore a backup after the first move and show that `v0.9.1` serves it.
     - _Requirements: 3.1, 3.6, 21.6_
-  - [ ] 10.6 Write the simulation: two controllers, three old and three new nodes, lost and restarted at random. Run it,
-    the model and Property 8 with data versions 1 and 2 as well as 0 and 1.
+  - [ ] 10.6 Write the simulation: two controllers, three old and three new nodes, lost, silenced, drained and restarted
+    at random. Run it, the model and Property 8 with data versions 1 and 2 as well as 0 and 1.
     - _Requirements: 5.6, 10.3, 19.3_
   - [ ] 10.7 Run the API suites on a store upgraded from `v0.9.1` and on an empty one, and compare. Confirm that the
     kernel is unchanged and that every time and count is a constant.

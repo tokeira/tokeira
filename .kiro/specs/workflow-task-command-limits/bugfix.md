@@ -144,11 +144,21 @@ after a close. An acceptance, a response or a message of a type that no worker s
 run knows or that the acceptance brings back, SHALL then record nothing and fail nothing. The caller of an
 update that was not yet accepted SHALL get the `NotFound` of an update aborted by a closing workflow, also
 when the run continues as new, and the caller of an accepted one SHALL get the failure outcome of an update
-that the run closed on. A rejection SHALL still reject. A message that can't be read, a response to an unknown
-update and the total update limit SHALL still fail the workflow task, and the close with it. For example, a
-worker that completes the workflow and sends an acceptance without a command for it gets no accepted event;
-to have one, it names the acceptance in a command ahead of the close
-(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:179-205`,
+that the run closed on. A rejection SHALL still reject. For example, a worker that completes the workflow and
+sends an acceptance without a command for it gets no accepted event; to have one, it names the acceptance in a
+command ahead of the close.
+
+These messages SHALL be refused after a close as they are without one, and the close SHALL then not take effect:
+
+| Message | Outcome |
+| --- | --- |
+| Can't be read, but names a protocol | The workflow task fails with `BadUpdateWorkflowExecutionMessage` |
+| For an unknown update that it can't bring back, such as a response | The workflow task fails with `BadUpdateWorkflowExecutionMessage` |
+| For an unknown update, when the run has reached the total update limit | The call gets `FailedPrecondition` and records nothing |
+| Names no protocol | The call gets `InvalidArgument` and records nothing |
+
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:179-207,391-436,1562-1571`,
+`service/history/workflow/update/registry.go:438-453`,
 `service/history/workflow/update/update.go:522-534` and
 `service/history/workflow/update/abort_reason.go:52-61 @ v1.32.0`).
 

@@ -7,8 +7,8 @@ use tokeira_proto::{
     common::Memo,
     public::temporal::api::{
         command::v1::{
-            CancelTimerCommandAttributes, ModifyWorkflowPropertiesCommandAttributes,
-            ProtocolMessageCommandAttributes,
+            CancelTimerCommandAttributes, CompleteWorkflowExecutionCommandAttributes,
+            ModifyWorkflowPropertiesCommandAttributes, ProtocolMessageCommandAttributes,
             RequestCancelExternalWorkflowExecutionCommandAttributes as Cancel,
             SignalExternalWorkflowExecutionCommandAttributes as Signal,
             UpsertWorkflowSearchAttributesCommandAttributes,
@@ -739,6 +739,15 @@ fn update_message(type_name: Option<&str>) -> ProtocolMessage {
 #[tokio::test]
 async fn an_unreadable_message_fails_the_task_only_if_it_names_a_protocol() {
     let bad_update = Cause::BadUpdateWorkflowExecutionMessage as i32;
+    let close = Command {
+        command_type: enums::CommandType::CompleteWorkflowExecution as i32,
+        attributes: Some(
+            command::Attributes::CompleteWorkflowExecutionCommandAttributes(
+                CompleteWorkflowExecutionCommandAttributes::default(),
+            ),
+        ),
+        ..Default::default()
+    };
     for (type_name, text, causes) in [
         (
             Some("temporal.api.update.v1.Acceptance"),
@@ -764,7 +773,11 @@ async fn an_unreadable_message_fails_the_task_only_if_it_names_a_protocol() {
             vec![],
         ),
     ] {
-        for commands in [vec![], vec![message_command("undecodable")]] {
+        for commands in [
+            vec![],
+            vec![message_command("undecodable")],
+            vec![close.clone()],
+        ] {
             let grpc = service().await;
             let run = grpc
                 .start_workflow_execution(Request::new(start_request("parent")))
@@ -781,7 +794,8 @@ async fn an_unreadable_message_fails_the_task_only_if_it_names_a_protocol() {
             assert_eq!(error.code(), tonic::Code::InvalidArgument);
             assert!(error.message().ends_with(text), "{}", error.message());
             assert_eq!(failed_causes(&grpc, &run.run_id).await, causes);
-            // The same task still takes a reply only if nothing was recorded.
+            // The same task still takes a reply only if nothing was recorded, a
+            // close included.
             let again = grpc
                 .respond_workflow_task_completed(Request::new(legacy_reply(
                     task.task_token,

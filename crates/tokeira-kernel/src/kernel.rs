@@ -2714,8 +2714,16 @@ impl BasicKernel {
         let mut eager = Vec::new();
         let mut closed = false;
         for (index, command) in req.commands.into_iter().enumerate() {
-            // Only messages that no command names follow a close.
-            if closed && !matches!(command, WorkflowCommand::ProtocolMessage { .. }) {
+            // Only messages that no command names follow a close. One that names no
+            // protocol refuses the call there too
+            // (workflow_task_completed_handler.go:202-207,395-398 @ v1.32.0).
+            if closed
+                && !matches!(
+                    command,
+                    WorkflowCommand::ProtocolMessage { .. }
+                        | WorkflowCommand::RefusedOnReceipt { .. }
+                )
+            {
                 return Err(Reject::CommandsAfterClose { index });
             }
             // An invalid command REJECTS the completion; the runtime then

@@ -1113,6 +1113,29 @@ fn a_message_after_the_close_records_nothing() {
     );
 }
 
+/// A message that names no protocol refuses the call, also after the command that
+/// closes the run (`workflow_task_completed_handler.go:202-207,395-398 @ v1.32.0`).
+#[test]
+fn a_message_without_a_protocol_after_the_close_refuses_the_call() {
+    let state = with_task(open_state(), WorkflowTaskType::Normal, true);
+    let commands = vec![
+        WorkflowCommand::CompleteWorkflow {
+            result: Payloads::default(),
+        },
+        WorkflowCommand::RefusedOnReceipt {
+            message: "nil message body".into(),
+            on_timeout: None,
+        },
+    ];
+    let refusal = BasicKernel
+        .apply(
+            LoadedRun::Existing(state.clone()),
+            completion(&state, commands, Vec::new(), 0),
+        )
+        .unwrap_err();
+    assert_eq!(refusal, Reject::RefusedOnReceipt("nil message body".into()));
+}
+
 /// The update's state is checked before the response's content: a response
 /// for an update the worker never accepted answers the state error, whatever
 /// its `meta` holds (`update/update.go:771-784 @ v1.32.0`).

@@ -26,11 +26,10 @@ use crate::{
         BatchOperationColumns, BatchOperationCreate, BatchOperationId, BatchOperationKey,
         BatchOperationPage, BatchOperationRecord, BatchOperationRepository, BatchOperationVersion,
         BatchPart, BatchStop, NewBatchOperation, StoredBatchOperation, StoredBatchRequest,
-        StoredBatchStop, decode_request, encode_request, join_stop, new_row, stop_parts,
-        store_stop,
+        StoredBatchStop, decode_request, encode_request, join_stop, new_row, store_stop,
     },
     record_lease::{LeaseAfterWrite, LeaseClaim, RecordWrite},
-    value_parts::{join, split},
+    value_parts::{join, numbered_parts, split},
 };
 
 /// How often one write reads the row again after another came first. A job's
@@ -298,7 +297,8 @@ impl DsqlBatchOperationRepository {
             let written = async {
                 Self::write_row(&mut tx, key, &columns).await?;
                 let incarnation = row.record.incarnation;
-                Self::write_parts(&mut tx, incarnation, BatchPart::Stop, stop_parts(added)).await
+                Self::write_parts(&mut tx, incarnation, BatchPart::Stop, numbered_parts(added))
+                    .await
             }
             .await;
             match written {

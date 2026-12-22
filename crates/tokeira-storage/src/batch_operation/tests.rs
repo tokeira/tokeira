@@ -3,7 +3,7 @@
 use time::{Duration, macros::datetime};
 
 use super::*;
-use crate::InMemoryStore;
+use crate::{InMemoryStore, value_parts::numbered_parts};
 
 const STARTED: OffsetDateTime = datetime!(2023-11-14 22:13:20.5 UTC);
 
@@ -80,8 +80,8 @@ fn a_stored_record_keeps_its_bytes() {
         (inline, document(2, &closed, b"\x01\x00\x02no\x02op")),
         (parts, document(2, &closed, b"\x01\x01\x02")),
     ] {
-        assert_eq!(encode(RECORD_VERSION, &record).unwrap(), bytes);
-        let decoded: BatchOperationRecord = decode(RECORD_VERSION, &bytes).unwrap();
+        assert_eq!(encode_document(RECORD_VERSION, &record).unwrap(), bytes);
+        let decoded: BatchOperationRecord = decode_document(RECORD_VERSION, &bytes).unwrap();
         assert_eq!(decoded, record);
     }
 }
@@ -130,7 +130,7 @@ fn a_stop_whose_parts_are_not_all_there_is_refused() {
     let long = stop(&"r".repeat(PART_BYTES));
     let (stored, bytes) = store_stop(&long).unwrap();
     assert_eq!(stored, StoredBatchStop::InParts(2));
-    let parts: Vec<_> = stop_parts(&bytes)
+    let parts: Vec<_> = numbered_parts(&bytes)
         .map(|(number, data)| (number, data.to_vec()))
         .collect();
     assert_eq!(join_stop(2, &parts).unwrap(), long);

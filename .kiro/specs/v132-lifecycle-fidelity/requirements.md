@@ -2155,6 +2155,41 @@ driver was stopped from midnight until noon.
     hold no more times than the buffer has room for. For example, a year of an
     every-second schedule is counted in full and yields at most 1,000 starts,
     while the driver keeps serving other schedules.
+12. THE schedule store SHALL keep everything that the next start of a schedule
+    depends on: its definition, its counts, its recent, running and waiting
+    actions, the starts and the stop in flight with their request IDs, its
+    backfills, the last time it was walked to and its search state. It SHALL
+    store the search state whole or not at all. What it reads back SHALL equal
+    what was written.
+13. THE schedule store SHALL let at most one node at a time write a schedule's
+    record. A lease lasts 30 seconds by the store's clock. WHEN the lease has
+    lapsed, or another node has claimed the schedule, or the schedule was
+    deleted, or its row has changed since it was read, THEN a write that depends
+    on the earlier state SHALL change nothing and SHALL say so. The same SHALL
+    hold after a new schedule has taken the ID. For example, a node that was
+    paused for a minute can't overwrite what another node did meanwhile.
+14. WHILE a node holds a schedule's lease, any node SHALL be able to store an
+    accepted request, without waiting for that node. The schedule SHALL come due
+    at once, so that the holder finds the request. Each accepted trigger and
+    backfill SHALL be applied once and each pause counted once, and of several
+    waiting updates the last SHALL be applied, even if the answer to the write
+    that applied them was lost.
+15. WHEN a node looks for due schedules, THE schedule store SHALL return at most
+    256, however many are due or stored. It SHALL leave out schedules that
+    another node holds. IF the node that holds a schedule stops, THEN the
+    schedule SHALL come due when its lease ends. IF a schedule can't be read,
+    THEN the claim of it SHALL fail and change nothing. A node SHALL be able to
+    leave such schedules out of its next look, so that every other one is still
+    found, however many can't be read.
+16. THE schedule store SHALL store every schedule that the request limits allow,
+    in one transaction. For example, a schedule with 2 MiB of input and a memo
+    of 2 MiB is created, updated and committed whole. A commit SHALL write a
+    large value only if it changed, so that a firing writes a few kilobytes
+    whatever the size of the input.
+17. WHEN a schedule is deleted, THE schedule store SHALL keep the request IDs it
+    accepted for ten minutes and nothing else of it. Every node and every
+    restart SHALL then see the same answers as criterion 9 gives. A list, a
+    claim and an accepted request SHALL treat the schedule as not found.
 
 ## Iteration and Feedback Notes
 

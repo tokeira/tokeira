@@ -28,6 +28,7 @@ mod lease;
 mod outcomes;
 mod resources;
 mod run;
+mod schedule;
 #[cfg(test)]
 mod tests;
 mod worker_compute;

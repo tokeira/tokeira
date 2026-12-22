@@ -22,15 +22,15 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokeira_types::{EventPrincipal, NamespaceId};
 use uuid::Uuid;
 
 use crate::{
-    codec::decode_exact,
+    codec::{decode_document, decode_exact, encode_document},
     record_lease::{LeaseAfterWrite, LeaseClaim, LeaseHolder, RecordLease, RecordWrite},
-    value_parts::PART_BYTES,
+    value_parts::{PART_BYTES, join_parts},
 };
 
 /// The first byte of an encoded request. A new layout takes a new number.
@@ -485,7 +485,7 @@ impl BatchOperationColumns {
             lease_owner: holder.map(|holder| holder.owner.clone()),
             lease_epoch: i64::try_from(row.lease.epoch)?,
             lease_expires_at: holder.map(|holder| holder.expires_at),
-            record_data: encode(RECORD_VERSION, &row.record)?,
+            record_data: encode_document(RECORD_VERSION, &row.record)?,
         })
     }
 
@@ -496,7 +496,7 @@ impl BatchOperationColumns {
     ) -> Result<StoredBatchOperation> {
         let name = format!("batch operation {:?}", key.job_id);
         let record: BatchOperationRecord =
-            decode(RECORD_VERSION, &self.record_data).with_context(|| name.clone())?;
+            decode_document(RECORD_VERSION, &self.record_data).with_context(|| name.clone())?;
         ensure!(
             record.state.to_db() == self.state,
             "{name} is {:?} in its record and {:?} in its row",
@@ -540,11 +540,11 @@ pub(crate) fn new_row(
 }
 
 pub(crate) fn encode_request(request: &StoredBatchRequest) -> Result<Vec<u8>> {
-    encode(REQUEST_VERSION, request)
+    encode_document(REQUEST_VERSION, request)
 }
 
 pub(crate) fn decode_request(bytes: &[u8]) -> Result<StoredBatchRequest> {
-    decode(REQUEST_VERSION, bytes)
+    decode_document(REQUEST_VERSION, bytes)
 }
 
 /// How a stop is stored: what the record holds, and the bytes to cut into parts,
@@ -560,38 +560,9 @@ pub(crate) fn store_stop(stop: &BatchStop) -> Result<(StoredBatchStop, Vec<u8>)>
 
 /// Put a stop back together from its parts in order.
 pub(crate) fn join_stop(count: u32, parts: &[(i32, Vec<u8>)]) -> Result<BatchStop> {
-    ensure!(
-        parts.len() == usize::try_from(count)?
-            && parts.iter().map(|part| part.0).eq(1..=parts.len() as i32),
-        "a batch operation's stop reason has {} of its {count} parts",
-        parts.len()
-    );
-    let bytes: Vec<u8> = parts
-        .iter()
-        .flat_map(|part| part.1.iter().copied())
-        .collect();
-    decode_exact(&bytes).context("a batch operation's stop reason is not readable")
-}
-
-/// The numbered parts of a stop's bytes.
-pub(crate) fn stop_parts(bytes: &[u8]) -> impl Iterator<Item = (i32, &[u8])> {
-    (1..).zip(bytes.chunks(PART_BYTES))
-}
-
-fn encode<T: Serialize>(version: u8, value: &T) -> Result<Vec<u8>> {
-    let mut bytes = vec![version];
-    bytes.extend(postcard::to_allocvec(value)?);
-    Ok(bytes)
-}
-
-fn decode<T: DeserializeOwned>(version: u8, bytes: &[u8]) -> Result<T> {
-    match bytes.split_first() {
-        Some((found, document)) if *found == version => {
-            decode_exact(document).context("a stored document is not readable")
-        }
-        Some((found, _)) => bail!("a stored document has version {found}, not {version}"),
-        None => bail!("a stored document is empty"),
-    }
+    let name = || "a batch operation's stop reason".to_owned();
+    decode_exact(&join_parts(name, count, parts)?)
+        .context("a batch operation's stop reason is not readable")
 }
 
 #[cfg(test)]

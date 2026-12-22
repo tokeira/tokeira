@@ -1152,6 +1152,34 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `a_year_of_seconds_returns_no_more_times_than_the_buffer_holds` check
       where a long walk runs and how much it keeps.
     - _Requirements: 30.10, 30.11_
+- [x] 26. Give schedules a durable form
+  - [x] 26.1 Add the tables and the stored documents
+    - DONE. V140 to V142. `the_documents_keep_their_bytes` compares a full record,
+      inbox and listing with literal bytes. `a_document_of_a_newer_release_is_told_from_a_damaged_one`,
+      `the_variants_keep_their_places` and `the_wake_buckets_keep_their_schedules`
+      pin the rest of the format. Property 33 is `a_stored_schedule_reads_back_as_written`.
+    - _Requirements: 30.12_
+  - [x] 26.2 Store large values once, beside the row
+    - DONE. `a_write_adds_what_is_new_and_removes_what_is_left` checks which values
+      a write touches, and the contract counts the parts that each write leaves.
+      Property 35 is `the_largest_schedule_fits_its_row_and_each_write_a_transaction`.
+    - _Requirements: 30.16_
+  - [x] 26.3 Fence every write, and accept requests beside the holder
+    - DONE. One contract runs on both stores, as `memory_schedule_contract` and
+      `dsql_schedule_contract`. The second needs a DSQL cluster. It covers leases that
+      are free, lapsed, held here and held elsewhere, two claims at once, and writes
+      from before a claim, a request, a delete and a new schedule under the same ID.
+      Property 34 is `each_accepted_change_is_applied_once`.
+    - _Requirements: 30.13, 30.14_
+  - [x] 26.4 Find due schedules in bounded time
+    - DONE. `a_look_among_many_due_schedules_is_bounded` looks among 10,000 due
+      schedules. The contract finds a schedule behind 16 that can't be read. On DSQL
+      it checks that the plan reads one range of `idx_schedule_wake` for each bucket.
+    - _Requirements: 30.15_
+  - [x] 26.5 Keep the requests of a deleted schedule
+    - DONE. The contract repeats each request after a delete and after a new create,
+      and checks that the marker is removed when its time has come.
+    - _Requirements: 30.17_
 
 ## Task Dependency Graph
 
@@ -1205,7 +1233,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "23.1": ["22.3"], "23.2": ["23.1"], "23.3": ["23.2"], "23.4": ["22.4"],
   "24.1": ["21.2"], "24.2": ["24.1", "23.2"], "24.3": ["23.4"],
   "25.1": ["24.1"], "25.2": ["25.1"], "25.3": ["25.2"], "25.4": ["25.1"],
-  "25.5": ["25.1"]
+  "25.5": ["25.1"],
+  "26.1": ["25.5"], "26.2": ["26.1"], "26.3": ["26.2"], "26.4": ["26.3"],
+  "26.5": ["26.3", "25.4"]
 }
 ```
 

@@ -158,7 +158,7 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use time::OffsetDateTime;
 use tokeira_kernel::{HistoryEvent, TimerState, WorkflowState, state::Priority};
@@ -1334,6 +1334,42 @@ pub(crate) fn decode_extension(
         return Err("repeated extension section tag");
     }
     Ok(sections)
+}
+
+/// A stored document whose first byte names a layout that this release doesn't know. A
+/// newer release wrote it, so it is whole, and only a node of that release can read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "a stored document has layout {found}, written by a newer release; this one reads up to layout {known}"
+)]
+pub struct NewerLayoutError {
+    /// The document's layout.
+    pub found: u8,
+    /// The newest layout this release reads.
+    pub known: u8,
+}
+
+/// Encode a document that starts with the number of its layout.
+pub(crate) fn encode_document<T: Serialize>(layout: u8, value: &T) -> Result<Vec<u8>> {
+    let mut bytes = vec![layout];
+    bytes.extend(postcard::to_allocvec(value)?);
+    Ok(bytes)
+}
+
+/// Decode a document that [`encode_document`] wrote with `layout`, the only one so far.
+pub(crate) fn decode_document<T: DeserializeOwned>(layout: u8, bytes: &[u8]) -> Result<T> {
+    match bytes.split_first() {
+        Some((found, document)) if *found == layout => {
+            decode_exact(document).context("a stored document is not readable")
+        }
+        Some((&found, _)) if found > layout => Err(NewerLayoutError {
+            found,
+            known: layout,
+        }
+        .into()),
+        Some((found, _)) => bail!("a stored document has layout {found}, which no release wrote"),
+        None => bail!("a stored document is empty"),
+    }
 }
 
 /// Decode a value that must consume `bytes` exactly.

@@ -16,6 +16,7 @@
 
 mod batch_operation;
 mod namespace;
+mod schedule;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -212,6 +213,8 @@ struct StoreState {
     /// Batch operations and the parts of their large values, encoded as rows.
     batch_operations: BTreeMap<crate::BatchOperationKey, batch_operation::BatchRow>,
     batch_operation_parts: BTreeMap<batch_operation::BatchPartKey, Vec<u8>>,
+    schedules: BTreeMap<crate::schedule::ScheduleName, schedule::StoredRow>,
+    schedule_values: BTreeMap<schedule::SchedulePartKey, Vec<u8>>,
     /// Public task-queue delivery policy, independent from workflow history.
     task_queue_configs: HashMap<StoredTaskQueueConfigKey, StoredTaskQueueConfig>,
     /// Scoped Worker token evidence, independent of authoritative run state.
@@ -1608,6 +1611,9 @@ where
             // (`crate::batch_operation`).
             batch_operations: _,
             batch_operation_parts: _,
+            // Nor schedules (`crate::schedule`).
+            schedules: _,
+            schedule_values: _,
             task_queue_configs,
             worker_task_provenance,
             deployment_token_hwm,
@@ -1769,6 +1775,8 @@ where
             namespaces: HashMap::new(),
             batch_operations: BTreeMap::new(),
             batch_operation_parts: BTreeMap::new(),
+            schedules: BTreeMap::new(),
+            schedule_values: BTreeMap::new(),
             task_queue_configs: self.task_queue_configs.into_iter().collect(),
             worker_task_provenance: self.worker_task_provenance.into_iter().collect(),
             deployment_token_hwm: self.deployment_token_hwm.into_iter().collect(),

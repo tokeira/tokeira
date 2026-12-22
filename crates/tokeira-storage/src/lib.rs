@@ -61,6 +61,7 @@ pub mod read_probe;
 pub mod record_lease;
 pub mod recovery_index;
 pub mod reported_problems;
+pub mod schedule;
 pub mod schema_contract;
 pub mod signals;
 #[cfg(any(test, feature = "test-support"))]

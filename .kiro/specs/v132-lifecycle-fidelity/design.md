@@ -1840,6 +1840,71 @@ and counts them again (`service/worker/scheduler/workflow.go:319-320,708,725-734
 second walk: it holds the misses since the last admitted time and adds them all at each
 wake for a due time or a signal.
 
+*The stored schedule.* `tokeira_storage::schedule` keeps a schedule in one row of
+`tokeira_schedule`, and nothing in the scheduler reads or writes it yet. The row has
+three documents, because different nodes write them and a list reads only one:
+
+| Document | Written by | Holds |
+|---|---|---|
+| `record_data` | The node that holds the lease | Everything a restart must keep |
+| `inbox_data` | Any node that accepts a request; the holder empties it | The changes not yet applied, the create's request ID and the last 64 others |
+| `list_data` | Both | What a list and a count show |
+
+Each document begins with the number of its layout. A number this release doesn't know
+gives `NewerLayoutError`, never part of a schedule. The search state is one optional
+unit, because part of it could run a time twice or skip one. `ScheduleRecord::updates`
+rises with every full update and says which definition an answer was searched for.
+
+*Who may write.* Every write names what it expects: `schedule_key`, which is new for
+each create, and then the version it read, the lease it holds, or both. The rules are
+functions from a row to a decision (`decide_create`, `decide_commit` and the others in
+`crates/tokeira-storage/src/schedule.rs`), and both backends apply that decision in the
+transaction that read the row. DSQL can report a conflict at the statement or at the
+commit. Either way the row is read and judged again, up to eight times, so a caller sees
+a conflict only when what it expected is no longer true. A claim and a renewal leave
+`version` alone, because they change no document and must not make a request start again.
+
+*Accepting beside the holder.* A request writes the inbox, the listing and the token, and
+sets `wake_at` to now. It never writes the record. A renewal moves `wake_at` with the
+lease only if the two were equal, so it can't hide a request from the holder. Each
+trigger and each backfill has a number, and pauses and dropped changes have running
+totals. The record says how far it has applied them. If the holder's commit is refused or
+its answer is lost, it reads the inbox again, removes what its own record says it has
+applied, and commits the rest. For example, a node applies two triggers and hears
+nothing back while a third arrives: the next read has one trigger left, or three of which
+it removes two, and in both cases three runs start.
+
+*Finding due work.* `wake_at` says when some node must look at the schedule; null means
+never. A claim, a renewal and a commit that keeps the lease set it to the lease's end, so
+the schedule of a node that stops comes due by itself after at most 30 seconds. The index
+is on `(wake_bucket, wake_at)`. The bucket is one of 16, from a hash of the namespace and
+the schedule ID. It leads the key because times only grow, and one growing range would
+take every write. One statement reads up to 16 rows of each bucket in time order. It
+returns names and versions and no document, so one damaged schedule can't stop the rest.
+Such a schedule can't be claimed and stays due. A node names those it has met in its next
+look, or 16 of them in one bucket would hide every other schedule there. A node starts
+at a bucket that depends on its own name, so that nodes don't all reach for the same rows.
+
+*Large values.* Eight parts of a schedule are limited only by the request that brought
+them: the spec, the action, the notes, the memo, the definition a list shows, a pending
+update, the last result and the last failure. One of more than 64 KiB is stored apart, in
+`tokeira_schedule_value`, in parts that fit a DSQL value, and the document names it. Its
+ID is taken from a hash of its bytes, so the memo that the record and the listing both
+name is stored once, and the IDs alone tell a commit which values it must write. The
+transaction that writes the row adds the values it names. A commit also removes those that
+nothing names any more. A request only adds, because the record may still name what the
+request replaces. The largest create has about 8 MiB in three documents and their values,
+and one transaction holds 9 MiB of values (`crates/tokeira-storage/src/write_budget.rs`).
+
+*After a delete.* The row becomes a marker: the inbox with its request IDs, no record and
+no listing, no lease, and `wake_at` ten minutes ahead. The look for due work finds it then,
+and the claim removes it. A create under another request ID replaces it at once.
+
+*Availability.* No call waits for a lease, and none holds a connection after it returns.
+A request is accepted while its schedule's holder is slow or gone. No read or write takes
+longer because more schedules are stored: each looks at one row, one page or 16 short
+ranges of an index. The deletion of a namespace removes one page of schedules a call.
+
 *One engine at a time.* A cancelled engine stops the store's executors when its task
 next runs. An engine started before that would share the stop, so its caller awaits the
 old engine's handle first.
@@ -1994,6 +2059,7 @@ starts at the original failure, so its twentieth cause can still keep text
 | Request-id info (runtime) | signal entries `{event_type: SIGNALED, event_id: Option, buffered: bool}` behind the override | `WorkflowExtendedInfo.request_id_infos` |
 | `BufferedAction` (runtime) | `+ manual: bool`; `handle_due_action` takes an `ActionOrigin` | `workflow.go:727, 750-753, 1376-1414` |
 | Schedule record (runtime) | resolved `catchup_window`; `state_size_bytes` derived at describe; the never-fires answer held in memory per conflict token, not stored | `service/worker/scheduler/workflow.go:411-413, 1333-1342`, `chasm/lib/scheduler/scheduler.go:745` |
+| Stored schedule (`tokeira_storage::schedule`) | `tokeira_schedule` (V140, its wake index V141): `schedule_key`, `version`, `conflict_token`, `wake_bucket`, `wake_at`, the lease, and three documents at layout 1; `tokeira_schedule_value` (V142): the values over 64 KiB, in parts | Requirement 30.12–30.17 |
 | Pause gate (edge consult site) | production `false`; conformance override `frontend.WorkflowPauseEnabled` | `constants.go:3634-3638` |
 | Backlinks policy (config) | conformance override `history.enableCHASMSignalBacklinks`, default `false` | `constants.go:3224-3231` |
 | Batch reset operation (`BatchOperationParams::Reset`) | `+ post_reset_overrides: Result<Vec<BatchPostResetOverride>, String>`, `+ reapply_exclude_signal: bool`, `+ reapply_exclude_update: bool` | `BatchOperationReset.post_reset_operations`, `options.reset_reapply_type`, `options.reset_reapply_exclude_types`, `reset_reapply_type` |
@@ -2358,6 +2424,30 @@ has no actions left. The property compares the times that each walk itself misse
 counter that describe returns also counts earlier misses again at a later wake.
 
 **Validates: Requirements 27.12, 30.1, 30.10, 30.11**
+
+### Property 33: A stored schedule reads back as written
+
+*For any* definition, memo, position, counts, search state and accepted changes,
+with values inside and outside the row, the schedule that is read equals the one
+that was written, and so does each large value.
+
+**Validates: Requirements 30.12, 30.16**
+
+### Property 34: Each accepted change is applied once
+
+*For any* order of accepted changes and commits, where a commit can be refused or
+lose its answer before or after it is made, each trigger and backfill is taken once
+and the count of pauses taken equals the count accepted.
+
+**Validates: Requirements 30.14**
+
+### Property 35: The largest schedule fits
+
+*For any* split of the largest legal request between the parts of a definition,
+each document fits a DSQL value, and the create, a full update and the commit that
+applies it each fit one transaction.
+
+**Validates: Requirements 30.16**
 
 ## Error Handling
 

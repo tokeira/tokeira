@@ -702,3 +702,24 @@ cargo nextest run -p tokeira-storage --features dsql --locked --profile dsql-liv
 Select an ephemeral cluster with `TOKEIRA_DSQL_TEST_DATABASE_URL`. The entry applies the
 embedded migrations before testing, including V137 (batch operations), V138 (their parts)
 and V139 (the index of running ones). Missing configuration fails an explicitly selected run.
+
+## Schedules
+
+The schedule contract creates, loads, claims, renews, commits and deletes schedules, and
+checks that a write naming an earlier life, version or claim is refused each time. It
+accepts requests while another node holds the lease, loses a commit's answer before and
+after the write, and repeats requests after a deletion. It stores a definition of 2 MiB
+and counts the parts that each write leaves, and it stores a schedule ID of 977 bytes, the
+longest there is. Pairs of callers then create and claim one schedule at the same moment,
+and a request meets a commit. Exactly one of each pair must succeed, without an error to
+the other. Last, among 10,000 due schedules, the look for due ones must read one range of
+`idx_schedule_wake` for each of the 16 buckets.
+
+```bash
+cargo nextest run -p tokeira-storage --features dsql --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(dsql_schedule_contract)'
+```
+
+Select an ephemeral cluster with `TOKEIRA_DSQL_TEST_DATABASE_URL`, and one that no server
+uses: the contract takes every due schedule it finds. The entry applies the embedded
+migrations before testing, including V140 (schedules), V141 (their wake times) and V142
+(their large values). Missing configuration fails an explicitly selected run.

@@ -20,10 +20,10 @@ use crate::{
         BatchOperationPage, BatchOperationRecord, BatchOperationRepository, BatchOperationState,
         BatchOperationVersion, BatchPart, BatchStop, NewBatchOperation, StoredBatchOperation,
         StoredBatchRequest, StoredBatchStop, decode_request, encode_request, join_stop, new_row,
-        stop_parts, store_stop,
+        store_stop,
     },
     record_lease::{LeaseAfterWrite, LeaseClaim, RecordWrite},
-    value_parts::{join, split},
+    value_parts::{join, numbered_parts, split},
 };
 
 /// A job's row.
@@ -310,7 +310,7 @@ impl BatchOperationRepository for InMemoryStore {
         let mut store = self.inner.lock().await;
         let written = store.rewrite_batch(key, now, |row| row.stop(expected, &stop, close_time))?;
         if matches!(written, RecordWrite::Applied(_)) {
-            for (number, data) in stop_parts(&parts) {
+            for (number, data) in numbered_parts(&parts) {
                 let part = (expected.id.incarnation, BatchPart::Stop, number);
                 store.batch_operation_parts.insert(part, data.to_vec());
             }

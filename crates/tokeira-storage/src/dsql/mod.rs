@@ -38,6 +38,7 @@ pub mod query_plan_for_tests;
 pub(crate) mod quota;
 pub mod reservoir;
 pub mod run_repository;
+pub mod schedule;
 pub mod schema_compatibility;
 #[cfg(any(test, feature = "dsql-integration"))]
 pub mod schema_state_for_tests;
@@ -61,6 +62,7 @@ pub use operation::{OperationOutcome, in_operation};
 pub use projection_log::*;
 pub use reservoir::*;
 pub use run_repository::*;
+pub use schedule::*;
 pub use schema_compatibility::*;
 pub use task_queue_config::*;
 pub use validation::*;

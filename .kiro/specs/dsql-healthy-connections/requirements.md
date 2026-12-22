@@ -67,6 +67,7 @@ This spec makes six changes:
      connection is set aside for a class.
    - Only when every connection is in use do the classes take turns. Lease renewals come first in each round,
      then commits, reads and maintenance. The visibility writer takes a turn every second round.
+   - A client's call waits in the lines of reads and commits only.
    - A lease renewal waits for a connection as long as its lease lasts, so a busy node keeps its shards.
 
 What stays fixed are DSQL's own facts, such as a connection's 60 minutes and a transaction's 5, and the
@@ -124,6 +125,8 @@ changes. Its validation runs wait on this spec, because a fixed pool decides whe
 - **Class**: the kind of storage operation a connection serves: `control`, `commit`, `read`, `projection` or
   `maintenance`.
 - **Class_Budget**: the admission that gives each operation a connection for its class.
+- **Visibility writer**: the background work that keeps visibility up to date: the projectors, which apply the
+  projection log, and the scan that repairs a missed row.
 - **Turn**: a class's right to the next connection that frees, while every connection is in use and
   operations of more than one class wait.
 - **Round**: one pass over the classes with waiters, in the order `control`, `commit`, `read`, `projection`,
@@ -159,6 +162,7 @@ changes. Its validation runs wait on this spec, because a fixed pool decides whe
 - Every class takes any free connection, and no connection is set aside for a class. When every connection
   is in use, the waiting classes take turns, control first in each round. `projection` takes a turn every
   second round, and every other class one in each.
+- A call that a client waits for takes its connections for `read` and `commit`, whatever it reads or writes.
 - A node keeps the lease of every shard it holds while its connections are all in use, up to a number of
   shards that grows with how fast those connections free.
 - Connections are never closed for being idle.
@@ -518,13 +522,20 @@ idle connection and no kind of work can shut another out.
    round.
 10. WHEN an operation of `projection` is the earliest waiter of its class, THE Class_Budget SHALL admit it
     before admitting a third operation of any other class.
-11. WHEN a request lists or counts executions, THE Engine SHALL take connections for `read` to answer it,
-    including the look-ups of the search attributes the request names.
+11. WHEN a call that a client waits for reads the visibility store, THE Engine SHALL take each connection for
+    `read`. Such reads list or count executions, and look up the search attributes that a list or a count
+    names, that a start or a completed workflow task sets, and that a standalone activity carries.
 12. THE Class_Budget SHALL NOT count a connection that is still being opened among the connections the node
     holds.
 13. THE Engine SHALL hold at most one admission at a time for one storage operation.
 14. WHEN operations of one class have waited for a connection at every observation for five minutes, THE
     engine's shipped alert rules SHALL raise `DsqlClassBudgetSaturation` and name the class.
+15. WHEN a call that a client waits for writes to the visibility store, THE Engine SHALL take each connection
+    for `commit`. Such writes are the row of a standalone activity that the call starts or changes, the
+    tombstone of a run that it deletes, and the search attributes that it registers, for a new namespace too.
+16. THE Engine SHALL NOT take a connection for `projection` or `maintenance` in a call that a client waits for.
+17. WHILE an operation of the visibility writer waits for a connection, THE Engine SHALL NOT let it hold a lock
+    that a client's call needs.
 
 ### Requirement 13: What an operator sees
 
@@ -609,10 +620,12 @@ ones, to keep renewing the leases of its shards, so that load never moves shards
     fill its connections with renewals, and nothing else would run.
   - `maintenance` takes a turn in every round, because it includes shard recovery. A shard taken over answers
     nothing until its runs are repaired, so a smaller share would lengthen that silence.
-  - `projection` takes a turn every second round. Its work is keeping visibility up to date, which no caller
-    waits for. Under a long flood, visibility falls further behind, and catches up from its log afterwards.
-  - A client's lists and counts are reads, because the client waits for them. They don't queue behind the
-    visibility writer.
+  - `projection` takes a turn every second round. Its work is keeping visibility up to date, which no client's
+    call waits for. Under a long flood, visibility falls further behind, and catches up from its log afterwards.
+  - A client's call waits in the lines of reads and commits only. A start that sets a search attribute looks
+    its type up before it commits, a change to a standalone activity writes the activity's visibility row before
+    it answers, and a delete writes the run's tombstone. In the visibility writer's line, those calls would wait
+    longest of all. The class follows who waits, not which tables the operation touches.
 - **What stops answering.** Nothing, on a node that can renew its shards' leases in time. While a node's
   connections are all in use, an operation waits its turn: the earliest waiter of a class has a connection
   by the time five have freed, and the earliest `projection` waiter by the time nine have. A node that holds
@@ -629,8 +642,9 @@ ones, to keep renewing the leases of its shards, so that load never moves shards
 - **The start limit.** Every class records its wait for a connection into one measurement, which the start
   limit of [load-driven-admission](../load-driven-admission/requirements.md) reads. A backlog of `projection`
   or `maintenance` can therefore raise it, and make the limit refuse clients' starts, though a start takes no
-  connection of either class. The limit's rule, which has a draft of its own, must count only the waits that a
-  client's start would share. One pool lands first, and the rule is then set against it.
+  connection of either class (criterion 16 of Requirement 12). The limit's rule, which has a draft of its own,
+  must count only the waits that a client's start would share. One pool lands first, and the rule is then set
+  against it.
 - **Why demand moves connections.** Holding a connection costs nothing, so every node fills to its fair
   share. An even split still leaves a busy node waiting while an idle one holds connections it does not use.
   Moving those connections costs one new connection each, so the engine moves only connections above the

@@ -18,7 +18,8 @@ It changes four things that exist today and adds two:
   on idle connections, and recovery of a connection whose caller gave up.
 - **One pool replaces the fixed class split.** Any class takes any free connection, and nothing is set aside
   for a class. When every connection is in use, the waiting classes take turns, control first in each round
-  and `projection` every second round. A lease renewal waits as long as its lease lasts.
+  and `projection` every second round. A client's call takes only `read` and `commit`. A lease renewal waits as
+  long as its lease lasts.
 - **Settings lose their effect, and the controller stops budgeting.** The keys are still parsed, and each
   logs one warning.
 - **New: the cluster's connection quota is read from AWS Service Quotas.**
@@ -760,13 +761,44 @@ impl DsqlConnectionDirector {
     `crates/tokeira-runtime/src/recovery.rs`). At 50 connections freed a second with every class waiting,
     `maintenance` gets 11 of them, so 1,000 such runs take about 4.5 minutes. With a turn every second round,
     like `projection`, it would get 6, and they would take 8 minutes.
-- **What counts as a client's read.** The reads behind a request to list or count executions take the `read`
-  class, and so do the look-ups of the search attributes the request names (12.11): a caller waits for them.
-  - They are `list_executions`, `list_component_executions`, `count_executions` and `resolve_attr` in
-    `crates/tokeira-projection/src/dsql_store.rs`. The visibility writer looks attributes up too, and those
-    look-ups stay `projection`, so the look-up is told which of the two it serves.
-  - Everything else the visibility store does stays `projection`: applying records, reading the row a record
-    replaces, and registering a search attribute, which is rare and writes the writer's own tables.
+- **What a client's call takes.** The class follows who waits. A call that a client waits for takes `read` for
+  what it reads and `commit` for what it writes, and never `projection` or `maintenance` (12.11, 12.15, 12.16).
+  These are the calls that use the visibility store, or finish a run's preparation:
+
+  | A client's call | What it waits for | Class |
+  | --- | --- | --- |
+  | A list or a count of workflows, activities or an embedder's components | The rows, and one look-up for each custom search attribute that the query names | `read` |
+  | `StartWorkflowExecution`, `SignalWithStartWorkflowExecution`, the start in `ExecuteMultiOperation`, `StartActivityExecution` | One look-up for each custom search attribute that the start sets, before anything is written (`search_attribute_admission::admit`) | `read` |
+  | `RespondWorkflowTaskCompleted` | One look-up for each search attribute that its upsert commands set | `read` |
+  | A start of a standalone activity, or of an embedder's component, and every change to one: a poll that hands it to a worker, a heartbeat, a completion, a failure, a cancellation, a termination | The activity's visibility row, which `ChasmEngine::post_commit` writes before the call returns | `commit` |
+  | The same calls, when the activity carries custom search attributes | One look-up for each, before the row is written | `read` |
+  | `DeleteWorkflowExecution` | The run's tombstone | `commit` |
+  | `AddSearchAttributes`, `RegisterNamespace` | One registration for each attribute. A new namespace registers the 17 predefined ones, and those that an embedder declares, each after a look-up | `commit`, look-ups `read` |
+  | `ResetWorkflowExecution` | The end of the new run's preparation (`complete_run_preparation`), whose other steps are `commit` | `commit` |
+
+  - **What stays `projection`.** The projectors: reading their log, looking attributes up, applying images,
+    cleaning up after them and deleting them from the log. The scan that repairs missed rows. The copy of an
+    earlier release's attribute index, which runs before the node serves.
+  - **What stays `maintenance`.** Shard recovery, which a call to that shard does wait for, and which has a full
+    turn for that reason. The delivery of a closed run's effects to other runs, the disposal of an earlier
+    release's backlog, the deletion of expired worker-task evidence, and the upgrades that run before the node
+    serves. The offline storage command runs in a process of its own.
+  - **Who shares the clients' code shares the class.** A batch job, a namespace's deletion, an activity's own
+    timers, and the publication and recovery of a prepared run take `read` and `commit` here too, though no
+    client waits for them.
+  - **Two stores, one database.** `DsqlVisibilityStore` is given out in two forms that differ only in the classes
+    they take. The edge, the operator API, the component queries and the CHASM engine hold the one that takes
+    `read` and `commit`. The projectors and the repair scan hold the one that takes `projection`. No method takes
+    a class as an argument.
+  - **No client waits behind a lock of the writer's** (12.17). Rollup counters are split into 16 stripes, and an
+    apply locks its run's stripe so that two applies in one process never conflict on a counter. If the writer
+    took that lock and then waited for its turn, a client's delete of a run in the same stripe would wait out
+    the turn too, whatever its own class. So an apply takes three things in this order: its own store's lock for
+    the stripe, a connection, and the stripe's lock that both stores share. Whoever holds the shared lock has a
+    connection already, so a client's apply waits there for at most one transaction of the writer's. The first
+    lock keeps each store to 16 connections for the single transactions and flips of its applies, however many
+    calls arrive. After a write conflict an apply gives the connection and the shared lock back before it
+    pauses.
 - **`control` takes one turn a round, not strict priority.** With strict priority, H shards whose renewals each
   hold a connection for h, 1 s apart, take H × h ÷ (1 s + h) connections. At h = 100 ms, 110 shards take ten
   connections, and no other class would get one. With turns, `control` gets two of every nine connections that
@@ -839,7 +871,7 @@ impl DsqlConnectionDirector {
   limits.
   - Every class records into that one measurement. While the pool is spent, a backlog of `projection` raises
     it most, because `projection` waits longest, and the start limit can then refuse clients' starts for a wait
-    that no start shares.
+    that no start shares: a start takes only `read` and `commit` connections (12.16).
   - The limit's rule has a draft of its own. It must count only the waits that a client's start would share.
     One pool lands first, because the waits the rule is set against are the waits under these turns.
 - **One admission for each operation** (12.13). An operation that took a second admission while holding the
@@ -1404,8 +1436,11 @@ are open: ready, in use, being pinged or being settled.
     reports, and the class budget gauge against the connections held (12.8).
   - `control_permit_tests.rs` leaves one connection free, so an operation that asked for a second would wait on
     itself. An example test checks that `acquire` panics on it (12.13).
-  - An example test records the class of every connection a client's list and count take, with a query that names
-    a search attribute, and of those the visibility writer takes (12.11).
+  - An example test leaves each method of the two visibility stores waiting while every connection is in use,
+    and checks whose line it joined: `read` or `commit` for the clients' store, `projection` for the writer's
+    (12.11, 12.15). The end of a run's preparation joins the line of `commit` (12.16).
+  - With an apply of the writer's waiting for its turn, a client's delete of a run in the same stripe joins the
+    line of `commit` (12.17).
   - Property 21 uses injected limits.
   - An example test checks that checkout takes the connection returned most recently.
   - Properties 1 and 2 go in `tokeira-config` and `tokeira-runtime`.
@@ -1413,6 +1448,10 @@ are open: ready, in use, being pinged or being settled.
   default suite). They check:
   - the quota reader against a real account;
   - a ping and a settle against DSQL;
+  - the class of every connection that each client's call in component 5's table takes, with no projector and no
+    scan running, which is never `projection` or `maintenance` (12.16);
+  - applies of both visibility stores in one stripe at once: none conflicts on a counter, and the counters are
+    exact;
   - a 53400 storm paused and probed;
   - the requirements' open questions: whether refused connects cost a token, the burst DSQL really allows,
     how soon a closed connection is seen, DynamoDB latency and per-item throttling, and memory per connection;
@@ -1483,10 +1522,13 @@ are open: ready, in use, being pinged or being settled.
     it is recovered. A turn every second round would give commits and reads each a quarter of the connections
     that free, instead of two ninths, and make a recovery under a flood of every class take almost twice as
     long: 8 minutes for 1,000 runs, not 4.5, at 50 connections freed a second. Recommended as written.
-11. **A client's lists and counts are `read`.** They no longer queue behind the visibility writer. The cost is
-    that a flood of lists takes from the share of the other reads, such as loading a run, because one class has
-    one line. The alternative is to leave them in `projection`, where a client waits longest. Recommended as
-    written.
+11. **What a client's call reads from visibility is `read`: its lists, its counts, and every look-up of a search
+    attribute.** The look-ups include those of a start that sets custom search attributes. None of them queues
+    behind the visibility writer. The cost is that they take from the share of the other reads, such as loading
+    a run, because one class has one line. A start that sets three custom attributes takes three `read`
+    connections, one after another, before it commits, and in a flood waits for a turn each time. The
+    alternative is to leave them in `projection`, where such a start would wait up to nine freed connections for
+    each attribute instead of five, even at the head of the line. Recommended as written.
 12. **A `control` operation that has a deadline waits until it, and one without gives up after a second on a node
     that holds fewer than five connections.** Shards are then kept while DSQL refuses connections. The cost is a
     stop up to 9 s longer when no connection can be had for the owner claim's release, and a start that waits
@@ -1498,3 +1540,20 @@ are open: ready, in use, being pinged or being settled.
     have waiters that long, so the alert is a warning. The alternative is to drop it and rely on
     `DsqlReservoirExhaustion`, which says that the pool is full but not whether work waits. Recommended as
     written.
+14. **What a client's call writes to visibility is `commit`, and so is the end of a reset.** The writes are a
+    standalone activity's row, a deleted run's tombstone and a registered search attribute. The call waits for
+    each of them, so in `projection` it would wait in the slowest line.
+    - The cost falls on commits. Each change to a standalone activity takes two `commit` connections, one after
+      the other: one for the activity's state and one for its row. Many standalone activities therefore
+      lengthen the line that workflows commit in.
+    - It also costs an apply a second lock, so that a client never waits for the visibility writer's turn.
+    - One alternative is to leave these writes in `projection`. Then a poll hands a standalone activity to its
+      worker only after the slowest line has moved, and so do a delete and a new namespace.
+    - The other is not to wait at all, as the targeted release does not for an activity's row or a delete's
+      tombstone (`chasm/visibility.go`, `service/history/shard/context_impl.go` @ v1.31.0). The client is
+      answered sooner, commits lose nothing, and the second lock is not needed. The projection log already holds
+      a delete's tombstone, so the visibility writer would apply it; an activity's row would need a bounded
+      queue. The cost is that a list made just after the call can still show the deleted run, or not yet the
+      activity's change, where today it shows both as they are. That changes what clients see, so it would be a
+      change of its own.
+    - Recommended as written.

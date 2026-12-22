@@ -660,7 +660,7 @@ the engine's `WallClock` and run on Tokio's paused time.
     Tasks 18 and 19 run on a live cluster and stay open, as does task 1.
 
 - [ ] 22. One pool
-  - Tasks 22.1–22.3 and 22.6–22.10 come first, then the checkpoint 22.4, then the live check 22.5.
+  - Tasks 22.1–22.3 and 22.6–22.11 come first, then the checkpoint 22.4, then the live check 22.5.
   - [ ] 22.1 Property tests: Properties 23, 25 and 26
     - Rewrite Property 23's test to its new clauses, and add Properties 25 and 26. Generate interleavings
       across the five classes, a flood of any one class or of several, waiters that give up, changing held
@@ -689,7 +689,7 @@ the engine's `WallClock` and run on Tokio's paused time.
     - _Requirements: 12.1, 12.2, 12.3, 12.4, 12.5, 12.6, 12.7, 12.8, 12.9, 12.10_
   - [ ] 22.3 Documentation
     - [060-connection-management](../../../docs/architecture/060-connection-management.md)'s Admission
-      Path and Metrics describe one pool, the turns, what a client's lists and counts take, how long each
+      Path and Metrics describe one pool, the turns, which classes a client's call takes, how long each
       operation waits and the class budget gauge, as delivered. They no longer say that admissions never
       outnumber the connections held.
     - Check that the DSQL admission part of [055-admission-control](../../../docs/architecture/055-admission-control.md)
@@ -707,12 +707,13 @@ the engine's `WallClock` and run on Tokio's paused time.
   - [ ] 22.4 Checkpoint: third PR green
     - Run the §10.4 bar. Add a hand-written changie fragment, `fixed`: storage operations no longer wait
       beside idle connections.
-    - Tick tasks 22.1–22.4 and 22.6–22.10 with DONE records in the PR.
+    - Tick tasks 22.1–22.4 and 22.6–22.11 with DONE records in the PR.
   - [ ] 22.5 Live check, once the owner approves its cost
     - Estimate the AWS cost first. Run `child_fan_out_live_starts_every_child` on a fresh ephemeral cluster
       after a schema warm-up. It passes when all 100 children start and the class gauges show no read waiting
       while a connection is free. Report each class's wait.
-    - _Requirements: 12.1, 12.7_
+    - Run task 22.11's live tests on the same cluster.
+    - _Requirements: 12.1, 12.7, 12.16_
   - [ ] 22.6 The count of connections held, in `crates/tokeira-storage/src/dsql/reservoir.rs`
     - Property test: Property 28. Tag: `// Feature: dsql-healthy-connections, Property 28: The count of
       connections held never runs ahead`. Hold the ledger's answer back while the refiller and the rotator each
@@ -746,12 +747,18 @@ the engine's `WallClock` and run on Tokio's paused time.
       takes `MIN_TARGET - 1` reads. With two free, a second admission would be granted and the test would pass
       without guarding anything.
     - _Requirements: 12.13_
-  - [ ] 22.9 A client's lists and counts are `read`
-    - In `crates/tokeira-projection/src/dsql_store.rs`, `list_executions`, `list_component_executions` and the
-      functions behind `count_executions` take `read`. `resolve_attr` takes `read` for a request's filter and
-      `projection` for the visibility writer.
-    - Add an example test that records the classes a list, a count and an applied record take.
-    - _Requirements: 12.11_
+  - [ ] 22.9 What a client's call reads from visibility is `read`
+    - `DsqlVisibilityStore` (`crates/tokeira-projection/src/dsql_store.rs`) comes in two forms over one database:
+      the clients' store and the visibility writer's. In the clients' store, `list_executions`,
+      `list_component_executions`, `count_from_rollup`, the functions behind `count_executions`, `resolve_attr`
+      and `get_row` take `read`. In the writer's, everything takes `projection`.
+    - In `crates/tokeira-engine/src/lib.rs`, the query service, the operator API, the component queries and the
+      CHASM engine's visibility sink hold the clients' store. The projectors and the repair scan hold the
+      writer's. The CHASM engine's sink is built from the projectors' today, so it needs its own.
+    - Add an example test that leaves each of these reads waiting while every connection is in use, and checks
+      whose line it joined: a list and a count whose query names a custom search attribute, the look-ups of a
+      start, of an upsert and of an activity's row, and the look-ups of an image that a projector applies.
+    - _Requirements: 12.11, 12.16_
   - [ ] 22.10 The alert, the dashboards and the class metrics
     - `DsqlClassBudgetSaturation` fires on a class's waiters, and its summary and description say that
       operations wait for a DSQL connection. Change it in both shipped copies,
@@ -762,6 +769,23 @@ the engine's `WallClock` and run on Tokio's paused time.
     - Add the example test for the class metrics: connections in use, waiters and waits for each class, and the
       class budget gauge equal to the connections held.
     - _Requirements: 12.8, 12.14_
+  - [ ] 22.11 What a client's call writes is `commit`, and no client waits behind a lock of the writer's
+    - In the clients' store, an apply, a tombstone, its clean-up and `register_attr` take `commit`.
+    - `complete_run_preparation` (`crates/tokeira-storage/src/dsql/run_repository/preparation/reconcile.rs`) takes
+      `commit`, like the other steps of a preparation.
+    - An apply takes its own store's lock for the run's stripe, then its connection, then the stripe's lock that
+      both stores share. After a write conflict it gives the last two back before it pauses. Say why in the
+      comment on `stripes`.
+    - Add example tests, each while every connection is in use:
+      - an activity's row, a tombstone, a registration and the end of a preparation each join the line of
+        `commit`;
+      - with an apply of the writer's waiting for its turn, a client's delete of a run in the same stripe joins
+        the line of `commit`.
+    - Add live tests, which run with task 22.5:
+      - extend `dsql_concurrent_applies_in_one_stripe_never_conflict` to applies of both stores;
+      - record the class of every connection that each client's call in the design's table takes, with no
+        projector and no scan running.
+    - _Requirements: 12.15, 12.16, 12.17_
 
 ## Task Dependency Graph
 
@@ -818,7 +842,8 @@ the engine's `WallClock` and run on Tokio's paused time.
     - Decisions 8, 9 and 10 → tasks 22.1 and 22.2;
     - Decision 11 → task 22.9;
     - Decision 12 → task 22.7;
-    - Decision 13 → task 22.10.
+    - Decision 13 → task 22.10;
+    - Decision 14 → task 22.11.
 - **Load-driven admission.** Its validation runs wait on this plan's second PR, because a fixed pool decides
   where `main` overloads.
 - **Changie fragments.** Each fragment's body is one sentence of 8 to 180 characters.

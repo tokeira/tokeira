@@ -318,7 +318,7 @@ The `ConnectionDirector` from [060-connection-management](060-connection-managem
 - while every connection is in use, the classes with waiters take turns: `Control` first in each round, then `Commit`, `Read` and `Maintenance`, and `Projection` in every second round;
 - a lease renewal waits for a connection as long as its lease lasts.
 
-A client's lists and counts are `Read`, because the client waits for them. `Projection` is the visibility writer. `Maintenance` includes shard recovery, which a shard needs before it answers, so it keeps a full turn.
+A call that a client waits for takes only `Read` and `Commit`, whatever it touches: its lists, its counts and its look-ups of search attributes are `Read`, and what it writes to visibility is `Commit`. `Projection` is the visibility writer, which no client waits for. `Maintenance` includes shard recovery, which a shard needs before it answers, so it keeps a full turn.
 
 ### DSQL degradation order
 

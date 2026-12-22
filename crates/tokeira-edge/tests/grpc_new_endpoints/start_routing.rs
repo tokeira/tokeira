@@ -4,8 +4,16 @@
 use std::collections::BTreeSet;
 
 use super::*;
+use prost::Message as _;
 use tokeira_proto::{
-    public::temporal::api::command::v1 as command, workflowservice::PollWorkflowTaskQueueResponse,
+    public::temporal::api::{
+        command::v1 as command, protocol::v1 as protocol, update::v1 as update,
+    },
+    workflowservice::{
+        PollWorkflowTaskQueueResponse,
+        execute_multi_operation_request::{Operation, operation},
+        execute_multi_operation_response::response,
+    },
 };
 use tokeira_types::{BuildId as WorkerBuildId, DeploymentId, QueueKey, TaskKind, TaskQueueName};
 use tokio::task::JoinHandle;
@@ -467,5 +475,179 @@ async fn a_ramping_version_takes_only_its_share_of_a_versions_waiting_activities
         assert_eq!(f.waiting_activities(Some("green")).await, ramped.len());
         assert_eq!(f.poll_all_activities(Some("green")).await, ramped);
         assert_eq!(f.poll_all_activities(Some("blue")).await, &all - &ramped);
+    }
+}
+
+/// The first task of an Update-with-Start brings the update along when it is handed to
+/// a worker that already waits, so a worker that answers the update and ends the
+/// workflow in that one task loses nothing, also when the start replaces a running
+/// workflow (`service/history/api/multioperation/api.go:235-283 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_first_task_that_closes_the_workflow_answers_its_update() {
+    for replaces in [false, true] {
+        let f = Fixture::new().await;
+        // A start hands its task over only once the node knows the queue's routing.
+        let earlier = if replaces { "workflow" } else { "earlier" };
+        f.start(earlier).await;
+        assert_eq!(f.poll(None).await.as_deref(), Some(earlier));
+        let worker = f.park(None).await;
+        let operations = [
+            operation::Operation::StartWorkflow(workflowservice::StartWorkflowExecutionRequest {
+                namespace: "default".into(),
+                workflow_id: "workflow".into(),
+                workflow_type: Some(tokeira_proto::common::WorkflowType {
+                    name: "example".into(),
+                }),
+                task_queue: Some(queue(QUEUE)),
+                request_id: "update-with-start".into(),
+                workflow_id_conflict_policy: enums::WorkflowIdConflictPolicy::TerminateExisting
+                    as i32,
+                ..Default::default()
+            }),
+            operation::Operation::UpdateWorkflow(workflowservice::UpdateWorkflowExecutionRequest {
+                namespace: "default".into(),
+                workflow_execution: Some(tokeira_proto::common::WorkflowExecution {
+                    workflow_id: "workflow".into(),
+                    run_id: String::new(),
+                }),
+                wait_policy: Some(update::WaitPolicy {
+                    lifecycle_stage: enums::UpdateWorkflowExecutionLifecycleStage::Completed as i32,
+                }),
+                request: Some(update::Request {
+                    meta: Some(update::Meta {
+                        update_id: "update".into(),
+                        identity: "client".into(),
+                    }),
+                    input: Some(update::Input {
+                        name: "update".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        ]
+        .map(|operation| Operation {
+            operation: Some(operation),
+        });
+        let call = {
+            let grpc = f.grpc.clone();
+            let request = workflowservice::ExecuteMultiOperationRequest {
+                namespace: "default".into(),
+                operations: operations.into(),
+                ..Default::default()
+            };
+            tokio::spawn(async move { grpc.execute_multi_operation(Request::new(request)).await })
+        };
+
+        let task = worker.await.unwrap();
+        let [sent] = &task.messages[..] else {
+            panic!(
+                "replaces: {replaces}, the task's messages: {:?}",
+                task.messages
+            );
+        };
+        assert_eq!(sent.protocol_instance_id, "update");
+        let done = update::outcome::Value::Success(tokeira_proto::common::Payloads {
+            payloads: vec![tokeira_proto::common::Payload {
+                data: b"done".to_vec(),
+                ..Default::default()
+            }],
+        });
+        let acceptance = update::Acceptance {
+            accepted_request_message_id: sent.id.clone(),
+            accepted_request_sequencing_event_id: 2,
+            ..Default::default()
+        };
+        let response = update::Response {
+            meta: Some(update::Meta {
+                update_id: "update".into(),
+                identity: "worker".into(),
+            }),
+            outcome: Some(update::Outcome {
+                value: Some(done.clone()),
+            }),
+        };
+        let messages: Vec<_> = [
+            ("Acceptance", acceptance.encode_to_vec()),
+            ("Response", response.encode_to_vec()),
+        ]
+        .into_iter()
+        .map(|(name, value)| protocol::Message {
+            id: name.into(),
+            protocol_instance_id: "update".into(),
+            body: Some(prost_types::Any {
+                type_url: format!("type.googleapis.com/temporal.api.update.v1.{name}"),
+                value,
+            }),
+            ..Default::default()
+        })
+        .collect();
+        let mut commands: Vec<_> = messages
+            .iter()
+            .map(|message| command::Command {
+                command_type: enums::CommandType::ProtocolMessage as i32,
+                attributes: Some(
+                    command::command::Attributes::ProtocolMessageCommandAttributes(
+                        command::ProtocolMessageCommandAttributes {
+                            message_id: message.id.clone(),
+                        },
+                    ),
+                ),
+                ..Default::default()
+            })
+            .collect();
+        commands.push(command::Command {
+            command_type: enums::CommandType::CompleteWorkflowExecution as i32,
+            attributes: Some(
+                command::command::Attributes::CompleteWorkflowExecutionCommandAttributes(
+                    Default::default(),
+                ),
+            ),
+            ..Default::default()
+        });
+        f.grpc
+            .respond_workflow_task_completed(Request::new(
+                workflowservice::RespondWorkflowTaskCompletedRequest {
+                    namespace: "default".into(),
+                    task_token: task.task_token,
+                    identity: "worker".into(),
+                    commands,
+                    messages,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("complete the workflow");
+
+        let answers = call.await.unwrap().expect("the update's outcome");
+        let [_, answer] = &answers.get_ref().responses[..] else {
+            panic!("two answers");
+        };
+        let Some(response::Response::UpdateWorkflow(answer)) = &answer.response else {
+            panic!("the update's answer: {answer:?}");
+        };
+        assert_eq!(
+            answer
+                .outcome
+                .as_ref()
+                .and_then(|outcome| outcome.value.as_ref()),
+            Some(&done),
+            "replaces: {replaces}"
+        );
+        let run = f
+            .grpc
+            .describe_workflow_execution(Request::new(
+                workflowservice::DescribeWorkflowExecutionRequest {
+                    namespace: "default".into(),
+                    execution: task.workflow_execution,
+                },
+            ))
+            .await
+            .expect("describe")
+            .into_inner()
+            .workflow_execution_info
+            .unwrap();
+        assert_eq!(run.status, enums::WorkflowExecutionStatus::Completed as i32);
     }
 }

@@ -180,7 +180,8 @@ For Property 4, runtime tests with a registry and paused time run each start wit
 cover a cutover while an old worker waits, every client call that may reserve and the update that it brings, a ramp over
 many workflow IDs, pins, and history and versioning state compared field by field. Another checks that a start on a node
 without the routing in memory reserves nothing and still reaches the right version. A gRPC test repeats the cutover
-through the public calls. All but the test of a queue with no current version fail before the change.
+through the public calls, and another ends a workflow in the first task, which brings the update. All but the test of a
+queue with no current version fail before the change.
 
 ### Preservation Checking
 

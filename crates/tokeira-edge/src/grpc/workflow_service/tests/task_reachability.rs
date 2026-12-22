@@ -1,0 +1,520 @@
+//! `DescribeTaskQueue` with `report_task_reachability`, answered from real
+//! visibility queries over seeded runs. Worker deployment versions that a
+//! registry knows are covered end to end in `tokeira-engine`.
+
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+use super::*;
+use crate::translate::{
+    CountActivityExecutionsRequest, CountActivityExecutionsResponse,
+    CountWorkflowExecutionsRequest, CountWorkflowExecutionsResponse, ListActivityExecutionsRequest,
+    ListActivityExecutionsResponse, ListWorkflowExecutionsRequest, ListWorkflowExecutionsResponse,
+};
+use tokeira_projection::{
+    InMemoryVisibilityStore, SearchAttrType, VisibilityApi, VisibilityQueryService,
+    VisibilitySnapshot, VisibilityStore,
+};
+use tokeira_proto::enums::{BuildIdTaskReachability as Reachability, DescribeTaskQueueMode};
+use tokeira_types::{ArchetypeId, SearchAttrValue, TransitionSeq, VisibilityLifecycleState};
+use tonic::Code;
+use workflowservice::DescribeTaskQueueRequest;
+
+const QUEUE: &str = r#"it's a "queue" \ q"#;
+/// The token of a caller that no role lets read either namespace.
+const STRANGER: &str = "stranger";
+
+struct Visibility {
+    store: InMemoryVisibilityStore,
+    service: VisibilityQueryService<InMemoryVisibilityStore>,
+    /// The namespace ID and the query of each count since the last look.
+    reads: Mutex<Vec<(String, String)>>,
+    offline: AtomicBool,
+}
+
+impl Visibility {
+    fn new() -> Self {
+        let store = InMemoryVisibilityStore::default();
+        Self {
+            service: VisibilityQueryService::new(store.clone()),
+            store,
+            reads: Mutex::default(),
+            offline: AtomicBool::new(false),
+        }
+    }
+
+    /// Record or replace the one run with this number.
+    async fn set_run(
+        &self,
+        namespace_id: NamespaceId,
+        number: u128,
+        queue: &str,
+        status: &str,
+        build_ids: &[&str],
+    ) {
+        let run_id = RunId(Uuid::from_u128(number));
+        let open = status == "Running";
+        self.store
+            .upsert_snapshot(&VisibilitySnapshot {
+                namespace_id,
+                archetype_id: ArchetypeId::WORKFLOW,
+                run_key: RunKey(run_id.0),
+                business_id: format!("order-{number}"),
+                run_id,
+                authority_epoch: 0,
+                source_transition_seq: TransitionSeq(1),
+                status_keyword: status.into(),
+                lifecycle_state: if open {
+                    VisibilityLifecycleState::Open
+                } else {
+                    VisibilityLifecycleState::Closed
+                },
+                start_time: OffsetDateTime::UNIX_EPOCH,
+                update_time: OffsetDateTime::UNIX_EPOCH,
+                close_time: (!open).then_some(OffsetDateTime::UNIX_EPOCH),
+                execution_type: Some("order".into()),
+                task_queue: Some(TaskQueueName(queue.into())),
+                transition_count: 1,
+                history_size_bytes: 0,
+                memo: Memo::default(),
+                search_attributes: SearchAttributes::default(),
+                search_attr_generation: 0,
+            })
+            .await
+            .unwrap();
+        let attribute = self
+            .store
+            .resolve_attr(namespace_id, "BuildIds")
+            .await
+            .unwrap()
+            .expect("seeded with the namespace");
+        if !build_ids.is_empty() {
+            let values = build_ids.iter().map(ToString::to_string).collect();
+            self.store
+                .upsert_search_attr_index(
+                    RunKey(run_id.0),
+                    namespace_id,
+                    attribute.attr_id,
+                    SearchAttrType::KeywordList,
+                    &SearchAttrValue::KeywordList(values),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    fn take_reads(&self) -> Vec<String> {
+        let reads = std::mem::take(&mut *self.reads.lock().unwrap());
+        reads.into_iter().map(|(_, query)| query).collect()
+    }
+}
+
+#[async_trait]
+impl VisibilityApi for Visibility {
+    async fn count_workflows(
+        &self,
+        req: CountWorkflowExecutionsRequest,
+    ) -> Result<CountWorkflowExecutionsResponse> {
+        self.reads
+            .lock()
+            .unwrap()
+            .push((req.namespace.clone(), req.query.clone().unwrap_or_default()));
+        anyhow::ensure!(!self.offline.load(Ordering::SeqCst), "database offline");
+        self.service.count_workflows(req).await
+    }
+
+    async fn list_workflows(
+        &self,
+        _: ListWorkflowExecutionsRequest,
+    ) -> Result<ListWorkflowExecutionsResponse> {
+        unreachable!()
+    }
+
+    async fn list_activities(
+        &self,
+        _: ArchetypeId,
+        _: ListActivityExecutionsRequest,
+    ) -> Result<ListActivityExecutionsResponse> {
+        unreachable!()
+    }
+
+    async fn count_activities(
+        &self,
+        _: ArchetypeId,
+        _: CountActivityExecutionsRequest,
+    ) -> Result<CountActivityExecutionsResponse> {
+        unreachable!()
+    }
+
+    async fn apply_deletion(&self, _: tokeira_storage::ProjectionRecord) -> Result<()> {
+        unreachable!()
+    }
+}
+
+struct TokenClaims;
+
+#[async_trait]
+impl ClaimMapper for TokenClaims {
+    async fn get_claims(&self, token: &str, _extra: &str) -> Result<Claims, AuthError> {
+        Ok(Claims {
+            subject: "caller".into(),
+            system: if token == STRANGER {
+                Role::UNDEFINED
+            } else {
+                Role::READER
+            },
+            ..Claims::default()
+        })
+    }
+}
+
+struct Fixture {
+    grpc: WorkflowServiceGrpc,
+    visibility: Arc<Visibility>,
+    default_id: NamespaceId,
+    other_id: NamespaceId,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let cache = Arc::new(InMemoryNamespaceCache::new());
+        let visibility = Arc::new(Visibility::new());
+        let default = ResolvedNamespace::default();
+        let other = ResolvedNamespace::active("other");
+        let (default_id, other_id) = (default.namespace_id, other.namespace_id);
+        for namespace in [default, other] {
+            visibility
+                .store
+                .register_attr(
+                    namespace.namespace_id,
+                    "BuildIds".into(),
+                    SearchAttrType::KeywordList,
+                )
+                .await
+                .unwrap();
+            cache.insert(namespace).await.unwrap();
+        }
+        let interceptors = EdgeInterceptors::configured(
+            cache.clone(),
+            Arc::new(PolicyAuthenticator::new(
+                Arc::new(TokenClaims),
+                Arc::new(DefaultAuthorizer),
+                false,
+            )),
+            true,
+        );
+        let service = WorkflowService::new_with_buffered_queries_and_history_wait_registry(
+            Arc::new(PollNoneRuntime),
+            Arc::new(NoopResolver),
+            visibility.clone(),
+            Arc::new(tokeira_storage::InMemoryStore::default()),
+            Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001")),
+            cache,
+            Arc::new(interceptors),
+            PollerRegistry::default(),
+            crate::PendingQueryStore::default(),
+            tokeira_runtime::BufferedQueryRegistry::default(),
+            tokeira_runtime::InMemoryBroker::default(),
+            LongPollGate::new(None),
+            Arc::new(LocalOnlyRouter),
+            HistoryWaitRegistry::default(),
+        );
+        Self {
+            grpc: WorkflowServiceGrpc::new(service),
+            visibility,
+            default_id,
+            other_id,
+        }
+    }
+
+    async fn describe(
+        &self,
+        token: &str,
+        request: DescribeTaskQueueRequest,
+    ) -> Result<BTreeMap<String, Reachability>, Status> {
+        let mut request = Request::new(request);
+        request
+            .metadata_mut()
+            .insert("authorization", token.parse().unwrap());
+        let response = self.grpc.describe_task_queue(request).await?.into_inner();
+        Ok(response
+            .versions_info
+            .into_iter()
+            .map(|(id, version)| (id, version.task_reachability()))
+            .collect())
+    }
+
+    /// The answer for one build ID of `QUEUE` in the default namespace.
+    async fn reachability_of(&self, build_id: &str) -> Reachability {
+        let answers = self
+            .describe("reader", asking("default", &[build_id]))
+            .await
+            .unwrap();
+        assert_eq!(answers.len(), 1);
+        answers[build_id]
+    }
+}
+
+fn asking(namespace: &str, build_ids: &[&str]) -> DescribeTaskQueueRequest {
+    DescribeTaskQueueRequest {
+        namespace: namespace.into(),
+        task_queue: named_task_queue(Some(QUEUE)),
+        api_mode: DescribeTaskQueueMode::Enhanced as i32,
+        versions: Some(
+            tokeira_proto::public::temporal::api::taskqueue::v1::TaskQueueVersionSelection {
+                build_ids: build_ids.iter().map(ToString::to_string).collect(),
+                ..Default::default()
+            },
+        ),
+        report_task_reachability: true,
+        ..Default::default()
+    }
+}
+
+// The queries are those of `makeBuildIdQuery`
+// (service/matching/reachability.go:233-277 @ v1.32.0).
+#[tokio::test]
+async fn each_build_id_says_whether_tasks_can_still_reach_it() {
+    let fixture = Fixture::new().await;
+    let (visibility, id) = (&fixture.visibility, fixture.default_id);
+    let runs: [(u128, &str, &str, &[&str]); 5] = [
+        (1, QUEUE, "Running", &["assigned:open", "versioned:open"]),
+        (2, QUEUE, "Completed", &["versioned:closed"]),
+        (
+            3,
+            QUEUE,
+            "Completed",
+            &["assigned:closed.2", "versioned:closed.2"],
+        ),
+        // Neither run counts for "none": the first has moved on and is open,
+        // and the second is on another queue.
+        (4, QUEUE, "Running", &["assigned:open", "versioned:none"]),
+        (
+            5,
+            "another",
+            "Running",
+            &["assigned:none", "versioned:none"],
+        ),
+    ];
+    for (number, queue, status, build_ids) in runs {
+        visibility
+            .set_run(id, number, queue, status, build_ids)
+            .await;
+    }
+    let mut request = asking(
+        "default",
+        &["open", "closed", "closed.2", "none", "orders:blue"],
+    );
+    request.versions.as_mut().unwrap().unversioned = true;
+    let answers = fixture.describe("reader", request).await.unwrap();
+    assert_eq!(
+        answers,
+        BTreeMap::from([
+            (String::new(), Reachability::Reachable),
+            ("open".into(), Reachability::Reachable),
+            ("closed".into(), Reachability::ClosedWorkflowsOnly),
+            ("closed.2".into(), Reachability::ClosedWorkflowsOnly),
+            ("none".into(), Reachability::Unreachable),
+            // Written as a deployment version, so it is not looked up.
+            ("orders:blue".into(), Reachability::Unspecified),
+        ])
+    );
+    let query = |value: &str, status: &str| {
+        format!(
+            r#"TaskQueue = 'it\'s a \"queue\" \\ q' AND BuildIds IN ('{value}') AND ExecutionStatus {status} "Running""#
+        )
+    };
+    assert_eq!(
+        visibility.take_reads(),
+        [
+            query("assigned:closed", "="),
+            query("versioned:closed", "!="),
+            query("assigned:closed.2", "="),
+            query("versioned:closed.2", "!="),
+            query("assigned:none", "="),
+            query("versioned:none", "!="),
+            query("assigned:open", "="),
+        ]
+    );
+}
+
+// New runs start there while no assignment rule says otherwise
+// (service/matching/reachability.go:197-214 @ v1.32.0).
+#[tokio::test]
+async fn the_unversioned_queue_is_reachable_whatever_runs_it_has() {
+    let runs: [Option<(&str, &[&str])>; 5] = [
+        None,
+        Some(("Running", &["unversioned"])),
+        Some(("Running", &[])),
+        Some(("Completed", &["unversioned"])),
+        Some(("Completed", &[])),
+    ];
+    for run in runs {
+        let fixture = Fixture::new().await;
+        if let Some((status, build_ids)) = run {
+            fixture
+                .visibility
+                .set_run(fixture.default_id, 1, QUEUE, status, build_ids)
+                .await;
+        }
+        // Without a selection the request is about the unversioned queue.
+        let mut unselected = asking("default", &[]);
+        unselected.versions = None;
+        for request in [asking("default", &[""]), unselected] {
+            assert_eq!(
+                fixture.describe("reader", request).await.unwrap(),
+                BTreeMap::from([(String::new(), Reachability::Reachable)]),
+                "{run:?}"
+            );
+        }
+        assert!(fixture.visibility.take_reads().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn runs_are_only_read_for_an_enhanced_request_that_asks() {
+    let fixture = Fixture::new().await;
+    let asks = asking("default", &["b"]);
+    let silent = DescribeTaskQueueRequest {
+        report_task_reachability: false,
+        report_stats: true,
+        report_pollers: true,
+        ..asks.clone()
+    };
+    assert_eq!(
+        fixture.describe("reader", silent).await.unwrap(),
+        BTreeMap::from([("b".to_owned(), Reachability::Unspecified)])
+    );
+    let default_mode = DescribeTaskQueueRequest {
+        api_mode: DescribeTaskQueueMode::Unspecified as i32,
+        ..asks.clone()
+    };
+    for request in [default_mode, asking("default", &[])] {
+        assert!(
+            fixture
+                .describe("reader", request)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(fixture.visibility.take_reads().is_empty());
+}
+
+// One minute for open runs and ten for closed ones
+// (common/dynamicconfig/constants.go:587-596 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn an_answer_is_reused_until_its_lifetime_ends() {
+    const TICK: Duration = Duration::from_millis(1);
+    let fixture = Fixture::new().await;
+    let (visibility, id) = (&fixture.visibility, fixture.default_id);
+    visibility
+        .set_run(id, 1, QUEUE, "Running", &["assigned:b", "versioned:b"])
+        .await;
+    assert_eq!(fixture.reachability_of("b").await, Reachability::Reachable);
+    assert_eq!(visibility.take_reads().len(), 1);
+
+    visibility
+        .set_run(id, 1, QUEUE, "Completed", &["assigned:b", "versioned:b"])
+        .await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(fixture.reachability_of("b").await, Reachability::Reachable);
+    assert!(visibility.take_reads().is_empty());
+    tokio::time::advance(TICK).await;
+    assert_eq!(
+        fixture.reachability_of("b").await,
+        Reachability::ClosedWorkflowsOnly
+    );
+    assert_eq!(visibility.take_reads().len(), 2);
+
+    // Retention takes the closed run. The open answer is read again each
+    // minute while the closed one still holds.
+    visibility.set_run(id, 1, "another", "Completed", &[]).await;
+    tokio::time::advance(Duration::from_secs(10 * 60)).await;
+    assert_eq!(
+        fixture.reachability_of("b").await,
+        Reachability::ClosedWorkflowsOnly
+    );
+    let reads = visibility.take_reads();
+    assert_eq!(reads.len(), 1);
+    assert!(reads[0].contains("assigned:b"));
+    tokio::time::advance(TICK).await;
+    assert_eq!(
+        fixture.reachability_of("b").await,
+        Reachability::Unreachable
+    );
+    let reads = visibility.take_reads();
+    assert_eq!(reads.len(), 1);
+    assert!(reads[0].contains("versioned:b"));
+
+    // "No runs" is kept just as long.
+    visibility
+        .set_run(id, 1, QUEUE, "Running", &["assigned:b"])
+        .await;
+    assert_eq!(
+        fixture.reachability_of("b").await,
+        Reachability::Unreachable
+    );
+    assert!(visibility.take_reads().is_empty());
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(fixture.reachability_of("b").await, Reachability::Reachable);
+}
+
+#[tokio::test]
+async fn a_kept_answer_stays_in_its_namespace_and_behind_authorization() {
+    let fixture = Fixture::new().await;
+    fixture
+        .visibility
+        .set_run(fixture.default_id, 1, QUEUE, "Running", &["assigned:b"])
+        .await;
+    assert_eq!(fixture.reachability_of("b").await, Reachability::Reachable);
+    assert_eq!(
+        fixture
+            .describe("reader", asking("other", &["b"]))
+            .await
+            .unwrap()["b"],
+        Reachability::Unreachable
+    );
+    let namespaces: Vec<_> = std::mem::take(&mut *fixture.visibility.reads.lock().unwrap())
+        .into_iter()
+        .map(|(namespace, _)| namespace)
+        .collect();
+    let (default, other) = (
+        fixture.default_id.0.to_string(),
+        fixture.other_id.0.to_string(),
+    );
+    assert_eq!(namespaces, [default, other.clone(), other]);
+
+    let refused = fixture
+        .describe(STRANGER, asking("default", &["b"]))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
+    assert!(fixture.visibility.take_reads().is_empty());
+}
+
+#[tokio::test]
+async fn a_visibility_failure_fails_the_describe_and_is_not_kept() {
+    let fixture = Fixture::new().await;
+    let visibility = &fixture.visibility;
+    visibility
+        .set_run(fixture.default_id, 1, QUEUE, "Completed", &["versioned:b"])
+        .await;
+    visibility.offline.store(true, Ordering::SeqCst);
+    let failure = fixture
+        .describe("reader", asking("default", &["b"]))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code(), Code::Unavailable);
+    assert_eq!(
+        failure.message(),
+        "CountWorkflowExecutions operation failed.: database offline"
+    );
+    visibility.offline.store(false, Ordering::SeqCst);
+    assert_eq!(
+        fixture.reachability_of("b").await,
+        Reachability::ClosedWorkflowsOnly
+    );
+}

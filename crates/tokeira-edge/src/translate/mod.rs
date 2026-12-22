@@ -22,6 +22,7 @@ use tokeira_kernel::{
     event::HistoryEvent,
     state::{ParentClosePolicy, WorkflowVersioningInfo},
 };
+use tokeira_proto::enums::BuildIdTaskReachability;
 use tokeira_types::{
     BuildId, DeploymentId, ExecutionStatus, Headers, Memo, Payload, Payloads, RetryPolicy, RunId,
     RunKey, SearchAttributes, WorkflowId,
@@ -1625,6 +1626,9 @@ pub struct EnhancedTaskQueueSelection {
     pub task_queue_types: BTreeSet<i32>,
     /// Pollers can be requested without scanning the backlog.
     pub report_pollers: bool,
+    /// Whether to say if each version can still receive tasks. It costs
+    /// visibility reads, so nothing is read unless it is set.
+    pub report_task_reachability: bool,
 }
 
 /// Live matching backlog values projected by `DescribeTaskQueue`.
@@ -1699,7 +1703,17 @@ pub struct DescribeTaskQueueResponse {
     /// Real populated priority bands for the requested task kind.
     pub stats_by_priority_key: BTreeMap<i32, TaskQueueStatsDto>,
     /// Enhanced mode returns only this map, even when the selection is empty.
-    pub versions_info: Option<BTreeMap<String, BTreeMap<i32, TaskQueueTypeInfo>>>,
+    pub versions_info: Option<BTreeMap<String, TaskQueueVersionInfo>>,
+}
+
+/// One version in an enhanced describe.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaskQueueVersionInfo {
+    /// The selected task types by their wire number.
+    pub types: BTreeMap<i32, TaskQueueTypeInfo>,
+    /// `Unspecified` when the request didn't ask, and for every worker
+    /// deployment version.
+    pub task_reachability: BuildIdTaskReachability,
 }
 
 /// One physical version and task type in an enhanced describe.

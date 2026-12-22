@@ -484,6 +484,29 @@ the partition and worker-commands checks. An enhanced describe has already refus
 `/_sys/` name, so the frontend's own text for a partition that isn't the root is never sent
 (`service/frontend/workflow_handler.go:3364-3396 @ v1.32.0`).
 
+**Task reachability.** `tokeira-edge/src/task_reachability.rs` answers for old-style build
+IDs in the order of `reachabilityCalculator.run`, with its query texts and its two cache
+lifetimes (`service/matching/reachability.go:109-156,233-277 @ v1.32.0`). It has no rules to
+apply: `1.32.0` refuses the calls that write assignment and redirect rules by default, and
+so does Tokeira, which stores none. Without a rule the unversioned queue is always the
+default for new workflows, so its answer needs no read. The describe call asks once for
+each version in its reply, after the caller is authorized, and nothing else uses the module.
+An answer is kept under the namespace's ID and the query. A query over 4 KiB is answered but
+not kept, so the number of answers also bounds their memory.
+
+**Reachability of deployment versions.** This is a deliberate difference from `1.32.0`,
+which looks up `orders:blue` as the old-style build ID `assigned:orders:blue`. A workflow
+pinned to that version is recorded as `pinned:orders:blue` instead
+(`common/worker_versioning/worker_versioning.go:91-113 @ v1.32.0`). `1.32.0` therefore
+answers `UNREACHABLE` for a version that is current and has open workflows, and an operator
+who trusts that would stop workers that are still needed. Tokeira answers "not reported".
+The drainage status in `DescribeWorkerDeploymentVersion` says when a version is no longer
+needed. The edge decides what counts as a deployment version in one place,
+`may_name_deployment_version`, and takes a string that could be either for a version. The
+dotted form needs the lookup of the deployment because old-style build IDs such as `1.0.3`
+have the same shape. A worker's poll registers its deployment before it waits for a task, so
+the lookup finds the deployment of every version that has workers to stop.
+
 **Worker-commands queues.** One edge function mirrors `tqid.PartitionFromProto`'s
 worker-commands branch (`common/tqid/task_queue_id.go:186-194 @ v1.32.0`): a non-root
 partition name is refused first, then a task type other than Nexus. The workflow and

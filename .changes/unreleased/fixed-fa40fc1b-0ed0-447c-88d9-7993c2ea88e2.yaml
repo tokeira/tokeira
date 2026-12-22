@@ -1,0 +1,5 @@
+kind: fixed
+body: An enhanced DescribeTaskQueue now says whether tasks can still reach the unversioned queue and each old-style build ID when the request asks for it.
+time: 2026-12-22T00:00:00+00:00
+custom:
+    Slice: fa40fc1b-0ed0-447c-88d9-7993c2ea88e2

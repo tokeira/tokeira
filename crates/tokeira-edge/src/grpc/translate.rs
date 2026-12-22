@@ -6465,6 +6465,7 @@ pub fn describe_task_queue_request_to_edge(
                 req.task_queue_types.into_iter().collect()
             },
             report_pollers: req.report_pollers,
+            report_task_reachability: req.report_task_reachability,
         }
     });
 
@@ -6553,8 +6554,9 @@ pub fn describe_task_queue_response_to_proto(
     if let Some(versions) = resp.versions_info {
         let versions_info = versions
             .into_iter()
-            .map(|(id, types)| {
-                let types_info = types
+            .map(|(id, version)| {
+                let types_info = version
+                    .types
                     .into_iter()
                     .map(|(kind, info)| {
                         (
@@ -6570,7 +6572,7 @@ pub fn describe_task_queue_response_to_proto(
                     id,
                     taskqueue_proto::TaskQueueVersionInfo {
                         types_info,
-                        task_reachability: enums::BuildIdTaskReachability::Unspecified as i32,
+                        task_reachability: version.task_reachability as i32,
                     },
                 )
             })

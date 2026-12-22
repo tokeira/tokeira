@@ -99,6 +99,7 @@ use crate::{
         ScopedWorkerPollSession, ScopedWorkerSessionKey, ScopedWorkerSessionRegistry,
     },
     search_attribute_admission::{standard_attribute, type_name},
+    task_reachability::TaskReachability,
     translate::{
         ActivityTarget, CountActivityExecutionsResponse, CountWorkflowExecutionsRequest,
         CountWorkflowExecutionsResponse, DeleteWorkflowExecutionRequest, DescribeTaskQueueRequest,
@@ -127,10 +128,11 @@ use crate::{
         SignalWithStartWorkflowExecutionRequest, SignalWithStartWorkflowExecutionResponse,
         SignalWorkflowExecutionRequest, SignalWorkflowExecutionResponse,
         StartWorkflowExecutionRequest, StartWorkflowExecutionResponse, SystemCapabilities,
-        SystemInfo, TaskQueueConfig, TaskQueuePartition, TerminateWorkflowExecutionRequest,
-        TerminateWorkflowExecutionResponse, UnpauseActivityRequest, UnpauseActivityResponse,
-        UnpauseWorkflowExecutionRequest, UnpauseWorkflowExecutionResponse,
-        UpdateActivityOptionsRequest, UpdateActivityOptionsResponse, UpdateNamespaceRequest,
+        SystemInfo, TaskQueueConfig, TaskQueuePartition, TaskQueueVersionInfo,
+        TerminateWorkflowExecutionRequest, TerminateWorkflowExecutionResponse,
+        UnpauseActivityRequest, UnpauseActivityResponse, UnpauseWorkflowExecutionRequest,
+        UnpauseWorkflowExecutionResponse, UpdateActivityOptionsRequest,
+        UpdateActivityOptionsResponse, UpdateNamespaceRequest,
         UpdateWorkflowExecutionOptionsRequest, UpdateWorkflowExecutionOptionsResponse,
         UpdateWorkflowExecutionRequest, UpdateWorkflowExecutionResponse, VersioningOverride,
         VersioningOverrideChange, WorkflowExecutionDescription, WorkflowQueryDto, from_internal,
@@ -1642,6 +1644,8 @@ pub struct WorkflowService {
     batch_store: Arc<BatchOperationStore>,
     workflow_rules: WorkflowRuleStore,
     task_queue_rate_limiter: TaskQueueRateLimiter,
+    /// Read only by `describe_task_queue`, after the caller is authorized.
+    task_reachability: Arc<TaskReachability>,
     /// Fixture-only replacement for the workflow-pause gate. Production and
     /// conformance builds have no such field: there the gate is
     /// `crate::workflow_pause::workflow_pause_enabled`.
@@ -2296,6 +2300,7 @@ impl WorkflowService {
             batch_store,
             workflow_rules,
             task_queue_rate_limiter: TaskQueueRateLimiter::default(),
+            task_reachability: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             workflow_pause_gate: None,
         }
@@ -7678,8 +7683,8 @@ impl WorkflowService {
         queue: &tokeira_types::QueueKey,
         selection: crate::translate::EnhancedTaskQueueSelection,
         report_stats: bool,
-    ) -> EdgeResult<BTreeMap<String, BTreeMap<i32, crate::translate::TaskQueueTypeInfo>>> {
-        let mut versions = BTreeMap::new();
+    ) -> EdgeResult<BTreeMap<String, TaskQueueVersionInfo>> {
+        let mut versions = BTreeMap::<String, TaskQueueVersionInfo>::new();
         // Only an explicit ID (including unversioned) starts the partition
         // lookup that expands all_active (service/matching/matching_engine.go:1466-1509 @ v1.32.0).
         if selection.build_ids.is_empty() {
@@ -7733,13 +7738,80 @@ impl WorkflowService {
                     pollers: pollers.remove(&id).unwrap_or_default(),
                     stats,
                 };
-                versions
-                    .entry(id)
-                    .or_insert_with(BTreeMap::new)
-                    .insert(kind, info);
+                versions.entry(id).or_default().types.insert(kind, info);
+            }
+        }
+        // Once per version, however many types it has, and only for the
+        // versions in the reply (service/matching/matching_engine.go:1549-1590 @ v1.32.0).
+        if selection.report_task_reachability {
+            for (id, version) in &mut versions {
+                if self
+                    .may_name_deployment_version(queue.namespace_id, id)
+                    .await?
+                {
+                    continue;
+                }
+                version.task_reachability = self
+                    .task_reachability
+                    .of_build_id(
+                        self.visibility.as_ref(),
+                        queue.namespace_id,
+                        &queue.task_queue.0,
+                        id,
+                    )
+                    .await?;
             }
         }
         Ok(versions)
+    }
+
+    /// Whether `id`, a version in an enhanced describe, is or could be a worker
+    /// deployment version, whose reachability is "not reported".
+    ///
+    /// `1.32.0` looks up `orders:blue` as the build ID `assigned:orders:blue`,
+    /// but a run pinned to that version carries `pinned:orders:blue`
+    /// (service/matching/reachability.go:233-277 and
+    /// common/worker_versioning/worker_versioning.go:91-113 @ v1.32.0). It would
+    /// therefore call a version unreachable while it is current and has open
+    /// runs, and somebody could stop workers that are still needed.
+    /// `DescribeWorkerDeploymentVersion` has the drainage status that answers
+    /// the question for a version. A string that could be either is treated as a
+    /// version for the same reason:
+    ///
+    /// - `orders:blue` is read as a version even if no worker has polled with it,
+    ///   as `1.32.0` reads it. Every version the queue knows is listed this way
+    ///   (service/matching/task_queue_partition_manager.go:1323-1356,1483-1491 @ v1.32.0).
+    /// - `orders.blue`, the older spelling, looks like an old-style build ID such
+    ///   as `1.0.3`. A deployment's name has no dot, so the string can only mean
+    ///   a version if the namespace has a deployment with the name before the
+    ///   first dot. A poll registers its version before it waits for work, so
+    ///   that holds for any version with workers to stop.
+    async fn may_name_deployment_version(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        id: &str,
+    ) -> EdgeResult<bool> {
+        let parts = |delimiter: char| {
+            id.split_once(delimiter)
+                .filter(|(name, build_id)| !name.is_empty() && !build_id.is_empty())
+        };
+        if parts(':').is_some() {
+            return Ok(true);
+        }
+        let (Some((name, _)), Some(deployments)) = (parts('.'), &self.worker_deployments) else {
+            return Ok(false);
+        };
+        match deployments
+            .describe_worker_deployment(DeploymentKey {
+                namespace_id,
+                deployment_name: DeploymentName(name.to_owned()),
+            })
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(EdgeError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Default mode combines the selected type across versions. Enhanced mode

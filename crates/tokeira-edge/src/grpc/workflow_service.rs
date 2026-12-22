@@ -5377,6 +5377,7 @@ mod tests {
 
     mod schedule_search;
     mod standalone;
+    mod task_reachability;
     mod visibility;
     mod worker_inventory;
 

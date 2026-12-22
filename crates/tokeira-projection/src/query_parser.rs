@@ -444,6 +444,14 @@ pub fn validate_batch_query_syntax(query: &str) -> Result<(), String> {
         .map_err(|error| error.0)
 }
 
+/// `text` as the SQL string that a visibility query reads back unchanged, for a
+/// query that Tokeira writes around a name chosen by a client. The spelling is
+/// that of `sqlparser.NewStrVal`, with which `1.32.0` writes such queries
+/// (service/matching/reachability.go:233-277 @ v1.32.0).
+pub fn sql_string_literal(text: &str) -> String {
+    Value::Str(text.to_owned()).to_sql()
+}
+
 /// The WHERE expression in evaluation order. Each operand produces one
 /// result or fails for the current worker. A jump retains that result.
 #[derive(Debug)]

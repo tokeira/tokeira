@@ -119,11 +119,20 @@ fn time_skipping_rejects_malformed_fields() {
         &[0x10, 0x80],
         &[0x12, 2, 0x0a, 1],
         &[0x12, 2, 8, 0x80],
-        &[0x12, 2, 0x0a, 1, 0x18, 1],
-        &[0x12, 2, 0x0b, 0x14],
         &[0x12, 3, 0x0a, 1, 0xff],
     ] {
         assert!(TimeSkippingConfig::decode(field).is_err());
+    }
+}
+
+#[test]
+fn time_skipping_rejects_mismatched_group_and_overlong_nested_id() {
+    for (field, reason) in [
+        (&[0x12, 2, 0x0b, 0x14][..], "unexpected end group tag"),
+        (&[0x12, 2, 0x0a, 1, 0x18, 1], "delimited length exceeded"),
+    ] {
+        let error = TimeSkippingConfig::decode(field).unwrap_err();
+        assert!(error.to_string().ends_with(reason), "{error}");
     }
 }
 

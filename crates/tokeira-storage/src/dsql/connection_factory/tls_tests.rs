@@ -168,6 +168,17 @@ async fn postgres_negotiates_classical() {
 #[ignore = "requires an operator-selected Aurora DSQL endpoint"]
 #[allow(clippy::print_stderr)] // The live run retains the endpoint's TLS selection.
 async fn dsql_live_tls_key_exchange() -> anyhow::Result<()> {
+    // Both configuration and handshake errors can include the endpoint.
+    // Drop the entire error chain before the test harness prints it.
+    let negotiated = live_key_exchange()
+        .await
+        .map_err(|_| anyhow::anyhow!("DSQL TLS key exchange probe failed"))?;
+    eprintln!("DSQL negotiated {negotiated:?}");
+    Ok(())
+}
+
+#[cfg(feature = "dsql-integration")]
+async fn live_key_exchange() -> anyhow::Result<tokio_rustls::rustls::NamedGroup> {
     let endpoint = std::env::var("TOKEIRA_DSQL_TEST_ENDPOINT")?;
     let region = std::env::var("TOKEIRA_DSQL_TEST_REGION")?;
     let options = ConnectionFactory::new(&endpoint, &region)?.pg_options;
@@ -198,6 +209,5 @@ async fn dsql_live_tls_key_exchange() -> anyhow::Result<()> {
         .negotiated_key_exchange_group()
         .context("DSQL did not negotiate a key exchange")?
         .name();
-    eprintln!("DSQL negotiated {negotiated:?}");
-    Ok(())
+    Ok(negotiated)
 }

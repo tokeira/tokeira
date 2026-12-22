@@ -547,6 +547,35 @@ async fn standard_names_are_protected_even_in_a_custom_catalog() {
 }
 
 #[tokio::test]
+async fn add_search_attributes_keeps_the_existing_type_and_adds_new_aliases() {
+    let probe = Arc::new(AdmissionProbe::default());
+    let api = Arc::new(InMemoryOperatorApi::new("local", "test"));
+    let grpc = operator(&probe, api.clone());
+    let keyword = enums::IndexedValueType::Keyword as i32;
+    let int = enums::IndexedValueType::Int as i32;
+    grpc.add_search_attributes(attributes(NAMESPACE, &[("Exists", keyword)]))
+        .await
+        .unwrap();
+    assert_eq!(probe.policy.take().len(), 1);
+    grpc.add_search_attributes(attributes(NAMESPACE, &[("Exists", int), ("New", int)]))
+        .await
+        .unwrap();
+    assert_eq!(probe.policy.take().len(), 1);
+    let attrs = api.list_search_attributes(Some(NAMESPACE)).await.unwrap();
+    assert_eq!(attrs.len(), 2);
+    assert!(
+        attrs
+            .iter()
+            .any(|a| a.name == "Exists" && a.attr_type == "keyword")
+    );
+    assert!(
+        attrs
+            .iter()
+            .any(|a| a.name == "New" && a.attr_type == "int")
+    );
+}
+
+#[tokio::test]
 async fn unspecified_type_reaches_sql_allocation_without_partial_registration() {
     let probe = Arc::new(AdmissionProbe::default());
     let api = Arc::new(InMemoryOperatorApi::new("local", "test"));

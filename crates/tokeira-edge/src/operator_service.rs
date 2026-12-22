@@ -736,32 +736,34 @@ impl OperatorService {
                 "Namespace is not set on request.".into(),
             ));
         }
-        // SQL skips existing aliases before allocating fields. No field has
-        // type Unspecified, so a new alias of that type fails the whole map
-        // before any write (service/frontend/operator_handler.go:277-318,
+        // SQL skips existing aliases even if the requested type differs.
+        // Resolve the whole map before writing so iteration order cannot
+        // leave a partial registration when a new alias has no matching
+        // field (service/frontend/operator_handler.go:277-318,
         // common/searchattribute/sadefs/constants.go:253-269,370-373 and
         // service/frontend/errors.go:98 @ v1.32.0).
-        for (name, kind) in &definitions {
-            if kind.is_none()
-                && !self
-                    .api
-                    .has_custom_attribute(namespace, ctx.namespace_id()?, name)
-                    .await?
+        let namespace_id = ctx.namespace_id()?;
+        let mut pending = Vec::new();
+        for (name, kind) in definitions {
+            if self
+                .api
+                .has_custom_attribute(namespace, namespace_id, &name)
+                .await?
             {
+                tracing::warn!(namespace, alias = %name, "search attribute already exists");
+                continue;
+            }
+            let Some(attr_type) = kind else {
                 return Err(EdgeError::BadRequest(
                     "Unable to create search attributes: cannot have more than 0 search attribute of type Unspecified.".into(),
                 ));
-            }
+            };
+            pending.push(SearchAttributeDefinition { name, attr_type });
         }
-        for (name, kind) in definitions {
-            if let Some(attr_type) = kind {
-                self.api
-                    .upsert_search_attribute(
-                        namespace,
-                        SearchAttributeDefinition { name, attr_type },
-                    )
-                    .await?;
-            }
+        for definition in pending {
+            self.api
+                .upsert_search_attribute(namespace, definition)
+                .await?;
         }
         Ok(())
     }

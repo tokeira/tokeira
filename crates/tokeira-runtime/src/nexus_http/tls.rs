@@ -52,12 +52,12 @@ mod tests {
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex},
         net::TcpListener,
     };
-    use tokio_rustls::{TlsAcceptor, TlsConnector};
+    use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor, TlsConnector};
 
     use super::{config, peer};
     use crate::{
         nexus::{NEXUS_REQUEST_TIMEOUT, NexusCancelResult, NexusHttpClient, NexusRequestOptions},
-        nexus_http::HttpNexusClient,
+        nexus_http::{HttpNexusClient, HttpNexusCompletionClient},
     };
 
     #[test]
@@ -68,6 +68,41 @@ mod tests {
             kx_group::X25519MLKEM768.name()
         );
         assert_eq!(tls.alpn_protocols, [b"h2".to_vec(), b"http/1.1".to_vec()]);
+    }
+
+    async fn check_first_offer(client: reqwest::Client) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let request = client
+            .get(url)
+            .timeout(NEXUS_REQUEST_TIMEOUT.unsigned_abs())
+            .send();
+        // Read the ClientHello before certificate verification so the test
+        // exercises the production constructor without replacing its roots.
+        let hello = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            LazyConfigAcceptor::new(rustls::server::Acceptor::default(), socket)
+                .await
+                .unwrap()
+        };
+        let handshake = tokio::select! {
+            hello = hello => hello,
+            result = request => panic!("request ended before ClientHello: {result:?}"),
+        };
+        assert_eq!(
+            handshake.client_hello().named_groups().unwrap().first(),
+            Some(&kx_group::X25519MLKEM768.name())
+        );
+    }
+
+    #[tokio::test]
+    async fn nexus_operation_client_offers_hybrid_first() {
+        check_first_offer(HttpNexusClient::new().http).await;
+    }
+
+    #[tokio::test]
+    async fn nexus_completion_client_offers_hybrid_first() {
+        check_first_offer(HttpNexusCompletionClient::new().http).await;
     }
 
     async fn nexus_handshake(only: &'static dyn SupportedKxGroup) {

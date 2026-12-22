@@ -160,8 +160,9 @@ fn generate(workspace_root: &Path, outputs: &Outputs) -> Result<()> {
         .build_server(true)
         .btree_map(".")
         .emit_rerun_if_changed(false)
-        // Older clients use different wire types for tags 2 and 4. Keep
-        // the exception local to the message that needs to accept them.
+        // Older clients use different wire types for tags 2 and 4. A Duration
+        // at tag 2 also puts varints where FastForwardConfig expects messages
+        // or strings. The outer decoder handles both levels during the merge.
         .extern_path(
             ".temporal.api.common.v1.TimeSkippingConfig",
             "crate::time_skipping::TimeSkippingConfig",

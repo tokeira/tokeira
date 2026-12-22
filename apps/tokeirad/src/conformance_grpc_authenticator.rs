@@ -74,6 +74,13 @@ struct RequestCarrier {
 
 #[async_trait]
 impl Authenticator for ConformanceGrpcAuthenticator {
+    fn worker_preflight_is_final(&self, _claims: Option<&Claims>) -> bool {
+        // CallbackRequest carries no queue or other Worker target. A second
+        // call would repeat the same authorization and trigger the harness
+        // hook twice (common/authorization/interceptor.go:160-184 @ v1.32.0).
+        true
+    }
+
     async fn authenticate(&self, headers: &HeaderMap) -> EdgeResult<Option<Claims>> {
         let auth_token = header(headers, "authorization")?.unwrap_or_default();
         let extra_data = header(headers, "authorization-extras")?.unwrap_or_default();

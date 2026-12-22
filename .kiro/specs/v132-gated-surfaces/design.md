@@ -344,6 +344,13 @@ accepts field numbers through 2³¹ − 1 inside it (v1.36.11
 checks bounds recursion across the entire request and avoids a separate
 parser for skipped fields.
 
+The `Duration` inside `FastForwardConfig` uses prost's standard decoder.
+For example, if `seconds` is length-delimited, prost rejects the message
+and protobuf-go skips the field (v1.36.11 `internal/impl/codec_gen.go:611-614,1856-1859`
+and `internal/impl/decode.go:218-226`). No released client sends a mismatched
+wire type inside this duration, so a third custom decoder would add no
+client compatibility.
+
 **Decision on unknown bytes.** Protobuf-go can retain skipped fields.
 Tokeira drops them like its other prost bindings. Every request setting
 the config is refused, so no accepted settings are lost and no run stores

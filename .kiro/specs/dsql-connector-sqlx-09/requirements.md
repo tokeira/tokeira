@@ -9,8 +9,9 @@ the certificate and endpoint name. For example, a cluster that accepts only
 `X25519`.
 
 The connector disables the default features of `aws-sdk-dsql`. The workspace
-excludes the legacy AWS HTTPS client, audits dynamic SQL passed to
-`AssertSqlSafe`, and routes connector diagnostics through the `log` facade.
+excludes the legacy AWS HTTPS client and audits dynamic SQL passed to
+`AssertSqlSafe`. Connector diagnostics reach the tracing subscriber through
+the `log` bridge installed by `tracing-subscriber` at initialization.
 The connector's optional OCC retries are disabled.
 
 Public `tokeira-storage` signatures name SQLx types (`PgConnection`, `PgPool`,

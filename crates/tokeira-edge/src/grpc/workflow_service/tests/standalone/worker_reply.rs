@@ -8,7 +8,7 @@ use tokeira_auth::{Authorizer, AuthzDecision, AuthzError, CallTarget, WorkerTarg
 use tokeira_proto::adminservice::{
     DescribeMutableStateRequest, admin_service_server::AdminService as _,
 };
-use tokeira_types::{DEFAULT_NAMESPACE_ID, ShardEpoch, WorkflowTaskToken};
+use tokeira_types::{ActivityTaskToken, DEFAULT_NAMESPACE_ID, ShardEpoch, WorkflowTaskToken};
 use tonic::Code;
 
 const ACTIONS: [Action; 9] = [
@@ -106,7 +106,7 @@ fn service(
     ))
 }
 
-fn workflow_token(run_key: RunKey) -> Vec<u8> {
+fn workflow_token(run_key: RunKey, namespace_id: NamespaceId) -> Vec<u8> {
     crate::task_token::encode(
         WorkflowTaskToken {
             run_key,
@@ -115,7 +115,7 @@ fn workflow_token(run_key: RunKey) -> Vec<u8> {
             attempt: 1,
             shard_epoch: ShardEpoch::ZERO,
         },
-        DEFAULT_NAMESPACE_ID,
+        namespace_id,
     )
     .unwrap()
 }
@@ -179,6 +179,41 @@ async fn standalone_task(h: &Harness, id: &str) -> Vec<u8> {
     let mut trace = Trace::default();
     h.start(id, &Uuid::new_v4().to_string(), &mut trace).await;
     h.poll(&mut trace, id).await
+}
+
+#[tokio::test]
+async fn named_workflow_and_activity_replies_reject_unknown_token_namespaces() {
+    let h = Harness::new();
+    let missing = NamespaceId::new();
+    let run_key = RunKey::new();
+    let activity = ActivityTaskToken {
+        run_key,
+        activity_id: "payment".into(),
+        schedule_event_id: 1,
+        attempt: 1,
+        shard_epoch: ShardEpoch::ZERO,
+    };
+    // The token ID must resolve before it can be compared with the name
+    // (common/rpc/interceptor/namespace_validator.go:233-249,349-364 @ v1.32.0).
+    for (action, token) in [
+        (
+            Action::RespondWorkflowTaskCompleted,
+            workflow_token(run_key, missing),
+        ),
+        (
+            Action::RespondActivityTaskCompleted,
+            crate::task_token::encode(activity, missing).unwrap(),
+        ),
+    ] {
+        let status = send(&h.grpc, action, "default", token, false)
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::NotFound, "{action:?}: {status}");
+        assert_eq!(
+            status.message(),
+            format!("Namespace {} is not found.", missing.0)
+        );
+    }
 }
 
 #[tokio::test]
@@ -308,7 +343,7 @@ proptest! {
 async fn check_matrix(suffix: Vec<u8>, excess: usize, task_id: String, lookup: bool) {
     let h = Harness::new();
     let activity = standalone_task(&h, &task_id).await;
-    let workflow = workflow_token(RunKey::new());
+    let workflow = workflow_token(RunKey::new(), DEFAULT_NAMESPACE_ID);
     let query = format!("query-task:{}:{task_id}", DEFAULT_NAMESPACE_ID.0).into_bytes();
     let nexus = NexusTaskToken {
         namespace_id: DEFAULT_NAMESPACE_ID.0.to_string(),
@@ -435,7 +470,14 @@ async fn workflow_reply_local_fallback_reuses_admission() {
             Action::RespondWorkflowTaskCompleted,
             Action::RespondWorkflowTaskFailed,
         ] {
-            let result = send(&grpc, action, "", workflow_token(key), false).await;
+            let result = send(
+                &grpc,
+                action,
+                "",
+                workflow_token(key, DEFAULT_NAMESPACE_ID),
+                false,
+            )
+            .await;
             if action == Action::RespondWorkflowTaskCompleted {
                 result.unwrap();
             } else {
@@ -587,7 +629,7 @@ async fn direct_and_forwarded_replies_require_their_own_admission() {
     let request = WorkflowServiceGrpc::forwarded_workflow_reply(Request::new(
         workflowservice::RespondWorkflowTaskCompletedRequest {
             namespace: "default".into(),
-            task_token: workflow_token(RunKey::new()),
+            task_token: workflow_token(RunKey::new(), DEFAULT_NAMESPACE_ID),
             ..Default::default()
         },
     ));

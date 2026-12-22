@@ -461,7 +461,7 @@ pub async fn acquire(&self, class: DbClass) -> Result<OwnedSemaphorePermit> {
 }
 ```
 
-**Hard isolation invariant:** The `ConnectionDirector` is the sole path for acquiring DSQL connections. All code paths (commit, read, projection, control, maintenance) go through `director.acquire(class)`. The class budget semaphores guarantee that projection operations cannot consume commit-class permits.
+**Hard isolation invariant:** The `ConnectionDirector` is the sole path for acquiring DSQL connections. All code paths (commit, read, projection, control, maintenance) go through `director.acquire(class)`. Class admission lets any class take a free connection. While every connection is in use, the classes take turns, so projection operations cannot keep a waiting commit from a connection for more than one turn of each class ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
 
 ### 8. Generic Storage Metrics from DSQL Path
 
@@ -659,9 +659,9 @@ Any dashboard updates made for this spec must follow the compose observability d
 
 **Validates: Requirements 5.2**
 
-### Property 9: Commit budget isolation from projection
+### Property 9: Projection cannot shut commits out
 
-*For any* state where the projection class budget is fully consumed (all projection permits held), the commit class budget SHALL still have permits available for commit operations.
+*For any* state in which projection operations use every connection the node holds, and any number of them wait, the earliest waiting commit SHALL be admitted by the time five connections have freed.
 
 **Validates: Requirements 7.5**
 

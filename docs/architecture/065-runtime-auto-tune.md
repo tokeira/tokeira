@@ -225,7 +225,6 @@ So, for example:
 The auto-tune layer around that should adjust:
 
 - warm-pool target,
-- per-class permit allocations,
 - degraded-mode thresholds,
 - reconnect pacing,
 - projection-read throttles,

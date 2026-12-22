@@ -116,8 +116,8 @@ Target: move compose+DSQL from 5 wf/s to 50–100 wf/s at c=20 by eliminating ar
 1. WHEN an operation waits for a class permit from the ConnectionDirector, THE ConnectionDirector SHALL record `tokeira_dsql_class_permit_wait_duration_seconds` with a `class` label.
 2. THE ConnectionDirector SHALL maintain a `tokeira_dsql_pool_waiting` gauge that tracks the number of operations currently waiting for a class permit, labeled by `class`.
 3. THE ConnectionDirector SHALL be the sole path for acquiring DSQL connections on all DSQL code paths.
-4. THE ConnectionDirector SHALL NOT allow any projection path to bypass class budgets and acquire connections from the raw pool.
-5. THE ConnectionDirector SHALL guarantee that commit class budget is reserved exclusively for commit operations and cannot be consumed by projection operations.
+4. THE ConnectionDirector SHALL NOT allow any projection path to bypass class admission and acquire connections from the raw pool.
+5. WHEN a commit is the earliest waiter of its class, THE ConnectionDirector SHALL admit it before it admits a second projection operation, whatever number of projection operations wait ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.7).
 
 ### Requirement 8: Emit Generic Storage Metrics from DSQL Path
 

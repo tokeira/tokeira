@@ -64,8 +64,10 @@ This spec makes six changes:
    - A connection that DSQL has closed leaves the count at once.
    - A caller that gives up on an operation does not cost a connection.
    - A node's connections are one pool. An operation of any class takes any free connection, and no
-     connection is set aside for a class. Only when every connection is in use do the classes take turns,
-     with lease renewals first in each round.
+     connection is set aside for a class.
+   - Only when every connection is in use do the classes take turns. Lease renewals come first in each round,
+     then commits, reads and maintenance. The visibility writer takes a turn every second round.
+   - A lease renewal waits for a connection as long as its lease lasts, so a busy node keeps its shards.
 
 What stays fixed are DSQL's own facts, such as a connection's 60 minutes and a transaction's 5, and the
 tenth held in reserve.
@@ -81,8 +83,11 @@ behaviour is involved: connection management is Tokeira's own.
 
 **Siblings.** This spec changes requirements in [dsql-reservoir-redesign](../dsql-reservoir-redesign/requirements.md),
 [shard-placement-membership](../shard-placement-membership/requirements.md) and
-[managed-embedded-dsql](../managed-embedded-dsql/requirements.md). The table under *Contract Policy* lists
-each one. [load-driven-admission](../load-driven-admission/requirements.md) reads the permit wait this spec
+[managed-embedded-dsql](../managed-embedded-dsql/requirements.md), and the class clauses of
+[dsql-performance-fixes](../dsql-performance-fixes/requirements.md),
+[dsql-schema-connection](../dsql-schema-connection/requirements.md) and
+[observability-production](../observability-production/requirements.md). The table under *Contract Policy*
+lists each one. [load-driven-admission](../load-driven-admission/requirements.md) reads the permit wait this spec
 changes. Its validation runs wait on this spec, because a fixed pool decides where `main` overloads.
 
 ## Glossary
@@ -119,8 +124,12 @@ changes. Its validation runs wait on this spec, because a fixed pool decides whe
 - **Class**: the kind of storage operation a connection serves: `control`, `commit`, `read`, `projection` or
   `maintenance`.
 - **Class_Budget**: the admission that gives each operation a connection for its class.
-- **Turn**: which class is given the next connection that frees while every connection is in use and
+- **Turn**: a class's right to the next connection that frees, while every connection is in use and
   operations of more than one class wait.
+- **Round**: one pass over the classes with waiters, in the order `control`, `commit`, `read`, `projection`,
+  `maintenance`.
+- **Stated deadline**: the time until which an operation says it can wait for a connection, given when it asks
+  for one.
 - **Priority**: why a node asks the ledger for a connection:
   - `needed`: a caller is waiting for a connection, or the node holds fewer than its starting connections;
   - `refill`: the node is filling towards what it should hold;
@@ -148,7 +157,10 @@ changes. Its validation runs wait on this spec, because a fixed pool decides whe
 - Connections are replaced one at a time, at an even pace of a node's whole holding per lifetime.
 - A connection that DSQL closes leaves the count at once. A caller that gives up never costs a connection.
 - Every class takes any free connection, and no connection is set aside for a class. When every connection
-  is in use, the waiting classes take turns, control first in each round.
+  is in use, the waiting classes take turns, control first in each round. `projection` takes a turn every
+  second round, and every other class one in each.
+- A node keeps the lease of every shard it holds while its connections are all in use, up to a number of
+  shards that grows with how fast those connections free.
 - Connections are never closed for being idle.
 
 Out of scope:
@@ -234,6 +246,7 @@ Sibling requirements this spec replaces:
 | dsql-reservoir-redesign | 8.5: without a controller, a node holds its configured target | 3 |
 | dsql-reservoir-redesign | 9.1, 9.2, 9.6, 9.7: the fixed class split, recomputed from the target, at least five | 12 |
 | dsql-reservoir-redesign | 9.3, 12.1: a class semaphore permit before checkout | 12 |
+| dsql-reservoir-redesign | 3.2, 12.2: every checkout gives up after `CHECKOUT_WAIT` | 14.1, 14.4 |
 | dsql-reservoir-redesign | 11.1: `target_ready` = 50, `lifetime_jitter` up to 4 minutes and `inflight_limit` = 8 | 3, 5.8, 9 |
 | dsql-reservoir-redesign | 12.3, for the fallback: whether the fallback limiter is in use | 6.5 |
 | dsql-reservoir-redesign | 14.1, 14.4, 14.5, 19: platforms provision the rate limiter table | 5.10 |
@@ -244,6 +257,10 @@ Sibling requirements this spec replaces:
 | shard-placement-membership | 4.3a: the budget allocation's storage | 1.5 |
 | shard-placement-membership | 9.1, 9.2, 9.3: connection budgets from the controller and their settings | 1.3, 1.5, 3 |
 | managed-embedded-dsql | 6.5–6.12 and the default resource envelope | 1.4, 3, 5.3 |
+| managed-embedded-dsql | 6.13: permits for each class | 12 |
+| dsql-performance-fixes | 7.4, 7.5: a connection budget that only commits may use | 12.2, 12.7, 12.10 |
+| dsql-schema-connection | 10.2, 10.3, 10.4, 13.6: class limits that sum to the node's connections, and lower classes refused first | 12 |
+| observability-production | 14.1, 14.6, 24.5: a permit count, a saturation ratio and an alert for each class | 12.8, 12.14 |
 
 ## Requirements
 
@@ -485,16 +502,29 @@ idle connection and no kind of work can shut another out.
 1. WHILE the node holds a connection that no admitted operation uses, THE Class_Budget SHALL admit an
    operation of any class without waiting.
 2. THE Class_Budget SHALL NOT set a connection aside for any class, whether or not the connection is in use.
-3. THE Class_Budget SHALL NOT admit more operations at once than the node holds connections.
+3. WHILE as many operations are admitted as the node holds connections, or more, THE Class_Budget SHALL admit
+   no operation.
 4. WHEN a connection frees while operations wait, THE Class_Budget SHALL give it to the first class with a
    waiter after the class it gave the last connection to, in the cycle `control`, `commit`, `read`,
-   `projection`, `maintenance`.
-5. WHEN operations start to wait after a time in which none waited, THE Class_Budget SHALL start the cycle at
-   `control`.
+   `projection`, `maintenance`, passing over `projection` as criterion 9 says.
+5. WHEN operations start to wait after a time in which none waited, THE Class_Budget SHALL start the cycle
+   afresh at `control`.
 6. THE Class_Budget SHALL admit the operations of one class in the order they arrived.
-7. WHEN an operation is the earliest waiter of its class, THE Class_Budget SHALL admit it before admitting a
-   second operation of any other class.
+7. WHEN an operation of `control`, `commit`, `read` or `maintenance` is the earliest waiter of its class, THE
+   Class_Budget SHALL admit it before admitting a second operation of any other class.
 8. THE Class_Budget SHALL report each class's connections in use, its waiters and its wait for a connection.
+9. WHEN the cycle reaches `projection` for the first time since `projection` last took a connection in it, and
+   another class waits, THE Class_Budget SHALL pass over `projection`, so that it takes a turn every second
+   round.
+10. WHEN an operation of `projection` is the earliest waiter of its class, THE Class_Budget SHALL admit it
+    before admitting a third operation of any other class.
+11. WHEN a request lists or counts executions, THE Engine SHALL take connections for `read` to answer it,
+    including the look-ups of the search attributes the request names.
+12. THE Class_Budget SHALL NOT count a connection that is still being opened among the connections the node
+    holds.
+13. THE Engine SHALL hold at most one admission at a time for one storage operation.
+14. WHEN operations of one class have waited for a connection at every observation for five minutes, THE
+    engine's shipped alert rules SHALL raise `DsqlClassBudgetSaturation` and name the class.
 
 ### Requirement 13: What an operator sees
 
@@ -514,6 +544,32 @@ so that I can tell a healthy fleet from one held short or stalled by refusals.
 5. THE Engine SHALL count admissions by priority, refusals by SQLSTATE, pauses and probes, as metrics.
 6. WHEN the fleet ceiling, the learned rate or a node's fair share changes, THE Engine SHALL log one line that
    names the new value and what changed it.
+
+### Requirement 14: A busy node keeps its shards
+
+**User Story:** As an operator, I want a node whose connections are all in use, or that DSQL is refusing new
+ones, to keep renewing the leases of its shards, so that load never moves shards from node to node.
+
+#### Acceptance Criteria
+
+1. WHEN a `control` operation states a deadline, THE Engine SHALL let it wait for a connection until that
+   deadline, whatever number of connections the node holds.
+2. WHEN the Engine renews a shard's lease, THE Engine SHALL state the end of the lease it holds as the
+   deadline.
+3. WHEN the Engine acquires, renews or releases its owner claim, or applies an embedded engine's schema at
+   startup, THE Engine SHALL state the deadline of that attempt.
+4. WHILE the node holds fewer connections than its starting connections, IF an operation that states no
+   deadline has waited one second for its admission, THEN THE Engine SHALL end the wait and report that
+   persistence capacity is spent.
+5. WHILE every connection the node holds is in use, THE Class_Budget SHALL admit the nth `control` operation in
+   its line by the time 4n + ⌈n/2⌉ connections have freed.
+6. WHILE two such waits for the last renewal in the line, those renewals' own round trips and the renewer's
+   pause fit in one lease, THE Engine SHALL keep the lease of every shard it holds, whatever operations of
+   other classes wait.
+7. IF a renewal has not ended by its stated deadline, THEN THE Engine SHALL give that shard up, SHALL log one
+   warning that names it, and SHALL keep the others.
+8. WHEN a shard is released or the node stops, THE Engine SHALL end the wait of that shard's renewal for a
+   connection.
 
 ## Notes
 
@@ -546,9 +602,35 @@ so that I can tell a healthy fleet from one held short or stalled by refusals.
   class's recent peak is held while idle and has no upper bound, so it can cover every connection a node
   holds. With ten connections, a `control` peak of nine and a `commit` reserve of one leave a read nothing to
   take, even with every connection idle, until the peak is a minute old, and renewals that keep peaking keep
-  reads out for good. An order matters only when every connection is in use. Then turns keep every class moving:
-  lease renewals lead each round, so a node keeps its shards, and no class takes a second turn while another
-  class waits.
+  reads out for good. An order matters only when every connection is in use.
+- **Why turns, and whose.** When every connection is in use, turns keep every class moving, however many
+  operations of another class wait.
+  - `control` leads each round and takes one turn in it. A strict priority would let a node with many shards
+    fill its connections with renewals, and nothing else would run.
+  - `maintenance` takes a turn in every round, because it includes shard recovery. A shard taken over answers
+    nothing until its runs are repaired, so a smaller share would lengthen that silence.
+  - `projection` takes a turn every second round. Its work is keeping visibility up to date, which no caller
+    waits for. Under a long flood, visibility falls further behind, and catches up from its log afterwards.
+  - A client's lists and counts are reads, because the client waits for them. They don't queue behind the
+    visibility writer.
+- **What stops answering.** Nothing, on a node that can renew its shards' leases in time. While a node's
+  connections are all in use, an operation waits its turn: the earliest waiter of a class has a connection
+  by the time five have freed, and the earliest `projection` waiter by the time nine have. A node that holds
+  fewer than five connections, because DSQL refuses new ones, answers other work within about two seconds
+  that its capacity is spent, and keeps its shards for as long as their leases last. A node with more shards
+  than its connections can renew gives the last ones up, and each is unanswered until another node has taken
+  it over. None of these waits grows with stored data. How long a shard's recovery takes does grow with the
+  runs it has to repair, as it does without this change; while operations of every class wait, recovery gets
+  two of every nine connections that free.
+- **An engine without a placement controller.** An embedded engine, or a `tokeirad` that runs alone, renews no
+  shard leases. It renews one owner claim, every 20 seconds, as a `control` operation, so it waits for at most
+  five connections to free when no other `control` operation is ahead of it. Losing that claim stops the whole
+  process, so its requests state deadlines too.
+- **The start limit.** Every class records its wait for a connection into one measurement, which the start
+  limit of [load-driven-admission](../load-driven-admission/requirements.md) reads. A backlog of `projection`
+  or `maintenance` can therefore raise it, and make the limit refuse clients' starts, though a start takes no
+  connection of either class. The limit's rule, which has a draft of its own, must count only the waits that a
+  client's start would share. One pool lands first, and the rule is then set against it.
 - **Why demand moves connections.** Holding a connection costs nothing, so every node fills to its fair
   share. An even split still leaves a busy node waiting while an idle one holds connections it does not use.
   Moving those connections costs one new connection each, so the engine moves only connections above the

@@ -70,7 +70,7 @@ The embedded engine's reservoirs follow the managed embedded DSQL specification,
 #### Acceptance Criteria
 
 1. WHEN the Ready_Stack holds at least one connection, THE Reservoir SHALL hand one out at once ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 10.2).
-2. WHEN the Ready_Stack is empty, THE Reservoir SHALL wait up to `CHECKOUT_WAIT` (1 second) for a returned or newly created connection, and SHALL return a backpressure error if none arrives within it.
+2. WHEN the Ready_Stack is empty, THE Reservoir SHALL wait up to `CHECKOUT_WAIT` (1 second) for a returned or newly created connection, and SHALL return a backpressure error if none arrives within it, except that a `control` operation that states a deadline SHALL wait until that deadline ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 14.1).
 3. THE Reservoir SHALL emit a metric each time a checkout returns the backpressure error.
 4. THE Class_Budget holder (the caller) SHALL handle the backpressure error via retry or propagation to the upstream operation.
 5. WHILE a checkout waits, THE Reservoir SHALL NOT create a connection for the caller, call DynamoDB, or perform any other network I/O on the caller's behalf.
@@ -158,7 +158,7 @@ The embedded engine's reservoirs follow the managed embedded DSQL specification,
 1. THE Class_Budget SHALL let every class take any free connection, and SHALL set no connection aside for a class ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.1, 12.2).
 2. THE Class_Budget's turns SHALL be fixed in code; they SHALL NOT be operator-configurable ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 1.1, 12.4).
 3. WHEN a caller acquires a connection, THE Class_Budget SHALL first admit the caller's operation class before checking out from the Ready_Stack ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
-4. FOR ALL valid system states, no class SHALL keep another class's earliest waiter from a connection for more than one turn of each class (no class starves another) ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.7).
+4. FOR ALL valid system states, no class SHALL keep another class's earliest waiter from a connection for more than one turn of each class, or two turns when that waiter is of `projection` (no class starves another) ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.7, 12.10).
 5. THE Class_Budget SHALL emit metrics for each class: total permits, in-use permits, and wait duration.
 6. WHEN the Reservoir's connections change, THE Class_Budget SHALL admit every waiter that a free connection can take ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.1).
 7. THE Reservoir SHALL begin serving once it holds five connections, one for each class, or once the warmup timeout passes ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 11).
@@ -194,7 +194,7 @@ The embedded engine's reservoirs follow the managed embedded DSQL specification,
 #### Acceptance Criteria
 
 1. THE system SHALL queue operations at the Class_Budget for admission before reservoir checkout ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
-2. WHEN no connection reaches a caller within `CHECKOUT_WAIT` after class admission, THE caller SHALL release the class permit and signal backpressure with `ReservoirError::Empty`.
+2. WHEN no connection reaches a caller within `CHECKOUT_WAIT` after class admission, or by the deadline a `control` operation states ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 14.1), THE caller SHALL release the class permit and signal backpressure with `ReservoirError::Empty`.
 3. WHILE the Reservoir is in a degraded state, THE Reservoir SHALL emit metrics exposing the backpressure: empty reservoir events, refiller in-flight count, and whether the node can reach the Ledger ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 6.5).
 4. WHEN the Refiller encounters repeated connection creation failures, THE Ledger's pauses and probes SHALL pace its retries without stopping the refill loop ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 7).
 5. WHEN DSQL becomes available again after an outage, THE Refiller SHALL resume filling the reservoir without operator intervention.

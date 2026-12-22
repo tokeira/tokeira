@@ -17,7 +17,8 @@ It changes four things that exist today and adds two:
   ledger. It hands out the most recently used connection first, and adds even replacement, liveness checks
   on idle connections, and recovery of a connection whose caller gave up.
 - **One pool replaces the fixed class split.** Any class takes any free connection, and nothing is set aside
-  for a class. When every connection is in use, the waiting classes take turns, control first in each round.
+  for a class. When every connection is in use, the waiting classes take turns, control first in each round
+  and `projection` every second round. A lease renewal waits as long as its lease lasts.
 - **Settings lose their effect, and the controller stops budgeting.** The keys are still parsed, and each
   logs one warning.
 - **New: the cluster's connection quota is read from AWS Service Quotas.**
@@ -62,11 +63,14 @@ No Temporal behaviour is involved.
   - The controller stops sending connection budget directives, and stops reading the settings behind them.
   - The heartbeat still reports a node's ready connections. The controller no longer uses that number.
 - **[managed-embedded-dsql](../managed-embedded-dsql/requirements.md)** owns the embedded engine's startup
-  deadline, its owner claim and its shutdown drain. They are unchanged. The embedded resource envelope goes.
+  deadline, its owner claim and its shutdown drain. Their times are unchanged; the requests they make for a
+  connection state them as deadlines (component 5). The embedded resource envelope goes.
 - **[single-node-claim](../single-node-claim/bugfix.md)** owns the `tokeirad-owner` claim and the
-  admission gate that holds a node's work while the claim is unconfirmed. Both are unchanged.
+  admission gate that holds a node's work while the claim is unconfirmed. Both are unchanged, except that the
+  claim's requests state their deadlines too.
 - **[load-driven-admission](../load-driven-admission/requirements.md)** reads the wait for a connection permit.
-  Class admission still reports that wait, per class.
+  Class admission records every class's wait into the one measurement it reads. The start limit's rule is that
+  spec's to set (component 5).
 
 ### New dependencies
 
@@ -635,6 +639,14 @@ impl Reservoir {
     from a 53300 by its code, never by the message text.
   - Every connect mints its IAM token from the one shared credential cache, as today. The connector's own
     credential chain, which would fetch credentials on every connect, stays bypassed.
+- **What counts as held** (12.12). Class admission reads the connections held as the live count less those
+  still being opened.
+  - A place that the refiller or the rotator takes counts as being opened from the moment it is counted. One
+    change to the count raises both, so admission never reads a place that waits for the ledger, or for its
+    connect, as a connection.
+  - It stops counting as being opened once its connection is in the ready stack, for the rotator as for the
+    refiller. One change then makes the connection held, and admission grants the waiter it can take.
+  - An attempt that fails or is refused gives up both counts in one change.
 - **Rotator** (Requirement 9).
   - Every `LIFETIME / held` (50 minutes divided by the connections held), it takes the turn of the ready
     connection opened longest ago. It books a `Rotation` admission, connects the replacement, puts it in the ready
@@ -694,63 +706,162 @@ impl Reservoir {
 are one pool:
 
 ```rust
-pub struct ClassAdmission { /* in use per class, one line of waiters per class, the class served last */ }
+pub struct ClassAdmission { /* in use per class, one line of waiters per class, the class served last,
+                              and whether `projection` is passed over next */ }
 impl ClassAdmission {
-    pub async fn acquire(self: &Arc<Self>, class: DbClass) -> Result<ClassPermit>;
+    /// Without a deadline, a wait ends as described under "How long an operation waits".
+    pub async fn acquire(self: &Arc<Self>, class: DbClass, deadline: Option<Instant>) -> Result<ClassPermit>;
+}
+impl DsqlConnectionDirector {
+    /// A `control` connection, waited for until `deadline`.
+    pub async fn acquire_control(&self, deadline: Instant) -> Result<DsqlPermit>;
+    /// The same, past the owner gate, for the owner claim's own requests.
+    pub async fn acquire_shutdown_control(&self, deadline: Instant) -> Result<DsqlPermit>;
 }
 ```
 
 - **Admission.** An operation is admitted at once when the node holds a connection that no admitted
   operation uses (12.1). Every class counts the connections it has in use, and nothing else is kept for a
-  class: no reserve and no peak (12.2). Admissions never outnumber the connections held (12.3), so after
-  admission only a connection between retirement and its replacement can be missing, which `CHECKOUT_WAIT`
-  covers.
+  class: no reserve and no peak (12.2). Nothing is admitted while the operations admitted are as many as the
+  connections held, or more (12.3).
+  - The admitted can outnumber the connections held for a moment. An operation is admitted, and the last ready
+    connection is then retired because it died, reached the hand-out age or lies above the node's limit. A
+    connection being pinged or settled is held, but not ready. In each case the operation waits for the next
+    connection to come back or open, for `CHECKOUT_WAIT` or until its stated deadline.
+  - The count of connections held never runs ahead of the connections (component 4).
 - **Turns.** Each class has a line of its own, first in, first out (12.6). Whenever a connection frees, the
   connections held rise or an operation arrives, admission grants, under one lock, a free connection to each
   waiter it can, one at a time:
   - each grant goes to the first class with a waiter after the class served last, in the cycle `control`,
     `commit`, `read`, `projection`, `maintenance` (12.4);
-  - when every line is empty, the cycle starts again at `control` (12.5).
+  - after `projection` has taken a turn, the cycle passes it over the next time it comes to it while another
+    class waits, so `projection` takes a turn every second round (12.9). When only `projection` waits, it
+    takes every connection that frees;
+  - when every line is empty, the cycle starts afresh at `control` (12.5).
 
   A free connection and a waiter therefore never outlast the lock that saw both, so no operation waits
   beside a free connection.
-- **What the turns give each class.** While every connection is in use and k classes wait (k ≤ 5):
-  - Each waiting class gets one in every k connections that free, whatever the others ask for (12.7). A
-    flood of commits cannot shut reads out, nor a flood of reads commits.
-  - `projection` and `maintenance` take turns like the others, so visibility and background work keep
-    moving under any flood. A class takes turns only while it has waiters, so a class with no work takes
-    nothing.
-  - `control` leads each round but takes one turn in each, never every turn. Many shards renewing on few
-    connections still leave every other class its share.
-- **Lease renewals stay in time.** Each shard has one renewer. It renews, waits 1 s after the renewal ends,
-  and renews again. A renewal still unfinished at the lease's deadline, 30 s by default (`lease_duration`)
-  from the start of the last renewal that succeeded, gives the shard up (`run_lease_renewer_scoped`,
-  `crates/tokeira-runtime/src/recovery.rs`).
-  - With H shards, at most H renewals wait at once. A renewal at the front of `control`'s line is granted
-    within 5 freed connections; one behind c others, within 5(c + 1). The last of H waits for at most 5H.
-  - Connections free at r = (connections in use) ÷ (the mean time an operation holds one), so a renewal
-    waits at most about 5H ÷ r. A renewer that waits longer asks less often, because it pauses 1 s after each
-    renewal, so `control`'s line does not grow without end.
-  - A shard keeps its lease while 5H ÷ r stays under the lease less the renewer's pause: r above 5H ÷ 29 s.
-    Thirty-two shards need r above about 5.5 a second. Ten connections each held 180 ms, the commit p50 the
-    live fan-out measured, free 55 a second, so the last renewal waits about 3 s. On a node that holds its
-    fair share, r is far higher, and waiting callers make the node ask the ledger for more connections at
-    `Needed`.
-  - A long transaction takes its connection out of r while it runs. The bound fails only when nearly every
-    connection the node holds is in an operation longer than about 29 s at once. Tokeira's statements take
-    milliseconds and DSQL ends a transaction at 5 minutes, so that needs every connection stuck; then no
-    class moves, and the stall belongs to those transactions, not to the turns.
+- **What the turns give each class.** While every connection is in use, the classes that wait share the
+  connections that free like this, whatever number of operations each has waiting:
+
+  | Classes waiting | `control` | `commit` | `read` | `projection` | `maintenance` |
+  | --- | --- | --- | --- | --- | --- |
+  | All five | 2/9 | 2/9 | 2/9 | 1/9 | 2/9 |
+  | All but `maintenance` | 2/7 | 2/7 | 2/7 | 1/7 | — |
+  | `commit`, `read` and `projection` | — | 2/5 | 2/5 | 1/5 | — |
+  | `commit` and `read` | — | 1/2 | 1/2 | — | — |
+
+  - The earliest waiter of `control`, `commit`, `read` or `maintenance` has a connection by the time five have
+    freed, and the earliest of `projection` by the time nine have (12.7, 12.10). A flood of commits cannot shut
+    reads out, nor a flood of reads commits.
+  - A class takes turns only while it has waiters, so a class with no work takes nothing.
+  - `maintenance` includes shard recovery. A shard taken over answers nothing until each run with work to
+    rebuild is repaired, and a repair is at least three `maintenance` transactions (`RepairAcquisition::repair`,
+    `crates/tokeira-runtime/src/recovery.rs`). At 50 connections freed a second with every class waiting,
+    `maintenance` gets 11 of them, so 1,000 such runs take about 4.5 minutes. With a turn every second round,
+    like `projection`, it would get 6, and they would take 8 minutes.
+- **What counts as a client's read.** The reads behind a request to list or count executions take the `read`
+  class, and so do the look-ups of the search attributes the request names (12.11): a caller waits for them.
+  - They are `list_executions`, `list_component_executions`, `count_executions` and `resolve_attr` in
+    `crates/tokeira-projection/src/dsql_store.rs`. The visibility writer looks attributes up too, and those
+    look-ups stay `projection`, so the look-up is told which of the two it serves.
+  - Everything else the visibility store does stays `projection`: applying records, reading the row a record
+    replaces, and registering a search attribute, which is rare and writes the writer's own tables.
+- **`control` takes one turn a round, not strict priority.** With strict priority, H shards whose renewals each
+  hold a connection for h, 1 s apart, take H × h ÷ (1 s + h) connections. At h = 100 ms, 110 shards take ten
+  connections, and no other class would get one. With turns, `control` gets two of every nine connections that
+  free while every class waits, and the price is a longer wait for a renewal: the last of H waits for
+  4H + ⌈H/2⌉ connections to free, where strict priority would need H.
+- **Lease renewals stay in time** (Requirement 14). Where a placement controller places shards, each shard has
+  one renewer. It renews, pauses 1 s after the renewal ends, and renews again. A lease lasts 30 s
+  (`lease_duration`) from the start of the last renewal that succeeded, and a renewal that has not ended by
+  then gives the shard up (`run_lease_renewer_scoped`, `crates/tokeira-runtime/src/recovery.rs`).
+  - **One wait.** An operation that is nth in `control`'s line is admitted by the time 4n + ⌈n/2⌉ connections
+    have freed (14.5). Each of its n grants comes with at most one of `commit`, `read` and `maintenance`, and
+    with one of `projection` in every second round: 4n, and ⌈n/2⌉ more.
+  - **Two waits in one lease.** The lease runs from the start of one renewal, so that renewal's own wait counts
+    too. Two waits, the 1 s pause and each renewal's own time x, three round trips, must fit in 30 s. One wait
+    and x must therefore fit in 14.5 s. For one attempt that fails after its whole wait to be survived, three
+    waits must fit, and one wait and x in 9.3 s.
+  - **How many shards that is.** With r connections freed a second, the leases hold while
+    4n + ⌈n/2⌉ ≤ r × (14.5 s − x): about 3.2 shards for each connection freed a second, or 2 to survive a
+    failed attempt. n counts every `control` operation that can wait at once. Beside the renewals those are
+    few: at most ten shard acquisitions (`SHARDS_RECOVERED_AT_ONCE`), which add 45 freed connections to a wait,
+    and a release for each shard moved away. With x = 0.1 s:
+
+    | Connections freed a second | Ten connections reach it when each is held for, on average | Shards kept | Shards kept through one failed attempt |
+    | --- | --- | --- | --- |
+    | 10 | 1 s | 32 | 20 |
+    | 20 | 500 ms | 64 | 40 |
+    | 50 | 200 ms | 160 | 102 |
+    | 100 | 100 ms | 320 | 205 |
+
+    A node that holds its fair share has many more than ten connections, and one whose callers wait asks the
+    ledger for more at `Needed`, so r rises with the load.
+  - **Beyond it.** The renewals at the end of the line reach their deadlines. The node gives those shards up,
+    each with a warning that names it, and each is unanswered until a node acquires it. Their renewers stop, so
+    the line shortens until the rest fit, and the node keeps those (14.7).
+  - **What lowers r.** Only a connection that frees counts, so a long transaction takes its connection out of r
+    while it runs. When every connection is stuck in one, no class moves, and no order of turns would help.
+- **How long an operation waits.** A `control` operation that has a deadline states it, and waits for its
+  admission and for a ready connection until then, however few connections the node holds (14.1). Any other
+  operation waits for its admission until its caller gives up, except on a node that holds fewer than its five
+  starting connections, where it gives up after `CHECKOUT_WAIT` (1 s) with `PersistenceCapacityExhausted`
+  (14.4): that node cannot connect, and its callers are better answered.
+  - Without the deadline, a node that DSQL refuses connections would give its shards up in about 8 s. Each
+    renewal would fail after 1 s, the renewer pauses for 1 s, and the fourth failure in a row gives the shard
+    up. With it, waiting is not a failure. Four renewals in a row that DSQL answers with an error still give
+    the shard up.
+  - Every user of the `control` class, and what the rule does to it:
+
+    | Operation | Deadline it states | Effect while the node holds fewer than five connections |
+    | --- | --- | --- |
+    | A shard lease's renewal | The end of the lease it holds | The shard is kept until its lease ends, not for about 8 s |
+    | The owner claim's renewal | 10 s, or the claim's admission deadline if that is sooner | One attempt waits in line for up to 10 s, where it would fail each second and be tried again 2 s later. The claim is still lost 40 s after it was last confirmed |
+    | The owner claim's release, at a stop | 10 s | A stop with no connection to be had takes up to 9 s longer. A release that gets through lets the next process start at once; otherwise that process waits for the claim to expire |
+    | The owner claim's acquisition, at a start | 30 s for each attempt | A start waits for a connection, where it would fail after 1 s |
+    | The embedded engine's schema step and its claim's acquisition | The host's startup deadline | A start waits as long as the host allows, where it would fail after 1 s |
+    | A shard's acquisition or release, reading or advancing the generation, listing leases, `tokeirad`'s schema check | None | None: it gives up after 1 s |
+
+  - A shard's release states no deadline although an embedded engine's stop has one. The claim's release comes
+    after the shards', and a release that waited out the stop's whole deadline would leave the claim to expire.
+  - `renew_bundle` takes the lease's deadline as an argument, and the in-memory store ignores it. The renewer
+    ends the wait when its shard is released or the node stops (14.8), so a stop never waits for a renewal
+    that has no connection.
+- **An engine without a placement controller** renews no shard leases: an embedded engine, or a `tokeirad` that
+  runs alone, assigns itself every shard. It renews one owner claim every 20 s, in `control`. With no other
+  `control` operation ahead of it, that renewal has a connection by the time five have freed, so the turns
+  cannot cost the process its claim. Losing the claim stops the whole process.
 - **The permit wait under one pool.** `ClassAdmission` records each admission's wait into `permit_wait` for
-  load-driven admission, near-zero waits included, as today. With no reserves, an operation waits only when
-  every connection the node holds is in use. A rising permit wait therefore means the node's pool is spent
-  and the ledger has not yet given it more: the fleet has no room, the ledger is paused, or the node is at
-  its process limits. It no longer rises because a reserve shut a class out beside idle connections. Turns
-  spread a wait across the waiting classes rather than piling it on one.
-- An operation holds at most one admission at a time. One that took a second while holding the first could
-  wait forever on itself, so an operation that runs several statements runs them on the connection it holds.
-- Per class, `ClassAdmission` reports its connections in use, its waiters and its waits, on the existing class
-  metrics (12.8). `tokeira_dsql_pool_class_budget_total` keeps its name, so dashboards keep working, and
-  reports the connections the class may use: every connection the node holds.
+  load-driven admission, near-zero waits included. With no reserves, an operation waits only when every
+  connection the node holds is in use. A rising permit wait therefore means the node's pool is spent and the
+  ledger has not yet given it more: the fleet has no room, the ledger is paused, or the node is at its process
+  limits.
+  - Every class records into that one measurement. While the pool is spent, a backlog of `projection` raises
+    it most, because `projection` waits longest, and the start limit can then refuse clients' starts for a wait
+    that no start shares.
+  - The limit's rule has a draft of its own. It must count only the waits that a client's start would share.
+    One pool lands first, because the waits the rule is set against are the waits under these turns.
+- **One admission for each operation** (12.13). An operation that took a second admission while holding the
+  first could wait forever on itself, so an operation that runs several statements runs them on the connection
+  it holds. `acquire` checks it: in builds with debug assertions, which the tests are, it panics when the
+  operation that asks, or an operation around it, already holds an admission. The scope that every storage
+  operation runs in (`in_operation`) carries what the check needs. A test that takes connections outside any
+  operation, to use them up, is not affected.
+- **What an operator sees.** Per class, `ClassAdmission` reports its connections in use, its waiters and its
+  waits, on the existing class metrics (12.8). `tokeira_dsql_pool_class_budget_total` keeps its name, so
+  dashboards keep working, and reports the connections the class may use: every connection the node holds, so
+  the value is the same for each class.
+  - The shipped alert `DsqlClassBudgetSaturation` fires when a class has had waiters at every observation for
+    five minutes (12.14): `max by (class) (tokeira_dsql_pool_class_waiters) > 0`, for 5 minutes. A class's
+    connections in use divided by that gauge would not do: the ratio stays low when several classes share a
+    full pool, which is when work waits. `DsqlReservoirExhaustion` fires on how full the whole pool is.
+- **What stops answering.** Nothing, on a node that can renew its shards' leases in time, and the change
+  needs no migration and no stop. While every connection is in use, an operation waits its turn, as the
+  shares above say. A node that cannot connect answers other work within about two seconds, one for the
+  admission and one for a ready connection, that its capacity is spent, and keeps its shards until their
+  leases end. None of these waits grows with stored data. A shard's recovery does grow with the runs it
+  repairs, as it does without this change.
 - **`commit_concurrency_ceiling`** stays fixed for the director's life. The runtime sizes its activation
   bound from it once. Its value becomes the process limits' maximum at startup, capped by the fleet ceiling.
   See *Decisions for review*.
@@ -841,7 +952,8 @@ New counters:
 - `tokeira_dsql_connection_probes_total{outcome}`
 
 Changes to the ceiling, the learned rate or the fair share each log one line naming the new value and what
-changed it (13.6). The existing reservoir gauges stay, so dashboards keep working.
+changed it (13.6). The existing reservoir gauges stay, so dashboards keep working. The class metrics stay too;
+component 5 gives the class budget gauge's meaning and the alert that reads the waiters.
 
 ## Data Models
 
@@ -1164,8 +1276,9 @@ because the caller gave up.
 
 *For any* interleaving of acquires, releases and changes in the connections held, across classes:
 
-- an operation SHALL wait only while every connection the node holds is in use;
-- the operations admitted SHALL never outnumber the connections held;
+- an operation SHALL wait only while as many operations are admitted as the node holds connections, or more;
+- no operation SHALL be admitted while as many are admitted as the node holds connections, or more, including
+  after the connections held have fallen;
 - whatever any class used before, a free connection SHALL be open to every class.
 
 **Validates: Requirements 12.1, 12.2, 12.3**
@@ -1179,22 +1292,48 @@ under 1,000 a second.
 
 ### Property 25: Every waiting class moves under any flood
 
-*For any* interleaving in which every connection stays in use and operations of several classes wait:
+*For any* interleaving in which every connection stays in use and operations of several classes wait, some of
+them giving up:
 
-- the earliest waiter of a class SHALL be admitted before any other class is admitted twice;
+- the earliest waiter of `control`, `commit`, `read` or `maintenance` SHALL be admitted before any other class is
+  admitted twice, and the earliest waiter of `projection` before any other class is admitted three times;
 - the operations of one class SHALL be admitted in arrival order;
 - grants SHALL follow the cycle `control`, `commit`, `read`, `projection`, `maintenance` from the class
-  served last, skipping classes with no waiter, and SHALL start at `control` after a time with no waiter.
+  served last, skipping classes with no waiter, passing `projection` over once after each turn it takes while
+  another class waits, and starting afresh at `control` after a time with no waiter.
 
-**Validates: Requirements 12.4, 12.5, 12.6, 12.7**
+**Validates: Requirements 12.4, 12.5, 12.6, 12.7, 12.9, 12.10**
 
 ### Property 26: A renewal's wait is bounded
 
-*For any* number of connections held, operation hold times and floods of other classes, while every
-connection is in use, a `control` operation with c `control` operations waiting ahead of it SHALL be admitted
-within 5(c + 1) freed connections.
+*For any* number of connections held, operation hold times, waiters that give up and floods of other classes,
+while every connection is in use, the operation that is nth in `control`'s line SHALL be admitted by the time
+4n + ⌈n/2⌉ connections have freed.
 
-**Validates: Requirements 12.4, 12.5, 12.7**
+**Validates: Requirements 12.4, 12.5, 12.7, 12.9, 14.5**
+
+### Property 27: Leases are kept
+
+*For any* node on which two waits for the last renewal, the renewals' own time and the renewer's pause fit in
+one lease, and for any flood of every other class, no renewer SHALL give its shard up. In particular, on a
+paused clock with ten connections:
+
+- 32 renewers SHALL keep their leases while operations hold a connection for up to 900 ms on average, and 64
+  while they hold one for up to 450 ms;
+- while DSQL refuses every new connection and the node holds from none to four, no renewer SHALL give its shard
+  up for want of a connection before its lease's deadline, and none SHALL give it up at all while the bound
+  holds on the connections left;
+- a renewer whose shard is released, or whose node stops, SHALL stop waiting at once.
+
+**Validates: Requirements 14.1, 14.2, 14.4, 14.6, 14.7, 14.8**
+
+### Property 28: The count of connections held never runs ahead
+
+*For any* interleaving of refills, rotations, waits for the ledger, refusals, failed connects, checkouts,
+returns and retirements, the connections class admission counts as held SHALL never exceed the connections that
+are open: ready, in use, being pinged or being settled.
+
+**Validates: Requirements 12.3, 12.12**
 
 ## Error Handling
 
@@ -1216,7 +1355,9 @@ within 5(c + 1) freed connections.
 | Settling fails or passes `SETTLE_TIMEOUT` | Connection closed and retired | Retirement reason `unsettled` |
 | Process limits allow fewer than five | Startup refused | Error naming the limit, its value and how to raise it |
 | A process limit holds the node below its fair share | Node holds what the limit allows | One warning; `limited_by` label |
-| Reservoir empty after `CHECKOUT_WAIT` | `PersistenceCapacityExhausted`, as today | The edge's existing resource-exhausted mapping |
+| Reservoir empty after `CHECKOUT_WAIT`, or no admission within it on a node that holds fewer than five connections, for an operation that states no deadline | `PersistenceCapacityExhausted`, as today | The edge's existing resource-exhausted mapping |
+| A `control` operation's stated deadline passes before it has a connection | It leaves the line. A renewal's shard is given up; an owner claim's attempt fails and is tried again or refused as today | One warning naming the shard, or the claim's existing one |
+| An operation asks for a second admission while it holds one | A panic in builds with debug assertions; in a release build it waits like any other | The failed test |
 
 ## Rollout
 
@@ -1229,6 +1370,8 @@ within 5(c + 1) freed connections.
   reserve and DSQL's own 53300 bound that, and every 53300 pauses the new nodes.
 - **A new controller stops sending directives**, so old nodes keep their configured target.
 - **No migration is needed.** The new items are created on first use.
+- **One pool is each node's own.** Nodes with class reserves and nodes with one pool serve beside each other in
+  any order. The lease rows and the ledger's items are the same for both.
 
 ## Testing Strategy
 
@@ -1252,10 +1395,17 @@ within 5(c + 1) freed connections.
   ledger reads a fixed test limit of 50 instead of the account's quota. At the real quota each would fill
   towards nine thousand connections and together they would pass the cluster's limit.
 - **Reservoir and class tests, in `reservoir.rs` and `connection.rs`.**
-  - Properties 18, 19, 20, 23, 25 and 26 use a fake connection factory whose connections can be closed by
-    the "server" or left mid-exchange.
+  - Properties 18, 19, 20, 23 and 25 to 28 use a fake connection factory whose connections can be closed
+    by the "server", left mid-exchange, refused, or kept waiting for the ledger. The generators for Properties
+    25 and 26 include waiters that give up. Property 27 runs the production renewer.
   - An example test pins the case that shut reads out: ten connections, nine taken by `control` and
     released within the last minute, and a `read` admitted at once.
+  - An example test holds a class's connections in use, its waiters and its waits against the metrics it
+    reports, and the class budget gauge against the connections held (12.8).
+  - `control_permit_tests.rs` leaves one connection free, so an operation that asked for a second would wait on
+    itself. An example test checks that `acquire` panics on it (12.13).
+  - An example test records the class of every connection a client's list and count take, with a query that names
+    a search attribute, and of those the visibility writer takes (12.11).
   - Property 21 uses injected limits.
   - An example test checks that checkout takes the connection returned most recently.
   - Properties 1 and 2 go in `tokeira-config` and `tokeira-runtime`.
@@ -1305,8 +1455,46 @@ within 5(c + 1) freed connections.
    statements, so even a busy connection prepares some again. A cache that holds all of them costs memory
    on every connection, which the process limits then trade against the connection count. The live tests
    measure memory per connection at both sizes, and the choice follows those numbers.
-8. **Every waiting class gets an equal turn.** While every connection is in use, each class with a waiter
-   gets one connection in every round, `control` first. The alternative weights the turns, for example two
-   for `commit` and `read` to every one for `projection` and `maintenance`. Equal turns need no weight to
-   choose and keep every bound simple. Under a flood of every class at once, each class takes a fifth of the
-   connections that free; weighting would favour commits and reads, and visibility would fall further behind.
+8. **`projection` takes a turn every second round, and every other class one in each.** The alternative is one
+   turn for every class in every round. Both leave every waiter a bounded wait, and neither has a setting.
+
+   | While these wait, and 50 connections free a second | `commit` and `read`, each: chosen | Equal turns | `projection`: chosen | Equal turns |
+   | --- | --- | --- | --- | --- |
+   | All five classes | 11.1 a second | 10 | 5.6 | 10 |
+   | All but `maintenance` | 14.3 | 12.5 | 7.1 | 12.5 |
+   | `commit`, `read` and `projection` | 20 | 16.7 | 10 | 16.7 |
+
+   | | Chosen | Equal turns |
+   | --- | --- | --- |
+   | Connections that free before the nth `control` operation has one | 4n + ⌈n/2⌉ | 5n |
+   | Shards kept at 20 connections freed a second | 64 | 57 |
+   | Connections that free before the earliest `projection` waiter has one | 9 | 5 |
+
+   - The gain is modest: 11 to 20% more for commits and reads, and about a tenth more shards.
+   - The cost falls on visibility: under a flood of every class it catches up at about half the pace that equal
+     turns give it. While the start limit counts every class's wait, those longer waits can also make it refuse
+     starts.
+   - Recommended as written. Equal turns are a sound choice if visibility's lag matters more.
+9. **`control` takes one turn a round, not strict priority.** A renewal then waits for up to 4n + ⌈n/2⌉ freed
+   connections instead of n, and a node keeps about 3.2 shards for each connection it frees a second. With
+   strict priority a node could keep more shards, but one with many shards on few connections would spend them
+   all on renewals and serve nothing. Recommended as written.
+10. **`maintenance` keeps a turn in every round.** It includes shard recovery, and a shard answers nothing until
+    it is recovered. A turn every second round would give commits and reads each a quarter of the connections
+    that free, instead of two ninths, and make a recovery under a flood of every class take almost twice as
+    long: 8 minutes for 1,000 runs, not 4.5, at 50 connections freed a second. Recommended as written.
+11. **A client's lists and counts are `read`.** They no longer queue behind the visibility writer. The cost is
+    that a flood of lists takes from the share of the other reads, such as loading a run, because one class has
+    one line. The alternative is to leave them in `projection`, where a client waits longest. Recommended as
+    written.
+12. **A `control` operation that has a deadline waits until it, and one without gives up after a second on a node
+    that holds fewer than five connections.** Shards are then kept while DSQL refuses connections. The cost is a
+    stop up to 9 s longer when no connection can be had for the owner claim's release, and a start that waits
+    for its deadline rather than failing at once. The alternative is that every `control` operation waits
+    without limit; then a controller's request to move a shard, and an embedded engine's stop, could hang on a
+    node that cannot connect. Recommended as written.
+13. **The class alert fires on waiters.** `DsqlClassBudgetSaturation` keeps its name, so silences and links to it
+    keep working, and fires when a class has had waiters for five minutes. A node that is busy but keeps up can
+    have waiters that long, so the alert is a warning. The alternative is to drop it and rely on
+    `DsqlReservoirExhaustion`, which says that the pool is full but not whether work waits. Recommended as
+    written.

@@ -522,8 +522,8 @@ keep enough connection creations in flight to use every admission its ledger gra
 open no new connection until a probe succeeds, and SHALL keep the connections it holds in service
 ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 7).
 
-6.13 THE connection director SHALL bound each connection class with explicit admission
-permits.
+6.13 THE connection director SHALL admit each operation, by its connection class, before the
+operation takes a connection ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
 
 6.14 WHEN no class permit or physical slot is available, THE connection director SHALL
 wait without opening an ad hoc connection.

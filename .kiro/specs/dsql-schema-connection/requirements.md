@@ -198,14 +198,14 @@ The official `aurora-dsql-sqlx-connector` (v0.1.2) provides automatic IAM token 
 
 ### Requirement 10: Class-Based Connection Budget
 
-**User Story:** As a Tokeira developer, I want connections allocated by workload class with priority-based degradation, so that critical control and commit traffic is protected when the connection budget is exhausted.
+**User Story:** As a Tokeira developer, I want connections admitted by workload class, with the classes taking turns when every connection is in use, so that no kind of traffic shuts control or commit traffic out.
 
 #### Acceptance Criteria
 
 1. THE ConnectionDirector SHALL accept a `DbClass` parameter on every `acquire` call and return a permit (`Self::Permit`) scoped to that class. For the in-memory backend this is `DbPermit` (a no-op marker); for DSQL this is `DsqlPermit` (carrying a real connection).
-2. THE ConnectionDirector SHALL enforce per-class connection limits that sum to the node's total connection budget.
-3. WHEN the total connection budget is exhausted, THE ConnectionDirector SHALL degrade workload classes in priority order: stop Maintenance first, then Projection, then throttle Read, while protecting Control and Commit traffic.
-4. THE ConnectionDirector SHALL support runtime reconfiguration of per-class budget allocations without requiring a restart.
+2. THE ConnectionDirector SHALL let an operation of any class take any free connection, and SHALL keep no limit for a class ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.1, 12.2).
+3. WHEN every connection the node holds is in use, THE ConnectionDirector SHALL let the waiting classes take turns, Control first in each round and Projection in every second round ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.4, 12.9).
+4. THE ConnectionDirector SHALL follow a change in the connections the node holds without a restart, and SHALL have no allocation for a class to configure ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 1.1, 12.2).
 5. WHEN a permit is dropped, THE ConnectionDirector SHALL return the connection to the Reservoir for reuse or discard it if expired. For `DsqlPermit`, the connection field is `Option<PoolConnection>` so `Drop` can `take()` ownership.
 
 ### Requirement 11: Connection Lifecycle Management
@@ -243,7 +243,7 @@ The official `aurora-dsql-sqlx-connector` (v0.1.2) provides automatic IAM token 
 3. THE ConnectionDirector SHALL expose a counter for empty-reservoir events (when a checkout finds no ready connections and must wait for creation).
 4. THE ConnectionDirector SHALL expose counters for connection lifecycle events: connections created, connections retired (lifetime expiry), connections discarded (broken/error), and connections returned.
 5. THE ConnectionDirector SHALL expose the current refill rate and token-bucket state (available tokens, current sustained rate).
-6. THE ConnectionDirector SHALL expose per-class budget utilization: allocated budget, current in-use count, and queued waiters per `DbClass`.
+6. THE ConnectionDirector SHALL expose, per `DbClass`, the connections the class may use, which are all that the node holds, its current in-use count and its queued waiters ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.8).
 
 ### Requirement 14: DDL Serialization Format
 

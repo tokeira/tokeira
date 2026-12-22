@@ -1209,7 +1209,7 @@ pub struct AlertThresholdConfig {
     pub dsql_occ_conflict_spike_per_second: f64,
     pub dsql_connection_leak_minutes: u64,
     pub dsql_rate_limiter_throttles_per_second: f64,
-    pub dsql_class_budget_saturation_ratio: f64,
+    pub dsql_class_waiters_minutes: u64,
     pub scrape_success_min_ratio: f64,
     pub telemetry_ingestion_stalled_minutes: u64,
     pub projection_lag_records: u64,

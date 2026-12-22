@@ -29,7 +29,7 @@ Key constraints:
 - **Projection_Log**: The `DsqlProjectionLog` in `tokeira-storage::dsql::projection_log`, from which projectors read projection images and delete the ones they have finished with.
 - **OCC_Conflict**: An optimistic concurrency control conflict (SQLSTATE 40001) returned by DSQL when a transaction's read set was modified by a concurrent commit.
 - **Reservoir_Entry**: A single warmed DSQL connection held in the reservoir's ready channel, with creation time and jittered lifetime.
-- **Class_Budget**: A per-operation-class semaphore in the Connection_Director that prevents one workload type from starving another.
+- **Class_Budget**: The Connection_Director's admission by operation class, in which the classes take turns when every connection is in use, so that one workload type cannot starve another ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
 - **Summary**: The Prometheus metric type rendered by `metrics-exporter-prometheus` for `histogram!()` calls — exposes quantile labels (0.5, 0.9, 0.95, 0.99) rather than bucket boundaries.
 - **Dashboard**: A Grafana JSON model provisioned at `platforms/compose/dashboards/` and auto-loaded by the compose observability stack.
 - **Rate_Limiter**: The token-bucket rate limiter in `tokeira-storage::dsql::rate_limiter` that throttles connection creation to respect DSQL's cluster-wide connection rate limit.

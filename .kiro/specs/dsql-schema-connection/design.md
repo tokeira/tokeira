@@ -811,7 +811,7 @@ New metrics added to `tokeira-storage/src/metrics.rs`:
 | `tokeira_dsql_pool_connections_returned_total` | Counter | — | Connections returned to reservoir |
 | `tokeira_dsql_pool_rate_limiter_tokens` | Gauge | — | Available rate-limit tokens |
 | `tokeira_dsql_pool_rate_limiter_rate` | Gauge | — | Current sustained rate |
-| `tokeira_dsql_pool_class_budget_total` | Gauge | `class` | Allocated budget per class |
+| `tokeira_dsql_pool_class_budget_total` | Gauge | `class` | Connections the class may use: every connection the node holds |
 | `tokeira_dsql_pool_class_in_use` | Gauge | `class` | Current in-use count per class |
 | `tokeira_dsql_pool_class_waiters` | Gauge | `class` | Queued waiters per class |
 
@@ -882,15 +882,15 @@ The following properties are derived from the acceptance criteria prework analys
 
 **Validates: Requirements 9.1, 9.2**
 
-### Property 11: Class Budget Sum Invariant
+### Property 11: One Pool for Every Class
 
-*For any* set of per-class budget allocations configured on the `ClassBudgets`, the sum of all per-class limits SHALL equal the total connection budget. No individual class allocation SHALL be negative.
+*For any* number of connections held, an operation of any class SHALL be admitted at once while fewer operations are admitted than the node holds connections. This is Property 23 of [dsql-healthy-connections](../dsql-healthy-connections/design.md).
 
 **Validates: Requirements 10.2**
 
-### Property 12: Priority Degradation Ordering
+### Property 12: Classes Take Turns
 
-*For any* scenario where the total connection budget is exhausted, the `ClassBudgets` SHALL deny permits to lower-priority classes before higher-priority classes. Specifically, if `Maintenance` has available budget and `Control` does not, the system is in an invalid state. The priority order is: Control > Commit > Read > Projection > Maintenance.
+*For any* scenario where every connection the node holds is in use, the classes with waiters SHALL take turns in the cycle Control, Commit, Read, Projection, Maintenance, with Projection in every second round. This is Property 25 of [dsql-healthy-connections](../dsql-healthy-connections/design.md).
 
 **Validates: Requirements 10.3**
 

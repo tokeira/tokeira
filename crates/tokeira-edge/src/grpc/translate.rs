@@ -4359,8 +4359,31 @@ pub(crate) fn translate_completion(
     translate_checked_completion(req, fields, identities, refusal)
 }
 
-/// A refusal replaces the command at its wire index, and no later command is
-/// translated: history stops at the first command that fails
+/// Whether translation has already found that history refuses this command. A
+/// deferred fault counts too: the namespace decides only which text the command is
+/// refused with.
+fn is_refused(command: &WorkflowCommand, admission: Option<&CommandAdmission>) -> bool {
+    matches!(
+        command,
+        WorkflowCommand::InvalidSearchAttributes { .. }
+            | WorkflowCommand::InvalidDuration { .. }
+            | WorkflowCommand::InvalidNexusOperation { .. }
+            | WorkflowCommand::UnresolvedTargetNamespace { .. }
+            | WorkflowCommand::MissingAttributes { .. }
+            | WorkflowCommand::ProtocolMessage {
+                body: tokeira_kernel::UpdateProtocolBody::UnresolvedMessage { .. },
+                ..
+            }
+    ) || admission.is_some_and(|deferred| {
+        deferred.external_error.is_some()
+            || deferred.timing_error.is_some()
+            || deferred.priority_error.is_some()
+    })
+}
+
+/// A refusal replaces the command at its wire index. No command after a refused
+/// one is translated, whether the refusal came with the request or was found
+/// here: history stops at the first command that fails
 /// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-185 @ v1.32.0).
 /// Match it before inserting unreferenced protocol messages, which can change
 /// a command's position in history.
@@ -4504,6 +4527,13 @@ pub(crate) fn translate_checked_completion(
                 (admission != CommandAdmission::default()).then_some(admission),
             )),
             Err(e) => return Err(e),
+        }
+        if commands
+            .last()
+            .is_some_and(|(command, _, _, admission)| is_refused(command, admission.as_ref()))
+        {
+            stopped = true;
+            break;
         }
     }
 
@@ -7849,7 +7879,7 @@ fn proto_command_to_workflow_command_with_identities(
             // A patch cannot tell an absent memo from one with no fields, so both
             // are refused before the conversion. A field with a nil payload is a
             // deletion and passes
-            // (service/history/api/command_attr_validator.go:372-392 @ v1.32.0).
+            // (service/history/api/command_attr_validator.go:372-389 @ v1.32.0).
             let Some(memo) = attrs.upserted_memo else {
                 return Ok(missing_memo_upsert_field("UpsertedMemo"));
             };

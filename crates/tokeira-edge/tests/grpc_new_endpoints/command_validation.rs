@@ -5,10 +5,13 @@ use super::*;
 use enums::WorkflowTaskFailedCause as Cause;
 use tokeira_proto::{
     common::Memo,
-    public::temporal::api::command::v1::{
-        ModifyWorkflowPropertiesCommandAttributes,
-        RequestCancelExternalWorkflowExecutionCommandAttributes as Cancel,
-        SignalExternalWorkflowExecutionCommandAttributes as Signal,
+    public::temporal::api::{
+        command::v1::{
+            ModifyWorkflowPropertiesCommandAttributes, ProtocolMessageCommandAttributes,
+            RequestCancelExternalWorkflowExecutionCommandAttributes as Cancel,
+            SignalExternalWorkflowExecutionCommandAttributes as Signal,
+        },
+        protocol::v1::Message as ProtocolMessage,
     },
 };
 
@@ -597,7 +600,7 @@ fn upsert_memo(upserted_memo: Option<Memo>) -> Command {
     }
 }
 
-// service/history/api/command_attr_validator.go:372-392 @ v1.32.0.
+// service/history/api/command_attr_validator.go:372-389 @ v1.32.0.
 #[tokio::test]
 async fn an_empty_memo_upsert_fails_the_workflow_task() {
     for (memo, field) in [
@@ -666,4 +669,159 @@ async fn a_nil_memo_field_deletes_its_key() {
         .memo
         .unwrap();
     assert_eq!(memo.fields.keys().collect::<Vec<_>>(), ["kept"]);
+}
+
+/// History never reaches what follows a refused command, so a message that can't
+/// be decoded changes nothing, whether a later command names it or none does: the
+/// answer is the one that the refused command gets alone
+/// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:180-184,201-205 @ v1.32.0).
+async fn refusal_decides(refused_command: Command, cause: Cause) {
+    let undecodable = ProtocolMessage {
+        id: "undecodable".into(),
+        protocol_instance_id: "update".into(),
+        body: Some(prost_types::Any {
+            type_url: "type.googleapis.com/temporal.api.update.v1.Acceptance".into(),
+            value: vec![0xff],
+        }),
+        ..Default::default()
+    };
+    let mut cases = vec![(vec![], vec![]), (vec![], vec![undecodable.clone()])];
+    // A close is always the last command.
+    if refused_command.command_type != enums::CommandType::ContinueAsNewWorkflowExecution as i32 {
+        cases.push((vec![message_command("undecodable")], vec![undecodable]));
+    }
+    let mut alone = None;
+    for (later, messages) in cases {
+        let grpc = service().await;
+        let run = grpc
+            .start_workflow_execution(Request::new(start_request("parent")))
+            .await
+            .unwrap()
+            .into_inner();
+        let task = legacy_poll(&grpc, false).await;
+        let mut commands = vec![refused_command.clone()];
+        commands.extend(later);
+        let mut reply = legacy_reply(task.task_token, false, commands);
+        reply.messages = messages;
+        let error = grpc
+            .respond_workflow_task_completed(Request::new(reply))
+            .await
+            .unwrap_err();
+        let answer = (error.code(), error.message().to_owned());
+        assert_eq!(alone.get_or_insert_with(|| answer.clone()), &answer);
+        let history = run_history(&grpc, "parent", &run.run_id).await;
+        let causes: Vec<_> = history
+            .iter()
+            .filter_map(|event| match &event.attributes {
+                Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => Some(failed.cause),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(causes, [cause as i32]);
+    }
+}
+
+fn message_command(id: &str) -> Command {
+    Command {
+        command_type: enums::CommandType::ProtocolMessage as i32,
+        attributes: Some(command::Attributes::ProtocolMessageCommandAttributes(
+            ProtocolMessageCommandAttributes {
+                message_id: id.into(),
+            },
+        )),
+        ..Default::default()
+    }
+}
+
+fn negative() -> Option<prost_types::Duration> {
+    Some(prost_types::Duration {
+        seconds: -1,
+        nanos: 0,
+    })
+}
+
+#[tokio::test]
+async fn a_refused_search_attribute_stops_the_completion() {
+    refusal_decides(
+        Command {
+            command_type: enums::CommandType::UpsertWorkflowSearchAttributes as i32,
+            attributes: Some(
+                command::Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
+                    Default::default(),
+                ),
+            ),
+            ..Default::default()
+        },
+        Cause::BadSearchAttributes,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_refused_field_stops_the_completion() {
+    refusal_decides(
+        activity_command(|attrs| attrs.start_to_close_timeout = negative()),
+        Cause::BadScheduleActivityAttributes,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_refused_missing_field_stops_the_completion() {
+    refusal_decides(
+        upsert_memo(None),
+        Cause::BadModifyWorkflowPropertiesAttributes,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_command_for_an_absent_message_stops_the_completion() {
+    refusal_decides(
+        message_command("absent"),
+        Cause::BadUpdateWorkflowExecutionMessage,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_refused_external_target_stops_the_completion() {
+    let [_, mut signal, _] = targets("default");
+    let command::Attributes::SignalExternalWorkflowExecutionCommandAttributes(a) =
+        signal.attributes.as_mut().unwrap()
+    else {
+        unreachable!()
+    };
+    a.execution = None;
+    refusal_decides(signal, Cause::BadSignalWorkflowExecutionAttributes).await;
+}
+
+#[tokio::test]
+async fn a_refused_child_stops_the_completion() {
+    let below_zero = Priority {
+        priority_key: -1,
+        ..Default::default()
+    };
+    for (workflow_run_timeout, priority) in [(negative(), None), (None, Some(below_zero))] {
+        let child = child_command(StartChildWorkflowExecutionCommandAttributes {
+            workflow_id: "child".into(),
+            workflow_type: start_request("child").workflow_type,
+            workflow_run_timeout,
+            priority,
+            ..Default::default()
+        });
+        refusal_decides(child, Cause::BadStartChildExecutionAttributes).await;
+    }
+}
+
+#[tokio::test]
+async fn a_refused_continue_as_new_stops_the_completion() {
+    let mut command = continue_with_build(queue());
+    let Some(command::Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(attrs)) =
+        &mut command.attributes
+    else {
+        unreachable!()
+    };
+    attrs.workflow_run_timeout = negative();
+    refusal_decides(command, Cause::BadContinueAsNewAttributes).await;
 }

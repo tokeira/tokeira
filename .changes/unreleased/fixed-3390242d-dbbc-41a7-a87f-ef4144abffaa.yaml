@@ -1,0 +1,5 @@
+kind: fixed
+body: When a workflow task reply holds a refused command, the workflow task now fails with that command's error even if a later update message in the reply can't be decoded.
+time: 2026-12-22T11:10:00+00:00
+custom:
+    Slice: 3390242d-dbbc-41a7-a87f-ef4144abffaa

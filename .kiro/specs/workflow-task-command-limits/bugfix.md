@@ -91,10 +91,19 @@ The messages are `UpsertedMemo is not set on ModifyWorkflowPropertiesCommand.` a
 `UpsertedMemo.Fields is not set on ModifyWorkflowPropertiesCommand.`. No command of the completion
 takes effect, an earlier valid one included. A field whose payload is nil or empty is a deletion, so a
 memo that holds one is not empty. For example, an upsert of `{"owner": null}` removes `owner`
-(`service/history/api/command_attr_validator.go:372-392`,
+(`service/history/api/command_attr_validator.go:372-389`,
 `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1395-1411` and
 `common/payload/payload.go:84-94 @ v1.32.0`). A history that already holds an empty upsert SHALL still
 be read.
+
+2.16 WHEN a command is refused while the request is translated THEN the system SHALL translate nothing
+that follows it, neither a later command nor a message that no command names, and SHALL answer with that
+command's cause and message. For example, a completion that schedules an activity with a negative
+timeout and also carries an update acceptance that can't be decoded fails the workflow task with
+`BadScheduleActivityAttributes`; it does not answer that the acceptance could not be decoded. A
+refusal that depends on the namespace's registered names or on its other settings counts too, because
+those decide only which text the command is refused with
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-205 @ v1.32.0`).
 
 ### Unchanged Behavior (Regression Prevention)
 

@@ -975,7 +975,7 @@ mod tests {
     fn leftover_messages_keep_their_sizes_through_the_splice() {
         use command::command::Attributes;
         use tokeira_proto::public::temporal::api::{
-            protocol::v1 as protocol, update::v1 as update,
+            protocol::v1 as protocol, taskqueue::v1 as taskqueue, update::v1 as update,
         };
         let input = payloads_of_size(1000);
         let result = payloads_of_size(2000);
@@ -1006,6 +1006,17 @@ mod tests {
                 sent_command(Attributes::ScheduleActivityTaskCommandAttributes(
                     command::ScheduleActivityTaskCommandAttributes {
                         activity_id: "activity".to_owned(),
+                        activity_type: Some(proto_common::ActivityType {
+                            name: "charge".to_owned(),
+                        }),
+                        task_queue: Some(taskqueue::TaskQueue {
+                            name: "queue".to_owned(),
+                            ..Default::default()
+                        }),
+                        start_to_close_timeout: Some(prost_types::Duration {
+                            seconds: 1,
+                            nanos: 0,
+                        }),
                         input: Some(input.clone()),
                         ..Default::default()
                     },

@@ -16,8 +16,8 @@ It changes four things that exist today and adds two:
 - **One reservoir replaces two.** `reservoir.rs` and `embedded_reservoir.rs` become one reservoir over the
   ledger. It hands out the most recently used connection first, and adds even replacement, liveness checks
   on idle connections, and recovery of a connection whose caller gave up.
-- **Class admission replaces the fixed class split.** Any class takes any free connection. Commits and control
-  work keep reserves sized from their own recent use.
+- **One pool replaces the fixed class split.** Any class takes any free connection, and nothing is set aside
+  for a class. When every connection is in use, the waiting classes take turns, control first in each round.
 - **Settings lose their effect, and the controller stops budgeting.** The keys are still parsed, and each
   logs one warning.
 - **New: the cluster's connection quota is read from AWS Service Quotas.**
@@ -690,32 +690,67 @@ impl Reservoir {
 
 ### 5. Class admission (`crates/tokeira-storage/src/dsql/connection.rs`)
 
-`ClassAdmission` replaces `ClassBudgets` and `default_allocations` (Requirement 12):
+`ClassAdmission` replaces `ClassBudgets` and `default_allocations` (Requirement 12). A node's connections
+are one pool:
 
 ```rust
-pub struct ClassAdmission { /* in use per class, recent peak per class, waiters, Notify */ }
+pub struct ClassAdmission { /* in use per class, one line of waiters per class, the class served last */ }
 impl ClassAdmission {
-    pub async fn acquire(&self, class: DbClass, supply: &ReservoirSupply) -> Result<ClassPermit>;
+    pub async fn acquire(self: &Arc<Self>, class: DbClass) -> Result<ClassPermit>;
 }
 ```
 
-- Every class has a count of the connections it has in use. The `commit` and `control` classes also have a
-  recent peak use, the most in use at once over `PEAK_WINDOW` (60 s).
-- **A class's reserve** is `max(1, recent peak)`. The free part of its reserve is the reserve less what the
-  class has in use, never below zero (12.1).
-- **Admission.**
-  - Any operation is admitted when the reservoir has a free connection beyond the free parts of both reserves
-    (12.2).
-  - A `commit` or `control` operation is also admitted into the free part of its own reserve (12.3).
-  - No operation is admitted into another class's reserve (12.4).
-  - Waiters are woken in arrival order, by class priority: control, then commit, then the rest.
-  - An operation holds at most one admission at a time. One that took a second while holding the first could
-    wait forever on itself, so an operation that runs several statements runs them on the connection it
-    holds.
-- Reserves resize whenever a peak or the held count changes. The free parts of the reserves never exceed the
-  connections held (12.5).
-- Per class, `ClassAdmission` reports its reserve, its connections in use and its waits, on the existing
-  class metrics (12.6). Load-driven admission keeps reading the wait.
+- **Admission.** An operation is admitted at once when the node holds a connection that no admitted
+  operation uses (12.1). Every class counts the connections it has in use, and nothing else is kept for a
+  class: no reserve and no peak (12.2). Admissions never outnumber the connections held (12.3), so after
+  admission only a connection between retirement and its replacement can be missing, which `CHECKOUT_WAIT`
+  covers.
+- **Turns.** Each class has a line of its own, first in, first out (12.6). Whenever a connection frees, the
+  connections held rise or an operation arrives, admission grants, under one lock, a free connection to each
+  waiter it can, one at a time:
+  - each grant goes to the first class with a waiter after the class served last, in the cycle `control`,
+    `commit`, `read`, `projection`, `maintenance` (12.4);
+  - when every line is empty, the cycle starts again at `control` (12.5).
+
+  A free connection and a waiter therefore never outlast the lock that saw both, so no operation waits
+  beside a free connection.
+- **What the turns give each class.** While every connection is in use and k classes wait (k ≤ 5):
+  - Each waiting class gets one in every k connections that free, whatever the others ask for (12.7). A
+    flood of commits cannot shut reads out, nor a flood of reads commits.
+  - `projection` and `maintenance` take turns like the others, so visibility and background work keep
+    moving under any flood. A class takes turns only while it has waiters, so a class with no work takes
+    nothing.
+  - `control` leads each round but takes one turn in each, never every turn. Many shards renewing on few
+    connections still leave every other class its share.
+- **Lease renewals stay in time.** Each shard has one renewer. It renews, waits 1 s after the renewal ends,
+  and renews again. A renewal still unfinished at the lease's deadline, 30 s by default (`lease_duration`)
+  from the start of the last renewal that succeeded, gives the shard up (`run_lease_renewer_scoped`,
+  `crates/tokeira-runtime/src/recovery.rs`).
+  - With H shards, at most H renewals wait at once. A renewal at the front of `control`'s line is granted
+    within 5 freed connections; one behind c others, within 5(c + 1). The last of H waits for at most 5H.
+  - Connections free at r = (connections in use) ÷ (the mean time an operation holds one), so a renewal
+    waits at most about 5H ÷ r. A renewer that waits longer asks less often, because it pauses 1 s after each
+    renewal, so `control`'s line does not grow without end.
+  - A shard keeps its lease while 5H ÷ r stays under the lease less the renewer's pause: r above 5H ÷ 29 s.
+    Thirty-two shards need r above about 5.5 a second. Ten connections each held 180 ms, the commit p50 the
+    live fan-out measured, free 55 a second, so the last renewal waits about 3 s. On a node that holds its
+    fair share, r is far higher, and waiting callers make the node ask the ledger for more connections at
+    `Needed`.
+  - A long transaction takes its connection out of r while it runs. The bound fails only when nearly every
+    connection the node holds is in an operation longer than about 29 s at once. Tokeira's statements take
+    milliseconds and DSQL ends a transaction at 5 minutes, so that needs every connection stuck; then no
+    class moves, and the stall belongs to those transactions, not to the turns.
+- **The permit wait under one pool.** `ClassAdmission` records each admission's wait into `permit_wait` for
+  load-driven admission, near-zero waits included, as today. With no reserves, an operation waits only when
+  every connection the node holds is in use. A rising permit wait therefore means the node's pool is spent
+  and the ledger has not yet given it more: the fleet has no room, the ledger is paused, or the node is at
+  its process limits. It no longer rises because a reserve shut a class out beside idle connections. Turns
+  spread a wait across the waiting classes rather than piling it on one.
+- An operation holds at most one admission at a time. One that took a second while holding the first could
+  wait forever on itself, so an operation that runs several statements runs them on the connection it holds.
+- Per class, `ClassAdmission` reports its connections in use, its waiters and its waits, on the existing class
+  metrics (12.8). `tokeira_dsql_pool_class_budget_total` keeps its name, so dashboards keep working, and
+  reports the connections the class may use: every connection the node holds.
 - **`commit_concurrency_ceiling`** stays fixed for the director's life. The runtime sizes its activation
   bound from it once. Its value becomes the process limits' maximum at startup, capped by the fleet ceiling.
   See *Decisions for review*.
@@ -1125,15 +1160,15 @@ because the caller gave up.
 
 **Validates: Requirements 11.1, 11.2, 11.3**
 
-### Property 23: Classes never wait beside a free connection
+### Property 23: No operation waits beside a free connection
 
-*For any* interleaving of acquires and releases across classes:
+*For any* interleaving of acquires, releases and changes in the connections held, across classes:
 
-- an operation SHALL wait only when every free connection lies in another class's reserve;
-- the `commit` and `control` reserves SHALL equal `max(1, recent peak)`;
-- no operation SHALL use another class's reserve.
+- an operation SHALL wait only while every connection the node holds is in use;
+- the operations admitted SHALL never outnumber the connections held;
+- whatever any class used before, a free connection SHALL be open to every class.
 
-**Validates: Requirements 12.1, 12.2, 12.3, 12.4, 12.5**
+**Validates: Requirements 12.1, 12.2, 12.3**
 
 ### Property 24: Item writes stay under DynamoDB's per-item limit
 
@@ -1141,6 +1176,25 @@ because the caller gave up.
 under 1,000 a second.
 
 **Validates: Requirement 5.9**
+
+### Property 25: Every waiting class moves under any flood
+
+*For any* interleaving in which every connection stays in use and operations of several classes wait:
+
+- the earliest waiter of a class SHALL be admitted before any other class is admitted twice;
+- the operations of one class SHALL be admitted in arrival order;
+- grants SHALL follow the cycle `control`, `commit`, `read`, `projection`, `maintenance` from the class
+  served last, skipping classes with no waiter, and SHALL start at `control` after a time with no waiter.
+
+**Validates: Requirements 12.4, 12.5, 12.6, 12.7**
+
+### Property 26: A renewal's wait is bounded
+
+*For any* number of connections held, operation hold times and floods of other classes, while every
+connection is in use, a `control` operation with c `control` operations waiting ahead of it SHALL be admitted
+within 5(c + 1) freed connections.
+
+**Validates: Requirements 12.4, 12.5, 12.7**
 
 ## Error Handling
 
@@ -1198,8 +1252,10 @@ under 1,000 a second.
   ledger reads a fixed test limit of 50 instead of the account's quota. At the real quota each would fill
   towards nine thousand connections and together they would pass the cluster's limit.
 - **Reservoir and class tests, in `reservoir.rs` and `connection.rs`.**
-  - Properties 18, 19, 20 and 23 use a fake connection factory whose connections can be closed by the
-    "server" or left mid-exchange.
+  - Properties 18, 19, 20, 23, 25 and 26 use a fake connection factory whose connections can be closed by
+    the "server" or left mid-exchange.
+  - An example test pins the case that shut reads out: ten connections, nine taken by `control` and
+    released within the last minute, and a `read` admitted at once.
   - Property 21 uses injected limits.
   - An example test checks that checkout takes the connection returned most recently.
   - Properties 1 and 2 go in `tokeira-config` and `tokeira-runtime`.
@@ -1249,3 +1305,8 @@ under 1,000 a second.
    statements, so even a busy connection prepares some again. A cache that holds all of them costs memory
    on every connection, which the process limits then trade against the connection count. The live tests
    measure memory per connection at both sizes, and the choice follows those numbers.
+8. **Every waiting class gets an equal turn.** While every connection is in use, each class with a waiter
+   gets one connection in every round, `control` first. The alternative weights the turns, for example two
+   for `commit` and `read` to every one for `projection` and `maintenance`. Equal turns need no weight to
+   choose and keep every bound simple. Under a flood of every class at once, each class takes a fifth of the
+   connections that free; weighting would favour commits and reads, and visibility would fall further behind.

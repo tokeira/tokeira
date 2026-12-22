@@ -2,7 +2,7 @@
 
 ## Overview
 
-The plan lands in two code PRs. Each group is test-first: it starts with the tests that pin its behaviour.
+The plan lands in three code PRs. Each group is test-first: it starts with the tests that pin its behaviour.
 
 - **First PR (tasks 1–9): one ledger.**
   - It measures what the design assumes, adds the Service Quotas client and builds the ledger: its pure
@@ -17,6 +17,8 @@ The plan lands in two code PRs. Each group is test-first: it starts with the tes
     The documentation states what the operator provides: the ledger's table, the permissions and the
     open-file limit.
   - Its validation runs (task 19) use this PR's build and finish before it merges.
+- **Third PR (task 22): one pool.** It removes the class reserves. Every class takes any free connection,
+  and the classes take turns only when every connection is in use.
 
 Property tests use `proptest`:
 
@@ -655,6 +657,35 @@ the engine's `WallClock` and run on Tokio's paused time.
     Two fragments: a node holds its fair share, and the connection settings are ignored with a warning.
     Tasks 18 and 19 run on a live cluster and stay open, as does task 1.
 
+- [ ] 22. One pool
+  - [ ] 22.1 Property tests: Properties 23, 25 and 26
+    - Rewrite Property 23's test to its new clauses, and add Properties 25 and 26. Generate interleavings
+      across the five classes, a flood of any one class or of several, changing held counts and hold times.
+    - Tags: `// Feature: dsql-healthy-connections, Property 23: No operation waits beside a free connection`,
+      `Property 25: Every waiting class moves under any flood`, `Property 26: A renewal's wait is bounded`
+    - Add the example test that pins the case that shut reads out: ten connections, nine taken by `control`
+      and released within the last minute, and a `read` admitted at once.
+    - _Requirements: 12.1, 12.2, 12.3, 12.4, 12.5, 12.6, 12.7_
+  - [ ] 22.2 One pool in `ClassAdmission`, in `crates/tokeira-storage/src/dsql/connection.rs`
+    - Remove the reserves, the class peaks and the wait for a peak to fall. Give each class a line of its
+      own and grant by the turn cycle, starting again at `control` when every line is empty.
+    - Keep `permit_wait` and the class metrics. `tokeira_dsql_pool_class_budget_total` reports the
+      connections the node holds.
+    - _Requirements: 12.1, 12.2, 12.3, 12.4, 12.5, 12.6, 12.8_
+  - [ ] 22.3 Documentation
+    - [060-connection-management](../../../docs/architecture/060-connection-management.md)'s Admission
+      Path and Metrics describe one pool, the turns and the class budget gauge as delivered.
+    - _Requirements: 12.8_
+  - [ ] 22.4 Checkpoint: third PR green
+    - Run the §10.4 bar on a pooled devbox and expire the box. Add a hand-written changie fragment, `fixed`:
+      storage operations no longer wait beside idle connections.
+    - Tick tasks 22.1–22.4 with DONE records in the PR.
+  - [ ] 22.5 Live check, on Ian's go
+    - Run `child_fan_out_live_starts_every_child` on a fresh ephemeral cluster after a schema warm-up. It
+      passes when all 100 children start and the class gauges show no read waiting while a connection is
+      free. Report each class's wait. Estimate the AWS cost first.
+    - _Requirements: 12.1, 12.7_
+
 ## Task Dependency Graph
 
 ```json
@@ -679,7 +710,8 @@ the engine's `WallClock` and run on Tokio's paused time.
   "18": ["16"],
   "19": ["16"],
   "20": ["17", "18", "19"],
-  "21": ["20"]
+  "21": ["20"],
+  "22": ["21"]
 }
 ```
 

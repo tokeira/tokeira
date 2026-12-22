@@ -63,8 +63,9 @@ This spec makes six changes:
 6. **No connection is wasted.**
    - A connection that DSQL has closed leaves the count at once.
    - A caller that gives up on an operation does not cost a connection.
-   - Any class of operation takes any free connection. Commits and control work keep reserves sized from
-     their own recent use.
+   - A node's connections are one pool. An operation of any class takes any free connection, and no
+     connection is set aside for a class. Only when every connection is in use do the classes take turns,
+     with lease renewals first in each round.
 
 What stays fixed are DSQL's own facts, such as a connection's 60 minutes and a transaction's 5, and the
 tenth held in reserve.
@@ -107,8 +108,8 @@ changes. Its validation runs wait on this spec, because a fixed pool decides whe
 - **Fair share**: the fleet ceiling divided evenly among the nodes in the ledger's count, except that a node
   whose process limits allow fewer counts for only what they allow, and the rest is shared among the others.
   A sole owner's fair share is the whole fleet ceiling: about 9,000 connections.
-- **Recent peak use**: the most connections a node, or one class on a node, has had in use at once over a
-  recent window fixed in code.
+- **Recent peak use**: the most connections a node has had in use at once over a recent window fixed in
+  code.
 - **Process limits**: the engine process's open-file limit and memory limit.
 - **Starting connections**: one connection for each class.
 - **Reservoir**, **Refiller**: a node's DSQL connections, and the task that opens them, as in
@@ -118,7 +119,8 @@ changes. Its validation runs wait on this spec, because a fixed pool decides whe
 - **Class**: the kind of storage operation a connection serves: `control`, `commit`, `read`, `projection` or
   `maintenance`.
 - **Class_Budget**: the admission that gives each operation a connection for its class.
-- **Class reserve**: connections only the `commit` class, or only the `control` class, may use.
+- **Turn**: which class is given the next connection that frees while every connection is in use and
+  operations of more than one class wait.
 - **Priority**: why a node asks the ledger for a connection:
   - `needed`: a caller is waiting for a connection, or the node holds fewer than its starting connections;
   - `refill`: the node is filling towards what it should hold;
@@ -145,7 +147,8 @@ changes. Its validation runs wait on this spec, because a fixed pool decides whe
   replacement last.
 - Connections are replaced one at a time, at an even pace of a node's whole holding per lifetime.
 - A connection that DSQL closes leaves the count at once. A caller that gives up never costs a connection.
-- Classes take any free connection. Commits and control work keep reserves sized from their own use.
+- Every class takes any free connection, and no connection is set aside for a class. When every connection
+  is in use, the waiting classes take turns, control first in each round.
 - Connections are never closed for being idle.
 
 Out of scope:
@@ -471,24 +474,27 @@ large share never delays startup.
 3. WHILE a node holds fewer connections than it should, THE Refiller SHALL keep opening connections after the
    node begins serving.
 
-### Requirement 12: Classes take any free connection
+### Requirement 12: One pool for every class
 
-**User Story:** As an operator, I want every class of storage operation to use any connection that is free,
-while commits and control work keep what their own recent use shows they need, so that no class queues
-behind connections another class is not using.
+**User Story:** As an operator, I want every storage operation to take any free connection the node holds,
+and the classes to take turns only when every connection is in use, so that no operation waits beside an
+idle connection and no kind of work can shut another out.
 
 #### Acceptance Criteria
 
-1. THE Class_Budget SHALL give the `commit` class and the `control` class each a class reserve of its own
-   recent peak use, and at least one connection.
-2. WHEN an operation asks for a connection while a connection outside every class reserve is free, THE
-   Class_Budget SHALL admit the operation without waiting.
-3. WHEN a `commit` or `control` operation asks for a connection while its own class reserve has a connection
-   free, THE Class_Budget SHALL admit the operation without waiting.
-4. THE Class_Budget SHALL NOT admit an operation to a connection in another class's reserve.
-5. WHEN a class's recent peak use or the node's connections change, THE Class_Budget SHALL resize the class
-   reserves.
-6. THE Class_Budget SHALL report each class's reserve, its connections in use and its wait for a connection.
+1. WHILE the node holds a connection that no admitted operation uses, THE Class_Budget SHALL admit an
+   operation of any class without waiting.
+2. THE Class_Budget SHALL NOT set a connection aside for any class, whether or not the connection is in use.
+3. THE Class_Budget SHALL NOT admit more operations at once than the node holds connections.
+4. WHEN a connection frees while operations wait, THE Class_Budget SHALL give it to the first class with a
+   waiter after the class it gave the last connection to, in the cycle `control`, `commit`, `read`,
+   `projection`, `maintenance`.
+5. WHEN operations start to wait after a time in which none waited, THE Class_Budget SHALL start the cycle at
+   `control`.
+6. THE Class_Budget SHALL admit the operations of one class in the order they arrived.
+7. WHEN an operation is the earliest waiter of its class, THE Class_Budget SHALL admit it before admitting a
+   second operation of any other class.
+8. THE Class_Budget SHALL report each class's connections in use, its waiters and its wait for a connection.
 
 ### Requirement 13: What an operator sees
 
@@ -535,6 +541,14 @@ so that I can tell a healthy fleet from one held short or stalled by refusals.
   can together admit slightly more than the rate. A node whose record lapses while it is stalled, rather than
   stopped, still holds its connections. The reserve absorbs both, so that refusals stay rare and learning
   starts from a ceiling the fleet can keep.
+- **Why one pool.** Holding a connection costs nothing, so a connection set aside for one class saves
+  nothing, and while it sits idle an operation of another class waits beside it. A reserve sized from a
+  class's recent peak is held while idle and has no upper bound, so it can cover every connection a node
+  holds. With ten connections, a `control` peak of nine and a `commit` reserve of one leave a read nothing to
+  take, even with every connection idle, until the peak is a minute old, and renewals that keep peaking keep
+  reads out for good. An order matters only when every connection is in use. Then turns keep every class moving:
+  lease renewals lead each round, so a node keeps its shards, and no class takes a second turn while another
+  class waits.
 - **Why demand moves connections.** Holding a connection costs nothing, so every node fills to its fair
   share. An even split still leaves a busy node waiting while an idle one holds connections it does not use.
   Moving those connections costs one new connection each, so the engine moves only connections above the

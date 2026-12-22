@@ -99,7 +99,7 @@ The goal is not to build one giant gate. The goal is to ensure that **each subsy
 
 ## Admission classes
 
-Tokeira should internally classify work into a very small number of classes.
+Tokeira should internally classify work into a very small number of classes. They say what gives way first at the edge, in the lanes and in the broker. At DSQL's connections no class gives way entirely: the operation classes take turns, as [DSQL admission](#dsql-admission) says.
 
 ### Class A — correctness-critical
 
@@ -143,7 +143,7 @@ Examples:
 - archival and repair scans,
 - low-priority sweep work that is not blocking correctness.
 
-This is the first class to slow, pause, or shed under storage or connection pressure.
+This is the first class to slow, pause, or shed under storage pressure. At DSQL's connections only `Projection` yields, with half the turns of any other class. `Maintenance` keeps a full turn, because it includes shard recovery.
 
 ## Edge admission
 
@@ -312,26 +312,23 @@ Storage pressure must be treated as a first-class admission signal.
 
 Aurora DSQL exposes metrics such as total transaction rate, OCC conflict rate, commit latency, and active sessions.[^dsql-cloudwatch] Tokeira should consume those directly.
 
-The `ConnectionDirector` from [060-connection-management](060-connection-management.md) should enforce session permits for at least these classes:
+The `ConnectionDirector` from [060-connection-management](060-connection-management.md) admits every storage operation by its class: `Control`, `Commit`, `Read`, `Projection` or `Maintenance`. A node's connections are one pool, specified in [dsql-healthy-connections](../../.kiro/specs/dsql-healthy-connections/requirements.md) (Requirements 12 and 14):
 
-- `Control`,
-- `Commit`,
-- `StartTask`,
-- `VisibilityRead`,
-- `Projection`,
-- `Maintenance`.
+- an operation of any class takes any free connection, and no connection is set aside for a class;
+- while every connection is in use, the classes with waiters take turns: `Control` first in each round, then `Commit`, `Read` and `Maintenance`, and `Projection` in every second round;
+- a lease renewal waits for a connection as long as its lease lasts.
+
+A call that a client waits for takes only `Read` and `Commit`, whatever it touches: its lists, its counts and its look-ups of search attributes are `Read`, and what it writes to visibility is `Commit`. `Projection` is the visibility writer, which no client waits for. `Maintenance` includes shard recovery, which a shard needs before it answers, so it keeps a full turn.
 
 ### DSQL degradation order
 
-Under storage pressure, Tokeira should degrade in this order:
+Under storage pressure, Tokeira should:
 
-1. slow or pause projection,
-2. slow visibility reads,
-3. tighten broker backlog writes and keep more work in live-ready where safe,
-4. refuse new starts,
-5. preserve control and commit permits as long as possible.
+1. let projection fall behind first, with half the turns of any other class,
+2. tighten broker backlog writes and keep more work in live-ready where safe,
+3. refuse new starts before any other work.
 
-The platform should never let visibility or projector traffic steal the last sessions needed for correctness.
+No class is stopped, and none has connections kept back for it. A connection kept for control or commits would sit idle while other work waits beside it. The turns protect them instead: however much visibility or projector traffic waits, the earliest lease renewal, commit or read has a connection by the time five have freed.
 
 ## Projection admission
 
@@ -442,10 +439,9 @@ When a runtime node fails:
 
 When DSQL latency or OCC conflicts rise:
 
-- projection should yield,
-- visibility reads should slow,
+- projection should yield, taking half the turns of any other class at DSQL's connections,
 - new starts should be refused before any other work,
-- correctness-critical commit and control permits should be preserved,
+- lease renewals should lead each round of turns, and commits and reads should keep theirs,
 - autoscaler may add runtime hosts only if the bottleneck is not purely storage-side.
 
 ### Poll flood

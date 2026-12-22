@@ -56,7 +56,7 @@ graph TD
     end
 
     subgraph "Admission Control"
-        CLASS[Class Budgets<br/>commit 50% - read 20%<br/>projection 10% - control 10%<br/>maintenance 10%<br/>sum = target]
+        CLASS[Class Admission<br/>any class, any free connection<br/>classes take turns<br/>when all are in use]
     end
 
     BOOT --> WARMUP
@@ -69,7 +69,6 @@ graph TD
     REFILLER --> DIST_BUCKET
     DIST_BUCKET -.-> FALLBACK
     BUDGET --> LIVE
-    BUDGET --> CLASS
     BUDGET --> FALLBACK
     REFILLER --> IAM
     IAM --> FACTORY
@@ -83,14 +82,14 @@ graph TD
 2. **Checkout never does network I/O.** A checkout takes a ready connection at once, or waits up to `CHECKOUT_WAIT` for one to be returned or created by the refiller, then signals empty. It never creates a connection or calls DynamoDB itself.
 3. **Connection creation failures never block checkout callers.** The refiller runs independently; its errors are logged and retried with backoff.
 4. **No connection is ever handed out with remaining_lifetime < guard_window.** Both the expiry scanner and the return processor enforce this.
-5. **Class budgets guarantee isolation.** Projection cannot consume commit-class permits — separate semaphore instances.
+5. **Turns keep the classes apart.** Every class takes any free connection. While every connection is in use, the waiting classes take turns, so projection cannot keep a commit from a connection for more than one turn of each class ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
 6. **DynamoDB coordination is mandatory for DSQL.** A missing or unreachable rate limiter table fails startup. After startup, a DynamoDB error switches creations to the fallback limiter for `FALLBACK_PERIOD`, with a warning and a gauge; creations never run without a limiter.
 7. **No ping on return.** Lifetime check and bad-flag check only.
 8. **Every live connection is counted out exactly once.** The refiller takes a place in the live count before it connects, as a `LiveCharge`. The charge travels with the attempt and then with the physical connection, through the ready channel, the permit and the return channel, and gives the place back when it is dropped. No path releases a place by hand, so none can release one twice or forget to.
-9. **A class permit travels with its connection.** A caller's class permit goes back to its class only after the return processor has put the connection back in the ready channel or retired it. Otherwise the next caller of that class could be admitted while the connection it needs is still on its way back, and find the reservoir empty although no more callers hold connections than the budgets allow.
+9. **A class permit travels with its connection.** A caller's class permit goes back to its class only after the return processor has put the connection back in the ready channel or retired it. Otherwise the next caller of that class could be admitted while the connection it needs is still on its way back, and find the reservoir empty although no more callers are admitted than the node holds connections.
 10. **A returned connection always fits in the ready channel.** The channel holds the configured `target_ready`. Live connections never exceed the target, a directive can lower the target but never raise it above the configured value, and ready connections are a subset of live ones. A return therefore never waits for room, and no healthy connection is retired for lack of it.
 11. **A connection an operation broke is retired, not reused.** Each storage operation runs inside `in_operation`, which records every connection the operation checks out. When the operation fails with an IO, TLS or protocol error, or the server ends the session with a FATAL error, every recorded connection is flagged broken, and the return processor, checkout and the expiry scanner each retire a flagged connection when they meet it. The flag is set after the operation's permit dropped, so a caller that checks the connection out in that window fails on it the same way and flags it again.
-12. **Admitted callers never outnumber live connections.** The class budgets sum to the target, and the target bounds live connections. A caller admitted by its class therefore has a connection to take unless one is between retirement and its replacement, which is the gap `CHECKOUT_WAIT` covers.
+12. **No caller is admitted while as many are admitted as the node holds connections, or more.** An admitted caller therefore has a connection to take unless one was retired after its admission and is not yet replaced, or is being pinged or settled. That is the gap `CHECKOUT_WAIT` covers. A connection still being opened is not held ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.3, 12.12).
 13. **A connection's lifetime fits inside DSQL's connection duration.** The longest assigned lifetime plus DSQL's 5-minute transaction limit is at most DSQL's 60-minute connection duration, so DSQL never closes a connection under a transaction the reservoir handed out before its guard window.
 
 
@@ -301,7 +300,7 @@ Long lifetimes save connection rate, which the whole fleet shares. A node of 50 
 
 The embedded engine's reservoirs take the same lifetimes. The startup configuration check that rejects a lifetime past the cutoff (`DSQL_HARD_CUTOFF` in `config.rs`) bounds `base_lifetime + lifetime_jitter + guard_window` by `DSQL_MAX_CONNECTION_DURATION − DSQL_MAX_TRANSACTION`.
 
-**Bounded checkout.** A caller that holds a class permit finds a connection unless one is between retirement and its replacement (invariant 12): the scanner retired it, an operation broke it, or the refiller cannot connect. The replacement is one connect away, a few hundred milliseconds against a loaded cluster, and a returned connection arrives within microseconds. `CHECKOUT_WAIT` of one second covers that gap with room to spare, and stays far below the deadlines SDKs set on their calls, so a reservoir that cannot refill still answers with `RESOURCE_EXHAUSTED` while the caller has time to retry. The wait does not consult the request's deadline: the storage layer does not receive it, the wait is short, and a cancelled request drops the wait (Req 3.6).
+**Bounded checkout.** A caller that holds a class permit finds a connection unless one is between retirement and its replacement (invariant 12): the scanner retired it, an operation broke it, or the refiller cannot connect. The replacement is one connect away, a few hundred milliseconds against a loaded cluster, and a returned connection arrives within microseconds. `CHECKOUT_WAIT` of one second covers that gap with room to spare, and stays far below the deadlines SDKs set on their calls, so a reservoir that cannot refill still answers with `RESOURCE_EXHAUSTED` while the caller has time to retry. A `control` operation that states a deadline waits until it instead ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 14.1). No other wait consults the request's deadline: the storage layer does not receive it, the wait is short, and a cancelled request drops the wait (Req 3.6).
 
 ```rust
 pub struct Reservoir {
@@ -562,7 +561,7 @@ The fallback rate is the node's `rate_per_second` from its latest connection bud
 DSQL allows 10,000 connections per cluster by default; a connect past the limit is refused with `53300` and changes nothing else. The fleet stays within it by two rules, neither of which writes a shared record:
 
 1. **A node holds no more live connections than its target** (Req 8.1). `LiveCount::try_charge` admits a creation only below the target, and live connections include those checked out and those being created.
-2. **Every node's target is capped at its share of the cluster** (Req 8.2). The controller divides `dsql_connection_capacity_budget` (default 10,000) among the nodes it budgets and sends each its share as the directive's `capacity`. The node applies `min(configured target_ready, max_reservoir_size, capacity)`, floored at `MIN_TARGET`, through `DsqlConnectionDirector::apply_connection_budget`, which also recomputes the class budgets from the new target (Req 9.6). The targets of budgeted nodes therefore sum to at most the budget.
+2. **Every node's target is capped at its share of the cluster** (Req 8.2). The controller divides `dsql_connection_capacity_budget` (default 10,000) among the nodes it budgets and sends each its share as the directive's `capacity`. The node applies `min(configured target_ready, max_reservoir_size, capacity)`, floored at `MIN_TARGET`, through `DsqlConnectionDirector::apply_connection_budget`. The targets of budgeted nodes therefore sum to at most the budget.
 
 ```rust
 /// A connection budget directive's view as the reservoir applies it.
@@ -580,7 +579,6 @@ impl DsqlConnectionDirector {
             .min(usize::try_from(budget.capacity).unwrap_or(usize::MAX))
             .max(MIN_TARGET);
         reservoir.reconfigure_target(target);            // retires idle excess (Req 8.6)
-        self.class_budgets.reconfigure(&default_allocations(target)).await?;  // Req 9.6
         reservoir.limiter().set_fallback_rate(budget.rate_per_second);
         Ok(target)
     }
@@ -599,11 +597,11 @@ A shared lease per block of connections would bound the fleet without a controll
 impl ConnectionDirector for DsqlConnectionDirector {
     async fn acquire(&self, class: DbClass) -> Result<DsqlPermit> {
         let started = Instant::now();
-        let class_guard = self.class_budgets.acquire(class).await?;  // may wait; cancelled with the caller
+        let class_permit = self.admission.acquire(class, None).await?;  // may wait; cancelled with the caller
         match self.reservoir.checkout().await {                      // at most CHECKOUT_WAIT
             Ok(conn) => { /* build permit; the connection carries its LiveCharge */ }
             Err(ReservoirError::Empty) => {
-                drop(class_guard);  // release permit on backpressure
+                drop(class_permit);  // release permit on backpressure
                 Err(anyhow::Error::new(ReservoirError::Empty).context(PersistenceCapacityExhausted))
             }
             Err(ReservoirError::Closed) => Err(anyhow::Error::new(ReservoirError::Closed)),
@@ -612,19 +610,9 @@ impl ConnectionDirector for DsqlConnectionDirector {
 }
 ```
 
-A caller waits at its class semaphore for as long as its class is full. The wait ends when a permit frees or the caller's future is dropped, which is what a cancelled request does; it needs no deadline of its own.
+A node's connections are one pool, which [dsql-healthy-connections](../dsql-healthy-connections/design.md) (component 5) specifies. A caller of any class is admitted at once while the node holds a connection that no admitted caller uses. Otherwise it waits in its class's line, and the classes with waiters take turns at each connection that frees: `control`, `commit`, `read` and `maintenance` one in every round, `projection` one in every second round. No class has an allocation, so nothing is recomputed when the target changes.
 
-**Allocation (TARGET_READY = 50):**
-
-| Class | % | Permits |
-|-------|---|---------|
-| Commit | 50% | 25 |
-| Read | 20% | 10 |
-| Projection | 10% | 5 |
-| Control | 10% | 5 |
-| Maintenance | 10% | 5 |
-
-Every class first receives one permit and the remainder is divided by the percentages, so the allocations sum to the target for any target of at least `MIN_TARGET`. When a directive changes the target, the allocations are recomputed from it; permits already held stay valid and return to the new semaphores' accounting as they are released, so the permits in use fall to the new total as work completes.
+The wait ends when the caller is admitted or its future is dropped, which is what a cancelled request does. On a node that holds fewer than its five starting connections it also ends after `CHECKOUT_WAIT`, or at the deadline a `control` operation states.
 
 ### 10. DsqlPermit
 
@@ -810,15 +798,15 @@ All metrics emitted unconditionally via the `metrics` crate. No configuration op
 
 **Validates: Requirements 16.4, 16.5**
 
-### Property 6: Class Budget Sum Invariant
+### Property 6: One Pool for Every Class
 
-*For any* target of at least `MIN_TARGET`, including one a directive applies after startup, the sum of all class allocations SHALL equal the target, and each class SHALL have at least 1 permit. *For any* directive, the applied target SHALL NOT fall below `MIN_TARGET`.
+*For any* number of connections held and *any* class, a caller SHALL be admitted at once while fewer callers are admitted than the node holds connections, and SHALL NOT be admitted otherwise. This is Property 23 of [dsql-healthy-connections](../dsql-healthy-connections/design.md), whose tests cover it.
 
-**Validates: Requirements 9.1, 9.6, 9.7**
+**Validates: Requirements 9.1, 9.6**
 
 ### Property 7: Class Isolation
 
-*For any* valid system state, exhausting all permits in one class SHALL NOT reduce available permits in any other class.
+*For any* flood of one class, or of several, the earliest waiter of every other class SHALL be admitted within one turn of each class, or two when it is of `projection`. This is Property 25 of [dsql-healthy-connections](../dsql-healthy-connections/design.md), whose tests cover it.
 
 **Validates: Requirements 9.4**
 
@@ -894,7 +882,7 @@ Every failure lengthens the shared failure streak: the refiller waits `refill_ba
 | Scenario | Behavior |
 |----------|----------|
 | Ready channel empty | Wait up to `CHECKOUT_WAIT` for a returned or created connection; then return `Err(ReservoirError::Empty)`. The director adds `PersistenceCapacityExhausted`, which the frontend answers with `RESOURCE_EXHAUSTED` (cause `RESOURCE_EXHAUSTED_CAUSE_PERSISTENCE_LIMIT`, scope `RESOURCE_EXHAUSTED_SCOPE_SYSTEM`), as Temporal does when its persistence rate limit is reached (`common/persistence/persistence_rate_limited_clients.go` @ v1.31.0) |
-| Class budget exhausted | Wait at the semaphore until a permit is available or the caller is cancelled |
+| Every connection the node holds is in use | Wait in the class's line until admitted or the caller is cancelled. On a node that holds fewer than five connections, give up after `CHECKOUT_WAIT`, or at the deadline a `control` operation states |
 | Reservoir dropped | Return `Err` (channel closed) |
 
 ### Return Path
@@ -927,8 +915,8 @@ Each correctness property maps to a property-based test with minimum 100 iterati
 | 3: Guard Window Enforcement | Random (age, lifetime) pairs, verify retirement decision |
 | 4: Bad Connection Discard | Random lifetimes with bad=true, verify always discarded |
 | 5: No-Network Return | Mock-based, verify no I/O calls on healthy return |
-| 6: Class Budget Sum | `target in 1..500` applied by directive, verify floor and sum invariant |
-| 7: Class Isolation | Exhaust one class, verify others unchanged |
+| 6: One Pool | Covered by Property 23 of dsql-healthy-connections |
+| 7: Class Isolation | Covered by Property 25 of dsql-healthy-connections |
 | 8: Bounded Scan | `channel_size in 1..200`, verify ≤ SCAN_BUDGET examined |
 | 9: Live Connections | Random interleavings of the reservoir's events, including target changes, against a model of the live count |
 | 10: Distributed Rate Bound | Several simulated nodes with random clock offsets and request times over an in-process item with DynamoDB's conditional-update semantics; verify the window bound, the update count and the wait bound |
@@ -948,7 +936,6 @@ The bucket's update logic is written over a small store trait with DynamoDB's co
 - Checkout returns at once when a connection is ready, and after `CHECKOUT_WAIT` when none arrives
 - DsqlPermit::drop sends ReturnedConn to return channel
 - DsqlPermit::mark_bad propagates to ReturnedConn
-- Class budget rejects zero-allocation configs
 - Startup fails without the DynamoDB rate limiter table
 - A configuration that sets `conn_lease_table` loads, and startup warns once
 - Scanner retires expired connections, preserves healthy ones
@@ -964,12 +951,12 @@ Real connections to a local server that answers only the startup handshake, open
 
 - After a mass retirement the reservoir refills in about `target_ready / INFLIGHT_LIMIT` connect latencies, never past its target, with no more than `INFLIGHT_LIMIT` connects at once
 - A class permit comes back only with its connection: the next caller of the class is never refused for an empty reservoir while the connection is on its way back
-- A burst within the class budgets never finds the reservoir empty and makes no more connections than the target
+- A burst of admitted callers never finds the reservoir empty and makes no more connections than the target
 - A checkout that finds the reservoir empty takes the connection the refiller creates within `CHECKOUT_WAIT`
 - A hung connect times out and gives its place back
 - Refused connects back off within the expected attempt rate and the reservoir refills promptly on the first success
 - A connection an operation broke is retired and replaced, including one flagged after its return
-- A directive that lowers the target retires idle connections at once and the rest as they return, and recomputes the class budgets
+- A directive that lowers the target retires idle connections at once and the rest as they return
 
 ### Fleet Scenarios (paused time)
 

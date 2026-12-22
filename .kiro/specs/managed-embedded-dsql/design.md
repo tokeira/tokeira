@@ -974,8 +974,8 @@ start, and SHALL make progress when time advances. This is Properties 5, 6 and 1
 *For any* sequence of create successes and failures, checkouts, bad returns,
 expirations, leaks and shutdown, the connections live SHALL never exceed the node's
 allocation or its process's allowance, every physical connection SHALL hold exactly one
-place in the live count, admissions SHALL never outnumber the connections held, and
-final shutdown SHALL reach zero connections. This is Properties 9, 20, 21 and 23 of
+place in the live count, no operation SHALL be admitted while as many are admitted as the
+engine holds connections, or more, and final shutdown SHALL reach zero connections. This is Properties 9, 20, 21 and 23 of
 [dsql-healthy-connections](../dsql-healthy-connections/design.md), whose tests cover it.
 
 **Validates: Requirements 6.2, 6.5, 6.6, 6.13–6.18, 13.10–13.11**

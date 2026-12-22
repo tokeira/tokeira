@@ -44,7 +44,7 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 - **OCC with Repeatable Read** — checkpoint upserts and visibility writes are subject to OCC conflict detection at commit time.
 - **No temp tables** — cursor-based pagination uses SQL `WHERE` clauses with composite key ordering, not temp tables.
 - **Postcard serialization** — `context_data`, `ops_data`, and `last_applied_cursor` are postcard-encoded BYTEA columns using the codec module.
-- **`DbClass::Projection`** — all operations in this spec use `DbClass::Projection` connections, which are lower priority than `Commit` and `Read` traffic.
+- **Connection classes** — the projectors use `DbClass::Projection` connections. While every connection is in use, that class takes half the turns of any other. A visibility write in a call that a client waits for uses `DbClass::Commit` ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.9, 12.15).
 
 ## Glossary
 
@@ -60,7 +60,7 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 - **ExecutionStatus**: Enum in `tokeira-types` representing workflow lifecycle states: `Running`, `Paused`, `Completed`, `Failed`, `Cancelled`, `Terminated`, `ContinuedAsNew`, `TimedOut`.
 - **DsqlConnectionDirector**: The connection director from Feature 1 implementing class-based connection budget control with reservoir pattern.
 - **DsqlPermit**: A held connection permit carrying a real `PoolConnection<Postgres>`, scoped to a `DbClass`.
-- **DbClass**: Enumerated workload class. All operations in this spec use `DbClass::Projection`.
+- **DbClass**: Enumerated workload class. The projectors' operations use `DbClass::Projection`, and a visibility write in a call that a client waits for uses `DbClass::Commit`.
 - **Codec**: The `tokeira-storage/src/dsql/codec.rs` module providing postcard-based `encode`/`decode` helpers for all BYTEA column types.
 - **Sink_Id**: A `TEXT` identifier for a projection sink (e.g., `"visibility"`). Used as part of the checkpoint table's primary key.
 
@@ -101,7 +101,7 @@ Retired by [projection-passes](../projection-passes/bugfix.md) criterion 2.11. N
 3. THE Visibility_Sink SHALL store `execution_status` as a `SMALLINT` using the stable `ExecutionStatus` numeric mapping.
 4. WHEN a `vis_execution` row already exists for the `run_key`, THE Visibility_Sink SHALL update the mutable fields: `execution_status`, `execution_time`, `history_length`, `state_transition_count`, and `memo`.
 5. THE Visibility_Sink SHALL serialize `memo` as postcard-encoded BYTEA when the `UpsertExecution` operation includes a non-empty memo patch.
-6. THE Visibility_Sink SHALL use `DbClass::Projection` when acquiring connections.
+6. THE Visibility_Sink SHALL acquire its connections for `DbClass::Projection` in the projectors, and for `DbClass::Commit` in a call that a client waits for ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.15, 12.16).
 
 ### Requirement 5: Visibility Sink — Close Execution
 

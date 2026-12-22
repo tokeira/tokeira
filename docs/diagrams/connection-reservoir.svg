@@ -23,10 +23,10 @@
   <!-- director -->
   <rect x="56" y="184" width="880" height="180" rx="10" fill="#F6EDE5" stroke="#B85C38" stroke-opacity=".5" stroke-width="1.6"/>
   <text x="80" y="216" class="boxtitle">ConnectionDirector — class-aware admission</text>
-  <text x="80" y="244" class="mono">acquire(DbClass) → permit · priority: Control &gt; Commit &gt; Read &gt; Projection &gt; Maintenance</text>
-  <text x="80" y="272" class="small">Budgets are ratios of target_ready, not constants — Control 10% · Commit 50% · Read 20% ·</text>
-  <text x="80" y="292" class="small">Projection 10% · Maintenance the remainder, every class floored at one. Reconfigurable at runtime.</text>
-  <text x="80" y="320" class="mono">server target_ready(50) ⇒ 5 · 23 · 10 · 5 · 7      embedded target_ready(8) ⇒ 1 · 2 · 1 · 1 · 3</text>
+  <text x="80" y="244" class="mono">acquire(DbClass) → permit · one pool: any class takes any free connection</text>
+  <text x="80" y="272" class="small">While every connection is in use, the classes take turns: Control, Commit, Read and Maintenance</text>
+  <text x="80" y="292" class="small">one in each round, Projection one in every second round. No class has a share or a reserve.</text>
+  <text x="80" y="320" class="mono">a class's earliest waiter has a connection by the fifth to free — Projection's by the ninth</text>
   <text x="80" y="346" class="chip">⏱ pool_checkout_duration_seconds</text>
 
   <!-- reservoir -->
@@ -94,7 +94,7 @@
   <!-- footer -->
   <rect x="56" y="1188" width="1788" height="60" rx="14" fill="#F6EDE5" stroke="#B85C38" stroke-opacity=".5" stroke-width="1.5"/>
   <text x="80" y="1214" class="boxtitle" fill="#9A4A2C" font-size="15">One machine, two worlds:</text>
-  <text x="80" y="1236" class="small">the director, the keepers, and the class budgets never change — only who is allowed to create a connection, and who proves they own the cluster.</text>
+  <text x="80" y="1236" class="small">the director, the keepers, and the classes' turns never change — only who is allowed to create a connection, and who proves they own the cluster.</text>
 
   <text x="56" y="1300" class="small" fill="#8A8378">Aurora DSQL constraints both worlds honor: IAM auth per connection, bounded connection lifetime — the scanner's guard window exists because of it.</text>
 

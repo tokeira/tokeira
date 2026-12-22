@@ -217,8 +217,9 @@ What each piece is for:
    - **Cleanup.** Delete the run's cells, then its values, below the version, in transactions of at most 2,500 rows.
      Each one finds the 2,500th key below the version in key order and deletes the rows up to it, until none are
      left.
-   The cell writes and the cleanup run outside the stripe lock, since they touch no counter. The flip holds the lock,
-   as the apply does today.
+   The cell writes and the cleanup run outside the stripe's locks, since they touch no counter. The flip takes them as
+   the single transaction does, in the order that [projection-passes](../projection-passes/design.md) gives under
+   *Stripe locks*.
 5. **Statements.** Every statement that writes cells writes at most 128 rows, the batch size
    [projection-batched-apply-and-failure-policies](../projection-batched-apply-and-failure-policies/requirements.md)
    gives for multi-row statements. Today it is one statement per cell.

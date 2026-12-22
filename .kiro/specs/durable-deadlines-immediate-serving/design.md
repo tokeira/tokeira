@@ -25,7 +25,8 @@ it either isn't needed or runs while the shard answers:
 The availability effect, in plain words: nothing stops answering because of stored data. A shard is unanswered for
 one lease write after a start or a planned move, and for about 5 seconds of silence plus one lease write after a node
 dies under a controller. A process running alone that crashes is replaced at most 6 seconds after its last claim
-renewal, plus its replacement's start. Overdue work fires while the shard answers, oldest first, behind live traffic.
+renewal, plus its replacement's start. Overdue work fires while the shard answers, oldest first, a fixed number of
+checks at a time.
 
 Sources: the current code at the Temporal 1.32 campaign's tip; Temporal v1.32.0 for the observable behaviour
 (AGENTS.md §8); `docs/architecture/042-durable-actionable-state.md` and `090-failover-and-recovery.md`, whose direction
@@ -200,7 +201,7 @@ One task per owned shard, started when the shard answers and cancelled with it. 
 |---|---|---|
 | Look-ahead | 5 s | Loads deadlines a little before they fall due, so the trackers fire on time. |
 | Page | 100 runs | Matches the other scanners' pages. |
-| Checks in flight per shard | 16 | Keeps catch-up behind live work; a backlog of 100,000 runs at 10 ms a check drains in about a minute per shard. |
+| Checks in flight per shard | 16 | Keeps catch-up from crowding live work out; a backlog of 100,000 runs at 10 ms a check drains in about a minute per shard. |
 | Safety pass | 30 s | Bounds the delay if a wake is ever missed. |
 
 The loop:

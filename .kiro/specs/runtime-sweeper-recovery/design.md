@@ -177,8 +177,10 @@ them with it. Once one fails, no further run starts and the rest finish, so
 none is dropped part way through its transaction. Each repair is a one-run
 transaction whose fence read takes the lease row `FOR KEY SHARE`, so the
 repairs of one shard never conflict with one another. Their connections come
-through the `maintenance` class, which waits behind commits when the node's
-connections run short.
+through the `maintenance` class. While every connection the node holds is in
+use, it takes one turn in each round, as commits do
+([dsql-healthy-connections](../dsql-healthy-connections/requirements.md)
+Requirements 12.4, 12.7).
 
 A node without a placement controller recovers up to ten shards at once at
 boot (Requirement 11.8). Each shard's lease, writer barrier and sweep are its

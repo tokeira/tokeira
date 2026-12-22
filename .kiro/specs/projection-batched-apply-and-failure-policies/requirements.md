@@ -24,7 +24,7 @@ This feature extends the projection sink contract with batched apply semantics a
 - **Dead_Letter_Store**: A durable store where permanently-failing records are persisted after exhausting retries, unblocking the partition cursor.
 - **Poison_Record**: A projection record that consistently fails application regardless of retry attempts.
 - **OCC_Conflict**: An optimistic concurrency control conflict (SQLSTATE 40001) raised by Aurora DSQL when concurrent transactions modify the same rows.
-- **Connection_Director**: The connection pool manager that allocates DSQL connections by DbClass budget (Projection gets 10%).
+- **Connection_Director**: The connection pool manager that admits each operation to a DSQL connection by its DbClass ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
 - **Checkpoint**: The persisted cursor position marking the last successfully applied batch for a sink.
 
 ## Requirements

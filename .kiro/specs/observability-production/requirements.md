@@ -46,7 +46,7 @@ The following guidance applies to all new span and metric instrumentation in thi
 - **Connection_Leak_Detector**: A subsystem that identifies DSQL connections checked out from the reservoir but not returned within a configurable deadline.
 - **Reservoir**: The channel-based connection buffer that pre-creates DSQL connections so checkout does not perform connection establishment on the request hot path.
 - **Rate_Limiter**: The token-bucket mechanism that enforces the DSQL cluster-wide connection creation rate.
-- **Class_Budget**: The per-DbClass connection permit allocation, such as Control, Commit, Read, Projection, and Maintenance.
+- **Class_Budget**: The admission of operations to the node's DSQL connections by DbClass: Control, Commit, Read, Projection and Maintenance. The classes share one pool ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
 - **Metric_Manifest**: A per-crate declaration of metric names, metric types, allowed labels, and label cardinality expectations.
 - **Dashboard**: A Grafana JSON model provisioned automatically by the platform.
 - **Alert_Rule**: A Prometheus or Mimir ruler rule that fires when a metric expression crosses a configured threshold for a sustained duration.
@@ -252,16 +252,16 @@ The following guidance applies to all new span and metric instrumentation in thi
 
 ### Requirement 14: DSQL Class-Budget Saturation Metrics
 
-**User Story:** As an operator, I want to see per-class connection budget utilization and waiter counts, so that I can detect when a specific DbClass is starving other classes.
+**User Story:** As an operator, I want to see each class's connections in use and waiter counts, so that I can detect when operations wait for a connection and which DbClass uses them.
 
 #### Acceptance Criteria
 
-1. THE Storage_Layer SHALL expose `tokeira_dsql_pool_class_budget_total` as a gauge with a `class` label reflecting the configured permit count per DbClass.
+1. THE Storage_Layer SHALL expose `tokeira_dsql_pool_class_budget_total` as a gauge with a `class` label reflecting the connections the class may use, which are all that the node holds ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.8).
 2. THE Storage_Layer SHALL expose `tokeira_dsql_pool_class_in_use` as a gauge with a `class` label reflecting the current number of permits held.
 3. THE Storage_Layer SHALL expose `tokeira_dsql_pool_class_waiters` as a gauge with a `class` label reflecting the number of tasks waiting for a permit.
 4. THE Storage_Layer SHALL record permit acquisition wait time in `tokeira_dsql_class_permit_wait_duration_seconds` histogram with a `class` label.
 5. WHEN a class-budget observation finds a permit acquisition that has remained pending for at least 5 seconds and that class has not emitted a pressure warning in the preceding 60 seconds, THE Storage_Layer SHALL emit a Structured_Log at WARN level identifying the class and the longest current permit wait.
-6. THE Storage_Layer SHALL expose `tokeira_dsql_pool_class_saturation_ratio` as a gauge with a `class` label.
+6. THE Storage_Layer SHALL report how full the pool is as `tokeira_dsql_reservoir_utilization_ratio`, for the whole node, and SHALL NOT report a saturation ratio for a class, because the classes share one pool.
 7. WHILE no permit acquisition has remained pending for at least 5 seconds, THE Storage_Layer SHALL NOT emit a class-budget pressure warning, including when a single-permit class is fully occupied.
 8. THE Storage_Layer SHALL observe pending class permit acquisitions at least on each existing 5-second class-budget reporting tick, including acquisitions that never complete.
 9. WHEN a permit acquisition succeeds, fails, or is cancelled, THE Storage_Layer SHALL remove that acquisition from current pressure accounting.
@@ -425,7 +425,7 @@ The following guidance applies to all new span and metric instrumentation in thi
 2. THE Alert_Rule system SHALL define a `DsqlOccConflictSpike` alert that fires when the rate of `tokeira_storage_dsql_occ_conflict_total` exceeds the configured threshold, defaulting to 50 per second, for the configured duration, defaulting to 1 minute.
 3. THE Alert_Rule system SHALL define a `DsqlConnectionLeakDetected` alert that fires when `tokeira_dsql_connection_leak_suspects` is greater than 0 for the configured duration, defaulting to 5 minutes.
 4. THE Alert_Rule system SHALL define a `DsqlRateLimiterThrottling` alert that fires when the rate of `tokeira_dsql_rate_limiter_throttled_total` exceeds the configured threshold, defaulting to 10 per second, for the configured duration, defaulting to 2 minutes.
-5. THE Alert_Rule system SHALL define a `DsqlClassBudgetSaturation` alert that fires when any class has `tokeira_dsql_pool_class_saturation_ratio` exceeding the configured threshold, defaulting to 0.95, for the configured duration, defaulting to 3 minutes.
+5. THE Alert_Rule system SHALL define a `DsqlClassBudgetSaturation` alert that fires when `tokeira_dsql_pool_class_waiters` of any class on any instance is greater than 0 for the configured duration, defaulting to 5 minutes ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.14).
 6. THE Alert_Rule system SHALL define a `ScrapeFailing` alert as described in Requirement 20.
 7. THE Alert_Rule system SHALL define a `TelemetryIngestionStalled` alert as described in Requirement 20.
 8. THE Alert_Rule system SHALL define a `ProjectionLagHigh` alert when projection lag exceeds the configured threshold for the configured duration.

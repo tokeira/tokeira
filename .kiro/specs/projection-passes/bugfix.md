@@ -128,7 +128,7 @@ apply. A deletion tombstone SHALL be applied the same way.
 as an error.
 
 2.10 The projector SHALL apply the runs of different rollup stripes concurrently, at most one run of a stripe at a
-time, within the projection class's connections.
+time, each on a connection of the `projection` class.
 
 2.11 The visibility store's checkpoint methods, and every read and write of `projection_checkpoint`, SHALL go. The
 table SHALL stay until a later migration drops it.

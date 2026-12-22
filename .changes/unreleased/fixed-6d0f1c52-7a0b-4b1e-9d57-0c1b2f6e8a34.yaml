@@ -1,0 +1,5 @@
+kind: fixed
+body: A create, patch or update repeated after its schedule was deleted succeeds and changes nothing, as in v1.32.0. A repeated create no longer brings the schedule back.
+time: 2026-12-22T03:00:00+00:00
+custom:
+    Slice: 6d0f1c52-7a0b-4b1e-9d57-0c1b2f6e8a34

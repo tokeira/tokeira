@@ -4901,14 +4901,13 @@ impl WorkflowService {
         schedule_id: &tokeira_runtime::ScheduleId,
         patch: SchedulePatch,
         request_id: &str,
-    ) -> EdgeResult<()> {
+    ) -> Result<(), tokeira_runtime::ScheduleError> {
         self.submit_schedule_change(
             namespace_id,
             schedule_id,
             tokeira_runtime::ScheduleChange::Patch(patch),
             request_id,
         )
-        .map_err(|err| EdgeError::BadRequest(err.to_string()))
     }
 
     /// Return the validated predicate for list and count. An empty query

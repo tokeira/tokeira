@@ -6,6 +6,7 @@
 //! module deliberately stores codec-neutral domain values so the edge crate can
 //! translate protobufs without owning schedule behavior.
 
+mod deleted;
 mod dispatch;
 mod in_flight;
 mod local_time;
@@ -668,6 +669,8 @@ pub struct ScheduleStore {
     // Shared with the searches the tick hands to the blocking pool, which
     // write to a schedule after the tick that started them has moved on.
     schedules: Arc<DashMap<ScheduleKey, ScheduleEntry>>,
+    // Locked only while the guard of the schedule's own slot is held.
+    deleted: std::sync::Mutex<deleted::DeletedSchedules>,
     next_start: tokio::sync::Mutex<HashMap<NamespaceId, tokio::time::Instant>>,
     // Changes can launch executors independently of the tick loop. Keep
     // their cancellation and join boundary with the shared store. Each
@@ -724,6 +727,7 @@ impl Default for ScheduleStore {
     fn default() -> Self {
         Self {
             schedules: Arc::default(),
+            deleted: Default::default(),
             next_start: tokio::sync::Mutex::default(),
             executor_stop: Default::default(),
             executor_tasks: TaskTracker::new(),
@@ -792,7 +796,8 @@ impl ScheduleStore {
     }
 
     /// Insert a new schedule and keep its guard, or return `None` when
-    /// `entry` repeats the request that created the one already there.
+    /// `entry` repeats the request that created the one already there or, if
+    /// none is, the one last deleted.
     fn insert(
         &self,
         mut entry: ScheduleEntry,
@@ -803,7 +808,7 @@ impl ScheduleStore {
         // replaces, so an answer held for an entry it was copied from
         // must not answer for it.
         entry.info.search.reset_shared();
-        match self.schedules.entry(key) {
+        match self.schedules.entry(key.clone()) {
             Entry::Occupied(existing) => {
                 let request_id = &entry.info.create_request_id;
                 if request_id.is_empty() || existing.get().info.create_request_id != *request_id {
@@ -811,7 +816,14 @@ impl ScheduleStore {
                 }
                 Ok(None)
             }
-            Entry::Vacant(slot) => Ok(Some(slot.insert(entry))),
+            Entry::Vacant(slot) => {
+                let mut deleted = self.deleted.lock().expect("deleted schedules");
+                if deleted.created(&key, &entry.info.create_request_id) {
+                    return Ok(None);
+                }
+                deleted.forget(&key);
+                Ok(Some(slot.insert(entry)))
+            }
         }
     }
 
@@ -1034,16 +1046,22 @@ impl ScheduleStore {
         )
     }
 
+    /// Remove a schedule. Requests it accepted are still answered as before
+    /// for ten minutes, unless a new schedule takes the ID.
     pub fn delete(
         &self,
         namespace_id: NamespaceId,
         schedule_id: &ScheduleId,
     ) -> Result<(), ScheduleError> {
         self.schedules
-            .remove_if(&(namespace_id, schedule_id.clone()), |key, entry| {
+            .remove_if_mut(&(namespace_id, schedule_id.clone()), |key, entry| {
                 // Cancel under the same guard as registration. A recreation
                 // can have the very same ID and deadline.
                 self.backfill_timers.cancel(key, entry);
+                self.deleted
+                    .lock()
+                    .expect("deleted schedules")
+                    .remember(key, &mut entry.info);
                 true
             })
             .map(|(_, entry)| entry.info.search.executor.discard())

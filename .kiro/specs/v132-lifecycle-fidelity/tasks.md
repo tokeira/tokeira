@@ -1135,6 +1135,10 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       repeats a create, a patch and an update over gRPC, with an empty ID and
       with a token that the first copy moved.
       `a_schedule_remembers_its_last_64_requests` checks the limit.
+    - DONE. `a_deleted_schedule_still_answers_the_requests_it_accepted` repeats
+      each request after a delete, after a new create under the ID and after ten
+      minutes. The gRPC test above repeats them after a delete, and checks that a
+      new patch or update answers `NOT_FOUND`.
     - _Requirements: 30.8, 30.9_
   - [x] 25.5 Continue every schedule across a gap of any length
     - DONE. Property 32 is `prop_a_gap_is_walked_the_same_whole_or_in_pieces`

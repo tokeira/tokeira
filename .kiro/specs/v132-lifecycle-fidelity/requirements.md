@@ -2127,10 +2127,14 @@ driver was stopped from midnight until noon.
    the schedule accepted, THE frontend SHALL answer with success and change
    nothing. It SHALL compare the ID before the conflict token. An empty ID
    repeats nothing. For example, an update that is sent twice with the token it
-   was read with succeeds twice and applies once
+   was read with succeeds twice and applies once. The same answers SHALL hold for
+   ten minutes after the schedule is deleted, unless a new schedule has taken its
+   ID. For example, a create that is sent again after its schedule was deleted
+   succeeds, and the schedule stays deleted. Any other patch or update of a
+   schedule that does not exist SHALL be refused with `NOT_FOUND`
    (`service/frontend/workflow_handler.go:3730`,
    `service/history/api/startworkflow/api.go:338-359` and
-   `service/history/api/signalworkflow/api.go:45,88 @ v1.32.0`).
+   `service/history/api/signalworkflow/api.go:45-56,88 @ v1.32.0`).
 10. WHEN a driver starts or resumes, THE scheduler SHALL continue each schedule
     from the last instant that schedule was walked to, however long ago that
     was. It SHALL count every time that missed the catchup window, admit the

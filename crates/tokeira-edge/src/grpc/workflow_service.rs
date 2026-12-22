@@ -3026,7 +3026,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         }
         self.inner
             .apply_schedule_patch(namespace_id, &schedule_id, patch, &request_id)
-            .await?;
+            .await
+            .map_err(schedule_error_status)?;
         Ok(Response::new(workflowservice::PatchScheduleResponse {}))
     }
 

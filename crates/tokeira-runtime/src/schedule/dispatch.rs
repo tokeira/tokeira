@@ -7,6 +7,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use dashmap::Entry;
 use time::{Duration, OffsetDateTime};
 use tokeira_storage::RunRepository;
 use tokeira_types::{IdentitySource, NamespaceId};
@@ -601,8 +602,8 @@ impl ScheduleStore {
     /// (service/worker/scheduler/workflow.go:283-286 @ v1.32.0).
     ///
     /// A repeat of the request that created the schedule returns the token
-    /// of a new schedule again, whatever has happened to it since, and
-    /// changes nothing (service/frontend/workflow_handler.go:3730 and
+    /// of a new schedule again, whatever has happened to it since, a delete
+    /// included, and changes nothing (service/frontend/workflow_handler.go:3730 and
     /// service/history/api/startworkflow/api.go:338-359 @ v1.32.0). An empty
     /// ID repeats nothing.
     pub fn submit_create<R: RunRepository + 'static>(
@@ -639,10 +640,11 @@ impl ScheduleStore {
     /// (service/frontend/workflow_handler.go:4732-4739,4760-4775 and
     /// service/worker/scheduler/workflow.go:995-999,1311-1316 @ v1.32.0).
     ///
-    /// A request ID accepted before is acknowledged and changes nothing. It
-    /// is compared before the token, because the first copy of an update has
-    /// moved the token that both copies carry. An empty ID is never compared
-    /// (service/history/api/signalworkflow/api.go:45,88 @ v1.32.0).
+    /// A request ID accepted before is acknowledged and changes nothing, even
+    /// if the schedule has been deleted since. It is compared before the
+    /// token, because the first copy of an update has moved the token that
+    /// both copies carry. An empty ID is never compared
+    /// (service/history/api/signalworkflow/api.go:45-56,88 @ v1.32.0).
     pub fn submit_change<R: RunRepository + 'static>(
         self: &Arc<Self>,
         runtime: &Arc<TokeiraRuntime<R>>,
@@ -653,10 +655,19 @@ impl ScheduleStore {
         now: OffsetDateTime,
     ) -> Result<ScheduleDispatch, ScheduleError> {
         let key = (namespace, id.clone());
-        let mut entry = self
-            .schedules
-            .get_mut(&key)
-            .ok_or(ScheduleError::NotFound)?;
+        // Keep the slot's guard, so that a delete can't fall between the two
+        // places to look.
+        let mut entry = match self.schedules.entry(key.clone()) {
+            Entry::Occupied(entry) => entry.into_ref(),
+            Entry::Vacant(_) => {
+                let deleted = self.deleted.lock().expect("deleted schedules");
+                return if deleted.changed(&key, request_id) {
+                    Ok(ScheduleDispatch::default())
+                } else {
+                    Err(ScheduleError::NotFound)
+                };
+            }
+        };
         if let ScheduleChange::Update { replacement, .. } = &change
             && (replacement.namespace_id != namespace || replacement.schedule_id != *id)
         {

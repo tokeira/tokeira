@@ -94,15 +94,7 @@ pub(crate) async fn search_off_worker<T: Send + 'static>(
     store: &domain::ScheduleStore,
     search: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Status> {
-    search_with_permit(store.search_permit().await, search).await
-}
-
-/// Keep the permit with the blocking closure so cancelling a caller
-/// cannot free capacity while the search is still running.
-pub(crate) async fn search_with_permit<T: Send + 'static>(
-    permit: tokio::sync::OwnedSemaphorePermit,
-    search: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, Status> {
+    let permit = store.search_permit().await;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         search()

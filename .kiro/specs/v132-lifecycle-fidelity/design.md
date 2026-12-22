@@ -1809,6 +1809,17 @@ change to the schedule. The ID is compared before the conflict token, because th
 first copy of an update moves the token that both copies carry
 (`service/history/api/signalworkflow/api.go:45,88 @ v1.32.0`).
 
+A deleted schedule leaves these IDs behind for ten minutes, in `DeletedSchedules`. A
+repeat of one succeeds and changes nothing, and a create under a new request ID
+replaces them. In v1.32.0 the scheduler's closed workflow holds them until the
+namespace's retention ends, and both its dedup checks come before the one that asks
+whether the workflow is open (`service/history/api/signalworkflow/api.go:45-56` and
+`service/history/api/startworkflow/api.go:338-359 @ v1.32.0`). Ten minutes is
+deliberate, for the same reason as the list of 64. For example, a node that sees 100
+schedules created and deleted each second keeps at most 60,000 such entries. Each
+delete clears those that have expired, so no timer visits them. A schedule that ends
+by itself leaves nothing: it does so at least a week after its last event.
+
 *Gaps.* The driver keeps no position. A walk begins after the latest of the schedule's
 own `last_processed`, last walked instant, update time and creation time, so a driver
 that has just started continues exactly where the last one stopped. `Matches` keeps

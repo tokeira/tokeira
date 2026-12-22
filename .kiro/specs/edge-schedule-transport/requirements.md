@@ -63,7 +63,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 #### Acceptance Criteria
 
 1. WHEN the `create_schedule` endpoint is called with a valid namespace, schedule_id, request_id, and schedule definition, THE handler SHALL store the schedule entry and return a conflict token. The request checks that come before translation, and their order, are those of `v132-lifecycle-fidelity` Requirement 13.
-2. WHEN the `create_schedule` endpoint is called with a schedule_id that already exists in the namespace, THE handler SHALL return `ALREADY_EXISTS`.
+2. WHEN the `create_schedule` endpoint is called with a schedule_id that already exists in the namespace, THE handler SHALL return `ALREADY_EXISTS`. A repeated request, here and in Requirements 4 and 5, is answered as `v132-lifecycle-fidelity` Requirement 30.9 states.
 3. WHEN the request includes an `initial_patch`, THE handler SHALL apply the patch to the newly created schedule before returning (e.g., trigger immediately on creation).
 4. WHEN the request includes `memo` and `search_attributes`, THE handler SHALL store them alongside the schedule entry.
 5. THE handler SHALL initialize `ScheduleInfo` with zero action counts, empty recent actions, and a `create_time` set to the current timestamp.

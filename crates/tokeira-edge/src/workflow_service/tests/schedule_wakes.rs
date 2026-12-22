@@ -11,8 +11,8 @@ use tokeira_proto::{
         Schedule, SchedulePatch, ScheduleState, TriggerImmediatelyRequest, schedule_action,
     },
     workflowservice::{
-        CreateScheduleRequest, DescribeScheduleRequest, PatchScheduleRequest,
-        UpdateScheduleRequest, workflow_service_server::WorkflowService as _,
+        CreateScheduleRequest, DeleteScheduleRequest, DescribeScheduleRequest,
+        PatchScheduleRequest, UpdateScheduleRequest, workflow_service_server::WorkflowService as _,
     },
 };
 #[cfg(feature = "test-support")]
@@ -1177,6 +1177,27 @@ async fn repeated_schedule_requests_succeed_and_change_nothing() {
     let error = update("late").await.unwrap_err();
     assert_eq!(error.code(), Code::FailedPrecondition);
     assert_eq!(read().state.notes, "update");
+
+    scheduler
+        .grpc
+        .delete_schedule(Request::new(DeleteScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: "twice".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(create("create").await.unwrap().into_inner(), first);
+    patch("patch").await.unwrap();
+    update("update").await.unwrap();
+    // The deleted schedule accepted neither of these.
+    let error = patch("new").await.unwrap_err();
+    assert_eq!(
+        (error.code(), error.message()),
+        (Code::NotFound, "schedule not found")
+    );
+    let error = update("new").await.unwrap_err();
+    assert_eq!(error.code(), Code::NotFound);
 }
 
 // Neither create nor update judges the priority. Every start does

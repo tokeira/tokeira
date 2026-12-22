@@ -602,6 +602,79 @@ async fn a_repeated_create_answers_with_the_first_token_and_changes_nothing() {
     f.stop().await;
 }
 
+// service/history/api/signalworkflow/api.go:45-56 and
+// service/history/api/startworkflow/api.go:338-359 @ v1.32.0
+#[tokio::test(start_paused = true)]
+async fn a_deleted_schedule_still_answers_the_requests_it_accepted() {
+    let f = Fixture::new(3600, OverlapPolicy::AllowAll, |_| {});
+    let mut entry = f.read();
+    entry.schedule_id = ScheduleId("gone".into());
+    let (namespace, id) = keys(&entry);
+    let create = |request_id: &str| f.create(entry.clone(), request_id, None);
+    let read = || f.store.describe(namespace, &id);
+    let send = |change, request_id: &str| {
+        f.store
+            .submit_change(
+                &f.runtime,
+                namespace,
+                &id,
+                change,
+                request_id,
+                f.clock.now(),
+            )
+            .map(drop)
+    };
+    let patch = |request_id: &str| send(ScheduleChange::Patch(trigger()), request_id);
+    let update = |request_id: &str| {
+        send(
+            ScheduleChange::Update {
+                replacement: Box::new(entry.clone()),
+                replace_attributes: false,
+            },
+            request_id,
+        )
+    };
+    let token = create("create").unwrap();
+    patch("patch").unwrap();
+    update("update").unwrap();
+    read().unwrap().info.search.executor.settle().await;
+    f.store.delete(namespace, &id).unwrap();
+
+    assert_eq!(create("create"), Ok(token.clone()));
+    assert_eq!(patch("patch"), Ok(()));
+    assert_eq!(update("update"), Ok(()));
+    assert_eq!(read(), Err(ScheduleError::NotFound));
+    for unknown in ["another", "create", ""] {
+        assert_eq!(patch(unknown), Err(ScheduleError::NotFound));
+        assert_eq!(update(unknown), Err(ScheduleError::NotFound));
+    }
+
+    // A schedule created under the ID since then has accepted none of them.
+    tokio::time::advance(StdDuration::from_secs(1)).await;
+    create("again").unwrap();
+    assert_eq!(create("create"), Err(ScheduleError::AlreadyExists));
+    patch("patch").unwrap();
+    read().unwrap().info.search.executor.settle().await;
+    assert_eq!(read().unwrap().info.action_count, 1);
+    tokio::time::advance(StdDuration::from_secs(400)).await;
+    f.store.delete(namespace, &id).unwrap();
+
+    // The first deletion's ten minutes end before the second's.
+    tokio::time::advance(StdDuration::from_secs(400)).await;
+    let mut other = f.read();
+    other.schedule_id = ScheduleId("other".into());
+    let (_, other_id) = keys(&other);
+    f.create(other, "create", None).unwrap();
+    f.store.delete(namespace, &other_id).unwrap();
+    assert_eq!(create("again"), Ok(token));
+    assert_eq!(read(), Err(ScheduleError::NotFound));
+    tokio::time::advance(StdDuration::from_secs(200)).await;
+    assert_eq!(patch("patch"), Err(ScheduleError::NotFound));
+    create("again").unwrap();
+    read().unwrap();
+    f.stop().await;
+}
+
 // service/history/api/signalworkflow/api.go:45,88 @ v1.32.0
 #[tokio::test(start_paused = true)]
 async fn a_repeated_change_is_acknowledged_once_applied() {

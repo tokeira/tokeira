@@ -905,28 +905,51 @@ mod live {
         }
     }
 
-    // Among 10,000 schedules that are all due, a look reads one short range of the index for
-    // each bucket.
+    /// How long after `now` a row of [`plan_contract`] is due. Each bucket has 625 rows. The
+    /// first has none that is due, the second five, and the others over a hundred. The rest
+    /// come due later or never.
+    fn planned_wake(row: i64) -> Option<Duration> {
+        let (turn, bucket) = (row / 16, row % 16);
+        let due = match bucket {
+            0 => false,
+            1 => turn < 5,
+            _ => turn % 4 == 0,
+        };
+        if due {
+            Some(-Duration::minutes(1) - Duration::seconds(turn))
+        } else {
+            (turn % 2 == 1).then(|| Duration::hours(1) + Duration::seconds(turn))
+        }
+    }
+
+    /// The rows that a line of a plan says its step returned.
+    fn actual_rows(line: &str) -> Option<usize> {
+        let (_, rows) = line.split_once("(actual ")?.1.split_once("rows=")?;
+        let digits = rows.split(|c: char| !c.is_ascii_digit()).next()?;
+        digits.parse().ok()
+    }
+
+    // Among 10,000 schedules, a look reads one short range of the index for each bucket. It
+    // ends at the present, or a bucket whose schedules come due later would be read whole.
     async fn plan_contract(backend: &Dsql) -> Result<()> {
+        assert_eq!(SCHEDULE_WAKE_BUCKETS, 16);
         let namespace_id = NamespaceId::new();
+        let now = OffsetDateTime::now_utc();
         for block in 0..20 {
             let mut insert = QueryBuilder::<Postgres>::new(
                 "INSERT INTO tokeira_schedule
                  (namespace_id, schedule_id, schedule_key, version, conflict_token, wake_bucket,
                   wake_at, lease_epoch, record_data, inbox_data, list_data) ",
             );
-            insert.push_values(0..500, |mut row, index| {
-                let name = ScheduleName {
-                    namespace_id,
-                    schedule_id: format!("{block:02}-{index}"),
-                };
+            insert.push_values(0..500i64, |mut row, index| {
+                let number = block * 500 + index;
                 row.push_bind(namespace_id.0)
-                    .push_bind(name.schedule_id.clone())
+                    .push_bind(format!("{block:02}-{index}"))
                     .push_bind(Uuid::new_v4())
                     .push_bind(1i64)
                     .push_bind(1i64)
-                    .push_bind(wake_bucket(&name))
-                    .push("now()")
+                    .push_bind((number % 16) as i16)
+                    .push_bind(planned_wake(number).map(|wait| now + wait))
                     .push_bind(0i64)
                     .push_bind(vec![1u8])
                     .push_bind(vec![1u8])
@@ -937,9 +960,6 @@ mod live {
         sqlx::query("ANALYZE tokeira_schedule")
             .execute(&backend.pool)
             .await?;
-        let due = backend.repository.due_schedules("a", &[]).await?;
-        let most = SCHEDULE_DUE_PER_BUCKET * usize::try_from(SCHEDULE_WAKE_BUCKETS)?;
-        assert_eq!(due.len(), most);
         let mut explain = QueryBuilder::<Postgres>::new("EXPLAIN ANALYZE ");
         explain.push(SELECT_DUE.as_str());
         let plan: Vec<String> = explain
@@ -948,10 +968,23 @@ mod live {
             .bind(Vec::<Uuid>::new())
             .fetch_all(&backend.pool)
             .await?;
-        let ranges = plan
-            .iter()
-            .filter(|line| line.contains("using idx_schedule_wake"));
-        assert_eq!(ranges.count(), most / SCHEDULE_DUE_PER_BUCKET, "{plan:#?}");
+        let due = backend.repository.due_schedules("a", &[]).await?;
+        assert_eq!(due.len(), 5 + 14 * SCHEDULE_DUE_PER_BUCKET, "{plan:#?}");
+        let lines = |text: &'static str| plan.iter().filter(move |line| line.contains(text));
+        assert_eq!(lines("using idx_schedule_wake").count(), 16, "{plan:#?}");
+        assert!(lines("Index Cond:").count() >= 16, "{plan:#?}");
+        // As a filter, `wake_at` would leave the range open to the end of its bucket.
+        assert!(
+            lines("Index Cond:")
+                .all(|line| line.contains("wake_bucket") && line.contains("wake_at")),
+            "{plan:#?}"
+        );
+        let read: Vec<_> = lines("Scan").filter_map(|line| actual_rows(line)).collect();
+        assert!(read.len() >= 16, "{plan:#?}");
+        assert!(
+            read.iter().all(|rows| *rows <= SCHEDULE_DUE_PER_BUCKET),
+            "{plan:#?}"
+        );
         for block in 0..20 {
             sqlx::query(
                 "DELETE FROM tokeira_schedule

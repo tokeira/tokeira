@@ -6,8 +6,10 @@
 -- requests, and `list_data` is all that a list or a count reads. A value too large for a
 -- row is in `tokeira_schedule_value`.
 --
--- `wake_at` says when some node must look at the row; null means never. A lease moves it to
--- its own end, so the schedule of a node that dies comes due by itself.
+-- `wake_at` says when any node may take the schedule; null means never. A lease moves it to
+-- its own end, so a held schedule isn't due, and that of a node that dies comes due by
+-- itself. A request can't bring it forward then. It sets `asked_at` for the node that holds
+-- the lease, and `asked_node` to a hash of that node's name.
 CREATE TABLE IF NOT EXISTS tokeira_schedule (
     namespace_id UUID NOT NULL,
     schedule_id TEXT NOT NULL,
@@ -19,6 +21,8 @@ CREATE TABLE IF NOT EXISTS tokeira_schedule (
     lease_owner TEXT,
     lease_expires_at TIMESTAMPTZ,
     lease_epoch BIGINT NOT NULL,
+    asked_node SMALLINT,
+    asked_at TIMESTAMPTZ,
     record_data BYTEA NOT NULL,
     inbox_data BYTEA NOT NULL,
     list_data BYTEA NOT NULL,

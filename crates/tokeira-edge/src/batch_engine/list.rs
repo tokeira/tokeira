@@ -3,7 +3,7 @@
 //! v1.32.0 lists batches as workflows, through visibility: running ones first, then
 //! by close time and by start time, the latest first
 //! (`common/persistence/visibility/store/elasticsearch/visibility_store.go:103-106
-//! @ v1.32.0`). The table is ordered by job ID, so a page reads every record of the
+//! @ v1.32.0`). The table isn't ordered by time, so a page reads every record of the
 //! namespace, a bounded number at a time, and keeps the first ones. A record is
 //! small, no request is read, and nothing is held between two reads.
 

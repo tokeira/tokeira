@@ -211,7 +211,7 @@ struct StoreState {
     /// Durable namespace records by immutable ID, tombstones included.
     namespaces: HashMap<NamespaceId, crate::StoredNamespace>,
     /// Batch operations and the parts of their large values, encoded as rows.
-    batch_operations: BTreeMap<crate::BatchOperationKey, batch_operation::BatchRow>,
+    batch_operations: BTreeMap<batch_operation::BatchRowKey, batch_operation::BatchRow>,
     batch_operation_parts: BTreeMap<batch_operation::BatchPartKey, Vec<u8>>,
     schedules: BTreeMap<crate::schedule::ScheduleName, schedule::StoredRow>,
     schedule_values: BTreeMap<schedule::SchedulePartKey, Vec<u8>>,
@@ -4300,7 +4300,7 @@ mod bulk_write_properties;
 
 #[cfg(test)]
 #[path = "lease_fence_memory_tests.rs"]
-mod lease_fence_tests;
+pub(crate) mod lease_fence_tests;
 
 #[cfg(feature = "test-support")]
 fn permute_map<K: Ord + std::hash::Hash, V>(map: &mut HashMap<K, V>, reverse: bool) {

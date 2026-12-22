@@ -69,6 +69,8 @@ pub mod test_hooks;
 
 mod hint;
 #[cfg(test)]
+mod key_size_tests;
+#[cfg(test)]
 mod update_refusals_tests;
 pub mod value_parts;
 pub mod worker_compute;

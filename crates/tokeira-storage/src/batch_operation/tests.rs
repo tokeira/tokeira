@@ -87,6 +87,13 @@ fn a_stored_record_keeps_its_bytes() {
 }
 
 #[test]
+fn a_stored_job_keeps_its_key() {
+    let key = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert_eq!(job_key("abc"), key);
+    assert_eq!(job_key(""), "");
+}
+
+#[test]
 fn the_part_kinds_and_states_keep_their_stored_values() {
     assert_eq!(BatchPart::Request.to_db(), 1);
     assert_eq!(BatchPart::Stop.to_db(), 2);
@@ -157,6 +164,8 @@ trait Backend: Sync {
     async fn lapse(&self, key: &BatchOperationKey);
     /// Give a job's record a format that no release so far has.
     async fn damage(&self, key: &BatchOperationKey);
+    /// Put another job's ID in a job's row.
+    async fn misplace(&self, key: &BatchOperationKey, job_id: &str);
     /// Count the parts of one life of a job, whether or not it has a row.
     async fn parts(&self, incarnation: Uuid) -> usize;
 }
@@ -185,6 +194,7 @@ async fn contract(backend: &dyn Backend) {
     incarnation_contract(backend).await;
     size_contract(backend).await;
     longest_id_contract(backend).await;
+    misplaced_contract(backend).await;
     range_contract(backend).await;
     unheld_contract(backend).await;
     unreadable_contract(backend).await;
@@ -440,8 +450,7 @@ async fn size_contract(backend: &dyn Backend) {
     }
 }
 
-// A job ID has up to 1,000 bytes, and with the namespace it nearly fills a DSQL key. The
-// row and its place in the index of running jobs both hold it.
+// A job ID has up to 1,000 bytes, which is more than a DSQL key takes.
 async fn longest_id_contract(backend: &dyn Backend) {
     let repository = backend.repository();
     for job_id in ["j".repeat(1000), "\u{e9}".repeat(500)] {
@@ -450,6 +459,11 @@ async fn longest_id_contract(backend: &dyn Backend) {
         let row = create(repository, &new).await;
         let incarnation = row.record.incarnation;
         assert_eq!(backend.parts(incarnation).await, 2);
+        // All of the ID counts, up to its last character.
+        let mut other = key.clone();
+        other.job_id.pop();
+        other.job_id.push('k');
+        create(repository, &batch(&other, "a", Vec::new())).await;
         let loaded = repository.load_batch_request(&key).await.unwrap();
         assert!(loaded.unwrap().1 == new.request);
         backend.lapse(&key).await;
@@ -473,13 +487,57 @@ async fn longest_id_contract(backend: &dyn Backend) {
         let deleted = repository.delete_batch_operation(&stopped.version()).await;
         assert_eq!(deleted.unwrap(), RecordWrite::Applied(()));
         assert_eq!(backend.parts(incarnation).await, 0);
+        let left = repository.delete_namespace_batch_operations(key.namespace_id, 100);
+        assert_eq!(left.await.unwrap(), 1);
     }
+}
+
+// If two jobs ever had the same digest, the second would find the first one's row. Nothing
+// may read, work, stop or delete a job under another one's ID.
+async fn misplaced_contract(backend: &dyn Backend) {
+    let repository = backend.repository();
+    let key = new_key("job");
+    let new = batch(&key, "a", Vec::new());
+    let row = create(repository, &new).await;
+    let (id, version, claim) = (row.id(), row.version(), claim_of(&row));
+    backend.misplace(&key, "another").await;
+    let commit =
+        repository.commit_batch_operation(&version, &claim, &row.record, LeaseAfterWrite::Keep);
+    let stop = stop("no");
+    let stopped = repository.stop_batch_operation(&version, &stop, STARTED);
+    for refused in [
+        repository.load_batch_operation(&key).await.map(drop),
+        repository.load_batch_request(&key).await.map(drop),
+        repository.load_batch_stop(&key).await.map(drop),
+        repository.create_batch_operation(&new).await.map(drop),
+        repository.claim_batch_operation(&id, "a").await.map(drop),
+        repository
+            .renew_batch_operation(&id, &claim)
+            .await
+            .map(drop),
+        commit.await.map(drop),
+        stopped.await.map(drop),
+        repository.delete_batch_operation(&version).await.map(drop),
+    ] {
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("belongs to \"another\""), "{error}");
+    }
+    backend.misplace(&key, "job").await;
+    let left = repository.load_batch_operation(&key).await.unwrap();
+    assert_eq!(left.map(|left| left.version()), Some(version.clone()));
+    let deleted = repository.delete_batch_operation(&version).await;
+    assert_eq!(deleted.unwrap(), RecordWrite::Applied(()));
+}
+
+/// Where a scan of either store comes to a job.
+fn store_order(key: &BatchOperationKey) -> (NamespaceId, String) {
+    (key.namespace_id, job_key(&key.job_id))
 }
 
 async fn range_contract(backend: &dyn Backend) {
     let repository = backend.repository();
-    // In the order of their bytes, which no language's order gives.
-    let ids = ["B", "a", "a b", "a/1", "b", "\u{e9}"];
+    let mut ids = ["B", "a", "a b", "a/1", "b", "\u{e9}"];
+    ids.sort_by_key(|id| job_key(id));
     let mut namespaces = [NamespaceId::new(), NamespaceId::new()];
     namespaces.sort();
     let mut keys = Vec::new();
@@ -526,7 +584,7 @@ async fn range_contract(backend: &dyn Backend) {
             break;
         }
     }
-    assert!(scanned.is_sorted());
+    assert!(scanned.is_sorted_by_key(store_order));
     scanned.retain(|key| namespaces.contains(&key.namespace_id));
     assert_eq!(scanned, keys);
 
@@ -586,7 +644,7 @@ async fn unheld_contract(backend: &dyn Backend) {
         written.unwrap().applied().unwrap();
         expected.extend([released, lapsed]);
     }
-    expected.sort();
+    expected.sort_by_key(store_order);
     let mut found = Vec::new();
     let mut after = None;
     loop {
@@ -599,7 +657,7 @@ async fn unheld_contract(backend: &dyn Backend) {
             break;
         }
     }
-    assert!(found.is_sorted());
+    assert!(found.is_sorted_by_key(store_order));
     // Other tests may share a live cluster's table.
     found.retain(|key| key.namespace_id == namespace_id);
     assert_eq!(found, expected);
@@ -612,10 +670,11 @@ async fn unheld_contract(backend: &dyn Backend) {
 async fn unreadable_contract(backend: &dyn Backend) {
     let repository = backend.repository();
     let namespace_id = NamespaceId::new();
-    let keys = ["a", "b", "c"].map(|job_id| BatchOperationKey {
+    let mut keys = ["a", "b", "c"].map(|job_id| BatchOperationKey {
         namespace_id,
         job_id: job_id.into(),
     });
+    keys.sort_by_key(store_order);
     for key in &keys {
         create(repository, &batch(key, "a", Vec::new())).await;
         backend.lapse(key).await;
@@ -664,6 +723,10 @@ impl Backend for InMemoryStore {
         self.damage_batch_operation(key).await;
     }
 
+    async fn misplace(&self, key: &BatchOperationKey, job_id: &str) {
+        self.misplace_batch_operation(key, job_id).await;
+    }
+
     async fn parts(&self, incarnation: Uuid) -> usize {
         self.batch_operation_part_count(incarnation).await
     }
@@ -700,10 +763,10 @@ mod live {
         async fn lapse(&self, key: &BatchOperationKey) {
             sqlx::query(
                 "UPDATE tokeira_batch_operation SET lease_expires_at = now()
-                 WHERE namespace_id = $1 AND job_id = $2",
+                 WHERE namespace_id = $1 AND job_key = $2",
             )
             .bind(key.namespace_id.0)
-            .bind(&key.job_id)
+            .bind(job_key(&key.job_id))
             .execute(&self.pool)
             .await
             .unwrap();
@@ -712,11 +775,24 @@ mod live {
         async fn damage(&self, key: &BatchOperationKey) {
             sqlx::query(
                 "UPDATE tokeira_batch_operation SET record_data = $3
-                 WHERE namespace_id = $1 AND job_id = $2",
+                 WHERE namespace_id = $1 AND job_key = $2",
             )
             .bind(key.namespace_id.0)
-            .bind(&key.job_id)
+            .bind(job_key(&key.job_id))
             .bind(vec![u8::MAX])
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        }
+
+        async fn misplace(&self, key: &BatchOperationKey, job_id: &str) {
+            sqlx::query(
+                "UPDATE tokeira_batch_operation SET job_id = $3
+                 WHERE namespace_id = $1 AND job_key = $2",
+            )
+            .bind(key.namespace_id.0)
+            .bind(job_key(&key.job_id))
+            .bind(job_id)
             .execute(&self.pool)
             .await
             .unwrap();
@@ -789,11 +865,14 @@ mod live {
         for block in 0..8 {
             let mut insert = QueryBuilder::<Postgres>::new(
                 "INSERT INTO tokeira_batch_operation
-                 (namespace_id, job_id, version, state, lease_epoch, request_data, record_data) ",
+                 (namespace_id, job_key, job_id, version, state, lease_epoch, request_data,
+                  record_data) ",
             );
             insert.push_values(0..500, |mut row, index| {
+                let job_id = format!("done-{block}-{index}");
                 row.push_bind(namespace_id.0)
-                    .push_bind(format!("done-{block}-{index}"))
+                    .push_bind(job_key(&job_id))
+                    .push_bind(job_id)
                     .push_bind(columns.version)
                     .push_bind(&columns.state)
                     .push_bind(columns.lease_epoch)

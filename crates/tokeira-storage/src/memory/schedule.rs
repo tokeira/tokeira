@@ -20,11 +20,12 @@ use crate::{
     record_lease::{LeaseClaim, RecordWrite},
     schedule::{
         AcceptedChange, Decision, DueSchedule, ListedSchedule, NewSchedule, RowRead, RowWrite,
-        SCHEDULE_DUE_PER_BUCKET, SCHEDULE_LIST_LIMIT, SCHEDULE_WAKE_BUCKETS, ScheduleColumns,
-        ScheduleCreate, ScheduleDocuments, ScheduleHandover, ScheduleHead, ScheduleLoad,
-        ScheduleName, ScheduleRepository, ScheduleRow, ScheduleVersion, StoredSchedule, ValueParts,
-        decide_accept, decide_claim, decide_commit, decide_create, decide_delete, decide_renew,
-        decode_listing, fill_values, order_due, read_schedule, wake_bucket,
+        SCHEDULE_ASKED_LIMIT, SCHEDULE_DUE_PER_BUCKET, SCHEDULE_LIST_LIMIT, SCHEDULE_WAKE_BUCKETS,
+        ScheduleColumns, ScheduleCreate, ScheduleDocuments, ScheduleHandover, ScheduleHead,
+        ScheduleLoad, ScheduleName, ScheduleRepository, ScheduleRow, ScheduleVersion,
+        StoredSchedule, ValueParts, decide_accept, decide_claim, decide_commit, decide_create,
+        decide_delete, decide_renew, decode_listing, fill_values, node_number, order_due,
+        read_schedule, wake_bucket,
     },
     value_parts::numbered_parts,
 };
@@ -38,21 +39,6 @@ pub(super) struct StoredRow {
 
 /// A part's key: its schedule's key, its value and its number.
 pub(super) type SchedulePartKey = (Uuid, Uuid, i32);
-
-impl StoredRow {
-    /// Whether the row is due at `now` and no node but `owner` holds it.
-    fn is_due(&self, owner: &str, now: OffsetDateTime) -> bool {
-        let columns = &self.columns;
-        columns.wake_at.is_some_and(|wake_at| wake_at <= now)
-            && (columns
-                .lease_owner
-                .as_deref()
-                .is_none_or(|holder| holder == owner)
-                || columns
-                    .lease_expires_at
-                    .is_some_and(|expires_at| expires_at <= now))
-    }
-}
 
 fn all_parts(key: Uuid) -> RangeInclusive<SchedulePartKey> {
     (key, Uuid::nil(), 0)..=(key, Uuid::max(), i32::MAX)
@@ -229,26 +215,37 @@ impl ScheduleRepository for InMemoryStore {
         .await
     }
 
-    async fn due_schedules(&self, owner: &str, left_out: &[Uuid]) -> Result<Vec<ScheduleVersion>> {
+    async fn due_schedules(&self, owner: &str) -> Result<Vec<ScheduleVersion>> {
         let store = self.inner.lock().await;
         let now = self.clock.now();
-        let mut due = Vec::new();
+        let node = Some(node_number(owner));
+        let (mut asked, mut due) = (Vec::new(), Vec::new());
         for (name, row) in &store.schedules {
-            if let Some(wake_at) = row.columns.wake_at
-                && row.is_due(owner, now)
-                && !left_out.contains(&row.columns.schedule_key)
-            {
+            let columns = &row.columns;
+            let version = || {
+                anyhow::Ok(ScheduleVersion {
+                    name: name.clone(),
+                    key: columns.schedule_key,
+                    version: u64::try_from(columns.version)?,
+                })
+            };
+            if columns.asked_node == node {
+                let own = columns.lease_owner.as_deref() == Some(owner);
+                asked.push((columns.asked_at, own, version()?));
+            }
+            // The wake time is the only condition, as it is on DSQL.
+            if let Some(wake_at) = columns.wake_at.filter(|wake_at| *wake_at <= now) {
                 due.push(DueSchedule {
                     bucket: wake_bucket(name),
                     wake_at,
-                    version: ScheduleVersion {
-                        name: name.clone(),
-                        key: row.columns.schedule_key,
-                        version: u64::try_from(row.columns.version)?,
-                    },
+                    version: version()?,
                 });
             }
         }
+        asked.sort_by_key(|(asked_at, _, _)| *asked_at);
+        asked.truncate(SCHEDULE_ASKED_LIMIT);
+        let asked = asked.into_iter().filter(|(_, own, _)| *own);
+        let asked = asked.map(|(_, _, version)| version).collect();
         due.sort_by_key(|due| due.wake_at);
         let mut room = [SCHEDULE_DUE_PER_BUCKET; SCHEDULE_WAKE_BUCKETS as usize];
         due.retain(|due| {
@@ -257,7 +254,7 @@ impl ScheduleRepository for InMemoryStore {
             *room -= usize::from(fits);
             fits
         });
-        Ok(order_due(owner, due))
+        Ok(order_due(owner, asked, due))
     }
 
     async fn claim_schedule(
@@ -266,9 +263,9 @@ impl ScheduleRepository for InMemoryStore {
         owner: &str,
     ) -> Result<RecordWrite<StoredSchedule>> {
         self.change_schedule(name, RowRead::Values, |row, _| {
-            decide_claim(name, owner, row)
+            Ok(decide_claim(name, owner, row))
         })
-        .await
+        .await?
     }
 
     async fn renew_schedule(

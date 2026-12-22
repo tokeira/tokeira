@@ -30,6 +30,7 @@ use uuid::Uuid;
 use crate::{
     codec::{decode_document, decode_exact, encode_document},
     record_lease::{LeaseAfterWrite, LeaseClaim, LeaseHolder, RecordLease, RecordWrite},
+    schema_contract::sha256_hex,
     value_parts::{PART_BYTES, join_parts},
 };
 
@@ -52,6 +53,34 @@ pub struct BatchOperationKey {
     pub namespace_id: NamespaceId,
     /// The ID the caller gave it.
     pub job_id: String,
+}
+
+/// What the store finds a job by within its namespace, and the order of its lists and scans.
+///
+/// It is a digest, because a job ID may have 1,000 bytes and DSQL refuses a key as long as
+/// that. No job has an empty ID, so the empty one stands for the start of a namespace.
+pub(crate) fn job_key(job_id: &str) -> String {
+    if job_id.is_empty() {
+        String::new()
+    } else {
+        sha256_hex(job_id.as_bytes())
+    }
+}
+
+/// Refuse `found`, the row under the [`job_key`] of `key`, if it is another job's. Every read
+/// and write of one job goes through here. A second job with the same digest has never been
+/// seen, but a caller that took one for the other could stop or delete the wrong work.
+pub(crate) fn check_job(
+    key: &BatchOperationKey,
+    found: StoredBatchOperation,
+) -> Result<StoredBatchOperation> {
+    ensure!(
+        found.key == *key,
+        "the row for batch operation {:?} belongs to {:?}",
+        key.job_id,
+        found.key.job_id
+    );
+    Ok(found)
 }
 
 /// Names one life of a job.
@@ -306,7 +335,7 @@ impl StoredBatchOperation {
 /// because it looks for work: one job must not keep all those behind it from being found.
 #[derive(Debug)]
 pub struct BatchOperationPage {
-    /// The jobs, in the order of their keys.
+    /// The jobs, in the store's order.
     pub jobs: Vec<StoredBatchOperation>,
     /// The jobs whose rows can't be read, and why.
     pub unreadable: Vec<(BatchOperationKey, anyhow::Error)>,
@@ -371,9 +400,10 @@ pub trait BatchOperationRepository: std::fmt::Debug + Send + Sync + 'static {
     /// Read why a job was stopped. `None` if it is gone or was never stopped.
     async fn load_batch_stop(&self, key: &BatchOperationKey) -> Result<Option<BatchStop>>;
 
-    /// Read up to `limit` jobs of a namespace in the order of their IDs, after
-    /// `after`. Reads no request. A job that can't be read fails the call: its caller
-    /// would take one that is left out for one that doesn't exist.
+    /// Read up to `limit` jobs of a namespace after `after`. They have a fixed order,
+    /// which says nothing about their IDs or times. Reads no request. A job that can't be
+    /// read fails the call: its caller would take one that is left out for one that doesn't
+    /// exist.
     async fn list_batch_operations(
         &self,
         namespace_id: NamespaceId,
@@ -381,8 +411,8 @@ pub trait BatchOperationRepository: std::fmt::Debug + Send + Sync + 'static {
         limit: usize,
     ) -> Result<Vec<StoredBatchOperation>>;
 
-    /// Read up to `limit` jobs of any namespace in the order of their keys, after
-    /// `after`. Reads no request.
+    /// Read up to `limit` jobs of any namespace after `after`, one namespace after the
+    /// other and each in the order of [`Self::list_batch_operations`]. Reads no request.
     async fn scan_batch_operations(
         &self,
         after: Option<&BatchOperationKey>,

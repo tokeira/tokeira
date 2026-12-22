@@ -688,8 +688,8 @@ The batch contract creates a job, claims, renews, commits and releases its lease
 stops it, deletes it and creates it again under the same ID, and checks that a write
 naming the earlier job, claim or version is refused each time. It stores requests at the
 part size, one byte over it and well above it, with a stop reason that needs parts of its
-own, reads each back, and checks that a deletion leaves no part. A job ID of 1,000 bytes,
-the longest there is, must fit the table's key and its index. It pages through one
+own, reads each back, and checks that a deletion leaves no part. It stores two job IDs of
+1,000 bytes, the longest there are, that differ only in the last one. It pages through one
 namespace, through the whole table, and through the running jobs that nobody holds. Two
 callers then create, claim and stop one job at the same moment, and exactly one of each
 pair must succeed without an error to the other. Last, among 4,000 finished jobs, the look
@@ -709,11 +709,15 @@ The schedule contract creates, loads, claims, renews, commits and deletes schedu
 checks that a write naming an earlier life, version or claim is refused each time. It
 accepts requests while another node holds the lease, loses a commit's answer before and
 after the write, and repeats requests after a deletion. It stores a definition of 2 MiB
-and counts the parts that each write leaves, and it stores a schedule ID of 977 bytes, the
-longest there is. Pairs of callers then create and claim one schedule at the same moment,
-and a request meets a commit. Exactly one of each pair must succeed, without an error to
-the other. Last, among 10,000 due schedules, the look for due ones must read one range of
-`idx_schedule_wake` for each of the 16 buckets.
+and counts the parts that each write leaves. A schedule ID of 977 bytes, the longest there
+is, must fit the table's key and both indexes. Pairs of callers then create and claim one
+schedule at the same moment, and a request meets a commit. Exactly one of each pair must
+succeed, without an error to the other. A lease is left to end by itself, which takes 30
+seconds, and the schedule must then come due without another write. Last, among 10,000
+schedules, the look for due ones must read one range of `idx_schedule_wake` for each of
+the 16 buckets, and the look for a node's own requests one range of `idx_schedule_asked`.
+No step of either plan may filter, or read more rows than its limit: 16 for each bucket
+and 64 for the node.
 
 ```bash
 cargo nextest run -p tokeira-storage --features dsql --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(dsql_schedule_contract)'
@@ -721,5 +725,6 @@ cargo nextest run -p tokeira-storage --features dsql --locked --profile dsql-liv
 
 Select an ephemeral cluster with `TOKEIRA_DSQL_TEST_DATABASE_URL`, and one that no server
 uses: the contract takes every due schedule it finds. The entry applies the embedded
-migrations before testing, including V140 (schedules), V141 (their wake times) and V142
-(their large values). Missing configuration fails an explicitly selected run.
+migrations before testing, including V140 (schedules), V141 (their wake times), V142
+(their large values) and V143 (the requests that wait for a node). Missing configuration
+fails an explicitly selected run.

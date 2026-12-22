@@ -1,0 +1,146 @@
+//! Whether the longest IDs fit the keys of the tables from V137 on.
+//!
+//! DSQL refuses a row whose key is too large only when the row is written, so a table with
+//! such a key looks right until a caller chooses a long ID.
+
+use std::{collections::BTreeMap, fs, path::Path};
+
+/// The first migration whose tables are checked.
+const FIRST_VERSION: u32 = 137;
+
+/// The largest primary key that a live cluster has taken, in bytes of its columns: a
+/// namespace and a schedule ID of 977 bytes. DSQL gives 1 KiB as its limit, but it has
+/// refused 1,016 bytes, and it doesn't say what else it counts.
+const LARGEST_PRIMARY_KEY: usize = 993;
+
+/// The largest entry of a secondary index that a live cluster has taken. It counts the
+/// table's key, which DSQL may add to the columns of the index.
+const LARGEST_INDEX_ENTRY: usize = 1003;
+
+/// The longest value of each text column that is part of a key.
+const TEXT_BYTES: [(&str, &str, usize); 2] = [
+    // A SHA-256 in hexadecimal.
+    ("tokeira_batch_operation", "job_key", 64),
+    // v1.32.0 puts 23 bytes before it and allows 1,000 for both.
+    ("tokeira_schedule", "schedule_id", 977),
+];
+
+#[derive(Debug, Default)]
+struct Table {
+    /// The type of each column.
+    columns: BTreeMap<String, String>,
+    primary_key: Vec<String>,
+}
+
+impl Table {
+    fn parse(body: &str) -> Self {
+        let mut table = Self::default();
+        for line in body.lines() {
+            let line = line.trim().trim_end_matches(',');
+            if let Some(columns) = line.strip_prefix("PRIMARY KEY ") {
+                table.primary_key = names(columns);
+            } else if let Some((column, rest)) = line.split_once(' ') {
+                assert!(!rest.contains("PRIMARY KEY"), "put the key on its own line");
+                let kind = rest.split(' ').next().unwrap_or_default();
+                table.columns.insert(column.to_owned(), kind.to_owned());
+            }
+        }
+        assert!(!table.primary_key.is_empty(), "{table:?} has no key");
+        table
+    }
+
+    fn bytes(&self, table: &str, columns: &[String]) -> usize {
+        let bytes = |column: &String| match self.columns[column].as_str() {
+            "SMALLINT" => 2,
+            "INTEGER" => 4,
+            "BIGINT" | "TIMESTAMPTZ" => 8,
+            "UUID" => 16,
+            "TEXT" => {
+                let known = TEXT_BYTES
+                    .iter()
+                    .find(|known| (known.0, known.1) == (table, column));
+                known
+                    .unwrap_or_else(|| panic!("how long can {table}.{column} be?"))
+                    .2
+            }
+            other => panic!("how large is {table}.{column}, a {other}?"),
+        };
+        columns.iter().map(bytes).sum()
+    }
+}
+
+/// The names in a list in parentheses.
+fn names(list: &str) -> Vec<String> {
+    let list = list.trim_matches(['(', ')', ';']);
+    list.split(',').map(|name| name.trim().to_owned()).collect()
+}
+
+/// The statements of the migrations from [`FIRST_VERSION`] on, in order.
+fn statements() -> Vec<String> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut files = BTreeMap::new();
+    for entry in fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let version = name
+            .strip_prefix('V')
+            .and_then(|name| name.split_once("__"));
+        if let Some(version) = version.and_then(|(version, _)| version.parse::<u32>().ok())
+            && version >= FIRST_VERSION
+        {
+            let sql = fs::read_to_string(&path).unwrap();
+            let lines = sql.lines().filter(|line| !line.starts_with("--"));
+            files.insert(version, lines.collect::<Vec<_>>().join("\n"));
+        }
+    }
+    files.into_values().collect()
+}
+
+#[test]
+fn the_longest_ids_fit_every_key() {
+    let mut tables = BTreeMap::new();
+    let (mut keys, mut indexes) = (BTreeMap::new(), BTreeMap::new());
+    for statement in statements() {
+        if let Some(rest) = statement.strip_prefix("CREATE TABLE IF NOT EXISTS ") {
+            let (name, body) = rest.split_once(" (").unwrap();
+            let table = Table::parse(body);
+            keys.insert(name.to_owned(), table.bytes(name, &table.primary_key));
+            tables.insert(name.to_owned(), table);
+        } else if statement.contains(" INDEX ASYNC ") {
+            let words: Vec<_> = statement.split_whitespace().collect();
+            let on = words.iter().position(|word| *word == "ON").unwrap();
+            let (index, name) = (words[on - 1], words[on + 1]);
+            let start = statement.find('(').unwrap();
+            let end = statement.find(')').unwrap();
+            let columns = names(&statement[start..=end]);
+            // An index of an older table is not checked here.
+            if let Some(table) = tables.get(name) {
+                let entry = table.bytes(name, &columns) + table.bytes(name, &table.primary_key);
+                indexes.insert(index.to_owned(), entry);
+            }
+        }
+    }
+    for table in [
+        "tokeira_batch_operation",
+        "tokeira_batch_operation_part",
+        "tokeira_schedule",
+        "tokeira_schedule_value",
+    ] {
+        assert!(keys.contains_key(table), "{table} was not read");
+    }
+    for index in [
+        "idx_batch_operation_running",
+        "idx_schedule_wake",
+        "idx_schedule_asked",
+    ] {
+        assert!(indexes.contains_key(index), "{index} was not read");
+    }
+    for (found, largest) in [(keys, LARGEST_PRIMARY_KEY), (indexes, LARGEST_INDEX_ENTRY)] {
+        for (name, bytes) in found {
+            assert!(
+                bytes <= largest,
+                "{name} has up to {bytes} bytes, over {largest}"
+            );
+        }
+    }
+}

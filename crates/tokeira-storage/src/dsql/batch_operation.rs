@@ -29,7 +29,8 @@ use crate::{
         BatchOperationColumns, BatchOperationCreate, BatchOperationId, BatchOperationKey,
         BatchOperationPage, BatchOperationRecord, BatchOperationRepository, BatchOperationVersion,
         BatchPart, BatchStop, NewBatchOperation, StoredBatchOperation, StoredBatchRequest,
-        StoredBatchStop, decode_request, encode_request, join_stop, new_row, store_stop,
+        StoredBatchStop, check_job, decode_request, encode_request, job_key, join_stop, new_row,
+        store_stop,
     },
     record_lease::{LeaseAfterWrite, LeaseClaim, RecordWrite},
     value_parts::{join, numbered_parts, split},
@@ -43,15 +44,15 @@ const WRITE_ATTEMPTS: usize = 8;
 const SELECT_ROW: &str = "SELECT namespace_id, job_id, version, state, lease_owner, lease_epoch,
             lease_expires_at, record_data, now() AS store_time
      FROM tokeira_batch_operation
-     WHERE namespace_id = $1 AND job_id = $2";
+     WHERE namespace_id = $1 AND job_key = $2";
 
 // The first condition of both scans gives the key range its start. The nil namespace
 // holds no job, so it begins the first page.
 const SCAN: &str = "SELECT namespace_id, job_id, version, state, lease_owner, lease_epoch,
             lease_expires_at, record_data, now() AS store_time
      FROM tokeira_batch_operation
-     WHERE namespace_id >= $1 AND (namespace_id, job_id) > ($1, $2)
-     ORDER BY namespace_id, job_id
+     WHERE namespace_id >= $1 AND (namespace_id, job_key) > ($1, $2)
+     ORDER BY namespace_id, job_key
      LIMIT $3";
 
 /// The state is written out, not bound: only so can the planner see that
@@ -63,8 +64,8 @@ pub(crate) const SCAN_UNHELD: &str =
      FROM tokeira_batch_operation
      WHERE state = 'running'
        AND (lease_expires_at IS NULL OR lease_expires_at <= now())
-       AND namespace_id >= $1 AND (namespace_id, job_id) > ($1, $2)
-     ORDER BY namespace_id, job_id
+       AND namespace_id >= $1 AND (namespace_id, job_key) > ($1, $2)
+     ORDER BY namespace_id, job_key
      LIMIT $3";
 
 /// Batch operations sharing the server's DSQL connection director.
@@ -105,11 +106,10 @@ impl DsqlBatchOperationRepository {
     ) -> Result<Option<StoredBatchOperation>> {
         sqlx::query(SELECT_ROW)
             .bind(key.namespace_id.0)
-            .bind(&key.job_id)
+            .bind(job_key(&key.job_id))
             .fetch_optional(connection)
             .await?
-            .as_ref()
-            .map(Self::decode)
+            .map(|row| check_job(key, Self::decode(&row)?))
             .transpose()
     }
 
@@ -162,10 +162,10 @@ impl DsqlBatchOperationRepository {
             "UPDATE tokeira_batch_operation
              SET version = $3, state = $4, lease_owner = $5, lease_epoch = $6,
                  lease_expires_at = $7, record_data = $8, updated_at = now()
-             WHERE namespace_id = $1 AND job_id = $2",
+             WHERE namespace_id = $1 AND job_key = $2",
         )
         .bind(key.namespace_id.0)
-        .bind(&key.job_id)
+        .bind(job_key(&key.job_id))
         .bind(columns.version)
         .bind(&columns.state)
         .bind(&columns.lease_owner)
@@ -182,9 +182,9 @@ impl DsqlBatchOperationRepository {
             .bind(id.incarnation)
             .execute(&mut *connection)
             .await?;
-        sqlx::query("DELETE FROM tokeira_batch_operation WHERE namespace_id = $1 AND job_id = $2")
+        sqlx::query("DELETE FROM tokeira_batch_operation WHERE namespace_id = $1 AND job_key = $2")
             .bind(id.key.namespace_id.0)
-            .bind(&id.key.job_id)
+            .bind(job_key(&id.key.job_id))
             .execute(connection)
             .await?;
         Ok(())
@@ -199,7 +199,7 @@ impl DsqlBatchOperationRepository {
         let mut permit = self.director.acquire(DbClass::Maintenance).await?;
         let rows = sqlx::query(sql)
             .bind(after.map_or(Uuid::nil(), |after| after.namespace_id.0))
-            .bind(after.map_or("", |after| after.job_id.as_str()))
+            .bind(after.map_or(String::new(), |after| job_key(&after.job_id)))
             .bind(i64::try_from(limit)?)
             .fetch_all(permit.connection()?)
             .await?
@@ -234,11 +234,12 @@ impl DsqlBatchOperationRepository {
                 let columns = BatchOperationColumns::encode(&row)?;
                 sqlx::query(
                     "INSERT INTO tokeira_batch_operation
-                     (namespace_id, job_id, version, state, lease_owner, lease_epoch,
+                     (namespace_id, job_key, job_id, version, state, lease_owner, lease_epoch,
                       lease_expires_at, request_data, request_parts, record_data)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
                 )
                 .bind(batch.key.namespace_id.0)
+                .bind(job_key(&batch.key.job_id))
                 .bind(&batch.key.job_id)
                 .bind(columns.version)
                 .bind(&columns.state)
@@ -385,10 +386,10 @@ impl BatchOperationRepository for DsqlBatchOperationRepository {
                     Some(row) => {
                         let (first, count): (Vec<u8>, Option<i32>) = sqlx::query_as(
                             "SELECT request_data, request_parts FROM tokeira_batch_operation
-                             WHERE namespace_id = $1 AND job_id = $2",
+                             WHERE namespace_id = $1 AND job_key = $2",
                         )
                         .bind(key.namespace_id.0)
-                        .bind(&key.job_id)
+                        .bind(job_key(&key.job_id))
                         .fetch_one(&mut *tx)
                         .await?;
                         let incarnation = row.record.incarnation;
@@ -444,17 +445,17 @@ impl BatchOperationRepository for DsqlBatchOperationRepository {
             tracing::debug_span!("dsql.batch_operation.list_batch_operations"),
             async move {
                 let mut permit = self.director.acquire(DbClass::Read).await?;
-                // No job has an empty ID, so an empty one begins the range.
+                // An empty key begins the range.
                 sqlx::query(
                     "SELECT namespace_id, job_id, version, state, lease_owner, lease_epoch,
                             lease_expires_at, record_data, now() AS store_time
                      FROM tokeira_batch_operation
-                     WHERE namespace_id = $1 AND job_id > $2
-                     ORDER BY namespace_id, job_id
+                     WHERE namespace_id = $1 AND job_key > $2
+                     ORDER BY namespace_id, job_key
                      LIMIT $3",
                 )
                 .bind(namespace_id.0)
-                .bind(after.unwrap_or_default())
+                .bind(after.map(job_key).unwrap_or_default())
                 .bind(limit)
                 .fetch_all(permit.connection()?)
                 .await?
@@ -575,7 +576,7 @@ impl BatchOperationRepository for DsqlBatchOperationRepository {
                     sqlx::query_scalar(
                         "SELECT job_id FROM tokeira_batch_operation
                          WHERE namespace_id = $1
-                         ORDER BY job_id
+                         ORDER BY job_key
                          LIMIT $2",
                     )
                     .bind(namespace_id.0)

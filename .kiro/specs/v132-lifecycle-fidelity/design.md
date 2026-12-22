@@ -1868,8 +1868,11 @@ claims the lease like any other claim, and its answer has the claim or says that
 node holds it.
 
 *Accepting beside the holder.* A request writes the inbox, the listing and the token, and
-sets `wake_at` to now. It never writes the record. A renewal moves `wake_at` with the
-lease only if the two were equal, so it can't hide a request from the holder. Each
+never the record. If a node holds the lease, the request also sets `asked_at` to now,
+unless an earlier one has, and `asked_node` to a number made from the node's name.
+Otherwise it sets `wake_at` to now. A claim and a commit clear `asked_at`, because both
+follow a read of the inbox. A renewal keeps it and returns it, so the holder hears of a
+request within 10 seconds even if its looks don't reach it. Each
 trigger and each backfill has a number, and pauses and dropped changes have running
 totals. The record says how far it has applied them. If the holder's commit is refused or
 its answer is lost, it reads the inbox again, removes what its own record says it has
@@ -1877,18 +1880,39 @@ applied, and commits the rest. For example, a node applies two triggers and hear
 nothing back while a third arrives: the next read has one trigger left, or three of which
 it removes two, and in both cases three runs start.
 
-*Finding due work.* `wake_at` says when some node must look at the schedule; null means
-never. A claim, a renewal and a commit that keeps the lease set it to the lease's end, so
-the schedule of a node that stops comes due by itself after at most 30 seconds. The index
-is on `(wake_bucket, wake_at)`. The bucket is one of 16, from a hash of the namespace and
-the schedule ID. It leads the key because times only grow, and one growing range would
-take every write. One statement reads up to 16 rows of each bucket in time order. It
-returns names and versions and no document, so one damaged schedule can't stop the rest.
-Such a schedule can't be claimed and stays due. So does one that the looking node drives
-itself, from the request that made it due until the node commits. A node names both kinds
-in its next look, or 16 of them in one bucket would hide every other schedule there. A
-node starts at a bucket that depends on its own name, so that nodes don't all reach for
-the same rows.
+*Finding due work.* `wake_at` says when any node may take the schedule; null means never.
+A claim, a renewal and a commit that keeps the lease set it to the lease's end. A held
+schedule is therefore not due, and that of a node that stops comes due by itself after at
+most 30 seconds. The index is on `(wake_bucket, wake_at)`. The bucket is one of 16, from a
+hash of the namespace and the schedule ID. It leads the key because times only grow, and
+one growing range would take every write. One statement reads up to 16 rows of each bucket
+in time order.
+
+The time is the only condition besides the bucket. DSQL stops reading at the limit only if
+it can test every condition in the index. With a condition on the lease it reads every due
+row of the bucket and looks each one up, which with 10,000 due schedules is 10,000 rows
+for each look of each node. So whatever must not be found has a later `wake_at` instead.
+This costs an index entry with each renewal, one for each schedule that a node drives every
+10 seconds.
+
+A look returns names and versions and no document, so one damaged schedule can't stop the
+rest. When a claim finds that it can't read a schedule, it leaves the lease free and moves
+`wake_at` a minute ahead. Otherwise 16 of them in one bucket would hide every other
+schedule there. After the minute a node of another release may be able to read it. A node
+starts at a bucket that depends on its own name, so that nodes don't all reach for the
+same rows.
+
+*Finding what a node is asked.* A second statement reads up to 64 rows of the index on
+`(asked_node, asked_at)`: the node's own schedules with a request it hasn't read, the
+longest waiting first. An index with the node's name would be too large beside the longest
+schedule ID, so the number has two bytes. Two nodes can have the same number, and a look
+drops the rows whose lease names another node.
+
+*Key sizes.* DSQL allows a key 1 KiB, and it refused one of 1,016 bytes. The longest
+schedule ID has 977 bytes, which makes a primary key of 993 bytes and, with the primary
+key counted in, index entries of up to 1,003. A live cluster has taken both.
+`the_longest_ids_fit_every_key` computes the size of each key from the migrations and
+fails if one is larger than those.
 
 *Large values.* Eight parts of a schedule are limited only by the request that brought
 them: the spec, the action, the notes, the memo, the definition a list shows, a pending
@@ -1910,8 +1934,8 @@ and the claim removes it. A create under another request ID replaces it at once.
 
 *Availability.* No call waits for a lease, and none holds a connection after it returns.
 A request is accepted while its schedule's holder is slow or gone. No read or write takes
-longer because more schedules are stored: each looks at one row, one page or 16 short
-ranges of an index. The deletion of a namespace removes one page of schedules a call.
+longer because more schedules are stored: each looks at one row, one page or 17 short
+ranges of two indexes. The deletion of a namespace removes one page of schedules a call.
 
 *One engine at a time.* A cancelled engine stops the store's executors when its task
 next runs. An engine started before that would share the stop, so its caller awaits the
@@ -2067,7 +2091,7 @@ starts at the original failure, so its twentieth cause can still keep text
 | Request-id info (runtime) | signal entries `{event_type: SIGNALED, event_id: Option, buffered: bool}` behind the override | `WorkflowExtendedInfo.request_id_infos` |
 | `BufferedAction` (runtime) | `+ manual: bool`; `handle_due_action` takes an `ActionOrigin` | `workflow.go:727, 750-753, 1376-1414` |
 | Schedule record (runtime) | resolved `catchup_window`; `state_size_bytes` derived at describe; the never-fires answer held in memory per conflict token, not stored | `service/worker/scheduler/workflow.go:411-413, 1333-1342`, `chasm/lib/scheduler/scheduler.go:745` |
-| Stored schedule (`tokeira_storage::schedule`) | `tokeira_schedule` (V140, its wake index V141): `schedule_key`, `version`, `conflict_token`, `wake_bucket`, `wake_at`, the lease, and three documents at layout 1; `tokeira_schedule_value` (V142): the values over 64 KiB, in parts | Requirement 30.12–30.18 |
+| Stored schedule (`tokeira_storage::schedule`) | `tokeira_schedule` (V140, its indexes V141 and V143): `schedule_key`, `version`, `conflict_token`, `wake_bucket`, `wake_at`, the lease, `asked_node`, `asked_at`, and three documents at layout 1; `tokeira_schedule_value` (V142): the values over 64 KiB, in parts | Requirement 30.12–30.18 |
 | Pause gate (edge consult site) | production `false`; conformance override `frontend.WorkflowPauseEnabled` | `constants.go:3634-3638` |
 | Backlinks policy (config) | conformance override `history.enableCHASMSignalBacklinks`, default `false` | `constants.go:3224-3231` |
 | Batch reset operation (`BatchOperationParams::Reset`) | `+ post_reset_overrides: Result<Vec<BatchPostResetOverride>, String>`, `+ reapply_exclude_signal: bool`, `+ reapply_exclude_update: bool` | `BatchOperationReset.post_reset_operations`, `options.reset_reapply_type`, `options.reset_reapply_exclude_types`, `reset_reapply_type` |

@@ -453,17 +453,63 @@ fn due_schedules_begin_at_the_owners_bucket() {
                 namespace_id: NamespaceId(Uuid::nil()),
                 schedule_id: format!("{bucket}-{second}"),
             },
-            key: Uuid::nil(),
+            key: Uuid::from_u64_pair(u64::from(bucket as u16), second as u64),
             version: 1,
         },
     };
     // The bucket of "node-a" is 6.
     let found = vec![due(5, 0), due(7, 2), due(6, 9), due(7, 1), due(15, 0)];
-    let order: Vec<_> = order_due("node-a", found)
+    let order: Vec<_> = order_due("node-a", Vec::new(), found)
         .into_iter()
         .map(|version| version.name.schedule_id)
         .collect();
     assert_eq!(order, ["6-9", "7-1", "7-2", "15-0", "5-0"]);
+}
+
+// Stored rows depend on these numbers, so they may never change.
+#[test]
+fn a_node_keeps_its_number() {
+    assert_eq!(node_number(""), -7248);
+    assert_eq!(node_number("abc"), -17_800);
+}
+
+// It is tried again after a minute, and not sooner because of the attempt.
+#[test]
+fn a_schedule_that_can_not_be_read_is_put_off_and_not_claimed() {
+    let name = ScheduleName {
+        namespace_id: NamespaceId(Uuid::nil()),
+        schedule_id: "s".into(),
+    };
+    let definition = definition(spec(), 10, "");
+    let mut stored = row(&StoredSchedule {
+        name: name.clone(),
+        head: head(),
+        listing: listing(&definition, memo(10)),
+        record: record(definition, memo(10)),
+        inbox: ScheduleInbox::new("create"),
+    });
+    stored.documents.record[0] = u8::MAX;
+    let minute = CREATED + UNREADABLE_SCHEDULE_WAIT;
+    let hour = CREATED + Duration::HOUR;
+    for (wake_at, expected) in [
+        (Some(CREATED), Some(minute)),
+        (Some(hour), Some(hour)),
+        (None, None),
+    ] {
+        stored.head.wake_at = wake_at;
+        stored.head.asked_at = Some(CREATED);
+        let Decision::Write(write, Err(error)) = decide_claim(&name, "a", Some(stored.clone()))
+        else {
+            panic!("the record is damaged");
+        };
+        assert!(error.is::<NewerLayoutError>());
+        let expected = ScheduleHead {
+            wake_at: expected,
+            asked_at: None,
+            ..stored.head.clone()
+        };
+        assert_eq!(write.head, expected);
+    }
 }
 
 #[test]
@@ -890,6 +936,7 @@ fn head() -> ScheduleHead {
         version: 1,
         conflict_token: 1,
         wake_at: None,
+        asked_at: None,
         lease,
         store_time: CREATED,
     }

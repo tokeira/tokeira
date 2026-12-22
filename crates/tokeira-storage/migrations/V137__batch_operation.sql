@@ -4,9 +4,12 @@
 --
 -- `namespace_id` leads the key so that listing a namespace reads one key range. The row
 -- is control-plane data that one node at a time writes, so the shared prefix is no hot
--- key.
+-- key. `job_key` is the SHA-256 of the job ID in hexadecimal. The ID itself may have 1,000
+-- bytes, and DSQL refuses a key as long as that. `job_id` has it whole, and whoever finds a
+-- row by its key compares the ID, so that no job is ever taken for another.
 CREATE TABLE IF NOT EXISTS tokeira_batch_operation (
     namespace_id UUID NOT NULL,
+    job_key TEXT NOT NULL,
     job_id TEXT NOT NULL,
     version BIGINT NOT NULL,
     state TEXT NOT NULL,
@@ -17,5 +20,5 @@ CREATE TABLE IF NOT EXISTS tokeira_batch_operation (
     request_parts INTEGER,
     record_data BYTEA NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (namespace_id, job_id)
+    PRIMARY KEY (namespace_id, job_key)
 );

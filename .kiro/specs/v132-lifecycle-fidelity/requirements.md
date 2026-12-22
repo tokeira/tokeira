@@ -2169,19 +2169,20 @@ driver was stopped from midnight until noon.
     hold after a new schedule has taken the ID. For example, a node that was
     paused for a minute can't overwrite what another node did meanwhile.
 14. WHILE a node holds a schedule's lease, any node SHALL be able to store an
-    accepted request, without waiting for that node. The schedule SHALL come due
-    at once, so that the holder finds the request. Each accepted trigger and
+    accepted request, without waiting for that node. The holder's next look
+    SHALL find the request, and no other node SHALL find the schedule because of
+    it. Each accepted trigger and
     backfill SHALL be applied once and each pause counted once, and of several
     waiting updates the last SHALL be applied, even if the answer to the write
     that applied them was lost.
-15. WHEN a node looks for due schedules, THE schedule store SHALL return at most
-    256, however many are due or stored. It SHALL leave out schedules that
-    another node holds. IF the node that holds a schedule stops, THEN the
-    schedule SHALL come due when its lease ends. IF a schedule can't be read,
-    THEN the claim of it SHALL fail and change nothing. A node SHALL be able to
-    leave such schedules out of its next look, so that every other one is still
-    found, however many can't be read. The same SHALL hold for schedules that it
-    drives itself and that a request has made due.
+15. WHEN a node looks for schedules, THE schedule store SHALL return at most 256
+    that are due and 64 that the node holds and that have a request it hasn't
+    read. It SHALL read no more rows than that, however many are due or stored. A
+    schedule that a node holds SHALL not be due before its lease ends, so it
+    comes due by itself if that node stops. IF a schedule can't be read, THEN the
+    claim of it SHALL fail and leave the lease free, and the schedule SHALL be
+    due again a minute later. Neither such schedules nor those that a node
+    drives SHALL hide another one that is due, however many there are.
 16. THE schedule store SHALL store every schedule that the request limits allow,
     in one transaction. For example, a schedule with 2 MiB of input and a memo
     of 2 MiB is created, updated and committed whole. A commit SHALL write a

@@ -84,7 +84,7 @@ impl<R: ScheduleRepository + ?Sized> ScheduleRepository for HookedRepository<Arc
         .await
     }
 
-    async fn due_schedules(&self, owner: &str, left_out: &[Uuid]) -> Result<Vec<ScheduleVersion>> {
+    async fn due_schedules(&self, owner: &str) -> Result<Vec<ScheduleVersion>> {
         let call = self.call(
             "ScheduleRepository",
             "due_schedules",
@@ -93,7 +93,7 @@ impl<R: ScheduleRepository + ?Sized> ScheduleRepository for HookedRepository<Arc
         )?;
         self.invoke(
             call,
-            self.inner.due_schedules(owner, left_out),
+            self.inner.due_schedules(owner),
             outcomes::applied,
             faults::raw,
         )

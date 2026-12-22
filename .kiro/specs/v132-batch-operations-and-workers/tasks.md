@@ -365,7 +365,10 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - DONE. One contract runs on both stores: `memory_batch_operation_contract`, and
       `dsql_batch_operation_contract` in the live suite, where two writers also race and
       the plan of the look for abandoned batches is checked. Both use a job ID of 1,000
-      bytes.
+      bytes, beside one that differs in its last character.
+      `the_longest_ids_fit_every_key` computes the size of every key, and
+      `a_stored_job_keeps_its_key` pins the hash. The contract puts another job's ID in a
+      row and checks that nothing can read, work, stop or delete it.
       `a_stored_request_keeps_its_bytes` and `a_stored_record_keeps_its_bytes` pin the
       stored forms.
   - [x] 6.2 Hold a lease by the node's own clock

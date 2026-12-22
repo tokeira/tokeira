@@ -4,9 +4,9 @@
 //!   the record, any node writes the inbox, and a list reads only the listing. Their large
 //!   values are stored once each, beside the row.
 //! - **The lease** ([`crate::record_lease`]) says which node drives it.
-//! - **The wake time** says when some node must look at it. A claim moves it to the end of
-//!   the lease, so a schedule whose node dies comes due by itself. A request moves it to
-//!   now, which is how the driving node learns of the request.
+//! - **The wake time** says when any node may take it. A claim moves it to the end of the
+//!   lease, so a held schedule isn't due, and one whose node dies comes due by itself.
+//! - **The time it was asked** is for the driving node, which learns of a request by it.
 //!
 //! Every write names what it expects to find: the schedule's key, which is new for each
 //! create, and the version it read, or the lease it holds, or both. The rules are plain
@@ -53,6 +53,16 @@ pub const SCHEDULE_WAKE_BUCKETS: i16 = 16;
 /// The most due schedules that one look finds in a bucket.
 pub const SCHEDULE_DUE_PER_BUCKET: usize = 16;
 
+/// The most schedules of its own that one look finds for a node because of a request.
+pub const SCHEDULE_ASKED_LIMIT: usize = 64;
+
+/// How long a schedule that a node could not read is left alone by all of them. A look finds
+/// the longest due first, so sixteen of them in one bucket would hide every other schedule
+/// there. The time comes round again, because another release may be able to read it. If a
+/// release writes what the one before can't read, it should give those schedules buckets of
+/// their own. Then nodes that can't read them never find them, and can't put them off.
+pub const UNREADABLE_SCHEDULE_WAIT: Duration = Duration::MINUTE;
+
 /// The most schedules that one read of a list returns.
 pub const SCHEDULE_LIST_LIMIT: usize = 50;
 
@@ -91,8 +101,12 @@ pub struct ScheduleHead {
     pub version: u64,
     /// The public token, as it will be once every accepted change is applied.
     pub conflict_token: i64,
-    /// When some node must look at the schedule. `None` means never.
+    /// When any node may take the schedule. `None` means never. While a node holds the lease,
+    /// this is the lease's end.
     pub wake_at: Option<OffsetDateTime>,
+    /// Since when a request waits that the node with the lease hasn't read. `None` if there
+    /// is none, or if nobody holds the lease and the schedule is due instead.
+    pub asked_at: Option<OffsetDateTime>,
     /// Which node drives it.
     pub lease: RecordLease,
     /// The store's time when the row was read or written. Compare the lease and the
@@ -195,7 +209,7 @@ pub enum ScheduleHandover {
     Keep,
     /// Give it up. The schedule comes due at `wake_at`, or never.
     Release {
-        /// When some node must look at it next.
+        /// When some node must take it up again.
         wake_at: Option<OffsetDateTime>,
     },
 }
@@ -232,7 +246,8 @@ pub trait ScheduleRepository: std::fmt::Debug + Send + Sync + 'static {
     /// Read a schedule and its large values in one step.
     async fn load_schedule(&self, name: &ScheduleName) -> Result<ScheduleLoad>;
 
-    /// Store the inbox, the listing and the token of `schedule`, and make it due. The
+    /// Store the inbox, the listing and the token of `schedule`. The next look of the node
+    /// that holds the lease finds it, or if nobody does, the next look of any node. The
     /// record is not written: it is the leaseholder's. The large values that neither it nor
     /// the new documents name are removed. If `owner` is named and nobody holds the lease,
     /// not even `owner`, take it in the same write.
@@ -242,24 +257,24 @@ pub trait ScheduleRepository: std::fmt::Debug + Send + Sync + 'static {
         owner: Option<&str>,
     ) -> Result<RecordWrite<AcceptedChange>>;
 
-    /// Find schedules that are due and that no other node than `owner` holds: at most
-    /// [`SCHEDULE_DUE_PER_BUCKET`] of each bucket, the longest due first. The buckets
-    /// begin at one that depends on `owner`, so that nodes which look at the same moment
-    /// don't all reach for the same rows.
+    /// Find the schedules that `owner` should look at. No document is read, so one that is
+    /// damaged fails no look.
     ///
-    /// `left_out` has the keys of schedules that stay due although `owner` needs no look to
-    /// find them. Enough of them would take every place in their bucket and hide the rest.
-    /// There are two kinds:
-    ///
-    /// - Those that `owner` can't read. No document is read here, so they fail no look, but
-    ///   they can't be claimed either.
-    /// - Those that `owner` drives and that a request has made due. They stay due until
-    ///   `owner` commits, which may be after a start that takes long.
-    async fn due_schedules(&self, owner: &str, left_out: &[Uuid]) -> Result<Vec<ScheduleVersion>>;
+    /// - First come those that `owner` holds and that have a request it hasn't read, at most
+    ///   [`SCHEDULE_ASKED_LIMIT`], the longest waiting first. They are found until `owner`
+    ///   claims or commits. The head that a renewal returns has [`ScheduleHead::asked_at`]
+    ///   as well, so none waits longer than that behind others.
+    /// - Then those that are due and that nobody holds, at most [`SCHEDULE_DUE_PER_BUCKET`]
+    ///   of each bucket, the longest due first. The buckets begin at one that depends on
+    ///   `owner`, so that nodes which look at the same moment don't all reach for the same
+    ///   rows. A claim takes each out of the way of the ones behind it, whether it succeeds
+    ///   or finds that the schedule can't be read.
+    async fn due_schedules(&self, owner: &str) -> Result<Vec<ScheduleVersion>>;
 
-    /// Take the lease if it is free, has lapsed or is `owner`'s, and read the schedule. A
-    /// schedule that can't be read is not claimed. What is left of a deleted one is
-    /// removed if its time has come.
+    /// Take the lease if it is free, has lapsed or is `owner`'s, and read the schedule. One
+    /// that can't be read is not claimed: this fails, and the schedule is due again after
+    /// [`UNREADABLE_SCHEDULE_WAIT`]. What is left of a deleted one is removed if its time
+    /// has come.
     async fn claim_schedule(
         &self,
         name: &ScheduleName,
@@ -324,6 +339,13 @@ pub(crate) fn wake_bucket(name: &ScheduleName) -> i16 {
     bucket(&[name.namespace_id.0.as_bytes(), name.schedule_id.as_bytes()])
 }
 
+/// The number under which a node finds what it is asked. Two nodes can have the same one, so
+/// whoever finds a schedule by it must compare the name as well. Stored rows depend on it.
+pub(crate) fn node_number(owner: &str) -> i16 {
+    let hash = Sha256::digest(owner);
+    i16::from_be_bytes([hash[0], hash[1]])
+}
+
 /// A due schedule as a backend finds it.
 pub(crate) struct DueSchedule {
     pub(crate) bucket: i16,
@@ -331,14 +353,22 @@ pub(crate) struct DueSchedule {
     pub(crate) version: ScheduleVersion,
 }
 
-/// Put due schedules in the order `owner` looks at them.
-pub(crate) fn order_due(owner: &str, mut due: Vec<DueSchedule>) -> Vec<ScheduleVersion> {
+/// Put what a look has found in the order in which `owner` should turn to it.
+pub(crate) fn order_due(
+    owner: &str,
+    asked: Vec<ScheduleVersion>,
+    mut due: Vec<DueSchedule>,
+) -> Vec<ScheduleVersion> {
+    // A request can wait on a schedule whose lease has lapsed since.
+    let keys: BTreeSet<Uuid> = asked.iter().map(|asked| asked.key).collect();
+    due.retain(|due| !keys.contains(&due.version.key));
     let first = bucket(&[owner.as_bytes()]);
     due.sort_by_key(|due| {
         let turn = (due.bucket - first).rem_euclid(SCHEDULE_WAKE_BUCKETS);
         (turn, due.wake_at)
     });
-    due.into_iter().map(|due| due.version).collect()
+    let due = due.into_iter().map(|due| due.version);
+    asked.into_iter().chain(due).collect()
 }
 
 fn bucket(parts: &[&[u8]]) -> i16 {
@@ -359,11 +389,14 @@ pub(crate) struct ScheduleColumns {
     pub(crate) lease_owner: Option<String>,
     pub(crate) lease_expires_at: Option<OffsetDateTime>,
     pub(crate) lease_epoch: i64,
+    pub(crate) asked_node: Option<i16>,
+    pub(crate) asked_at: Option<OffsetDateTime>,
 }
 
 impl ScheduleColumns {
     pub(crate) fn encode(head: &ScheduleHead) -> Result<Self> {
         let holder = head.lease.holder.as_ref();
+        let asked = holder.filter(|_| head.asked_at.is_some());
         Ok(Self {
             schedule_key: head.key,
             version: i64::try_from(head.version)?,
@@ -372,6 +405,8 @@ impl ScheduleColumns {
             lease_owner: holder.map(|holder| holder.owner.clone()),
             lease_expires_at: holder.map(|holder| holder.expires_at),
             lease_epoch: i64::try_from(head.lease.epoch)?,
+            asked_node: asked.map(|holder| node_number(&holder.owner)),
+            asked_at: head.asked_at,
         })
     }
 
@@ -390,6 +425,7 @@ impl ScheduleColumns {
                 holder,
                 epoch: u64::try_from(self.lease_epoch)?,
             },
+            asked_at: self.asked_at,
             store_time,
         })
     }
@@ -581,6 +617,7 @@ pub(crate) fn decide_create<'a>(
         version: 1,
         conflict_token: new.conflict_token,
         wake_at: Some(lease_end(&lease).unwrap_or(store_time)),
+        asked_at: None,
         lease,
         store_time,
     };
@@ -606,7 +643,7 @@ fn decide_repeated_create(
     if claim.is_none() {
         return Decision::Leave(ScheduleCreate::Created { head, claim });
     }
-    head.wake_at = lease_end(&head.lease);
+    head.claimed();
     let write = RowWrite::head(head.clone());
     Decision::write(write, ScheduleCreate::Created { head, claim })
 }
@@ -644,9 +681,16 @@ pub(crate) fn decide_accept<'a>(
     let claim = owner
         .filter(|_| !head.lease.is_held(now))
         .and_then(|owner| head.lease.claim(owner, now));
-    // With the lease the caller goes on by itself. Without it, some node must look.
-    let taken = claim.as_ref().and_then(|_| lease_end(&head.lease));
-    head.wake_at = Some(taken.unwrap_or(now));
+    if claim.is_some() {
+        // The caller goes on by itself.
+        head.claimed();
+    } else if head.lease.is_held(now) {
+        // Made due, it would stand in front of the schedules that other nodes may take.
+        head.asked_at.get_or_insert(now);
+    } else {
+        head.wake_at = Some(now);
+        head.asked_at = None;
+    }
     let write = RowWrite {
         head: head.clone(),
         record: None,
@@ -675,29 +719,38 @@ pub(crate) fn decide_claim(
     name: &ScheduleName,
     owner: &str,
     row: Option<ScheduleRow>,
-) -> Result<Decision<'static, RecordWrite<StoredSchedule>>> {
+) -> Decision<'static, Result<RecordWrite<StoredSchedule>>> {
     let Some(mut row) = row else {
-        return Ok(Decision::Leave(RecordWrite::NotFound));
+        return Decision::Leave(Ok(RecordWrite::NotFound));
     };
     if row.deleted {
-        let answer = RecordWrite::NotFound;
-        return Ok(if row.forgotten() {
+        let answer = Ok(RecordWrite::NotFound);
+        return if row.forgotten() {
             Decision::Remove(answer)
         } else {
             Decision::Leave(answer)
-        });
+        };
     }
+    let mut unclaimed = row.head.clone();
     let head = &mut row.head;
     if head.lease.claim(owner, head.store_time).is_none() {
-        return Ok(Decision::Leave(RecordWrite::Conflict));
+        return Decision::Leave(Ok(RecordWrite::Conflict));
     }
-    head.wake_at = lease_end(&head.lease);
+    head.claimed();
     let context = || format!("schedule {:?}", name.schedule_id);
-    // Decoded before the claim is written, so that a schedule this release can't read stays
-    // free for a node that can.
-    let schedule = row.decode(name).with_context(context)?;
-    let write = RowWrite::head(schedule.head.clone());
-    Ok(Decision::write(write, RecordWrite::Applied(schedule)))
+    match row.decode(name).with_context(context) {
+        Ok(schedule) => {
+            let write = RowWrite::head(schedule.head.clone());
+            Decision::write(write, Ok(RecordWrite::Applied(schedule)))
+        }
+        Err(error) => {
+            // Out of the way of the others, and free for a node that can read it.
+            let again = unclaimed.store_time + UNREADABLE_SCHEDULE_WAIT;
+            unclaimed.wake_at = unclaimed.wake_at.map(|wake_at| wake_at.max(again));
+            unclaimed.asked_at = None;
+            Decision::write(RowWrite::head(unclaimed), Err(error))
+        }
+    }
 }
 
 /// Renew a lease.
@@ -710,15 +763,11 @@ pub(crate) fn decide_renew(
         return Decision::Leave(RecordWrite::NotFound);
     };
     let mut head = row.head.clone();
-    let before = lease_end(&head.lease);
     if head.key != key || !head.lease.renew(claim, head.store_time) {
         return Decision::Leave(RecordWrite::Conflict);
     }
-    // A request has made the schedule due since the claim. If the renewal moved that time
-    // too, the driving node would never find it.
-    if head.wake_at == before {
-        head.wake_at = lease_end(&head.lease);
-    }
+    // `asked_at` stays. The renewal is no sign that the node has read the request.
+    head.wake_at = lease_end(&head.lease);
     Decision::write(RowWrite::head(head.clone()), RecordWrite::Applied(head))
 }
 
@@ -739,6 +788,8 @@ pub(crate) fn decide_commit<'a>(
     }
     head.version += 1;
     head.conflict_token = schedule.head.conflict_token;
+    // A request after the read would have changed the version.
+    head.asked_at = None;
     head.wake_at = match handover {
         ScheduleHandover::Keep => lease_end(&head.lease),
         ScheduleHandover::Release { wake_at } => {
@@ -777,6 +828,7 @@ pub(crate) fn decide_delete(
     }
     head.version += 1;
     head.lease.release();
+    head.asked_at = None;
     head.wake_at = Some(head.store_time + DELETED_SCHEDULE_KEPT);
     // Whoever deletes a schedule that can't be read wants to be rid of it, so that may not
     // fail for the same reason. Only a repeat of one of its requests is then a new request.
@@ -803,6 +855,13 @@ pub(crate) fn decide_delete(
 impl ScheduleHead {
     fn is_at(&self, key: Uuid, version: u64) -> bool {
         self.key == key && self.version == version
+    }
+
+    /// Follow a claim of the lease. Whoever makes one reads the row before going on, so no
+    /// request waits any more.
+    fn claimed(&mut self) {
+        self.wake_at = lease_end(&self.lease);
+        self.asked_at = None;
     }
 }
 

@@ -1154,10 +1154,11 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 30.10, 30.11_
 - [x] 26. Give schedules a durable form
   - [x] 26.1 Add the tables and the stored documents
-    - DONE. V140 to V142. `the_documents_keep_their_bytes` compares a full record,
+    - DONE. V140 to V143. `the_documents_keep_their_bytes` compares a full record,
       inbox and listing with literal bytes. `a_document_of_a_newer_release_is_told_from_a_damaged_one`,
-      `the_variants_keep_their_places` and `the_wake_buckets_keep_their_schedules`
-      pin the rest of the format. Property 33 is `a_stored_schedule_reads_back_as_written`.
+      `the_variants_keep_their_places`, `the_wake_buckets_keep_their_schedules` and
+      `a_node_keeps_its_number` pin the rest of the format.
+      `the_longest_ids_fit_every_key` computes the size of every key and index entry. Property 33 is `a_stored_schedule_reads_back_as_written`.
     - _Requirements: 30.12_
   - [x] 26.2 Store large values once, beside the row
     - DONE. `a_write_adds_what_is_new_and_removes_what_is_left` checks which values
@@ -1176,9 +1177,15 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 30.13, 30.14, 30.18_
   - [x] 26.4 Find due schedules in bounded time
     - DONE. `a_look_among_many_due_schedules_is_bounded` looks among 10,000 due
-      schedules. The contract finds a schedule behind 16 that can't be read, and
-      behind 16 that the looking node drives itself. On DSQL
-      it checks that the plan reads one range of `idx_schedule_wake` for each bucket.
+      schedules. The contract finds a schedule behind 16 that can't be read, once each
+      has been tried, and behind 16 that a node drives and has requests for. Of 65
+      requests it finds the 64 that wait the longest. On DSQL it checks the plans of both
+      looks: one range of `idx_schedule_wake` for each bucket and one of
+      `idx_schedule_asked`, with no filter, and no step that reads more rows than its
+      limit.
+      `a_schedule_that_can_not_be_read_is_put_off_and_not_claimed` checks the minute, and
+      `a_schedule_comes_due_by_itself_when_its_node_dies` the end of a lease that nobody
+      gave up. The live run does the same against the clock of a cluster.
     - _Requirements: 30.15_
   - [x] 26.5 Keep the requests of a deleted schedule
     - DONE. The contract repeats each request after a delete and after a new create,

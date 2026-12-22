@@ -30,11 +30,12 @@ use crate::{
     record_lease::{LeaseClaim, RecordWrite},
     schedule::{
         AcceptedChange, Decision, DueSchedule, ListedSchedule, NewSchedule, RowRead, RowWrite,
-        SCHEDULE_DUE_PER_BUCKET, SCHEDULE_LIST_LIMIT, SCHEDULE_WAKE_BUCKETS, ScheduleColumns,
-        ScheduleCreate, ScheduleDocuments, ScheduleHandover, ScheduleHead, ScheduleLoad,
-        ScheduleName, ScheduleRepository, ScheduleRow, ScheduleVersion, StoredSchedule, ValueParts,
-        decide_accept, decide_claim, decide_commit, decide_create, decide_delete, decide_renew,
-        decode_listing, fill_values, order_due, read_schedule, wake_bucket,
+        SCHEDULE_ASKED_LIMIT, SCHEDULE_DUE_PER_BUCKET, SCHEDULE_LIST_LIMIT, SCHEDULE_WAKE_BUCKETS,
+        ScheduleColumns, ScheduleCreate, ScheduleDocuments, ScheduleHandover, ScheduleHead,
+        ScheduleLoad, ScheduleName, ScheduleRepository, ScheduleRow, ScheduleVersion,
+        StoredSchedule, ValueParts, decide_accept, decide_claim, decide_commit, decide_create,
+        decide_delete, decide_renew, decode_listing, fill_values, node_number, order_due,
+        read_schedule, wake_bucket,
     },
     value_parts::numbered_parts,
 };
@@ -44,33 +45,48 @@ use crate::{
 const WRITE_ATTEMPTS: usize = 8;
 
 const SELECT_HEAD: &str = "SELECT schedule_key, version, conflict_token, wake_at,
-            lease_owner, lease_expires_at, lease_epoch,
+            lease_owner, lease_expires_at, lease_epoch, asked_node, asked_at,
             octet_length(record_data) = 0 AS deleted, now() AS store_time
      FROM tokeira_schedule
      WHERE namespace_id = $1 AND schedule_id = $2";
 
 const SELECT_ROW: &str = "SELECT schedule_key, version, conflict_token, wake_at,
-            lease_owner, lease_expires_at, lease_epoch, record_data, inbox_data, list_data,
+            lease_owner, lease_expires_at, lease_epoch, asked_node, asked_at,
+            record_data, inbox_data, list_data,
             octet_length(record_data) = 0 AS deleted, now() AS store_time
      FROM tokeira_schedule
      WHERE namespace_id = $1 AND schedule_id = $2";
 
 /// One range of `idx_schedule_wake` for each bucket. A single range over all of them would
 /// have to read every due row to find the earliest.
+///
+/// The range is the only condition. DSQL stops reading at the limit when it can test every
+/// condition in the index, and with one that it can't, on the lease for example, it reads
+/// and looks up all that is due. A schedule that nobody may take has a later wake time
+/// instead.
 pub(crate) static SELECT_DUE: LazyLock<String> = LazyLock::new(|| {
     let bucket = |bucket| {
         format!(
             "(SELECT wake_bucket, wake_at, namespace_id, schedule_id, schedule_key, version
               FROM tokeira_schedule
               WHERE wake_bucket = {bucket}::SMALLINT AND wake_at <= now()
-                AND (lease_owner IS NULL OR lease_owner = $1 OR lease_expires_at <= now())
-                AND NOT (schedule_key = ANY($2))
               ORDER BY wake_at
               LIMIT {SCHEDULE_DUE_PER_BUCKET})"
         )
     };
     let buckets: Vec<_> = (0..SCHEDULE_WAKE_BUCKETS).map(bucket).collect();
     buckets.join(" UNION ALL ")
+});
+
+/// One range of `idx_schedule_asked`. The name isn't a condition, for the same reason.
+pub(crate) static SELECT_ASKED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT namespace_id, schedule_id, schedule_key, version, lease_owner
+         FROM tokeira_schedule
+         WHERE asked_node = $1
+         ORDER BY asked_at
+         LIMIT {SCHEDULE_ASKED_LIMIT}"
+    )
 });
 
 /// Schedules sharing the server's DSQL connection director.
@@ -107,6 +123,8 @@ impl DsqlScheduleRepository {
             lease_owner: row.try_get("lease_owner")?,
             lease_expires_at: row.try_get("lease_expires_at")?,
             lease_epoch: row.try_get("lease_epoch")?,
+            asked_node: row.try_get("asked_node")?,
+            asked_at: row.try_get("asked_at")?,
         };
         let head = columns.decode(row.try_get("store_time")?)?;
         let documents = if whole {
@@ -153,9 +171,10 @@ impl DsqlScheduleRepository {
                 "UPDATE tokeira_schedule
                  SET schedule_key = $3, version = $4, conflict_token = $5, wake_at = $6,
                      lease_owner = $7, lease_expires_at = $8, lease_epoch = $9,
-                     record_data = coalesce($10, record_data),
-                     inbox_data = coalesce($11, inbox_data),
-                     list_data = coalesce($12, list_data),
+                     asked_node = $10, asked_at = $11,
+                     record_data = coalesce($12, record_data),
+                     inbox_data = coalesce($13, inbox_data),
+                     list_data = coalesce($14, list_data),
                      updated_at = now()
                  WHERE namespace_id = $1 AND schedule_id = $2",
             )
@@ -163,9 +182,9 @@ impl DsqlScheduleRepository {
             sqlx::query(
                 "INSERT INTO tokeira_schedule
                  (namespace_id, schedule_id, schedule_key, version, conflict_token, wake_at,
-                  lease_owner, lease_expires_at, lease_epoch, record_data, inbox_data,
-                  list_data, wake_bucket)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                  lease_owner, lease_expires_at, lease_epoch, asked_node, asked_at, record_data,
+                  inbox_data, list_data, wake_bucket)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
             )
         };
         let query = query
@@ -178,6 +197,8 @@ impl DsqlScheduleRepository {
             .bind(&columns.lease_owner)
             .bind(columns.lease_expires_at)
             .bind(columns.lease_epoch)
+            .bind(columns.asked_node)
+            .bind(columns.asked_at)
             .bind(&write.record)
             .bind(&write.inbox)
             .bind(&write.listing);
@@ -293,6 +314,17 @@ impl DsqlScheduleRepository {
         bail!("schedule {:?} kept changing", name.schedule_id)
     }
 
+    fn found(row: &PgRow) -> Result<ScheduleVersion> {
+        Ok(ScheduleVersion {
+            name: ScheduleName {
+                namespace_id: NamespaceId(row.try_get("namespace_id")?),
+                schedule_id: row.try_get("schedule_id")?,
+            },
+            key: row.try_get("schedule_key")?,
+            version: u64::try_from(row.try_get::<i64, _>("version")?)?,
+        })
+    }
+
     fn listed(row: &PgRow) -> Result<ListedSchedule> {
         Ok(ListedSchedule {
             schedule_id: row.try_get("schedule_id")?,
@@ -365,14 +397,22 @@ impl ScheduleRepository for DsqlScheduleRepository {
         .await
     }
 
-    async fn due_schedules(&self, owner: &str, left_out: &[Uuid]) -> Result<Vec<ScheduleVersion>> {
+    async fn due_schedules(&self, owner: &str) -> Result<Vec<ScheduleVersion>> {
         in_operation(
             tracing::debug_span!("dsql.schedule.due_schedules"),
             async move {
                 let mut permit = self.director.acquire(DbClass::Read).await?;
+                let mut asked = Vec::new();
+                for row in sqlx::query(SELECT_ASKED.as_str())
+                    .bind(node_number(owner))
+                    .fetch_all(permit.connection()?)
+                    .await?
+                {
+                    if row.try_get::<Option<&str>, _>("lease_owner")? == Some(owner) {
+                        asked.push(Self::found(&row)?);
+                    }
+                }
                 let due = sqlx::query(SELECT_DUE.as_str())
-                    .bind(owner)
-                    .bind(left_out)
                     .fetch_all(permit.connection()?)
                     .await?
                     .iter()
@@ -380,18 +420,11 @@ impl ScheduleRepository for DsqlScheduleRepository {
                         Ok(DueSchedule {
                             bucket: row.try_get("wake_bucket")?,
                             wake_at: row.try_get("wake_at")?,
-                            version: ScheduleVersion {
-                                name: ScheduleName {
-                                    namespace_id: NamespaceId(row.try_get("namespace_id")?),
-                                    schedule_id: row.try_get("schedule_id")?,
-                                },
-                                key: row.try_get("schedule_key")?,
-                                version: u64::try_from(row.try_get::<i64, _>("version")?)?,
-                            },
+                            version: Self::found(row)?,
                         })
                     })
                     .collect::<Result<_>>()?;
-                Ok(order_due(owner, due))
+                Ok(order_due(owner, asked, due))
             },
         )
         .await
@@ -405,10 +438,10 @@ impl ScheduleRepository for DsqlScheduleRepository {
         in_operation(
             tracing::debug_span!("dsql.schedule.claim_schedule"),
             self.write(DbClass::Control, name, RowRead::Values, |row, _| {
-                decide_claim(name, owner, row)
+                Ok(decide_claim(name, owner, row))
             }),
         )
-        .await
+        .await?
     }
 
     async fn renew_schedule(

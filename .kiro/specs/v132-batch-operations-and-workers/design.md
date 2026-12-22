@@ -223,16 +223,18 @@ refusal.
 
 #### The record
 
-A batch is a row of `tokeira_batch_operation`, keyed by namespace and job ID
-(`crates/tokeira-storage/src/batch_operation.rs`).
+A batch is a row of `tokeira_batch_operation`, keyed by the namespace and the SHA-256 of
+the job ID (`crates/tokeira-storage/src/batch_operation.rs`). `1.32.0` allows a job ID of
+1,000 bytes, and DSQL refuses a key as large as that. The ID itself is an ordinary column,
+stored whole. Each read and write of one job compares it with the ID that was asked for,
+and fails if they differ, so no job can be taken for another.
 
 - **The request** never changes. It is the encoded `StartBatchOperationRequest` with the
   starter's identity and principal. A request may be larger than the 1 MiB a DSQL value
   can hold, so it is split as run values are: the first part in the row, the rest in
   `tokeira_batch_operation_part`. The row and its parts are written, and deleted, in one
-  transaction. Only the Working_Node and describe read the request. A DSQL key holds at
-  most 1 KiB, and a job ID may take 1,000 bytes of it, so the parts are keyed by the
-  batch's incarnation and not by its name.
+  transaction. Only the Working_Node and describe read the request. The parts are keyed by
+  the batch's incarnation and not by its name.
 - **The progress** is a small value beside it: state, times, counts, and the cursor,
   which is where the next page begins. A page, a stop and a renewal never rewrite the
   request.
@@ -412,8 +414,8 @@ target or setting of its own.
   empty while no batch runs. A running batch costs one write a page, one renewal every 10
   seconds and one small read a second. A target on another node costs that node one small
   read.
-- **List** reads all records of the namespace for each page, since the table is ordered
-  by job ID and the answer by time. It reads 1,000 at a time and no requests. A
+- **List** reads all records of the namespace for each page, since the table isn't ordered
+  by time and the answer is. It reads 1,000 at a time and no requests. A
   namespace has as many records as it had batches within its retention.
 - **Memory.** A batch holds its request and one page of targets, however many it has.
 - **A node's start** waits for nothing here. Both of its first looks run in the

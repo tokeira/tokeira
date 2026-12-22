@@ -19,8 +19,8 @@ use crate::{
         BatchOperationColumns, BatchOperationCreate, BatchOperationId, BatchOperationKey,
         BatchOperationPage, BatchOperationRecord, BatchOperationRepository, BatchOperationState,
         BatchOperationVersion, BatchPart, BatchStop, NewBatchOperation, StoredBatchOperation,
-        StoredBatchRequest, StoredBatchStop, decode_request, encode_request, join_stop, new_row,
-        store_stop,
+        StoredBatchRequest, StoredBatchStop, check_job, decode_request, encode_request, job_key,
+        join_stop, new_row, store_stop,
     },
     record_lease::{LeaseAfterWrite, LeaseClaim, RecordWrite},
     value_parts::{join, numbered_parts, split},
@@ -29,6 +29,7 @@ use crate::{
 /// A job's row.
 #[derive(Clone, Debug)]
 pub(super) struct BatchRow {
+    job_id: String,
     /// The record's, for finding the job's parts.
     incarnation: Uuid,
     columns: BatchOperationColumns,
@@ -36,12 +37,35 @@ pub(super) struct BatchRow {
     request_parts: Option<i32>,
 }
 
+/// A row's key, as in DSQL, so that both backends list jobs in the same order.
+pub(super) type BatchRowKey = (NamespaceId, String);
+
+fn row_key(key: &BatchOperationKey) -> BatchRowKey {
+    (key.namespace_id, job_key(&key.job_id))
+}
+
 /// A part's key: its job's incarnation, its value and its number.
 pub(super) type BatchPartKey = (Uuid, BatchPart, i32);
 
 impl BatchRow {
-    fn read(&self, key: &BatchOperationKey, now: OffsetDateTime) -> Result<StoredBatchOperation> {
-        self.columns.clone().decode(key.clone(), now)
+    fn read(&self, namespace_id: NamespaceId, now: OffsetDateTime) -> Result<StoredBatchOperation> {
+        self.columns.clone().decode(self.key(namespace_id), now)
+    }
+
+    /// Read the row that `key` has led to.
+    fn read_as(
+        &self,
+        key: &BatchOperationKey,
+        now: OffsetDateTime,
+    ) -> Result<StoredBatchOperation> {
+        check_job(key, self.read(key.namespace_id, now)?)
+    }
+
+    fn key(&self, namespace_id: NamespaceId) -> BatchOperationKey {
+        BatchOperationKey {
+            namespace_id,
+            job_id: self.job_id.clone(),
+        }
     }
 }
 
@@ -53,7 +77,7 @@ impl StoreState {
             .collect()
     }
 
-    fn remove_batch(&mut self, key: &BatchOperationKey) {
+    fn remove_batch(&mut self, key: &BatchRowKey) {
         if let Some(row) = self.batch_operations.remove(key) {
             self.batch_operation_parts
                 .retain(|(owner, _, _), _| *owner != row.incarnation);
@@ -67,10 +91,10 @@ impl StoreState {
         now: OffsetDateTime,
         change: impl FnOnce(&mut StoredBatchOperation) -> bool,
     ) -> Result<RecordWrite<StoredBatchOperation>> {
-        let Some(stored) = self.batch_operations.get_mut(key) else {
+        let Some(stored) = self.batch_operations.get_mut(&row_key(key)) else {
             return Ok(RecordWrite::NotFound);
         };
-        let mut row = stored.read(key, now)?;
+        let mut row = stored.read_as(key, now)?;
         if !change(&mut row) {
             return Ok(RecordWrite::Conflict);
         }
@@ -92,8 +116,23 @@ impl InMemoryStore {
     /// Make a job's record one that no release so far can read.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn damage_batch_operation(&self, key: &BatchOperationKey) {
-        if let Some(row) = self.inner.lock().await.batch_operations.get_mut(key) {
+        if let Some(row) = self
+            .inner
+            .lock()
+            .await
+            .batch_operations
+            .get_mut(&row_key(key))
+        {
             row.columns.record_data[0] = u8::MAX;
+        }
+    }
+
+    /// Put another job's ID in the row that `key` leads to.
+    #[cfg(test)]
+    pub(crate) async fn misplace_batch_operation(&self, key: &BatchOperationKey, job_id: &str) {
+        let mut store = self.inner.lock().await;
+        if let Some(row) = store.batch_operations.get_mut(&row_key(key)) {
+            row.job_id = job_id.to_owned();
         }
     }
 
@@ -101,7 +140,12 @@ impl InMemoryStore {
     #[cfg(any(test, feature = "test-support"))]
     pub async fn lapse_batch_operation_lease(&self, key: &BatchOperationKey) {
         let now = self.clock.now();
-        if let Some(row) = self.inner.lock().await.batch_operations.get_mut(key)
+        if let Some(row) = self
+            .inner
+            .lock()
+            .await
+            .batch_operations
+            .get_mut(&row_key(key))
             && row.columns.lease_expires_at.is_some()
         {
             row.columns.lease_expires_at = Some(now);
@@ -112,7 +156,7 @@ impl InMemoryStore {
     /// `wanted` picks at this moment.
     async fn batch_page(
         &self,
-        start: Bound<BatchOperationKey>,
+        start: Bound<BatchRowKey>,
         namespace: Option<NamespaceId>,
         limit: usize,
         wanted: impl Fn(&BatchOperationColumns, OffsetDateTime) -> bool,
@@ -123,10 +167,10 @@ impl InMemoryStore {
             .await
             .batch_operations
             .range((start, Bound::Unbounded))
-            .take_while(|(key, _)| namespace.is_none_or(|id| key.namespace_id == id))
+            .take_while(|((id, _), _)| namespace.is_none_or(|namespace| namespace == *id))
             .filter(|(_, row)| wanted(&row.columns, now))
             .take(limit)
-            .map(|(key, row)| (key.clone(), row.read(key, now)))
+            .map(|((id, _), row)| (row.key(*id), row.read(*id, now)))
             .collect()
     }
 }
@@ -140,8 +184,8 @@ impl BatchOperationRepository for InMemoryStore {
         let now = self.clock.now();
         let request = encode_request(&batch.request)?;
         let mut store = self.inner.lock().await;
-        if let Some(existing) = store.batch_operations.get(&batch.key) {
-            let existing = existing.read(&batch.key, now)?;
+        if let Some(existing) = store.batch_operations.get(&row_key(&batch.key)) {
+            let existing = existing.read_as(&batch.key, now)?;
             return Ok(if existing.record.incarnation == batch.record.incarnation {
                 BatchOperationCreate::Created(existing)
             } else {
@@ -156,8 +200,9 @@ impl BatchOperationRepository for InMemoryStore {
             store.batch_operation_parts.insert(key, data.to_vec());
         }
         store.batch_operations.insert(
-            batch.key.clone(),
+            row_key(&batch.key),
             BatchRow {
+                job_id: batch.key.job_id.clone(),
                 incarnation,
                 columns: BatchOperationColumns::encode(&row)?,
                 request_data: split.first.to_vec(),
@@ -173,8 +218,8 @@ impl BatchOperationRepository for InMemoryStore {
     ) -> Result<Option<StoredBatchOperation>> {
         let now = self.clock.now();
         let store = self.inner.lock().await;
-        let row = store.batch_operations.get(key);
-        row.map(|row| row.read(key, now)).transpose()
+        let row = store.batch_operations.get(&row_key(key));
+        row.map(|row| row.read_as(key, now)).transpose()
     }
 
     async fn load_batch_request(
@@ -183,7 +228,7 @@ impl BatchOperationRepository for InMemoryStore {
     ) -> Result<Option<(StoredBatchOperation, StoredBatchRequest)>> {
         let now = self.clock.now();
         let store = self.inner.lock().await;
-        let Some(row) = store.batch_operations.get(key) else {
+        let Some(row) = store.batch_operations.get(&row_key(key)) else {
             return Ok(None);
         };
         let request = join(
@@ -192,16 +237,16 @@ impl BatchOperationRepository for InMemoryStore {
             row.request_parts,
             store.batch_parts(row.incarnation, BatchPart::Request),
         )?;
-        Ok(Some((row.read(key, now)?, decode_request(&request)?)))
+        Ok(Some((row.read_as(key, now)?, decode_request(&request)?)))
     }
 
     async fn load_batch_stop(&self, key: &BatchOperationKey) -> Result<Option<BatchStop>> {
         let now = self.clock.now();
         let store = self.inner.lock().await;
-        let Some(row) = store.batch_operations.get(key) else {
+        let Some(row) = store.batch_operations.get(&row_key(key)) else {
             return Ok(None);
         };
-        match row.read(key, now)?.record.stop {
+        match row.read_as(key, now)?.record.stop {
             None => Ok(None),
             Some(StoredBatchStop::Inline(stop)) => Ok(Some(stop)),
             Some(StoredBatchStop::InParts(count)) => {
@@ -216,14 +261,7 @@ impl BatchOperationRepository for InMemoryStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<StoredBatchOperation>> {
-        let from = |job_id: &str| BatchOperationKey {
-            namespace_id,
-            job_id: job_id.to_owned(),
-        };
-        let start = after.map_or_else(
-            || Bound::Included(from("")),
-            |after| Bound::Excluded(from(after)),
-        );
+        let start = Bound::Excluded((namespace_id, job_key(after.unwrap_or_default())));
         self.batch_page(start, Some(namespace_id), limit, |_, _| true)
             .await
             .into_iter()
@@ -236,7 +274,7 @@ impl BatchOperationRepository for InMemoryStore {
         after: Option<&BatchOperationKey>,
         limit: usize,
     ) -> Result<BatchOperationPage> {
-        let start = after.cloned().map_or(Bound::Unbounded, Bound::Excluded);
+        let start = after.map_or(Bound::Unbounded, |after| Bound::Excluded(row_key(after)));
         let rows = self.batch_page(start, None, limit, |_, _| true).await;
         Ok(BatchOperationPage::new(rows, limit))
     }
@@ -246,7 +284,7 @@ impl BatchOperationRepository for InMemoryStore {
         after: Option<&BatchOperationKey>,
         limit: usize,
     ) -> Result<BatchOperationPage> {
-        let start = after.cloned().map_or(Bound::Unbounded, Bound::Excluded);
+        let start = after.map_or(Bound::Unbounded, |after| Bound::Excluded(row_key(after)));
         let unheld = |row: &BatchOperationColumns, now| {
             row.state == BatchOperationState::Running.to_db()
                 && row
@@ -325,13 +363,13 @@ impl BatchOperationRepository for InMemoryStore {
         let now = self.clock.now();
         let key = &expected.id.key;
         let mut store = self.inner.lock().await;
-        let Some(row) = store.batch_operations.get(key) else {
+        let Some(row) = store.batch_operations.get(&row_key(key)) else {
             return Ok(RecordWrite::NotFound);
         };
-        if !row.read(key, now)?.matches(expected) {
+        if !row.read_as(key, now)?.matches(expected) {
             return Ok(RecordWrite::Conflict);
         }
-        store.remove_batch(key);
+        store.remove_batch(&row_key(key));
         Ok(RecordWrite::Applied(()))
     }
 
@@ -344,7 +382,7 @@ impl BatchOperationRepository for InMemoryStore {
         let keys: Vec<_> = store
             .batch_operations
             .keys()
-            .filter(|key| key.namespace_id == namespace_id)
+            .filter(|(id, _)| *id == namespace_id)
             .take(limit)
             .cloned()
             .collect();

@@ -299,7 +299,6 @@ pub(crate) enum ActivityRetryBackoff {
 /// tracking entry's flag, which only helps deliver a cancel to a heartbeat.
 pub(crate) fn activity_retry_decision(
     activity: &tokeira_kernel::ActivityState,
-    retry_policy: Option<&RetryPolicy>,
     failure: &crate::retry::ActivityFailure,
     now: OffsetDateTime,
 ) -> ActivityRetryDecision {
@@ -308,7 +307,7 @@ pub(crate) fn activity_retry_decision(
     // schedule-to-close timeout failures → TIMEOUT, all before
     // retryability and the backoff
     // (service/history/workflow/mutable_state_impl.go:6770-6796 @ v1.32.0).
-    let Some(policy) = retry_policy else {
+    let Some(policy) = activity.retry_policy.as_ref() else {
         return ActivityRetryDecision::Terminal(RetryState::RetryPolicyNotSet);
     };
     if activity.cancel_requested {
@@ -759,7 +758,7 @@ where
         request: RequestContext,
     ) -> Result<CommitResult> {
         let activity_id = token.activity_id.clone();
-        let (_, _, home) = self
+        let (_, home) = self
             .validate_activity_token(&token)
             .await
             .inspect_err(|_| {
@@ -922,23 +921,17 @@ where
         worker_identity: Option<WorkerIdentity>,
         request: RequestContext,
     ) -> Result<()> {
-        let (activity, workflow_retry_policy, home) =
-            match self.validate_activity_token(&token).await {
-                Ok(validated) => validated,
-                Err(error) => {
-                    runtime_metrics::record_activity_task_failed(OutcomeLabel::Rejected);
-                    return Err(error);
-                }
-            };
+        let (activity, home) = match self.validate_activity_token(&token).await {
+            Ok(validated) => validated,
+            Err(error) => {
+                runtime_metrics::record_activity_task_failed(OutcomeLabel::Rejected);
+                return Err(error);
+            }
+        };
         let activity_id = token.activity_id.clone();
-        let retry_policy = activity.retry_policy.clone().or(workflow_retry_policy);
 
-        let decision = activity_retry_decision(
-            &activity,
-            retry_policy.as_ref(),
-            &failure_classification,
-            self.clock.now(),
-        );
+        let decision =
+            activity_retry_decision(&activity, &failure_classification, self.clock.now());
 
         let retry_state = match decision {
             ActivityRetryDecision::Retry {
@@ -1040,7 +1033,7 @@ where
         request: RequestContext,
     ) -> Result<CommitResult> {
         let activity_id = token.activity_id.clone();
-        let (_, _, home) = self.validate_activity_token(&token).await?;
+        let (_, home) = self.validate_activity_token(&token).await?;
         let result = self
             .submit_activity_response(
                 &token,
@@ -2458,7 +2451,7 @@ where
     async fn validate_activity_token(
         &self,
         token: &ActivityTaskToken,
-    ) -> Result<(tokeira_kernel::ActivityState, Option<RetryPolicy>, ShardId)> {
+    ) -> Result<(tokeira_kernel::ActivityState, ShardId)> {
         self.ready().await?;
         let LoadedRun::Existing(state) = self.repo.load_run(token.run_key).await? else {
             return Err(ActivityTaskNotFound {
@@ -2479,11 +2472,7 @@ where
         if token.shard_epoch != self.shard_epoch_for_completion(&state).await? {
             return Err(anyhow!("activity shard epoch mismatch"));
         }
-        Ok((
-            activity,
-            state.retry_policy.clone(),
-            self.execution_home(&state),
-        ))
+        Ok((activity, self.execution_home(&state)))
     }
 
     /// Re-dispatch an activity at its next attempt after a retryable failure.
@@ -3522,7 +3511,18 @@ pub(crate) mod tests {
         repo: &InMemoryStore,
         details: Option<Payloads>,
     ) -> (WorkflowState, ActivityTaskToken, QueueKey) {
+        seed_started_with_policies(runtime, repo, details, Some(retry_policy()), None).await
+    }
+
+    async fn seed_started_with_policies(
+        runtime: &TokeiraRuntime<InMemoryStore>,
+        repo: &InMemoryStore,
+        details: Option<Payloads>,
+        policy: Option<RetryPolicy>,
+        workflow: Option<RetryPolicy>,
+    ) -> (WorkflowState, ActivityTaskToken, QueueKey) {
         let mut state = open_state(None);
+        state.retry_policy = workflow;
         let count = runtime.shard_owner.read().unwrap().shard_count();
         if count > 1 {
             let home = runtime.execution_home(&state);
@@ -3553,7 +3553,7 @@ pub(crate) mod tests {
             retired_input: Default::default(),
             retired_header: Default::default(),
             attempt: 1,
-            retry_policy: Some(retry_policy()),
+            retry_policy: policy,
             schedule_to_close_timeout: Some(Duration::minutes(5)),
             schedule_to_start_timeout: Some(Duration::seconds(30)),
             start_to_close_timeout: Some(Duration::minutes(1)),
@@ -4735,6 +4735,81 @@ pub(crate) mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_free_activity_failure_ignores_workflow_retries() {
+        assert_policy_free_activity(false).await;
+    }
+
+    #[tokio::test]
+    async fn policy_free_activity_timeout_ignores_workflow_retries() {
+        assert_policy_free_activity(true).await;
+    }
+
+    async fn assert_policy_free_activity(timeout: bool) {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = quiet_runtime(repo.clone());
+        let (state, token, _) =
+            seed_started_with_policies(&runtime, &repo, None, None, Some(retry_policy())).await;
+        let run = token.run_key;
+        if timeout {
+            let activity = &state.activities[&token.activity_id];
+            let deps = runtime.activity_retry_deps();
+            deps.tracking
+                .insert(crate::activity_timeout::ActivityTrackingEntry {
+                    timeouts: None,
+                    run_key: run,
+                    shard_id: runtime.execution_home(&state),
+                    activity_id: token.activity_id,
+                    original_scheduled_at: activity.scheduled_at,
+                    last_dispatched_at: activity.scheduled_at,
+                    started_at: activity.started_at,
+                    last_heartbeat_at: None,
+                    cancel_requested: false,
+                });
+            crate::activity_timeout::scan_activity_timeouts_at(
+                &deps,
+                None,
+                &runtime.lanes,
+                runtime.lanes.len(),
+                &ActivityTimeoutScannerConfig::default(),
+                activity.scheduled_at + Duration::seconds(15),
+            )
+            .await;
+        } else {
+            runtime
+                .fail_activity_task(
+                    token,
+                    payload(b"retryable"),
+                    crate::retry::ActivityFailure::Other,
+                    None,
+                    None,
+                    response_request("fail"),
+                )
+                .await
+                .unwrap();
+        }
+        let events = history_kinds(&repo, run).await;
+        assert!(
+            events.iter().any(|event| matches!(
+                (timeout, event),
+                (
+                    true,
+                    HistoryEventKind::ActivityTaskTimedOut {
+                        retry_state: RetryState::RetryPolicyNotSet,
+                        ..
+                    }
+                ) | (
+                    false,
+                    HistoryEventKind::ActivityTaskFailed {
+                        retry_state: RetryState::RetryPolicyNotSet,
+                        ..
+                    }
+                )
+            )),
+            "timeout={timeout} {events:?}"
         );
     }
 
@@ -6704,7 +6779,7 @@ pub(crate) mod tests {
             // The lane now caches the image in which the first attempt runs.
             signal_through_the_lane(&runtime, token.run_key, "before").await;
 
-            let (_, _, home) = runtime
+            let (_, home) = runtime
                 .validate_activity_token(&token)
                 .await
                 .expect("the read before the lane accepts the running attempt");

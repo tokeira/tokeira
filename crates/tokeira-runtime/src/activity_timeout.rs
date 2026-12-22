@@ -1000,10 +1000,6 @@ pub(crate) async fn scan_activity_timeouts_at<R: RunRepository + 'static>(
             continue;
         };
 
-        let retry_policy = activity
-            .retry_policy
-            .clone()
-            .or_else(|| state.retry_policy.clone());
         // A firing timeout runs the retry machinery FIRST; only a terminal
         // retry state resolves the activity to its workflow
         // (`processSingleActivityTimeoutTask`,
@@ -1015,7 +1011,6 @@ pub(crate) async fn scan_activity_timeouts_at<R: RunRepository + 'static>(
         // retrypolicy.TimeoutFailureTypePrefix @ v1.31.0).
         let retry_state = match activity_retry_decision(
             &activity,
-            retry_policy.as_ref(),
             &crate::retry::ActivityFailure::Timeout(proto_timeout_type(violation) as i32),
             now,
         ) {

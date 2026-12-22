@@ -3937,6 +3937,63 @@ fn unpause_activity_unknown_activity() {
     assert_eq!(reject, Reject::UnknownActivity("missing".into()));
 }
 
+fn reset_with_original_policy(policy: Option<RetryPolicy>) -> ResetActivityRequest {
+    let mut request = make_reset_activity_request("a");
+    request.restore_original_options = true;
+    request.original_options.insert(
+        "a".into(),
+        tokeira_kernel::ActivityOriginalOptions {
+            task_queue: TaskQueueName("original".into()),
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: Some(Duration::minutes(1)),
+            heartbeat_timeout: None,
+            retry_policy: policy,
+            priority: None,
+        },
+    );
+    request
+}
+
+#[test]
+fn reset_activity_preserves_absent_policy_on_an_internal_schedule() {
+    let state = make_open_state_with_activity("a");
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::ResetActivity(reset_with_original_policy(None)),
+        )
+        .unwrap();
+    let reset = &transition.next_state.activities["a"];
+    assert!(reset.retry_policy.is_none());
+    assert_eq!(reset.task_queue.0, "original");
+}
+
+#[test]
+fn reset_activity_keeps_current_non_retryable_error_types() {
+    let mut state = make_open_state_with_activity("a");
+    let request = reset_with_original_policy(Some(retry_policy()));
+    let current = vec!["changed".to_owned()];
+    state.activities.get_mut("a").unwrap().retry_policy = Some(RetryPolicy {
+        initial_interval: Duration::seconds(3),
+        backoff_coefficient: 1.5,
+        maximum_interval: None,
+        maximum_attempts: 9,
+        non_retryable_error_types: current.clone(),
+    });
+    let transition = kernel()
+        .apply(LoadedRun::Existing(state), Command::ResetActivity(request))
+        .unwrap();
+    let expected = RetryPolicy {
+        non_retryable_error_types: current,
+        ..retry_policy()
+    };
+    assert_eq!(
+        transition.next_state.activities["a"].retry_policy.as_ref(),
+        Some(&expected)
+    );
+}
+
 #[test]
 fn reset_activity_happy_path() {
     let mut state = make_open_state_with_activity("activity-1");

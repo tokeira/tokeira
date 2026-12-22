@@ -2033,13 +2033,6 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::DescribeNamespaceResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        if req.namespace.is_empty() && req.id.is_empty() {
-            return Err(Status::invalid_argument(if req.weak_consistency {
-                "Namespace is not set on request."
-            } else {
-                "GetNamespace operation failed.  Both ID and Name are empty."
-            }));
-        }
         let edge_resp = self
             .inner
             .describe_namespace_in_view(&headers, &req.namespace, &req.id, req.weak_consistency)
@@ -7165,6 +7158,7 @@ mod tests {
         for weak in [false, true] {
             for mut denied in [
                 describe_by_name("other"),
+                describe_by_name(""),
                 describe_by_id(DESCRIBE_NAMESPACE_ID),
                 describe_by_id(UNKNOWN_NAMESPACE_ID),
             ] {
@@ -7181,14 +7175,7 @@ mod tests {
             empty.get_mut().weak_consistency = weak;
             let error = grpc.describe_namespace(empty).await.unwrap_err();
             assert_eq!(error.code(), tonic::Code::InvalidArgument);
-            assert_eq!(
-                error.message(),
-                if weak {
-                    "Namespace is not set on request."
-                } else {
-                    "GetNamespace operation failed.  Both ID and Name are empty."
-                }
-            );
+            assert_eq!(error.message(), "Namespace not set on request.");
             let mut both = describe_by_name("default");
             both.get_mut().id = DESCRIBE_NAMESPACE_ID.into();
             both.get_mut().weak_consistency = weak;

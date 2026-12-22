@@ -1670,6 +1670,18 @@ from the first attempt at second 0.
     (`service/history/workflow/mutable_state_impl.go:6804-6841`,
     `service/history/workflow/retry.go:108-111` and
     `service/history/workflow/timer_sequence.go:334-363 @ v1.32.0`).
+13. WHEN a caller supplies neither name nor ID to DescribeNamespace, the
+    server SHALL authorize the call first. IF authorized, the server SHALL
+    return `INVALID_ARGUMENT` with `Namespace not set on request.` in
+    both consistency modes.
+14. WHEN ResetActivity restores original options, it SHALL restore the
+    initial interval, maximum interval, backoff coefficient and maximum
+    attempts while keeping the current non-retryable error types.
+15. WHEN a workflow task schedules an activity without specifying a retry
+    policy, the server SHALL record the default policy on that activity.
+16. IF a stored activity has no retry policy, THEN a failure or timeout
+    SHALL end the activity with `RETRY_STATE_RETRY_POLICY_NOT_SET` even
+    if the workflow has a retry policy.
 
 ## Iteration and Feedback Notes
 

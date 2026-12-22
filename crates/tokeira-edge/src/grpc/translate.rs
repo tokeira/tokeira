@@ -5438,6 +5438,7 @@ pub fn completed_response_to_proto(
 }
 
 /// Render a description at the current time for callers without an injected clock.
+/// A plain description omits each activity's `expiration_time` and the run's `last_reset_time`.
 pub fn describe_response_to_proto(
     resp: WorkflowExecutionDescription,
 ) -> workflowservice::DescribeWorkflowExecutionResponse {

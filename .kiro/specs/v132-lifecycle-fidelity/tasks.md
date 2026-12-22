@@ -681,6 +681,17 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       scheduled event. Examples cover both edit directions, reset forks,
       repository read counts, storage compatibility and snapshots.
     - _Requirements: 29.2, 29.11, 29.12_
+  - [x] 12.8 Authorize DescribeNamespace before checking for missing keys.
+    - DONE. Both consistency modes cover denial and the exact validation error.
+    - _Requirements: 29.13_
+  - [x] 12.9 Keep retry exclusions when resetting activity options.
+    - DONE. Kernel tests cover all four numeric fields, the current exclusions
+      and an internal schedule without a policy.
+    - _Requirements: 29.14_
+  - [x] 12.10 Use only the activity policy for worker failures and timeouts.
+    - DONE. History checks cover the wire default and both terminal outcomes
+      for a policy-free activity with a retrying workflow.
+    - _Requirements: 29.15, 29.16_
 
 ## Task Dependency Graph
 
@@ -707,7 +718,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "11.1": ["10.2"], "11.2": ["11.1"], "11.3": ["11.1"], "11.4": ["11.2", "11.3"],
   "11.5": ["11.4"], "11.6": ["11.5"], "11.7": ["11.6"], "11.8": ["11.7"], "11.9": ["11.8"], "11.10": ["11.9"],
   "12.1": ["11.10"], "12.2": ["11.10"], "12.3": ["11.8"],
-  "12.4": [], "12.5": [], "12.6": ["11.8"], "12.7": ["12.1", "12.2"]
+  "12.4": [], "12.5": [], "12.6": ["11.8"], "12.7": ["12.1", "12.2"],
+  "12.8": ["12.4"], "12.9": ["12.7"], "12.10": ["12.7"]
 }
 ```
 

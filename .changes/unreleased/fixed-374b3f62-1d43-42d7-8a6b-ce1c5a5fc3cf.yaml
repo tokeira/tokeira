@@ -1,0 +1,5 @@
+kind: fixed
+body: ResetActivity keeps the current non-retryable error types when restoring the original retry intervals, backoff coefficient and attempt limit.
+time: 2026-12-21T23:42:09+00:00
+custom:
+    Slice: 374b3f62-1d43-42d7-8a6b-ce1c5a5fc3cf

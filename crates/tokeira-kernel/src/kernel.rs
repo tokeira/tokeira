@@ -1956,7 +1956,19 @@ impl BasicKernel {
                     activity.schedule_to_start_timeout = original.schedule_to_start_timeout;
                     activity.start_to_close_timeout = original.start_to_close_timeout;
                     activity.heartbeat_timeout = original.heartbeat_timeout;
-                    activity.retry_policy = original.retry_policy.clone();
+                    // Retry exclusions belong to the current activity. Reset
+                    // restores only the four numeric fields. Public schedules
+                    // have a policy, but an internal one can lack it
+                    // (service/history/workflow/activity.go:325-335 and
+                    // service/history/api/command_attr_validator.go:99-101 @ v1.32.0).
+                    if let (Some(current), Some(original)) =
+                        (&mut activity.retry_policy, &original.retry_policy)
+                    {
+                        current.initial_interval = original.initial_interval;
+                        current.maximum_interval = original.maximum_interval;
+                        current.backoff_coefficient = original.backoff_coefficient;
+                        current.maximum_attempts = original.maximum_attempts;
+                    }
                     // Restoring options invalidates their timers separately
                     // from any scheduled-reset regeneration
                     // (`ResetActivity`, activity.go:326-343 @ v1.31.0).

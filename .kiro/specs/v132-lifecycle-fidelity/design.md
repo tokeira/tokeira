@@ -411,6 +411,22 @@ Tokeira also defers republication to the timeout scanner when either live
 schedule deadline is due. This avoids racing a terminal timeout with
 another offer. The saved retry limit never gates dispatch.
 
+**Activity retries.** Each activity uses its own policy. A schedule
+command that omits it gets the default policy before history records the
+event. An internal activity with no policy ends on its first failure or
+timeout with `RETRY_STATE_RETRY_POLICY_NOT_SET`. For example, a workflow
+with five attempts cannot grant that activity a second attempt
+(`service/history/api/command_attr_validator.go:99-101,132-136` and
+`service/history/workflow/mutable_state_impl.go:6762-6775 @ v1.32.0`).
+
+ResetActivity restores the scheduled intervals, coefficient and maximum
+attempts. If the current policy excludes `InvalidOrder` and the scheduled
+policy excludes `InvalidAddress`, the reset keeps `InvalidOrder`.
+Temporal reads all four values directly from the scheduled policy, which
+is present on every public schedule. For an internal schedule without
+one, Tokeira leaves the retry fields alone
+(`service/history/workflow/activity.go:298-313,325-335 @ v1.32.0`).
+
 **Reset identity.** Only the fork reports its execution start as
 `last_reset_time`. A second reset reports the second fork's start. Temporal
 compares the copied original run ID with the current ID. Successors get
@@ -446,6 +462,14 @@ spaces after the first sentence in the SQL message
 (`service/frontend/namespace_handler.go:325-335,350-365`,
 `common/namespace/nsregistry/registry.go:335-342,355-362,725-745` and
 `common/persistence/sql/metadata.go:83-91 @ v1.32.0`).
+
+With neither key, authorization still comes first. An authorized
+`DescribeNamespace` with only `weak_consistency = true` receives
+`INVALID_ARGUMENT` with `Namespace not set on request.`. The same
+answer applies with the flag off because namespace state validation
+precedes the choice of store
+(`service/frontend/fx.go:285-305` and
+`common/rpc/interceptor/namespace_validator.go:35,202-217,235-244,266-273 @ v1.32.0`).
 
 **Nexus polling.** A worker registry forwarding header conveys no poll
 authority. Polls require a deadline and a permit. Registry forwarding

@@ -30,15 +30,17 @@ use tokeira_proto::{
 use tokeira_runtime::BatchOperationState;
 use tokeira_storage::{
     BatchCursor, BatchOperationCreate, BatchOperationKey, BatchOperationRecord,
-    BatchOperationRepository as _, BatchOperationType, NewBatchOperation, StoredBatchOperation,
-    StoredBatchRequest,
+    BatchOperationRepository as _, BatchOperationType, BatchStop, NewBatchOperation,
+    StoredBatchOperation, StoredBatchRequest,
 };
 use tokeira_types::{DEFAULT_NAMESPACE_ID, NamespaceId};
 use tokio::time::Instant;
 use tonic::Code;
+use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 use uuid::Uuid;
 
 use cluster::{Cluster, key, listed, queried, signal, signal_with};
+use peers::Warnings;
 use recording_runtime::{RecordedCall, RecordingRuntime};
 
 /// The workflows `wf-0000` and on that `range` covers.
@@ -403,6 +405,65 @@ async fn a_batch_whose_node_died_goes_on_elsewhere() {
     assert_eq!(nodes[0].progress("job").await, (State::Completed, 3, 3, 0));
 }
 
+/// Finished batches are kept for days, and there may be thousands. A takeover reads none
+/// of them, so they don't delay it.
+#[tokio::test(start_paused = true)]
+async fn finished_batches_delay_no_takeover() {
+    let (cluster, _) = Cluster::with_workflows(3).await;
+    for index in 0..5_000 {
+        let request = queried(&format!("done-{index}"), signal());
+        let row = left_behind(&cluster, DEFAULT_NAMESPACE_ID, request).await;
+        let stop = BatchStop {
+            reason: String::new(),
+            identity: String::new(),
+        };
+        let stopped = cluster
+            .store
+            .stop_batch_operation(&row.version(), &stop, cluster.now())
+            .await;
+        stopped.expect("stop").applied().expect("it runs");
+    }
+    let began = Instant::now();
+    left_behind(&cluster, DEFAULT_NAMESPACE_ID, queried("job", signal())).await;
+    let node = cluster.node("b", RecordingRuntime::default()).await;
+    // A look at all rows, a page a second, would pass the batch before its lease has
+    // lapsed, and come back too late.
+    tokio::time::sleep(Duration::from_secs(24)).await;
+    node.sweep();
+    node.runtime.arrived(1).await;
+    let waited = began.elapsed();
+    assert!(waited <= Duration::from_secs(40), "{waited:?}");
+    node.finish().await;
+    assert_eq!(cluster.touched(&node.runtime), names(0..3));
+    assert_eq!(node.progress("job").await, (State::Completed, 3, 3, 0));
+}
+
+/// A record that this release can't read, such as one of a newer release, is logged and
+/// left alone. Every batch behind it is still taken over.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_batch_delays_no_takeover() {
+    let warnings = Warnings::default();
+    let _logs = tracing_subscriber::registry()
+        .with(warnings.clone())
+        .set_default();
+    let (cluster, _) = Cluster::with_workflows(3).await;
+    left_behind(&cluster, DEFAULT_NAMESPACE_ID, queried("bad", signal())).await;
+    cluster.store.damage_batch_operation(&key("bad")).await;
+    let began = Instant::now();
+    left_behind(&cluster, DEFAULT_NAMESPACE_ID, queried("job", signal())).await;
+    let node = cluster.node("b", RecordingRuntime::default()).await;
+    node.sweep();
+    node.runtime.arrived(1).await;
+    assert!(began.elapsed() <= Duration::from_secs(40));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    // The look for old batches met it at the start, and the look for abandoned ones once
+    // its lease had lapsed. Nothing repeats that every ten seconds.
+    assert_eq!(warnings.0.load(Ordering::Relaxed), 2);
+    node.finish().await;
+    assert_eq!(cluster.touched(&node.runtime), names(0..3));
+    assert_eq!(node.progress("job").await, (State::Completed, 3, 3, 0));
+}
+
 /// A node that lost its lease without knowing it, because its clock or its network
 /// stood still, adds nothing to what the new owner does.
 #[tokio::test(start_paused = true)]
@@ -481,7 +542,7 @@ async fn a_large_request_outlives_its_node() {
 }
 
 /// A finished batch can be read for as long as its namespace keeps closed workflows,
-/// and then goes with all of its parts.
+/// and goes with all of its parts within ten minutes after that.
 #[tokio::test(start_paused = true)]
 async fn a_finished_batch_is_deleted_after_the_retention() {
     let (cluster, targets) = Cluster::with_workflows(1).await;
@@ -491,7 +552,13 @@ async fn a_finished_batch_is_deleted_after_the_retention() {
         .await
         .expect("start");
     a.finish().await;
-    assert!(cluster.store.batch_operation_part_count(&key("job")).await > 0);
+    let stored = cluster.stored("job").await.expect("stored");
+    let parts = || {
+        cluster
+            .store
+            .batch_operation_part_count(stored.record.incarnation)
+    };
+    assert!(parts().await > 0);
 
     let b = cluster.node("b", RecordingRuntime::default()).await;
     b.sweep();
@@ -500,13 +567,10 @@ async fn a_finished_batch_is_deleted_after_the_retention() {
     tokio::time::advance(retention - 2 * tick).await;
     tokio::time::sleep(tick).await;
     assert_eq!(b.progress("job").await, (State::Completed, 1, 1, 0));
-    tokio::time::sleep(3 * tick).await;
+    tokio::time::sleep(Duration::from_secs(10 * 60) + 2 * tick).await;
     let gone = b.describe("job").await.expect_err("deleted");
     assert_eq!(gone.code(), Code::NotFound);
-    assert_eq!(
-        cluster.store.batch_operation_part_count(&key("job")).await,
-        0
-    );
+    assert_eq!(parts().await, 0);
     b.start(listed("job", signal(), targets))
         .await
         .expect("the job ID is free");

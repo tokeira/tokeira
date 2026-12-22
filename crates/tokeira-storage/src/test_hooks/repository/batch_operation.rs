@@ -18,9 +18,10 @@ use super::{
     resources::named,
 };
 use crate::{
-    BatchOperationCreate, BatchOperationId, BatchOperationKey, BatchOperationRecord,
-    BatchOperationRepository, BatchOperationVersion, BatchStop, LeaseAfterWrite, LeaseClaim,
-    NewBatchOperation, RecordWrite, StoredBatchOperation, StoredBatchRequest,
+    BatchOperationCreate, BatchOperationId, BatchOperationKey, BatchOperationPage,
+    BatchOperationRecord, BatchOperationRepository, BatchOperationVersion, BatchStop,
+    LeaseAfterWrite, LeaseClaim, NewBatchOperation, RecordWrite, StoredBatchOperation,
+    StoredBatchRequest,
 };
 
 #[async_trait]
@@ -123,7 +124,7 @@ impl<R: BatchOperationRepository + ?Sized> BatchOperationRepository for HookedRe
         &self,
         after: Option<&BatchOperationKey>,
         limit: usize,
-    ) -> Result<Vec<StoredBatchOperation>> {
+    ) -> Result<BatchOperationPage> {
         let call = self.call(
             "BatchOperationRepository",
             "scan_batch_operations",
@@ -133,6 +134,26 @@ impl<R: BatchOperationRepository + ?Sized> BatchOperationRepository for HookedRe
         self.invoke(
             call,
             self.inner.scan_batch_operations(after, limit),
+            outcomes::applied,
+            faults::raw,
+        )
+        .await
+    }
+
+    async fn scan_unheld_batch_operations(
+        &self,
+        after: Option<&BatchOperationKey>,
+        limit: usize,
+    ) -> Result<BatchOperationPage> {
+        let call = self.call(
+            "BatchOperationRepository",
+            "scan_unheld_batch_operations",
+            StoreAccess::Read,
+            vec![named("repository", "batch-operation")],
+        )?;
+        self.invoke(
+            call,
+            self.inner.scan_unheld_batch_operations(after, limit),
             outcomes::applied,
             faults::raw,
         )

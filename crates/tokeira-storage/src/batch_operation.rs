@@ -111,8 +111,8 @@ pub enum BatchOperationState {
 }
 
 impl BatchOperationState {
-    /// The text the `state` column holds. It lets an operator read the table;
-    /// the record is what counts.
+    /// The text the `state` column holds. `idx_batch_operation_running` names
+    /// the first, and an operator can read them. Otherwise the record counts.
     pub(crate) const fn to_db(self) -> &'static str {
         match self {
             Self::Running => "running",
@@ -300,6 +300,43 @@ impl StoredBatchOperation {
     }
 }
 
+/// One page of a scan over the jobs of every namespace.
+///
+/// A record can come from a newer release, or be damaged. A scan sets such a job aside,
+/// because it looks for work: one job must not keep all those behind it from being found.
+#[derive(Debug)]
+pub struct BatchOperationPage {
+    /// The jobs, in the order of their keys.
+    pub jobs: Vec<StoredBatchOperation>,
+    /// The jobs whose rows can't be read, and why.
+    pub unreadable: Vec<(BatchOperationKey, anyhow::Error)>,
+    /// The key to go on after. `None` if this is the last page.
+    pub next: Option<BatchOperationKey>,
+}
+
+impl BatchOperationPage {
+    /// The page of a scan that asked for `limit` rows and got `rows`.
+    pub(crate) fn new(
+        rows: Vec<(BatchOperationKey, Result<StoredBatchOperation>)>,
+        limit: usize,
+    ) -> Self {
+        // Counted before any row is set aside, or a full page would look like the last.
+        let last = rows.last().filter(|_| rows.len() == limit);
+        let mut page = Self {
+            next: last.map(|(key, _)| key.clone()),
+            jobs: Vec::new(),
+            unreadable: Vec::new(),
+        };
+        for (key, row) in rows {
+            match row {
+                Ok(row) => page.jobs.push(row),
+                Err(error) => page.unreadable.push((key, error)),
+            }
+        }
+        page
+    }
+}
+
 /// The store of batch operations.
 ///
 /// A write that finds the row changed under it reads the row again and decides
@@ -335,7 +372,8 @@ pub trait BatchOperationRepository: std::fmt::Debug + Send + Sync + 'static {
     async fn load_batch_stop(&self, key: &BatchOperationKey) -> Result<Option<BatchStop>>;
 
     /// Read up to `limit` jobs of a namespace in the order of their IDs, after
-    /// `after`. Reads no request.
+    /// `after`. Reads no request. A job that can't be read fails the call: its caller
+    /// would take one that is left out for one that doesn't exist.
     async fn list_batch_operations(
         &self,
         namespace_id: NamespaceId,
@@ -349,7 +387,16 @@ pub trait BatchOperationRepository: std::fmt::Debug + Send + Sync + 'static {
         &self,
         after: Option<&BatchOperationKey>,
         limit: usize,
-    ) -> Result<Vec<StoredBatchOperation>>;
+    ) -> Result<BatchOperationPage>;
+
+    /// As [`Self::scan_batch_operations`], but only running jobs whose lease is free
+    /// or has lapsed. It reads the running jobs to find them and never a finished
+    /// one, so its cost doesn't grow with how many of those are kept.
+    async fn scan_unheld_batch_operations(
+        &self,
+        after: Option<&BatchOperationKey>,
+        limit: usize,
+    ) -> Result<BatchOperationPage>;
 
     /// Take a running job's lease if it is free, has lapsed or is `owner`'s.
     async fn claim_batch_operation(

@@ -5,9 +5,9 @@
 //! time: another node then continues each batch from its last finished page.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Once},
     time::Duration,
 };
 
@@ -42,14 +42,18 @@ use crate::{
     workflow_service::{BatchDispatchContext, WorkflowService},
 };
 
-/// How often a node looks for batches that nobody works and finished ones whose
-/// time is up. A batch whose node died goes on within this time after its lease
-/// has lapsed.
-const SWEEP_INTERVAL: Duration = Duration::from_secs(10);
-/// The pause before the next page, when one tick's page was full.
-const SWEEP_NEXT_PAGE: Duration = Duration::from_secs(1);
-/// The rows one tick reads, so its work does not grow with the number of batches.
-const SWEEP_ROWS: usize = 1000;
+/// How often a node looks for running batches that nobody works. A batch whose node
+/// died goes on about this long after its lease has lapsed.
+const TAKEOVER_INTERVAL: Duration = Duration::from_secs(10);
+/// How often a node looks through all batches for old ones. v1.32.0 deletes a closed
+/// workflow up to 30 minutes after its retention has passed
+/// (`history.retentionTimerJitterDuration`,
+/// `common/dynamicconfig/constants.go:2216-2220 @ v1.32.0`).
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// The pause between two pages of that look.
+const CLEANUP_NEXT_PAGE: Duration = Duration::from_secs(1);
+/// The rows of one page of either look.
+const PAGE_ROWS: usize = 1000;
 /// How many batches of other nodes a node keeps the requests of. A request can hold
 /// 2 MiB, and the working node sends up to 50 targets of it a second.
 const LOADED_REQUESTS: usize = 16;
@@ -62,8 +66,9 @@ const DELETED_AT_ONCE: usize = 100;
 /// One target of a batch that another node works, on its way to the node that owns
 /// the target's workflow.
 ///
-/// It names the batch and carries none of its content. The receiver reads the batch
-/// from the store, so a caller can't have it do anything that no client asked for.
+/// It names the batch and carries none of its content. The receiver reads what to do
+/// from the store. It doesn't check that the target is one of the batch's: that is the
+/// sender's choice, trusted as any peer of the cluster is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardedBatchTarget {
     /// The batch, with the incarnation that a deleted and re-created job lacks.
@@ -85,6 +90,10 @@ pub enum BatchTargetError {
     /// nothing about the target.
     #[error("the node doesn't know how to apply a batch target")]
     UnknownCall,
+    /// The node there refused this node's own credential, with this message. The owner
+    /// is known, so there is none to wait for.
+    #[error("the node refused this node's credential: {0}")]
+    CredentialRefused(String),
 }
 
 /// Sends one attempt at a target to the node that owns the target's workflow.
@@ -417,6 +426,7 @@ impl BatchHost {
             pace: BatchPace::new(self.pace.clone(), lease.clone(), ended),
             lease,
             old_nodes: OldNodes::default(),
+            credential_refused: Once::new(),
         };
         let host = self.clone();
         let _job = self.tasks.spawn(async move {
@@ -432,91 +442,89 @@ impl BatchHost {
     }
 
     /// Take over abandoned batches and delete old ones, until `shutdown`.
+    ///
+    /// The two run apart. A finished batch is kept for its namespace's retention, so the
+    /// look for old ones takes longer the more there are, and no takeover waits for it.
     pub async fn sweep(self: Arc<Self>, service: WorkflowService, shutdown: CancellationToken) {
-        let mut after = None;
-        loop {
-            match self.sweep_page(&service, after.as_ref()).await {
-                Ok(next) => after = next,
-                Err(error) => tracing::warn!(%error, "the sweep of batch operations failed"),
-            }
-            let pause = if after.is_some() {
-                SWEEP_NEXT_PAGE
-            } else {
-                SWEEP_INTERVAL
-            };
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => return,
-                () = tokio::time::sleep(pause) => {}
-            }
-        }
+        tokio::join!(
+            self.take_over_abandoned(&service, &shutdown),
+            self.delete_old(&service, &shutdown),
+        );
     }
 
-    /// Sweep one page after `after`, and return where the next one begins. `None` is
-    /// the start of the next round.
-    pub(crate) async fn sweep_page(
+    async fn take_over_abandoned(
         self: &Arc<Self>,
         service: &WorkflowService,
-        after: Option<&BatchOperationKey>,
-    ) -> Result<Option<BatchOperationKey>> {
-        let rows = self
-            .repository
-            .scan_batch_operations(after, SWEEP_ROWS)
-            .await?;
-        let next = (rows.len() == SWEEP_ROWS)
-            .then(|| rows.last().map(|row| row.key.clone()))
-            .flatten();
-        let mut retentions = HashMap::new();
-        for row in rows {
-            if self.tasks.cancellation_token().is_cancelled() {
-                break;
+        shutdown: &CancellationToken,
+    ) {
+        let mut unreadable = HashSet::new();
+        loop {
+            if let Err(error) = self.take_over_pass(service, &mut unreadable).await {
+                tracing::warn!(%error, "the look for abandoned batch operations failed");
             }
-            let key = row.key.clone();
-            // One bad row must not keep the others from their turn.
-            if let Err(error) = self.sweep_row(service, row, &mut retentions).await {
-                tracing::warn!(%error, ?key, "a batch operation could not be swept");
+            if !waited(TAKEOVER_INTERVAL, shutdown).await {
+                return;
             }
         }
-        Ok(next)
     }
 
-    async fn sweep_row(
+    /// Take over every running batch that no node holds. The store finds them without
+    /// reading a finished one, so the pages follow each other with no pause.
+    ///
+    /// A batch whose record this node can't read stays for a node that can. Each is
+    /// logged when it is first met, and `unreadable` keeps the later passes quiet.
+    async fn take_over_pass(
+        self: &Arc<Self>,
+        service: &WorkflowService,
+        unreadable: &mut HashSet<BatchOperationKey>,
+    ) -> Result<()> {
+        let mut retentions = Retentions::default();
+        let mut after = None;
+        loop {
+            let page = self
+                .repository
+                .scan_unheld_batch_operations(after.as_ref(), PAGE_ROWS)
+                .await?;
+            for (key, error) in page.unreadable {
+                if !unreadable.contains(&key) {
+                    warn_unreadable(&key, &error);
+                    unreadable.insert(key);
+                }
+            }
+            after = page.next;
+            for row in page.jobs {
+                if self.tasks.cancellation_token().is_cancelled() {
+                    return Ok(());
+                }
+                let key = row.key.clone();
+                // One bad row must not keep the others from their turn.
+                if let Err(error) = self.take_over(service, row, &mut retentions).await {
+                    tracing::warn!(%error, ?key, "a batch operation could not be taken over");
+                }
+            }
+            if after.is_none() {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn take_over(
         self: &Arc<Self>,
         service: &WorkflowService,
         row: StoredBatchOperation,
-        retentions: &mut HashMap<NamespaceId, Option<time::Duration>>,
+        retentions: &mut Retentions,
     ) -> Result<()> {
-        let running = row.record.state == BatchOperationState::Running;
-        if running && (row.lease.is_held(row.store_time) || self.jobs().contains_key(&row.id())) {
+        // This node may still be letting go of it.
+        if self.jobs().contains_key(&row.id()) {
             return Ok(());
         }
-        let namespace_id = row.key.namespace_id;
-        let retention = match retentions.get(&namespace_id) {
-            Some(retention) => *retention,
-            None => {
-                let retention = service.batch_retention(namespace_id).await?;
-                retentions.insert(namespace_id, retention);
-                retention
-            }
-        };
-        let over = match retention {
-            // A batch that was started while its namespace went away.
-            None => true,
-            Some(retention) => row
-                .record
-                .close_time
-                .is_some_and(|closed| row.store_time >= closed.saturating_add(retention)),
-        };
-        if over {
-            // A conflict means that somebody else was here first.
-            let _ = self
-                .repository
-                .delete_batch_operation(&row.version())
-                .await?;
-            return Ok(());
-        }
-        if !running {
-            return Ok(());
+        // A batch that was started while its namespace went away.
+        if retentions
+            .of(service, row.key.namespace_id)
+            .await?
+            .is_none()
+        {
+            return self.delete(&row).await;
         }
         // Before the claim, so that a request this node can't read is left for one that
         // can.
@@ -534,6 +542,74 @@ impl BatchHost {
         tracing::info!(job_id = %row.key.job_id, epoch = row.lease.epoch, "took over a batch operation");
         self.work(service, row, sent, Arc::new(batch));
         Ok(())
+    }
+
+    async fn delete_old(&self, service: &WorkflowService, shutdown: &CancellationToken) {
+        let mut after = None;
+        loop {
+            match self.delete_old_page(service, after.as_ref()).await {
+                Ok(next) => after = next,
+                Err(error) => tracing::warn!(%error, "the look for old batch operations failed"),
+            }
+            let pause = if after.is_some() {
+                CLEANUP_NEXT_PAGE
+            } else {
+                CLEANUP_INTERVAL
+            };
+            if !waited(pause, shutdown).await {
+                return;
+            }
+        }
+    }
+
+    /// Look through one page after `after` for finished batches whose namespace's
+    /// retention has passed or that is gone. Returns where the next page begins; `None`
+    /// is the start of the next round.
+    async fn delete_old_page(
+        &self,
+        service: &WorkflowService,
+        after: Option<&BatchOperationKey>,
+    ) -> Result<Option<BatchOperationKey>> {
+        let page = self
+            .repository
+            .scan_batch_operations(after, PAGE_ROWS)
+            .await?;
+        for (key, error) in &page.unreadable {
+            warn_unreadable(key, error);
+        }
+        let mut retentions = Retentions::default();
+        for row in page.jobs {
+            // One bad row must not keep the others from their turn.
+            if let Err(error) = self.delete_if_old(service, &row, &mut retentions).await {
+                tracing::warn!(%error, key = ?row.key, "an old batch operation was not deleted");
+            }
+        }
+        Ok(page.next)
+    }
+
+    async fn delete_if_old(
+        &self,
+        service: &WorkflowService,
+        row: &StoredBatchOperation,
+        retentions: &mut Retentions,
+    ) -> Result<()> {
+        // A running one has no close time.
+        let Some(closed) = row.record.close_time else {
+            return Ok(());
+        };
+        let retention = retentions.of(service, row.key.namespace_id).await?;
+        if retention.is_none_or(|kept| row.store_time >= closed.saturating_add(kept)) {
+            self.delete(row).await?;
+        }
+        Ok(())
+    }
+
+    /// Delete `row` as it was read. If it has changed, somebody else was here first.
+    async fn delete(&self, row: &StoredBatchOperation) -> Result<()> {
+        self.repository
+            .delete_batch_operation(&row.version())
+            .await
+            .map(drop)
     }
 
     /// Apply one attempt at a target for the node that works its batch. `None` if that
@@ -608,6 +684,43 @@ impl BatchHost {
         self.loaded
             .lock()
             .expect("nothing can panic while the loaded requests are read or written")
+    }
+}
+
+/// Wait for `pause`. `false` if `shutdown` came first.
+async fn waited(pause: Duration, shutdown: &CancellationToken) -> bool {
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => false,
+        () = tokio::time::sleep(pause) => true,
+    }
+}
+
+fn warn_unreadable(key: &BatchOperationKey, error: &anyhow::Error) {
+    tracing::warn!(
+        %error,
+        ?key,
+        "this node can't read a batch operation and leaves it to one that can: a newer \
+         release may have written it"
+    );
+}
+
+/// The retention of each namespace a look has met. `None` is a namespace that is gone.
+#[derive(Default)]
+struct Retentions(HashMap<NamespaceId, Option<time::Duration>>);
+
+impl Retentions {
+    async fn of(
+        &mut self,
+        service: &WorkflowService,
+        namespace_id: NamespaceId,
+    ) -> Result<Option<time::Duration>> {
+        if let Some(known) = self.0.get(&namespace_id) {
+            return Ok(*known);
+        }
+        let retention = service.batch_retention(namespace_id).await?;
+        self.0.insert(namespace_id, retention);
+        Ok(retention)
     }
 }
 

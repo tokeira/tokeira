@@ -80,6 +80,7 @@ pub(super) fn historical(call: &StoreCall) -> Option<bool> {
         ("BatchOperationRepository", "load_batch_stop") => Some(false),
         ("BatchOperationRepository", "list_batch_operations") => Some(false),
         ("BatchOperationRepository", "scan_batch_operations") => Some(false),
+        ("BatchOperationRepository", "scan_unheld_batch_operations") => Some(false),
         ("NexusEndpointStore", "get") => Some(false),
         ("NexusEndpointStore", "list") => Some(false),
         ("NexusEndpointStore", "find_by_name") => Some(false),

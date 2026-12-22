@@ -215,6 +215,9 @@ fn is_without_owner(error: &EdgeError) -> bool {
 /// `None` if the batch ended here first. A node that doesn't know the call ends the
 /// attempt at once.
 ///
+/// `call` answers `None` if it sent nothing, because the lease no longer allowed it. It
+/// is then made again as soon as the lease does.
+///
 /// The SDK waits 200 ms × 2ⁿ before its n-th retry, never longer than one tenth
 /// of the time the call had left when it began nor shorter than 200 ms, and
 /// gives up once the attempt's deadline passes
@@ -237,7 +240,7 @@ async fn call_with_client_retry<F, Fut>(
 ) -> Option<Result<(), BatchTargetError>>
 where
     F: FnMut(Instant) -> Fut,
-    Fut: Future<Output = Result<(), BatchTargetError>>,
+    Fut: Future<Output = Option<Result<(), BatchTargetError>>>,
 {
     let longest_wait = (deadline.saturating_duration_since(Instant::now()) / 10)
         .max(CLIENT_RETRY_INITIAL_INTERVAL);
@@ -250,7 +253,9 @@ where
         // A node that may not send for a while, because its lease was not renewed in
         // time, holds that against no target.
         deadline += asked.elapsed();
-        let result = call(deadline).await;
+        let Some(result) = call(deadline).await else {
+            continue;
+        };
         let without_owner = match &result {
             Err(BatchTargetError::Failed(error)) if is_without_owner(error) => true,
             Err(BatchTargetError::Failed(error)) if client.retries(error) => false,
@@ -302,7 +307,7 @@ async fn run_item<F, Fut>(
 ) -> Option<ItemOutcome>
 where
     F: FnMut(Instant) -> Fut,
-    Fut: Future<Output = Result<(), BatchTargetError>>,
+    Fut: Future<Output = Option<Result<(), BatchTargetError>>>,
 {
     let client = BatchClient::for_params(params);
     loop {
@@ -317,6 +322,10 @@ where
             Ok(()) => Ok(()),
             Err(BatchTargetError::Failed(error)) => Err(error),
             Err(BatchTargetError::UnknownCall) => return Some(ItemOutcome::Waits { retries }),
+            // The owner is known and didn't act, as one that is too busy.
+            Err(error @ BatchTargetError::CredentialRefused(_)) => {
+                Err(EdgeError::ServiceUnavailable(error.to_string()))
+            }
         };
         match classify(&result, params) {
             AttemptVerdict::Complete => return Some(ItemOutcome::Complete),

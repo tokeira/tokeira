@@ -60,8 +60,8 @@ fn answer(outcome: Outcome) -> EdgeResult<()> {
     }
 }
 
-fn attempt(outcome: Outcome) -> Result<(), BatchTargetError> {
-    Ok(answer(outcome)?)
+fn attempt(outcome: Outcome) -> Option<Result<(), BatchTargetError>> {
+    Some(answer(outcome).map_err(BatchTargetError::Failed))
 }
 
 fn signal() -> BatchOperationParams {
@@ -234,7 +234,7 @@ async fn an_attempt_looks_for_an_owner_until_its_deadline() {
                     call_with_client_retry(client, began + ITEM_ATTEMPT_TIMEOUT, &pace, |_| {
                         made.set(made.get() + 1);
                         let owned = began.elapsed() >= Duration::from_secs(back);
-                        std::future::ready(if owned { Ok(()) } else { Err(error().into()) })
+                        std::future::ready(Some(if owned { Ok(()) } else { Err(error().into()) }))
                     })
                     .await
                     .expect("the batch goes on");
@@ -446,7 +446,7 @@ proptest! {
                         if made == before && absent[index].get() < times {
                             absent[index].set(absent[index].get() + 1);
                             observed.call(Duration::from_millis(takes)).await;
-                            return Err(BatchTargetError::UnknownCall);
+                            return Some(Err(BatchTargetError::UnknownCall));
                         }
                         attempts[index].set(made + 1);
                         observed.call(Duration::from_millis(takes)).await;
@@ -510,7 +510,7 @@ async fn send(pace: Arc<BatchPace>, targets: usize, takes: Duration, seen: Obser
     let counts = apply_page(&pace, (0..targets).collect(), |_, retries| {
         run_item(&params, &pace, retries, |_| async {
             seen.call(takes).await;
-            Ok(())
+            Some(Ok(()))
         })
     })
     .await

@@ -2,9 +2,11 @@
 //!
 //! The node that works a batch keeps its pace, its counts and its retries. The owner
 //! of a workflow only applies the operation, through the code it uses for its own
-//! batches. A call names the batch and the lease it is worked under, and the owner
-//! reads the rest from the store. A peer can therefore repeat what some client
-//! started, but it can't make anything up.
+//! batches. A call names the batch, the lease it is worked under and the target. The
+//! owner reads the operation from the store, and checks there that the batch is running
+//! under that lease. It doesn't check that the target belongs to the batch: which
+//! targets those are is the working node's choice, and the owner trusts it with that as
+//! it trusts any peer of the cluster.
 //!
 //! An owner that is busy lets calls wait for a free slot, because a refusal would use
 //! up one of the target's attempts. The caller's deadline ends the wait, and the
@@ -158,11 +160,17 @@ impl BatchTargetForwarder for RemoteBatchTargets {
             Ok(response) => return Ok(decode_response(owner, response)?),
             Err(error) => error,
         };
-        // A refusal of the operation arrives inside a response, whatever its code. This
-        // code is therefore the server's own: it has no such method.
-        let status = error.downcast_ref::<Status>();
-        if status.is_some_and(|status| status.code() == Code::Unimplemented) {
-            return Err(BatchTargetError::UnknownCall);
+        // A refusal of the operation arrives inside a response, whatever its code. These
+        // are therefore the server's own: it has no such method, or it refuses the token.
+        if let Some(status) = error.downcast_ref::<Status>() {
+            match status.code() {
+                Code::Unimplemented => return Err(BatchTargetError::UnknownCall),
+                Code::Unauthenticated | Code::PermissionDenied => {
+                    let reason = status.message().to_owned();
+                    return Err(BatchTargetError::CredentialRefused(reason));
+                }
+                _ => {}
+            }
         }
         tracing::debug!(%error, owner, "a batch target did not reach its workflow's owner");
         Err(without_owner(owner).into())

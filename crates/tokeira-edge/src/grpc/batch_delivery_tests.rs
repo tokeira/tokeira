@@ -273,6 +273,49 @@ async fn a_node_that_does_not_know_the_call_is_recognized() {
         .expect("this node applies the target");
 }
 
+/// Refuses every call with one status.
+struct Refuses(Code);
+
+#[tonic::async_trait]
+impl wire::batch_delivery_server::BatchDelivery for Refuses {
+    async fn apply_batch_target(
+        &self,
+        _: Request<wire::ApplyBatchTargetRequest>,
+    ) -> Result<Response<wire::ApplyBatchTargetResponse>, Status> {
+        Err(Status::new(self.0, "why"))
+    }
+}
+
+/// A refused credential is no missing owner. Any other failure of the call may be one.
+#[tokio::test]
+async fn a_refused_credential_is_told_from_a_missing_owner() {
+    let peer = endpoint();
+    let handler = Handler::new(0);
+    let other_cluster = Routes::new(gate(&handler, Some(endpoint())));
+    let refusing = |code| Routes::new(BatchDeliveryServer::new(Refuses(code)));
+    for (routes, refused) in [
+        (other_cluster, true),
+        (refusing(Code::Unauthenticated), true),
+        (refusing(Code::PermissionDenied), true),
+        (refusing(Code::Unavailable), false),
+        (refusing(Code::DeadlineExceeded), false),
+        (refusing(Code::Internal), false),
+        (refusing(Code::InvalidArgument), false),
+    ] {
+        let answer = calls_to(routes, peer.clone())
+            .apply("there:7233", &target("wf".to_owned(), None), BATCH_TIMEOUT)
+            .await;
+        match answer {
+            Err(BatchTargetError::CredentialRefused(_)) => assert!(refused),
+            Err(BatchTargetError::Failed(EdgeError::RemoteRouteUnsupported { .. })) => {
+                assert!(!refused);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(handler.entered.load(Ordering::SeqCst), 0);
+}
+
 /// Only what the operation answered counts against a target as such. Anything else
 /// means that the owner wasn't found there.
 #[test]

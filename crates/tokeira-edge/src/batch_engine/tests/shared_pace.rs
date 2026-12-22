@@ -96,7 +96,7 @@ async fn waiting_for_the_shared_pace_costs_a_target_nothing() {
                     run_item(&params, &pace, retries, |deadline| {
                         attempts.set(attempts.get() + 1);
                         assert!(deadline - Instant::now() > Duration::from_secs(29));
-                        std::future::ready(Ok(()))
+                        std::future::ready(Some(Ok(())))
                     })
                 })
                 .await
@@ -128,7 +128,9 @@ async fn a_small_batch_finishes_beside_a_large_one() {
     let began = Instant::now();
     let params = signal();
     let whole = apply_page(&large, (0..1000).collect(), |_: usize, retries| {
-        run_item(&params, &large, retries, |_| std::future::ready(Ok(())))
+        run_item(&params, &large, retries, |_| {
+            std::future::ready(Some(Ok(())))
+        })
     });
     let quick = async {
         tokio::time::sleep(Duration::from_millis(500)).await;

@@ -24,9 +24,10 @@ use crate::{
     DbClass,
     batch_operation::{
         BatchOperationColumns, BatchOperationCreate, BatchOperationId, BatchOperationKey,
-        BatchOperationRecord, BatchOperationRepository, BatchOperationVersion, BatchPart,
-        BatchStop, NewBatchOperation, StoredBatchOperation, StoredBatchRequest, StoredBatchStop,
-        decode_request, encode_request, join_stop, new_row, stop_parts, store_stop,
+        BatchOperationPage, BatchOperationRecord, BatchOperationRepository, BatchOperationVersion,
+        BatchPart, BatchStop, NewBatchOperation, StoredBatchOperation, StoredBatchRequest,
+        StoredBatchStop, decode_request, encode_request, join_stop, new_row, stop_parts,
+        store_stop,
     },
     record_lease::{LeaseAfterWrite, LeaseClaim, RecordWrite},
     value_parts::{join, split},
@@ -42,6 +43,28 @@ const SELECT_ROW: &str = "SELECT namespace_id, job_id, version, state, lease_own
      FROM tokeira_batch_operation
      WHERE namespace_id = $1 AND job_id = $2";
 
+// The first condition of both scans gives the key range its start. The nil namespace
+// holds no job, so it begins the first page.
+const SCAN: &str = "SELECT namespace_id, job_id, version, state, lease_owner, lease_epoch,
+            lease_expires_at, record_data, now() AS store_time
+     FROM tokeira_batch_operation
+     WHERE namespace_id >= $1 AND (namespace_id, job_id) > ($1, $2)
+     ORDER BY namespace_id, job_id
+     LIMIT $3";
+
+/// The state is written out, not bound: only so can the planner see that
+/// `idx_batch_operation_running` has every row it needs. The rest is
+/// [`RecordLease::is_held`](crate::RecordLease::is_held).
+pub(crate) const SCAN_UNHELD: &str =
+    "SELECT namespace_id, job_id, version, state, lease_owner, lease_epoch,
+            lease_expires_at, record_data, now() AS store_time
+     FROM tokeira_batch_operation
+     WHERE state = 'running'
+       AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+       AND namespace_id >= $1 AND (namespace_id, job_id) > ($1, $2)
+     ORDER BY namespace_id, job_id
+     LIMIT $3";
+
 /// Batch operations sharing the server's DSQL connection director.
 #[derive(Debug)]
 pub struct DsqlBatchOperationRepository {
@@ -54,11 +77,15 @@ impl DsqlBatchOperationRepository {
         Self { director }
     }
 
-    fn decode(row: &PgRow) -> Result<StoredBatchOperation> {
-        let key = BatchOperationKey {
+    fn key(row: &PgRow) -> sqlx::Result<BatchOperationKey> {
+        Ok(BatchOperationKey {
             namespace_id: NamespaceId(row.try_get::<Uuid, _>("namespace_id")?),
             job_id: row.try_get("job_id")?,
-        };
+        })
+    }
+
+    fn decode(row: &PgRow) -> Result<StoredBatchOperation> {
+        let key = Self::key(row)?;
         let columns = BatchOperationColumns {
             version: row.try_get("version")?,
             state: row.try_get("state")?,
@@ -86,16 +113,15 @@ impl DsqlBatchOperationRepository {
 
     async fn read_parts(
         connection: &mut PgConnection,
-        key: &BatchOperationKey,
+        incarnation: Uuid,
         part: BatchPart,
     ) -> Result<Vec<(i32, Vec<u8>)>> {
         Ok(sqlx::query_as(
             "SELECT part_no, data FROM tokeira_batch_operation_part
-             WHERE namespace_id = $1 AND job_id = $2 AND value_kind = $3
+             WHERE incarnation = $1 AND value_kind = $2
              ORDER BY part_no",
         )
-        .bind(key.namespace_id.0)
-        .bind(&key.job_id)
+        .bind(incarnation)
         .bind(part.to_db())
         .fetch_all(connection)
         .await?)
@@ -105,18 +131,17 @@ impl DsqlBatchOperationRepository {
     /// one.
     async fn write_parts(
         connection: &mut PgConnection,
-        key: &BatchOperationKey,
+        incarnation: Uuid,
         part: BatchPart,
         parts: impl Iterator<Item = (i32, &[u8])>,
     ) -> sqlx::Result<()> {
         for (number, data) in parts {
             sqlx::query(
                 "INSERT INTO tokeira_batch_operation_part
-                 (namespace_id, job_id, value_kind, part_no, data)
-                 VALUES ($1, $2, $3, $4, $5)",
+                 (incarnation, value_kind, part_no, data)
+                 VALUES ($1, $2, $3, $4)",
             )
-            .bind(key.namespace_id.0)
-            .bind(&key.job_id)
+            .bind(incarnation)
             .bind(part.to_db())
             .bind(number)
             .bind(data)
@@ -150,18 +175,36 @@ impl DsqlBatchOperationRepository {
         Ok(())
     }
 
-    async fn remove(connection: &mut PgConnection, key: &BatchOperationKey) -> sqlx::Result<()> {
-        for sql in [
-            "DELETE FROM tokeira_batch_operation_part WHERE namespace_id = $1 AND job_id = $2",
-            "DELETE FROM tokeira_batch_operation WHERE namespace_id = $1 AND job_id = $2",
-        ] {
-            sqlx::query(sql)
-                .bind(key.namespace_id.0)
-                .bind(&key.job_id)
-                .execute(&mut *connection)
-                .await?;
-        }
+    async fn remove(connection: &mut PgConnection, id: &BatchOperationId) -> sqlx::Result<()> {
+        sqlx::query("DELETE FROM tokeira_batch_operation_part WHERE incarnation = $1")
+            .bind(id.incarnation)
+            .execute(&mut *connection)
+            .await?;
+        sqlx::query("DELETE FROM tokeira_batch_operation WHERE namespace_id = $1 AND job_id = $2")
+            .bind(id.key.namespace_id.0)
+            .bind(&id.key.job_id)
+            .execute(connection)
+            .await?;
         Ok(())
+    }
+
+    async fn scan(
+        &self,
+        sql: &'static str,
+        after: Option<&BatchOperationKey>,
+        limit: usize,
+    ) -> Result<BatchOperationPage> {
+        let mut permit = self.director.acquire(DbClass::Maintenance).await?;
+        let rows = sqlx::query(sql)
+            .bind(after.map_or(Uuid::nil(), |after| after.namespace_id.0))
+            .bind(after.map_or("", |after| after.job_id.as_str()))
+            .bind(i64::try_from(limit)?)
+            .fetch_all(permit.connection()?)
+            .await?
+            .iter()
+            .map(|row| Ok((Self::key(row)?, Self::decode(row))))
+            .collect::<Result<_>>()?;
+        Ok(BatchOperationPage::new(rows, limit))
     }
 
     /// Insert the job, or say what is there. The connection goes back to the
@@ -204,7 +247,8 @@ impl DsqlBatchOperationRepository {
                 .bind(&columns.record_data)
                 .execute(&mut *tx)
                 .await?;
-                Self::write_parts(&mut tx, &batch.key, BatchPart::Request, split.numbered()).await
+                let incarnation = batch.record.incarnation;
+                Self::write_parts(&mut tx, incarnation, BatchPart::Request, split.numbered()).await
             }
             .await;
             // Another create can win the key while this one writes, which
@@ -253,7 +297,8 @@ impl DsqlBatchOperationRepository {
             let columns = BatchOperationColumns::encode(&row)?;
             let written = async {
                 Self::write_row(&mut tx, key, &columns).await?;
-                Self::write_parts(&mut tx, key, BatchPart::Stop, stop_parts(added)).await
+                let incarnation = row.record.incarnation;
+                Self::write_parts(&mut tx, incarnation, BatchPart::Stop, stop_parts(added)).await
             }
             .await;
             match written {
@@ -288,7 +333,7 @@ impl DsqlBatchOperationRepository {
                 tx.rollback().await?;
                 return Ok(RecordWrite::Conflict);
             }
-            match Self::remove(&mut tx, key).await {
+            match Self::remove(&mut tx, &row.id()).await {
                 Ok(()) => match tx.commit().await {
                     Ok(()) => return Ok(RecordWrite::Applied(())),
                     Err(error) if DsqlRunRepository::is_serialization_failure(&error) => {}
@@ -368,8 +413,11 @@ impl BatchOperationRepository for DsqlBatchOperationRepository {
                         .bind(&key.job_id)
                         .fetch_one(&mut *tx)
                         .await?;
+                        let incarnation = row.record.incarnation;
                         let rest = match count {
-                            Some(_) => Self::read_parts(&mut tx, key, BatchPart::Request).await?,
+                            Some(_) => {
+                                Self::read_parts(&mut tx, incarnation, BatchPart::Request).await?
+                            }
                             None => Vec::new(),
                         };
                         let name = || format!("the request of batch operation {:?}", key.job_id);
@@ -390,13 +438,14 @@ impl BatchOperationRepository for DsqlBatchOperationRepository {
             async move {
                 let mut permit = self.director.acquire(DbClass::Read).await?;
                 let mut tx = permit.begin_read_only().await?;
-                let row = Self::read(&mut tx, key).await?;
-                let stop = match row.and_then(|row| row.record.stop) {
+                let record = Self::read(&mut tx, key).await?.map(|row| row.record);
+                let stop = record.and_then(|record| Some((record.incarnation, record.stop?)));
+                let stop = match stop {
                     None => None,
-                    Some(StoredBatchStop::Inline(stop)) => Some(stop),
-                    Some(StoredBatchStop::InParts(count)) => Some(join_stop(
+                    Some((_, StoredBatchStop::Inline(stop))) => Some(stop),
+                    Some((incarnation, StoredBatchStop::InParts(count))) => Some(join_stop(
                         count,
-                        &Self::read_parts(&mut tx, key, BatchPart::Stop).await?,
+                        &Self::read_parts(&mut tx, incarnation, BatchPart::Stop).await?,
                     )?),
                 };
                 tx.commit().await?;
@@ -443,31 +492,22 @@ impl BatchOperationRepository for DsqlBatchOperationRepository {
         &self,
         after: Option<&BatchOperationKey>,
         limit: usize,
-    ) -> Result<Vec<StoredBatchOperation>> {
-        let limit = i64::try_from(limit)?;
+    ) -> Result<BatchOperationPage> {
         in_operation(
             tracing::debug_span!("dsql.batch_operation.scan_batch_operations"),
-            async move {
-                let mut permit = self.director.acquire(DbClass::Maintenance).await?;
-                // The first condition gives the key range its start. The nil
-                // namespace holds no job, so it begins the first page.
-                sqlx::query(
-                    "SELECT namespace_id, job_id, version, state, lease_owner, lease_epoch,
-                            lease_expires_at, record_data, now() AS store_time
-                     FROM tokeira_batch_operation
-                     WHERE namespace_id >= $1 AND (namespace_id, job_id) > ($1, $2)
-                     ORDER BY namespace_id, job_id
-                     LIMIT $3",
-                )
-                .bind(after.map_or(Uuid::nil(), |after| after.namespace_id.0))
-                .bind(after.map_or("", |after| after.job_id.as_str()))
-                .bind(limit)
-                .fetch_all(permit.connection()?)
-                .await?
-                .iter()
-                .map(Self::decode)
-                .collect()
-            },
+            self.scan(SCAN, after, limit),
+        )
+        .await
+    }
+
+    async fn scan_unheld_batch_operations(
+        &self,
+        after: Option<&BatchOperationKey>,
+        limit: usize,
+    ) -> Result<BatchOperationPage> {
+        in_operation(
+            tracing::debug_span!("dsql.batch_operation.scan_unheld_batch_operations"),
+            self.scan(SCAN_UNHELD, after, limit),
         )
         .await
     }

@@ -800,8 +800,11 @@ workflows. It keeps a Batch_Record, and one node at a time works it under a leas
    Working_Node SHALL begin no attempt in the lease's last 10 seconds by its own clock,
    and no write by an earlier Working_Node SHALL change the Batch_Record.
 8. WHEN a Working_Node dies, THE batch SHALL be continued by another node within about 40
-   seconds of the last renewal. WHEN it shuts down in order, THE batch SHALL be continued
-   within about 10 seconds.
+   seconds of the last renewal: 30 until the lease lapses, and up to 10 until a node looks
+   again. WHEN it shuts down in order, THE batch SHALL be continued within about 10
+   seconds, since the lease is free and another node only has to look. Neither time SHALL
+   grow with the number of finished batches in the store, and a batch whose record a node
+   can't read SHALL NOT keep it from taking over the others.
 9. WHEN a batch is continued, it SHALL begin at the first Batch_Page that was not
    finished. THE counts and the place of the next page SHALL be written together, and
    only once every target of a page has ended (`recordCompletedPages`,
@@ -826,12 +829,15 @@ workflows. It keeps a Batch_Record, and one node at a time works it under a leas
     apply the operation. THE other node SHALL first check in the store that the batch is
     running, is the same life of that job ID, and is worked under the lease the call
     names. The call names the batch and the target and says nothing about the operation,
-    so no caller can have a node do what no client asked for. WHILE no node answers as
-    the workflow's owner, THE attempt SHALL look for the owner again until its 30 seconds
-    end, whatever the operation, with the waits of Requirement 5.9 for a terminate. It
-    then fails with a Retryable_Item_Error. Example: a node dies, and its shards belong to
-    nobody for 30 seconds. A signal batch that meets their workflows waits, and none of
-    them counts as a failure.
+    which comes from the store. The other node SHALL NOT check that the target belongs to
+    the batch: it trusts the Working_Node with that, as any peer of the cluster. WHILE no
+    node answers as the workflow's owner, THE attempt SHALL look for the owner again until
+    its 30 seconds end, whatever the operation, with the waits of Requirement 5.9 for a
+    terminate. It then fails with a Retryable_Item_Error. Example: a node dies, and its
+    shards belong to nobody for 30 seconds. A signal batch that meets their workflows
+    waits, and none of them counts as a failure. WHEN the other node refuses the
+    Working_Node's credential, THE attempt SHALL fail as it does for a node that is too
+    busy, without the longer wait, and the log SHALL say so once for the batch.
 13. A batch SHALL act with the authority checked when it was started, with no further
     check. WHERE events carry principals, those of a batch SHALL name the server itself
     (type `temporal`, name `internal`), as `1.32.0`'s batcher calls through the internal
@@ -859,7 +865,11 @@ workflows. It keeps a Batch_Record, and one node at a time works it under a leas
 **Going away**
 
 18. WHEN the namespace's retention has passed since a batch closed, THE batch SHALL be
-    deleted. A new job may then have its ID.
+    deleted within about 10 minutes, plus one second for every 1,000 batches in the store.
+    A new job may then have its ID. `1.32.0` deletes a closed workflow at a random time in
+    the 30 minutes after its retention
+    (`service/history/workflow/task_generator.go:354-355`;
+    `common/dynamicconfig/constants.go:2216-2220 @ v1.32.0`).
 19. WHEN a namespace is deleted, its batches SHALL be deleted with it, and a running one
     SHALL begin no further attempt later than about one second after that.
 

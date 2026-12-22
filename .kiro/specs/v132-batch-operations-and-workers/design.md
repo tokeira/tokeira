@@ -230,7 +230,9 @@ A batch is a row of `tokeira_batch_operation`, keyed by namespace and job ID
   starter's identity and principal. A request may be larger than the 1 MiB a DSQL value
   can hold, so it is split as run values are: the first part in the row, the rest in
   `tokeira_batch_operation_part`. The row and its parts are written, and deleted, in one
-  transaction. Only the Working_Node and describe read the request.
+  transaction. Only the Working_Node and describe read the request. A DSQL key holds at
+  most 1 KiB, and a job ID may take 1,000 bytes of it, so the parts are keyed by the
+  batch's incarnation and not by its name.
 - **The progress** is a small value beside it: state, times, counts, and the cursor,
   which is where the next page begins. A page, a stop and a renewal never rewrite the
   request.
@@ -246,9 +248,15 @@ stored record can use it. It lasts 30 seconds by the store's clock, as a shard's
 does. The Working_Node renews it every 10 seconds, on a timer that no target, page or
 pace can delay. The node measures its own hold with its monotonic clock, from before the
 renewal was sent, and begins no attempt in the last 10 seconds. So one failed renewal
-costs nothing, and after two in a row the node waits. Each new holder gets a higher epoch
-and every write names its epoch, so a node that lost the lease changes nothing even if it
-doesn't know yet.
+costs nothing, and after two in a row the node waits. The node looks up a target's owner
+first and asks its lease after that, right before it sends. Each new holder gets a higher
+epoch and every write names its epoch, so a node that lost the lease changes nothing in
+the record even if it doesn't know yet.
+
+A machine that is suspended may not count the time it slept, and then sends on for a
+moment after it wakes. The owner of a workflow refuses a call that names the old lease.
+A target that both nodes send gets the same request ID from both, or is already closed
+or changed as asked, so its run applies the operation once.
 
 Beside the renewals the node reads the row once a second. If the batch was stopped or
 deleted, or is no longer its own, everything it does for the batch ends. A stop that
@@ -279,12 +287,27 @@ meanwhile. A query that visibility refuses as invalid fails the batch.
 
 #### Taking over and deleting
 
-Every node sweeps the table every 10 seconds, up to 1,000 rows a tick, and goes on from
-there a second later if there are more. It takes over running batches whose lease has
-lapsed, deletes finished ones when their namespace's retention has passed, and deletes
-any whose namespace is gone. Two nodes may find the same row, and the store lets one of
-them have it. A node that shuts down releases its leases, so its batches go on at the
-next sweep of another node.
+Every node looks for two things, each in a loop of its own so that neither delays the
+other.
+
+- **Abandoned batches, every 10 seconds.** These are the running batches whose lease has
+  lapsed or was released. The store finds them through an index that holds only running
+  batches, `idx_batch_operation_running`, so thousands of finished ones cost nothing here.
+  A renewal or a page commit changes no column of that index. The node reads up to 1,000
+  at a time, without a pause, and takes each over. Two nodes may find the same batch, and
+  the store lets one of them have it. A batch therefore goes on within about 40 seconds of
+  its node's last renewal. A node that shuts down releases its leases, and nothing tells
+  the others: its batches go on when another node looks, within about 10 seconds.
+- **Old batches, every 10 minutes.** These are the finished ones whose namespace's
+  retention has passed. The node reads the whole table for them, 1,000 rows a second. A
+  delay harms nobody here: `1.32.0` deletes a closed workflow up to 30 minutes after its
+  retention.
+
+Both delete a batch whose namespace is gone. A node may be unable to read a record, for
+example one that a newer release has written. Both looks log such a batch and pass over
+it, so that it holds up no other, and a node that can read it takes it over. A list of
+the namespace's batches fails instead, because a batch that it left out would seem not to
+exist.
 
 Deleting a namespace deletes its batches, as `1.32.0`'s go with the namespace's
 workflows.
@@ -302,8 +325,11 @@ retried. When it is another node, the target is sent there
 - **What it may do.** The call names the batch, its incarnation, the lease's epoch and
   the target. The receiving node reads the record, and answers without doing anything
   unless the batch is running under that very lease. It takes the operation from the
-  stored request. A caller with a valid token can therefore only repeat what a client
-  asked for.
+  stored request. It doesn't check that the target belongs to the batch. For a query that
+  would mean asking visibility again for every target, and the answer may have changed
+  meanwhile. Which targets a batch has is thus the Working_Node's choice, and the
+  receiving node trusts it with that, as it trusts any node that holds the cluster's peer
+  key.
 - **Bounds.** The call ends with its attempt's deadline. A node applies up to 64 such
   targets at a time; others wait for their turn within their deadline. It keeps the
   requests of the 16 batches it read last, so that a large request isn't read for every
@@ -320,6 +346,10 @@ retried. When it is another node, the target is sent there
   target whose owner never returns holds one of the batch's five places for those 20
   minutes, as a refused terminate does in `1.32.0`. A stop still ends the batch within a
   second.
+- **A refused credential.** The owner is known then, so there is none to wait for. The
+  attempt fails as it does for a node that is too busy: at once after a second call,
+  except for a terminate or a cancel, which go on until the attempt ends. The Working_Node
+  logs a warning, once for the batch, because only an operator can mend a wrong key.
 - **A node of the previous release.** During a rolling upgrade the owner of a workflow
   may not know the call. Its server then answers `UNIMPLEMENTED`, which says nothing
   about the target. A refusal of the operation itself comes inside a response, so the two
@@ -377,8 +407,10 @@ target or setting of its own.
   by job ID and the answer by time. It reads 1,000 at a time and no requests. A
   namespace has as many records as it had batches within its retention.
 - **Memory.** A batch holds its request and one page of targets, however many it has.
-- **A node's start** waits for nothing here. Its first sweep is one bounded read, in the
+- **A node's start** waits for nothing here. Both of its first looks run in the
   background.
+- **A takeover** doesn't wait for finished batches, however many are stored. A look reads
+  each running batch once, and needs a few store calls for each batch that it takes over.
 - **Waiting.** A batch that waits for its pace, a retry, its lease, visibility or a node's
   upgrade holds no database connection and no lock that another batch or a call needs. A
   shutdown ends all of these waits.

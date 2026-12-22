@@ -13,7 +13,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once},
     time::Duration,
 };
 
@@ -109,6 +109,9 @@ pub(super) struct BatchJob {
     pub(super) lease: HeldLease,
     pub(super) pace: BatchPace,
     pub(super) old_nodes: OldNodes,
+    /// Whether the log has said that a node refuses this node's credential. Every target
+    /// there meets the same refusal.
+    pub(super) credential_refused: Once,
 }
 
 /// Some targets, and where the next page begins. No cursor means that this is the
@@ -314,17 +317,28 @@ impl BatchJob {
     }
 
     /// Make one call for `target`, on the node that owns its workflow at this moment.
-    /// Ownership may move while a target is retried, so each call looks it up.
+    /// Ownership may move while a target is retried, so each call looks it up. `None` if
+    /// this node may not send any more, or not now.
     async fn send(
         &self,
         target: &WorkflowExecutionRef,
         context: &BatchDispatchContext,
         deadline: Instant,
-    ) -> Result<(), BatchTargetError> {
-        let route = self.service.route_batch_target(context, target).await?;
-        match (route, self.host.forwarder()) {
+    ) -> Option<Result<(), BatchTargetError>> {
+        let route = match self.service.route_batch_target(context, target).await {
+            Ok(route) => route,
+            Err(error) => return Some(Err(error.into())),
+        };
+        // The look-up may have taken until after the lease's last safe moment. Another
+        // node could then have the batch when this call arrives.
+        if !self.lease.may_send() {
+            return None;
+        }
+        Some(match (route, self.host.forwarder()) {
             (RouteTarget::Local, _) => {
-                Ok(apply_operation(&self.service, context, &self.batch.request, target).await?)
+                apply_operation(&self.service, context, &self.batch.request, target)
+                    .await
+                    .map_err(BatchTargetError::Failed)
             }
             (RouteTarget::Remote { target: owner }, Some(forwarder)) => {
                 let forwarded = ForwardedBatchTarget {
@@ -335,35 +349,54 @@ impl BatchJob {
                 let left = deadline.saturating_duration_since(Instant::now());
                 // The other node applies the target whether or not its answer is
                 // awaited, so a batch that ends here doesn't wait for a silent peer.
-                let answer = self
-                    .pace
-                    .unless_ended(forwarder.apply(&owner, &forwarded, left))
-                    .await
-                    .unwrap_or_else(|| {
-                        Err(EdgeError::ServiceUnavailable(
-                            "the batch operation is no longer worked here".to_owned(),
-                        )
-                        .into())
-                    });
-                match &answer {
-                    Err(BatchTargetError::UnknownCall) => {
-                        if self.old_nodes.put_off(&owner) {
-                            tracing::info!(
-                                owner,
-                                id = ?self.id,
-                                "a node can't apply batch targets yet: those it owns wait \
-                                 until it is upgraded or their shards move"
-                            );
-                        }
-                    }
-                    // Nothing answered there, so nothing is known of the node.
-                    Err(BatchTargetError::Failed(EdgeError::RemoteRouteUnsupported { .. })) => {}
-                    _ => self.old_nodes.forget(&owner),
-                }
-                answer
+                let answer = forwarder.apply(&owner, &forwarded, left);
+                let answer = self.pace.unless_ended(answer).await?;
+                self.note(&owner, answer)
             }
             (RouteTarget::Remote { target }, None) => {
                 Err(EdgeError::RemoteRouteUnsupported { target }.into())
+            }
+        })
+    }
+
+    /// Remember what `answer` says of the node at `owner`, and log what an operator has
+    /// to know. Every target there gets the same answer, so once is enough.
+    fn note(
+        &self,
+        owner: &str,
+        answer: Result<(), BatchTargetError>,
+    ) -> Result<(), BatchTargetError> {
+        match answer {
+            Err(BatchTargetError::UnknownCall) => {
+                if self.old_nodes.put_off(owner) {
+                    tracing::info!(
+                        owner,
+                        id = ?self.id,
+                        "a node can't apply batch targets yet: those it owns wait until it is \
+                         upgraded or their shards move"
+                    );
+                }
+                answer
+            }
+            Err(error @ BatchTargetError::CredentialRefused(_)) => {
+                self.credential_refused.call_once(|| {
+                    tracing::warn!(
+                        %error,
+                        owner,
+                        id = ?self.id,
+                        "a batch's targets fail on a node that refuses this node's credential: \
+                         check the peer keys of both"
+                    );
+                });
+                // Counted against the target like a node that is too busy, which both
+                // clients of `BatchClient` ask again.
+                Err(EdgeError::ServiceUnavailable(error.to_string()).into())
+            }
+            // Nothing answered there, so nothing is known of the node.
+            Err(BatchTargetError::Failed(EdgeError::RemoteRouteUnsupported { .. })) => answer,
+            _ => {
+                self.old_nodes.forget(owner);
+                answer
             }
         }
     }

@@ -294,6 +294,7 @@ fn startup_schema_contract_migrates_and_accepts_required_tables() {
         (136, "namespace_name"),
         (137, "batch_operation"),
         (138, "batch_operation_part"),
+        (139, "idx_batch_operation_running"),
     ] {
         assert!(
             recognized
@@ -304,7 +305,7 @@ fn startup_schema_contract_migrates_and_accepts_required_tables() {
     for current in [
         0, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
         90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 110, 119, 120, 126, 127, 128, 129, 130,
-        131, 132, 133, 134, 135, 136, 137, 138,
+        131, 132, 133, 134, 135, 136, 137, 138, 139,
     ] {
         let observed = observation(&recognized, current, (current > 0).then_some(current));
         for policy in [
@@ -312,24 +313,24 @@ fn startup_schema_contract_migrates_and_accepts_required_tables() {
             SchemaMigrationPolicy::ValidateOnly,
         ] {
             let expected = match (current, policy) {
-                (138, _) => SchemaDecision::Compatible {
-                    current: 138,
+                (139, _) => SchemaDecision::Compatible {
+                    current: 139,
                     legacy_backfill: false,
                 },
-                (0, SchemaMigrationPolicy::Automatic) => SchemaDecision::Initialize { target: 138 },
+                (0, SchemaMigrationPolicy::Automatic) => SchemaDecision::Initialize { target: 139 },
                 (_, SchemaMigrationPolicy::Automatic) => SchemaDecision::Migrate {
                     from: current,
-                    to: 138,
+                    to: 139,
                 },
                 (_, SchemaMigrationPolicy::ValidateOnly) => SchemaDecision::MigrationRequired {
                     current,
-                    target: 138,
+                    target: 139,
                 },
             };
             assert_eq!(
                 assess_schema_compatibility(&contract, &recognized, &observed, policy),
                 expected,
-                "Unconditional startup requires V138: current={current}, policy={policy:?}",
+                "Unconditional startup requires V139: current={current}, policy={policy:?}",
             );
         }
     }

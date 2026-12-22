@@ -358,12 +358,14 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
 
 - [x] 6. Durable batches
   - [x] 6.1 Store a batch, its request and its lease
-    - `V137` and `V138`; `BatchOperationRepository` for DSQL and in memory; the request
-      split into parts; every write conditional on the incarnation, and on the version or
-      the lease's epoch.
+    - `V137` to `V139`; `BatchOperationRepository` for DSQL and in memory; the request
+      split into parts, which the incarnation keys; every write conditional on the
+      incarnation, and on the version or the lease's epoch.
     - _Requirements: 17.1, 17.7, 17.9, 17.18, 17.19_
     - DONE. One contract runs on both stores: `memory_batch_operation_contract`, and
-      `dsql_batch_operation_contract` in the live suite, where two writers also race.
+      `dsql_batch_operation_contract` in the live suite, where two writers also race and
+      the plan of the look for abandoned batches is checked. Both use a job ID of 1,000
+      bytes.
       `a_stored_request_keeps_its_bytes` and `a_stored_record_keeps_its_bytes` pin the
       stored forms.
   - [x] 6.2 Hold a lease by the node's own clock
@@ -388,9 +390,12 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       `a_page_is_recorded_once_through_lost_writes`, `a_batch_acts_in_the_name_of_the_server`
       and `a_batch_starts_fifty_attempts_a_second_and_runs_five_at_a_time`.
   - [x] 6.4 Continue the batches of a node that is gone, and delete old ones
-    - `BatchHost::sweep`: 1,000 rows a tick, with a cursor.
+    - `BatchHost::sweep`: abandoned batches every 10 seconds, through the index of running
+      ones, and old batches every 10 minutes, in a loop of its own.
     - _Requirements: 17.7, 17.8, 17.18, 17.19_
     - DONE. `a_batch_whose_node_died_goes_on_elsewhere`,
+      `finished_batches_delay_no_takeover`, `an_unreadable_batch_delays_no_takeover`,
+      `a_slow_look_up_does_not_outlast_the_lease`,
       `a_page_that_outlasts_the_lease_stays_with_its_node`,
       `a_node_that_lost_a_batch_leaves_it_alone`,
       `a_node_leaves_a_later_batch_of_the_same_name_alone`,
@@ -408,7 +413,9 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - `BatchDelivery.ApplyBatchTarget`, with a token purpose and handler slots of its own.
     - _Requirements: 17.12_
     - DONE. `a_batch_reaches_the_workflows_of_other_nodes`,
-      `an_owner_applies_only_what_a_running_batch_asks_for`,
+      `an_owner_refuses_a_node_that_does_not_work_the_batch`,
+      `a_refused_credential_is_told_from_a_missing_owner`,
+      `a_refused_credential_fails_its_targets_without_a_wait`,
       `a_batch_that_ends_waits_for_no_other_node`,
       `a_batch_outwaits_the_move_of_a_shard`,
       `an_attempt_looks_for_an_owner_until_its_deadline`,

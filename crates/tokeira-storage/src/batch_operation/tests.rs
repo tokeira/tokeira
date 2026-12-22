@@ -155,8 +155,10 @@ trait Backend: Sync {
     fn repository(&self) -> &dyn BatchOperationRepository;
     /// Let a job's lease run out.
     async fn lapse(&self, key: &BatchOperationKey);
-    /// Count a job's parts, whether or not it has a row.
-    async fn parts(&self, key: &BatchOperationKey) -> usize;
+    /// Give a job's record a format that no release so far has.
+    async fn damage(&self, key: &BatchOperationKey);
+    /// Count the parts of one life of a job, whether or not it has a row.
+    async fn parts(&self, incarnation: Uuid) -> usize;
 }
 
 fn claim_of(row: &StoredBatchOperation) -> LeaseClaim {
@@ -182,7 +184,10 @@ async fn contract(backend: &dyn Backend) {
     stop_contract(backend).await;
     incarnation_contract(backend).await;
     size_contract(backend).await;
+    longest_id_contract(backend).await;
     range_contract(backend).await;
+    unheld_contract(backend).await;
+    unreadable_contract(backend).await;
 }
 
 fn new_key(job_id: &str) -> BatchOperationKey {
@@ -412,7 +417,8 @@ async fn size_contract(backend: &dyn Backend) {
         let bytes: Vec<u8> = (0..length).map(|at| (at / 1000) as u8).collect();
         let new = batch(&key, "a", bytes);
         let row = create(repository, &new).await;
-        assert_eq!(backend.parts(&key).await, parts, "{length}");
+        let incarnation = row.record.incarnation;
+        assert_eq!(backend.parts(incarnation).await, parts, "{length}");
         let loaded = repository.load_batch_request(&key).await.unwrap();
         assert!(loaded.unwrap().1 == new.request, "{length}");
 
@@ -423,14 +429,50 @@ async fn size_contract(backend: &dyn Backend) {
             .unwrap()
             .applied()
             .unwrap();
-        assert_eq!(backend.parts(&key).await, parts + 2);
+        assert_eq!(backend.parts(incarnation).await, parts + 2);
         let reason = repository.load_batch_stop(&key).await.unwrap();
         assert!(reason == Some(long));
         let loaded = repository.load_batch_request(&key).await.unwrap();
         assert!(loaded.unwrap().1 == new.request, "{length}");
         let deleted = repository.delete_batch_operation(&stopped.version()).await;
         assert_eq!(deleted.unwrap(), RecordWrite::Applied(()));
-        assert_eq!(backend.parts(&key).await, 0);
+        assert_eq!(backend.parts(incarnation).await, 0);
+    }
+}
+
+// A job ID has up to 1,000 bytes, and with the namespace it nearly fills a DSQL key. The
+// row and its place in the index of running jobs both hold it.
+async fn longest_id_contract(backend: &dyn Backend) {
+    let repository = backend.repository();
+    for job_id in ["j".repeat(1000), "\u{e9}".repeat(500)] {
+        let key = new_key(&job_id);
+        let new = batch(&key, "a", vec![7; 2 * PART_BYTES]);
+        let row = create(repository, &new).await;
+        let incarnation = row.record.incarnation;
+        assert_eq!(backend.parts(incarnation).await, 2);
+        let loaded = repository.load_batch_request(&key).await.unwrap();
+        assert!(loaded.unwrap().1 == new.request);
+        backend.lapse(&key).await;
+        let before = BatchOperationKey {
+            job_id: String::new(),
+            ..key.clone()
+        };
+        let found = repository.scan_unheld_batch_operations(Some(&before), 1);
+        assert_eq!(found.await.unwrap().jobs[0].key, key);
+        let claimed = repository.claim_batch_operation(&row.id(), "b").await;
+        let version = claimed.unwrap().applied().unwrap().version();
+        let long = stop(&"r".repeat(PART_BYTES));
+        let stopped = repository
+            .stop_batch_operation(&version, &long, STARTED)
+            .await
+            .unwrap()
+            .applied()
+            .unwrap();
+        let reason = repository.load_batch_stop(&key).await.unwrap();
+        assert!(reason == Some(long));
+        let deleted = repository.delete_batch_operation(&stopped.version()).await;
+        assert_eq!(deleted.unwrap(), RecordWrite::Applied(()));
+        assert_eq!(backend.parts(incarnation).await, 0);
     }
 }
 
@@ -449,9 +491,11 @@ async fn range_contract(backend: &dyn Backend) {
             });
         }
     }
+    let mut incarnations = Vec::new();
     for key in keys.iter().rev() {
         // One part each, for the deletions below.
-        create(repository, &batch(key, "a", vec![0; PART_BYTES])).await;
+        let row = create(repository, &batch(key, "a", vec![0; PART_BYTES])).await;
+        incarnations.insert(0, row.record.incarnation);
     }
 
     let mut listed: Vec<String> = Vec::new();
@@ -475,16 +519,18 @@ async fn range_contract(backend: &dyn Backend) {
     loop {
         let page = repository.scan_batch_operations(after.as_ref(), 5).await;
         let page = page.unwrap();
-        assert!(page.len() <= 5);
-        let Some(last) = page.last() else { break };
-        after = Some(last.key.clone());
-        scanned.extend(page.into_iter().map(|row| row.key));
+        assert!(page.jobs.len() <= 5);
+        scanned.extend(page.jobs.into_iter().map(|row| row.key));
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
     }
     assert!(scanned.is_sorted());
     scanned.retain(|key| namespaces.contains(&key.namespace_id));
     assert_eq!(scanned, keys);
 
-    let (gone, kept) = keys.split_at(ids.len());
+    let (gone, kept) = incarnations.split_at(ids.len());
     let mut removed = Vec::new();
     while removed.last() != Some(&0) {
         let count = repository
@@ -493,15 +539,115 @@ async fn range_contract(backend: &dyn Backend) {
         removed.push(count.unwrap());
     }
     assert_eq!(removed, [4, 2, 0]);
-    for key in gone {
+    for (key, incarnation) in keys.iter().zip(gone) {
         assert_eq!(repository.load_batch_operation(key).await.unwrap(), None);
-        assert_eq!(backend.parts(key).await, 0);
+        assert_eq!(backend.parts(*incarnation).await, 0);
     }
-    for key in kept {
-        assert_eq!(backend.parts(key).await, 1);
+    for incarnation in kept {
+        assert_eq!(backend.parts(*incarnation).await, 1);
     }
     let left = repository.delete_namespace_batch_operations(namespaces[1], 100);
     assert_eq!(left.await.unwrap(), ids.len());
+}
+
+// Of all jobs, a node that looks for work gets the running ones that nobody holds.
+async fn unheld_contract(backend: &dyn Backend) {
+    let repository = backend.repository();
+    let namespace_id = NamespaceId::new();
+    let key = |job_id: &str| BatchOperationKey {
+        namespace_id,
+        job_id: job_id.into(),
+    };
+    let mut expected = Vec::new();
+    for index in 0..3 {
+        create(
+            repository,
+            &batch(&key(&format!("held-{index}")), "a", Vec::new()),
+        )
+        .await;
+
+        let released = key(&format!("released-{index}"));
+        let row = create(repository, &batch(&released, "a", Vec::new())).await;
+        let release = LeaseAfterWrite::Release;
+        let written = repository
+            .commit_batch_operation(&row.version(), &claim_of(&row), &row.record, release)
+            .await;
+        written.unwrap().applied().unwrap();
+
+        let lapsed = key(&format!("lapsed-{index}"));
+        create(repository, &batch(&lapsed, "a", Vec::new())).await;
+        backend.lapse(&lapsed).await;
+
+        let stopped = key(&format!("stopped-{index}"));
+        let row = create(repository, &batch(&stopped, "a", Vec::new())).await;
+        let written = repository
+            .stop_batch_operation(&row.version(), &stop("no"), STARTED)
+            .await;
+        written.unwrap().applied().unwrap();
+        expected.extend([released, lapsed]);
+    }
+    expected.sort();
+    let mut found = Vec::new();
+    let mut after = None;
+    loop {
+        let page = repository.scan_unheld_batch_operations(after.as_ref(), 4);
+        let page = page.await.unwrap();
+        assert!(page.jobs.len() <= 4);
+        found.extend(page.jobs.into_iter().map(|row| row.key));
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert!(found.is_sorted());
+    // Other tests may share a live cluster's table.
+    found.retain(|key| key.namespace_id == namespace_id);
+    assert_eq!(found, expected);
+    let left = repository.delete_namespace_batch_operations(namespace_id, 100);
+    assert_eq!(left.await.unwrap(), 12);
+}
+
+// A record this release can't read hides no other job from a node that looks for work,
+// not even when it fills a page. A caller who asks for the list has to hear of it.
+async fn unreadable_contract(backend: &dyn Backend) {
+    let repository = backend.repository();
+    let namespace_id = NamespaceId::new();
+    let keys = ["a", "b", "c"].map(|job_id| BatchOperationKey {
+        namespace_id,
+        job_id: job_id.into(),
+    });
+    for key in &keys {
+        create(repository, &batch(key, "a", Vec::new())).await;
+        backend.lapse(key).await;
+    }
+    backend.damage(&keys[1]).await;
+    for unheld in [true, false] {
+        let (mut found, mut unreadable) = (Vec::new(), Vec::new());
+        let mut after = Some(BatchOperationKey {
+            namespace_id,
+            job_id: String::new(),
+        });
+        while after
+            .as_ref()
+            .is_some_and(|after| after.namespace_id == namespace_id)
+        {
+            let page = if unheld {
+                repository.scan_unheld_batch_operations(after.as_ref(), 1)
+            } else {
+                repository.scan_batch_operations(after.as_ref(), 1)
+            };
+            let page = page.await.unwrap();
+            found.extend(page.jobs.into_iter().map(|row| row.key));
+            unreadable.extend(page.unreadable.into_iter().map(|(key, _)| key));
+            after = page.next;
+        }
+        found.retain(|key| key.namespace_id == namespace_id);
+        unreadable.retain(|key| key.namespace_id == namespace_id);
+        assert_eq!(found, [keys[0].clone(), keys[2].clone()], "{unheld}");
+        assert_eq!(unreadable, [keys[1].clone()], "{unheld}");
+    }
+    let listed = repository.list_batch_operations(namespace_id, None, 10);
+    assert!(listed.await.is_err());
 }
 
 #[async_trait]
@@ -514,8 +660,12 @@ impl Backend for InMemoryStore {
         self.lapse_batch_operation_lease(key).await;
     }
 
-    async fn parts(&self, key: &BatchOperationKey) -> usize {
-        self.batch_operation_part_count(key).await
+    async fn damage(&self, key: &BatchOperationKey) {
+        self.damage_batch_operation(key).await;
+    }
+
+    async fn parts(&self, incarnation: Uuid) -> usize {
+        self.batch_operation_part_count(incarnation).await
     }
 }
 
@@ -528,11 +678,12 @@ async fn memory_batch_operation_contract() {
 mod live {
     //! The contract on an ephemeral DSQL cluster, and writers that race there.
 
-    use sqlx::PgPool;
+    use sqlx::{PgPool, Postgres, QueryBuilder};
 
     use super::*;
     use crate::dsql::{
         DsqlBatchOperationRepository, DsqlPoolConfig, DsqlStore, MigrationRunner, ReservoirConfig,
+        batch_operation::SCAN_UNHELD,
     };
 
     struct Dsql {
@@ -558,13 +709,24 @@ mod live {
             .unwrap();
         }
 
-        async fn parts(&self, key: &BatchOperationKey) -> usize {
-            let count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM tokeira_batch_operation_part
+        async fn damage(&self, key: &BatchOperationKey) {
+            sqlx::query(
+                "UPDATE tokeira_batch_operation SET record_data = $3
                  WHERE namespace_id = $1 AND job_id = $2",
             )
             .bind(key.namespace_id.0)
             .bind(&key.job_id)
+            .bind(vec![u8::MAX])
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        }
+
+        async fn parts(&self, incarnation: Uuid) -> usize {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM tokeira_batch_operation_part WHERE incarnation = $1",
+            )
+            .bind(incarnation)
             .fetch_one(&self.pool)
             .await
             .unwrap();
@@ -616,6 +778,66 @@ mod live {
         }
     }
 
+    // Among thousands of finished jobs, the look for work goes through the index that
+    // has none of them.
+    async fn plan_contract(backend: &Dsql) -> Result<()> {
+        let namespace_id = NamespaceId::new();
+        let mut finished = new_row(&batch(&new_key("done"), "a", Vec::new()), STARTED);
+        finished.record.state = BatchOperationState::Completed;
+        finished.lease.release();
+        let columns = BatchOperationColumns::encode(&finished)?;
+        for block in 0..8 {
+            let mut insert = QueryBuilder::<Postgres>::new(
+                "INSERT INTO tokeira_batch_operation
+                 (namespace_id, job_id, version, state, lease_epoch, request_data, record_data) ",
+            );
+            insert.push_values(0..500, |mut row, index| {
+                row.push_bind(namespace_id.0)
+                    .push_bind(format!("done-{block}-{index}"))
+                    .push_bind(columns.version)
+                    .push_bind(&columns.state)
+                    .push_bind(columns.lease_epoch)
+                    .push_bind(vec![0u8])
+                    .push_bind(&columns.record_data);
+            });
+            insert.build().execute(&backend.pool).await?;
+        }
+        sqlx::query("ANALYZE tokeira_batch_operation")
+            .execute(&backend.pool)
+            .await?;
+        let mut explain = QueryBuilder::<Postgres>::new("EXPLAIN ANALYZE ");
+        explain.push(SCAN_UNHELD);
+        let plan: Vec<String> = explain
+            .build_query_scalar()
+            .bind(Uuid::nil())
+            .bind("")
+            .bind(1000i64)
+            .fetch_all(&backend.pool)
+            .await?;
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("using idx_batch_operation_running")),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.contains("batch_operation_pkey")),
+            "{plan:#?}"
+        );
+        sqlx::query(
+            "DELETE FROM tokeira_batch_operation WHERE namespace_id = $1 AND job_id < 'done-4'",
+        )
+        .bind(namespace_id.0)
+        .execute(&backend.pool)
+        .await?;
+        sqlx::query("DELETE FROM tokeira_batch_operation WHERE namespace_id = $1")
+            .bind(namespace_id.0)
+            .execute(&backend.pool)
+            .await?;
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires an ephemeral DSQL cluster selected by TOKEIRA_DSQL_TEST_DATABASE_URL"]
     async fn dsql_batch_operation_contract() -> Result<()> {
@@ -640,6 +862,7 @@ mod live {
         };
         contract(&backend).await;
         race_contract(&backend).await;
+        plan_contract(&backend).await?;
         backend.pool.close().await;
         store.shutdown().await?;
         Ok(())

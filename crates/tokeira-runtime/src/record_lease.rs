@@ -6,7 +6,10 @@
 //! stops sending [`RECORD_LEASE_MARGIN`] before its lease can end.
 //!
 //! - The clock is monotonic, and it runs on when the store can't be reached. A
-//!   process that was paused finds its time gone when it goes on.
+//!   process that was stopped, or got no processor, finds its time gone when it goes
+//!   on. A machine that was suspended may not: many clocks of this kind stand still
+//!   meanwhile. What its holder then still sends is late, and only the store's refusals
+//!   and the receiver's own checks stop it.
 //! - The time counts from *before* the last accepted write was sent. The store
 //!   starts the lease when the write reaches it, which is later, so the holder
 //!   always believes in an end at or before the real one.

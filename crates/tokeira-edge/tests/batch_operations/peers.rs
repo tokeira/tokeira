@@ -27,6 +27,12 @@ use tokeira_types::{DEFAULT_NAMESPACE_ID, NamespaceId, TaskKind};
 use tokio::{net::TcpListener, sync::Notify, time::Instant};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::{
+    Layer,
+    layer::{Context, SubscriberExt as _},
+    util::SubscriberInitExt as _,
+};
 use uuid::Uuid;
 
 use super::{
@@ -157,10 +163,9 @@ async fn a_batch_reaches_the_workflows_of_other_nodes() {
 }
 
 /// The owner of a workflow reads from the store whether the batch is still worked
-/// under the caller's lease. A caller that is late, or makes something up, changes
-/// nothing.
+/// under the caller's lease. A caller that is late changes nothing.
 #[tokio::test]
-async fn an_owner_applies_only_what_a_running_batch_asks_for() {
+async fn an_owner_refuses_a_node_that_does_not_work_the_batch() {
     let (cluster, _) = Cluster::with_workflows(1).await;
     let row = left_behind(&cluster, DEFAULT_NAMESPACE_ID, queried("job", signal())).await;
     let peer = peer();
@@ -280,6 +285,107 @@ async fn a_batch_outwaits_the_move_of_a_shard() {
     a.finish().await;
     assert_eq!(a.progress("job").await, (State::Completed, 20, 20, 0));
     assert!(began.elapsed() < moved + Duration::from_secs(5));
+}
+
+/// Looks up every owner at once, but takes 25 seconds for the second look-up.
+#[derive(Default)]
+struct SlowOnce(AtomicUsize);
+
+#[async_trait]
+impl EdgeRouter for SlowOnce {
+    async fn route_workflow(&self, _: NamespaceId, _: &str) -> EdgeResult<RouteTarget> {
+        if self.0.fetch_add(1, Ordering::Relaxed) == 1 {
+            tokio::time::sleep(Duration::from_secs(25)).await;
+        }
+        Ok(RouteTarget::Local)
+    }
+
+    async fn route_task_queue(
+        &self,
+        _: NamespaceId,
+        _: &str,
+        _: TaskKind,
+    ) -> EdgeResult<RouteTarget> {
+        Ok(RouteTarget::Local)
+    }
+}
+
+/// A node may send for 20 seconds after its last renewal. A look-up that began in time
+/// and ends later sends nothing until the lease is renewed.
+#[tokio::test(start_paused = true)]
+async fn a_slow_look_up_does_not_outlast_the_lease() {
+    let (cluster, targets) = Cluster::with_workflows(1).await;
+    cluster.store.stall_lease_renewals();
+    let router = Arc::new(SlowOnce::default());
+    let a = cluster
+        .node_with("a", RecordingRuntime::default(), router, |host| host)
+        .await;
+    a.start(listed("job", signal(), targets))
+        .await
+        .expect("start");
+    tokio::time::sleep(Duration::from_secs(29)).await;
+    assert_eq!(a.runtime.calls(), []);
+    cluster.store.resume_lease_renewals();
+    a.finish().await;
+    assert_eq!(cluster.touched(&a.runtime), names(0..1));
+    assert_eq!(a.progress("job").await, (State::Completed, 1, 1, 0));
+}
+
+/// Counts the warnings of the thread it is set for.
+#[derive(Clone, Default)]
+pub(super) struct Warnings(pub(super) Arc<AtomicUsize>);
+
+impl<S: Subscriber> Layer<S> for Warnings {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        if *event.metadata().level() == Level::WARN {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Refuses the credential of every call.
+#[derive(Debug, Default)]
+struct OtherKey(AtomicUsize);
+
+#[async_trait]
+impl BatchTargetForwarder for OtherKey {
+    async fn apply(
+        &self,
+        _: &str,
+        _: &ForwardedBatchTarget,
+        _: Duration,
+    ) -> Result<(), BatchTargetError> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Err(BatchTargetError::CredentialRefused("no".to_owned()))
+    }
+}
+
+/// No wait mends a wrong key. The targets fail after 51 attempts of two calls each, as
+/// for any other error that v1.32.0's frontend client repeats once, and the log says so
+/// once.
+#[tokio::test(start_paused = true)]
+async fn a_refused_credential_fails_its_targets_without_a_wait() {
+    let warnings = Warnings::default();
+    let _logs = tracing_subscriber::registry()
+        .with(warnings.clone())
+        .set_default();
+    let (cluster, targets) = Cluster::with_workflows(10).await;
+    let other = Arc::new(OtherKey::default());
+    let router = Arc::new(OddsElsewhere("other:7233".to_owned()));
+    let a = cluster
+        .node_with("a", RecordingRuntime::default(), router, |host| {
+            host.with_forwarder(other.clone())
+        })
+        .await;
+    let began = Instant::now();
+    a.start(listed("job", signal(), targets))
+        .await
+        .expect("start");
+    a.finish().await;
+    assert_eq!(a.progress("job").await, (State::Completed, 10, 5, 5));
+    assert_eq!(other.0.load(Ordering::Relaxed), 5 * 51 * 2);
+    assert!(began.elapsed() < Duration::from_secs(30));
+    assert_eq!(warnings.0.load(Ordering::Relaxed), 1);
 }
 
 /// A target whose owner can't be reached is retried like any other, and fails by

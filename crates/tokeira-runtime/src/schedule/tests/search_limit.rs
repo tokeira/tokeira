@@ -398,7 +398,25 @@ async fn a_full_update_retries_a_hard_stop_but_pause_and_unpause_keep_it() {
 }
 
 #[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl Logs {
+    /// Collect what this thread logs until the guard is dropped.
+    pub(super) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let logs = Self::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .without_time()
+            .with_ansi(false)
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    pub(super) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
 
 impl Write for Logs {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -426,14 +444,7 @@ fn hard_stop_keeps_earlier_warnings_and_logs_each_search_with_schedule_identity(
             step: 1,
         },
     ];
-    let logs = Logs::default();
-    let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .without_time()
-        .with_ansi(false)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let (logs, _guard) = Logs::capture();
     let recorder = DebuggingRecorder::new();
     metrics::with_local_recorder(&recorder, || {
         let times = schedule_backfill_times(&entry, START, day(2));
@@ -441,7 +452,7 @@ fn hard_stop_keeps_earlier_warnings_and_logs_each_search_with_schedule_identity(
         assert_eq!(times.last(), Some(&(day(2) - Duration::seconds(1))));
     });
     assert_counters(&recorder, "billing", 1, 1);
-    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let text = logs.text();
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines.len(), 2, "{text}");
     assert!(lines[0].contains("crossed the warn threshold"));

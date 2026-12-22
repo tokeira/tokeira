@@ -1779,13 +1779,22 @@ runs, even if the first commits after the second began. Before any attempt that 
 follow another, `lookup_request_dedupe` looks for a run with the start's workflow ID
 and request ID. It finds the run after it has closed or continued as new, which a
 manual start needs, since it may reuse a closed ID. A start refused because the ID is
-in use is looked up too: the run in the way may be its own. After the last attempt
-one more lookup keeps a run whose answer was lost from being disowned.
+in use is looked up too: the run in the way may be its own.
+
+After the last attempt fails, the scheduler looks once more. This is a deliberate
+difference from v1.32.0, which records the failure, counts no action and tracks no run
+(`service/worker/scheduler/workflow.go:1419-1428,1536-1546 @ v1.32.0`). If that
+attempt did start a workflow, v1.32.0 has lost sight of it, and a Skip schedule starts
+the next one beside it. Tokeira finds the run, counts the action and holds the slot, so
+the schedule keeps to its overlap policy. The lookup can only find the start's own run,
+because the request ID is new for each start. An attempt that commits after the lookup
+is still missed, as in v1.32.0.
 
 *Retries.* The intervals and deadlines are those of v1.32.0's local activities. The
 SDK gives up before a wait that would end after the deadline, so a manual start's
-last attempt begins 31 seconds after its first and not at 60. Waits use the injected
-clock and end when the schedule is deleted or the driver stops. An attempt that
+last attempt begins 31 seconds after its first and not at 60. The deadline is read
+from the injected clock. The wait itself is a tokio timer, because the clock has no
+sleep, and it ends when the schedule is deleted or the driver stops. An attempt that
 exceeds its 5 seconds counts as a failure with an unknown outcome. A home on another
 node is final: the request cannot succeed from this node, and retrying it would hold
 the schedule for up to an hour
@@ -1808,7 +1817,19 @@ the catchup window and the last time inside it. A walk longer than a minute goes
 the executor, which runs it once on the blocking pool under a search permit. After an
 outage every schedule has such a walk, and the permits keep them from filling the
 pool. For example, a year of an every-second schedule visits 31.5 million times and
-returns at most 1,000.
+returns at most 1,000. Deleting the schedule gives up its place in line for a permit.
+A walk that has begun can't be interrupted, so it keeps its permit until it ends.
+
+`ScheduleInfo::missed_catchup_window` is not a count of distinct times. v1.32.0 moves
+its position only when it admits a time, so each later wake walks past the same misses
+and counts them again (`service/worker/scheduler/workflow.go:319-320,708,725-734
+@ v1.32.0`). `ScheduleEntry::advance_processed` gives the same number without the
+second walk: it holds the misses since the last admitted time and adds them all at each
+wake for a due time or a signal.
+
+*One engine at a time.* A cancelled engine stops the store's executors when its task
+next runs. An engine started before that would share the stop, so its caller awaits the
+old engine's handle first.
 
 ### Phase D — reset
 
@@ -2316,10 +2337,12 @@ firing, including when the answers are held.
 
 *For any* calendar in a named zone, with or without exclusions and jitter, and
 *for any* set of instants at which a driver runs across a clock change, one walk
-over the whole gap keeps, counts and drops the same times as the walks between
-those instants and leaves the same next wake. Each scheduled local time is
-started, missed, dropped or still pending, and is counted once. With room in the
-buffer each starts once, in order, until a limited schedule has no actions left.
+over the whole gap keeps, misses and drops the same times as the walks between
+those instants and leaves the same buffer, last processed time and next wake. Each
+scheduled local time is started, missed, dropped or still pending, and is exactly one
+of these. With room in the buffer each starts once, in order, until a limited schedule
+has no actions left. The property compares the times that each walk itself misses. The
+counter that describe returns also counts earlier misses again at a later wake.
 
 **Validates: Requirements 27.12, 30.1, 30.10, 30.11**
 

@@ -2101,9 +2101,16 @@ driver was stopped from midnight until noon.
 5. WHEN a start is sent again, THE scheduler SHALL first look for a run that
    its request ID made. That run is the result, whether it is open, has closed
    or has continued as new. For example, a trigger whose answer was lost makes
-   one run, not two.
+   one run, not two. IF the last attempt fails without a refusal, THEN THE
+   scheduler SHALL look once more before it gives the start up. This differs
+   from v1.32.0 on purpose: v1.32.0 counts no action for such a start and does
+   not track its run, so a later wake can start a second workflow beside it
+   (`service/worker/scheduler/workflow.go:1419-1428,1536-1546 @ v1.32.0`).
 6. WHEN a schedule is deleted or its driver stops, THE scheduler SHALL end
-   every wait for it at once.
+   every wait for it at once: for a retry, a start permit or a search. A search
+   that has begun runs to its end, and its result is discarded. A terminate
+   that is refused after an attempt without an answer has done its work, and
+   THE scheduler SHALL not log it as a failure.
 7. WHEN a schedule starts a workflow, THE started event SHALL carry the
    identity `temporal-scheduler-<namespace>-<schedule ID>` and the action's
    `priority`. Create and update SHALL accept any priority and describe SHALL
@@ -2129,9 +2136,15 @@ driver was stopped from midnight until noon.
     was. It SHALL count every time that missed the catchup window, admit the
     others in order while the buffer has room and count the rest as dropped.
     The last time inside the window becomes the last processed time even if it
-    was dropped. The outcome SHALL not depend on how many drivers or ticks
-    covered the gap. Schedules live in memory, so a driver can take over from
-    another only within one process (`service/worker/scheduler/workflow.go:708-748,1354-1367 @ v1.32.0`).
+    was dropped. The times that start, the times that are dropped, the buffer,
+    the last processed time and the next wake SHALL not depend on how many
+    drivers or ticks covered the gap. The missed count does depend on it, as in
+    v1.32.0: until a time is admitted, each later wake for a due time or a
+    signal counts the earlier misses again. For example, an hourly schedule with a 10-minute
+    window misses 11:00 and 12:00. A driver that resumes at 12:30 counts two. A
+    driver that ran at 11:30 counted one, and the next at 12:30 adds two more.
+    Schedules live in memory, so a driver can take over from another only within
+    one process (`service/worker/scheduler/workflow.go:319-320,708-748,1354-1367 @ v1.32.0`).
 11. WHEN a gap spans more than 60 seconds of schedule time, THE scheduler SHALL
     walk it once, on the blocking pool and under a search permit. A walk SHALL
     hold no more times than the buffer has room for. For example, a year of an

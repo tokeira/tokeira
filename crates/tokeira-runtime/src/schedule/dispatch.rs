@@ -808,12 +808,14 @@ impl ScheduleStore {
             if work.wake().is_some_and(|wake| entry.long_gap(now, wake)) {
                 // After an outage every schedule has a long walk to make.
                 // The permits stop them from filling the blocking pool.
-                (entry, due) = self
-                    .blocking_search(move || {
-                        let due = entry.elapsed(work, now);
-                        (entry, due)
-                    })
-                    .await;
+                let search = self.blocking_search(executor, move || {
+                    let due = entry.elapsed(work, now);
+                    (entry, due)
+                });
+                let Some(found) = search.await else {
+                    break;
+                };
+                (entry, due) = found;
             } else {
                 due = entry.elapsed(work, now);
             }
@@ -843,13 +845,15 @@ impl ScheduleStore {
                     && (!entry.info.backfills.is_empty()
                         || changes.is_some_and(|c| !c.backfills.is_empty())));
             if search {
-                entry = self
-                    .blocking_search(move || {
-                        entry.apply_changes(now);
-                        entry.process_backfills();
-                        entry
-                    })
-                    .await;
+                let search = self.blocking_search(executor, move || {
+                    entry.apply_changes(now);
+                    entry.process_backfills();
+                    entry
+                });
+                let Some(found) = search.await else {
+                    break;
+                };
+                entry = found;
             } else {
                 entry.apply_changes(now);
             }
@@ -967,19 +971,29 @@ impl ScheduleStore {
         executor.idle();
     }
 
+    /// Run a search under a permit. `None` means that the schedule was
+    /// deleted: a search still waiting for its permit gives up its place in
+    /// line and never runs. One already running can't be interrupted. It
+    /// keeps its permit to the end, and nothing waits for its result.
     async fn blocking_search<T: Send + 'static>(
         &self,
+        executor: &Executor,
         search: impl FnOnce() -> T + Send + 'static,
-    ) -> T {
+    ) -> Option<T> {
         #[cfg(any(test, feature = "test-support"))]
         self.search_started.notify_one();
-        let permit = self.search_permit().await;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            search()
-        })
-        .await
-        .expect("schedule search completed")
+        executor
+            .gone
+            .run_until_cancelled(async {
+                let permit = self.search_permit().await;
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    search()
+                })
+                .await
+                .expect("schedule search completed")
+            })
+            .await
     }
 }
 

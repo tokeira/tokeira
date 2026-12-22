@@ -642,24 +642,22 @@ async fn fire_schedule(
     service: &WorkflowService,
     runtime: &Arc<TokeiraRuntime<InMemoryStore>>,
     id: &tokeira_runtime::ScheduleId,
-    now: OffsetDateTime,
+    clock: &TestClock,
     engine: bool,
 ) {
+    let store = &service.schedule_store;
+    let namespace = tokeira_types::DEFAULT_NAMESPACE_ID;
     if engine {
-        tokeira_runtime::trigger_schedule_action(
-            &service.schedule_store,
-            runtime,
-            tokeira_types::DEFAULT_NAMESPACE_ID,
-            id,
-            now,
-            false,
-        )
-        .await
-        .unwrap();
+        // One interval of the schedule.
+        clock.advance(60_000);
+        tokeira_runtime::evaluate_all_schedules(store, runtime, clock.now()).await;
+        while store.describe(namespace, id).unwrap().info.action_count == 0 {
+            tokio::task::yield_now().await;
+        }
     } else {
         service
             .apply_schedule_patch(
-                tokeira_types::DEFAULT_NAMESPACE_ID,
+                namespace,
                 id,
                 SchedulePatch {
                     trigger_immediately: Some(TriggerImmediately {
@@ -672,7 +670,7 @@ async fn fire_schedule(
             )
             .await
             .unwrap();
-        tokeira_runtime::reconcile_running_workflows(&service.schedule_store, runtime).await;
+        tokeira_runtime::reconcile_running_workflows(store, runtime).await;
     }
 }
 
@@ -697,7 +695,7 @@ async fn check_scheduled_timeouts(execution: i64, run: Option<i64>, expected_run
         )
         .unwrap();
         service.schedule_store.create(entry).unwrap();
-        fire_schedule(&service, &runtime, &id, clock.now(), engine).await;
+        fire_schedule(&service, &runtime, &id, &clock, engine).await;
         let task = poll(&runtime).await.unwrap();
         let attrs = started_attributes(&runtime, task.run_key).await;
         assert_eq!(
@@ -799,7 +797,7 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
                 .replace(replacement, false, now)
                 .unwrap();
         }
-        fire_schedule(&service, &runtime, &id, clock.now(), engine).await;
+        fire_schedule(&service, &runtime, &id, &clock, engine).await;
         let task = poll(&runtime).await.unwrap();
         assert_eq!(
             started_policy(&runtime, task.run_key).await,

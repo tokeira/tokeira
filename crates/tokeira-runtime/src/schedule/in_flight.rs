@@ -364,8 +364,12 @@ impl ScheduleStore {
             if !self.holds(definition) {
                 return None;
             }
-            // The last attempt may have committed without an answer. Its run
-            // would hold the slot, so look once before giving it away.
+            // The last attempt may have committed without an answer. Look
+            // once more before giving its slot to another start, or a Skip
+            // schedule could run two workflows at a time. This differs from
+            // v1.32.0 on purpose: it records such a start as failed, and
+            // loses track of the run
+            // (service/worker/scheduler/workflow.go:1419-1428,1536-1546 @ v1.32.0).
             if uncertain
                 && let Ok(Ok(Some(run))) = tokio::time::timeout(
                     ATTEMPT_LIMIT.unsigned_abs(),
@@ -464,6 +468,7 @@ impl ScheduleStore {
         let gone = &definition.info.search.executor.gone;
         for target in targets {
             let mut attempts = Attempts::begin(clock.now(), SEND_LIMIT);
+            let mut repeated = false;
             loop {
                 let now = clock.now();
                 let request = schedule_request_context(now, stop.request_id.clone(), definition);
@@ -473,6 +478,14 @@ impl ScheduleStore {
                     Ok(Err(error)) => error,
                     Err(elapsed) => elapsed.into(),
                 };
+                // The earlier attempt may have stopped the run without an
+                // answer. This refusal then means that the run is closed,
+                // replaced or removed, which is all the stop was for.
+                let refused = error.is::<KernelRejected>() || error.is::<ExecutionNotFound>();
+                if repeated && refused {
+                    break;
+                }
+                repeated = true;
                 let again = retryable(&error) && attempts.next(clock.as_ref(), gone).await;
                 if !self.holds(definition) {
                     return false;

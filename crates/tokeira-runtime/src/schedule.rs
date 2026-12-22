@@ -1752,6 +1752,11 @@ fn apply_jitter(time: OffsetDateTime, jitter: Option<Duration>, seed: &str) -> O
 /// they had accepted, decided or sent stays in the schedules. Another engine
 /// over the same store finishes it first, then processes the time that has
 /// passed, however long that is.
+///
+/// A store has one engine at a time. After cancelling one, await its handle
+/// before starting the next. The old engine stops the store's executors only
+/// when its task runs again, so an engine started before that shares the
+/// stop, and none of its schedules would run.
 pub fn run_schedule_engine<R>(
     store: Arc<ScheduleStore>,
     runtime: Arc<TokeiraRuntime<R>>,
@@ -2602,7 +2607,9 @@ fn workflow_execution_status(status: ExecutionStatus) -> WorkflowExecutionStatus
     }
 }
 
-/// Start one firing directly, outside the schedule executor. The caller
+/// Start one firing directly, outside the schedule executor. Only tests may:
+/// it sends a start that the schedule never recorded, so a driver that
+/// stopped part way would lose it. The caller
 /// owns overlap selection. A manual start bypasses the action limit.
 /// For a limited automatic action, [`ScheduleStore::record`] advances the
 /// token when it debits the action. Recording success leaves it unchanged.
@@ -2611,7 +2618,8 @@ fn workflow_execution_status(status: ExecutionStatus) -> WorkflowExecutionStatus
 /// executor retries it.
 /// A refusal adds neither a recent action nor a successful start
 /// (service/worker/scheduler/workflow.go:751-774,1413-1433,1462-1469 @ v1.32.0).
-pub async fn trigger_schedule_action<R>(
+#[cfg(test)]
+async fn trigger_schedule_action<R>(
     store: &ScheduleStore,
     runtime: &TokeiraRuntime<R>,
     namespace_id: NamespaceId,

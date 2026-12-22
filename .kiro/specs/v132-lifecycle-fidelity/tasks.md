@@ -1120,7 +1120,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `an_invalid_priority_refuses_each_start_and_is_never_retried` check
       refusals that are final. `changes_received_during_a_retry_leave_the_start_as_it_was_decided`
       and `deleting_a_schedule_ends_its_retries_at_once` check what a wait
-      gives way to.
+      gives way to. `deleting_a_schedule_ends_its_wait_for_a_search_permit`
+      checks the other wait. `a_terminate_whose_reply_is_lost_is_not_reported_as_a_failure`
+      checks the log.
     - _Requirements: 30.2, 30.3, 30.4, 30.5, 30.6_
   - [x] 25.3 Send the scheduler's identity and the action's priority
     - DONE. `a_started_run_carries_the_schedulers_identity_and_priority` checks
@@ -1140,7 +1142,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `an_outage_across_a_clock_change_starts_each_local_time_once` runs the
       driver over both London changes.
       `a_restarted_driver_runs_what_it_missed_and_counts_the_rest` stops a
-      driver for an hour.
+      driver for an hour. `a_missed_time_is_counted_at_each_wake_until_one_is_admitted`
+      pins the missed count when one driver or two cover the same gap.
     - DONE. `an_outage_is_walked_once_and_never_by_the_driver` and
       `a_year_of_seconds_returns_no_more_times_than_the_buffer_holds` check
       where a long walk runs and how much it keeps.

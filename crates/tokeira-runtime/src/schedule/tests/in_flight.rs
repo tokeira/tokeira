@@ -4,7 +4,7 @@
 use tokeira_clock::Clock;
 use tokeira_kernel::{WorkflowCommand, WorkflowState};
 
-use super::*;
+use super::{search_limit::Logs, *};
 use crate::{
     outbound::test_repository::{
         Repository,
@@ -358,6 +358,26 @@ async fn a_failed_stop_is_sent_again_and_the_waiting_start_follows_the_close() {
     }
 }
 
+// The second request finds the run already closed by the first.
+#[tokio::test(start_paused = true)]
+async fn a_terminate_whose_reply_is_lost_is_not_reported_as_a_failure() {
+    let f = Fixture::new(10, OverlapPolicy::TerminateOther, |_| {});
+    f.tick(10).await;
+    f.settle().await;
+    f.fault([Some(LoseReply)]);
+    let (logs, _guard) = Logs::capture();
+    f.tick(10).await;
+    f.settle().await;
+    let text = logs.text();
+    assert!(!text.contains("could not stop"), "{text}");
+    let info = f.read().info;
+    assert_eq!(info.action_count, 2);
+    assert_eq!(info.running_workflows.len(), 1);
+    let runs = f.runs().await;
+    assert_eq!(runs.iter().filter(|run| run.is_open()).count(), 1);
+    f.stop().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn changes_received_during_a_retry_leave_the_start_as_it_was_decided() {
     let f = Fixture::new(10, OverlapPolicy::Skip, |_| {});
@@ -444,6 +464,46 @@ async fn deleting_a_schedule_ends_its_retries_at_once() {
     assert_eq!(f.clock.now(), deleted);
     assert_eq!(f.attempts().0.len(), 1);
     f.stop().await;
+}
+
+// The walk of a long gap and a backfill both need a search permit. Neither
+// may hold up the end of a schedule that nobody has any more.
+#[tokio::test(start_paused = true)]
+async fn deleting_a_schedule_ends_its_wait_for_a_search_permit() {
+    for backfill in [false, true] {
+        let f = Fixture::new(10, OverlapPolicy::Skip, |_| {});
+        let _permits = Arc::clone(&f.store.search_permits)
+            .acquire_many_owned(default_search_bound() as u32)
+            .await
+            .unwrap();
+        let executor = f.read().info.search.executor;
+        let mut pending = None;
+        if backfill {
+            let patch = SchedulePatch {
+                backfill_request: vec![BackfillRequest {
+                    start_time: f.clock.now() - Duration::HOUR,
+                    end_time: f.clock.now(),
+                    overlap_policy: Some(OverlapPolicy::BufferAll),
+                }],
+                ..Default::default()
+            };
+            pending = Some(f.submit(ScheduleChange::Patch(patch), "backfill").unwrap());
+        } else {
+            f.tick(3600).await;
+        }
+        f.store.wait_for_executor_search().await;
+        assert!(executor.busy());
+        f.store.delete(f.key.0, &f.key.1).unwrap();
+        let ended = async {
+            executor.settle().await;
+            if let Some(pending) = pending {
+                pending.finish().await;
+            }
+        };
+        let ended = tokio::time::timeout(StdDuration::from_secs(1), ended).await;
+        assert!(ended.is_ok(), "backfill {backfill}");
+        f.stop().await;
+    }
 }
 
 // service/worker/scheduler/workflow.go:1522,1532 @ v1.32.0
@@ -602,6 +662,60 @@ async fn a_restarted_driver_runs_what_it_missed_and_counts_the_rest() {
     started.dedup();
     assert_eq!(started.len(), 11);
     f.stop().await;
+}
+
+// v1.32.0 walks again from the last time it admitted, so each wake that
+// finds another miss counts the earlier ones once more
+// (service/worker/scheduler/workflow.go:319-320,708,725-734 @ v1.32.0). The
+// counter therefore depends on how often a driver ran. Nothing else does.
+#[tokio::test(start_paused = true)]
+async fn a_missed_time_is_counted_at_each_wake_until_one_is_admitted() {
+    let mut ends = Vec::new();
+    // The clock starts at 22:13:20. The schedule is due on the hour.
+    for (minutes, missed) in [
+        // 23:00 and 00:00 are both late at 00:30.
+        (&[137][..], [2, 4, 5]),
+        // 23:00 is late at 23:30, and counted again with 00:00 at 00:30.
+        (&[77, 60][..], [3, 5, 6]),
+    ] {
+        let f = Fixture::new(3600, OverlapPolicy::AllowAll, |entry| {
+            entry.policies.catchup_window = Duration::minutes(10);
+        });
+        let begun = f.clock.now();
+        // Run a new driver for two seconds, `minutes` later.
+        let run = async |minutes: u64| {
+            tokio::time::advance(StdDuration::from_secs(minutes * 60 - 2)).await;
+            let driver = f.drive();
+            f.pass(2).await;
+            driver.stop().await;
+            f.read().info
+        };
+        let mut info = f.read().info;
+        for minutes in minutes {
+            info = run(*minutes).await;
+        }
+        assert_eq!(info.missed_catchup_window, missed[0]);
+        assert_eq!(info.last_processed, begun);
+        assert_eq!(info.action_count, 0);
+        // 01:00 starts at 01:05. That wake counts both misses again, and
+        // moves the position past them.
+        let info = run(35).await;
+        assert_eq!(info.missed_catchup_window, missed[1]);
+        assert_eq!(info.action_count, 1);
+        // Only 02:00 is late at 02:30.
+        let info = run(85).await;
+        assert_eq!(info.missed_catchup_window, missed[2]);
+        assert_eq!(info.action_count, 1);
+        ends.push((
+            info.last_processed,
+            info.buffer_dropped,
+            info.buffer_size,
+            info.search.wakeup,
+            info.recent_actions[0].schedule_time,
+        ));
+        f.stop().await;
+    }
+    assert_eq!(ends[0], ends[1]);
 }
 
 #[tokio::test(start_paused = true)]

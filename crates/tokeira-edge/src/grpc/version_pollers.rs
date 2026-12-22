@@ -236,7 +236,7 @@ pub(super) fn answer<R: RunRepository + 'static>(
     let namespace_id = Uuid::from_slice(&request.namespace_id)
         .map(NamespaceId)
         .map_err(|_| Status::invalid_argument("malformed question about pollers"))?;
-    let builds: Vec<_> = request.build_ids.into_iter().map(BuildId).collect();
+    let build_ids: Vec<_> = request.build_ids.into_iter().map(BuildId).collect();
     let queues = [
         (
             request.workflow_task_queues,
@@ -260,12 +260,14 @@ pub(super) fn answer<R: RunRepository + 'static>(
         .builds_polled_here(
             namespace_id,
             &DeploymentName(request.deployment_name),
-            &builds,
+            &build_ids.iter().cloned().collect(),
             &queues,
         )
         .ok_or_else(|| Status::unavailable("not the home of every task queue"))?;
-    let polled = (0..).zip(polled).filter(|(_, polled)| *polled);
+    let positions = (0..)
+        .zip(&build_ids)
+        .filter(|(_, build)| polled.contains(build));
     Ok(FindPolledBuildsResponse {
-        polled: polled.map(|(position, _)| position).collect(),
+        polled: positions.map(|(position, _)| position).collect(),
     })
 }

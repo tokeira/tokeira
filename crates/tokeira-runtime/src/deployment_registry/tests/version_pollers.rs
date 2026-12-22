@@ -39,11 +39,6 @@ impl PeerPollRecords for OtherNode {
             builds.iter().map(|build| build.0.clone()).collect(),
             queues.iter().map(|queue| queue.name.clone()).collect(),
         ));
-        let polled = |build: &&BuildId| {
-            let now = self.registry.now();
-            self.registry
-                .polled_here(namespace_id, deployment, build, queues, now)
-        };
         let answer = if self.silent.load(Ordering::SeqCst) {
             PeerPolls {
                 unanswered: queues.clone(),
@@ -51,7 +46,13 @@ impl PeerPollRecords for OtherNode {
             }
         } else {
             PeerPolls {
-                polled: builds.iter().filter(polled).cloned().collect(),
+                polled: self.registry.builds_polled_here(
+                    namespace_id,
+                    deployment,
+                    builds,
+                    queues,
+                    self.registry.now(),
+                ),
                 ..Default::default()
             }
         };
@@ -421,6 +422,62 @@ async fn only_a_poll_for_a_registered_type_holds_the_version() {
             }
         }
     }
+}
+
+/// A home answers for all the versions that it is asked about from one reading.
+#[test]
+fn one_reading_finds_every_build_with_a_recent_poll_that_counts() {
+    let cluster = Cluster::new();
+    let (home, ns) = (&cluster.home.registry, cluster.ns);
+    record_poll(home, ns, "old", "q", WorkerTaskClass::Workflow);
+    cluster.clock.advance(ACTIVE_POLLER_WINDOW);
+    record_poll(home, ns, "workflow", "q", WorkerTaskClass::Workflow);
+    record_poll(home, ns, "nexus", "q", WorkerTaskClass::Nexus);
+    record_poll(home, ns, "both", "q", WorkerTaskClass::Workflow);
+    record_poll(home, ns, "both", "q", WorkerTaskClass::Nexus);
+    record_poll(home, ns, "activity", "q", WorkerTaskClass::Activity);
+    record_poll(home, ns, "other queue", "p", WorkerTaskClass::Workflow);
+    record_poll(home, ns, "not asked", "q", WorkerTaskClass::Workflow);
+    record_poll(
+        home,
+        NamespaceId::new(),
+        "other namespace",
+        "q",
+        WorkerTaskClass::Workflow,
+    );
+
+    let asked = [
+        "old",
+        "workflow",
+        "nexus",
+        "both",
+        "activity",
+        "other queue",
+        "other namespace",
+    ];
+    let queue = |task_queue_type| VersionTaskQueue {
+        name: "q".into(),
+        task_queue_type,
+    };
+    let polled = |deployment: &str| {
+        let polled = home.builds_polled_here(
+            ns,
+            &DeploymentName(deployment.into()),
+            &asked.map(|build| BuildId(build.into())).into(),
+            &[
+                queue(DeploymentTaskQueueType::Workflow),
+                queue(DeploymentTaskQueueType::Nexus),
+            ]
+            .into(),
+            home.now(),
+        );
+        polled.into_iter().map(|build| build.0).collect::<Vec<_>>()
+    };
+    // A poll exactly one window old still counts.
+    assert_eq!(polled(DEPLOYMENT), ["both", "nexus", "old", "workflow"]);
+    cluster.clock.advance(Duration::NANOSECOND);
+    assert_eq!(polled(DEPLOYMENT), ["both", "nexus", "workflow"]);
+    assert!(polled("another deployment").is_empty());
 }
 
 #[tokio::test]

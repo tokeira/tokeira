@@ -1546,9 +1546,9 @@ where
         &self,
         namespace_id: NamespaceId,
         deployment: &DeploymentName,
-        builds: &[tokeira_storage::BuildId],
+        builds: &BTreeSet<tokeira_storage::BuildId>,
         queues: &BTreeSet<VersionTaskQueue>,
-    ) -> Option<Vec<bool>> {
+    ) -> Option<BTreeSet<tokeira_storage::BuildId>> {
         let registry = self.deployment_registry()?;
         let homes = self.discovery.1.as_ref();
         // A queue has one home for every type of task.
@@ -1562,12 +1562,9 @@ where
             };
             crate::discovery::QueueHomeProvider::local_home(homes, &queue).is_some()
         };
-        let now = self.clock.now();
-        let polled = |build| registry.polled_here(namespace_id, deployment, build, queues, now);
-        queues
-            .iter()
-            .all(is_home)
-            .then(|| builds.iter().map(polled).collect())
+        queues.iter().all(is_home).then(|| {
+            registry.builds_polled_here(namespace_id, deployment, builds, queues, self.clock.now())
+        })
     }
 
     /// Wait for seeded startup reconstruction. A failure leaves the home

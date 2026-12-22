@@ -107,25 +107,26 @@ impl WorkerRegistry {
         });
     }
 
-    /// Return whether any worker of a deployment version polled any queue of any
-    /// type within `recent_window`.
-    pub fn has_recent_poller_for_deployment_version(
+    /// The queues that workers of any version of `deployment` polled within
+    /// `recent_window`. This reads the history once, so a caller that asks about
+    /// several versions or queues should pick them from the answer.
+    pub(crate) fn recently_polled(
         &self,
         namespace_id: NamespaceId,
         deployment: &DeploymentId,
-        build_id: &BuildId,
         now: OffsetDateTime,
         recent_window: Duration,
-    ) -> bool {
-        self.has_recent_poller_for_deployment_version_on_task_queue(
-            namespace_id,
-            deployment,
-            build_id,
-            None,
-            None,
-            now,
-            recent_window,
-        )
+    ) -> Vec<WorkerVersionQueue> {
+        self.state()
+            .pollers
+            .iter()
+            .filter(|(queue, pollers)| {
+                queue.namespace_id == namespace_id
+                    && &queue.deployment == deployment
+                    && pollers.iter().any(|(_, seen)| now - *seen <= recent_window)
+            })
+            .map(|(queue, _)| queue.clone())
+            .collect()
     }
 
     /// Return whether a deployment version has a recent poll observation for

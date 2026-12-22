@@ -24,9 +24,7 @@ use tokeira_storage::{
     BuildId, DeploymentKey, DeploymentName, DeploymentTaskQueueType, StoredVersion,
     StoredWorkerDeployment, VersionTaskQueue,
 };
-use tokeira_types::{
-    BuildId as RuntimeBuildId, DeploymentId, NamespaceId, TaskQueueName, WorkerTaskClass,
-};
+use tokeira_types::{DeploymentId, NamespaceId, WorkerTaskClass};
 
 use super::{
     DeploymentRegistry, RegistryCommit, RegistryError, RegistryMutation, active_poller_window,
@@ -97,13 +95,14 @@ impl VersionPollers<'_> {
     ) -> Option<bool> {
         let (build, queues) = (&version.build_id, &version.polled_task_queues);
         // A poll that this node saw counts even if the queue has moved since.
-        if self.registry.polled_here(
+        let polled_here = self.registry.builds_polled_here(
             deployment.namespace_id,
             &deployment.name,
-            build,
+            &BTreeSet::from([build.clone()]),
             queues,
             now,
-        ) {
+        );
+        if !polled_here.is_empty() {
             return Some(true);
         }
         if queues.is_empty() || self.registry.peer_poll_records.get().is_none() {
@@ -179,45 +178,35 @@ impl DeploymentRegistry {
         }
     }
 
-    /// Whether this node recorded a recent poll of any of `queues`, for the type
-    /// of task that it is given with, by a worker of `build`.
-    pub(crate) fn polled_here(
+    /// Which of `builds` had a worker poll any of `queues` recently, for the type
+    /// of task that the queue is given with, as far as this node recorded it.
+    pub(crate) fn builds_polled_here(
         &self,
         namespace_id: NamespaceId,
         deployment: &DeploymentName,
-        build: &BuildId,
+        builds: &BTreeSet<BuildId>,
         queues: &BTreeSet<VersionTaskQueue>,
         now: OffsetDateTime,
-    ) -> bool {
+    ) -> BTreeSet<BuildId> {
         let deployment = DeploymentId(deployment.0.clone());
-        let build = RuntimeBuildId(build.0.clone());
-        let (records, window) = (&self.worker_registry, active_poller_window());
-        // Each question reads the whole record. A version that nobody polls, the
-        // usual one to delete, needs one and not one for each queue.
-        records.has_recent_poller_for_deployment_version(
-            namespace_id,
-            &deployment,
-            &build,
-            now,
-            window,
-        ) && queues.iter().any(|queue| {
-            let kind = match queue.task_queue_type {
-                DeploymentTaskQueueType::Workflow => WorkerTaskClass::Workflow,
-                DeploymentTaskQueueType::Activity => WorkerTaskClass::Activity,
-                DeploymentTaskQueueType::Nexus => WorkerTaskClass::Nexus,
-                // A version registers no queue without a type.
-                DeploymentTaskQueueType::Unspecified => return false,
-            };
-            records.has_recent_poller_for_deployment_version_on_task_queue(
-                namespace_id,
-                &deployment,
-                &build,
-                Some(&TaskQueueName(queue.name.clone())),
-                Some(kind),
-                now,
-                window,
-            )
-        })
+        self.worker_registry
+            .recently_polled(namespace_id, &deployment, now, active_poller_window())
+            .into_iter()
+            .filter_map(|polled| {
+                let queue = VersionTaskQueue {
+                    name: polled.task_queue.0,
+                    task_queue_type: match polled.task_class {
+                        WorkerTaskClass::Workflow => DeploymentTaskQueueType::Workflow,
+                        WorkerTaskClass::Activity => DeploymentTaskQueueType::Activity,
+                        WorkerTaskClass::Nexus => DeploymentTaskQueueType::Nexus,
+                        // A workflow poll takes queries too, and is recorded as one.
+                        WorkerTaskClass::Query => return None,
+                    },
+                };
+                let build = BuildId(polled.build_id.0);
+                (queues.contains(&queue) && builds.contains(&build)).then_some(build)
+            })
+            .collect()
     }
 
     /// [`Self::mutate_deployment`] for an update that depends on whether versions

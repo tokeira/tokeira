@@ -96,9 +96,12 @@ impl Fixture {
         match self {
             Self::Workflow(broker) => {
                 let routing = StoredRoutingConfig::default();
-                for task in broker.waiting_under_old_routing(target, &routing).await {
+                let waiting = broker
+                    .waiting_under_old_routing(target, 1, || routing)
+                    .await;
+                for task in waiting {
                     broker
-                        .move_waiting_task(&task, target.clone(), TaskSource::Default)
+                        .settle_waiting_task(&task, target.clone(), TaskSource::Default, 1)
                         .await;
                 }
             }
@@ -306,14 +309,20 @@ async fn a_moved_workflow_task_counts_where_its_run_does_now() {
         (green, TaskSource::Own, (0, 1)),
         (fixture.queue(None), TaskSource::Own, (1, 0)),
     ];
-    for (current, (to, source, expected)) in cases.into_iter().enumerate() {
+    for (change, (to, source, expected)) in cases.into_iter().enumerate() {
         fixture.publish(&blue, TaskSource::Own).await;
+        let sequence = change as u64 + 1;
         let routing = StoredRoutingConfig {
-            revision_number: current as i64 + 1,
+            revision_number: change as i64 + 1,
             ..StoredRoutingConfig::default()
         };
-        for task in broker.waiting_under_old_routing(&blue, &routing).await {
-            broker.move_waiting_task(&task, to.clone(), source).await;
+        let waiting = broker
+            .waiting_under_old_routing(&blue, sequence, || routing)
+            .await;
+        for task in waiting {
+            broker
+                .settle_waiting_task(&task, to.clone(), source, sequence)
+                .await;
         }
         let backlog = fixture.poll(&to).await.backlog;
         assert_eq!(

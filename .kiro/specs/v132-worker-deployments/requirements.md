@@ -967,8 +967,11 @@ so that traffic and pinned workflow notifications agree.
     receives the rest and green keeps its share
     (`service/matching/task_queue_partition_manager.go:889-950,2122-2267,2460-2487 @ v1.32.0`).
 19. WHEN a poll takes a workflow task that no longer routes to the poll's
-    version, THE runtime SHALL offer the task to the version that it routes to
-    and keep the poll waiting. A task offered to the worker that caches its
+    version, THE runtime SHALL keep the poll waiting. IF the poll's node owns
+    the run, THEN THE runtime SHALL offer the task at once to the version that
+    it routes to. IF another node owns the run, THEN that node SHALL refuse the
+    start and the next discovery pass, about a second later, SHALL offer the
+    task to that version. A task offered to the worker that caches its
     run SHALL move only to another named version and only while the run is not
     pinned. For example, a cached task on blue goes to green's workers once
     green is current, and stays with blue when current is unset
@@ -976,7 +979,11 @@ so that traffic and pinned workflow notifications agree.
 20. WHEN moving waiting workflow tasks, THE runtime SHALL read each waiting
     run at most once for each change of the queue's routing that a node
     observes, however many polls arrive, and SHALL NOT hold up polls, starts
-    or the routing change while it reads.
+    or the routing change while it reads. WHEN routing changes again before
+    every task has moved, THE runtime SHALL route all the waiting tasks by the
+    later change and stop applying the earlier one after at most one more run
+    read. For example, when a ramp goes from 25% to 50% while the first tasks
+    are moving, every task that 50% selects goes to the ramp's workers at once.
 
 ### Requirement 17: Worker Deployment conflict tokens
 

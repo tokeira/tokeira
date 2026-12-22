@@ -648,6 +648,12 @@ impl RoutingSnapshot {
         self.sequence > other.sequence
     }
 
+    /// This listing's place among the registry's, in the order that they were
+    /// admitted: a later one has seen every local write that this one has.
+    pub(crate) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
     /// A local write overtook this listing. Existing readers can finish
     /// with it, but a watcher must wait for a current answer.
     pub(crate) fn invalidated(&self) -> bool {
@@ -667,6 +673,14 @@ impl RoutingSnapshot {
     /// only Nexus memberships count (service/matching/task_queue_partition_manager.go:1118-1128 @ v1.32.0).
     pub(crate) fn nexus_routing(&self, queue: &str) -> StoredRoutingConfig {
         self.routing(queue, DeploymentTaskQueueType::Nexus)
+            .unwrap_or_default()
+    }
+
+    /// Dispatch and notification use the queue's winners even on a run
+    /// pinned to a different deployment. The directive applies afterwards.
+    /// service/matching/task_queue_partition_manager.go:2156-2172,2198-2209 @ v1.32.0
+    pub(crate) fn workflow_routing(&self, queue: &str) -> StoredRoutingConfig {
+        self.routing(queue, DeploymentTaskQueueType::Workflow)
             .unwrap_or_default()
     }
 
@@ -1721,9 +1735,8 @@ impl DeploymentRegistry {
         }))
     }
 
-    /// Dispatch and notification use the queue's winners even on a run
-    /// pinned to a different deployment. The directive applies afterwards.
-    /// service/matching/task_queue_partition_manager.go:2156-2172,2198-2209 @ v1.32.0
+    /// [`RoutingSnapshot::workflow_routing`] from the listing that a workflow
+    /// queue may use now.
     pub(crate) async fn workflow_task_routing_config(
         &self,
         namespace_id: NamespaceId,
@@ -1737,8 +1750,7 @@ impl DeploymentRegistry {
         Ok(self
             .routing_from(namespace_id, source)
             .await?
-            .routing(task_queue, DeploymentTaskQueueType::Workflow)
-            .unwrap_or_default())
+            .workflow_routing(task_queue))
     }
 
     /// [`Self::workflow_task_routing_config`] when this node already holds
@@ -1763,11 +1775,7 @@ impl DeploymentRegistry {
         if Instant::now() >= snapshot.expires || snapshot.invalidated() {
             return None;
         }
-        Some(
-            snapshot
-                .routing(task_queue, DeploymentTaskQueueType::Workflow)
-                .unwrap_or_default(),
-        )
+        Some(snapshot.workflow_routing(task_queue))
     }
 
     /// Auto-upgrade and independent activities use this queue's own split.

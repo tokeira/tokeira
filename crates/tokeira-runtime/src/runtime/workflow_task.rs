@@ -2355,7 +2355,7 @@ where
             to_build = queue.build_id.as_ref().map(|build| build.0.as_str()),
             "routing moved a waiting workflow task to another version"
         );
-        let task = DispatchableWorkflowTask {
+        let mut task = DispatchableWorkflowTask {
             queue,
             sticky_preferred: None,
             normal_queue: None,
@@ -2366,6 +2366,11 @@ where
         if pending
             .is_some_and(|task| task.task_type == tokeira_kernel::WorkflowTaskType::Speculative)
         {
+            // The run's owner times this task out by its own timer, wherever it
+            // waits, and schedules an ordinary one. The offer's copy of the
+            // sticky deadline means nothing on a normal queue, so it goes, as it
+            // does when the caching worker is away.
+            task.sticky_deadline = None;
             self.broker
                 .publish_speculative_workflow_task(task, task_source, None)
                 .await;
@@ -2398,38 +2403,51 @@ where
     /// Every versioned poll asks. The broker answers an unchanged routing with
     /// one comparison, so each waiting run is read once per change and not once
     /// per poll. The reads run in the background, without the broker's lock, and
-    /// each move wakes the polls it concerns. A task that is missed, such as one
+    /// each move wakes the polls it concerns. A later change lists the tasks
+    /// afresh and ends this work after at most one more read, so no task is left
+    /// where an overtaken routing sent it. A task that is missed, such as one
     /// published by a node that still held the old routing, is caught when a poll
     /// takes it, and discovery offers it again from its dispatch row.
     pub async fn reroute_waiting_workflow_tasks(&self, queue: &QueueKey) -> Result<()> {
         let Some(registry) = self.deployment_registry() else {
             return Ok(());
         };
-        let routing = registry
-            .workflow_task_routing_config(queue.namespace_id, &queue.task_queue.0)
+        let listing = registry
+            .routing_after_local_writes(queue.namespace_id)
             .await?;
-        let waiting = self.broker.waiting_under_old_routing(queue, &routing).await;
+        let routing = || listing.workflow_routing(&queue.task_queue.0);
+        let waiting = self
+            .broker
+            .waiting_under_old_routing(queue, listing.sequence(), routing)
+            .await;
         if waiting.is_empty() {
             return Ok(());
         }
+        let (routing, sequence) = (routing(), listing.sequence());
         let (repo, broker) = (self.repo.clone(), self.broker.clone());
         let cancel = self.runtime_shutdown.cancellation_token();
         let reroute = async move {
             for offer in waiting {
-                match repo.load_run(offer.task.run_key).await {
+                let (queue, source) = match repo.load_run(offer.task.run_key).await {
                     Ok(LoadedRun::Existing(state)) => {
                         let queue = routed_queue(Some(&routing), &state, normal_queue(&state));
-                        if queue != offer.task.queue {
-                            let source = workflow_task_source(&state);
-                            broker.move_waiting_task(&offer, queue, source).await;
-                        }
+                        (queue, workflow_task_source(&state))
                     }
-                    Ok(LoadedRun::Absent) => {}
-                    Err(error) => tracing::warn!(
-                        ?error,
-                        run_key = %offer.task.run_key.0,
-                        "failed to reroute a waiting workflow task; its next poll or discovery will"
-                    ),
+                    Ok(LoadedRun::Absent) => (offer.task.queue.clone(), offer.source),
+                    Err(error) => {
+                        tracing::warn!(
+                            ?error,
+                            run_key = %offer.task.run_key.0,
+                            "failed to reroute a waiting workflow task; its next poll or discovery will"
+                        );
+                        (offer.task.queue.clone(), offer.source)
+                    }
+                };
+                if !broker
+                    .settle_waiting_task(&offer, queue, source, sequence)
+                    .await
+                {
+                    return;
                 }
             }
         };

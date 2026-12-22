@@ -373,10 +373,65 @@ struct BrokerState {
     /// Each queue's poller-scaling limiter and add/dispatch rates.
     scaling: ScalingBook<QueueKey>,
     refused: RefusedOffers,
-    /// The routing that each task queue's waiting tasks were last checked
-    /// against, by its unversioned key. Grows with distinct queues seen, as
-    /// `wakes` does.
-    checked_routing: HashMap<QueueKey, StoredRoutingConfig>,
+    waiting_routes: WaitingRoutes<StoredRoutingConfig>,
+}
+
+/// What each task queue's waiting tasks were last routed by, under its
+/// unversioned key. Grows with distinct queues seen, as `wakes` does.
+///
+/// The tasks are moved in the background, one run read at a time, so the next
+/// change can arrive before the last one has been applied. The latest listing
+/// decides for every task. An earlier one starts nothing, and stops where it is.
+struct WaitingRoutes<T>(HashMap<QueueKey, WaitingRoute<T>>);
+
+/// One queue's routing. Listings are named by their place among the registry's.
+struct WaitingRoute<T> {
+    routing: T,
+    /// The listing that brought this routing.
+    since: u64,
+    /// The latest listing that was looked at, which may have changed nothing.
+    seen: u64,
+}
+
+impl<T> Default for WaitingRoutes<T> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<T: PartialEq> WaitingRoutes<T> {
+    /// Whether the registry's listing `sequence` changes how the tasks that wait
+    /// on `queue` are routed. The caller takes on routing them: asking again
+    /// gives `false`. A listing that was looked at before costs one comparison.
+    fn supersede(&mut self, queue: &QueueKey, sequence: u64, routing: impl FnOnce() -> T) -> bool {
+        if let Some(route) = self.0.get_mut(queue) {
+            if sequence <= route.seen {
+                return false;
+            }
+            route.seen = sequence;
+            let routing = routing();
+            if route.routing == routing {
+                return false;
+            }
+            route.routing = routing;
+            route.since = sequence;
+        } else {
+            let route = WaitingRoute {
+                routing: routing(),
+                since: sequence,
+                seen: sequence,
+            };
+            self.0.insert(queue.clone(), route);
+        }
+        true
+    }
+
+    /// Whether no listing after `sequence` has changed `queue`'s routing.
+    fn decides(&self, queue: &QueueKey, sequence: u64) -> bool {
+        self.0
+            .get(queue)
+            .is_some_and(|route| route.since <= sequence)
+    }
 }
 
 /// Offers whose start the execution owner refused because the queue's build
@@ -789,7 +844,7 @@ pub(crate) struct TimestampedWorkflowTask {
     pub(crate) scheduled_at: OffsetDateTime,
     /// Where the task counts for poller scaling. Moving it to a promoted
     /// version's queue doesn't change this.
-    source: TaskSource,
+    pub(crate) source: TaskSource,
 }
 
 impl Ready for TimestampedWorkflowTask {
@@ -1465,25 +1520,22 @@ impl InMemoryBroker {
     }
 
     /// Every normal task that waits on `queue`'s task queue, under any version,
-    /// if `routing` differs from what they were last checked against. The caller
-    /// takes on that check: the next call with the same routing returns none.
+    /// if the registry's listing `sequence` changes the queue's `routing`. The
+    /// caller settles each with [`Self::settle_waiting_task`].
     pub(crate) async fn waiting_under_old_routing(
         &self,
         queue: &QueueKey,
-        routing: &StoredRoutingConfig,
+        sequence: u64,
+        routing: impl FnOnce() -> StoredRoutingConfig,
     ) -> Vec<TimestampedWorkflowTask> {
-        let unversioned = QueueKey {
-            deployment: None,
-            build_id: None,
-            ..queue.clone()
-        };
+        let unversioned = default_queue(queue);
         let mut inner = self.inner.lock().await;
-        if inner.checked_routing.get(&unversioned) == Some(routing) {
+        if !inner
+            .waiting_routes
+            .supersede(&unversioned, sequence, routing)
+        {
             return Vec::new();
         }
-        inner
-            .checked_routing
-            .insert(unversioned.clone(), routing.clone());
         inner
             .general_ready
             .iter()
@@ -1495,27 +1547,38 @@ impl InMemoryBroker {
             .collect()
     }
 
-    /// Move one waiting task to another version of its task queue, and wake the
-    /// polls that wait there. Its place in the delivery order, its age and its
-    /// deduplication identity stay: this corrects a disposable coordinate and
-    /// publishes nothing. A task that a poll has taken meanwhile is left alone.
-    /// `task_source` says whose statistics the task belongs to from now on.
-    pub(crate) async fn move_waiting_task(
+    /// Have one waiting task wait on `to`, the version of its task queue that the
+    /// listing `sequence` gives it, and wake the polls that wait there. Its place
+    /// in the delivery order, its age and its deduplication identity stay: this
+    /// corrects a disposable coordinate and publishes nothing. `task_source` says
+    /// whose statistics the task belongs to there. A task that a poll has taken
+    /// meanwhile is left alone.
+    ///
+    /// `false` once a later listing decides. Its own caller has listed this task
+    /// and all the others, under this lock, so this caller has nothing left to do.
+    pub(crate) async fn settle_waiting_task(
         &self,
         waiting: &TimestampedWorkflowTask,
         to: QueueKey,
         task_source: TaskSource,
-    ) {
+        sequence: u64,
+    ) -> bool {
         let from = &waiting.task.queue;
         let key = (waiting.task.run_key, waiting.task.logical_seq);
         let mut inner = self.inner.lock().await;
+        if !inner.waiting_routes.decides(&default_queue(from), sequence) {
+            return false;
+        }
+        if to == *from {
+            return true;
+        }
         let Some(mut entry) = inner.general_ready.get_mut(from).and_then(|ready| {
             ready.remove_where(|entry| {
                 (entry.task.run_key, entry.task.logical_seq) == key
                     && entry.entered_at == waiting.entered_at
             })
         }) else {
-            return;
+            return true;
         };
         // Speculative work has no retained offer to keep in step.
         let moved = !entry.managed || inner.offers.reroute(key, entry.entered_at, &to);
@@ -1530,7 +1593,7 @@ impl InMemoryBroker {
             .or_default()
             .insert(order, entry);
         if !moved {
-            return;
+            return true;
         }
         Self::emit_queue_depths(&inner, from);
         Self::emit_queue_depths(&inner, &to);
@@ -1545,6 +1608,7 @@ impl InMemoryBroker {
             vec![ResourceKey::Queue(to.clone()), ResourceKey::Run(key.0)],
             Rediscovery::Pass("DiscoveryPass::run_once".into()),
         );
+        true
     }
 
     /// Take a specific run's task out of the general tier by run key, if present.
@@ -5805,25 +5869,47 @@ mod tests {
             .publish_workflow_task(workflow_task(unversioned_workflow.clone()), None)
             .await;
         let routing = StoredRoutingConfig::default();
+        let changed = StoredRoutingConfig {
+            ramping_to_unversioned: true,
+            ..routing.clone()
+        };
         let waiting = workflow_broker
-            .waiting_under_old_routing(&versioned_workflow, &routing)
+            .waiting_under_old_routing(&versioned_workflow, 2, || routing.clone())
             .await;
         assert_eq!(waiting.len(), 1);
-        for task in &waiting {
-            workflow_broker
-                .move_waiting_task(task, versioned_workflow.clone(), TaskSource::Default)
-                .await;
-            // A repeat, or a task that a poll has taken, changes nothing.
-            workflow_broker
-                .move_waiting_task(task, unversioned_workflow.clone(), TaskSource::Default)
-                .await;
+        // A listing applies once. One that came before it, or that changes
+        // nothing, applies to no task.
+        for (sequence, answer) in [(2, &changed), (1, &changed), (3, &routing)] {
+            assert!(
+                workflow_broker
+                    .waiting_under_old_routing(&unversioned_workflow, sequence, || answer.clone())
+                    .await
+                    .is_empty()
+            );
         }
+        for task in &waiting {
+            // The repeat finds the task gone from where it waited.
+            for to in [&versioned_workflow, &unversioned_workflow] {
+                assert!(
+                    workflow_broker
+                        .settle_waiting_task(task, to.clone(), TaskSource::Default, 2)
+                        .await
+                );
+            }
+        }
+        let waiting = workflow_broker
+            .waiting_under_old_routing(&versioned_workflow, 4, || changed.clone())
+            .await;
         assert!(
-            workflow_broker
-                .waiting_under_old_routing(&unversioned_workflow, &routing)
-                .await
-                .is_empty(),
-            "one routing is checked once"
+            !workflow_broker
+                .settle_waiting_task(
+                    &waiting[0],
+                    unversioned_workflow.clone(),
+                    TaskSource::Default,
+                    2
+                )
+                .await,
+            "the later listing decides"
         );
 
         assert_eq!(

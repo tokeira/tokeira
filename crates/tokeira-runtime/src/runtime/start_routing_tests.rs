@@ -7,40 +7,58 @@
 //! apart: a start that hands its first task to a waiting poll commits once, and
 //! a published task is started by a second commit.
 
-use super::{discovery_tests, tests::sample_start_request, *};
+use super::{
+    discovery_tests,
+    repair_tests::{Point, Repo},
+    tests::sample_start_request,
+    *,
+};
 use crate::deployment_registry::{
     ROUTING_CACHE_TTL, RegisterPolledDeployment, SetCurrent, SetRamping,
 };
 use tokeira_kernel::{
     HistoryEventKind, StickySpec, VersioningBehavior, VersioningOverride,
-    WorkerDeploymentVersionRef,
+    WorkerDeploymentVersionRef, WorkflowTaskType,
 };
 use tokeira_storage::{DeploymentName, DeploymentTaskQueueType, InMemoryStore};
 use tokeira_types::WorkflowId;
 use tokio::task::JoinHandle;
 
-const DEPLOYMENT: &str = "orders";
+pub(super) const DEPLOYMENT: &str = "orders";
 const PARKED: std::time::Duration = std::time::Duration::from_secs(60);
 const HANDED_OVER: u64 = 1;
 const PUBLISHED: u64 = 2;
 
 type Poll = JoinHandle<Result<Option<StartedWorkflowTask>>>;
 
-struct Fixture {
-    store: Arc<InMemoryStore>,
-    runtime: Arc<TokeiraRuntime<InMemoryStore>>,
+pub(super) struct Fixture<R = InMemoryStore> {
+    pub(super) store: Arc<InMemoryStore>,
+    pub(super) runtime: Arc<TokeiraRuntime<R>>,
     registry: DeploymentRegistry,
-    queue: QueueKey,
+    pub(super) queue: QueueKey,
 }
 
 impl Fixture {
     async fn new() -> Self {
         let store = Arc::new(InMemoryStore::with_shard_count(8));
+        let fixture = Self::over(store.clone(), store, tokeira_clock::system_clock());
+        fixture.serve(DeploymentTaskQueueType::Workflow).await;
+        fixture
+    }
+}
+
+impl<R: RunRepository + 'static> Fixture<R> {
+    /// A node whose runs are in `store`, which it reaches through `repo`.
+    pub(super) fn over(
+        store: Arc<InMemoryStore>,
+        repo: Arc<R>,
+        clock: Arc<dyn tokeira_clock::Clock>,
+    ) -> Self {
         let runtime = Arc::new(
-            discovery_tests::runtime(store.clone(), crate::discovery::tests::home(0))
+            discovery_tests::runtime_over(repo, clock)
                 .with_worker_deployment_repository(store.clone()),
         );
-        let fixture = Self {
+        Self {
             registry: runtime.deployment_registry().unwrap(),
             store,
             runtime,
@@ -51,27 +69,29 @@ impl Fixture {
                 deployment: None,
                 build_id: None,
             },
-        };
+        }
+    }
+
+    /// Have blue and green poll the queue for one kind of task.
+    pub(super) async fn serve(&self, task_queue_type: DeploymentTaskQueueType) {
         for build in ["blue", "green"] {
-            fixture
-                .registry
+            self.registry
                 .register_polled_deployment(RegisterPolledDeployment {
-                    namespace_id: fixture.queue.namespace_id,
+                    namespace_id: self.queue.namespace_id,
                     deployment_name: DeploymentName(DEPLOYMENT.into()),
                     build_id: tokeira_storage::BuildId(build.into()),
-                    task_queue: fixture.queue.task_queue.0.clone(),
-                    task_queue_type: DeploymentTaskQueueType::Workflow,
+                    task_queue: self.queue.task_queue.0.clone(),
+                    task_queue_type,
                     identity: "worker".into(),
                 })
                 .await
                 .unwrap();
         }
-        fixture
     }
 
     /// Make `build` current, or unversioned workers when `None`, and leave the
     /// new answer in memory as the queue's own traffic would.
-    async fn set_current(&self, build: Option<&str>) {
+    pub(super) async fn set_current(&self, build: Option<&str>) {
         self.registry
             .set_current_version(SetCurrent {
                 namespace_id: self.queue.namespace_id,
@@ -111,7 +131,7 @@ impl Fixture {
             .unwrap();
     }
 
-    fn of(&self, build: Option<&str>) -> QueueKey {
+    pub(super) fn of(&self, build: Option<&str>) -> QueueKey {
         QueueKey {
             deployment: build.map(|_| DeploymentId(DEPLOYMENT.into())),
             build_id: build.map(|build| BuildId(build.into())),
@@ -140,7 +160,7 @@ impl Fixture {
     }
 
     /// The task `build` can take now, without waiting for another.
-    async fn poll_now(&self, build: Option<&str>) -> Option<StartedWorkflowTask> {
+    pub(super) async fn poll_now(&self, build: Option<&str>) -> Option<StartedWorkflowTask> {
         self.runtime
             .poll_workflow_task(
                 self.of(build),
@@ -151,8 +171,9 @@ impl Fixture {
             .unwrap()
     }
 
-    fn request(&self, workflow: &str) -> StartRequest {
+    pub(super) fn request(&self, workflow: &str) -> StartRequest {
         let mut request = sample_start_request(None, None);
+        request.now = self.runtime.clock.now();
         request.namespace_id = self.queue.namespace_id;
         request.task_queue = self.queue.task_queue.clone();
         request.workflow_id = WorkflowId(workflow.into());
@@ -162,14 +183,14 @@ impl Fixture {
         request
     }
 
-    async fn start(&self, request: StartRequest) -> RunKey {
+    pub(super) async fn start(&self, request: StartRequest) -> RunKey {
         let run_key = request.run_key;
         let started = self.runtime.start_workflow(request).await.unwrap();
         assert!(matches!(started, CommitResult::Applied { .. }));
         run_key
     }
 
-    async fn state(&self, run_key: RunKey) -> WorkflowState {
+    pub(super) async fn state(&self, run_key: RunKey) -> WorkflowState {
         let LoadedRun::Existing(state) = self.store.load_run(run_key).await.unwrap() else {
             panic!("the started run exists");
         };
@@ -200,6 +221,53 @@ impl Fixture {
         kind
     }
 
+    fn cache(&self) -> QueueKey {
+        QueueKey {
+            task_queue: TaskQueueName("cache".into()),
+            ..self.of(Some("blue"))
+        }
+    }
+
+    /// What blue's worker receives now for the runs that it caches.
+    async fn poll_cache(&self) -> Option<WorkflowActivation> {
+        let wait = std::time::Duration::from_millis(1);
+        self.runtime
+            .poll_workflow_activation_within(
+                self.cache(),
+                Some(self.of(Some("blue"))),
+                true,
+                WorkerIdentity("worker".into()),
+                wait,
+                None,
+                &|| wait,
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Start a run whose first task blue's worker completes and then keeps in its
+    /// cache, with or without a next task.
+    async fn cache_on_blue(&self, next_task: bool) -> StartedWorkflowTask {
+        self.set_current(Some("blue")).await;
+        self.start(self.request("cached")).await;
+        let task = self.poll_now(Some("blue")).await.expect("first task");
+        let alive = self.poll_cache().await;
+        assert!(alive.is_none(), "the cache's worker is alive");
+        let mut completed = super::completion_inline_tests::completion(&task, false);
+        run_by(&mut completed, "blue");
+        completed.sticky = Some(StickySpec {
+            legacy_deployment: false,
+            queue: self.cache().task_queue,
+            schedule_to_start_timeout: Duration::seconds(5),
+        });
+        completed.force_new_workflow_task = next_task;
+        self.runtime
+            .complete_workflow_task(completed)
+            .await
+            .unwrap();
+        task
+    }
+
     async fn stop(self, parked: impl IntoIterator<Item = Poll>) {
         for poll in parked {
             assert!(
@@ -217,6 +285,24 @@ async fn delivered(poll: Poll) -> StartedWorkflowTask {
         .unwrap()
         .unwrap()
         .expect("the waiting poll receives the task")
+}
+
+/// Report `build` as the version that ran the workflow task, and let the run
+/// follow its queue's routing from then on.
+pub(super) fn run_by(completed: &mut WorkflowTaskCompletedRequest, build: &str) {
+    completed.versioning_behavior = VersioningBehavior::AutoUpgrade;
+    completed.worker_deployment_name = Some(DEPLOYMENT.into());
+    completed.deployment_version = Some(WorkerDeploymentVersionRef {
+        deployment_name: DEPLOYMENT.into(),
+        build_id: build.into(),
+    });
+}
+
+/// Give every task that is ready to run its turn, without moving the clock.
+pub(super) async fn settle() {
+    for _ in 0..1_000 {
+        tokio::task::yield_now().await;
+    }
 }
 
 fn build_of(task: &StartedWorkflowTask) -> Option<&str> {
@@ -514,49 +600,113 @@ async fn a_waiting_task_follows_a_routing_change() {
 async fn a_waiting_sticky_task_follows_a_cutover() {
     for (after, moves) in [("blue", false), ("green", true)] {
         let f = Fixture::new().await;
-        f.set_current(Some("blue")).await;
-        let run_key = f.start(f.request("cached")).await;
-        let task = f.poll_now(Some("blue")).await.expect("first task");
-        let sticky = QueueKey {
-            task_queue: TaskQueueName("cache".into()),
-            ..f.of(Some("blue"))
-        };
-        let poll_cache = || async {
-            let wait = std::time::Duration::from_millis(1);
-            f.runtime
-                .poll_workflow_activation_within(
-                    sticky.clone(),
-                    Some(f.of(Some("blue"))),
-                    true,
-                    WorkerIdentity("worker".into()),
-                    wait,
-                    None,
-                    &|| wait,
-                )
-                .await
-                .unwrap()
-        };
-        assert!(poll_cache().await.is_none(), "the cache's worker is alive");
-        let mut completed = super::completion_inline_tests::completion(&task, false);
-        completed.versioning_behavior = VersioningBehavior::AutoUpgrade;
-        completed.worker_deployment_name = Some(DEPLOYMENT.into());
-        completed.deployment_version = Some(WorkerDeploymentVersionRef {
-            deployment_name: DEPLOYMENT.into(),
-            build_id: "blue".into(),
-        });
-        completed.sticky = Some(StickySpec {
-            legacy_deployment: false,
-            queue: sticky.task_queue.clone(),
-            schedule_to_start_timeout: Duration::seconds(5),
-        });
-        completed.force_new_workflow_task = true;
-        f.runtime.complete_workflow_task(completed).await.unwrap();
+        let run_key = f.cache_on_blue(true).await.run_key;
         f.set_current(Some(after)).await;
 
-        let cached = poll_cache().await;
+        let cached = f.poll_cache().await;
         assert_eq!(cached.is_none(), moves, "{after}");
         let moved = f.poll_now(Some("green")).await;
         assert_eq!(moved.map(|task| task.run_key), moves.then_some(run_key));
         f.stop([]).await;
     }
+}
+
+// A speculative task leaves its worker's cache without the cache's deadline, as
+// it does when that worker is away. If no worker of the new version takes it,
+// the run's own timer replaces it with an ordinary task.
+#[tokio::test(start_paused = true)]
+async fn a_moved_speculative_task_is_replaced_when_no_worker_takes_it() {
+    let f = Fixture::new().await;
+    let task = f.cache_on_blue(false).await;
+    let now = OffsetDateTime::now_utc();
+    f.runtime
+        .update_workflow(
+            ExecutionRef {
+                namespace_id: f.queue.namespace_id,
+                workflow_id: task.workflow_id.clone(),
+                run_id: Some(task.run_id),
+            },
+            AdmittedUpdateRequest::new("update", "name", Payloads::default()),
+            RequestContext::unattributed(now),
+            Duration::seconds(1),
+            UpdateWaitPolicy::Admitted,
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+    let pending = f.state(task.run_key).await.pending_workflow_task.unwrap();
+    assert_eq!(pending.task_type, WorkflowTaskType::Speculative);
+    f.set_current(Some("green")).await;
+    assert!(f.poll_cache().await.is_none());
+
+    let (moved, _) = f
+        .runtime
+        .broker()
+        .try_claim_workflow_task(&f.of(Some("green")), task.run_key)
+        .await
+        .expect("the task waits for green");
+    assert_eq!(moved.logical_seq, pending.logical_seq);
+    assert_eq!(moved.sticky_deadline, None);
+
+    let replaced = f.park(Some("green")).await;
+    assert_eq!(delivered(replaced).await.run_key, task.run_key);
+    let started = f.state(task.run_key).await.pending_workflow_task.unwrap();
+    assert_eq!(started.task_type, WorkflowTaskType::Normal);
+    f.stop([]).await;
+}
+
+// The ramp widens while the first change is still being applied. Every task that
+// still waits follows the wider ramp at once, and the overtaken work ends
+// instead of reading the rest of the runs a second time.
+#[tokio::test(start_paused = true)]
+async fn a_routing_change_overtakes_the_one_before_it() {
+    const STARTS: usize = 40;
+    let store = Arc::new(InMemoryStore::with_shard_count(8));
+    let repo = Arc::new(Repo::with_inner((*store).clone()));
+    let f = Fixture::over(store, repo.clone(), tokeira_clock::system_clock());
+    f.serve(DeploymentTaskQueueType::Workflow).await;
+    f.set_current(None).await;
+    for index in 0..STARTS {
+        f.start(f.request(&format!("ramp-{index}"))).await;
+    }
+
+    f.set_current(Some("blue")).await;
+    f.set_ramp("green", 25.0).await;
+    *repo.observed_loads.lock().unwrap() = Some(Vec::new());
+    let reads = || repo.observed_loads.lock().unwrap().as_ref().unwrap().len();
+    let (first_reads, resume_first) = repo.pause(Point::Load);
+    f.runtime
+        .reroute_waiting_workflow_tasks(&f.queue)
+        .await
+        .unwrap();
+    first_reads.await.unwrap();
+
+    f.set_ramp("green", 50.0).await;
+    let (second_reads, resume_second) = repo.pause(Point::Load);
+    f.runtime
+        .reroute_waiting_workflow_tasks(&f.queue)
+        .await
+        .unwrap();
+    second_reads.await.unwrap();
+    resume_first.send(()).unwrap();
+    settle().await;
+    assert_eq!(reads(), 2, "the overtaken change reads no further run");
+
+    resume_second.send(()).unwrap();
+    settle().await;
+    assert_eq!(reads(), STARTS + 1);
+    let ramped = (0..STARTS)
+        .filter(|index| ramp::threshold(&format!("ramp-{index}")) <= 50.0)
+        .count();
+    let mut taken = Vec::new();
+    for build in ["green", "blue"] {
+        let mut count = 0;
+        while f.poll_now(Some(build)).await.is_some() {
+            count += 1;
+        }
+        taken.push(count);
+    }
+    assert_eq!(taken, [ramped, STARTS - ramped]);
+    f.stop([]).await;
 }

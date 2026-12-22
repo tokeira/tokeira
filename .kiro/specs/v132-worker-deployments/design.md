@@ -806,11 +806,17 @@ a new task, `routed_queue`, so no step can select differently:
   route changed. The move keeps the task's place in the delivery order, its
   age and its expiry, and wakes the polls it concerns. Activities that wait
   for unversioned workers are routed one at a time too, by the function that
-  routes a new activity.
+  routes a new activity. When routing changes again meanwhile, the later
+  change takes its own list. The broker moves tasks only for the latest
+  listing of the registry, so the earlier work stops at its next task and
+  can't take one away from the later list.
 - **When a poll takes a task.** The start reads the run and the routing
-  anyway. If the task now routes elsewhere, the runtime offers it there and
-  the poll waits on. This catches a task offered by a node that still held
-  the old routing.
+  anyway. If the task now routes elsewhere, the poll waits on. The node that
+  owns the run offers the task there at once. When the owner is another node,
+  it only answers that the offer no longer holds, as it does for a task that
+  has started, so the poll's node learns no destination and discovery offers
+  the task there about a second later. This step catches a task offered by a
+  node that still held the old routing.
 - **Discovery.** An offer lasts five seconds and discovery then routes the
   task again from its dispatch row, so a node that saw no poll and no change
   still corrects itself.
@@ -820,9 +826,12 @@ sends such a task back to the normal queue when the workflow's version differs
 from the selected one, and leaves it alone when the run is pinned or no
 version is selected
 (`service/matching/task_queue_partition_manager.go:2168-2172,2214-2224,2263-2267 @ v1.32.0`).
-The second step applies the same rule. The run's normal queue can have its
-home on another node. The run's owner then delivers the task there: its sweep
-of cached tasks makes the same check every second.
+The second step applies the same rule. A speculative task leaves the cache
+without the cache's deadline. Its run's owner times it out after its schedule
+to start limit wherever it waits, and schedules an ordinary task instead. The
+run's normal queue can have its home on another node. The run's owner then
+delivers the task there: its sweep of cached tasks makes the same check every
+second.
 
 An unchanged routing costs a versioned poll one comparison under the broker's
 lock. A change costs one run read for each waiting task, one after another

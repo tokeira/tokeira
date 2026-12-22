@@ -1,0 +1,5 @@
+kind: changed
+body: UpdateSchedule with an old conflict token succeeds and changes nothing, as in v1.32.0. It answered FAILED_PRECONDITION. The server logs a warning; describe shows what applied.
+time: 2026-12-22T03:00:00+00:00
+custom:
+    Slice: e52c7b18-3f94-4a6d-b0c7-2d8e61f4a975

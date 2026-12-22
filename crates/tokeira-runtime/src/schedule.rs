@@ -656,7 +656,7 @@ pub enum ScheduleError {
 ///
 /// Concurrent edits are mediated by an optimistic conflict token (see
 /// [`Self::submit_change`]). A caller presents the token it last read. An update
-/// fails if the stored token has since moved on. The token moves where
+/// is dropped if the stored token has since moved on. The token moves where
 /// v1.32.0's scheduler moves it and nowhere else (`incSeqNo`,
 /// `service/worker/scheduler/workflow.go:511, 516, 768, 938,
 /// 1028 @ v1.32.0`): on an update, a pause or unpause, a pause on failure and

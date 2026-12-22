@@ -483,7 +483,7 @@ Initial value on creation: `1_u64.to_be_bytes()`. Incremented by 1 on each mutat
 
 ### Property 2: Conflict token monotonicity and optimistic concurrency
 
-*For any* sequence of successful mutations applied to a schedule entry, the conflict token SHALL strictly increase after each mutation. *For any* update request carrying a non-empty conflict token that does not match the current stored token, the mutation SHALL be rejected. *For any* update request carrying an empty conflict token, the mutation SHALL succeed unconditionally.
+*For any* sequence of successful mutations applied to a schedule entry, the conflict token SHALL strictly increase after each mutation. *For any* update request carrying a non-empty conflict token that does not match the current stored token, nothing SHALL change. *For any* update request carrying an empty conflict token, the mutation SHALL succeed unconditionally.
 
 **Validates: Requirements 1.2, 1.3, 1.4, 1.5, 4.2, 4.3**
 
@@ -537,7 +537,6 @@ Initial value on creation: `1_u64.to_be_bytes()`. Incremented by 1 on each mutat
 |-------|-------------|---------|
 | Schedule already exists | `ALREADY_EXISTS` | `create_schedule` with existing schedule_id |
 | Schedule not found | `NOT_FOUND` | describe/update/patch/delete on non-existent schedule |
-| Stale conflict token | `FAILED_PRECONDITION` | Update with non-empty token that doesn't match stored |
 
 ### Handler Validation Errors
 
@@ -574,7 +573,7 @@ Initial value on creation: `1_u64.to_be_bytes()`. Incremented by 1 on each mutat
 | Test | Property | Description |
 |------|----------|-------------|
 | `property_schedule_store_crud_correctness` | Property 1 | Generate random create/update/delete sequences, verify state matches model |
-| `property_conflict_token_monotonicity` | Property 2 | Generate random mutation sequences, verify token increases and stale tokens rejected |
+| `property_conflict_token_monotonicity` | Property 2 | Generate random mutation sequences, verify token increases and stale tokens change nothing |
 | `property_matching_times_range_containment` | Property 3 | Generate random specs and ranges, verify all results within range and sub-range subset |
 | `property_matching_times_union_exclusion` | Property 4 | Generate specs with both calendars and intervals, verify union minus exclusions |
 | `property_jitter_determinism_and_bounds` | Property 5 | Generate random specs with jitter, verify determinism and offset bounds |

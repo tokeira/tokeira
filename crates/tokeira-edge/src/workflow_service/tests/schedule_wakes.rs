@@ -422,19 +422,23 @@ async fn an_update_checks_the_token_before_spending_a_due_action() {
     assert_ne!(entry.conflict_token, token);
     assert!(!entry.state.limited_actions);
     assert_eq!(entry.info.update_time, Some(scheduler.clock.now()));
-    let error = scheduler
+    // The old token drops this one. Only a describe shows that.
+    scheduler
         .grpc
         .update_schedule(Request::new(UpdateScheduleRequest {
             namespace: "default".into(),
             schedule_id: ID.into(),
             request_id: "conflict".into(),
             conflict_token: token,
-            schedule: Some(schedule(None)),
+            schedule: Some(definition(true)),
             ..Default::default()
         }))
         .await
-        .unwrap_err();
-    assert_eq!(error.code(), Code::FailedPrecondition);
+        .unwrap();
+    scheduler.settle_starts().await;
+    let after = scheduler.entry();
+    assert_eq!(after.conflict_token, entry.conflict_token);
+    assert_eq!((after.spec, after.state), (entry.spec, entry.state));
 }
 
 impl Scheduler {
@@ -987,8 +991,9 @@ async fn a_ready_pause_precedes_the_replacement_in_either_receipt_order() {
     }
 }
 
-// The workflow has one full-update slot. Tokeira rejects conflicts at
-// receipt against the published token, before either replacement runs.
+// The workflow has one full-update slot. Tokeira compares each token at
+// receipt with the published one, so an update that is dropped never takes the
+// slot from one that isn't.
 // service/worker/scheduler/workflow.go:779-782,841-844,995-1012,1311-1316 @ v1.32.0
 #[cfg(feature = "test-support")]
 #[tokio::test(start_paused = true)]
@@ -1003,11 +1008,9 @@ async fn two_replacements_share_the_published_token_and_only_the_last_applies() 
         .unwrap();
     let number = u64::from_be_bytes(token.clone().try_into().unwrap());
     let next = (number + 1).to_be_bytes().to_vec();
-    let error = s
-        .update("wrong", next.clone(), ScheduleOverlapPolicy::Skip)
+    s.update("wrong", next.clone(), ScheduleOverlapPolicy::Skip)
         .await
-        .unwrap_err();
-    assert_eq!(error.code(), Code::FailedPrecondition);
+        .unwrap();
     assert_eq!(s.entry().conflict_token, token);
     release.notify_one();
     s.settle_starts().await;
@@ -1174,9 +1177,11 @@ async fn repeated_schedule_requests_succeed_and_change_nothing() {
     update("update").await.unwrap();
     scheduler.settle_starts().await;
     assert_eq!(read().conflict_token, updated.conflict_token);
-    let error = update("late").await.unwrap_err();
-    assert_eq!(error.code(), Code::FailedPrecondition);
-    assert_eq!(read().state.notes, "update");
+    for _ in 0..2 {
+        update("late").await.unwrap();
+        scheduler.settle_starts().await;
+        assert_eq!(read().state.notes, "update");
+    }
 
     scheduler
         .grpc
@@ -1190,6 +1195,7 @@ async fn repeated_schedule_requests_succeed_and_change_nothing() {
     assert_eq!(create("create").await.unwrap().into_inner(), first);
     patch("patch").await.unwrap();
     update("update").await.unwrap();
+    update("late").await.unwrap();
     // The deleted schedule accepted neither of these.
     let error = patch("new").await.unwrap_err();
     assert_eq!(

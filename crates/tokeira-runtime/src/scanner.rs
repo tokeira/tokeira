@@ -481,7 +481,10 @@ pub(crate) async fn run_timer_scanner_with_submit<R, F, Fut>(
         .timer_wake
         .clone();
     let mut pass = TimerPass::new(config.scan_interval, clock.now());
-    loop {
+    // Checked before each wait as well as during it: a pass that gave up its read
+    // leaves that shard due at once, and the select below, which has no fixed
+    // order, could choose the elapsed wait over the cancellation.
+    while !cancel.is_cancelled() {
         let delay = pass.plan(&owner, clock.as_ref());
         tokio::select! {
             _ = cancel.cancelled() => break,
@@ -493,6 +496,7 @@ pub(crate) async fn run_timer_scanner_with_submit<R, F, Fut>(
             &owner,
             &config,
             clock.as_ref(),
+            &cancel,
             lane_count,
             &submit,
         )
@@ -578,12 +582,23 @@ impl TimerPass {
     }
 
     /// Consume the planned page work, retaining failed rows and unvisited continuation.
+    ///
+    /// Only the storage read gives way to `cancel`. A read can wait on the store
+    /// for as long as the store is slow, and giving it up loses nothing, because
+    /// the shard stays due at the same cursor. A submitted timer is waited for
+    /// instead. Its lane owns the command from the moment it accepts it and
+    /// commits it whether or not anyone is waiting, so leaving early would only
+    /// hide the outcome and lose the settlement of a refused row. If the process
+    /// exits before the reply, the commit either landed, which removed the
+    /// timer's row in the same transaction, or did not, and the row is still due
+    /// for the shard's next owner.
     pub(crate) async fn run_once<R, F, Fut>(
         &mut self,
         repo: &R,
         owner: &Arc<RwLock<ShardOwner>>,
         config: &TimerScannerConfig,
         clock: &dyn Clock,
+        cancel: &CancellationToken,
         lane_count: usize,
         submit: &F,
     ) where
@@ -627,15 +642,23 @@ impl TimerPass {
                 now,
                 time::Duration::try_from(config.scan_interval).unwrap_or(time::Duration::MAX),
             );
-            let rows = match repo
-                .list_due_timers_for_shard(
+            let read = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    // The deadline or rewind that made this shard due was
+                    // consumed above. Put it back, or its rows would wait for
+                    // the next full pass; the shards after it are still due.
+                    scan.next = Some(now);
+                    return;
+                }
+                read = repo.list_due_timers_for_shard(
                     *shard,
                     horizon,
                     scan.after.as_ref(),
                     config.max_timers_per_scan,
-                )
-                .await
-            {
+                ) => read,
+            };
+            let rows = match read {
                 Ok(rows) => rows,
                 Err(error) => {
                     tracing::warn!(?error, "timer look-ahead failed");

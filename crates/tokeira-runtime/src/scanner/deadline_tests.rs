@@ -1,9 +1,13 @@
 //! Paging and wake isolation with counted storage listings and a supplied clock.
 
 use super::*;
-use crate::{runtime::repair_tests::Repo, test_clock::TestClock};
+use crate::{
+    runtime::repair_tests::{Point, Repo},
+    test_clock::TestClock,
+};
 use std::{future::Future, task::Poll};
 use tokeira_types::ShardEpoch;
+use tokio::sync::mpsc::error::TryRecvError;
 
 fn owner() -> Arc<RwLock<ShardOwner>> {
     let mut owner = ShardOwner::new(4);
@@ -466,4 +470,181 @@ async fn lost_acquisition_stops_every_lane() {
         drain(&mut started_rx).is_empty(),
         "a lost acquisition submits nothing more"
     );
+}
+
+// A read that never answers gives way to cancellation, and the next scanner
+// fires the timer it would have found.
+#[tokio::test(start_paused = true)]
+async fn a_parked_read_gives_way_and_the_next_scanner_fires_its_timer() {
+    let clock = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::default());
+    let late = due(
+        runs_on_lane(0, 1)[0],
+        "late",
+        clock.now() - time::Duration::seconds(1),
+    );
+    *repo.timer_fixture.lock().unwrap() = Some([(ShardId(0), vec![late])].into());
+    let release = Arc::new(tokio::sync::Semaphore::new(1));
+    let (started, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (done, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let (reading, _parked) = repo.pause(Point::TimerPage);
+    let cancel = CancellationToken::new();
+    let scanner = run_timer_scanner_with_submit(
+        repo.clone(),
+        owner(),
+        config(10),
+        cancel.clone(),
+        clock.clone(),
+        LANES,
+        gated(repo.clone(), release.clone(), started.clone(), done.clone()),
+    );
+    let stop = async {
+        reading.await.unwrap();
+        cancel.cancel();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(scanner, stop);
+    })
+    .await
+    .expect("the parked read gives way to cancellation");
+    assert_eq!(*repo.timer_reads.lock().unwrap(), [ShardId(0)]);
+    assert!(drain(&mut started_rx).is_empty());
+
+    let cancel = CancellationToken::new();
+    let scanner = run_timer_scanner_with_submit(
+        repo.clone(),
+        owner(),
+        config(10),
+        cancel.clone(),
+        clock,
+        LANES,
+        gated(repo.clone(), release, started, done),
+    );
+    let check = async {
+        assert_eq!(done_rx.recv().await.unwrap(), "late");
+        cancel.cancel();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(scanner, check);
+    })
+    .await
+    .unwrap();
+}
+
+// Whichever page read is given up, the passes that follow fire every due timer
+// once and in order, including an earlier timer whose rewind that read consumed.
+#[tokio::test(start_paused = true)]
+async fn a_read_given_up_skips_no_due_timer() {
+    for given_up in 0..4 {
+        for inserted in [false, true] {
+            let clock = TestClock::new();
+            let now = clock.now();
+            let repo = Repo::default();
+            let mut owner = ShardOwner::new(1);
+            owner.record_acquired(ShardId(0), ShardEpoch(1));
+            owner.mark_active(ShardId(0));
+            let owner = Arc::new(RwLock::new(owner));
+            let mut expected = vec!["first", "second", "third"];
+            let rows = expected
+                .iter()
+                .zip([3, 2, 1])
+                .map(|(id, age)| row(now - time::Duration::seconds(age), id))
+                .collect();
+            *repo.timer_fixture.lock().unwrap() = Some([(ShardId(0), rows)].into());
+            let submitted = Mutex::new(Vec::new());
+            let submit = |due: DueTimer, _: OffsetDateTime| {
+                commit(&repo, &due);
+                submitted.lock().unwrap().push(due.timer_id);
+                std::future::ready(Ok(()))
+            };
+            // One timer a page, so each read has its own place in the backlog.
+            let one = config(1);
+            let mut pass = TimerPass::new(one.scan_interval, now);
+            for read in 0..10 {
+                if read == given_up && inserted {
+                    let earlier = row(now - time::Duration::seconds(4), "earlier");
+                    repo.timer_fixture
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .unwrap()
+                        .get_mut(&ShardId(0))
+                        .unwrap()
+                        .push(earlier.clone());
+                    owner
+                        .read()
+                        .unwrap()
+                        .timer_wake
+                        .changed(ShardId(0), earlier.fire_at);
+                    expected.insert(given_up, "earlier");
+                }
+                if !pass.plan(&owner, &clock).is_zero() {
+                    break;
+                }
+                let cancel = CancellationToken::new();
+                if read == given_up {
+                    let (reading, _parked) = repo.pause(Point::TimerPage);
+                    let stop = async {
+                        reading.await.unwrap();
+                        cancel.cancel();
+                    };
+                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        tokio::join!(
+                            pass.run_once(&repo, &owner, &one, &clock, &cancel, LANES, &submit),
+                            stop
+                        );
+                    })
+                    .await
+                    .expect("the parked read gives way to cancellation");
+                } else {
+                    pass.run_once(&repo, &owner, &one, &clock, &cancel, LANES, &submit)
+                        .await;
+                }
+            }
+            assert_eq!(
+                *submitted.lock().unwrap(),
+                expected,
+                "read {given_up} was given up, earlier timer inserted: {inserted}"
+            );
+        }
+    }
+}
+
+// A timer already with its lane at shutdown is waited for, not abandoned, and
+// the shards after it are not read.
+#[tokio::test(start_paused = true)]
+async fn a_submitted_timer_finishes_before_the_scanner_stops() {
+    let clock = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::default());
+    let at = clock.now() - time::Duration::seconds(1);
+    let rows = vec![due(runs_on_lane(0, 1)[0], "submitted", at)];
+    *repo.timer_fixture.lock().unwrap() = Some([(ShardId(0), rows)].into());
+    let cancel = CancellationToken::new();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let (started, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (done, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let scanner = run_timer_scanner_with_submit(
+        repo.clone(),
+        owner(),
+        config(10),
+        cancel.clone(),
+        clock,
+        LANES,
+        gated(repo.clone(), release.clone(), started, done),
+    );
+    let check = async {
+        assert_eq!(started_rx.recv().await.unwrap(), "submitted");
+        cancel.cancel();
+        tokio::task::yield_now().await;
+        assert_eq!(done_rx.try_recv(), Err(TryRecvError::Empty));
+        release.add_permits(1);
+        assert_eq!(done_rx.recv().await.unwrap(), "submitted");
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(scanner, check);
+    })
+    .await
+    .unwrap();
+    assert_eq!(*repo.timer_reads.lock().unwrap(), [ShardId(0)]);
 }

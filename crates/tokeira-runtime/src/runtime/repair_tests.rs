@@ -32,6 +32,7 @@ impl std::io::Write for PlacementLogCapture {
 pub(crate) enum Point {
     StickyPage,
     StickyRead,
+    TimerPage,
     Load,
     Loaded,
     StatsLoad,
@@ -1249,6 +1250,7 @@ impl RunRepository for Repo {
         limit: usize,
     ) -> Result<Vec<DueTimer>> {
         self.timer_reads.lock().unwrap().push(shard_id);
+        self.hit(Point::TimerPage).await?;
         if let Some(fixture) = self.timer_fixture.lock().unwrap().as_ref() {
             let mut rows = fixture.get(&shard_id).cloned().unwrap_or_default();
             rows.sort_by_key(|row| (row.fire_at, row.run_key, row.timer_id.clone()));

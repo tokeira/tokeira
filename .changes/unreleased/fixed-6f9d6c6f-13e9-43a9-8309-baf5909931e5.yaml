@@ -1,0 +1,5 @@
+kind: fixed
+body: Shutdown no longer times out while the timer scanner waits on a slow database read. The read is given up, and the next start fires every timer that is due.
+time: 2026-12-22T21:21:46+00:00
+custom:
+    Slice: 6f9d6c6f-13e9-43a9-8309-baf5909931e5

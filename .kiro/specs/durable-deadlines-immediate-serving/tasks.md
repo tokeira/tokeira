@@ -3,8 +3,8 @@
 ## Overview
 
 The work lands after the Temporal 1.32 campaign merges into main, because it changes the runtime, storage and start
-path that the campaign also edits. It needs the `online-upgrades` machinery for its schema and for the transition on
-existing stores. That machinery is the second stage of `online-upgrades`, so this work ships in a release after 1.32.
+path that the campaign also edits. An existing store reaches it by the path of `online-upgrades`, which 1.32 brings, so
+this work ships in a release after 1.32.
 
 In order:
 
@@ -105,7 +105,8 @@ In order:
   - [ ] 7.1 Remove the archetype census from start and fail the load of an unregistered archetype with an error naming
     it.
     - _Requirements: 10.1_
-  - [ ] 7.2 Seed declared search attributes at namespace creation and by the release step that adds a declaration.
+  - [ ] 7.2 Seed declared search attributes at namespace creation and in the background after the upgrade to a
+    release that adds a declaration.
     - _Requirements: 10.2_
   - [ ] 7.3 Load namespaces by key on a cache miss and run the full refresh in the background, a page at a time.
     - _Requirements: 10.4_
@@ -160,12 +161,12 @@ In order:
 
 - [ ] 10. The transition on existing stores
   - [ ] 10.1 Keep today's candidate pass, without the repair, as a background pass after the shard answers, under
-    catch-up pacing, for as long as the `online-upgrades` machinery reports that an older release may write or that the
-    deadline conversion hasn't completed.
+    catch-up pacing, for as long as the upgrade isn't finished (`online-upgrades`) or the deadline conversion hasn't
+    completed.
     - _Requirements: 14.1, 14.3, 14.4_
-  - [ ] 10.2 Define the deadline conversion for `online-upgrades`: page the recovery index for rows without a valid
-    deadline record and write each record conditioned on its transition sequence. Stop the background pass when it
-    completes.
+  - [ ] 10.2 Build the deadline conversion as a background pass of each shard's owner, with its position stored for each
+    shard: page the recovery index for rows without a valid deadline record and write each record conditioned on its
+    transition sequence. Stop the background pass when it completes.
     - _Requirements: 14.5_
 
 - [ ] 11. Live proof and documents

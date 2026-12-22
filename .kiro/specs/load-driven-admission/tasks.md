@@ -2,15 +2,18 @@
 
 ## Overview
 
-The plan lands in two code PRs. Each group is test-first: it starts with the test that pins its behaviour.
+The plan lands in three code PRs. Each group is test-first: it starts with the test that pins its behaviour.
 
 - **First PR (tasks 1–3): task polls lose their count.** The poll gate holds a place only under the
   emergency cap, refuses at once over it, and no poll waits for admission. This removes the failure the
   measured run showed, on its own, and changes nothing about starts.
-- **Second PR (tasks 4–15): start admission.** The measurements, the start limit, the checks at the new-run
-  points, the refusal, the configuration, the wiring and the metrics. The validation runs (task 13) use this
-  PR's build and finish before it merges. That way `main` never carries mode `on` with constants nobody has
-  measured.
+- **Second PR (tasks 4–12, 14 and 15): start admission.** The measurements, the start limit, the checks at the
+  new-run points, the refusal, the configuration, the wiring and the metrics.
+- **Third PR (tasks 16–23): the limit acts only on clear overload.** Each latency target gets a minimum, too few
+  starts set no limit, only the waits a start shares are counted, and background work can read whether the engine
+  is overloaded. It is written against the single connection pool of
+  [dsql-healthy-connections](../dsql-healthy-connections/design.md), and lands after it. The validation runs
+  (task 13) use this PR's build. The first two finish before it merges, the third before the release.
 
 Property tests use `proptest`. Properties of pure logic run 256 cases. Properties that drive a runtime or an
 engine run 64, each on a fresh Tokio runtime. No test sleeps or reads a clock: `StartLimit` takes the time as
@@ -348,21 +351,37 @@ an argument, and the tick-loop tests use Tokio's paused time.
     describes edge admission, and 015 shows the switch with its three values. The configuration reference and
     example config are regenerated.
 
-- [ ] 13. Validation runs on the second PR's build
-  - [ ] 13.1 Shadow run
-    - On the 16-core load rig, run mode `shadow` and step the start rate from 2,000 to 14,000 a second.
-      Record each signal's value and target per step, and where the first would-be cut falls.
-    - Set the ceilings, the resolutions and the probe interval in code from the run. Record the numbers in
-      this task's DONE record.
-    - _Requirements: 3.3, 3.6, 3.10, 5.3_
-  - [ ] 13.2 Mode `on` at 13,000 and 14,000 a second
-    - Record median and p99 workflow latency against the 12,000-a-second values, refused starts by call, and
-      that no task poll was refused.
-    - _Requirements: 2.1, 4.2, 4.6, 6.1_
-  - [ ] 13.3 The functional conformance corpus with the default mode
-    - Run it per the harness runbook. Report every decision other than `open` from the decision counter and
-      the log line, and every refused start.
-    - _Requirements: 1.5, 5.1_
+- [ ] 13. Validation runs on the third PR's build
+  - [ ] 13.1 The corpus suites, at default settings
+    - Run the functional conformance corpus's suites in which a limit has been set or a start refused, three times
+      each, with `start_admission` left at its default. They run on a developer's or a test machine, at no AWS
+      cost. In the corpus's names, without `Test` and `Suite` around them: Activity, AdvancedVisibility, Callbacks
+      (CHASM and HSM), ChildWorkflow, ContinueAsNew, NilSearchAttribute, ResetWorkflow, ScheduleV1,
+      SignalWorkflow (Legacy), TaskQueue, UpdateWithStart, WFTFailureReportedProblems, Workflow and
+      WorkflowUpdate.
+    - Expect no `set` and no refused start. Report every `few_starts` tick with its signal and value, from the
+      decision counter and the log.
+    - _Requirements: 1.5, 4.11, 5.1_
+  - [ ] 13.2 An in-memory engine out of CPU
+    - On a test machine, pin an in-memory engine to a few cores, in mode `shadow`. Step the start rate from half
+      of what it can finish to twice that. Record the scheduling delay, the decisions and the workflow latency
+      each second. No AWS cost.
+    - This is the first measurement of `scheduling_delay` under overload. Confirm or move its minimum and ceiling
+      in code and in the design's table: readings at rates it can finish stay under half the minimum, and
+      readings above that rate exceed the ceiling. If no such values exist, the finding goes back to the spec.
+    - _Requirements: 3.1, 3.6, 3.13, 5.3_
+  - [ ] 13.3 One overload run on DSQL, in mode `on`
+    - It needs the owner's yes, with an estimate for that day, because it costs money. The engine runs on 16 cores
+      with the load on a second host, against a fresh cluster.
+    - Three steps: 250 workflows a second for 2 minutes; 1,000 a second for 3 minutes; and, after a restart with an
+      open-file limit that leaves about 50 connections, 250 a second for 2 minutes.
+    - Record each second, and keep the file: every signal and target, the waits of each class, the limit, the
+      overloaded state, the decision, starts admitted and refused, workflows finished, and their latency.
+    - Expect no refusal in the first step. In the second, name the signal that crosses first and how many seconds
+      after the rate rose, how far the limit falls, and that workflows admitted then finish and no poll or
+      completion is refused. In the third, say whether `permit_wait` shows the overload once given-up waits count.
+      If workflows stop finishing while no signal crosses, the finding goes back to the spec.
+    - _Requirements: 2.1, 3.9, 3.11, 4.2, 4.3, 4.6, 6.1, 7.8_
 
 - [x] 14. Deferral sweep
   - Search code comments for `load-driven-admission`, this plan's task numbers, `StartLimit`,
@@ -378,6 +397,116 @@ an argument, and the tick-loop tests use Tokio's paused time.
   - If tasks 13 and 14 changed code, re-run the §10.4 bar. Tick tasks 4–15 with DONE records in this PR.
   - DONE — tasks 4–12 and 14 are ticked with their records. Task 13 has not run; it needs the 16-core load
     rig, and this PR stays a draft until it has.
+
+- [ ] 16. Targets no healthy engine reaches
+  - [ ] 16.1 Property test: Property 13 — an idle or healthy engine never refuses a start
+    - In `crates/tokeira-runtime/src/admission/`, generate drained histograms, not readings. No sample is longer
+      than its signal's minimum, at most 1% of the commits in any window fail, and any number of starts arrive.
+      Include long quiet spells first, so that the baselines are as low as they can be. Assert that every start is
+      admitted and the limit is open after every tick. It fails on a 2 ms scheduling delay until 16.4.
+    - Tag: `// Feature: load-driven-admission, Property 13: An idle or healthy engine never refuses a start`
+    - _Requirements: 3.6, 3.10, 4.1, 4.12_
+  - [ ] 16.2 Property test: Property 6 — readings follow the signal rules
+    - Change the reference: no resolution; the target is held between minimum and ceiling and taken to its bucket's
+      end; a value above its target means that the window's true p99 is above it too. Add the two examples of
+      equality: a p99 in the target's own bucket is not above it, and one in the next bucket is.
+    - _Requirements: 3.4, 3.5, 3.6, 3.7, 3.8, 3.9, 3.10_
+  - [ ] 16.3 Example test: the recorded readings
+    - Keep the readings of the requirements' *What the signals read* as a table in the test. Every healthy one is
+      at most half its signal's minimum. The healthy 50-connection series, tick by tick at 100 starts a second,
+      never sets a limit. The commit times and waits recorded at 1,000 a second are above their signals' highest
+      targets.
+    - _Requirements: 3.6, 3.9, 3.13_
+  - [ ] 16.4 Implement the targets
+    - `LatencyHistogram::bucket_end` in `tokeira-observability`. In `signals.rs`, `LatencySpec` loses
+      `resolution` and gains `minimum`. Set the constants from the design's *Signals* table, each with its reason
+      and the measurement behind it as its comment.
+    - _Requirements: 3.3, 3.5, 3.6, 3.10, 3.13_
+
+- [ ] 17. Too few starts set no limit
+  - [ ] 17.1 Property tests: Properties 2 and 3 — the rule and its bounds
+    - Give the reference model the `few_starts` row and the lowest limit of 10. Check from the outputs alone that a
+      set needs 30 admitted starts in the window, and that a set or cut needs an overloaded tick. Generate
+      admitted counts on both sides of 30.
+    - _Requirements: 3.9, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7, 4.8, 4.9, 4.11, 4.12_
+  - [ ] 17.2 Property test: Property 14 — ten starts a second are never refused
+    - Generate any readings, and start times with no more than 10 in any one second. Assert that every start is
+      admitted, whether or not a limit is set.
+    - Tag: `// Feature: load-driven-admission, Property 14: Ten starts a second are never refused`
+    - _Requirements: 4.9, 4.10, 4.11_
+  - [ ] 17.3 Property test: Property 4 — the bucket admits at the limit, with a bounded burst
+    - Change the bound to `L × T + max(10, 0.1 × L)`, and the tag to the property's name.
+    - _Requirements: 2.4, 4.10_
+  - [ ] 17.4 Implement the threshold, the lowest limit and the burst
+    - One constant of 10 starts a second serves all three. Add `Decision::FewStarts`, label `few_starts`.
+    - _Requirements: 4.2, 4.9, 4.10, 4.11, 4.12, 7.4_
+
+- [ ] 18. The overloaded state, and what an operator sees
+  - [ ] 18.1 Property test: Property 15 — the overloaded state follows the ticks
+    - Tag: `// Feature: load-driven-admission, Property 15: The overloaded state follows the ticks`
+    - _Requirements: 9.1, 9.2, 9.3, 9.5_
+  - [ ] 18.2 Property test: Property 12 — every decision is reported
+    - Add the overloaded gauge, the `few_starts` count, and the log lines at the start and end of an overload
+      without a limit. At most one line a tick.
+    - _Requirements: 7.1, 7.2, 7.3, 7.4, 7.5, 7.7, 7.8, 7.9, 7.10_
+  - [ ] 18.3 Implement the state
+    - `StartLimit::is_overloaded`, one atomic load. The rule keeps `overloaded` and `healthy_ticks`. The guard
+      lowers the flag when it opens the limit. Mode `off` builds no limit, so its callers have nothing to read.
+    - Register `tokeira_runtime_admission_overloaded`.
+    - Batch work that shares one pace while the node is overloaded reads this state. Where it reads that the limit
+      is not open, change that one call, and the sentences in its spec that say "while the start limit is set".
+    - _Requirements: 7.4, 7.7, 7.8, 7.9, 7.10, 9.1, 9.2, 9.3, 9.4, 9.5, 9.6, 9.7_
+
+- [ ] 19. Which waits count
+  - [ ] 19.1 Property test: Property 17 — exactly the commits' and the reads' waits count
+    - In `tokeira-storage`, beside the class admission tests, with Tokio's paused time and a fixed number of held
+      connections. Generate operations of the five classes that are granted at once, granted later, or dropped
+      while they wait.
+    - Tag: `// Feature: load-driven-admission, Property 17: Exactly the commits' and the reads' waits count`
+    - _Requirements: 3.11, 3.12, 7.11_
+  - [ ] 19.2 Record them
+    - In `ClassAdmission::acquire`, record a wait where it ends: at the grant, at an error, or where the waiting
+      future is dropped. `permit_wait` takes classes `commit` and `read`; the class histogram takes all five.
+    - Add an example test: waits of 5 s in classes `projection` and `maintenance`, while commits and reads are
+      served at once, leave the p99 of `permit_wait` under 1 ms.
+    - _Requirements: 3.1, 3.11, 3.12, 7.11_
+
+- [ ] 20. One place a call
+  - [ ] 20.1 Property test: Property 16 — a call takes one place
+    - Beside the lifecycle tests, with a store that makes a call lose a chosen number of races or fail a chosen
+      number of commits, and a limit with one place left. In `tokeira-edge`, the same for a create whose fence is
+      lost. The code already does this; the test keeps it.
+    - Tag: `// Feature: load-driven-admission, Property 16: A call takes one place`
+    - _Requirements: 4.13, 4.14_
+
+- [ ] 21. Test engines and documents
+  - [ ] 21.1 Every test engine in the default mode
+    - Remove `crates/tokeira-engine/tests/support/limits_engine.rs`. Its five users (`payload_admission_limits`,
+      `run_growth_limits`, `signal_update_limits`, `workflow_task_command_limits` and `continue_as_new_advice`)
+      start their engine with `Engine::start()`. They send payloads of a megabyte or more, so they are the test
+      that a debug build's slow moments refuse nothing.
+    - _Requirements: 4.11, 5.1_
+  - [ ] 21.2 Architecture documents
+    - In [055-admission-control](../../../docs/architecture/055-admission-control.md), *Start admission*: the
+      minimums, the ten starts a second, which waits count, the overloaded state, the new gauge and the
+      `few_starts` label. In [065-runtime-auto-tune](../../../docs/architecture/065-runtime-auto-tune.md), the new
+      gauge.
+    - In [dsql-healthy-connections](../dsql-healthy-connections/design.md), *Class admission*: say that
+      `permit_wait` takes the waits of `commit` and `read` alone, given-up ones included.
+    - _Requirements: 3.12, 7.8, 9.4_
+
+- [ ] 22. Checkpoint: third PR green
+  - Run the §10.4 bar. Add a hand-written `changed` changie fragment: new workflow starts are refused only under
+    clear overload, and never below ten a second.
+
+- [ ] 23. Deferral sweep
+  - Search code comments for `load-driven-admission`, this plan's task numbers, `StartLimit`, `LatencySpec`,
+    `resolution`, `is_overloaded`, `permit_wait`, `limits_engine`, and phrases such as "lands with", "deferred to",
+    "until", "once … lands", "later change" and `TODO`.
+  - Rewrite stale comments to the delivered behaviour, or remove their deferrals. Keep any remaining deferral
+    accurate and name the work it awaits.
+  - List gaps this spec does not close in `## Notes` for a decision.
+  - _Requirements: 3.13, 4.11, 9.4_
 
 ## Task Dependency Graph
 
@@ -395,40 +524,35 @@ an argument, and the tick-loop tests use Tokio's paused time.
   "10": ["8", "9"],
   "11": ["10"],
   "12": ["11"],
-  "13": ["11"],
-  "14": ["12", "13"],
-  "15": ["14"]
+  "14": ["12"],
+  "15": ["14"],
+  "16": ["15"],
+  "17": ["15"],
+  "18": ["17"],
+  "19": ["15"],
+  "20": ["15"],
+  "21": ["16", "17", "18", "19"],
+  "22": ["16", "17", "18", "19", "20", "21"],
+  "13": ["22"],
+  "23": ["13", "22"]
 }
 ```
 
 ## Notes
 
-- **Two PRs.** The first PR stands alone and changes only polls: starts are still never refused, as today.
-  The second PR carries every requirement on starts. Its validation runs come before it merges, because the
-  default mode is `on`.
-- **What the runs may change.** Task 13.1 may move the ceilings, the resolutions and the probe interval.
-  They are design constants. The window, the cut, the cooldown, the raise, the reopen, the floor and the
-  burst are fixed by the requirements, and a run that argues against one of them goes back to the spec, not
-  into code.
+- **Three PRs.** The first stands alone and changes only polls. The second carries start admission. The third
+  changes when the limit is set, and touches no answer on the wire.
+- **Order with the single connection pool.** The pool lands first, then the third PR, both before the release. The
+  other order is safe too. Every target here is higher than the one it replaces, so nothing that was admitted is
+  refused, except where a given-up wait now counts. Until the pool lands, though, a wait can also mean that a
+  reserve held back an idle connection, so the limit could be set beside connections nobody uses. And the pool
+  rewrites `ClassAdmission::acquire`, so recording the waits before it means writing that part twice.
+- **What the runs may change.** Tasks 13.2 and 13.3 may move the minimums and the ceilings, within the rule that a
+  minimum is at least twice the highest healthy reading. The window, the cut, the cooldown, the raise, the reopen,
+  the ten starts a second and the burst are fixed by the requirements, and a run that argues against one of them
+  goes back to the spec, not into code.
 - **Standalone Nexus operations.** Tokeira does not serve `StartNexusOperationExecution` yet. The change that
   serves it adds the check from its CHASM create initializer, with call label
   `start_nexus_operation_execution`, as the design says. No task here builds it.
 - **Boundaries.** `tokeira-kernel` and `tokeira-chasm` are not touched, and no dependency is added. Build
   with `--locked`.
-- **Gaps for a decision.**
-  - The design's metric table still names `tokeira_admission_*`; the runtime exports
-    `tokeira_runtime_admission_*`, as its metric-name check requires. The table should follow.
-  - The design says a signal's value gauge is not set while the signal has no measurement; it is set to NaN,
-    so a dashboard shows a gap. The design should say so.
-  - Mode `on` is the default for every engine, test engines included, and `Engine::start()` runs it. An
-    in-memory engine's scheduling-delay target is 2 ms at its idle baseline, twice the 1 ms resolution.
-    Encoding or decoding a payload of megabytes holds a runtime worker for longer than that in a debug
-    build. The engine then sets a limit near a test's own few starts a second and refuses its next
-    raw-gRPC start, which no SDK is there to retry. `payload_admission_limits` hit this in a workspace bar
-    and in CI. The five engine test files that push payloads of a megabyte or more
-    (`payload_admission_limits`, `run_growth_limits`, `signal_update_limits`,
-    `workflow_task_command_limits` and `continue_as_new_advice`) now start their engine with admission
-    `off`, through `tests/support/limits_engine.rs`: they check payload, history and command limits, not
-    admission. Every other engine built from the default configuration still runs mode `on`, as does an
-    embedder's engine in its own CI. Whether that default holds on a busy test host is for the shadow run's
-    resolution and a decision.

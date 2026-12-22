@@ -25,8 +25,10 @@ This spec makes three changes:
    `StartNexusOperationExecution` that is about to create a new run. Work for runs already admitted is never
    refused for load: polls, completions, heartbeats, signals, updates and queries.
 2. **The limit on new starts follows load.** While the engine is healthy there is no limit. When a signal shows
-   it is overloaded, it admits a little less than it was managing. It raises the limit only while the limit is
-   turning starts away. Once a minute passes without a refusal, the limit goes away.
+   clear overload, and starts come fast enough to be its cause, the engine admits a little less than it was
+   managing. It raises the limit only while the limit is turning starts away. Once a minute passes without a
+   refusal, the limit goes away. A few milliseconds of delay are not overload: each latency signal has a lowest
+   target, at least twice what a healthy engine was measured to show.
 3. **Task polls lose their count.** A parked poll holds a stream and a waiter, not runtime state or a DSQL
    session, so a count of them says little about load. The only cap left is the operator's emergency cap, and
    a poll over it is refused at once.
@@ -43,6 +45,10 @@ It builds on these specs and changes them only where it says so:
   lane's room goes to work for runs already admitted.
 - [api-conformance-multi-operation](../api-conformance-multi-operation/requirements.md): unchanged. A refused
   start leg is reported the way that spec reports any failed start leg.
+- [dsql-healthy-connections](../dsql-healthy-connections/design.md): a node's DSQL connections are one pool, and
+  no class of work holds connections in reserve. An operation therefore waits for a connection only when every
+  connection the node holds is in use, and that is what the wait signal here means. How the classes take turns
+  belongs to that spec, and nothing here depends on their shares.
 
 **Behaviour authority:** Temporal server **v1.32.0**, for how a refusal looks on the wire. Every behaviour
 cited here is the same at v1.31.0, with one exception: v1.31.0 does not serve `StartNexusOperationExecution`,
@@ -74,16 +80,20 @@ cross-node exchange.
 - **Latency signal**: a load signal measured as a duration. Its value is its p99 over the window.
 - **Error-ratio signal**: a load signal measured as the share of an operation that failed over the window.
 - **Baseline**: the lowest value a latency signal showed over the last ten minutes.
+- **Minimum**: the lowest target a latency signal can have, constant in code. For example, a commit's p99 is
+  never overload at or below 750 ms, however fast the store usually is.
 - **Ceiling**: a fixed upper bound on a latency signal's target, constant in code.
-- **Resolution**: the shortest duration a latency signal tells apart, constant in code.
 - **Sample**: one measurement of a load signal: one duration of a latency signal, or one operation counted by
   an error-ratio signal.
 - **Target**: the value above which a load signal shows overload.
 - **Overloaded tick**: a tick in which at least one load signal's value is above its target.
 - **Healthy tick**: a tick that is not overloaded.
+- **Overloaded engine**: what the engine is from an overloaded tick until its start limit is open and 60 ticks
+  in a row have been healthy. The start limit can stay open throughout.
 - **Start limit**: the most new-run starts a second the engine admits. It is either *open* (no limit) or *set*
   to a rate.
 - **Admitted rate**: new-run starts admitted a second, averaged over the window.
+- **Too few starts**: an admitted rate below 10 starts a second.
 - **Cut**: setting the start limit from open, or lowering it.
 - **Binding tick**: a tick in which the start limit refused at least one new-run start, or would have in
   shadow mode.
@@ -102,17 +112,25 @@ cross-node exchange.
 - In mode `on`, the default, the engine refuses new-run starts above the start limit and nothing else for
   load. In `shadow` it works out the limit and reports it but refuses nothing. In `off` it neither measures nor
   refuses.
-- While the start limit is open, every new-run start is admitted. A healthy engine keeps it open.
+- While the start limit is open, every new-run start is admitted. A healthy engine keeps it open, at any rate
+  of starts, and so does an overloaded engine with too few starts to be the cause.
+- A set limit is never below 10 starts a second.
 - A refused start is refused at once, writes nothing, and gets the overloaded refusal. SDKs retry it after a
   backoff: the Go SDK retries RESOURCE_EXHAUSTED, and the Rust SDK's client waits longer for it than for other
   errors (see *Evidence*).
-- Every load signal is measured in process, every target is learned from that signal's own history, and
-  every constant (window, cut, cooldown, probe, reopen, burst, ceilings, resolutions, fewest samples) is fixed
-  in code. No configuration sets a rate, a limit or a target.
+- Every load signal is measured in process, and measures only what a client's start would share. A backlog of
+  visibility writes or housekeeping refuses no start.
+- Every latency target is learned from that signal's own history, between a minimum and a ceiling. Every
+  constant (window, cut, cooldown, probe, reopen, burst, minimums, ceilings, fewest samples, fewest starts) is
+  fixed in code, with its reason and the measurement behind it. No configuration sets a rate, a limit or a
+  target.
 - Task polls are never refused because of how many are open, unless the operator sets the emergency poll
   cap. No task poll waits for admission.
-- Every decision is visible: each signal's value and target, the limit, the reason for each tick's decision,
-  and the refused starts, as metrics, with a log line whenever the limit is set, cut or opened.
+- Every decision is visible: each signal's value and target, the limit, whether the engine is overloaded, the
+  reason for each tick's decision, and the refused starts, as metrics, with a log line whenever the limit is
+  set, cut or opened and whenever an overload without a limit begins or ends.
+- The engine's own background work can ask whether the engine is overloaded, and gets the same answer whether
+  or not a limit is set.
 - `tokeira-kernel` and `tokeira-chasm` are unchanged. No dependency is added.
 - **Out of scope:**
   - sharing the start limit fairly between namespaces;
@@ -139,6 +157,18 @@ Code inspected at `e87dbcbc`. Function names are the stable anchors.
 | A failed start leg of `ExecuteMultiOperation` is returned as `MultiOperationExecutionFailure`, with the start leg's own status and the update leg aborted. | `multi_operation_failure_to_status` in [grpc/translate.rs](../../../crates/tokeira-edge/src/grpc/translate.rs) |
 | DSQL connection-permit waits are recorded as a histogram for the metrics exporter but not kept in process. | `record_dsql_class_permit_wait_duration` in [metrics.rs](../../../crates/tokeira-storage/src/metrics.rs) |
 | Tokio's per-worker busy time is stable API in tokio 1.54 on 64-bit targets. The engine reads none of the runtime's own metrics. | `RuntimeMetrics::worker_total_busy_duration` (tokio 1.54.1, `src/runtime/metrics/runtime.rs`) |
+
+**Start admission in the code.** Inspected at `1a0f0508`:
+
+| What | Where |
+| --- | --- |
+| A latency signal's constants, its target, and the comparison of value with target. | `LatencySpec`, `LatencySignal::read`, `SignalReading::is_over_target` in [admission/signals.rs](../../../crates/tokeira-runtime/src/admission/signals.rs) |
+| A p99 is the upper end of its histogram bucket, a whole number of microseconds. Buckets are up to 12.5% wide. | `LatencyHistogram::p99`, `bucket_upper_bound` in [latency.rs](../../../crates/tokeira-observability/src/latency.rs) |
+| The rule that sets, cuts, raises and opens the limit. | `Rule::tick` in [admission/mod.rs](../../../crates/tokeira-runtime/src/admission/mod.rs) |
+| Waits for a connection go into one measurement, whatever the operation's class. A wait is recorded when the connection is granted; a caller that gives up records nothing. | `ClassAdmission::acquire`, `ClassAdmission::admitted` in [dsql/connection.rs](../../../crates/tokeira-storage/src/dsql/connection.rs) |
+| A start reads the workflow id's current run as class `read`, and commits as class `commit`. A standalone activity's start uses the same two. | `do_resolve_execution`, `do_find_latest_run` in [run_repository/load.rs](../../../crates/tokeira-storage/src/dsql/run_repository/load.rs); `do_commit_guarded` in [run_repository/commit.rs](../../../crates/tokeira-storage/src/dsql/run_repository/commit.rs); [chasm_node.rs](../../../crates/tokeira-storage/src/dsql/chasm_node.rs) |
+| A commit's time includes its wait for a connection. | `do_commit_guarded` |
+| A call asks for its place once and keeps it through a lost start race or a failed commit. | `admit_new_run` in [runtime/lifecycle.rs](../../../crates/tokeira-runtime/src/runtime/lifecycle.rs); `start_activity` in [chasm_activity.rs](../../../crates/tokeira-edge/src/chasm_activity.rs) |
 
 **Behaviour in v1.32.0:**
 
@@ -177,6 +207,28 @@ Code inspected at `e87dbcbc`. Function names are the stable anchors.
   workflows piled up while the engine used 2.4 to 4.4 of its 16 cores. Below that point it still cost: at
   12,000 a second with 12,000 polls it refused 1,461, and a workflow took 581 / 1,695 ms. With 8,000 polls it
   refused none, and a workflow took 312 / 1,387 ms.
+
+**What the signals read.** Each value is a p99 over the window unless it says otherwise. The waits for a
+connection cover all five classes together.
+
+- **Healthy, in memory.** Seventeen suites of the functional corpus ran three times each, on a debug build. The
+  scheduling delays logged were between 2.0 and 10.2 ms (18 readings, median 2.6 ms). The engine was then
+  admitting at most 4 starts a second.
+- **Healthy, on DSQL.** An engine with 16 cores completed every workflow it admitted, at 100 a second with 50
+  connections and at 250 with thousands.
+  - A commit took between 36.9 and 213.0 ms, and up to 360.4 ms in the engine's first seconds.
+  - With thousands of connections, an operation waited under 1 ms for one. With 50, it waited between 32.8 and
+    53.2 ms, and up to 131.1 ms in the first seconds.
+- **Overloaded, on DSQL.** The same engine was offered 1,000 workflows a second and completed 197.
+  - In the last minute half the commits took more than 0.9 s, and their p99 was 20.3 s. The mean over the whole
+    step was 2.0 s. Of 375,031 commits, at most two failed.
+  - All 9,000 connections were in use at once, and the p99 wait of a read for one was 0.51 s in the last minute.
+  - With 50 connections instead, the wait was 2.36 s in the median tick, while commits took at most 122.9 ms.
+    Each of the two signals shows an overload that the other can miss.
+  - With 50 connections, 250 a second was already too many, and so was 500: no workflow finished in time. A
+    commit took at most 262.1 ms and a wait at most 229.4 ms. A wait that its caller gave up was not recorded.
+- **Not measured.** No run has recorded the scheduling delay of an engine that is out of CPU, nor the wait of
+  commits and reads apart from the other classes under overload. The plan's validation runs supply both.
 
 ## Contract Policy
 
@@ -251,18 +303,28 @@ tune a rate or a limit by hand.
 1. THE Engine SHALL include among its load signals:
    - how late the runtime's tasks start after they are woken;
    - how long a durable transition takes to commit;
-   - how long a DSQL operation waits for a connection permit;
+   - how long a commit or a read waits for a DSQL connection;
    - the share of durable commits that fail.
 2. THE Engine SHALL read every load signal from measurements inside its own process, once a tick.
-3. THE Engine SHALL take no configuration for any load signal, baseline, target, ceiling, resolution or limit.
+3. THE Engine SHALL take no configuration for any load signal, baseline, target, minimum, ceiling or limit.
 4. THE Engine SHALL take a latency signal's value as its p99 over the window.
 5. THE Engine SHALL take a latency signal's baseline as the lowest value it showed over the last ten minutes.
-6. THE Engine SHALL set a latency signal's target to twice its baseline, or to its ceiling if that is lower.
+6. THE Engine SHALL set a latency signal's target to twice its baseline, but to no less than its minimum and no
+   more than its ceiling. For example, a commit baseline of 36.9 ms gives a target of 750 ms, the minimum, and
+   one of 500 ms gives 1 s.
 7. THE Engine SHALL set an error-ratio signal's target to 1%.
 8. IF a load signal has fewer than 100 samples in the window, THEN THE Engine SHALL treat that signal as
    within its target.
 9. WHEN at least one load signal's value is above its target, THE Engine SHALL treat that tick as overloaded.
-10. THE Engine SHALL count a latency signal's sample shorter than its resolution as the resolution.
+10. IF a latency signal's value equals its target, or its measurement cannot tell the two apart, THEN THE Engine
+    SHALL treat that signal as within its target.
+11. WHEN a commit or a read gives up its wait for a connection, THE Engine SHALL count the time it waited as a
+    sample. For example, a read whose caller leaves after 8 s counts as a wait of 8 s.
+12. THE Engine SHALL NOT count in any load signal how long an operation of another class waits for a connection.
+    A client's start reads and commits, so it never stands in their lines. For example, visibility writes that
+    wait 5 s each, while commits and reads get connections at once, set no limit.
+13. THE Engine SHALL fix each latency signal's minimum at no less than twice the highest value recorded for that
+    signal on a healthy engine (*What the signals read*).
 
 ### Requirement 4: The start limit
 
@@ -272,8 +334,8 @@ an overload costs some clients a retry instead of costing every workflow its lat
 #### Acceptance Criteria
 
 1. WHILE the start limit is open, THE Engine SHALL admit every new-run start.
-2. WHEN a tick is overloaded while the start limit is open, THE Engine SHALL set the start limit to 0.9 times the
-   admitted rate.
+2. WHEN a tick is overloaded while the start limit is open and the admitted rate is at least 10 starts a second,
+   THE Engine SHALL set the start limit to 0.9 times the admitted rate.
 3. WHEN a tick is overloaded while the start limit is set and the last cut was at least 6 seconds earlier, THE
    Engine SHALL cut the start limit to 0.9 times the admitted rate.
 4. WHILE the last cut was less than 6 seconds earlier, THE Engine SHALL NOT cut the start limit.
@@ -284,9 +346,17 @@ an overload costs some clients a retry instead of costing every workflow its lat
 7. WHILE a tick is not binding, THE Engine SHALL NOT raise the start limit.
 8. WHEN 60 seconds pass in which every tick was healthy and none was binding, THE Engine SHALL open the start
    limit.
-9. THE Engine SHALL keep a set start limit at no less than one new-run start a second.
+9. THE Engine SHALL keep a set start limit at no less than 10 new-run starts a second.
 10. WHILE the start limit is set, THE Engine SHALL admit new-run starts at no more than the limit, with bursts
-    of up to a tenth of a second's worth.
+    of up to a tenth of a second's worth, or of 10 starts if that is more.
+11. WHEN a tick is overloaded while the start limit is open and there are too few starts, THE Engine SHALL keep
+    the start limit open. For example, a debug-build test engine that starts four runs a second refuses none of
+    them, however late its tasks run.
+12. THE Engine SHALL set or cut the start limit only in an overloaded tick.
+13. WHEN an admitted call loses a start race or its commit fails, and the call then decides again to create a run,
+    THE Engine SHALL let it use the place it holds.
+14. WHEN an admitted call ends without creating a run, THE Engine SHALL still count it as admitted. A client's
+    retry is a new call and asks for a place of its own.
 
 ### Requirement 5: Admission modes
 
@@ -340,12 +410,21 @@ the engine is automatic without being mysterious.
 3. WHILE `start_admission` is `on` or `shadow`, THE Engine SHALL export the start limit as a gauge whose value
    is 0 while the limit is open.
 4. WHILE `start_admission` is `on` or `shadow`, THE Engine SHALL count each tick's decision by reason: `open`,
-   `set`, `cut`, `hold`, `raise` or `reopen`.
+   `few_starts`, `set`, `cut`, `hold`, `raise` or `reopen`. `few_starts` is an overloaded tick that left the
+   limit open because there were too few starts.
 5. WHEN the Engine refuses a new-run start for load, THE Engine SHALL count it, labelled by call.
 6. WHERE `start_admission` is `shadow`, THE Engine SHALL count each new-run start it would have refused,
    labelled by call.
 7. WHEN the Engine sets, cuts or opens the start limit, THE Engine SHALL log one line naming the new limit and
    each load signal above its target, with its value and target.
+8. WHILE `start_admission` is `on` or `shadow`, THE Engine SHALL export whether it is overloaded as a gauge, 1 or
+   0, every tick.
+9. WHEN the Engine becomes overloaded and its start limit stays open, THE Engine SHALL log one line naming the
+   admitted rate and each load signal above its target, with its value and target.
+10. WHEN the Engine stops being overloaded in a tick that opened no limit, THE Engine SHALL log one line saying
+    so.
+11. THE Engine SHALL report how long operations of every class wait for a connection, labelled by class, waits
+    given up included, so that an operator can see a backlog that no load signal counts.
 
 ### Requirement 8: Decisions are reproducible
 
@@ -356,3 +435,23 @@ above is checked on recorded signals and a fake clock.
 
 1. THE start-limit decision SHALL depend only on the limit's own state, the tick's signal values, the tick's
    admitted and refused counts, and the time.
+
+### Requirement 9: Background work can read the overload
+
+**User Story:** As a maintainer of background work, I want one answer to "is this engine overloaded?", so that
+batches slow down on the same evidence that limits starts, even when no client is starting anything.
+
+#### Acceptance Criteria
+
+1. WHEN a tick is overloaded, THE Engine SHALL be an overloaded engine from that tick on, whatever the admitted
+   rate.
+2. WHILE the start limit is set, THE Engine SHALL be an overloaded engine.
+3. WHEN the start limit is open and 60 ticks in a row have been healthy, THE Engine SHALL stop being an overloaded
+   engine.
+4. THE Engine SHALL let its own background work read whether it is overloaded without waiting.
+5. WHERE `start_admission` is `shadow`, THE Engine SHALL decide whether it is overloaded as in mode `on`.
+6. WHERE `start_admission` is `off`, THE Engine SHALL NOT be an overloaded engine.
+7. IF the task that reads the load signals ends while the Engine runs, THEN THE Engine SHALL open the start limit
+   and stop being an overloaded engine.
+
+What each kind of background work does while the engine is overloaded belongs to that work's own spec.

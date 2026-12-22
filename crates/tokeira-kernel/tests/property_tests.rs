@@ -6528,7 +6528,8 @@ proptest! {
         ).unwrap();
         prop_assert!(!completed.next_state.pending_updates.contains_key("update-1"));
 
-        let started = with_pending_wft(with_pending_update(make_open_state(now), "update-1"), 63, Some(23), 1);
+        let mut started = with_pending_wft(make_open_state(now), 63, Some(23), 1);
+        started.admitted_updates.insert("update-1".into());
         let rejected = kernel().apply(
             LoadedRun::Existing(started.clone()),
             Command::WorkflowTaskCompleted(WorkflowTaskCompletedRequest {
@@ -6570,7 +6571,7 @@ proptest! {
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
-        prop_assert!(!rejected.next_state.pending_updates.contains_key("update-1"));
+        prop_assert!(!rejected.next_state.admitted_updates.contains("update-1"));
     }
 }
 
@@ -9613,11 +9614,13 @@ proptest! {
                 // is an invalid transition the kernel refuses. An acceptance or
                 // a rejection for a completed update that isn't in flight again
                 // fails the task, as v1.31.0's registry finds it completed
-                // (`update-refusals` criterion 2.7).
+                // (`update-refusals` criterion 2.7). So does a rejection of an
+                // accepted one (`v132-lifecycle-fidelity` criterion 20.14).
                 _ => {
                     let started = with_pending_wft(state.clone(), seq, Some(22), 1);
                     let in_flight = admitted.contains(&update_id) || accepted.contains(&update_id);
-                    let refused = kind != 2 && !in_flight && completed_ids.contains(&update_id);
+                    let refused = kind != 2 && !in_flight && completed_ids.contains(&update_id)
+                        || kind == 3 && accepted.contains(&update_id);
                     let body = match kind {
                         1 => {
                             if accepted.contains(&update_id) {
@@ -9658,7 +9661,7 @@ proptest! {
                                 result,
                                 Err(Reject::BadUpdateMessage { not_found: false, .. })
                             ),
-                            "a message for completed {} answered {:?}",
+                            "a message for {} answered {:?}",
                             update_id,
                             result
                         );
@@ -9677,7 +9680,6 @@ proptest! {
                         }
                         _ => {
                             admitted.remove(&update_id);
-                            accepted.remove(&update_id);
                         }
                     }
                 }

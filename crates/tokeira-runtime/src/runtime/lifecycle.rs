@@ -41,6 +41,16 @@ const SIGNAL_WITH_START_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// pause.
 const IMMEDIATE_ROUNDS: u32 = 5;
 
+/// The rounds in which a start or an update-with-start may lose the workflow's
+/// current run to another call, before it answers `UNAVAILABLE`.
+///
+/// v1.32.0 answers the first loss so (`service/history/handler.go:2281-2302 @
+/// v1.32.0`) and makes the call again, twice at each of three levels
+/// (`service/history/fx.go:264-268`; `common/resource/fx.go:328-334`;
+/// `service/frontend/fx.go:386-391`; `common/util.go:45-56 @ v1.32.0`). Each round
+/// here reads the current run anew, as such a repeated call does.
+const START_ROUNDS: usize = 8;
+
 fn workflow_deletion_termination(request: &DeleteWorkflowRequest) -> TerminateRequest {
     let mut terminate_context = request.request.clone();
     // This internal termination has its own stable dedupe identity: reusing an
@@ -213,6 +223,9 @@ where
     /// `Duplicate` commit here is treated as a hard error rather than success:
     /// conflict resolution already established that a fresh start was warranted,
     /// so a dedupe hit indicates an unexpected racing start for the same run key.
+    ///
+    /// A start that loses the workflow's current run to another call in each of eight
+    /// rounds fails with a [`tonic::Status`] of `UNAVAILABLE`. It has started nothing.
     pub async fn start_workflow_with_policy(
         &self,
         request: StartRequest,
@@ -299,10 +312,9 @@ where
         // re-resolve, now seeing the committed incumbent, and apply the request's
         // WorkflowIdConflictPolicy deterministically — exactly one start wins, the
         // rest Fail→Rejected / UseExisting→attach / TerminateExisting→terminate+start
-        // (`ResolveWorkflowIDConflictPolicy @ v1.31.0`). The bound guards against a
-        // pathological churn of repeatedly-terminated incumbents.
-        const MAX_RESOLUTION_ATTEMPTS: usize = 5;
-        for _ in 0..MAX_RESOLUTION_ATTEMPTS {
+        // (`ResolveWorkflowIDConflictPolicy @ v1.31.0`). Only a workflow whose
+        // current run keeps changing takes more than two rounds.
+        for _ in 0..START_ROUNDS {
             let resolution = self
                 .resolve_conflict(
                     request.namespace_id,
@@ -340,7 +352,7 @@ where
                         }
                         CommitResult::Conflict { reason } => {
                             tracing::warn!(%reason, "workflow start conflicted");
-                            return Err(anyhow!("workflow start conflicted"));
+                            continue;
                         }
                         // Lost the start race; the winner is now committed, open
                         // or closed, so re-resolve and apply the request's ID and
@@ -353,12 +365,16 @@ where
                     run_id,
                     first_execution_run_id,
                 } => {
-                    self.apply_start_on_conflict_options(
-                        run_key,
-                        &request,
-                        completion_callback_limit,
-                    )
-                    .await?;
+                    if !self
+                        .apply_start_on_conflict_options(
+                            run_key,
+                            &request,
+                            completion_callback_limit,
+                        )
+                        .await?
+                    {
+                        continue;
+                    }
                     return Ok(StartWorkflowResult::UsedExisting {
                         run_key,
                         run_id,
@@ -437,9 +453,7 @@ where
                 }
             }
         }
-        Err(anyhow!(
-            "workflow start did not converge after {MAX_RESOLUTION_ATTEMPTS} conflict-resolution attempts"
-        ))
+        Err(tonic::Status::unavailable(crate::errors::START_LOST).into())
     }
 
     /// Ask the start limit for a client start's place, where the ID policies
@@ -513,14 +527,18 @@ where
             .map(Some)
     }
 
+    /// Attach what a `USE_EXISTING` start asks for to the running workflow. False
+    /// means that the workflow closed or changed first, and nothing is attached: the
+    /// start's policies must decide again
+    /// (`service/history/api/startworkflow/api.go:728-730, 761-782 @ v1.32.0`).
     async fn apply_start_on_conflict_options(
         &self,
         run_key: RunKey,
         request: &StartRequest,
         completion_callback_limit: Option<usize>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(options) = &request.on_conflict_options else {
-            return Ok(());
+            return Ok(true);
         };
         let attached_request_id = options
             .attach_request_id
@@ -539,7 +557,7 @@ where
             && attached_completion_callbacks.is_empty()
             && attached_links.is_empty()
         {
-            return Ok(());
+            return Ok(true);
         }
 
         // Temporal applies `OnConflictOptions` to the already-running
@@ -558,16 +576,16 @@ where
         };
         match self
             .submit(run_key, Command::UpdateExecutionOptions(update))
-            .await?
+            .await
         {
-            CommitResult::Applied { .. } | CommitResult::Duplicate => Ok(()),
-            CommitResult::Conflict { reason } => {
+            Ok(CommitResult::Applied { .. } | CommitResult::Duplicate) => Ok(true),
+            Ok(CommitResult::Conflict { reason }) => {
                 tracing::warn!(%reason, "start conflict options changed");
-                Err(anyhow!("start conflict options changed"))
+                Ok(false)
             }
-            CommitResult::CurrentExecutionConflict { .. } => {
-                Err(anyhow!("current execution changed"))
-            }
+            Ok(CommitResult::CurrentExecutionConflict { .. }) => Ok(false),
+            Err(error) if refused_by_closed_run(&error) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
@@ -855,8 +873,7 @@ where
 
         // Same bounded re-resolution loop as `start_workflow_with_policy`:
         // a lost start race re-resolves against the committed incumbent.
-        const MAX_RESOLUTION_ATTEMPTS: usize = 5;
-        for _ in 0..MAX_RESOLUTION_ATTEMPTS {
+        for _ in 0..START_ROUNDS {
             let resolution = self
                 .resolve_conflict(
                     request.namespace_id,
@@ -1037,9 +1054,7 @@ where
                 }
             }
         }
-        Err(anyhow!(
-            "update-with-start exceeded conflict resolution attempts"
-        ))
+        Err(MultiOperationError::StartLost.into())
     }
 
     /// Keep the start's admission decision through the commit.
@@ -1144,10 +1159,7 @@ where
             }) => {
                 self.update_registry.remove(request.run_key, update_id);
                 tracing::warn!(%reason, "update-with-start start conflicted");
-                if replacement.is_some() {
-                    return Ok(None);
-                }
-                return Err(anyhow!("update-with-start start conflicted"));
+                return Ok(None);
             }
             Err(error) => {
                 self.update_registry.remove(request.run_key, update_id);
@@ -2338,10 +2350,7 @@ where
         // again, even if the pointer stayed put. Only a refused command can
         // safely re-enter resolution (service/history/api/signalwithstartworkflow/api.go:35-52,78-85
         // and service/history/api/multioperation/api.go:189-232 @ v1.32.0).
-        if !matches!(
-            error.downcast_ref::<crate::KernelRejected>(),
-            Some(crate::KernelRejected(tokeira_kernel::Reject::RunClosed(_)))
-        ) {
+        if !refused_by_closed_run(error) {
             return Ok(false);
         }
         self.confirm_start_target(namespace_id, workflow_id, selected)
@@ -2544,6 +2553,15 @@ where
             },
         })
     }
+}
+
+/// Whether the run had closed when it was given the command, which then changed
+/// nothing.
+fn refused_by_closed_run(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::KernelRejected>(),
+        Some(crate::KernelRejected(tokeira_kernel::Reject::RunClosed(_)))
+    )
 }
 
 /// Wait before another round of a signal-with-start that lost a race, or fail

@@ -778,6 +778,122 @@ async fn create_lost_in_a_late_round_is_answered_from_its_winner() -> Result<()>
     Ok(())
 }
 
+/// v1.32.0 answers a lost start with `Unavailable` and makes it again, twice at each
+/// of three levels, so the eighth loss is the caller's
+/// (`service/history/handler.go:2281-2302`; `service/history/fx.go:264-268`;
+/// `common/resource/fx.go:328-334`; `service/frontend/fx.go:386-391`;
+/// `common/util.go:45-56 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn start_is_tried_eight_times() -> Result<()> {
+    for call in [Call::Start, Call::UpdateWithStart] {
+        for losses in [7, 8, 9] {
+            let case = format!("{call:?} {losses}");
+            let repo = Arc::new(ExplorationRepo::default());
+            let caller = runtime(repo.clone());
+            let loser = losing_call(
+                WorkflowIdConflictPolicy::Fail,
+                WorkflowIdReusePolicy::AllowDuplicate,
+            );
+            for _ in 0..losses {
+                lose_to(
+                    &repo,
+                    &loser,
+                    None,
+                    Holding::Nothing,
+                    Closes::AfterTheRefusal,
+                );
+            }
+            let answer = make(&caller, call, &loser).await;
+            if losses == 7 {
+                assert_eq!(
+                    answer?,
+                    (Answer::Started, Some((loser.run_key, loser.run_id))),
+                    "{case}"
+                );
+            } else {
+                let error = answer.expect_err("every create loses");
+                let unavailable = if call == Call::Start {
+                    error
+                        .downcast_ref::<tonic::Status>()
+                        .is_some_and(|status| status.code() == tonic::Code::Unavailable)
+                } else {
+                    matches!(
+                        error.downcast_ref::<MultiOperationError>(),
+                        Some(MultiOperationError::StartLost)
+                    )
+                };
+                assert!(unavailable, "{case}: {error:#}");
+                assert_eq!(
+                    repo.inner.load_run(loser.run_key).await?,
+                    LoadedRun::Absent,
+                    "{case}"
+                );
+            }
+            let tried = repo
+                .start_conflicts
+                .lock()
+                .expect("conflict log poisoned")
+                .len();
+            assert_eq!(tried, losses.min(8), "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// The running workflow that a start attaches to can close first. The reuse policy
+/// then decides, as for any closed workflow
+/// (`service/history/api/startworkflow/api.go:728-730, 761-782 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn start_that_attaches_to_a_closing_run_follows_the_reuse_policy() -> Result<()> {
+    for reuse in [
+        WorkflowIdReusePolicy::AllowDuplicate,
+        WorkflowIdReusePolicy::RejectDuplicate,
+    ] {
+        let repo = Arc::new(ExplorationRepo::default());
+        let loser = losing_call(WorkflowIdConflictPolicy::UseExisting, reuse);
+        let run_id = RunId::new();
+        let run_key = RunKey::derive(loser.namespace_id, &loser.workflow_id, run_id);
+        commit_winner(
+            repo.inner.clone(),
+            loser.clone(),
+            run_id,
+            None,
+            Holding::Nothing,
+        )
+        .await?;
+        let mut start = as_start(&loser);
+        start.on_conflict_options = Some(tokeira_kernel::OnConflictOptions {
+            attach_request_id: true,
+            ..Default::default()
+        });
+        // The start's own read finds the run open. It closes before the lane's.
+        let (hook, store, now) = (repo.clone(), repo.inner.clone(), loser.now);
+        repo.race_read("load_run", async move {
+            hook.race_read("load_run", async move {
+                let run = store.load_run(run_key).await?;
+                commit(&store, run, terminate(now)).await?;
+                Ok(())
+            });
+            Ok(())
+        });
+        let answer = Box::pin(runtime(repo.clone()).start_workflow_with_policy(start)).await?;
+        if reuse == WorkflowIdReusePolicy::AllowDuplicate {
+            assert!(
+                matches!(answer, StartWorkflowResult::Started { run_key, .. }
+                    if run_key == loser.run_key),
+                "{answer:?}"
+            );
+        } else {
+            assert!(
+                matches!(answer, StartWorkflowResult::Rejected { run_id: closed, reason, .. }
+                    if closed == run_id && reason == StartRejectReason::ReuseRejectDuplicate),
+                "{answer:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A call that only loses ends with the deadline that v1.32.0 gives a caller
 /// without one (`client/history/client.go:33-34, 288 @ v1.32.0`), and has
 /// paused between its later rounds.

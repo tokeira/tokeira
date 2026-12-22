@@ -1,0 +1,5 @@
+kind: fixed
+body: A worker that rejects an update it has already accepted fails its workflow task, and the update stays accepted. The run used to drop the update.
+time: 2026-12-22T23:20:00+00:00
+custom:
+    Slice: 43252ddc-8b26-46bd-8b64-9bd51c4a5911

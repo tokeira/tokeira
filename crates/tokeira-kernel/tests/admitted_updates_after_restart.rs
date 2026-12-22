@@ -1179,6 +1179,35 @@ fn a_message_after_the_close_records_nothing() {
             not_found: false,
         }
     );
+
+    // The close doesn't make an accepted update one that can be rejected
+    // (`update/update.go:711-718 @ v1.32.0`).
+    let refusal = |update_id: &str, name: &str| Reject::BadUpdateMessage {
+        message: format!(
+            "invalid state transition attempted for Update {update_id}: received \
+             *update.Rejection message while in state {name}"
+        ),
+        not_found: false,
+    };
+    assert_eq!(
+        complete(vec![rejected("accepted-0")], 0).unwrap_err(),
+        refusal("accepted-0", "Accepted")
+    );
+    let commands = vec![
+        message(0, accepted("admitted")),
+        WorkflowCommand::CompleteWorkflow {
+            result: Payloads::default(),
+        },
+        message(1, rejected("admitted")),
+    ];
+    let accepted_by_this_task = BasicKernel.apply(
+        LoadedRun::Existing(state.clone()),
+        completion(&state, commands, vec!["admitted".into()], 0),
+    );
+    assert_eq!(
+        accepted_by_this_task.unwrap_err(),
+        refusal("admitted", "ProvisionallyAccepted")
+    );
 }
 
 /// A message that names no protocol refuses the call, also after the command that

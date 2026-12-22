@@ -344,6 +344,58 @@ fn a_response_after_a_response_in_the_same_task_is_provisionally_completed() {
     );
 }
 
+/// A rejection answers an update that waits for its worker. The caller of an accepted
+/// update already knows that it runs, so a rejection fails the task instead, and the
+/// update stays accepted (`service/history/workflow/update/update.go:711-718, 818-824
+/// @ v1.32.0`).
+#[test]
+fn a_rejection_of_an_accepted_update_fails_the_task() {
+    #[derive(Debug, PartialEq)]
+    enum Task {
+        /// The one that accepts the update.
+        Same,
+        Later,
+        /// One that only another update has asked for, which would leave no trace.
+        Speculative,
+    }
+    for task in [Task::Same, Task::Later, Task::Speculative] {
+        let mut run = Run::start();
+        run.admit("update-0").unwrap();
+        let mut messages = vec![rejected("update-0")];
+        let state = if task == Task::Same {
+            messages.insert(0, accepted("update-0"));
+            "ProvisionallyAccepted"
+        } else {
+            run.complete(vec![accepted("update-0")]).unwrap();
+            "Accepted"
+        };
+        if task == Task::Speculative {
+            run.admit("update-1").unwrap();
+        }
+        run.started_task();
+        let before = run.state.clone();
+        assert_eq!(
+            before
+                .pending_workflow_task
+                .as_ref()
+                .is_some_and(|task| task.task_type == tokeira_kernel::WorkflowTaskType::Speculative),
+            task == Task::Speculative
+        );
+        assert_eq!(
+            run.complete(messages),
+            Err(Reject::BadUpdateMessage {
+                message: format!(
+                    "invalid state transition attempted for Update update-0: received \
+                     *update.Rejection message while in state {state}"
+                ),
+                not_found: false,
+            }),
+            "{task:?}"
+        );
+        assert_eq!(run.state, before, "{task:?}");
+    }
+}
+
 fn check_attachments(outcome: u8, arrivals: Vec<(u8, u8, u8)>) -> Result<(), TestCaseError> {
     let mut run = Run::start();
     run.admit("u").unwrap();

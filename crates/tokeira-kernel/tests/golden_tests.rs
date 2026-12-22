@@ -10758,7 +10758,8 @@ fn protocol_message_completed_body() {
 
 #[test]
 fn protocol_message_rejected_body() {
-    let state = with_pending_update(make_open_state_with_started_wft(), "update-1");
+    let mut state = make_open_state_with_started_wft();
+    state.admitted_updates.insert("update-1".into());
     let pending = state.pending_workflow_task.clone().unwrap();
     let transition = kernel()
         .apply(
@@ -10806,18 +10807,13 @@ fn protocol_message_rejected_body() {
     // A rejection writes NO history event — v1.31.0's
     // RejectWorkflowExecutionUpdate is a documented no-op, and the Go SDK
     // panics TMPRL1100-nondeterministic replaying any rejection event. The
-    // update just leaves the admitted/pending sets (re-admittable).
+    // update just leaves the admitted set (re-admittable).
     assert!(!transition.history_events.iter().any(|event| matches!(
         event.kind,
         HistoryEventKind::WorkflowExecutionUpdateRejected { .. }
     )));
-    assert!(
-        !transition
-            .next_state
-            .pending_updates
-            .contains_key("update-1")
-    );
-    assert!(!transition.next_state.admitted_updates.contains("update-1"));
+    assert!(transition.next_state.pending_updates.is_empty());
+    assert!(transition.next_state.admitted_updates.is_empty());
 }
 
 #[test]

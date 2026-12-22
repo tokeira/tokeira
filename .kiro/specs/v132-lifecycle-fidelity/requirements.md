@@ -1214,6 +1214,16 @@ that replay, reset and history readers see the update that ran.
     client that waits for completion gets stage `COMPLETED` with `outcome {}`, not a
     success without payloads. THE stored history SHALL hold such an event only in a
     batch, or a snapshot, whose version an earlier release refuses.
+14. WHEN a worker rejects an update that it has accepted, THE workflow task SHALL fail
+    with `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE` and the message `invalid state
+    transition attempted for Update <update id>: received *update.Rejection message
+    while in state Accepted`, and the update SHALL stay accepted. IF the same completion
+    accepted the update, THEN the state SHALL be `ProvisionallyAccepted`, and nothing of
+    the completion SHALL be recorded. This holds for a rejection that follows the command
+    that closes the workflow, and for one that a speculative workflow task sends
+    (`service/history/workflow/update/update.go:522-546, 711-718, 818-824 @ v1.32.0`).
+    For example, a worker accepts `u1`, and its next task rejects `u1`: that task fails,
+    and `u1` still waits for its completion.
 
 ### Requirement 21: Start deduplication against the run's request ids
 
@@ -1351,6 +1361,20 @@ reused id never starts a second run.
    leaves the run nothing to know it by, so each copy of it attaches them.
    Two copies of a start that attaches its id SHALL attach once, also when they arrive
    together, where `1.32.0` can attach both.
+9. WHEN a `StartWorkflowExecution` or the start of an update-with-start loses the
+   workflow's current run to another call, and criterion 2 gives it no answer, THE call
+   SHALL apply its policies to the run that is current then. It SHALL do so for at most
+   eight rounds in all, and SHALL then have started nothing and fail with `UNAVAILABLE`,
+   which for an update-with-start is the start's error, beside an aborted update.
+   `1.32.0` fails such a start with `UNAVAILABLE` at its first loss, and makes the call
+   again: twice at each of the three levels that criterion 5 names
+   (`service/history/handler.go:2281-2302`;
+   `service/history/api/multioperation/api.go:344-353`;
+   `common/util.go:356-374 @ v1.32.0`). A `USE_EXISTING` start that attaches to a
+   running workflow which closes first has lost it too, so the reuse policy decides
+   (`service/history/api/startworkflow/api.go:728-730, 761-782 @ v1.32.0`). For example,
+   a start with `USE_EXISTING` and `ALLOW_DUPLICATE` finds the workflow running, and the
+   workflow completes before the start's id is attached: the start starts a new run.
 
 ### Requirement 22: Reserved per-namespace task queues on the activity surfaces
 

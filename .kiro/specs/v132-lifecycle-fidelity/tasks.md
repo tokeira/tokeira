@@ -759,6 +759,17 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       at the callback limit. Further checks cover two copies of a start that race, one id
       for every pause and unpause, and a reset run.
     - _Requirements: 21.8_
+  - [x] 25.7 Fail a workflow task that rejects an accepted update.
+    - DONE. Checks cover an update accepted in the same task and in an earlier one, a
+      speculative task, and a rejection after the command that closes the workflow. The
+      model of the update registry, which runs any sequence of messages, now refuses
+      these rejections too.
+    - _Requirements: 20.14_
+  - [x] 25.8 Repeat a start that loses the current run for eight rounds.
+    - DONE. Checks cover a start and an update-with-start that lose seven, eight and nine
+      creates or every replacement, and a start that attaches to a run which closes
+      first, under a reuse policy that allows another run and under one that doesn't.
+    - _Requirements: 21.9_
 
 ## Task Dependency Graph
 
@@ -789,7 +800,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "12.8": ["12.4"], "12.9": ["12.7"], "12.10": ["12.7"], "12.11": ["12.9"],
   "13.1": [], "13.2": ["13.1"], "13.3": ["13.2"],
   "25.1": ["1.30"], "25.2": ["1.29"], "25.3": ["25.1"],
-  "25.4": ["25.1"], "25.5": ["25.1"], "25.6": ["25.5"]
+  "25.4": ["25.1"], "25.5": ["25.1"], "25.6": ["25.5"],
+  "25.7": [], "25.8": ["25.4"]
 }
 ```
 

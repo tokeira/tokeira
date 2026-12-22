@@ -628,6 +628,15 @@ conflict, and the retry reads the new row. Only a start refused for a closed run
 more: the successor's reservation. A start whose caller applied no policies carries
 nothing and is refused only for an open run.
 
+A start or an update-with-start that the store refuses begins again in the runtime, with
+the run that is current then, for at most `START_ROUNDS` rounds
+(`crates/tokeira-runtime/src/runtime/lifecycle.rs`, Req 21.9). Every way to lose the run
+counts as a round: a refused create, a refused replacement, and a running workflow that
+closes or changes before `apply_start_on_conflict_options` attaches to it. The last loss
+answers `UNAVAILABLE`, as a status for a start and as `MultiOperationError::StartLost`
+for an update-with-start. The edge doesn't repeat either one, so the rounds aren't
+multiplied.
+
 A signal is a repeat only if an earlier signal of its run carried its request id (Req
 21.7). The stores keep one `request_dedupe` record for each request id of a workflow,
 whatever kind of request used it. A client's cancellation, a pause, an unpause and an
@@ -1832,6 +1841,8 @@ Standalone activity Describe maps the scheduled state directly
 | Callbacks without request id | `UpdateCallbacksWithoutRequestId` (kernel `Reject::UpdateCallbacksWithoutRequestId`) | `INVALID_ARGUMENT` `"invalid *update.Request: request_id is required when completion_callbacks are set"`; on update-with-start, the update leg |
 | Update-with-start's update request at or over the in-flight payload limit, where the call goes to the start | `MultiOperationError::UpdateFailed` carrying `Reject::UpdateLimitExceeded` | update leg `RESOURCE_EXHAUSTED` `"limit on total payload size of in-flight updates has been reached (<limit> bytes)"`; start leg `"Operation was aborted."` |
 | Update-with-start that goes to the start while the latest run records the start's request id | `MultiOperationError::StartDeduped` | start leg `UNAVAILABLE` `"Workflow was not started: StartDeduped"`; update leg `"Operation was aborted."`; top level `UNAVAILABLE` `"Update-with-Start could not be executed."` |
+| Start or update-with-start that loses the current run in every round | `tonic::Status` or `MultiOperationError::StartLost` | `UNAVAILABLE` `"another call changed the workflow's current run each time this start was tried"`, on update-with-start as the start leg; update leg `"Operation was aborted."` |
+| Worker's rejection of an accepted update | `Reject::BadUpdateMessage` | the workflow task fails with `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE`; `INVALID_ARGUMENT` `"invalid state transition attempted for Update <id>: received *update.Rejection message while in state Accepted"` |
 | Pause with gate off | `EdgeError::Unimplemented` | `UNIMPLEMENTED` `"workflow pause is not enabled for namespace: <ns>"` |
 | Pause/unpause field too long | `EdgeError::BadRequest` | `INVALID_ARGUMENT` `"reason is too long."` / `"request id is too long."` / `"identity is too long."` |
 | Pause/unpause without a workflow id | `EdgeError::BadRequest` | `INVALID_ARGUMENT` `"Can't load workflow execution.  WorkflowId not set."` |

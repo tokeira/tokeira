@@ -290,13 +290,19 @@ pub enum EdgeError {
 pub type EdgeResult<T> = Result<T, EdgeError>;
 
 impl EdgeError {
-    /// Only an unclassified database read failure takes the SQL operation
-    /// prefix. Registry lookups precede execution, and admission limits
-    /// keep RESOURCE_EXHAUSTED even on grouped reads
+    /// The error for a failed database read.
+    ///
+    /// An unclassified failure becomes UNAVAILABLE, which the caller can retry,
+    /// and takes the prefix that says what was read. Every other error keeps its
+    /// status, as an admission limit keeps RESOURCE_EXHAUSTED.
+    ///
+    /// For a visibility read the prefix names the SQL operation. Search attribute
+    /// lookups precede it and don't take the prefix, and admission limits keep
+    /// their status even on grouped reads
     /// (common/persistence/visibility/store/sql/visibility_store.go:97-102,291-299,373-380,420-422,644-650,704-707,
     /// common/persistence/visibility/visibility_manager_rate_limited.go:110-147,
     /// common/persistence/persistence_rate_limited_clients.go:24-28 @ v1.32.0).
-    pub(crate) fn visibility_read(error: anyhow::Error, prefix: &str) -> Self {
+    pub(crate) fn failed_read(error: anyhow::Error, prefix: &str) -> Self {
         match Self::from(error) {
             Self::Internal(message) => Self::ServiceUnavailable(format!("{prefix}: {message}")),
             classified => classified,

@@ -6954,11 +6954,12 @@
       "temporal_default": "10 * time.Minute",
       "temporal_scope": "Global",
       "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
+      "tokeira_treatment": "No production raw-key control. The v1.32.0 default is a constant beside the kept answers.",
+      "owner": "crates/tokeira-edge",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:592 @ v1.32.0",
+        "crates/tokeira-edge/src/task_reachability.rs",
         ".kiro/specs/configuration-policy/requirements.md"
       ]
     },
@@ -6967,11 +6968,12 @@
       "temporal_default": "time.Minute",
       "temporal_scope": "Global",
       "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
+      "tokeira_treatment": "No production raw-key control. The v1.32.0 default is a constant beside the kept answers.",
+      "owner": "crates/tokeira-edge",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:587 @ v1.32.0",
+        "crates/tokeira-edge/src/task_reachability.rs",
         ".kiro/specs/configuration-policy/requirements.md"
       ]
     },

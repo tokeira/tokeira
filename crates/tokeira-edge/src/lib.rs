@@ -161,6 +161,7 @@ pub mod scoped_worker_session;
 mod search_attribute_admission;
 #[cfg(any(test, feature = "test-support"))]
 pub mod store_hooks;
+mod task_reachability;
 mod task_token;
 mod text_admission;
 pub mod translate;

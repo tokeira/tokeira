@@ -5469,6 +5469,13 @@ impl tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi for RecordingDep
         self.inner.describe_worker_deployment(key).await
     }
 
+    async fn worker_deployment_exists(
+        &self,
+        key: tokeira_storage::DeploymentKey,
+    ) -> tokeira_edge::EdgeResult<bool> {
+        self.inner.worker_deployment_exists(key).await
+    }
+
     async fn delete_worker_deployment(
         &self,
         req: tokeira_runtime::DeleteDeployment,

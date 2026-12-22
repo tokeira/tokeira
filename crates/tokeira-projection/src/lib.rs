@@ -30,7 +30,9 @@ pub use filter::*;
 pub use memory::*;
 pub use metrics::*;
 pub use projector::*;
-pub use query_parser::{WorkerQueryStep, parse_worker_query, validate_batch_query_syntax};
+pub use query_parser::{
+    WorkerQueryStep, parse_worker_query, sql_string_literal, validate_batch_query_syntax,
+};
 pub use query_service::*;
 pub use rollup::*;
 pub use sink::*;

@@ -1804,6 +1804,20 @@ impl DeploymentRegistry {
         Ok(view)
     }
 
+    /// Whether the namespace has a deployment with this name, from one point
+    /// read of the store.
+    ///
+    /// For a call that may not write. [`Self::describe_deployment`] refreshes
+    /// drainage, which can write the record, and reads the provider checks,
+    /// whose store can fail for reasons that don't concern the name.
+    ///
+    /// A failed read returns the store's own error. It says nothing about the
+    /// name, so the caller must neither take it for `false` nor report it as
+    /// the failed precondition that [`RegistryError`] makes of store errors.
+    pub async fn deployment_exists(&self, key: &DeploymentKey) -> anyhow::Result<bool> {
+        Ok(self.repository.load_deployment(key).await?.is_some())
+    }
+
     async fn load_provider_checks(
         &self,
         view: &mut DeploymentView,

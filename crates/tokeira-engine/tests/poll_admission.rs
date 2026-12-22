@@ -15,12 +15,15 @@ use http::{HeaderMap, HeaderValue};
 use prost::Message as _;
 use tokeira_engine::{Engine, InProcessGrpcRequest, TemporalEndpoint, TokeiraConfig};
 use tokeira_proto::{
-    common::WorkflowType,
+    common::{WorkerVersionCapabilities, WorkerVersionStamp, WorkflowType},
     enums::{
-        DescribeTaskQueueMode, ResourceExhaustedCause, ResourceExhaustedScope, TaskQueueKind,
-        TaskQueueType, WorkerVersioningMode,
+        BuildIdTaskReachability, CommandType, DescribeTaskQueueMode, ResourceExhaustedCause,
+        ResourceExhaustedScope, TaskQueueKind, TaskQueueType, WorkerVersioningMode,
     },
     public::temporal::api::{
+        command::v1::{
+            Command, ContinueAsNewWorkflowExecutionCommandAttributes, command::Attributes,
+        },
         deployment::v1::{WorkerDeploymentOptions, WorkerDeploymentVersion},
         errordetails::v1::ResourceExhaustedFailure,
     },
@@ -30,11 +33,13 @@ use tokeira_proto::{
         versioning_override::{Override, PinnedOverride, PinnedOverrideBehavior},
     },
     workflowservice::{
+        CountWorkflowExecutionsRequest, CountWorkflowExecutionsResponse,
         DeleteWorkerDeploymentVersionRequest, DeleteWorkerDeploymentVersionResponse,
         DescribeTaskQueueRequest, DescribeTaskQueueResponse,
         DescribeWorkerDeploymentVersionRequest, DescribeWorkerDeploymentVersionResponse,
         PollActivityTaskQueueRequest, PollActivityTaskQueueResponse, PollNexusTaskQueueRequest,
         PollNexusTaskQueueResponse, PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse,
+        RespondWorkflowTaskCompletedRequest, RespondWorkflowTaskCompletedResponse,
         SetWorkerDeploymentCurrentVersionRequest, SetWorkerDeploymentCurrentVersionResponse,
         SetWorkerDeploymentRampingVersionRequest, SetWorkerDeploymentRampingVersionResponse,
         StartWorkflowExecutionRequest, StartWorkflowExecutionResponse,
@@ -723,6 +728,235 @@ async fn describes_share_unpinned_work_once_per_version() -> Result<()> {
             }
         }
     }
+    engine.shutdown().await?;
+    Ok(())
+}
+
+// Old-style build IDs only exist in the deprecated versioning fields.
+#[allow(deprecated)]
+async fn poll_and_complete(
+    endpoint: &TemporalEndpoint,
+    queue: &str,
+    build_id: &str,
+    versioned_poll: bool,
+    command_type: Option<CommandType>,
+) -> Result<()> {
+    let mut poll = workflow_poll(queue, "legacy");
+    poll.worker_version_capabilities = versioned_poll.then(|| WorkerVersionCapabilities {
+        build_id: build_id.into(),
+        use_versioning: true,
+        ..Default::default()
+    });
+    let task: PollWorkflowTaskQueueResponse =
+        tokio::time::timeout(STEP, try_call(endpoint, "PollWorkflowTaskQueue", poll)).await??;
+    let commands = command_type.map(|command_type| Command {
+        command_type: command_type as i32,
+        attributes: Some(match command_type {
+            CommandType::ContinueAsNewWorkflowExecution => {
+                Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
+                    ContinueAsNewWorkflowExecutionCommandAttributes {
+                        inherit_build_id: true,
+                        ..Default::default()
+                    },
+                )
+            }
+            _ => Attributes::CompleteWorkflowExecutionCommandAttributes(Default::default()),
+        }),
+        ..Default::default()
+    });
+    let _: RespondWorkflowTaskCompletedResponse = try_call(
+        endpoint,
+        "RespondWorkflowTaskCompleted",
+        RespondWorkflowTaskCompletedRequest {
+            namespace: NAMESPACE.into(),
+            task_token: task.task_token,
+            identity: "legacy".into(),
+            commands: commands.into_iter().collect(),
+            worker_version_stamp: Some(WorkerVersionStamp {
+                build_id: build_id.into(),
+                use_versioning: true,
+            }),
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+// Runs with old-style build IDs answer for them. A run pinned to a deployment
+// version is recorded as `pinned:`, which no reachability query looks for, so
+// a version that is current and has an open run must not come out unreachable
+// (service/matching/reachability.go:233-277 and
+// common/worker_versioning/worker_versioning.go:91-113 @ v1.32.0).
+#[allow(deprecated)]
+#[tokio::test]
+async fn reachability_covers_build_ids_and_never_a_deployment_version() -> Result<()> {
+    let engine = start_engine(None).await?;
+    let endpoint = engine.endpoint();
+    let queue = "reachability";
+    register_version(&endpoint, queue, "blue").await?;
+    let start = |id: &str, pinned: bool| StartWorkflowExecutionRequest {
+        namespace: NAMESPACE.into(),
+        workflow_id: id.into(),
+        workflow_type: Some(WorkflowType {
+            name: "order".into(),
+        }),
+        task_queue: task_queue(queue),
+        request_id: id.into(),
+        versioning_override: pinned.then(|| VersioningOverride {
+            r#override: Some(Override::Pinned(PinnedOverride {
+                behavior: PinnedOverrideBehavior::Pinned as i32,
+                version: Some(deployment_version("blue")),
+            })),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // One run of 1.0.3 completes. The run that continues with 2.0 stays open.
+    let _: StartWorkflowExecutionResponse =
+        try_call(&endpoint, "StartWorkflowExecution", start("closed", false)).await?;
+    poll_and_complete(
+        &endpoint,
+        queue,
+        "1.0.3",
+        false,
+        Some(CommandType::CompleteWorkflowExecution),
+    )
+    .await?;
+    let _: StartWorkflowExecutionResponse =
+        try_call(&endpoint, "StartWorkflowExecution", start("open", false)).await?;
+    poll_and_complete(
+        &endpoint,
+        queue,
+        "2.0",
+        false,
+        Some(CommandType::ContinueAsNewWorkflowExecution),
+    )
+    .await?;
+    poll_and_complete(&endpoint, queue, "2.0", true, None).await?;
+    let _: StartWorkflowExecutionResponse =
+        try_call(&endpoint, "StartWorkflowExecution", start("pinned", true)).await?;
+    let _: SetWorkerDeploymentCurrentVersionResponse = try_call(
+        &endpoint,
+        "SetWorkerDeploymentCurrentVersion",
+        SetWorkerDeploymentCurrentVersionRequest {
+            namespace: NAMESPACE.into(),
+            deployment_name: "orders".into(),
+            build_id: "blue".into(),
+            identity: "operator".into(),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    // Visibility follows the runs. An answer read too early would be kept.
+    for query in [
+        "BuildIds = 'versioned:1.0.3' AND ExecutionStatus = 'Completed'",
+        "BuildIds = 'assigned:2.0' AND ExecutionStatus = 'Running'",
+        "BuildIds = 'pinned:orders:blue' AND ExecutionStatus = 'Running'",
+    ] {
+        let visible = async {
+            loop {
+                let counted: CountWorkflowExecutionsResponse = try_call(
+                    &endpoint,
+                    "CountWorkflowExecutions",
+                    CountWorkflowExecutionsRequest {
+                        namespace: NAMESPACE.into(),
+                        query: query.into(),
+                    },
+                )
+                .await?;
+                if counted.count == 1 {
+                    return Ok::<_, Status>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(STEP, visible)
+            .await
+            .with_context(|| format!("no run for {query}"))??;
+    }
+
+    let described: DescribeTaskQueueResponse = try_call(
+        &endpoint,
+        "DescribeTaskQueue",
+        DescribeTaskQueueRequest {
+            namespace: NAMESPACE.into(),
+            task_queue: task_queue(queue),
+            api_mode: DescribeTaskQueueMode::Enhanced as i32,
+            versions: Some(TaskQueueVersionSelection {
+                build_ids: ["1.0.3", "1.0.4", "2.0", "orders.blue", "orders.gone"]
+                    .map(str::to_owned)
+                    .into(),
+                unversioned: true,
+                ..Default::default()
+            }),
+            report_task_reachability: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let answers: Vec<_> = described
+        .versions_info
+        .iter()
+        .map(|(id, version)| (id.as_str(), version.task_reachability()))
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            ("", BuildIdTaskReachability::Reachable),
+            ("1.0.3", BuildIdTaskReachability::ClosedWorkflowsOnly),
+            ("1.0.4", BuildIdTaskReachability::Unreachable),
+            ("2.0", BuildIdTaskReachability::Reachable),
+            // The version polls no activities, so the activity queue doesn't
+            // know the older spelling. The deployment's name still gives it
+            // away, as it does for a version that nobody has polled with.
+            ("orders.blue", BuildIdTaskReachability::Unspecified),
+            ("orders.gone", BuildIdTaskReachability::Unspecified),
+            ("orders:blue", BuildIdTaskReachability::Unspecified),
+        ]
+    );
+
+    // Asked for alone, the older spelling has an entry of its own even where
+    // the queue knows the version. The version's types are under its newer name
+    // (service/matching/matching_engine.go:1473-1489,1551-1585 @ v1.32.0).
+    let workflow = TaskQueueType::Workflow as i32;
+    let alone: DescribeTaskQueueResponse = try_call(
+        &endpoint,
+        "DescribeTaskQueue",
+        DescribeTaskQueueRequest {
+            namespace: NAMESPACE.into(),
+            task_queue: task_queue(queue),
+            api_mode: DescribeTaskQueueMode::Enhanced as i32,
+            versions: Some(TaskQueueVersionSelection {
+                build_ids: vec!["orders.blue".into()],
+                ..Default::default()
+            }),
+            task_queue_types: vec![workflow],
+            report_task_reachability: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let entries: Vec<_> = alone
+        .versions_info
+        .iter()
+        .map(|(id, version)| {
+            let types: Vec<_> = version.types_info.keys().copied().collect();
+            (id.as_str(), types, version.task_reachability())
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("orders.blue", vec![], BuildIdTaskReachability::Unspecified),
+            (
+                "orders:blue",
+                vec![workflow],
+                BuildIdTaskReachability::Unspecified
+            ),
+        ]
+    );
     engine.shutdown().await?;
     Ok(())
 }

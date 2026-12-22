@@ -758,6 +758,46 @@ partition or a sticky queue, as the targeted release refuses it.
    reserved prefix. For example, a request with six build IDs for a sticky queue gets
    this text in both modes (`service/frontend/workflow_handler.go:3364-3396`,
    `common/dynamicconfig/constants.go:581-586 @ v1.32.0`).
+6. WHEN an enhanced `DescribeTaskQueue` has `report_task_reachability`, THE
+   `task_reachability` of each version in the reply that isn't a deployment version
+   (12.8) SHALL be that of the first row that applies
+   (`service/matching/reachability.go:109-156`,
+   `service/matching/matching_engine.go:1551-1590 @ v1.32.0`):
+
+   | The version | Reachability |
+   |---|---|
+   | The unversioned queue | `REACHABLE` |
+   | A build ID with a running workflow on this queue assigned to it | `REACHABLE` |
+   | A build ID that processed a workflow on this queue that isn't running | `CLOSED_WORKFLOWS_ONLY` |
+   | Any other build ID | `UNREACHABLE` |
+
+7. WHEN a request omits `report_task_reachability`, or uses the default mode, THE call
+   SHALL read no visibility for it. An enhanced reply then has
+   `BUILD_ID_TASK_REACHABILITY_UNSPECIFIED` for every version.
+8. THE `task_reachability` of a worker deployment version SHALL be
+   `BUILD_ID_TASK_REACHABILITY_UNSPECIFIED`, which means "not reported". A version is a
+   deployment version in either of these cases:
+   - It is written `<deployment>:<build ID>`, as in `orders:blue`. The reply names each
+     version that polls a requested task type of the queue this way, also when the request
+     wrote `orders.blue`. If `orders.blue` was the only ID in the request, the reply also
+     has an entry with that name; `unversioned: true` counts as another ID. The entry has
+     no task types when the version polls every requested type
+     (`service/matching/matching_engine.go:1473-1489,1551-1585 @ v1.32.0`).
+   - It is written `<deployment>.<build ID>`, as in `orders.blue`, and the namespace has a
+     Worker Deployment with the name before the first dot. Without one, as with `1.0.3`,
+     it is an old-style build ID. Finding out SHALL write nothing and SHALL not depend on
+     the compute provider checks.
+9. WHEN a visibility read for 12.6 fails, THE call SHALL fail with the error that
+   `CountWorkflowExecutions` gives for the same failure. WHEN the read of a deployment for
+   12.8 fails, THE call SHALL fail with `UNAVAILABLE`, or with `RESOURCE_EXHAUSTED` if the
+   store's admission limit refused it. It SHALL never answer as if the deployment didn't
+   exist.
+10. THE server SHALL reuse the answer about running workflows for one minute and the answer
+    about the others for ten minutes
+    (`common/dynamicconfig/constants.go:587-596 @ v1.32.0`). It SHALL keep at most 10,000
+    answers of each kind in all, SHALL never answer for one namespace from another, and
+    SHALL use an answer only after it has authorized the caller for the namespace. A poll or
+    a start SHALL never wait for these reads.
 
 ### Requirement 13: Poller auto-enroll capability
 

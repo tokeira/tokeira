@@ -366,6 +366,20 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - _Requirements: 12.3, 12.5_
     - DONE. `describe_limits_the_build_ids_of_a_reachability_request` checks both modes
       against names, kinds, repeated IDs and the unversioned queue.
+  - [x] 3.9n Report the task reachability of each version
+    - _Requirements: 12.6, 12.7, 12.8, 12.9, 12.10_
+    - DONE. `each_build_id_says_whether_tasks_can_still_reach_it` and the tests beside it
+      cover the answers, the query texts, the lifetimes with paused time, two namespaces, a
+      refused caller and a failed read.
+      `a_request_without_a_known_task_type_lists_no_version` covers a request without a
+      usable task type. Four tests cover the lookup of a deployment:
+      `a_dotted_build_id_costs_one_deployment_read_and_no_write`,
+      `a_failing_provider_check_store_does_not_fail_the_describe`,
+      `a_failed_deployment_read_fails_the_describe_and_can_be_retried` and
+      `a_refused_deployment_read_fails_the_describe_as_resource_exhausted`. In `tokeira-engine`,
+      `reachability_covers_build_ids_and_never_a_deployment_version` runs workflows with
+      old-style build IDs and one pinned to the current deployment version. It also asks for
+      the older spelling alone.
   - [x] 3.9d Honour `matching.longPollExpirationInterval` in conformance builds
     - _Requirements: 15.4, 15.5_
     - DONE. Each task poll reads the queue's cap before jitter

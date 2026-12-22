@@ -629,8 +629,10 @@ more: the successor's reservation. A start whose caller applied no policies carr
 nothing and is refused only for an open run.
 
 `signal_with_start_body` goes round until it has an answer. `pause_before_round` ends
-it at the 30 seconds that `1.32.0` allows, and a caller's own deadline drops the call
-sooner (Req 21.5).
+it at the 30 seconds that `1.32.0` gives each call to the history service, and a
+caller's own deadline drops the call sooner. On the public endpoint `retry_moved`
+(`crates/tokeira-edge/src/workflow_service/current_run.rs`) attempts the call again when
+the current run changed while it was read (Req 21.5).
 
 **A4. Links (Req 4, 5).** `grpc/translate.rs` gains two constructors mirroring
 `link_util.go`: `started_event_ref_link(ns, wf, run)` and

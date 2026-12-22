@@ -30,12 +30,14 @@ use crate::{
 /// (`common/dynamicconfig/constants.go @ v1.31.0`).
 const ENABLE_EAGER_WORKFLOW_START: bool = true;
 
-/// How long a signal-with-start may keep losing races. v1.32.0's frontend gives
-/// its call to the history service at most this long, and less when the caller's
-/// deadline is sooner (`client/history/client.go:33-34, 287-289 @ v1.32.0`).
+/// How long one attempt at a signal-with-start may keep losing races. v1.32.0's
+/// frontend gives each call to the history service at most this long, and less
+/// when the caller's deadline is sooner
+/// (`client/history/client.go:33-34, 287-289 @ v1.32.0`).
 const SIGNAL_WITH_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The rounds of a signal-with-start that follow each other without a pause.
+/// The rounds of a signal-with-start, its first included, that begin without a
+/// pause.
 const IMMEDIATE_ROUNDS: u32 = 5;
 
 fn workflow_deletion_termination(request: &DeleteWorkflowRequest) -> TerminateRequest {

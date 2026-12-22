@@ -1284,10 +1284,16 @@ reused id never starts a second run.
    again with its policies, however often that happens, until it has an answer or its
    deadline passes, and SHALL then fail with `DEADLINE_EXCEEDED`
    (`service/history/handler.go:1014-1042 @ v1.32.0`). THE deadline SHALL be the
-   caller's, and at most 30 seconds after the call begins
-   (`client/history/client.go:33-34, 287-289 @ v1.32.0`). `1.32.0` begins again at once
-   each time. Tokeira does so five times and then pauses, for at most 64 milliseconds
-   each time, so that a call that only loses doesn't load the store.
+   caller's, and at most 30 seconds after each attempt at the call begins
+   (`client/history/client.go:33-34, 287-289 @ v1.32.0`). WHEN the workflow's current
+   run changes while an attempt on the public endpoint reads it, THE call SHALL be
+   attempted again, for at most eight attempts in all, and SHALL then fail with
+   `UNAVAILABLE`. `1.32.0` tries twice at each of three levels
+   (`service/history/fx.go:264-268`; `common/resource/fx.go:328-334`;
+   `service/frontend/fx.go:386-391`; `common/util.go:45-56 @ v1.32.0`). Within an
+   attempt, `1.32.0` begins again at once each time. Tokeira begins again at once four
+   times and pauses before each later round, for at most 64 milliseconds, so that a call
+   that only loses doesn't load the store.
 6. WHEN a call that starts a run commits it, THE start SHALL be refused if the
    workflow's current run is open, or is a closed run other than the one that the call
    applied its request id and policies to. THE call SHALL then apply them to that

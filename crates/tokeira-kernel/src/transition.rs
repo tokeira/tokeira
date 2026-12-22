@@ -60,7 +60,9 @@ pub struct Transition {
     pub growth_limits: Option<RunGrowthLimits>,
     /// For a new run, the workflow's current run as its caller saw it. The
     /// kernel leaves it empty and the runtime sets it before it commits. `None`
-    /// is a start whose caller looked at no run.
+    /// is a start whose caller looked at no run, or one whose current run another
+    /// guard compares in the same commit: a child's start, or a replacement that
+    /// commits together with the end of the run it replaces.
     pub current_run_seen: Option<CurrentRunSeen>,
 }
 

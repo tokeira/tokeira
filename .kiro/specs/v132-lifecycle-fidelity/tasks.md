@@ -741,7 +741,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       calls with every policy pair and every way that a winner holds the ID. Further
       checks cover a schedule's action, a replacement whose start commits alone, a
       start after a closed run without a race, and a reserved successor. The DSQL
-      store's cases need an ephemeral cluster and have not run.
+      store's cases pass on an ephemeral cluster.
     - _Requirements: 21.6_
 
 ## Task Dependency Graph

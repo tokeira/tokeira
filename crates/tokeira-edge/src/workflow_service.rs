@@ -7361,16 +7361,10 @@ impl WorkflowService {
                     )
                     .await?;
 
-                // Both consistency modes hit state validation after authorization
-                // (service/frontend/fx.go:297-305 and common/rpc/interceptor/namespace_validator.go:35,266-273 @ v1.32.0).
-                if namespace_name.is_empty() {
-                    return Err(EdgeError::BadRequest(
-                        "Namespace not set on request.".into(),
-                    ));
-                }
-
-                // Validate after authorization, before consulting either
-                // store. Registry and SQL errors differ by one space
+                // Admission has already refused an empty name, after
+                // authorization and in both consistency modes. Refuse two
+                // keys here, before consulting either store. Registry and
+                // SQL errors differ by one space
                 // (service/frontend/namespace_handler.go:350-362 and
                 // common/persistence/sql/metadata.go:83-91 @ v1.32.0).
                 if !id.is_empty() {

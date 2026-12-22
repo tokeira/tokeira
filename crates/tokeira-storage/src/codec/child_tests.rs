@@ -8,7 +8,10 @@ use tokeira_types::{
 };
 use uuid::Uuid;
 
-use super::{tests::layout_state, *};
+use super::{
+    tests::{layout_state, unhex},
+    *,
+};
 
 pub(crate) fn child(id: i64, name: &str) -> ChildWorkflowState {
     ChildWorkflowState {
@@ -364,6 +367,90 @@ pub(crate) fn reason_event(child_workflow_only: bool) -> HistoryEvent {
         },
         ..external_event(false, child_workflow_only)
     }
+}
+
+// Worked out from postcard's rules and the variant's field order, not copied
+// from the encoder. The tag is 74 because the external request kinds before
+// it hold 71 to 73.
+const DEADLINE_START: &str = concat!(
+    "02e41e0100000000000000",                 // event 1 at the Unix epoch
+    "4a",                                     // the tag
+    "0000",                                   // no inherited build or source stamp
+    "01770171",                               // workflow type "w" on queue "q"
+    "00000000000000000000",                   // ten empty fields, input to initiator
+    "01",                                     // first attempt
+    "012600",                                 // a 19 second execution limit
+    "00",                                     // no run limit
+    "1400",                                   // a 10 second workflow task limit
+    "00000000000000000000000000000000000000", // nineteen empty fields
+    "01e41e0100001300000000",                 // the deadline, 19 seconds after the epoch
+    "0000",                                   // no markers or annotation
+);
+
+/// A start that records its execution deadline, decoded from fixed bytes.
+pub(crate) fn deadline_start() -> HistoryEvent {
+    let bytes = unhex(&format!("b390ada20501{DEADLINE_START}"));
+    let mut batch = decode_history_events(RunKey::new(), &bytes).unwrap();
+    assert_eq!(batch.len(), 1);
+    batch.remove(0)
+}
+
+// Deadlines and external requests each need the live history layout, alone
+// or in one batch. Moving a tag or a field of either would shift the next
+// event. Their run needs the newest envelope and a skippable section at once.
+#[test]
+fn deadlines_and_external_requests_share_one_layout() {
+    let start = deadline_start();
+    assert_eq!(
+        start.kind.recorded_execution_expiration(),
+        Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(19))
+    );
+    let batch = [
+        start,
+        external_event(true, true),
+        external_event(false, true),
+        reason_event(false),
+    ];
+    let bytes = encode_history_events(&batch).unwrap();
+    assert_eq!(
+        hex(&bytes),
+        [
+            "b390ada20504",
+            DEADLINE_START,
+            "0ae41e010000000000000047081000000000000000000000000000000000000178000173000001630000",
+            "0ce41e0100000000000000480810000000000000000000000000000000000001780001630000",
+            "0ce41e010000000000000049081000000000000000000000000000000000000178000163000873746f7020e29c930000",
+        ]
+        .concat()
+    );
+    assert_eq!(
+        history_batch_encoded_len(&batch).unwrap(),
+        bytes.len() as i64
+    );
+    assert_eq!(decode_history_events(RunKey::new(), &bytes).unwrap(), batch);
+    for event in batch {
+        assert!(requires_v3(&event));
+        let bytes = encode_history_events(std::slice::from_ref(&event)).unwrap();
+        assert_eq!(
+            postcard::take_from_bytes::<u32>(&bytes).unwrap().0,
+            HISTORY_BATCH_V3
+        );
+        assert_eq!(
+            decode_history_events(RunKey::new(), &bytes).unwrap(),
+            [event]
+        );
+    }
+
+    let mut run = layout_state();
+    run.activities
+        .values_mut()
+        .next()
+        .unwrap()
+        .kept_retry_expiration = Some(None);
+    run.children.insert(5, child(5, "x"));
+    check_state(&run, WORKFLOW_STATE_ENVELOPE_VERSION);
+    run.children.insert(6, child(6, "x"));
+    check_state(&run, WORKFLOW_STATE_V6);
 }
 
 #[test]

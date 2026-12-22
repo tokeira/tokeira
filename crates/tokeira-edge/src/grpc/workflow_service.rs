@@ -9135,12 +9135,140 @@ mod tests {
                 ..request
             }))
             .await
-            .unwrap()
-            .into_inner();
+            .unwrap_err();
+        assert_eq!(enhanced.code(), tonic::Code::InvalidArgument);
         assert_eq!(
-            enhanced.versions_info[""].types_info[&workflow].pollers,
-            describe.pollers
+            enhanced.message(),
+            "Enhanced DescribeTaskQueue is not valid for a sticky queue, use api_mode=UNSPECIFIED or a normal queue."
         );
+    }
+
+    // A worker is listed with the version fields of its latest poll, as sent,
+    // even when they choose no version
+    // (service/matching/poller_history.go:60-71 and
+    // service/matching/matching_engine.go:705-712,981-989,2748-2754 @ v1.32.0).
+    #[allow(deprecated)]
+    #[tokio::test(start_paused = true)]
+    async fn describe_returns_the_version_fields_each_worker_sent() {
+        let (grpc, _broker) = nexus_test_service(Arc::new(PollNoneRuntime));
+        let options = |mode: WorkerVersioningMode, deployment: &str, build: &str| {
+            Some(WorkerDeploymentOptions {
+                worker_versioning_mode: mode as i32,
+                deployment_name: deployment.to_owned(),
+                build_id: build.to_owned(),
+            })
+        };
+        let capabilities = |build: &str, use_versioning| {
+            Some(
+                tokeira_proto::public::temporal::api::common::v1::WorkerVersionCapabilities {
+                    build_id: build.to_owned(),
+                    use_versioning,
+                    ..Default::default()
+                },
+            )
+        };
+        let sent = [
+            (
+                "both",
+                options(WorkerVersioningMode::Versioned, "orders", "blue"),
+                capabilities("blue", false),
+            ),
+            ("legacy", None, capabilities("build-1", true)),
+            ("no-version", None, None),
+            ("opted-out", None, capabilities("build-1", false)),
+            (
+                "unspecified",
+                options(WorkerVersioningMode::Unspecified, "", "green"),
+                None,
+            ),
+            (
+                "unversioned",
+                options(WorkerVersioningMode::Unversioned, "orders", "blue"),
+                None,
+            ),
+        ];
+        // The first round sends no fields at all, and the second replaces it.
+        for round in 0..2 {
+            for (identity, options, capabilities) in &sent {
+                let (options, capabilities) = if round == 0 {
+                    (None, None)
+                } else {
+                    (options.clone(), capabilities.clone())
+                };
+                let mut nexus = nexus_poll_request("5S");
+                nexus.get_mut().identity = (*identity).to_owned();
+                nexus.get_mut().deployment_options = options.clone();
+                nexus.get_mut().worker_version_capabilities = capabilities.clone();
+                grpc.poll_nexus_task_queue(nexus)
+                    .await
+                    .expect("an idle queue answers empty");
+                grpc.poll_activity_task_queue(with_grpc_timeout(
+                    workflowservice::PollActivityTaskQueueRequest {
+                        namespace: "default".to_owned(),
+                        task_queue: named_task_queue(Some("nexus-q")),
+                        identity: (*identity).to_owned(),
+                        deployment_options: options.clone(),
+                        worker_version_capabilities: capabilities.clone(),
+                        ..Default::default()
+                    },
+                    "5S",
+                ))
+                .await
+                .expect("an idle queue answers empty");
+                grpc.poll_workflow_task_queue(with_grpc_timeout(
+                    workflowservice::PollWorkflowTaskQueueRequest {
+                        namespace: "default".to_owned(),
+                        task_queue: named_task_queue(Some("nexus-q")),
+                        identity: (*identity).to_owned(),
+                        deployment_options: options,
+                        worker_version_capabilities: capabilities,
+                        ..Default::default()
+                    },
+                    "5S",
+                ))
+                .await
+                .expect("an idle queue answers empty");
+            }
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        }
+
+        let expected: Vec<_> = sent
+            .into_iter()
+            .map(|(identity, options, capabilities)| (identity.to_owned(), options, capabilities))
+            .collect();
+        for task_queue_type in [
+            tokeira_proto::enums::TaskQueueType::Workflow,
+            tokeira_proto::enums::TaskQueueType::Activity,
+            tokeira_proto::enums::TaskQueueType::Nexus,
+        ] {
+            let request = workflowservice::DescribeTaskQueueRequest {
+                namespace: "default".to_owned(),
+                task_queue: named_task_queue(Some("nexus-q")),
+                task_queue_type: task_queue_type as i32,
+                ..Default::default()
+            };
+            let mut listed: Vec<_> = described_task_queue(&grpc, request)
+                .await
+                .pollers
+                .into_iter()
+                // A worker that moved to a version's queue stays listed on the
+                // default queue as it was there, with nothing sent.
+                .filter(|poller| {
+                    poller.identity == "no-version"
+                        || poller.deployment_options.is_some()
+                        || poller.worker_version_capabilities.is_some()
+                })
+                .map(|poller| {
+                    (
+                        poller.identity,
+                        poller.deployment_options,
+                        poller.worker_version_capabilities,
+                    )
+                })
+                .collect();
+            listed.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(listed, expected, "{task_queue_type:?}");
+        }
     }
 
     async fn described_task_queue(

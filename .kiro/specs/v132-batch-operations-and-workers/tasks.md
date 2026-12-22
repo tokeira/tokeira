@@ -275,7 +275,7 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       `worker_commands_and_partition_errors_reach_the_caller_verbatim` pins the wire errors.
   - [x] 3.7 Property test: Property 11 — refusals on partition names and worker-commands queues
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 11: refusals on partition names and worker-commands queues`
-    - _Requirements: 12.1, 12.2, 14.1–14.5_
+    - _Requirements: 12.1–12.4, 14.1–14.5_
     - DONE. `property_partition_and_worker_commands_refusals` covers partition
       and task type precedence, including Nexus and enhanced describes.
   - [x] 3.8 Poller groups and auto-enroll stay stock
@@ -344,6 +344,17 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - _Requirements: 11a.2, 11a.7_
     - DONE. `a_poll_reads_the_statistics_that_a_describe_shows` compares both on random
       bands and routing.
+  - [x] 3.9k Refuse an enhanced describe of a sticky queue or a partition
+    - _Requirements: 12.3, 12.4_
+    - DONE. `enhanced_describe_checks_the_name_before_the_kind` covers each text and their
+      order. Property 11 covers both modes over names, kinds and types, and
+      `describe_sticky_task_queue_keeps_the_pollers_deployment_options` shows that the
+      default mode still answers for a sticky queue.
+  - [x] 3.9l List each poller with the version fields it sent
+    - _Requirements: 11.15_
+    - DONE. `describe_returns_the_version_fields_each_worker_sent` polls all three types
+      as versioned, unversioned, unspecified, legacy and opted-out workers, after a first
+      poll that sends nothing.
   - [x] 3.9d Honour `matching.longPollExpirationInterval` in conformance builds
     - _Requirements: 15.4, 15.5_
     - DONE. Each task poll reads the queue's cap before jitter

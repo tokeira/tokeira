@@ -430,6 +430,12 @@ All three polls record their worker after the deadline check and before they reg
 the version. The Nexus poll therefore records its worker at the same point as the
 other two.
 
+The history keeps the `deployment_options` and `worker_version_capabilities` of each
+worker's latest poll as they were sent, and a describe copies them out. They don't have to
+match the queue: an unversioned worker with options is on the default queue, and a sticky
+queue holds the workers of every version. Validation reads the same two fields
+(`service/matching/poller_history.go:60-71 @ v1.32.0`).
+
 **Recent pollers of a version.** The runtime's worker registry answers whether a version
 still has a poller, for the delete check and for queries pinned to a drained version. It
 keeps the same limits as the poller history: five minutes, and the 1,000 most recent
@@ -442,6 +448,13 @@ polls that name a version, of all three types
 **Root partition.** The `DescribeTaskQueue` handler, when `report_stats` is set, parses the
 name with the `/_sys/<base>/<n>` form and refuses `n > 0` with the `1.32.0` text before
 reading the broker.
+
+**Enhanced describes.** An enhanced describe answers for a whole queue, so the translator
+checks its queue apart from the default mode's. It uses the name checks of a workflow
+start, without the rule on internal names, and then refuses the sticky kind and what
+`tqid.PartitionFromProto` can't parse. The name check refuses every `/_sys/` name, so the
+frontend's own text for a partition that isn't the root is never sent
+(`service/frontend/workflow_handler.go:3364-3396 @ v1.32.0`).
 
 **Worker-commands queues.** One edge function mirrors `tqid.PartitionFromProto`'s
 worker-commands branch (`common/tqid/task_queue_id.go:186-194 @ v1.32.0`): a non-root
@@ -602,14 +615,16 @@ SHALL be its own bands less the shares given to versions, with a floor of zero.
 ### Property 11: Refusals on partition names and worker-commands queues
 
 *For any* task queue name and kind, a stats describe on `/_sys/<base>/<n>` with `n > 0`
-returns the root-partition text and every other name does not; a workflow or activity
+returns the root-partition text and every other name does not; an enhanced describe
+returns the reserved-prefix text for any partition name, and otherwise the sticky or
+invalid-partition text by kind, whatever type it asks for; a workflow or activity
 poll, or a workflow, activity or unspecified-type describe, of kind `WORKER_COMMANDS`
 returns the non-zero-partition text for a partition `n > 0` and otherwise the
 worker-commands text naming its Go short task type and base name; a Nexus poll of kind
 `WORKER_COMMANDS` returns the non-zero-partition text for `n > 0` and is admitted on the
 root partition; and every other kind does not.
 
-**Validates: Requirements 12.1, 12.2, 14.1–14.5**
+**Validates: Requirements 12.1–12.4, 14.1–14.5**
 
 ## Error Handling
 
@@ -622,8 +637,11 @@ root partition; and every other kind does not.
 | Bad visibility query | `INVALID_ARGUMENT` | `invalid visibility query: <error>` |
 | Malformed worker query | `INVALID_ARGUMENT` | `malformed query: <reason>` |
 | Stats on a non-root partition | `INVALID_ARGUMENT` | `DescribeTaskQueue stats are only supported for the root partition` |
-| Workflow, activity or Nexus poll, or describe, on a worker-commands partition `n > 0` | `INVALID_ARGUMENT` | `worker-commands partitions cannot have non-zero partition ID. base name: <base>` |
-| Workflow/activity poll or describe on a worker-commands queue | `INVALID_ARGUMENT` | `worker-commands partitions must have nexus task type, got: <Workflow\|Activity>. base name: <name>` |
+| Enhanced describe of any `/_sys/` name | `INVALID_ARGUMENT` | `task queue name cannot start with reserved prefix /_sys/` |
+| Enhanced describe of a sticky queue | `INVALID_ARGUMENT` | `Enhanced DescribeTaskQueue is not valid for a sticky queue, use api_mode=UNSPECIFIED or a normal queue.` |
+| Enhanced describe of a worker-commands queue, or of a queue that isn't sticky and has a normal name | `INVALID_ARGUMENT` | `Task Queue Partition invalid, use a different Task Queue or Task Queue Type` |
+| Workflow, activity or Nexus poll, or default describe, on a worker-commands partition `n > 0` | `INVALID_ARGUMENT` | `worker-commands partitions cannot have non-zero partition ID. base name: <base>` |
+| Workflow/activity poll or default describe on a worker-commands queue | `INVALID_ARGUMENT` | `worker-commands partitions must have nexus task type, got: <Workflow\|Activity>. base name: <name>` |
 | Malformed `target_executions` type | `INVALID_ARGUMENT` | uses Go short names: `... has type Activity, but operation <go type> requires Workflow` |
 | Unsupported worker-query form | `INVALID_ARGUMENT` | `operation is not supported: <reason>` |
 

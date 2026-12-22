@@ -474,7 +474,7 @@ async fn assert_nexus_registers_while_silent(scoped: bool) {
         .await
         .expect("heartbeat was sent");
     let now = OffsetDateTime::now_utc();
-    let probe = pollers.register_nexus(key, WorkerIdentity(String::new()), now);
+    let probe = pollers.register_nexus(key, WorkerIdentity(String::new()), now, Default::default());
     assert_eq!(probe.recent_count(now), 1);
     assert_eq!(start.elapsed(), std::time::Duration::ZERO);
     tokio::time::advance(OUTBOUND_TIMEOUT).await;

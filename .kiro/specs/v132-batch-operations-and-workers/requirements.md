@@ -619,6 +619,11 @@ and leave and whether a rate limit is holding them back.
     (`service/matching/poller_history.go:49-78`,
     `service/matching/task_queue_partition_manager.go:59`,
     `service/matching/matching_engine.go:705-712,981-989,2748-2754 @ v1.32.0`).
+    THE `deployment_options` and `worker_version_capabilities` of every poller SHALL be
+    those of its latest poll, unchanged, and absent when it sent none. For example, a
+    worker that opts out of versioning sends mode `UNVERSIONED` with deployment `orders`
+    and build `blue`. It is listed with those options, among the pollers of the default
+    queue (`service/matching/poller_history.go:60-71 @ v1.32.0`).
 16. WHEN a describe reports statistics of a Nexus queue, THE response SHALL give its add
     and dispatch rates and its rate-limit flag under priority key 3, by the same rules
     of versions and ramps as the other types. THE backlog count and age SHALL be zero,
@@ -687,19 +692,38 @@ my version of the worker has work waiting.
    that the node holds, even past its refresh time. A node that holds none divides
    nothing.
 
-### Requirement 12: Statistics on non-root partitions
+### Requirement 12: Describes of partitions and sticky queues
 
-**User Story:** As an SDK user, I want a statistics request on a partition name refused
-as the targeted release refuses it.
+**User Story:** As an SDK user, I want a describe that needs a whole queue refused on a
+partition or a sticky queue, as the targeted release refuses it.
 
 #### Acceptance Criteria
 
-1. WHEN `DescribeTaskQueue` has `report_stats` and the task queue name is a non-root
-   partition name `/_sys/<base>/<n>` with `n` > 0, THE call SHALL fail with
+1. WHEN a default `DescribeTaskQueue` has `report_stats` and the task queue name is a
+   non-root partition name `/_sys/<base>/<n>` with `n` > 0, THE call SHALL fail with
    `INVALID_ARGUMENT` "DescribeTaskQueue stats are only supported for the root partition"
    (`service/matching/matching_engine.go:1607-1610 @ v1.32.0`;
    `tests/task_queue_stats_test.go:109-125`).
 2. WHEN the same request omits `report_stats`, THE call SHALL succeed.
+3. WHEN one of these rules applies to the task queue of an enhanced `DescribeTaskQueue`,
+   THE call SHALL fail with `INVALID_ARGUMENT` and the text of the first that applies,
+   with or without `report_stats`
+   (`service/frontend/workflow_handler.go:3364-3396`,
+   `service/frontend/errors.go:58-60`, `common/tqid/task_queue_validator.go:87-150`,
+   `common/tqid/task_queue_id.go:167-199 @ v1.32.0`):
+   - There is no task queue: "taskQueue is not set".
+   - The name is empty: "missing task queue name".
+   - The name is over 1,000 bytes: "taskQueue length exceeds limit".
+   - The name starts with `/_sys/`, as every partition name does: "task queue name
+     cannot start with reserved prefix /_sys/".
+   - The kind is sticky and the normal name is over 1,000 bytes: "taskQueue length
+     exceeds limit".
+   - The kind is sticky: "Enhanced DescribeTaskQueue is not valid for a sticky queue,
+     use api_mode=UNSPECIFIED or a normal queue."
+   - The kind is worker-commands, or a queue that isn't sticky has a normal name: "Task
+     Queue Partition invalid, use a different Task Queue or Task Queue Type".
+4. WHEN a default `DescribeTaskQueue` names a sticky queue, THE call SHALL succeed and
+   list its pollers.
 
 ### Requirement 13: Poller auto-enroll capability
 
@@ -737,9 +761,10 @@ queue refused, as the targeted release refuses it.
    SHALL fail with `INVALID_ARGUMENT` "worker-commands partitions cannot have non-zero
    partition ID. base name: <base>"; this check runs before the task-type check
    (`task_queue_id.go:186-189 @ v1.32.0`).
-3. WHEN `DescribeTaskQueue` names a task queue of kind `TASK_QUEUE_KIND_WORKER_COMMANDS`
-   with `task_queue_type` workflow, activity or unspecified (which the frontend treats as
-   workflow), THE call SHALL fail with the texts of criteria 1 and 2
+3. WHEN a default `DescribeTaskQueue` names a task queue of kind
+   `TASK_QUEUE_KIND_WORKER_COMMANDS` with `task_queue_type` workflow, activity or
+   unspecified (which the frontend treats as workflow), THE call SHALL fail with the
+   texts of criteria 1 and 2
    (`service/frontend/workflow_handler.go:3373-3375`;
    `client/matching/client_gen.go:199-202`; `matching_engine.go:1593-1596 @ v1.32.0`).
 4. WHEN `PollNexusTaskQueue` names a task queue of kind

@@ -3167,7 +3167,7 @@ impl WorkflowService {
                     return Ok(None);
                 }
                 validate_poll_versioning(
-                    req.versioning,
+                    &req.versioning,
                     req.is_sticky,
                     req.normal_task_queue.as_deref(),
                     req.scoped_versioned,
@@ -3234,6 +3234,7 @@ impl WorkflowService {
                     queue_key.clone(),
                     identity.clone(),
                     self.clock().now(),
+                    req.versioning.clone(),
                 );
                 self.record_worker_poll(
                     namespace_id,
@@ -5874,7 +5875,7 @@ impl WorkflowService {
                 // (service/frontend/workflow_handler.go:1071-1097 @ v1.32.0).
                 check_worker_identity(&req.worker_identity)?;
                 validate_poll_versioning(
-                    req.versioning,
+                    &req.versioning,
                     req.is_sticky,
                     req.normal_task_queue.as_deref(),
                     req.scoped_versioned,
@@ -5939,6 +5940,7 @@ impl WorkflowService {
                     self.clock().now(),
                     req.is_sticky,
                     None,
+                    req.versioning.clone(),
                 );
                 self.record_worker_poll(
                     namespace_id,
@@ -8788,7 +8790,7 @@ impl WorkflowService {
         )?;
         check_worker_identity(&req.worker_identity)?;
         validate_poll_versioning(
-            req.versioning,
+            &req.versioning,
             req.is_sticky,
             req.normal_task_queue.as_deref(),
             req.scoped_versioned,
@@ -8929,6 +8931,7 @@ impl WorkflowService {
                     self.clock().now(),
                     false,
                     req.worker_rate_limit,
+                    req.versioning.clone(),
                 );
                 self.record_worker_poll(
                     namespace_id,
@@ -11472,7 +11475,7 @@ fn validate_poll_task_queue(
 /// learn queue details from malformed options. Legacy routes can carry a
 /// deployment too, but only explicit VERSIONED options require the pair.
 pub(crate) fn validate_poll_versioning(
-    metadata: crate::translate::WorkerVersioningMetadata,
+    versioning: &crate::translate::PollVersioning,
     is_sticky: bool,
     normal_name: Option<&str>,
     scoped_versioned: bool,
@@ -11482,7 +11485,7 @@ pub(crate) fn validate_poll_versioning(
     let name = deployment_name.unwrap_or_default();
     let build = build_id.unwrap_or_default();
     crate::grpc::translate::validate_versioning_info(
-        metadata,
+        crate::grpc::translate::poll_versioning_metadata(versioning),
         is_sticky && normal_name.is_none_or(str::is_empty),
         scoped_versioned.then_some((name, build)),
     )
@@ -12566,8 +12569,7 @@ fn active_poller_to_edge(poller: ActivePoller) -> crate::translate::PollerInfo {
         identity: poller.identity.0,
         last_access_time: Some(poller.last_accessed_at),
         rate_per_second: poller.rate_per_second,
-        deployment: poller.deployment.map(|deployment| deployment.0),
-        build_id: poller.build_id.map(|build_id| build_id.0),
+        versioning: poller.versioning,
     }
 }
 
@@ -17593,8 +17595,8 @@ mod tests {
                     worker_instance_key: "worker-instance-a".to_owned(),
                     worker_control_task_queue: "worker-control-a".to_owned(),
                     scoped_versioned: true,
-                    versioning: crate::translate::WorkerVersioningMetadata {
-                        options_present: true,
+                    versioning: crate::translate::PollVersioning {
+                        deployment_options: Some(Default::default()),
                         ..Default::default()
                     },
                     deployment: workflow_queue.deployment.clone(),

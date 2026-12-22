@@ -2288,10 +2288,6 @@ pub fn poll_request_to_edge(
     let task_queue = req.task_queue.clone().unwrap_or_default();
     validate_queue_partition(&task_queue, enums::TaskQueueType::Workflow as i32, false)
         .map_err(ProtoConversionError::InvalidArgument)?;
-    let versioning = poll_versioning_metadata(
-        req.deployment_options.is_some(),
-        req.worker_version_capabilities.as_ref(),
-    );
 
     let scoped_versioned = req.deployment_options.as_ref().is_some_and(|options| {
         enums::WorkerVersioningMode::try_from(options.worker_versioning_mode).ok()
@@ -2342,7 +2338,10 @@ pub fn poll_request_to_edge(
         worker_instance_key: req.worker_instance_key,
         worker_control_task_queue: req.worker_control_task_queue,
         scoped_versioned,
-        versioning,
+        versioning: crate::translate::PollVersioning {
+            deployment_options: req.deployment_options,
+            worker_version_capabilities: req.worker_version_capabilities,
+        },
         deployment,
         build_id,
         sticky_run: None,
@@ -2381,11 +2380,11 @@ fn versioning_behavior_from_proto(value: i32) -> Result<VersioningBehavior, Prot
 /// Poll admission must check the original capabilities even if VERSIONED
 /// options take precedence for routing.
 pub(crate) fn poll_versioning_metadata(
-    options_present: bool,
-    capabilities: Option<&proto_common::WorkerVersionCapabilities>,
+    versioning: &crate::translate::PollVersioning,
 ) -> WorkerVersioningMetadata {
+    let capabilities = versioning.worker_version_capabilities.as_ref();
     WorkerVersioningMetadata {
-        options_present,
+        options_present: versioning.deployment_options.is_some(),
         use_versioning: capabilities.is_some_and(|caps| caps.use_versioning),
         legacy_build_id_len: capabilities.map_or(0, |caps| caps.build_id.len()),
     }
@@ -3339,6 +3338,16 @@ pub(crate) fn validate_identity_length(identity: &str) -> Result<(), ProtoConver
 pub(crate) fn validate_user_task_queue(
     task_queue: Option<&taskqueue_proto::TaskQueue>,
 ) -> Result<&taskqueue_proto::TaskQueue, ProtoConversionError> {
+    let task_queue = validate_root_task_queue(task_queue)?;
+    reject_internal_per_ns_task_queue(&task_queue.name)?;
+    Ok(task_queue)
+}
+
+/// The queue must be a root or a sticky queue, never another partition
+/// (common/tqid/task_queue_validator.go:44-65,87-149 @ v1.32.0).
+fn validate_root_task_queue(
+    task_queue: Option<&taskqueue_proto::TaskQueue>,
+) -> Result<&taskqueue_proto::TaskQueue, ProtoConversionError> {
     let task_queue = task_queue.ok_or_else(|| invalid_argument("taskQueue is not set"))?;
     if task_queue.name.is_empty() {
         return Err(invalid_argument("missing task queue name"));
@@ -3355,7 +3364,30 @@ pub(crate) fn validate_user_task_queue(
     }
     check_text("TaskQueue", &task_queue.normal_name)
         .map_err(ProtoConversionError::InvalidArgument)?;
-    reject_internal_per_ns_task_queue(&task_queue.name)?;
+    Ok(task_queue)
+}
+
+/// Enhanced mode describes a whole queue, so it takes no sticky queue and no
+/// single partition. The name check refuses every partition name first, and
+/// v1.32.0's own text for one can't be reached
+/// (service/frontend/workflow_handler.go:3364-3396,
+/// common/tqid/task_queue_id.go:167-199 and service/frontend/errors.go:58-60 @ v1.32.0).
+fn validate_enhanced_describe_queue(
+    task_queue: Option<&taskqueue_proto::TaskQueue>,
+) -> Result<&taskqueue_proto::TaskQueue, ProtoConversionError> {
+    let task_queue = validate_root_task_queue(task_queue)?;
+    if task_queue.kind == enums::TaskQueueKind::Sticky as i32 {
+        return Err(invalid_argument(
+            "Enhanced DescribeTaskQueue is not valid for a sticky queue, use api_mode=UNSPECIFIED or a normal queue.",
+        ));
+    }
+    if task_queue.kind == enums::TaskQueueKind::WorkerCommands as i32
+        || !task_queue.normal_name.is_empty()
+    {
+        return Err(invalid_argument(
+            "Task Queue Partition invalid, use a different Task Queue or Task Queue Type",
+        ));
+    }
     Ok(task_queue)
 }
 
@@ -6344,29 +6376,32 @@ pub fn get_history_reverse_response_to_proto(
 pub fn describe_task_queue_request_to_edge(
     req: workflowservice::DescribeTaskQueueRequest,
 ) -> Result<EdgeDescribeTaskQueueRequest, ProtoConversionError> {
-    let task_queue = req
-        .task_queue
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "DescribeTaskQueueRequest.task_queue",
-        ))?;
-
+    let enhanced = req.api_mode == enums::DescribeTaskQueueMode::Enhanced as i32;
     // Enhanced mode uses workflow for the matching request regardless
     // of the types selected for reporting (service/frontend/workflow_handler.go:3373-3379 @ v1.32.0).
-    let task_type = if req.task_queue_type == enums::TaskQueueType::Unspecified as i32
-        || req.api_mode == enums::DescribeTaskQueueMode::Enhanced as i32
-    {
+    let task_type = if enhanced || req.task_queue_type == enums::TaskQueueType::Unspecified as i32 {
         enums::TaskQueueType::Workflow as i32
     } else {
         req.task_queue_type
     };
-    validate_queue_partition(task_queue, task_type, req.report_stats)
-        .map_err(ProtoConversionError::InvalidArgument)?;
+    let task_queue = if enhanced {
+        validate_enhanced_describe_queue(req.task_queue.as_ref())?
+    } else {
+        let task_queue = req
+            .task_queue
+            .as_ref()
+            .ok_or(ProtoConversionError::MissingField(
+                "DescribeTaskQueueRequest.task_queue",
+            ))?;
+        validate_queue_partition(task_queue, task_type, req.report_stats)
+            .map_err(ProtoConversionError::InvalidArgument)?;
+        task_queue
+    };
 
     // An omitted selector requests the default build (unversioned without
     // assignment rules). An explicit empty selector selects nothing
     // (service/matching/matching_engine.go:1451-1454,1795-1805 @ v1.32.0).
-    let enhanced = (req.api_mode == enums::DescribeTaskQueueMode::Enhanced as i32).then(|| {
+    let enhanced = enhanced.then(|| {
         let mut selection =
             req.versions
                 .unwrap_or_else(|| taskqueue_proto::TaskQueueVersionSelection {
@@ -6466,9 +6501,8 @@ fn task_queue_partition_to_proto(
     }
 }
 
-// Deployment-aware pollers populate deployment_options; legacy worker-version
-// capabilities remain unset. Queue statistics are also exposed through the
-// deprecated task_queue_status backlog hint for older SDK readers.
+// Queue statistics are also exposed through the deprecated task_queue_status
+// backlog hint for older SDK readers.
 #[allow(deprecated)]
 pub fn describe_task_queue_response_to_proto(
     resp: EdgeDescribeTaskQueueResponse,
@@ -6538,14 +6572,8 @@ fn poller_to_proto(poller: crate::translate::PollerInfo) -> taskqueue_proto::Pol
         last_access_time: poller.last_access_time.map(to_proto_timestamp),
         identity: poller.identity,
         rate_per_second: poller.rate_per_second,
-        worker_version_capabilities: None,
-        deployment_options: poller.deployment.zip(poller.build_id).map(
-            |(deployment_name, build_id)| deployment_proto::WorkerDeploymentOptions {
-                deployment_name,
-                build_id,
-                worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
-            },
-        ),
+        worker_version_capabilities: poller.versioning.worker_version_capabilities,
+        deployment_options: poller.versioning.deployment_options,
     }
 }
 
@@ -8904,10 +8932,6 @@ pub fn poll_activity_request_to_edge(
     let task_queue = req.task_queue.clone().unwrap_or_default();
     validate_queue_partition(&task_queue, enums::TaskQueueType::Activity as i32, false)
         .map_err(ProtoConversionError::InvalidArgument)?;
-    let versioning = poll_versioning_metadata(
-        req.deployment_options.is_some(),
-        req.worker_version_capabilities.as_ref(),
-    );
 
     let scoped_versioned = req.deployment_options.as_ref().is_some_and(|options| {
         enums::WorkerVersioningMode::try_from(options.worker_versioning_mode).ok()
@@ -8954,7 +8978,10 @@ pub fn poll_activity_request_to_edge(
         worker_instance_key: req.worker_instance_key,
         worker_control_task_queue: req.worker_control_task_queue,
         scoped_versioned,
-        versioning,
+        versioning: crate::translate::PollVersioning {
+            deployment_options: req.deployment_options,
+            worker_version_capabilities: req.worker_version_capabilities,
+        },
         deployment,
         build_id,
         worker_rate_limit: req
@@ -11059,6 +11086,16 @@ mod tests {
         ) {
             let name = partition.map_or_else(|| base.clone(), |n| format!("/_sys/{base}/{n}"));
             let queue = taskqueue::TaskQueue { name, kind, ..Default::default() };
+            // An enhanced describe takes a whole normal queue only, whatever type it reports.
+            let refused_by_enhanced = if partition.is_some() {
+                Some("task queue name cannot start with reserved prefix /_sys/".to_owned())
+            } else {
+                match kind {
+                    2 => Some("Enhanced DescribeTaskQueue is not valid for a sticky queue, use api_mode=UNSPECIFIED or a normal queue.".to_owned()),
+                    3 => Some("Task Queue Partition invalid, use a different Task Queue or Task Queue Type".to_owned()),
+                    _ => None,
+                }
+            };
             let expected = |ty: i32, stats: bool| {
                 if kind == 3 {
                     if partition.is_some() {
@@ -11088,7 +11125,82 @@ mod tests {
             prop_assert_eq!(workflow.err().map(|e| e.to_string()), expected(1, false));
             prop_assert_eq!(activity.err().map(|e| e.to_string()), expected(2, false));
             prop_assert_eq!(nexus.err().map(|e| e.to_string()), expected(3, false));
-            prop_assert_eq!(describe.err().map(|e| e.to_string()), expected(if enhanced { 1 } else { task_type }, report_stats));
+            prop_assert_eq!(
+                describe.err().map(|e| e.to_string()),
+                if enhanced { refused_by_enhanced } else { expected(task_type, report_stats) }
+            );
+        }
+    }
+
+    // The name comes first, then the sticky kind, then what no partition can be
+    // (service/frontend/workflow_handler.go:3364-3396 and
+    // common/tqid/task_queue_id.go:167-199 @ v1.32.0).
+    #[test]
+    fn enhanced_describe_checks_the_name_before_the_kind() {
+        let queue = |name: &str, kind: enums::TaskQueueKind, normal_name: &str| {
+            Some(taskqueue::TaskQueue {
+                name: name.to_owned(),
+                kind: kind as i32,
+                normal_name: normal_name.to_owned(),
+            })
+        };
+        let sticky = "Enhanced DescribeTaskQueue is not valid for a sticky queue, use api_mode=UNSPECIFIED or a normal queue.";
+        let invalid = "Task Queue Partition invalid, use a different Task Queue or Task Queue Type";
+        let reserved = "task queue name cannot start with reserved prefix /_sys/";
+        let too_long = "taskQueue length exceeds limit";
+        let long = "q".repeat(1001);
+        for (task_queue, expected) in [
+            (None, Some("taskQueue is not set")),
+            (
+                queue("", enums::TaskQueueKind::Sticky, "q"),
+                Some("missing task queue name"),
+            ),
+            (
+                queue(&long, enums::TaskQueueKind::Sticky, "q"),
+                Some(too_long),
+            ),
+            (
+                queue("/_sys/q/1", enums::TaskQueueKind::Sticky, "q"),
+                Some(reserved),
+            ),
+            (
+                queue("/_sys/q/0", enums::TaskQueueKind::Normal, ""),
+                Some(reserved),
+            ),
+            (
+                queue("s", enums::TaskQueueKind::Sticky, &long),
+                Some(too_long),
+            ),
+            (queue("s", enums::TaskQueueKind::Sticky, ""), Some(sticky)),
+            (queue("s", enums::TaskQueueKind::Sticky, "q"), Some(sticky)),
+            (
+                queue("q", enums::TaskQueueKind::Normal, "other"),
+                Some(invalid),
+            ),
+            (
+                queue("q", enums::TaskQueueKind::WorkerCommands, ""),
+                Some(invalid),
+            ),
+            (queue("q", enums::TaskQueueKind::Unspecified, ""), None),
+            (queue("q", enums::TaskQueueKind::Normal, ""), None),
+            // Only a start refuses this internal name.
+            (
+                queue("temporal-sys-per-ns-tq", enums::TaskQueueKind::Normal, ""),
+                None,
+            ),
+        ] {
+            let error =
+                describe_task_queue_request_to_edge(workflowservice::DescribeTaskQueueRequest {
+                    task_queue: task_queue.clone(),
+                    api_mode: enums::DescribeTaskQueueMode::Enhanced as i32,
+                    ..Default::default()
+                })
+                .err();
+            assert_eq!(
+                error.map(|error| error.to_string()).as_deref(),
+                expected,
+                "{task_queue:?}"
+            );
         }
     }
 
@@ -13148,7 +13260,7 @@ mod tests {
         .expect("translation stages validation until after authentication");
         assert!(workflow.is_sticky);
         assert_eq!(workflow.normal_task_queue, None);
-        assert!(workflow.versioning.options_present);
+        assert!(workflow.versioning.deployment_options.is_some());
 
         let activity =
             poll_activity_request_to_edge(workflowservice::PollActivityTaskQueueRequest {
@@ -13165,7 +13277,12 @@ mod tests {
             .expect("translation stages validation until after authentication");
         assert!(activity.is_sticky);
         assert_eq!(activity.normal_task_queue, None);
-        assert!(activity.versioning.use_versioning);
+        assert!(
+            activity
+                .versioning
+                .worker_version_capabilities
+                .is_some_and(|capabilities| capabilities.use_versioning)
+        );
     }
 
     #[test]

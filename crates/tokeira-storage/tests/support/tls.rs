@@ -1,5 +1,5 @@
-//! A TLS peer for the SQLx and Nexus tests. Each run gets its own trust
-//! anchor so the tests need neither a stored private key nor a system CA.
+//! A TLS peer for the SQLx tests. Each run gets its own trust anchor so
+//! the tests need neither a stored private key nor a system CA.
 
 use std::sync::Arc;
 

@@ -38,7 +38,6 @@ fn config(roots: RootCertStore) -> ClientConfig {
 }
 
 #[cfg(test)]
-#[path = "../../../tokeira-storage/tests/support/tls.rs"]
 mod peer;
 
 #[cfg(test)]

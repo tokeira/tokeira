@@ -65,6 +65,7 @@ use tokeira_proto::{
         errordetails::v1 as errordetails_proto,
         failure::v1 as failure_proto,
         namespace::v1 as namespace_proto,
+        protocol::v1 as protocol_proto,
         replication::v1 as replication_proto,
         sdk::{v1 as sdk_proto, v1::event_group_marker::Variant as MarkerVariant},
         taskqueue::v1 as taskqueue_proto,
@@ -4372,9 +4373,11 @@ fn is_refused(command: &WorkflowCommand, admission: Option<&CommandAdmission>) -
             | WorkflowCommand::UnresolvedTargetNamespace { .. }
             | WorkflowCommand::MissingAttributes { .. }
             | WorkflowCommand::ProtocolMessage {
-                body: tokeira_kernel::UpdateProtocolBody::UnresolvedMessage { .. },
+                body: tokeira_kernel::UpdateProtocolBody::UnresolvedMessage { .. }
+                    | tokeira_kernel::UpdateProtocolBody::Unreadable { .. },
                 ..
             }
+            | WorkflowCommand::RefusedOnReceipt { .. }
     ) || admission.is_some_and(|deferred| {
         deferred.external_error.is_some()
             || deferred.timing_error.is_some()
@@ -4494,19 +4497,7 @@ pub(crate) fn translate_checked_completion(
                 // (`TestValidateWorkerMessages/command-reference-missed-message`).
                 if let Some(msg) = messages_by_id.remove(&message_id) {
                     let sizes = protocol_message_sizes(msg.body.as_ref());
-                    let body = msg
-                        .body
-                        .map(|body| body.encode_to_vec())
-                        .unwrap_or_default();
-                    commands.push((
-                        WorkflowCommand::ProtocolMessage {
-                            message_id,
-                            body: resolve_protocol_message_body(&body, msg.protocol_instance_id)?,
-                        },
-                        sizes,
-                        annotations,
-                        None,
-                    ));
+                    commands.push((protocol_message_command(msg), sizes, annotations, None));
                 } else {
                     commands.push((
                         WorkflowCommand::ProtocolMessage {
@@ -4550,7 +4541,8 @@ pub(crate) fn translate_checked_completion(
     // first close command instead of strictly last.
     //
     // A refused command stops history before the leftover messages, so they
-    // are not decoded: a malformed one cannot replace the refusal
+    // are not decoded: a malformed one cannot replace the refusal. One that is
+    // reached stops the messages after it
     // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:179-207 @ v1.32.0).
     if let Some(message) = receipt_refusal {
         commands.push((
@@ -4567,19 +4559,12 @@ pub(crate) fn translate_checked_completion(
     for id in message_order.iter().filter(|_| !stopped) {
         if let Some(msg) = messages_by_id.remove(id) {
             let sizes = protocol_message_sizes(msg.body.as_ref());
-            let body = msg
-                .body
-                .map(|body| body.encode_to_vec())
-                .unwrap_or_default();
-            leftover_commands.push((
-                WorkflowCommand::ProtocolMessage {
-                    message_id: msg.id,
-                    body: resolve_protocol_message_body(&body, msg.protocol_instance_id)?,
-                },
-                sizes,
-                None,
-                None,
-            ));
+            let command = protocol_message_command(msg);
+            let refused = is_refused(&command, None);
+            leftover_commands.push((command, sizes, None, None));
+            if refused {
+                break;
+            }
         }
     }
     let close_at = commands
@@ -4715,32 +4700,93 @@ pub(crate) fn translate_checked_completion(
     })
 }
 
-/// Decode the `Any`-typed body of a protocol message into a kernel
-/// `UpdateProtocolBody` variant.
+/// Read a protocol message for the kernel.
+///
+/// A message that can't be read becomes a command that refuses the reply when
+/// history reaches it, and not an error here: a command before it may still be
+/// refused by the namespace's settings or by the run, and then that refusal is the
+/// answer. One that names no protocol ends the call and records nothing. One of
+/// another protocol, or whose body can't be decoded, fails the workflow task
+/// (common/protocol/naming.go:44-63,
+/// service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:391-436
+/// @ v1.32.0).
+fn protocol_message_command(message: protocol_proto::Message) -> WorkflowCommand {
+    let refused = |message: String| WorkflowCommand::RefusedOnReceipt {
+        message,
+        on_timeout: None,
+    };
+    let Some(body) = message.body else {
+        return refused("nil message body".to_owned());
+    };
+    // Go's `Any` gives no name when what follows the last slash isn't a valid one.
+    let name = body.type_url.rsplit('/').next().unwrap_or_default();
+    let identifier = |part: &str| {
+        part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if !name.split('.').all(identifier) {
+        return refused("no message name specified".to_owned());
+    }
+    let Some((protocol, kind)) = name.rsplit_once('.') else {
+        return refused(format!(
+            "failed to extract protocol type: no . found in \"{name}\""
+        ));
+    };
+    let update_id = message.protocol_instance_id;
+    let body = if protocol == "temporal.api.update.v1" {
+        update_message_body(kind, &body.value, update_id.clone()).unwrap_or_else(|reason| {
+            tokeira_kernel::UpdateProtocolBody::Unreadable {
+                update_id: Some(update_id),
+                message: format!("unable to unmarshal request: {reason}"),
+            }
+        })
+    } else {
+        tokeira_kernel::UpdateProtocolBody::Unreadable {
+            update_id: None,
+            message: format!("unsupported protocol type {protocol}"),
+        }
+    };
+    WorkflowCommand::ProtocolMessage {
+        message_id: message.id,
+        body,
+    }
+}
+
+/// Go's reason why protobuf bytes can't be decoded. It tells a string that isn't
+/// UTF-8 from broken wire data (protobuf-go v1.36.11 internal/impl/codec_field.go:19,
+/// decode.go:19 and internal/errors/errors.go:26-38).
+fn go_decode_reason(error: prost::DecodeError) -> &'static str {
+    // prost 0.14.3 keeps DecodeErrorKind private (src/error.rs:106,157-159).
+    if error
+        .to_string()
+        .ends_with("invalid string value: data is not UTF-8 encoded")
+    {
+        "string field contains invalid UTF-8"
+    } else {
+        "proto: cannot parse invalid wire-format data"
+    }
+}
+
+/// Decode the body of an update message, or give Go's reason why it can't be
+/// (`UnmarshalNew`, service/history/workflow/update/update.go:522-525 @ v1.32.0).
 ///
 /// The Temporal update protocol uses three message types — `Acceptance`,
-/// `Response`, and `Rejection` — each wrapped in a `prost_types::Any`.
-/// We match on the `type_url` suffix to determine which variant to decode.
+/// `Response`, and `Rejection`.
 /// `Response` bodies carry an `Outcome` that can be either `Success` or
 /// `Failure`; a `Failure` outcome is a COMPLETED update whose handler failed
 /// post-acceptance — NOT a rejection (rejections arrive as `Rejection`
 /// messages; spec speculative-wft Req 7.2,
 /// mutable_state_impl.go:5288-5378 @ v1.31.0).
-fn resolve_protocol_message_body(
-    body_bytes: &[u8],
+pub(super) fn update_message_body(
+    kind: &str,
+    value: &[u8],
     protocol_instance_id: String,
-) -> Result<tokeira_kernel::UpdateProtocolBody, ProtoConversionError> {
-    use prost::Message as _;
-    let any = prost_types::Any::decode(body_bytes)
-        .map_err(|_| ProtoConversionError::MissingField("ProtocolMessage body decode failed"))?;
-    match any.type_url.as_str() {
-        url if url.ends_with("update.v1.Acceptance") => {
-            let acceptance = tokeira_proto::public::temporal::api::update::v1::Acceptance::decode(
-                any.value.as_slice(),
-            )
-            .map_err(|_| {
-                ProtoConversionError::MissingField("update.v1.Acceptance decode failed")
-            })?;
+) -> Result<tokeira_kernel::UpdateProtocolBody, &'static str> {
+    match kind {
+        "Acceptance" => {
+            let acceptance =
+                tokeira_proto::public::temporal::api::update::v1::Acceptance::decode(value)
+                    .map_err(go_decode_reason)?;
             // The worker's echo of the request stands in for an update the
             // owner no longer holds: v1.32.0 rebuilds the update from it
             // (`TryResurrect`,
@@ -4759,11 +4805,10 @@ fn resolve_protocol_message_body(
                 sequencing_event_id: acceptance.accepted_request_sequencing_event_id,
             })
         }
-        url if url.ends_with("update.v1.Response") => {
-            let response = tokeira_proto::public::temporal::api::update::v1::Response::decode(
-                any.value.as_slice(),
-            )
-            .map_err(|_| ProtoConversionError::MissingField("update.v1.Response decode failed"))?;
+        "Response" => {
+            let response =
+                tokeira_proto::public::temporal::api::update::v1::Response::decode(value)
+                    .map_err(go_decode_reason)?;
             // The completed event records the response's own meta, so the
             // identity is the worker's (`update/update.go:775-785 @ v1.32.0`).
             // The kernel checks that the response names the update, so the
@@ -4773,14 +4818,10 @@ fn resolve_protocol_message_body(
             let identity = response.meta.map(|meta| meta.identity).unwrap_or_default();
             // A response without an outcome reaches the run, which fails the
             // workflow task after the update's state and meta checks
-            // (`update/validation.go:80-88 @ v1.32.0`).
-            let Some(outcome) = response.outcome else {
-                return Ok(tokeira_kernel::UpdateProtocolBody::ResponseWithoutOutcome {
-                    update_id: protocol_instance_id,
-                    meta_update_id,
-                });
-            };
-            match outcome.value {
+            // (`update/validation.go:80-88 @ v1.32.0`). An outcome that is set but
+            // holds neither a success nor a failure gets the same answer, because a
+            // completed event has no form for it. v1.32.0 records it as it is.
+            match response.outcome.and_then(|outcome| outcome.value) {
                 Some(
                     tokeira_proto::public::temporal::api::update::v1::outcome::Value::Success(
                         payloads,
@@ -4803,18 +4844,16 @@ fn resolve_protocol_message_body(
                     identity,
                     meta_update_id,
                 }),
-                // An outcome that is set but holds neither a success nor a
-                // failure has no form a completed event can record.
-                None => Err(ProtoConversionError::MissingField(
-                    "update.v1.Response missing outcome",
-                )),
+                None => Ok(tokeira_kernel::UpdateProtocolBody::ResponseWithoutOutcome {
+                    update_id: protocol_instance_id,
+                    meta_update_id,
+                }),
             }
         }
-        url if url.ends_with("update.v1.Rejection") => {
-            let rejection = tokeira_proto::public::temporal::api::update::v1::Rejection::decode(
-                any.value.as_slice(),
-            )
-            .map_err(|_| ProtoConversionError::MissingField("update.v1.Rejection decode failed"))?;
+        "Rejection" => {
+            let rejection =
+                tokeira_proto::public::temporal::api::update::v1::Rejection::decode(value)
+                    .map_err(go_decode_reason)?;
             Ok(tokeira_kernel::UpdateProtocolBody::Rejected {
                 update_id: protocol_instance_id,
                 failure: rejection
@@ -4829,18 +4868,11 @@ fn resolve_protocol_message_body(
                     }),
             })
         }
-        _ => Err(ProtoConversionError::MissingField(
-            "unknown protocol message type_url",
-        )),
+        // Go says this of a type that the package doesn't have. For one that it has
+        // and a worker never sends, such as a request, v1.32.0 fails the task with
+        // the same cause and another text (update/update.go:536-546 @ v1.32.0).
+        _ => Err("proto: not found"),
     }
-}
-
-#[cfg(test)]
-pub(crate) fn protocol_message_body_for_test(
-    body_bytes: &[u8],
-    protocol_instance_id: String,
-) -> Result<tokeira_kernel::UpdateProtocolBody, ProtoConversionError> {
-    resolve_protocol_message_body(body_bytes, protocol_instance_id)
 }
 
 pub fn describe_request_to_edge(

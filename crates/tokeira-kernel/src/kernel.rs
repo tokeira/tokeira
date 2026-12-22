@@ -7256,8 +7256,8 @@ fn apply_workflow_command(
                 message: Some(message),
             })
         }
-        // The transition refuses this before any command; a list that carries
-        // it later is refused at the same point.
+        // The transition refuses this before any command. Later in the list it
+        // stands for a message, and the commands before it may refuse first.
         WorkflowCommand::RefusedOnReceipt { message, .. } => Err(Reject::RefusedOnReceipt(message)),
         WorkflowCommand::InvalidNexusOperation { refusal } => {
             let message = match refusal {
@@ -8768,6 +8768,22 @@ fn apply_workflow_command(
                         message: format!(
                             "ProtocolMessageCommand referenced absent message ID {message_id}"
                         ),
+                        not_found: false,
+                    });
+                }
+                UpdateProtocolBody::Unreadable { update_id, message } => {
+                    // For an update the run doesn't know, `TryResurrect` checks
+                    // the total limit before it reads the body
+                    // (update/registry.go:238-252 @ v1.32.0).
+                    if let Some(id) = &update_id
+                        && !builder.state.pending_updates.contains_key(id)
+                        && !builder.state.admitted_updates.contains(id)
+                        && !builder.state.completed_updates.contains(id)
+                    {
+                        builder.check_resurrection(limits.total_updates)?;
+                    }
+                    return Err(Reject::BadUpdateMessage {
+                        message,
                         not_found: false,
                     });
                 }

@@ -929,6 +929,48 @@ fn a_response_without_an_outcome_fails_the_task_after_its_meta() {
     );
 }
 
+/// A message that can't be read fails the workflow task with its own text. For an
+/// update that the run doesn't know, the total limit is checked first
+/// (`TryResurrect`, `update/registry.go:238-252 @ v1.32.0`).
+#[test]
+fn an_unreadable_message_fails_the_task_after_the_total_limit() {
+    let known = BTreeSet::from(["update".to_string()]);
+    let refusal = |update_id: Option<&str>, total_limit: usize| {
+        let state = with_task(
+            with_updates(open_state(), &known, &BTreeSet::new(), 0),
+            WorkflowTaskType::Normal,
+            true,
+        );
+        let unreadable = UpdateProtocolBody::Unreadable {
+            update_id: update_id.map(str::to_string),
+            message: "unreadable".into(),
+        };
+        BasicKernel
+            .apply(
+                LoadedRun::Existing(state.clone()),
+                completion(
+                    &state,
+                    vec![message(0, unreadable)],
+                    vec!["update".into()],
+                    total_limit,
+                ),
+            )
+            .map(|_| ())
+            .unwrap_err()
+    };
+    let own_text = Reject::BadUpdateMessage {
+        message: "unreadable".into(),
+        not_found: false,
+    };
+    assert_eq!(refusal(Some("update"), 1), own_text);
+    assert_eq!(refusal(None, 1), own_text);
+    assert_eq!(refusal(Some("other"), 2), own_text);
+    assert!(matches!(
+        refusal(Some("other"), 1),
+        Reject::UpdateLimitExceeded(_)
+    ));
+}
+
 /// The update's state is checked before the response's content: a response
 /// for an update the worker never accepted answers the state error, whatever
 /// its `meta` holds (`update/update.go:771-784 @ v1.32.0`).

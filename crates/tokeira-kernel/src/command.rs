@@ -2541,6 +2541,17 @@ pub enum UpdateProtocolBody {
         /// As [`Self::Completed`]'s `meta_update_id`.
         meta_update_id: Option<String>,
     },
+    /// A message whose body the edge could not read. The kernel fails the
+    /// workflow task with `message` when it reaches this one, so the refusal of
+    /// an earlier command answers first
+    /// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:391-436
+    /// @ v1.32.0).
+    Unreadable {
+        /// The update that the message is for. `None` when its body belongs to
+        /// another protocol, which is refused before any update is looked up.
+        update_id: Option<String>,
+        message: String,
+    },
 }
 
 /// Request from the timer scanner when a timer's deadline
@@ -2841,6 +2852,10 @@ pub enum WorkflowCommand {
     /// it (api.go:304-365 @ v1.32.0). `on_timeout` is the refusal for that
     /// text alone. The kernel raises it only if the timeout records the
     /// request's sticky affinity; otherwise the timeout answers.
+    ///
+    /// It also stands in for a protocol message that names no protocol. There it
+    /// can follow other commands, and it is raised when it is reached
+    /// (workflow_task_completed_handler.go:395-398 @ v1.32.0).
     RefusedOnReceipt {
         message: String,
         on_timeout: Option<String>,

@@ -65,6 +65,10 @@ Measure what each command of a workflow task completion carries at the edge, che
   - DONE. `is_refused` ends the loop in `translate_checked_completion`. One gRPC test for each kind of refusal compares the answer with the one that the command gets alone, while a later command names a message that can't be decoded and while no command names it.
   - _Requirements: 2.16_
 
+- [x] 9. Refuse a message that can't be read when it is reached
+  - DONE. `protocol_message_command` turns the message into a command that the kernel refuses at its place. `a_refusal_that_is_found_late_stops_the_completion` covers a refusal from the namespace's registered names and one from the run. `an_unreadable_message_fails_the_task_only_if_it_names_a_protocol` covers each kind of body, and `an_unreadable_message_fails_the_task_after_the_total_limit` covers the kernel.
+  - _Requirements: 2.17_
+
 ## Notes
 
 - Property tests use `proptest`, tagged `// Feature: workflow-task-command-limits, Property N: <title>`.

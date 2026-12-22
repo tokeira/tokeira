@@ -7,9 +7,11 @@ use tokeira_proto::{
     common::Memo,
     public::temporal::api::{
         command::v1::{
-            ModifyWorkflowPropertiesCommandAttributes, ProtocolMessageCommandAttributes,
+            CancelTimerCommandAttributes, ModifyWorkflowPropertiesCommandAttributes,
+            ProtocolMessageCommandAttributes,
             RequestCancelExternalWorkflowExecutionCommandAttributes as Cancel,
             SignalExternalWorkflowExecutionCommandAttributes as Signal,
+            UpsertWorkflowSearchAttributesCommandAttributes,
         },
         protocol::v1::Message as ProtocolMessage,
     },
@@ -676,15 +678,7 @@ async fn a_nil_memo_field_deletes_its_key() {
 /// answer is the one that the refused command gets alone
 /// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:180-184,201-205 @ v1.32.0).
 async fn refusal_decides(refused_command: Command, cause: Cause) {
-    let undecodable = ProtocolMessage {
-        id: "undecodable".into(),
-        protocol_instance_id: "update".into(),
-        body: Some(prost_types::Any {
-            type_url: "type.googleapis.com/temporal.api.update.v1.Acceptance".into(),
-            value: vec![0xff],
-        }),
-        ..Default::default()
-    };
+    let undecodable = update_message(Some("temporal.api.update.v1.Acceptance"));
     let mut cases = vec![(vec![], vec![]), (vec![], vec![undecodable.clone()])];
     // A close is always the last command.
     if refused_command.command_type != enums::CommandType::ContinueAsNewWorkflowExecution as i32 {
@@ -709,16 +703,125 @@ async fn refusal_decides(refused_command: Command, cause: Cause) {
             .unwrap_err();
         let answer = (error.code(), error.message().to_owned());
         assert_eq!(alone.get_or_insert_with(|| answer.clone()), &answer);
-        let history = run_history(&grpc, "parent", &run.run_id).await;
-        let causes: Vec<_> = history
-            .iter()
-            .filter_map(|event| match &event.attributes {
-                Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => Some(failed.cause),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(causes, [cause as i32]);
+        assert_eq!(failed_causes(&grpc, &run.run_id).await, [cause as i32]);
     }
+}
+
+async fn failed_causes(grpc: &WorkflowServiceGrpc, run_id: &str) -> Vec<i32> {
+    run_history(grpc, "parent", run_id)
+        .await
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => Some(failed.cause),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A message whose body has the given type and holds no valid protobuf.
+fn update_message(type_name: Option<&str>) -> ProtocolMessage {
+    ProtocolMessage {
+        id: "undecodable".into(),
+        protocol_instance_id: "update".into(),
+        body: type_name.map(|name| prost_types::Any {
+            type_url: format!("type.googleapis.com/{name}"),
+            value: vec![0xff],
+        }),
+        ..Default::default()
+    }
+}
+
+/// A body that names no protocol ends the call and leaves the task running. Any
+/// other body that can't be read fails the task
+/// (common/protocol/naming.go:44-63 and
+/// service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:391-436
+/// @ v1.32.0).
+#[tokio::test]
+async fn an_unreadable_message_fails_the_task_only_if_it_names_a_protocol() {
+    let bad_update = Cause::BadUpdateWorkflowExecutionMessage as i32;
+    for (type_name, text, causes) in [
+        (
+            Some("temporal.api.update.v1.Acceptance"),
+            "unable to unmarshal request: proto: cannot parse invalid wire-format data",
+            vec![bad_update],
+        ),
+        (
+            Some("temporal.api.update.v1.Other"),
+            "unable to unmarshal request: proto: not found",
+            vec![bad_update],
+        ),
+        (
+            Some("temporal.api.query.v1.WorkflowQuery"),
+            "unsupported protocol type temporal.api.query.v1",
+            vec![bad_update],
+        ),
+        (None, "nil message body", vec![]),
+        (Some(""), "no message name specified", vec![]),
+        (Some("two..dots"), "no message name specified", vec![]),
+        (
+            Some("Acceptance"),
+            "failed to extract protocol type: no . found in \"Acceptance\"",
+            vec![],
+        ),
+    ] {
+        for commands in [vec![], vec![message_command("undecodable")]] {
+            let grpc = service().await;
+            let run = grpc
+                .start_workflow_execution(Request::new(start_request("parent")))
+                .await
+                .unwrap()
+                .into_inner();
+            let task = legacy_poll(&grpc, false).await;
+            let mut reply = legacy_reply(task.task_token.clone(), false, commands);
+            reply.messages = vec![update_message(type_name)];
+            let error = grpc
+                .respond_workflow_task_completed(Request::new(reply))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(error.message().ends_with(text), "{}", error.message());
+            assert_eq!(failed_causes(&grpc, &run.run_id).await, causes);
+            // The same task still takes a reply only if nothing was recorded.
+            let again = grpc
+                .respond_workflow_task_completed(Request::new(legacy_reply(
+                    task.task_token,
+                    false,
+                    vec![],
+                )))
+                .await;
+            assert_eq!(again.is_ok(), causes.is_empty(), "{again:?}");
+        }
+    }
+}
+
+/// These refusals are found only after the whole reply has been translated: one by
+/// the namespace's registered attributes, the other by the run.
+#[tokio::test]
+async fn a_refusal_that_is_found_late_stops_the_completion() {
+    let unregistered = Command {
+        command_type: enums::CommandType::UpsertWorkflowSearchAttributes as i32,
+        attributes: Some(
+            command::Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
+                UpsertWorkflowSearchAttributesCommandAttributes {
+                    search_attributes: Some(SearchAttributes {
+                        indexed_fields: [("Unregistered".to_owned(), Default::default())].into(),
+                    }),
+                },
+            ),
+        ),
+        ..Default::default()
+    };
+    refusal_decides(unregistered, Cause::BadSearchAttributes).await;
+    let unknown_timer = Command {
+        command_type: enums::CommandType::CancelTimer as i32,
+        attributes: Some(command::Attributes::CancelTimerCommandAttributes(
+            CancelTimerCommandAttributes {
+                timer_id: "unknown".into(),
+            },
+        )),
+        ..Default::default()
+    };
+    refusal_decides(unknown_timer, Cause::BadCancelTimerAttributes).await;
 }
 
 fn message_command(id: &str) -> Command {

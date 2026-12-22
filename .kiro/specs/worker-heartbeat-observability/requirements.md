@@ -209,7 +209,7 @@ The design deliberately avoids crate cycles. `tokeira-edge` and `tokeira-runtime
 #### Acceptance Criteria
 
 1. `RecordWorkerHeartbeat` and `ShutdownWorker` SHALL NOT return `tonic::Code::Unimplemented` from any path introduced by this spec.
-2. `DescribeNamespace` and `GetSystemInfo` SHALL continue advertising `worker_heartbeats: true`.
+2. `DescribeNamespace` SHALL continue advertising `worker_heartbeats: true`. `GetSystemInfo` has no such field (`temporal/api/namespace/v1/message.proto`, `NamespaceInfo.Capabilities`).
 3. Response proto types and field numbering for `RecordWorkerHeartbeat` and `ShutdownWorker` SHALL NOT change.
 
 ---

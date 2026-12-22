@@ -321,9 +321,8 @@ proptest! {
             accepted_request_message_id: message.id.clone(), accepted_request_sequencing_event_id: event_id,
             accepted_request: Some(received.clone()),
         };
-        let echoed = crate::grpc::translate::protocol_message_body_for_test(
-            &prost_types::Any { type_url: "type.googleapis.com/temporal.api.update.v1.Acceptance".into(), value: acceptance.encode_to_vec() }.encode_to_vec(),
-            "update".into(),
+        let echoed = crate::grpc::translate::update_message_body(
+            "Acceptance", &acceptance.encode_to_vec(), "update".into(),
         ).unwrap();
         prop_assert_eq!(echoed, tokeira_kernel::UpdateProtocolBody::Accepted {
             update_id: "update".into(), accepted_request: Some(admitted.clone()), sequencing_event_id: event_id,
@@ -336,9 +335,8 @@ proptest! {
                 meta: meta.clone(),
                 outcome: Some(update::Outcome { value: Some(update::outcome::Value::Success(Default::default())) }),
             };
-            let body = crate::grpc::translate::protocol_message_body_for_test(
-                &prost_types::Any { type_url: "type.googleapis.com/temporal.api.update.v1.Response".into(), value: response.encode_to_vec() }.encode_to_vec(),
-                "update".into(),
+            let body = crate::grpc::translate::update_message_body(
+                "Response", &response.encode_to_vec(), "update".into(),
             ).unwrap();
             prop_assert_eq!(body, tokeira_kernel::UpdateProtocolBody::Completed {
                 update_id: "update".into(), result: Default::default(), failure: None,
@@ -346,20 +344,22 @@ proptest! {
                 meta_update_id: meta.map(|meta| meta.update_id),
             });
         }
-        // A response without an outcome goes to the run, which fails the
-        // workflow task after the meta checks (update/validation.go:80-88 @ v1.32.0).
-        let response = update::Response {
-            meta: Some(update::Meta { update_id: message.id.clone(), identity: "worker".into() }),
-            outcome: None,
-        };
-        let body = crate::grpc::translate::protocol_message_body_for_test(
-            &prost_types::Any { type_url: "type.googleapis.com/temporal.api.update.v1.Response".into(), value: response.encode_to_vec() }.encode_to_vec(),
-            "update".into(),
-        ).unwrap();
-        prop_assert_eq!(body, tokeira_kernel::UpdateProtocolBody::ResponseWithoutOutcome {
-            update_id: "update".into(),
-            meta_update_id: Some(message.id.clone()),
-        });
+        // A response without an outcome, or with an empty one, goes to the run,
+        // which fails the workflow task after the meta checks
+        // (update/validation.go:80-88 @ v1.32.0).
+        for outcome in [None, Some(update::Outcome { value: None })] {
+            let response = update::Response {
+                meta: Some(update::Meta { update_id: message.id.clone(), identity: "worker".into() }),
+                outcome,
+            };
+            let body = crate::grpc::translate::update_message_body(
+                "Response", &response.encode_to_vec(), "update".into(),
+            ).unwrap();
+            prop_assert_eq!(body, tokeira_kernel::UpdateProtocolBody::ResponseWithoutOutcome {
+                update_id: "update".into(),
+                meta_update_id: Some(message.id.clone()),
+            });
+        }
 
         // A reset's admitted event carries the request, and the accepted event
         // after it carries none.

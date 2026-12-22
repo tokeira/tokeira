@@ -105,6 +105,30 @@ refusal that depends on the namespace's registered names or on its other setting
 those decide only which text the command is refused with
 (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-205 @ v1.32.0`).
 
+2.17 WHEN a completion carries a protocol message that can't be read THEN the system SHALL refuse it only
+when it reaches that message, after the commands before it. A command before it that the run or the
+namespace refuses therefore answers first. For example, a completion that cancels a timer the run doesn't
+have, and also carries an update acceptance that can't be decoded, fails the workflow task with
+`BadCancelTimerAttributes`.
+
+A message whose body names no protocol SHALL be answered with `InvalidArgument`, and SHALL leave the
+workflow task running with nothing recorded. The texts are `nil message body`, `no message name specified`
+and `failed to extract protocol type: no . found in "{name}"` (`common/protocol/naming.go:44-63 @ v1.32.0`).
+Any other message that can't be read SHALL fail the workflow task with
+`BadUpdateWorkflowExecutionMessage`:
+
+| Body | Message |
+| --- | --- |
+| Of another protocol | `unsupported protocol type {protocol}` |
+| Of an update type other than an acceptance, a rejection or a response | `unable to unmarshal request: proto: not found` |
+| With bytes that can't be decoded | `unable to unmarshal request: proto: cannot parse invalid wire-format data` |
+| With a string that isn't UTF-8 | `unable to unmarshal request: string field contains invalid UTF-8` |
+
+An update message for an update that the run doesn't know SHALL first be checked against the total update
+limit (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:391-436`,
+`service/history/workflow/update/registry.go:238-252` and
+`service/history/workflow/update/update.go:522-525 @ v1.32.0`).
+
 ### Unchanged Behavior (Regression Prevention)
 
 3.1 WHEN every command, message and query result of a completion is within its limits THEN the system SHALL CONTINUE TO handle the completion as today

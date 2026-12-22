@@ -384,6 +384,46 @@ backlog. No dispatch row and no run is read. The Nexus take records a rate-limit
 as the activity take does
 (`service/matching/physical_task_queue_manager.go:550-555,617-624,663-705 @ v1.32.0`).
 
+**Poller scaling.** The shares of a decision come from the same functions as a
+describe's. `Versions` divides the default queue's bands, and `polled_stats` returns the
+entry of the polled version. A describe counts durable rows. A decision may not read
+storage, so its counts come from the ready offers that this node holds. A node holds only
+part of a large backlog, so its count can be lower. That can change a decision only where
+the default queue or a legacy build keeps a remainder, because rounding up can leave
+nothing of a small count. A queue has one normal partition here, so every decision may use
+the rates, which `1.32.0` leaves to the root partition.
+
+Each ready task carries its source, `Default` or `Own`, which is set once at admission
+from the run's routing. Moving a ready task to another version's queue changes its queue
+and not its source. A directive between nodes already carries what the source depends on,
+so the peer message has no field for it. A sticky queue has only a default queue, so
+everything on it is `Default`.
+
+| Task | Source |
+|---|---|
+| Pinned workflow task, or one whose dispatch row names a deployment | `Own` |
+| Workflow task that a legacy build directive routes | `Own` |
+| Activity on a deployment's or build's queue with no dispatch revision | `Own` |
+| Any other task | `Default` |
+
+`ReadyQueues` in `crates/tokeira-runtime/src/broker/ready.rs` holds the ready tasks of one
+tier and keeps their counts and creation times by source and priority. All changes to a
+queue go through it, so the counts can't miss one. It also finds the queues that share a
+name, because the default queue's tasks are spread over the versions they were routed to.
+A take therefore samples the backlog without walking the tasks. It does so under the lock
+of the take, so a slow start or another poll can't change what the match saw. Only a poll
+that will get a decision samples.
+
+The broker charges the polled queue's budget and copies the rates of the default and
+polled queues under one lock, and then releases it. The routing is looked up after that,
+from the deployments that the node last read for the namespace. The lookup never loads
+them, never waits for a load and doesn't keep them cached
+(`service/matching/task_queue_partition_manager.go:864-886,1356-1477 @ v1.32.0`).
+
+A start that looks for a waiting poller passes over sticky polls on a queue of the same
+name and leaves them waiting in order, because a sticky poll takes only its own worker's
+work (`service/matching/task_queue_partition_manager.go:739-760 @ v1.32.0`).
+
 **Pollers by type.** The edge's poller history has one read. It selects by namespace,
 queue name and task queue type, and returns each poller with the version of its queue.
 All three polls record their worker after the deadline check and before they register
@@ -540,6 +580,24 @@ of its share of each unversioned band. The default queue SHALL retain the nonneg
 remainder after subtracting only assigned shares. Each source contributes once.
 
 **Validates: Requirements 11.11, 11.12, 11.13**
+
+### Property 10b: The counts equal a recount of the ready tasks
+
+*For any* sequence of inserts, takes, claims, expiries and promotions over queues of two
+names, the sample for each queue SHALL equal one computed from the ready tasks: per
+source and priority, the count and the oldest age. A default count covers every queue of
+the name, and an own count covers the one queue.
+
+**Validates: Requirements 11a.3, 11a.4**
+
+### Property 10c: A poll's statistics are the ones a describe shows for its version
+
+*For any* bands of the default queue and of a version's own queue, and any current and
+ramping targets and percentage, the statistics of a poll SHALL equal the entry that a
+describe computes for the polled version from the same bands. For a legacy build they
+SHALL be its own bands less the shares given to versions, with a floor of zero.
+
+**Validates: Requirements 11a.2, 11a.7**
 
 ### Property 11: Refusals on partition names and worker-commands queues
 

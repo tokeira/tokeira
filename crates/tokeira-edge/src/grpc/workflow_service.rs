@@ -5049,7 +5049,7 @@ mod tests {
     };
     use tokeira_runtime::{
         NexusHttpTaskRequest, NexusHttpTaskRequestVariant, NexusQueueKey, NexusTask,
-        NexusTaskBroker, NexusTaskRequest, NexusTaskToken, TaskQueueConfigStore as _,
+        NexusTaskBroker, NexusTaskRequest, NexusTaskToken, TaskQueueConfigStore as _, TaskSource,
         WorkerRegistry,
     };
     use tokeira_storage::{CommitResult, DispatchableWorkflowTask, RunRepository};
@@ -7859,7 +7859,7 @@ mod tests {
         }
 
         broker
-            .publish_workflow_task(
+            .publish_workflow_task_at_home(
                 DispatchableWorkflowTask {
                     run_key: RunKey::new(),
                     queue: queue.clone(),
@@ -7870,6 +7870,8 @@ mod tests {
                     priority: None,
                     order: None,
                 },
+                TaskSource::Default,
+                None,
                 None,
             )
             .await;
@@ -8136,7 +8138,7 @@ mod tests {
             build_id: Some(tokeira_types::BuildId("build-a".to_owned())),
         };
         broker
-            .publish_workflow_task(
+            .publish_workflow_task_at_home(
                 DispatchableWorkflowTask {
                     run_key: RunKey::new(),
                     queue: queue.clone(),
@@ -8150,6 +8152,8 @@ mod tests {
                     priority: None,
                     order: None,
                 },
+                TaskSource::Default,
+                None,
                 None,
             )
             .await;

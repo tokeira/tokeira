@@ -124,7 +124,7 @@ pub use membership::*;
 pub use metrics::*;
 pub use nexus::*;
 pub use nexus_http::*;
-pub use poller_scaling::{PollMatch, scope_poll_match};
+pub use poller_scaling::{MatchBacklog, PollMatch, ReadyBacklog, TaskSource, scope_poll_match};
 pub use publisher::*;
 pub use query::*;
 pub use recovery::*;

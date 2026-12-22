@@ -144,7 +144,7 @@ mod query;
 mod queue_home_delivery_exploration_tests;
 #[cfg(test)]
 mod queue_home_preservation_tests;
-mod queue_stats;
+pub(crate) mod queue_stats;
 mod ramp;
 #[cfg(test)]
 mod ramp_tests;
@@ -1700,7 +1700,7 @@ where
                             && row.sticky
                             && row.namespace_id == queue.namespace_id
                             && row.queue_name == queue.task_queue
-                            && let Some(task) = source.resolve(&row).await?
+                            && let Some((task, _)) = source.resolve(&row).await?
                             && task.queue == *queue
                         {
                             add_dispatch_stat(&mut stats, &row, self.clock.now());
@@ -2029,13 +2029,14 @@ where
             // The legacy envelope has no task-type bit. Recheck the incarnation
             // before choosing a publisher; treating speculative work as retained
             // durable intent would omit it from both accounting sources.
+            let source = crate::workflow_delivery::workflow_task_source(&state);
             if pending.task_type == tokeira_kernel::WorkflowTaskType::Speculative {
                 self.broker
-                    .publish_speculative_workflow_task(task, Some(&self.delivery_metrics))
+                    .publish_speculative_workflow_task(task, source, Some(&self.delivery_metrics))
                     .await;
             } else {
                 self.broker
-                    .publish_workflow_task(task, Some(&self.delivery_metrics))
+                    .publish_workflow_task_at_home(task, source, Some(&self.delivery_metrics), None)
                     .await;
             }
             published += 1;

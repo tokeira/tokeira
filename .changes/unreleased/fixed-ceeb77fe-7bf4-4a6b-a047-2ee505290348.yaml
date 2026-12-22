@@ -1,5 +1,5 @@
 kind: fixed
-body: DescribeTaskQueue shows sticky worker versions and up to 1,000 recent pollers per queue. Polls use backlog age at match time. Rate limits no longer add empty priority entries.
+body: DescribeTaskQueue shows sticky worker versions and up to 1,000 recent pollers per queue. Scaling uses backlog age at match time. Rate limits no longer add empty priority entries.
 time: 2026-12-15T21:58:17+00:00
 custom:
     Slice: ceeb77fe-7bf4-4a6b-a047-2ee505290348

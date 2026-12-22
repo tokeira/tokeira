@@ -41,7 +41,8 @@ structures.
   `CountWorkers` and the query evaluation rule.
 - The task-queue work recorded at Ledger Tier 4.29 implements live backlog statistics,
   queue and fairness-key rate limits and poller scaling; this spec adds rates, the
-  rate-limiting flag, per-version statistics and the root-partition rule.
+  rate-limiting flag, per-version statistics, a scaling decision that follows them and
+  the root-partition rule.
 - `v132-standalone-activities` owns the activity batch operations
   (`TerminateActivitiesOperation`, `DeleteActivitiesOperation`,
   `CancelActivitiesOperation`), which are a Stock_Rejection at `1.32.0`.
@@ -627,6 +628,64 @@ and leave and whether a rate limit is holding them back.
     then reports an add rate twice its dispatch rate, with no backlog
     (`service/matching/physical_task_queue_manager.go:617-624,663-705,963-990`,
     `service/matching/matching_engine.go:1744-1768 @ v1.32.0`).
+
+### Requirement 11a: Poller scaling decisions
+
+**User Story:** As a worker owner, I want the server to ask for more pollers only when
+my version of the worker has work waiting.
+
+#### Acceptance Criteria
+
+1. WHEN a poll gets a task, THE answer's poller scaling decision SHALL follow the first
+   of these rules that applies
+   (`service/matching/physical_task_queue_manager.go:880-942`,
+   `common/dynamicconfig/constants.go:1539-1562 @ v1.32.0`):
+   - The poll waited one second or more. The decision is one poller fewer.
+   - The polled queue has used its budget of ten decisions a second for each recent
+     poller. There is no decision.
+   - The version's statistics have a task older than 200 ms. The decision is one poller
+     more.
+   - The version's statistics have an add rate above 1.2 times the dispatch rate. The
+     decision is one poller more.
+   - There is no decision.
+2. THE version's statistics SHALL be its own queue's, plus its share of the default
+   queue's by the rules of 11.11 and 11.12. THE default queue SHALL keep what those
+   shares leave. For example, a task that isn't pinned waits for two seconds. With
+   `orders:blue` current and no ramp, a poll of `orders:blue` is told to add a poller
+   and an unversioned poll is not, whichever of them takes the task. With a 30% ramp to
+   `orders:green`, polls of both versions are told to add one
+   (`service/matching/task_queue_partition_manager.go:864-886,1384-1477 @ v1.32.0`).
+3. THE backlog SHALL be what waited when the poll was matched. THE task that the poll
+   took SHALL be part of it, unless the poll was already waiting when the task arrived.
+   A task's age SHALL run from when it could first be dispatched, so an activity that is
+   offered again keeps its age (`service/matching/pri_task_reader.go:139-153`,
+   `service/matching/task_queue_partition_manager.go:848-851 @ v1.32.0`).
+4. THE queue that a task counts on SHALL be decided when the task is offered, and SHALL
+   stay the same when the task moves to another version's pollers. A pinned task counts
+   on its version's queue, and a pinned activity does so only where that version polls.
+   A task with a legacy build counts on that build's queue. Every other task counts on
+   the default queue
+   (`service/matching/task_queue_partition_manager.go:2122-2265 @ v1.32.0`).
+5. THE rates SHALL count an add on the queue that the task was routed to at the time,
+   and a dispatch on the queue that was polled. For example, four tasks arrive before
+   `orders:blue` becomes current. Their adds count in the rates of `orders:blue`
+   afterwards, as part of the default queue's
+   (`service/matching/physical_task_queue_manager.go:532,607-624,722 @ v1.32.0`).
+6. WHEN the poll is on a sticky queue, THE statistics SHALL be the sticky queue's,
+   divided by the routing of the normal queue that the poll names. With a current
+   version and no ramp, nothing is left and the poll is never told to add a poller.
+   With no current version, or with no normal queue named, the sticky queue keeps all of
+   its work (`service/matching/user_data_manager.go:277-290 @ v1.32.0`).
+7. WHEN the poll is on the queue of a legacy build that belongs to no deployment, THE
+   statistics SHALL be that queue's own, less the shares that the default queue gives to
+   versions (`service/matching/physical_task_queue_key.go:162-170`,
+   `service/matching/task_queue_partition_manager.go:1434-1465 @ v1.32.0`).
+8. WHEN the poll is a Nexus poll, THE decision SHALL use the rates alone, divided in the
+   same way, because Nexus work has no backlog
+   (`service/matching/physical_task_queue_manager.go:617-624 @ v1.32.0`).
+9. THE decision SHALL read no storage and SHALL wait for no read. It uses the routing
+   that the node holds, even past its refresh time. A node that holds none divides
+   nothing.
 
 ### Requirement 12: Statistics on non-root partitions
 

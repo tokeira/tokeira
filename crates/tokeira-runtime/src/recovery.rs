@@ -345,7 +345,10 @@ where
                     if state.pending_workflow_task.as_ref().is_some_and(|pending| {
                         pending.task_type == tokeira_kernel::WorkflowTaskType::Speculative
                     }) {
-                        broker.publish_speculative_workflow_task(task, None).await;
+                        let source = crate::workflow_delivery::workflow_task_source(state);
+                        broker
+                            .publish_speculative_workflow_task(task, source, None)
+                            .await;
                         result.workflow_tasks_republished += 1;
                     }
                 }
@@ -1528,7 +1531,7 @@ mod tests {
                         namespace_id, queue_name: TaskQueueName("q".into()), routing: tokeira_storage::WorkflowDispatchRouting::Live,
                     }, None, std::num::NonZeroU32::new(64).unwrap()).await.unwrap();
                     let source = crate::discovery::WorkflowSource { repo: Arc::new(store.clone()), registry: Arc::new(RwLock::new(None)) };
-                    let workflow = source.resolve(&page.candidates[0]).await.unwrap().unwrap();
+                    let (workflow, _) = source.resolve(&page.candidates[0]).await.unwrap().unwrap();
                     let page = store.list_activity_dispatch_page(&tokeira_storage::ActivityDiscoveryRange {
                         namespace_id, queue_name: TaskQueueName("q".into()),
                     }, OffsetDateTime::now_utc(), None, std::num::NonZeroU32::new(64).unwrap()).await.unwrap();

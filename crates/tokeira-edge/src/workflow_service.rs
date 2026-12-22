@@ -732,9 +732,13 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     /// start time. Only recent identities on this physical queue affect the
     /// decision budget (service/matching/matching_engine.go:3014-3019 and
     /// service/matching/physical_task_queue_manager.go:892-910 @ v1.32.0).
+    ///
+    /// `normal_queue` is the queue that a sticky poll names as its normal one,
+    /// whose routing the sticky queue follows.
     async fn workflow_poller_scaling_decision(
         &self,
         _queue: &tokeira_types::QueueKey,
+        _normal_queue: Option<&tokeira_types::QueueKey>,
         _matched: &tokeira_runtime::PollMatch,
         _poll_started: tokio::time::Instant,
         _recent_pollers: usize,
@@ -5980,6 +5984,7 @@ impl WorkflowService {
                 let rewait = || self.long_polls.task_poll_wait(caller_deadline, poll_cap());
                 let internal = to_internal::poll_request(req, &ctx)?;
                 let scaling_queue = internal.queue.clone();
+                let scaling_normal_queue = internal.normal_queue.clone();
                 // Include time spent waiting for matching, excluding the later
                 // start commit (service/matching/task_queue_partition_manager.go:848-851 @ v1.32.0).
                 let poll_started = tokio::time::Instant::now();
@@ -6022,6 +6027,7 @@ impl WorkflowService {
                     self.runtime
                         .workflow_poller_scaling_decision(
                             &scaling_queue,
+                            scaling_normal_queue.as_ref(),
                             &matched,
                             poll_started,
                             recent_pollers,

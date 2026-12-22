@@ -305,7 +305,7 @@ proptest! {
             let held = broker.try_claim_activity_offer(&selected, flight.run_key, "activity").await.unwrap();
             let old_reservation = broker.reserve_offers(&old, &selected, slots).await;
             let other_reservation = broker.reserve_offers(&unrelated_home, &other, slots).await;
-            let old_token = broker.inner.lock().await.ready[&selected].front().unwrap().token;
+            let old_token = broker.inner.lock().await.ready.get(&selected).unwrap().front().unwrap().token;
             let mut replacement = old.clone();
             replacement.generation += 1;
             replacement.cancel = Default::default();
@@ -420,7 +420,17 @@ async fn activity_unmanaged_has_no_retention_or_hint() {
             .unwrap();
     }
     tokio::time::advance(Duration::from_secs(6)).await;
-    assert_eq!(broker.inner.lock().await.ready[&selected].len(), 8200);
+    assert_eq!(
+        broker
+            .inner
+            .lock()
+            .await
+            .ready
+            .get(&selected)
+            .unwrap()
+            .len(),
+        8200
+    );
     assert!(broker.inner.lock().await.acquisitions.is_empty());
     for id in 0..8200 {
         let task = task(&selected, id);

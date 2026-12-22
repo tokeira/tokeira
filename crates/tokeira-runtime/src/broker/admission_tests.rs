@@ -177,7 +177,7 @@ proptest! {
             let old = if in_flight {
                 broker.try_take(&sticky, None, true, &worker, None, Instant::now()).await.unwrap().unwrap().1
             } else {
-                broker.inner.lock().await.sticky_ready[&sticky].front().unwrap().entered_at.into()
+                broker.inner.lock().await.sticky_ready.get(&sticky).unwrap().front().unwrap().entered_at.into()
             };
             let normal_task = DispatchableWorkflowTask { queue: normal.clone(), sticky_preferred: None, normal_queue: None, ..sticky_task.clone() };
             for _ in 0..copies { broker.publish_workflow_task(normal_task.clone(), None).await; }
@@ -280,7 +280,7 @@ proptest! {
             prop_assert!(stamp.cancel.unwrap().is_cancelled());
             prop_assert!(!broker.inner.lock().await.acquisitions.contains_key(&(old_home.id, old_home.generation)));
             prop_assert_eq!(registry.registered_ranges(), usize::from(replace));
-            prop_assert!(!broker.inner.lock().await.general_ready[&queue].iter().any(|entry| entry.task.run_key == ready_hint.run_key));
+            prop_assert!(!broker.inner.lock().await.general_ready.get(&queue).unwrap().iter().any(|entry| entry.task.run_key == ready_hint.run_key));
             broker.retire_acquisition(&old_home, "cancelled").await;
             drop(old_reservation);
             broker.finish_offer((hint.run_key, hint.logical_seq), stamp.entered_at).await;
@@ -501,7 +501,7 @@ async fn local_fallback_preserves_absolute_sticky_deadline() {
     broker.publish_workflow_task(hint.clone(), None).await;
     let revision = {
         let inner = broker.inner.lock().await;
-        let entry = inner.general_ready[&normal].front().unwrap();
+        let entry = inner.general_ready.get(&normal).unwrap().front().unwrap();
         assert_eq!(entry.task.sticky_deadline, Some(deadline));
         assert!(entry.task.sticky_preferred.is_none());
         entry.entered_at
@@ -510,13 +510,22 @@ async fn local_fallback_preserves_absolute_sticky_deadline() {
     broker.publish_workflow_task(hint.clone(), None).await;
     {
         let inner = broker.inner.lock().await;
-        let entry = inner.general_ready[&normal].front().unwrap();
+        let entry = inner.general_ready.get(&normal).unwrap().front().unwrap();
         assert_eq!(entry.entered_at, revision);
         assert_eq!(entry.task.sticky_deadline, Some(deadline));
     }
     tokio::time::advance(Duration::from_secs(1)).await;
     broker.expire_offers(Instant::now()).await;
-    assert!(broker.inner.lock().await.general_ready[&normal].is_empty());
+    assert!(
+        broker
+            .inner
+            .lock()
+            .await
+            .general_ready
+            .get(&normal)
+            .unwrap()
+            .is_empty()
+    );
     assert!(!broker.knows_offer((hint.run_key, hint.logical_seq)).await);
     assert_eq!(
         broker

@@ -324,6 +324,26 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - _Requirements: 11.14_
     - DONE. `bounds_never_change_whether_a_version_is_polled` compares the bounded
       registry with a history of every poll.
+  - [x] 3.9h Decide poller scaling from the polled version's share
+    - _Requirements: 11a.1–11a.9_
+    - DONE. `aged_unpinned_work_counts_for_the_current_version_alone`,
+      `a_ramp_divides_the_aged_backlog`, `a_version_outside_routing_counts_only_its_pinned_work`
+      and `adds_from_before_a_promotion_count_for_the_current_version` run on workflow and
+      activity queues. `every_delivery_keeps_whose_statistics_a_task_belongs_to`,
+      `a_published_workflow_task_keeps_whose_statistics_it_belongs_to` and
+      `a_pinned_activity_counts_for_its_version_only_where_it_polls` cover each way in.
+      `a_decision_follows_the_routing_of_the_queue_it_is_for` covers sticky queues, and
+      `nexus_scaling_divides_rates_by_the_routing_held_and_reads_none` counts the
+      repository's reads with the routing absent, loaded and out of date.
+  - [x] 3.9i Property test for the counts of ready tasks
+    - Tag: `// Feature: v132-batch-operations-and-workers, Property 10b: the counts equal a recount of the ready tasks`
+    - _Requirements: 11a.3, 11a.4_
+    - DONE. `counts_follow_every_way_in_and_out` recounts every queue after each step.
+  - [x] 3.9j Property test for a poll's statistics
+    - Tag: `// Feature: v132-batch-operations-and-workers, Property 10c: a poll's statistics are the ones a describe shows for its version`
+    - _Requirements: 11a.2, 11a.7_
+    - DONE. `a_poll_reads_the_statistics_that_a_describe_shows` compares both on random
+      bands and routing.
   - [x] 3.9d Honour `matching.longPollExpirationInterval` in conformance builds
     - _Requirements: 15.4, 15.5_
     - DONE. Each task poll reads the queue's cap before jitter

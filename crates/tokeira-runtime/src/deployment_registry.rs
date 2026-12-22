@@ -2083,6 +2083,24 @@ impl DeploymentRegistry {
             .clone())
     }
 
+    /// The deployments this node last read for `namespace_id`, if it holds any.
+    ///
+    /// Never loads them, waits for a load or keeps them cached, so the poll path
+    /// can call it for a hint. They may be out of date. Matching also decides
+    /// with the user data it received last
+    /// (service/matching/task_queue_partition_manager.go:1356-1386 @ v1.32.0).
+    pub(crate) fn held_deployments(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Option<Arc<[StoredWorkerDeployment]>> {
+        let cache = self
+            .routing_cache
+            .lock()
+            .expect("routing cache lock poisoned");
+        let snapshot = cache.namespaces.get(&namespace_id)?.last_good.as_ref()?;
+        Some(snapshot.records.clone())
+    }
+
     /// An anonymous delete has one request identity for authorization and
     /// attribution, including across retries of the conditional write.
     pub async fn delete_version(&self, mut cmd: DeleteVersion) -> Result<(), RegistryError> {

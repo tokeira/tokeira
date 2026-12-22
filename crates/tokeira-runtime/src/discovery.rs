@@ -29,8 +29,11 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    broker::InMemoryBroker, deployment_registry::DeploymentRegistry,
-    workflow_delivery::fallback_target, workflow_offers::OfferAdmission,
+    broker::InMemoryBroker,
+    deployment_registry::DeploymentRegistry,
+    poller_scaling::TaskSource,
+    workflow_delivery::{fallback_target, workflow_task_source},
+    workflow_offers::OfferAdmission,
 };
 
 #[cfg(test)]
@@ -186,10 +189,12 @@ impl<R: RunRepository + 'static> DiscoverySource for WorkflowSource<R> {
 }
 
 impl<R: RunRepository + 'static> WorkflowSource<R> {
+    /// The task that `row` stands for, on the queue it is routed to now, and
+    /// whose statistics it belongs to there. `None` if the row is out of date.
     pub(crate) async fn resolve(
         &self,
         row: &WorkflowDispatchRow,
-    ) -> Result<Option<DispatchableWorkflowTask>> {
+    ) -> Result<Option<(DispatchableWorkflowTask, TaskSource)>> {
         let mut queue = QueueKey {
             namespace_id: row.namespace_id,
             task_queue: row.queue_name.clone(),
@@ -197,13 +202,14 @@ impl<R: RunRepository + 'static> WorkflowSource<R> {
             deployment: None,
             build_id: None,
         };
-        match &row.routing {
+        let source = match &row.routing {
             WorkflowDispatchRouting::Exact {
                 deployment,
                 build_id,
             } => {
                 queue.deployment = Some(deployment.clone());
                 queue.build_id = build_id.clone();
+                TaskSource::Own
             }
             WorkflowDispatchRouting::Live => {
                 // Hydration is serial within the page. Never retain 64 decoded
@@ -228,9 +234,10 @@ impl<R: RunRepository + 'static> WorkflowSource<R> {
                     .expect("deployment registry lock poisoned")
                     .clone();
                 queue = fallback_target(registry.as_ref(), &state, queue).await?;
+                workflow_task_source(&state)
             }
-        }
-        Ok(Some(DispatchableWorkflowTask {
+        };
+        let task = DispatchableWorkflowTask {
             run_key: row.incarnation.run_key,
             logical_seq: row.incarnation.logical_seq,
             queue,
@@ -239,7 +246,8 @@ impl<R: RunRepository + 'static> WorkflowSource<R> {
             sticky_deadline: row.schedule_to_start_deadline,
             priority: row.priority.clone(),
             order: None,
-        }))
+        };
+        Ok(Some((task, source)))
     }
 }
 
@@ -676,10 +684,10 @@ async fn run_slice<R: RunRepository + 'static>(
         if !range.matches(&row) {
             metrics::counter!(crate::metrics::WORKFLOW_DISPATCH_SKIPS_TOTAL, "reason" => "incompatible")
                 .increment(1);
-        } else if let Some(task) = source.resolve(&row).await? {
+        } else if let Some((task, task_source)) = source.resolve(&row).await? {
             if registry.compatible(key, pass.registration, &task.queue) {
                 match broker
-                    .publish_discovered_at_home(task, row.scheduled_at, &mut reservation, Some(row.execution_home))
+                    .publish_discovered_at_home(task, task_source, row.scheduled_at, &mut reservation, Some(row.execution_home))
                     .await
                 {
                     OfferAdmission::Admitted => {

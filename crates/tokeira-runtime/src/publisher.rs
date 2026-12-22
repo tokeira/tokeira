@@ -62,6 +62,7 @@ use crate::{
         SYSTEM_CALLBACK_URL, TEMPORAL_CALLBACK_TOKEN_HEADER, nexus_backoff_at,
         nexus_completion_backoff,
     },
+    poller_scaling::TaskSource,
     scanner::pick_lane_for_run_key,
     shard::ShardOwner,
     workflow_task::{resolve_child_versioning, route_activity_task_queue},
@@ -374,20 +375,28 @@ where
         })
     }
 
+    /// The normal queue that a workflow task is routed to now, and whose
+    /// statistics it belongs to there.
     async fn route_workflow_task_queue(
         &self,
         run_key: RunKey,
         committed: Option<&WorkflowState>,
         queue: QueueKey,
-    ) -> Result<QueueKey> {
+    ) -> Result<(QueueKey, TaskSource)> {
+        // The kernel names a deployment only where the run's state does.
         if queue.deployment.is_some() {
-            return Ok(queue);
+            return Ok((queue, TaskSource::Own));
         }
         let Some(state) = self.routing_state(run_key, committed).await? else {
-            return Ok(queue);
+            return Ok((queue, TaskSource::Default));
         };
         let registry = self.deployment_registry();
-        crate::workflow_delivery::fallback_target(registry.as_ref(), &state, queue).await
+        let queue =
+            crate::workflow_delivery::fallback_target(registry.as_ref(), &state, queue).await?;
+        Ok((
+            queue,
+            crate::workflow_delivery::workflow_task_source(&state),
+        ))
     }
 
     fn deployment_registry(&self) -> Option<DeploymentRegistry> {
@@ -1376,7 +1385,9 @@ where
                         .as_ref()
                         .zip(normal_task_queue.as_ref())
                         .filter(|(_, normal_name)| **normal_name != queue.task_queue);
-                    let (final_queue, final_sticky, normal_queue, sticky_deadline) =
+                    // A sticky offer that finds no poller falls back to its normal
+                    // queue, so the source is always the normal queue's.
+                    let (final_queue, source, final_sticky, normal_queue, sticky_deadline) =
                         if let Some((_, normal_name)) = sticky_normal {
                             let (sticky_queue, sticky_deadline, directive) = self
                                 .hydrate_sticky_workflow_task_target(
@@ -1399,7 +1410,7 @@ where
                                 build_id: None,
                                 ..queue.clone()
                             };
-                            let routed_normal = self
+                            let (routed_normal, source) = self
                                 .route_workflow_task_queue(run_key, committed, normal)
                                 .await?;
                             let sticky_target_changed = self.worker_deployment_routing_enabled()
@@ -1414,23 +1425,21 @@ where
                                 && (sticky_queue.deployment != routed_normal.deployment
                                     || sticky_queue.build_id != routed_normal.build_id);
                             if sticky_target_changed {
-                                (routed_normal, None, None, sticky_deadline)
+                                (routed_normal, source, None, None, sticky_deadline)
                             } else {
                                 (
                                     sticky_queue,
+                                    source,
                                     sticky_preferred.clone(),
                                     Some(routed_normal),
                                     sticky_deadline,
                                 )
                             }
                         } else {
-                            (
-                                self.route_workflow_task_queue(run_key, committed, workflow_queue)
-                                    .await?,
-                                None,
-                                None,
-                                None,
-                            )
+                            let (queue, source) = self
+                                .route_workflow_task_queue(run_key, committed, workflow_queue)
+                                .await?;
+                            (queue, source, None, None, None)
                         };
                     let task = DispatchableWorkflowTask {
                         run_key,
@@ -1447,7 +1456,11 @@ where
                     self.fail_publication(tokeira_types::TaskKind::Workflow)?;
                     if *speculative {
                         self.broker
-                            .publish_speculative_workflow_task(task, Some(&self.delivery_metrics))
+                            .publish_speculative_workflow_task(
+                                task,
+                                source,
+                                Some(&self.delivery_metrics),
+                            )
                             .await;
                     } else if let Some(delivery) = &self.workflow_delivery {
                         if let Some(state) = self.routing_state(run_key, committed).await?
@@ -1470,6 +1483,7 @@ where
                         self.broker
                             .publish_workflow_task_at_home(
                                 task,
+                                source,
                                 Some(&self.delivery_metrics),
                                 Some(execution_home),
                             )

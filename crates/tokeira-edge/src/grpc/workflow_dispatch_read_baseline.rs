@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use tokeira_kernel::{BasicKernel, Command, Kernel, LoadedRun, SignalRequest, TerminateRequest};
 use tokeira_runtime::{
     ActivityTimeoutScannerConfig, LaneConfig, NexusCompletionDeps, NexusEndpointRegistry,
-    NexusTimeoutScannerConfig, NoopNexusHttpClient, TimerScannerConfig,
+    NexusTimeoutScannerConfig, NoopNexusHttpClient, TaskSource, TimerScannerConfig,
     WorkflowTimeoutScannerConfig,
 };
 #[cfg(feature = "dsql-integration")]
@@ -365,6 +365,7 @@ async fn case<R: RunRepository + LeaseRepository + 'static>(
                 priority: None,
                 order: None,
             },
+            TaskSource::Default,
             None,
             Some(execution_home),
         )

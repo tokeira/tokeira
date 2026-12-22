@@ -328,6 +328,83 @@ fn cancel_request() -> crate::NexusTaskRequest {
     }
 }
 
+// A poll's answer never waits for storage. It uses the routing this node holds,
+// even past its refresh time, and without any the queue keeps all of its work.
+#[tokio::test(start_paused = true)]
+async fn nexus_scaling_divides_rates_by_the_routing_held_and_reads_none() {
+    let d = Deliveries::new().await;
+    let store = Arc::new(ReactivationStore {
+        inner: d.store,
+        ..Default::default()
+    });
+    let registry = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
+    let broker = routing_broker(&registry);
+    let default = crate::NexusQueueKey::unversioned(d.ns, TaskQueueName("C".into()));
+    let version = |build: &str| crate::NexusQueueKey {
+        deployment: Some(DeploymentId("d".into())),
+        build_id: Some(tokeira_types::BuildId(build.into())),
+        ..default.clone()
+    };
+    let (current, other) = (version("C"), version("N"));
+    let publish = async |key: &crate::NexusQueueKey, event_id: i64| {
+        broker
+            .publish_workflow_versioned(
+                key.clone(),
+                RunKey::new(),
+                event_id.to_string(),
+                event_id,
+                Default::default(),
+                cancel_request(),
+            )
+            .await;
+    };
+    let decide = async |key: &crate::NexusQueueKey| {
+        let matched = crate::PollMatch {
+            at: tokio::time::Instant::now(),
+            retried_at: None,
+            backlog: Default::default(),
+        };
+        broker
+            .poller_scaling_decision(key, &matched, matched.at, 1)
+            .await
+    };
+    // Unpinned work outpaces its dispatch, and each version's own is level.
+    let work = async || {
+        for event_id in 0..4 {
+            publish(&default, event_id).await;
+        }
+        for key in [&default, &current, &other] {
+            if *key != default {
+                publish(key, 9).await;
+            }
+            assert!(
+                broker
+                    .poll_versioned(key.clone(), StdDuration::ZERO)
+                    .await
+                    .is_some()
+            );
+        }
+        tokio::time::advance(StdDuration::from_secs(1)).await;
+    };
+    work().await;
+    for (key, expected) in [(&default, Some(1)), (&current, None), (&other, None)] {
+        assert_eq!(decide(key).await, expected);
+    }
+    assert_eq!(store.listings.load(Ordering::Relaxed), 0);
+
+    answer(&registry, d.ns, "C").await;
+    let listings = store.listings.load(Ordering::Relaxed);
+    for _ in 0..3 {
+        for (key, expected) in [(&default, None), (&current, Some(1)), (&other, None)] {
+            assert_eq!(decide(key).await, expected);
+        }
+        tokio::time::advance(ROUTING_CACHE_TTL * 60).await;
+        work().await;
+    }
+    assert_eq!(store.listings.load(Ordering::Relaxed), listings);
+    assert_eq!(store.reads.load(Ordering::Relaxed), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn slow_listings_leave_nexus_dispatchable_and_space_out_refreshes() {
     let store = Arc::new(ReactivationStore::default());

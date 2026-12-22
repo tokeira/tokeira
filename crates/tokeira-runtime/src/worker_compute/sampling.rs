@@ -231,7 +231,7 @@ where
 
                     if let Some(row) = tokeira_storage::derive_workflow_dispatch(state, *shard_id)
                         && !row.sticky
-                        && let Some(task) = source.resolve(&row).await?
+                        && let Some((task, _)) = source.resolve(&row).await?
                         && let Some(key) = sample_key_from_queue(&task.queue)
                     {
                         *backlog.entry(key).or_default() += 1;

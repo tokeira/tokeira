@@ -280,14 +280,21 @@ where
     async fn workflow_poller_scaling_decision(
         &self,
         queue: &tokeira_types::QueueKey,
+        normal_queue: Option<&tokeira_types::QueueKey>,
         matched: &tokeira_runtime::PollMatch,
         poll_started: tokio::time::Instant,
         recent_pollers: usize,
         sticky: bool,
     ) -> Option<i32> {
         self.runtime
-            .broker()
-            .poller_scaling_decision(queue, matched, poll_started, recent_pollers, sticky)
+            .workflow_poller_scaling_decision(
+                queue,
+                normal_queue,
+                matched,
+                poll_started,
+                recent_pollers,
+                sticky,
+            )
             .await
     }
 
@@ -466,8 +473,7 @@ where
         recent_pollers: usize,
     ) -> Option<i32> {
         self.runtime
-            .activity_broker()
-            .poller_scaling_decision(queue, matched, poll_started, recent_pollers)
+            .activity_poller_scaling_decision(queue, matched, poll_started, recent_pollers)
             .await
     }
 

@@ -27,7 +27,7 @@ use tokeira_kernel::{
     PendingNexusOperation, WorkerDeploymentVersionRef,
 };
 use tokeira_proto::{conversions::common::failure_to_payload, failure as failure_proto};
-use tokeira_storage::{RunRepository, StoredRoutingConfig};
+use tokeira_storage::{DeploymentTaskQueueType, RunRepository, StoredRoutingConfig};
 use tokeira_types::{
     BuildId, DeploymentId, ExternalPayloadDetail, NamespaceId, Payload, Payloads, RunKey, ShardId,
     TaskQueueName, WorkerComputeTaskType, WorkerIdentity, WorkerTaskClass, WorkerTaskOrigin,
@@ -38,8 +38,12 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     DispatchEligibility, DispatchRateLimits, EffectivePriority, InMemoryTaskQueueConfigStore,
     MATCHING_CALL_TIMEOUT, ROUTING_CACHE_TTL, RoutingSnapshot, TaskQueueConfigKey,
-    TaskQueueConfigKind, TaskQueueConfigStore, lane::LaneHandle, metrics as runtime_metrics,
-    scanner::pick_lane_for_run_key, shard::ShardOwner,
+    TaskQueueConfigKind, TaskQueueConfigStore,
+    lane::LaneHandle,
+    metrics as runtime_metrics,
+    runtime::queue_stats::{PolledVersion, Versions},
+    scanner::pick_lane_for_run_key,
+    shard::ShardOwner,
 };
 
 /// Currently-supported completion-callback token envelope version. Mirrors
@@ -3087,7 +3091,11 @@ impl NexusTaskBroker {
         }
         match self.try_take(&key, named).await {
             NexusTakeOutcome::Ready(task) => {
-                crate::poller_scaling::record_poll_match(began, tokio::time::Instant::now(), None);
+                crate::poller_scaling::record_poll_match(
+                    began,
+                    tokio::time::Instant::now(),
+                    crate::MatchBacklog::default,
+                );
                 return Some(task);
             }
             NexusTakeOutcome::WaitUntil(_)
@@ -3134,7 +3142,7 @@ impl NexusTaskBroker {
                     crate::poller_scaling::record_poll_match(
                         began,
                         tokio::time::Instant::now(),
-                        None,
+                        crate::MatchBacklog::default,
                     );
                     return Some(task);
                 }
@@ -3188,8 +3196,13 @@ impl NexusTaskBroker {
             ))
     }
 
-    /// Nexus offers are sync matches, so only rates can justify scaling up
-    /// (service/matching/physical_task_queue_manager.go:617-624,928-932 @ v1.32.0).
+    /// The scaling decision for a Nexus poll that got a task, or `None` for no
+    /// decision. It reads and waits for no storage.
+    ///
+    /// Nexus offers are sync matches, so only rates can justify scaling up.
+    /// They are divided among versions as other queues' are
+    /// (service/matching/physical_task_queue_manager.go:617-624,928-932 and
+    /// service/matching/task_queue_partition_manager.go:864-886 @ v1.32.0).
     pub async fn poller_scaling_decision(
         &self,
         key: &NexusQueueKey,
@@ -3201,12 +3214,30 @@ impl NexusTaskBroker {
         {
             return Some(decision);
         }
-        let mut inner = self.inner.lock().await;
-        let now = tokio::time::Instant::now();
-        inner
-            .scaling
-            .queue(key, now)
-            .decide(now, recent_pollers, || false)
+        let default = NexusQueueKey::unversioned(key.namespace_id, key.task_queue.clone());
+        let rates = self.inner.lock().await.scaling.admit_decision(
+            &default,
+            key,
+            tokio::time::Instant::now(),
+            recent_pollers,
+        )?;
+        let registry = self
+            .registry
+            .read()
+            .expect("deployment registry lock poisoned")
+            .clone();
+        let versions = Versions::held(
+            registry.as_ref(),
+            key.namespace_id,
+            &key.task_queue,
+            DeploymentTaskQueueType::Nexus,
+        );
+        crate::poller_scaling::decide_by_share(
+            matched,
+            rates,
+            &versions,
+            &PolledVersion::new(key.deployment.as_ref(), key.build_id.as_ref()),
+        )
     }
 
     /// Read each queue's add and dispatch rates, in the order given and at one
@@ -4622,7 +4653,7 @@ mod tests {
         .await;
         assert!(task.is_some());
         let matched = matched.expect("the take records its match");
-        assert_eq!(matched.taken_age, None);
+        assert_eq!(matched.backlog, crate::MatchBacklog::default());
         assert_eq!(
             broker
                 .poller_scaling_decision(&key, &matched, poll_started, 1)

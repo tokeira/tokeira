@@ -266,7 +266,7 @@ Depends on: nothing (no dependencies on other umbrella features).
     - Replace the `Err(Status::unimplemented(...))` stub
     - Extract namespace, schedule_id, conflict_token, new schedule definition via `update_schedule_request_to_edge()`
     - Call `ScheduleStore::update(ns, id, token, updater)` — updater replaces spec, action, policies, state, search_attributes and sets `info.update_time = now`
-    - Map `NotFound` → `NOT_FOUND`. An update with an old token succeeds and changes nothing
+    - Map `NotFound` → `NOT_FOUND`, `StaleConflictToken` → `FAILED_PRECONDITION`
     - Return empty `UpdateScheduleResponse` (upstream proto response is empty; callers use DescribeSchedule to fetch updated state)
     - _Requirements: 4.1, 4.2, 4.3, 4.4, 4.5, 4.6_
 

@@ -1152,13 +1152,6 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `a_year_of_seconds_returns_no_more_times_than_the_buffer_holds` check
       where a long walk runs and how much it keeps.
     - _Requirements: 30.10, 30.11_
-  - [x] 25.6 Acknowledge an update with an old token and drop it
-    - DONE. `an_update_with_an_old_token_is_acknowledged_and_dropped` sends one
-      twice and then the same change with the current token.
-      `two_replacements_share_the_published_token_and_only_the_last_applies`
-      checks that it takes no waiting update's place, and
-      `repeated_schedule_requests_succeed_and_change_nothing` the answers over gRPC.
-    - _Requirements: 30.12_
 
 ## Task Dependency Graph
 

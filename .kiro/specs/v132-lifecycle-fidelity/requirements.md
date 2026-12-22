@@ -1735,8 +1735,8 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    replacement action, whichever request arrived first
    (`service/worker/scheduler/workflow.go:305-335,363-368,841-844,1088-1099 @ v1.32.0`).
    WHEN an update arrives with a nonzero token, THE scheduler SHALL
-   compare it once with the last published token. On mismatch, Requirement
-   30.12 applies. A zero token skips this check.
+   compare it once with the last published token and immediately return
+   `FAILED_PRECONDITION` on mismatch. A zero token skips this check.
    Pending changes SHALL leave that token unchanged. An accepted update
    SHALL survive a token advance at application. For example, two updates
    with the same published token can be accepted during a held start.
@@ -2127,7 +2127,8 @@ driver was stopped from midnight until noon.
    the schedule accepted, THE frontend SHALL answer with success and change
    nothing. It SHALL compare the ID before the conflict token. An empty ID
    repeats nothing. For example, an update that is sent twice with the token it
-   was read with succeeds twice and applies once. The same answers SHALL hold for
+   was read with succeeds twice and applies once. A repeat of an update that was
+   refused for its token SHALL be refused again. The same answers SHALL hold for
    ten minutes after the schedule is deleted, unless a new schedule has taken its
    ID. For example, a create that is sent again after its schedule was deleted
    succeeds, and the schedule stays deleted. Any other patch or update of a
@@ -2154,14 +2155,6 @@ driver was stopped from midnight until noon.
     hold no more times than the buffer has room for. For example, a year of an
     every-second schedule is counted in full and yields at most 1,000 starts,
     while the driver keeps serving other schedules.
-12. WHEN an update carries a conflict token that is neither zero nor the
-    schedule's published one, THE frontend SHALL answer with success and THE
-    scheduler SHALL drop the update and log a warning. For example, a client
-    reads a schedule, another client pauses it, and the first one's update then
-    succeeds and changes nothing, however often it is sent. A describe shows
-    whether an update was applied
-    (`service/frontend/workflow_handler.go:4720-4775` and
-    `service/worker/scheduler/workflow.go:995-999,1311-1316 @ v1.32.0`).
 
 ## Iteration and Feedback Notes
 

@@ -1291,28 +1291,19 @@ the buffer. This follows the default workflow scheduler
 `service/frontend/workflow_handler.go:3879-3887` and
 `service/worker/scheduler/workflow.go:305-335,363-388,715-719,1088-1099 @ v1.32.0`).
 
-**Decision on conflicts.** As in v1.32.0, an update with an old token
-succeeds and is dropped, with a warning in the log. The frontend
-acknowledges the signal before the workflow compares the token, so the
-caller learns of the conflict only from a describe
+**Decision on conflicts.** Tokeira returns `FAILED_PRECONDITION` at
+receipt, because a caller that gets an error can describe the schedule
+and try again, while one whose update is dropped in silence never learns
+of it. A repeat of a refused update is refused too. A nonzero token must equal
+the last published token. Zero bypasses the check. Pending changes do
+not advance it and acceptance is final. For example, two replacements
+presenting the same token during one held start both succeed. Only the
+last full replacement applies and it advances the token once. A pause
+applied in the same wake cannot invalidate it. Temporal's frontend
+acknowledges signal delivery and the workflow tests the token after
+the patch, discarding a conflicting update
 (`service/frontend/workflow_handler.go:4732-4739,4760-4775` and
-`service/worker/scheduler/workflow.go:995-999,1311-1316 @ v1.32.0`).
-
-Tokeira compares the token when the update arrives, with the last
-published token. Zero bypasses the check. An update that passes is not
-compared again. For example, two replacements presenting the same token
-during one held start both pass. Only the last one applies and it
-advances the token once. An update that fails never takes the place of
-one that is waiting. v1.32.0 compares when it applies the update, after
-the patch, so a pause that is ready in the same wake makes it drop an
-update that was current when it was sent
-(`service/worker/scheduler/workflow.go:508-517,779-782,1088-1099 @ v1.32.0`).
-The difference is deliberate, because nothing tells the caller of the
-loss. One case is left that v1.32.0 does not have: its describe waits for
-the changes already sent, and Tokeira's answers with what is published.
-A client that describes a schedule in the moment before its own pause is
-applied reads the old token, and an update it sends after that moment is
-dropped.
+`service/worker/scheduler/workflow.go:508-517,995-1028,1088-1099,1311-1316 @ v1.32.0`).
 
 **Decision on patches.** Tokeira applies every accepted patch in
 receipt order so that a later pause cannot erase an acknowledged trigger
@@ -1818,8 +1809,7 @@ the scheduler workflow continues as new. The shorter list is deliberate: a clien
 repeats a request within seconds, and a list without a bound would grow with every
 change to the schedule. The ID is compared before the conflict token, because the
 first copy of an update moves the token that both copies carry
-(`service/history/api/signalworkflow/api.go:45,88 @ v1.32.0`). An update that is dropped
-for its token leaves its ID there too, so every copy of it gets the same answer.
+(`service/history/api/signalworkflow/api.go:45,88 @ v1.32.0`).
 
 A deleted schedule leaves these IDs behind for ten minutes, in `DeletedSchedules`. A
 repeat of one succeeds and changes nothing, and a create under a new request ID

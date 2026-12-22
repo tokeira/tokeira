@@ -29,7 +29,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 - **ScheduleState**: The proto `temporal.api.schedule.v1.ScheduleState` holding paused flag, notes, and remaining actions for limited-action schedules.
 - **ScheduleInfo**: The proto `temporal.api.schedule.v1.ScheduleInfo` holding action count, missed/skipped counts, running workflows, recent actions, and future action times.
 - **SchedulePatch**: The proto `temporal.api.schedule.v1.SchedulePatch` for operational mutations: trigger immediately, backfill, pause, unpause.
-- **ConflictToken**: An opaque token for optimistic concurrency on schedule updates. Each mutation increments the token; updates with a stale token are dropped.
+- **ConflictToken**: An opaque token for optimistic concurrency on schedule updates. Each mutation increments the token; updates with a stale token are rejected.
 - **OverlapPolicy**: The enum `temporal.api.enums.v1.ScheduleOverlapPolicy` controlling behavior when a new action is due while a previous one is still running (SKIP, BUFFER_ONE, BUFFER_ALL, CANCEL_OTHER, TERMINATE_OTHER, ALLOW_ALL).
 - **CatchupWindow**: The duration within which missed actions (due to server downtime) will be executed on recovery. Defaults to one year; minimum 10 seconds.
 - **ScheduleExecutionEngine**: The background component in `tokeira-runtime` that periodically evaluates schedule specs and triggers workflow starts at the correct times.
@@ -51,7 +51,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 1. THE ScheduleStore SHALL store a `ScheduleEntry` per (namespace_id, schedule_id) pair.
 2. THE ScheduleStore SHALL maintain a conflict token per schedule entry, initialized to a deterministic value on creation.
 3. WHEN a mutation is applied to a schedule entry, THE ScheduleStore SHALL increment the conflict token.
-4. WHEN an update request carries a non-empty conflict token that does not match the current stored token, THE ScheduleStore SHALL drop the update.
+4. WHEN an update request carries a non-empty conflict token that does not match the current stored token, THE ScheduleStore SHALL reject the mutation with a `FAILED_PRECONDITION` error.
 5. WHEN an update request carries an empty conflict token, THE ScheduleStore SHALL apply the update unconditionally (no optimistic concurrency check).
 6. THE ScheduleStore SHALL be safe for concurrent access from multiple gRPC handler threads.
 7. WHEN a schedule entry does not exist for a (namespace_id, schedule_id) pair, THE ScheduleStore SHALL return a `NOT_FOUND` error for describe, update, patch, and delete operations.
@@ -93,7 +93,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 #### Acceptance Criteria
 
 1. WHEN the `update_schedule` endpoint is called with a valid namespace, schedule_id, and new schedule definition, THE handler SHALL replace the schedule's spec, action, policies, and state with the provided values.
-2. WHEN the request carries a non-empty `conflict_token` that does not match the stored token, THE handler SHALL answer with success and change nothing, as `v132-lifecycle-fidelity` Requirement 30.12 states.
+2. WHEN the request carries a non-empty `conflict_token` that does not match the stored token, THE handler SHALL return `FAILED_PRECONDITION`.
 3. WHEN the request carries an empty `conflict_token`, THE handler SHALL apply the update unconditionally.
 4. WHEN the schedule does not exist, THE handler SHALL return `NOT_FOUND`.
 5. WHEN the request includes `search_attributes`, THE handler SHALL update the stored search attributes.

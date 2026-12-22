@@ -700,38 +700,10 @@ async fn a_repeated_change_is_acknowledged_once_applied() {
     f.submit(update(), "update").unwrap().finish().await;
     assert_eq!(f.read(), updated);
     assert_eq!(f.read().info.update_time, updated.info.update_time);
-    f.stop().await;
-}
-
-// service/frontend/workflow_handler.go:4720-4775 and
-// service/worker/scheduler/workflow.go:995-999,1311-1316 @ v1.32.0
-#[tokio::test(start_paused = true)]
-async fn an_update_with_an_old_token_is_acknowledged_and_dropped() {
-    let f = Fixture::new(3600, OverlapPolicy::Skip, |_| {});
-    let mut late = f.read();
-    late.state.notes = "late".into();
-    let pause = SchedulePatch {
-        pause: Some("held".into()),
-        ..Default::default()
-    };
-    f.patch(pause, "pause").await;
-    let update = |replacement: &ScheduleEntry| ScheduleChange::Update {
-        replacement: Box::new(replacement.clone()),
-        replace_attributes: false,
-    };
-    let held = f.read();
-    assert_ne!(held.conflict_token, late.conflict_token);
-    for copy in 1..=2 {
-        tokio::time::advance(StdDuration::from_secs(1)).await;
-        f.submit(update(&late), "late").unwrap().finish().await;
-        let entry = f.read();
-        assert_eq!(entry.state, held.state, "copy {copy}");
-        assert_eq!(entry.conflict_token, held.conflict_token);
-        assert_eq!(entry.info.update_time, None);
-    }
-    late.conflict_token = held.conflict_token;
-    f.submit(update(&late), "current").unwrap().finish().await;
-    assert_eq!(f.read().state.notes, "late");
+    assert_eq!(
+        f.submit(update(), "another").unwrap_err(),
+        ScheduleError::StaleConflictToken
+    );
     f.stop().await;
 }
 

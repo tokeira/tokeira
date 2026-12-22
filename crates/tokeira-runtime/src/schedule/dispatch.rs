@@ -634,11 +634,9 @@ impl ScheduleStore {
     }
 
     /// Accept a signal without waiting for a search, a workflow start or
-    /// the previous wake. A nonzero token names the last published state. An
-    /// update with any other is acknowledged and dropped, as v1.32.0's
-    /// frontend answers before the workflow compares the token. Comparing it
-    /// here, and not again when the update is applied, keeps every update that
-    /// was current when it arrived
+    /// the previous wake. A nonzero token names the last published state.
+    /// Unlike the workflow's later check, this lets the caller refresh
+    /// immediately on conflict and guarantees no second check at application
     /// (service/frontend/workflow_handler.go:4732-4739,4760-4775 and
     /// service/worker/scheduler/workflow.go:995-999,1311-1316 @ v1.32.0).
     ///
@@ -685,28 +683,15 @@ impl ScheduleStore {
         if entry.info.recent_requests.iter().any(|id| id == request_id) {
             return Ok(joined.unwrap_or_default());
         }
-        let conflicts = match &change {
-            ScheduleChange::Update { replacement, .. } => {
-                entry.check_token(&replacement.conflict_token).is_err()
-            }
-            ScheduleChange::Patch(_) => false,
-        };
+        if let ScheduleChange::Update { replacement, .. } = &change {
+            entry.check_token(&replacement.conflict_token)?;
+        }
         if !request_id.is_empty() {
             let recent = &mut entry.info.recent_requests;
             if recent.len() == REQUEST_LIMIT {
                 recent.pop_front();
             }
             recent.push_back(request_id.to_owned());
-        }
-        if conflicts {
-            // The caller is not told, so leave the operator a trace of it
-            // (service/worker/scheduler/workflow.go:996-999 @ v1.32.0).
-            tracing::warn!(
-                namespace_id = ?namespace,
-                schedule_id = %id.0,
-                "dropped a schedule update made from an older version of the schedule"
-            );
-            return Ok(joined.unwrap_or_default());
         }
         entry
             .info

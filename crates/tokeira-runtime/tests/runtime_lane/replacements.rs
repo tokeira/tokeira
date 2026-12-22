@@ -155,7 +155,14 @@ async fn replacement_pair_refusal_and_failure_leave_both_runs_unchanged() -> Res
             .await
             .unwrap_err();
         if mode == 3 {
-            assert_eq!(repo.pair_keys.lock().unwrap().len(), 5);
+            let attempts = repo.pair_keys.lock().unwrap().len();
+            if kind == 2 {
+                // A signal-with-start goes on until its deadline
+                // (`service/history/handler.go:1014-1042 @ v1.32.0`).
+                assert!(attempts > 5, "{attempts}");
+            } else {
+                assert_eq!(attempts, 5);
+            }
             assert!(!error.to_string().contains(&old.run_key.0.to_string()));
             assert!(!error.to_string().contains("injected pair refusal"));
         }

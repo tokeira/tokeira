@@ -259,6 +259,22 @@ fn expected(
     }
 }
 
+/// The call that loses its creates.
+fn losing_call(
+    conflict: WorkflowIdConflictPolicy,
+    reuse: WorkflowIdReusePolicy,
+) -> SignalWithStartRequest {
+    let mut loser = super::super::signal_with_start_request(
+        NamespaceId::new(),
+        WorkflowId("lost-create".into()),
+        ID,
+    );
+    loser.run_key = RunKey::derive(loser.namespace_id, &loser.workflow_id, loser.run_id);
+    loser.conflict_policy = conflict;
+    loser.reuse_policy = reuse;
+    loser
+}
+
 async fn lose_create(
     conflict: WorkflowIdConflictPolicy,
     reuse: WorkflowIdReusePolicy,
@@ -269,14 +285,7 @@ async fn lose_create(
     let case = format!("{conflict:?} {reuse:?} {holding:?} closes={closes} chained={chained}");
     let repo = Arc::new(ExplorationRepo::default());
     let caller = runtime(repo.clone());
-    let mut loser = super::super::signal_with_start_request(
-        NamespaceId::new(),
-        WorkflowId("lost-create".into()),
-        ID,
-    );
-    loser.run_key = RunKey::derive(loser.namespace_id, &loser.workflow_id, loser.run_id);
-    loser.conflict_policy = conflict;
-    loser.reuse_policy = reuse;
+    let loser = losing_call(conflict, reuse);
 
     let run_id = RunId::new();
     let run_key = RunKey::derive(loser.namespace_id, &loser.workflow_id, run_id);
@@ -375,5 +384,91 @@ async fn lost_create_is_answered_from_the_run_that_records_its_request_id() -> R
             }
         }
     }
+    Ok(())
+}
+
+/// Queue a loss of `loser`'s next create to a new run, and return that run.
+fn lose_to(
+    repo: &ExplorationRepo,
+    loser: &SignalWithStartRequest,
+    holding: Holding,
+    closes: bool,
+) -> RunKey {
+    let run_id = RunId::new();
+    let run_key = RunKey::derive(loser.namespace_id, &loser.workflow_id, run_id);
+    let store = repo.inner.clone();
+    let now = loser.now;
+    repo.lose_next_create(
+        commit_winner(repo.inner.clone(), loser.clone(), run_id, None, holding),
+        async move {
+            if closes {
+                let run = store.load_run(run_key).await?;
+                commit(&store, run, terminate(now)).await?;
+            }
+            Ok(())
+        },
+    );
+    run_key
+}
+
+/// A create lost in a late round is answered like one lost in the first
+/// (`service/history/handler.go:1014-1042 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn create_lost_in_a_late_round_is_answered_from_its_winner() -> Result<()> {
+    for earlier in [4, 9] {
+        let repo = Arc::new(ExplorationRepo::default());
+        let caller = runtime(repo.clone());
+        let loser = losing_call(
+            WorkflowIdConflictPolicy::Fail,
+            WorkflowIdReusePolicy::AllowDuplicate,
+        );
+        for _ in 0..earlier {
+            lose_to(&repo, &loser, Holding::Nothing, true);
+        }
+        let winner = lose_to(&repo, &loser, Holding::Start, false);
+        let answer = Box::pin(caller.signal_with_start_workflow(loser)).await?;
+        assert!(
+            matches!(answer, SignalWithStartResult::Signaled { run_key, .. } if run_key == winner),
+            "{earlier}: {answer:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A call that only loses ends with the deadline that v1.32.0 gives a caller
+/// without one (`client/history/client.go:33-34, 288 @ v1.32.0`), and has
+/// paused between its later rounds.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_only_loses_creates_ends_at_its_deadline() -> Result<()> {
+    const RACES: usize = 600;
+    let repo = Arc::new(ExplorationRepo::default());
+    let caller = runtime(repo.clone());
+    let loser = losing_call(
+        WorkflowIdConflictPolicy::UseExisting,
+        WorkflowIdReusePolicy::AllowDuplicate,
+    );
+    for _ in 0..RACES {
+        lose_to(&repo, &loser, Holding::Nothing, true);
+    }
+    let begin = tokio::time::Instant::now();
+    let error = Box::pin(caller.signal_with_start_workflow(loser))
+        .await
+        .expect_err("every create loses");
+    let status = error
+        .downcast_ref::<tonic::Status>()
+        .expect("the call ends with a status");
+    assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+    let elapsed = begin.elapsed();
+    assert!(
+        (30..31).contains(&elapsed.as_secs()),
+        "the call ended after {elapsed:?}"
+    );
+    let unused = repo
+        .create_races
+        .lock()
+        .expect("create-race lock poisoned")
+        .len();
+    let rounds = RACES - unused;
+    assert!((100..500).contains(&rounds), "{rounds} rounds");
     Ok(())
 }

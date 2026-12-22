@@ -60,7 +60,8 @@ pub enum UpdateLifecycleStage {
     Admitted,
     /// The worker accepted the update and an acceptance event is committed.
     Accepted,
-    /// The update reached a terminal success or rejection outcome.
+    /// The update has ended: with a result, a failure, a rejection, or an
+    /// outcome that holds none of them.
     Completed,
 }
 

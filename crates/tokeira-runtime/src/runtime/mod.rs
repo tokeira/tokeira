@@ -133,7 +133,7 @@ mod dsql_tests;
 #[cfg(test)]
 mod lease_fence_tests;
 mod lifecycle;
-pub(crate) use lifecycle::replacement_termination;
+pub(crate) use lifecycle::{replacement_termination, run_records_request, signaled};
 #[cfg(test)]
 mod lost_publication_tests;
 mod membership;

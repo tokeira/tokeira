@@ -444,7 +444,12 @@ the multi-operation contract matches `1.32.0`.
 
 1. WHEN an update is rejected, THE response `link` SHALL be
    `Link.Workflow{namespace, workflow_id, run_id, reason = "Update rejected"}`
-   (`updateworkflow/api.go:277-291 @ v1.32.0`).
+   (`updateworkflow/api.go:277-291 @ v1.32.0`). A worker MAY reject without giving a
+   failure (`service/history/workflow/update/validation.go:92-96 @ v1.32.0`). THE
+   update SHALL then complete with an outcome whose failure is empty, with no text
+   that the worker did not send, and the link SHALL be criterion 2's, since `1.32.0`
+   asks for the failure itself (`service/history/workflow/update/update.go:745-790`;
+   `updateworkflow/api.go:283 @ v1.32.0`).
 2. WHEN an update reaches `ACCEPTED` or `COMPLETED`, THE response `link` SHALL be a
    Request_Id_Ref_Link with the update's request id and
    `WORKFLOW_EXECUTION_UPDATE_ACCEPTED` (`:292-303`;
@@ -1267,7 +1272,22 @@ reused id never starts a second run.
    updating it and compares request ids only when a create fails
    (`signal_with_start_workflow.go:117-151, 175-205 @ v1.32.0`). THE same SHALL hold
    for the signal-with-start that a Nexus operation on the system endpoint makes, but
-   only while the node that handles the delivery still owns the target workflow.
+   only while the node that handles the delivery still owns the target workflow. The
+   refusal decides the answer: a winner that has closed since, with a successor that is
+   current or only reserved, still answers. IF that answer is lost on its way back,
+   THEN the delivery is made again as a new call, and the policies SHALL apply to the
+   workflow's current run, as they do when `1.32.0`'s client repeats the call
+   (`signal_with_start_workflow.go:41-75 @ v1.32.0`): `USE_EXISTING` answers from that
+   run and `TERMINATE_EXISTING` replaces it, so the operation always names the run that
+   the repeated call leaves current.
+5. WHEN a signal-with-start loses a race and has no answer from it, THE call SHALL begin
+   again with its policies, however often that happens, until it has an answer or its
+   deadline passes, and SHALL then fail with `DEADLINE_EXCEEDED`
+   (`service/history/handler.go:1014-1042 @ v1.32.0`). THE deadline SHALL be the
+   caller's, and at most 30 seconds after the call begins
+   (`client/history/client.go:33-34, 287-289 @ v1.32.0`). `1.32.0` begins again at once
+   each time. Tokeira does so five times and then pauses, for at most 64 milliseconds
+   each time, so that a call that only loses doesn't load the store.
 
 ### Requirement 22: Reserved per-namespace task queues on the activity surfaces
 

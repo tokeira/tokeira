@@ -21,7 +21,7 @@ use super::*;
 use crate::{
     VersionReactivation,
     admission::{StartCall, StartRefusedForLoad},
-    lane::OutboundSubmission,
+    lane::{OutboundSubmission, SystemProof},
     outbound::delivery::{committed_by_attempt, system_request_record},
 };
 
@@ -29,6 +29,14 @@ use crate::{
 /// default. Keeping it pinned avoids an operator setting changing API behaviour
 /// (`common/dynamicconfig/constants.go @ v1.31.0`).
 const ENABLE_EAGER_WORKFLOW_START: bool = true;
+
+/// How long a signal-with-start may keep losing races. v1.32.0's frontend gives
+/// its call to the history service at most this long, and less when the caller's
+/// deadline is sooner (`client/history/client.go:33-34, 287-289 @ v1.32.0`).
+const SIGNAL_WITH_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The rounds of a signal-with-start that follow each other without a pause.
+const IMMEDIATE_ROUNDS: u32 = 5;
 
 fn workflow_deletion_termination(request: &DeleteWorkflowRequest) -> TerminateRequest {
     let mut terminate_context = request.request.clone();
@@ -1216,15 +1224,12 @@ where
     ) -> Result<SignalWithStartResult> {
         let mut admitted = false;
         let mut duplicate_signal = None;
-        // The run that beat a system delivery's create in the previous round
-        // and records the operation's request ID.
-        let mut lost_create = None;
         apply_client_cron_signal_backoff(&mut request)?;
-        const MAX_RESOLUTION_ATTEMPTS: usize = 5;
-        for _ in 0..MAX_RESOLUTION_ATTEMPTS {
-            // One refusal gives one answer: a later round that loses nothing
-            // is left to the policies.
-            let winner: Option<RunKey> = lost_create.take();
+        let give_up_at = tokio::time::Instant::now() + SIGNAL_WITH_START_TIMEOUT;
+        let mut round = 0u32;
+        loop {
+            pause_before_round(round, give_up_at).await?;
+            round = round.saturating_add(1);
             let resolution = self
                 .resolve_conflict(
                     request.namespace_id,
@@ -1240,12 +1245,6 @@ where
             // duplicate signal must have passed validation on this running
             // target (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:41-66,319-339
             // and service/history/api/workflow_id_dedup.go:48-76,98-105 @ v1.32.0).
-            //
-            // A create that lost to the recorded run is answered from it under
-            // every policy, open or closed (signal_with_start_workflow.go:291-305
-            // @ v1.32.0). A winner that holds the ID without a dedupe record
-            // meets the policies like any other run. That needs a client to give
-            // an update the request ID that the server made for this operation.
             if let Some(submission) = &outbound
                 && let Some(record) = system_request_record(
                     self.repo.as_ref(),
@@ -1254,31 +1253,25 @@ where
                     &request.request.request_id,
                 )
                 .await?
-                && (winner == Some(record.run_key)
-                    || (record.run_key == request.run_key
-                        && committed_by_attempt(&record, submission.authority))
+                && ((record.run_key == request.run_key
+                    && committed_by_attempt(&record, submission.authority))
                     || matches!(resolution, ConflictResolution::UseExisting { run_key, .. }
                         if run_key == record.run_key && duplicate_signal == Some(run_key)))
             {
-                let run_id = record.run_id;
-                let run_key = record.run_key;
-                let Some(first_execution_run_id) = self
-                    .pick_lane(run_key)
+                let Some(answer) = self
+                    .pick_lane(record.run_key)
                     .observe_system_request(
-                        record,
-                        request.run_key,
-                        winner == Some(run_key),
+                        SystemProof::Recorded {
+                            record: Box::new(record),
+                            proposed: request.run_key,
+                        },
                         submission.clone(),
                     )
                     .await?
                 else {
                     continue;
                 };
-                return Ok(SignalWithStartResult::Signaled {
-                    run_key,
-                    run_id,
-                    first_execution_run_id,
-                });
+                return Ok(answer);
             }
             let incumbent = match resolution {
                 ConflictResolution::Absent | ConflictResolution::ClosedAllowReuse => None,
@@ -1338,7 +1331,7 @@ where
                         CommitResult::CurrentExecutionConflict { .. } => continue,
                         CommitResult::Conflict { reason } => {
                             tracing::warn!(%reason, "signal-with-start signal conflicted");
-                            return Err(anyhow!("signal-with-start signal conflicted"));
+                            continue;
                         }
                     }
                 }
@@ -1431,36 +1424,31 @@ where
                     // that workflow, so a lost replacement has no winner to
                     // answer from and applies the policies again
                     // (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:117-151,175-205 @ v1.32.0).
+                    //
+                    // The refusal itself decides the answer, so it is given
+                    // here. By the next round the winner can have closed, with
+                    // a successor that is current or only reserved.
                     if incumbent.is_none()
                         && let Some(answer) = self
                             .answer_from_create_winner(
                                 existing_run_key,
-                                &request.request.request_id.0,
+                                &request.request.request_id,
+                                outbound.as_ref(),
                             )
                             .await?
                     {
-                        if outbound.is_none() {
-                            return Ok(answer);
-                        }
-                        // A system answer must prove that the delivery still
-                        // holds its lease, so it waits for the guarded
-                        // observation above.
-                        lost_create = Some(existing_run_key);
+                        return Ok(answer);
                     }
                     continue;
                 }
                 CommitResult::Conflict { reason } => {
-                    if incumbent.is_some() {
-                        continue;
+                    if incumbent.is_none() {
+                        tracing::warn!(%reason, "signal-with-start start conflicted");
                     }
-                    tracing::warn!(%reason, "signal-with-start start conflicted");
-                    return Err(anyhow!("signal-with-start start conflicted"));
+                    continue;
                 }
             }
         }
-        Err(anyhow!(
-            "signal-with-start exceeded conflict resolution attempts"
-        ))
     }
 
     /// The answer to a signal-with-start whose create the store refused in
@@ -1479,25 +1467,33 @@ where
     /// always leaves `CommitResult::CurrentExecutionConflict::request_ids`
     /// empty, so code that relied on it would pass over the in-memory store and
     /// do nothing in production.
+    ///
+    /// A delivery to the system endpoint must also prove that its node still
+    /// owns the target workflow, so the winner's lane reads the map there, on
+    /// the image that a commit under both of the delivery's leases confirms.
     async fn answer_from_create_winner(
         &self,
         winner: RunKey,
-        request_id: &str,
+        request_id: &tokeira_types::RequestId,
+        outbound: Option<&OutboundSubmission>,
     ) -> Result<Option<SignalWithStartResult>> {
+        if let Some(submission) = outbound {
+            let proof = SystemProof::LostCreate {
+                winner,
+                request_id: request_id.clone(),
+            };
+            return self
+                .pick_lane(winner)
+                .observe_system_request(proof, submission.clone())
+                .await;
+        }
         // A winner that has been deleted by now leaves the workflow ID free.
         let LoadedRun::Existing(state) = self.repo.load_run(winner).await? else {
             return Ok(None);
         };
-        let start_request_id = self.start_request_id_for_run(&state).await?;
-        Ok(
-            recorded_request(&state, &start_request_id, request_id, None).map(|_| {
-                SignalWithStartResult::Signaled {
-                    run_key: winner,
-                    run_id: state.run_id,
-                    first_execution_run_id: state.first_execution_run_id.unwrap_or(state.run_id),
-                }
-            }),
-        )
+        Ok(run_records_request(self.repo.as_ref(), &state, request_id)
+            .await?
+            .then(|| signaled(&state)))
     }
 
     /// Deliver a client's signal (SignalWorkflowExecution, or a batch
@@ -2259,37 +2255,6 @@ where
         Ok(options)
     }
 
-    /// The request id that authored a run's start event, for start
-    /// deduplication and already-started details.
-    async fn start_request_id_for_run(
-        &self,
-        state: &tokeira_kernel::WorkflowState,
-    ) -> Result<String> {
-        if let Some((id, _)) = state.request_id_infos.iter().find(|(_, info)| {
-            info.event_type == tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
-        }) {
-            return Ok(id.clone());
-        }
-        // Signal-with-start uses one request id for two events. Describe's
-        // signal projection can replace that map entry, so event 1 remains the
-        // authority for start deduplication and already-started details
-        // (service/history/api/workflow_id_dedup.go:238-256; service/history/api/describeworkflow/api.go:295-306 @ v1.32.0).
-        Ok(self
-            .repo
-            .read_history(state.run_key, 0, 1)
-            .await?
-            .first()
-            .and_then(|event| match &event.kind {
-                HistoryEventKind::WorkflowExecutionStarted { request_id, .. }
-                | HistoryEventKind::WorkflowExecutionStartedV2 { request_id, .. }
-                | HistoryEventKind::WorkflowExecutionStartedV3 { request_id, .. } => {
-                    Some(request_id.clone())
-                }
-                _ => None,
-            })
-            .unwrap_or_default())
-    }
-
     // A closed run may still satisfy deduplication or reject reuse. Both
     // answers belong to its successor once the lease has moved, even before
     // the successor can be read (service/history/api/consistency_checker.go:257-272 @ v1.32.0).
@@ -2378,7 +2343,7 @@ where
             let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
                 return Ok(ConflictResolution::Absent);
             };
-            let start_request_id = self.start_request_id_for_run(&state).await?;
+            let start_request_id = read_start_request_id(self.repo.as_ref(), &state).await?;
             if state.status.is_open() {
                 // A start whose request ID this run records is deduplicated
                 // against it before any conflict policy applies
@@ -2426,7 +2391,7 @@ where
         let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
             return Ok(ConflictResolution::Absent);
         };
-        let start_request_id = self.start_request_id_for_run(&state).await?;
+        let start_request_id = read_start_request_id(self.repo.as_ref(), &state).await?;
         if state.status.is_open() {
             if let Some(started_by_request) =
                 recorded_request(&state, &start_request_id, request_id, dedupe_run)
@@ -2518,6 +2483,80 @@ where
             },
         })
     }
+}
+
+/// Wait before another round of a signal-with-start that lost a race, or fail
+/// the call once `give_up_at` has passed.
+///
+/// v1.32.0 repeats the whole call at once for as long as its context lives
+/// (`service/history/handler.go:1014-1042 @ v1.32.0`). A caller's own deadline
+/// drops this future. The first rounds follow each other at once here too; a
+/// call that loses more of them pauses, so that it can't spin on the store.
+async fn pause_before_round(round: u32, give_up_at: tokio::time::Instant) -> Result<()> {
+    let now = tokio::time::Instant::now();
+    if now >= give_up_at {
+        return Err(tonic::Status::deadline_exceeded("context deadline exceeded").into());
+    }
+    if let Some(paused) = round.checked_sub(IMMEDIATE_ROUNDS) {
+        let pause = std::time::Duration::from_millis(1 << paused.min(6));
+        tokio::time::sleep_until(give_up_at.min(now + pause)).await;
+    }
+    Ok(())
+}
+
+/// The answer that reports `state`'s run to a signal-with-start as found, not
+/// started.
+pub(crate) fn signaled(state: &tokeira_kernel::WorkflowState) -> SignalWithStartResult {
+    SignalWithStartResult::Signaled {
+        run_key: state.run_key,
+        run_id: state.run_id,
+        first_execution_run_id: state.first_execution_run_id.unwrap_or(state.run_id),
+    }
+}
+
+/// The request id that authored a run's start event, for start
+/// deduplication and already-started details.
+async fn read_start_request_id<R: RunRepository>(
+    repo: &R,
+    state: &tokeira_kernel::WorkflowState,
+) -> Result<String> {
+    if let Some((id, _)) = state
+        .request_id_infos
+        .iter()
+        .find(|(_, info)| info.event_type == tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED)
+    {
+        return Ok(id.clone());
+    }
+    // Signal-with-start uses one request id for two events. Describe's
+    // signal projection can replace that map entry, so event 1 remains the
+    // authority for start deduplication and already-started details
+    // (service/history/api/workflow_id_dedup.go:238-256; service/history/api/describeworkflow/api.go:295-306 @ v1.32.0).
+    Ok(repo
+        .read_history(state.run_key, 0, 1)
+        .await?
+        .first()
+        .and_then(|event| match &event.kind {
+            HistoryEventKind::WorkflowExecutionStarted { request_id, .. }
+            | HistoryEventKind::WorkflowExecutionStartedV2 { request_id, .. }
+            | HistoryEventKind::WorkflowExecutionStartedV3 { request_id, .. } => {
+                Some(request_id.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_default())
+}
+
+/// Whether the run itself holds `request_id` as its start's, an attached
+/// start's or an update's: what v1.32.0's refusal of a create carries
+/// (`common/persistence/sql/errors.go:10-41 @ v1.32.0`). No later run can take
+/// an ID away from it, unlike the request record, which names one run only.
+pub(crate) async fn run_records_request<R: RunRepository>(
+    repo: &R,
+    state: &tokeira_kernel::WorkflowState,
+    request_id: &tokeira_types::RequestId,
+) -> Result<bool> {
+    let start = read_start_request_id(repo, state).await?;
+    Ok(recorded_request(state, &start, &request_id.0, None).is_some())
 }
 
 /// Whether `state`'s run records `request_id` for start deduplication, and if

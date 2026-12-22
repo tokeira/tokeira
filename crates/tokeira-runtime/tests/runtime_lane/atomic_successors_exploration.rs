@@ -6,6 +6,7 @@
 //! and writes them in one transaction (common/persistence/sql/execution.go:401-439).
 
 use std::{
+    collections::VecDeque,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -382,19 +383,23 @@ struct ExplorationRepo {
     pair_keys: Mutex<Vec<RunKey>>,
     started: Mutex<Option<oneshot::Sender<()>>>,
     start_conflicts: Mutex<Vec<(RunKey, RunKey)>>,
-    create_race: Mutex<Option<CreateRace>>,
+    create_races: Mutex<VecDeque<CreateRace>>,
 }
 
 impl ExplorationRepo {
+    /// Queue a loss: the next create not yet spoken for loses to `winner`.
     fn lose_next_create(
         &self,
         winner: impl Future<Output = Result<()>> + Send + 'static,
         then: impl Future<Output = Result<()>> + Send + 'static,
     ) {
-        *self.create_race.lock().expect("create-race lock poisoned") = Some(CreateRace {
-            winner: Box::pin(winner),
-            then: Box::pin(then),
-        });
+        self.create_races
+            .lock()
+            .expect("create-race lock poisoned")
+            .push_back(CreateRace {
+                winner: Box::pin(winner),
+                then: Box::pin(then),
+            });
     }
 
     fn fail_start(&self, key: RunKey) -> oneshot::Receiver<()> {
@@ -667,10 +672,10 @@ impl RunRepository for ExplorationRepo {
             bail!("injected separate successor start failure");
         }
         let race = if is_start {
-            self.create_race
+            self.create_races
                 .lock()
                 .expect("create-race lock poisoned")
-                .take()
+                .pop_front()
         } else {
             None
         };

@@ -73,6 +73,7 @@ use crate::{
     UpdateRegistry, UpdateResolution,
     broker::ReservedPoller,
     metrics as runtime_metrics,
+    runtime::SignalWithStartResult,
     shard::ShardOwner,
     successor::{SuccessorPlan, build_successor_start},
 };
@@ -247,15 +248,37 @@ struct OutboundMetadataRequest {
     reply: oneshot::Sender<Result<CommitResult>>,
 }
 
+/// Why an existing run may answer a system delivery that commits nothing new.
+#[derive(Clone, Debug)]
+pub(crate) enum SystemProof {
+    /// The operation's request record names the run. `proposed` is the run that
+    /// this delivery would itself start.
+    Recorded {
+        record: Box<RequestRecord>,
+        proposed: RunKey,
+    },
+    /// The store refused this delivery's create in favour of `winner`. The run
+    /// answers if its own request IDs hold `request_id`, whatever its status.
+    LostCreate {
+        winner: RunKey,
+        request_id: tokeira_types::RequestId,
+    },
+}
+
+impl SystemProof {
+    fn run_key(&self) -> RunKey {
+        match self {
+            Self::Recorded { record, .. } => record.run_key,
+            Self::LostCreate { winner, .. } => *winner,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct SystemObservation {
-    record: RequestRecord,
-    proposed: RunKey,
-    /// This call's create lost to the recorded run, which then answers the call
-    /// even once it has closed.
-    lost_create: bool,
+    proof: SystemProof,
     submission: OutboundSubmission,
-    reply: oneshot::Sender<Result<Option<RunId>>>,
+    reply: oneshot::Sender<Result<Option<SignalWithStartResult>>>,
 }
 
 /// One unit of work in a run's queue. Outbound metadata commits share the
@@ -276,7 +299,7 @@ impl std::fmt::Debug for LaneItem {
                 .finish_non_exhaustive(),
             Self::SystemObservation(request) => formatter
                 .debug_tuple("SystemObservation")
-                .field(&request.record.run_key)
+                .field(&request.proof.run_key())
                 .finish(),
             Self::OutboundMetadata(request) => formatter
                 .debug_tuple("OutboundMetadata")
@@ -539,23 +562,19 @@ impl LaneHandle {
         self.send(message, received).await
     }
 
-    /// Queue verification behind earlier commands on this run. The lane
-    /// reads the image after dequeue so its own writes cannot consume the
-    /// observation's OCC budget. A closed target needs policy resolution,
-    /// unless `lost_create` says that this call's create lost to it.
+    /// Answer a system delivery from an existing run while the delivery still
+    /// holds its lease. Queue the check behind earlier commands on this run. The
+    /// lane reads the image after dequeue so its own writes cannot consume the
+    /// observation's OCC budget. `None` leaves the call to the policies.
     pub(crate) async fn observe_system_request(
         &self,
-        record: RequestRecord,
-        proposed: RunKey,
-        lost_create: bool,
+        proof: SystemProof,
         submission: OutboundSubmission,
-    ) -> Result<Option<RunId>> {
+    ) -> Result<Option<SignalWithStartResult>> {
         let (reply, received) = oneshot::channel();
-        self.reserve(record.run_key)?
+        self.reserve(proof.run_key())?
             .enqueue(LaneItem::SystemObservation(Box::new(SystemObservation {
-                record,
-                proposed,
-                lost_create,
+                proof,
                 submission,
                 reply,
             })));
@@ -1454,48 +1473,65 @@ where
     slot
 }
 
-/// Confirm the recorded request without appending history. An outside
-/// writer can still invalidate the target sequence. Keep the same leases
+/// Confirm `proof` without appending history, and return the run's answer. An
+/// outside writer can still invalidate the target sequence. Keep the same leases
 /// and pending attempt through every reload and guarded no-op.
 pub(crate) async fn verify_system_target<R: RunRepository + 'static>(
     repo: &R,
     owner: &Arc<RwLock<ShardOwner>>,
-    record: &RequestRecord,
-    proposed: RunKey,
-    lost_create: bool,
+    proof: &SystemProof,
     submission: &OutboundSubmission,
     max_occ_retries: u32,
-) -> Result<Option<RunId>> {
+) -> Result<Option<SignalWithStartResult>> {
+    let run_key = proof.run_key();
     let home = submission.attempt.acquisition.shard_id;
     submission.attempt.validate(owner)?;
     let _permit = crate::serving_gate::admit(owner, home).await?;
     let mut retries = 0;
     loop {
         submission.attempt.validate(owner)?;
-        let LoadedRun::Existing(target) = repo.load_outbound_source(record.run_key).await? else {
-            anyhow::bail!("system Nexus target unavailable")
+        let target = match (repo.load_outbound_source(run_key).await?, proof) {
+            (LoadedRun::Existing(target), _) => target,
+            // A winner that has been deleted by now leaves the workflow ID free.
+            (LoadedRun::Absent, SystemProof::LostCreate { .. }) => return Ok(None),
+            (LoadedRun::Absent, SystemProof::Recorded { .. }) => {
+                anyhow::bail!("system Nexus target unavailable")
+            }
         };
-        anyhow::ensure!(
-            target.namespace_id == record.namespace_id
-                && target.workflow_id == record.workflow_id
-                && target.run_id == record.run_id
-                && target.transition_seq >= record.first_seen_transition_seq,
-            "system Nexus target record mismatch"
-        );
-        // Only a retransmission can observe its own successful start after
-        // close. A new invocation must apply reuse policy, even when this
-        // attempt recorded the signal (service/history/api/workflow_id_dedup.go:48-76 @ v1.32.0).
-        // That holds for a run found closed at the start of the call. A create
-        // that lost to this run is answered from it whatever its status
-        // (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:291-305 @ v1.32.0).
-        if !target.status.is_open()
-            && !lost_create
-            && !(record.run_key == proposed
-                && crate::outbound::delivery::committed_by_attempt(record, submission.authority))
-        {
-            return Ok(None);
+        match proof {
+            SystemProof::Recorded { record, proposed } => {
+                anyhow::ensure!(
+                    target.namespace_id == record.namespace_id
+                        && target.workflow_id == record.workflow_id
+                        && target.run_id == record.run_id
+                        && target.transition_seq >= record.first_seen_transition_seq,
+                    "system Nexus target record mismatch"
+                );
+                // Only a retransmission can observe its own successful start after
+                // close. A new invocation must apply reuse policy, even when this
+                // attempt recorded the signal (service/history/api/workflow_id_dedup.go:48-76 @ v1.32.0).
+                if !target.status.is_open()
+                    && !(record.run_key == *proposed
+                        && crate::outbound::delivery::committed_by_attempt(
+                            record,
+                            submission.authority,
+                        ))
+                {
+                    return Ok(None);
+                }
+            }
+            // A create that lost to this run is answered from it whatever its
+            // status, and from its own IDs, not from the request record: an
+            // update's ID has no record, and a later start with the same ID
+            // takes the record over
+            // (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:291-305 @ v1.32.0).
+            SystemProof::LostCreate { request_id, .. } => {
+                if !crate::runtime::run_records_request(repo, &target, request_id).await? {
+                    return Ok(None);
+                }
+            }
         }
-        let first = target.first_execution_run_id.unwrap_or(target.run_id);
+        let answer = crate::runtime::signaled(&target);
         let observation = Box::new(tokeira_kernel::Transition {
             expected_seq: target.transition_seq,
             next_state: target,
@@ -1512,7 +1548,7 @@ pub(crate) async fn verify_system_target<R: RunRepository + 'static>(
         submission.attempt.validate(owner)?;
         let result = single_commit(
             repo,
-            record.run_key,
+            run_key,
             home,
             observation,
             Some(submission),
@@ -1523,7 +1559,7 @@ pub(crate) async fn verify_system_target<R: RunRepository + 'static>(
         match result {
             CommitResult::Applied { .. } => {
                 submission.attempt.validate(owner)?;
-                return Ok(Some(first));
+                return Ok(Some(answer));
             }
             CommitResult::Conflict { .. } if retries < max_occ_retries => retries += 1,
             _ => anyhow::bail!("system Nexus target observation conflicted"),
@@ -1681,9 +1717,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                 let result = verify_system_target(
                     repo,
                     shard_owner,
-                    &request.record,
-                    request.proposed,
-                    request.lost_create,
+                    &request.proof,
                     &request.submission,
                     config.max_occ_retries,
                 )

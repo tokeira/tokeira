@@ -183,9 +183,10 @@ pub enum OutboundDeliveryOutcome {
     },
     /// The target verified the selected request under both delivery fences.
     DuplicateVerified {
-        /// Execution whose signal already has this request id.
+        /// Execution that already holds this request id.
         run_id: RunId,
-        /// First sequence recorded for this request.
+        /// A sequence at which the execution held the id: the first one, unless
+        /// the execution holds it without a request record.
         seq: TransitionSeq,
     },
     /// System service error to classify on the caller, independently of transport.

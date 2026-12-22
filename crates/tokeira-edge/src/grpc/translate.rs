@@ -4837,6 +4837,10 @@ pub(super) fn update_message_body(
             let rejection =
                 tokeira_proto::public::temporal::api::update::v1::Rejection::decode(value)
                     .map_err(go_decode_reason)?;
+            // A worker may reject without saying why. v1.32.0 accepts that and
+            // ends the update with a failure outcome that holds no failure
+            // (service/history/workflow/update/validation.go:92-96,
+            // update.go:745-790 @ v1.32.0).
             Ok(tokeira_kernel::UpdateProtocolBody::Rejected {
                 update_id: protocol_instance_id,
                 has_request: rejection.rejected_request.is_some(),
@@ -4844,12 +4848,7 @@ pub(super) fn update_message_body(
                     .failure
                     .as_ref()
                     .map(failure_to_payload)
-                    .unwrap_or_else(|| {
-                        failure_to_payload(&failure_proto::Failure {
-                            message: "update rejected".to_string(),
-                            ..Default::default()
-                        })
-                    }),
+                    .unwrap_or_else(absent_failure_payload),
             })
         }
         _ => {
@@ -10124,6 +10123,13 @@ pub fn update_response_to_proto(
 ) -> workflowservice::UpdateWorkflowExecutionResponse {
     use tokeira_proto::public::temporal::api::update::v1 as update;
 
+    // A rejection without a failure. The client reads an empty failure for it,
+    // as Go writes a oneof whose message is nil.
+    let gave_no_failure = matches!(
+        &resp.outcome,
+        Some(crate::translate::UpdateOutcomeDto::Rejected { failure, .. })
+            if payload_to_optional_failure(failure).is_none()
+    );
     let outcome = match resp.outcome {
         Some(crate::translate::UpdateOutcomeDto::Completed { result, .. }) => {
             Some(update::Outcome {
@@ -10155,15 +10161,16 @@ pub fn update_response_to_proto(
 
     // v1.32.0 selects the workflow link for a completed failure outcome, even
     // when acceptance preceded the failure; stage and outcome are the public
-    // discriminants. An outcome without a value is not a failure, so it links
-    // to the accepted event (service/history/api/updateworkflow/api.go:278-312 @ v1.32.0).
+    // discriminants. It asks for the failure itself, so an outcome without a
+    // value and a rejection without a failure both link to the accepted event
+    // (service/history/api/updateworkflow/api.go:278-312 @ v1.32.0).
     let link = if matches!(
         resp.stage,
         crate::translate::UpdateLifecycleStageDto::Completed
-    ) && outcome
-        .as_ref()
-        .is_some_and(|outcome| matches!(&outcome.value, Some(update::outcome::Value::Failure(_))))
-    {
+    ) && !gave_no_failure
+        && outcome.as_ref().is_some_and(|outcome| {
+            matches!(&outcome.value, Some(update::outcome::Value::Failure(_)))
+        }) {
         Some(proto_common::Link {
             variant: Some(proto_common::link::Variant::Workflow(
                 proto_common::link::Workflow {

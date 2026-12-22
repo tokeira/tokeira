@@ -599,12 +599,25 @@ A signal-with-start consults the map in one place only: when the store refuses i
 create because another run is current. `answer_from_create_winner`
 (`crates/tokeira-runtime/src/runtime/lifecycle.rs`) then loads that run and answers
 from it when `recorded_request` finds the id (Req 21.4). It reads the run, not the
-refusal, whose `request_ids` the DSQL store always leaves empty. A delivery to the
-system endpoint must also prove that its node still owns the target workflow. Its
-answer therefore goes back through `observe_system_request`
-(`crates/tokeira-runtime/src/lane.rs`), whose `lost_create` flag lets a run that has
-closed since answer. A refused replacement of a running workflow never consults the
-map.
+refusal, whose `request_ids` the DSQL store always leaves empty. The call answers in
+the round that the store refused, because by the next one the winner can have closed
+and another run can be current or reserved. A delivery to the system endpoint must
+also prove that its node still owns the target workflow. The winner's lane therefore
+reads the map (`observe_system_request` with `SystemProof::LostCreate`,
+`crates/tokeira-runtime/src/lane.rs`) and answers only once an empty commit under both
+of the delivery's leases has confirmed the state that it read. A refused replacement of
+a running workflow never consults the map.
+
+The delivery's proof on both sides is the request record, except where the run holds
+the id without one: an update's id has no record, and a later start with the same id
+takes the record over. `request_held_by`
+(`crates/tokeira-runtime/src/publisher/outbound/system_nexus.rs`) then finds the id in
+the run itself. No record of the answer is written, so a delivery whose answer was
+lost runs the whole call again (Req 21.4).
+
+`signal_with_start_body` goes round until it has an answer. `pause_before_round` ends
+it at the 30 seconds that `1.32.0` allows, and a caller's own deadline drops the call
+sooner (Req 21.5).
 
 **A4. Links (Req 4, 5).** `grpc/translate.rs` gains two constructors mirroring
 `link_util.go`: `started_event_ref_link(ns, wf, run)` and
@@ -1260,7 +1273,8 @@ Chain_Head.
 ### Property 6: Update response link by outcome
 
 *For any* completed update request, the response link is the `"Update rejected"`
-workflow link when rejected and the `UPDATE_ACCEPTED` request-id link otherwise.
+workflow link when it was rejected with a failure and the `UPDATE_ACCEPTED` request-id
+link otherwise. A rejection without a failure is answered with an empty one.
 
 **Validates: Requirements 4.1, 4.2**
 
@@ -1468,11 +1482,13 @@ when it is the id that started the run, and is otherwise left to the policies.
 *For any* conflict and reuse policy, a signal-with-start whose create loses to
 another run is answered `started = false` from that run, which it leaves unchanged,
 exactly when the run records the call's id other than as a signal's, whether the run
-is open or closed. For example, a run started by the same request id answers the call
+is open, closed or already followed by another run, and however many creates the call
+lost before. For example, a run started by the same request id answers the call
 even after it completes under `REJECT_DUPLICATE`. In every other case
-signal-with-start recognises only the run it is itself creating.
+signal-with-start recognises only the run it is itself creating. A call that only
+loses ends at its deadline.
 
-**Validates: Requirements 21.1, 21.2, 21.3, 21.4**
+**Validates: Requirements 21.1, 21.2, 21.3, 21.4, 21.5**
 
 ### Property 27: Worker reply admission order
 

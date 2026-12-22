@@ -729,6 +729,13 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       Literal bytes pin the stored batch, and a gRPC check follows the outcome
       from the worker's response to the caller, a repeat, a poll and history.
     - _Requirements: 20.13_
+  - [x] 25.3 Answer every lost create on the system endpoint in its own round, and
+    repeat a call that loses until its deadline.
+    - DONE. Property 26 now covers a winner that holds the ID through an update, a
+      winner whose successor is current or reserved, creates lost in later rounds,
+      a call that only loses, and a delivery whose answer is lost. Property 6
+      covers a rejection without a failure.
+    - _Requirements: 4.1, 21.4, 21.5_
 
 ## Task Dependency Graph
 
@@ -758,7 +765,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "12.4": [], "12.5": [], "12.6": ["11.8"], "12.7": ["12.1", "12.2"],
   "12.8": ["12.4"], "12.9": ["12.7"], "12.10": ["12.7"], "12.11": ["12.9"],
   "13.1": [], "13.2": ["13.1"], "13.3": ["13.2"],
-  "25.1": ["1.30"], "25.2": ["1.29"]
+  "25.1": ["1.30"], "25.2": ["1.29"], "25.3": ["25.1"]
 }
 ```
 

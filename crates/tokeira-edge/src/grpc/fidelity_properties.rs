@@ -34,6 +34,10 @@ fn update_response(run: RunId, workflow_id: &str, outcome: u8) -> UpdateWorkflow
             }),
             3 => Some(UpdateOutcomeDto::AcceptedRunClosed),
             4 => Some(UpdateOutcomeDto::RejectedUnprocessed),
+            5 => Some(UpdateOutcomeDto::Rejected {
+                accepted_event_id: 0,
+                failure: tokeira_proto::conversions::common::absent_failure_payload(),
+            }),
             _ => Some(UpdateOutcomeDto::CompletedEmpty {
                 accepted_event_id: 5,
             }),
@@ -150,16 +154,18 @@ proptest! {
     }
 
     // Feature: v132-lifecycle-fidelity, Property 6: update response link by outcome
-    // Completed failures name the workflow; accepted, successful and empty
-    // outcomes name the request's acceptance. A completed update always has an
-    // outcome, which an empty one sets without a value
+    // Completed failures name the workflow. Accepted, successful and empty
+    // outcomes name the request's acceptance, and so does a rejection that
+    // gives no failure, which the client reads as an empty one. A completed
+    // update always has an outcome, which an empty one sets without a value
     // (service/history/api/updateworkflow/api.go:276-311 @ v1.32.0).
     #[test]
-    fn update_link_matches_outcome(outcome in 0u8..6, run in any::<u128>(), namespace in "[a-z]{1,20}", workflow_id in "[a-z]{1,20}", id in "[a-z]{0,32}") {
+    fn update_link_matches_outcome(outcome in 0u8..7, run in any::<u128>(), namespace in "[a-z]{1,20}", workflow_id in "[a-z]{1,20}", id in "[a-z]{0,32}") {
         let run = RunId(Uuid::from_u128(run));
         let response = update_response_to_proto(update_response(run, &workflow_id, outcome), &namespace, &id);
         prop_assert_eq!(response.outcome.is_some(), outcome > 0);
-        prop_assert_eq!(response.outcome == Some(update::Outcome { value: None }), outcome == 5);
+        prop_assert_eq!(response.outcome == Some(update::Outcome { value: None }), outcome == 6);
+        prop_assert_eq!(response.outcome == Some(update::Outcome { value: Some(update::outcome::Value::Failure(Default::default())) }), outcome == 5);
         let link = response.link.unwrap();
         if (2..5).contains(&outcome) {
             let Some(proto_common::link::Variant::Workflow(workflow)) = link.variant else { panic!("workflow link") };
@@ -379,6 +385,15 @@ proptest! {
         let unsupported = crate::grpc::translate::update_message_body("Request", &body.value, "update".into()).unwrap();
         prop_assert_eq!(unsupported, tokeira_kernel::UpdateProtocolBody::Unsupported {
             update_id: "update".into(), message: "Message type *update.Request not supported".into(),
+        });
+
+        // A rejection need not give a failure (update/validation.go:92-96 @ v1.32.0).
+        let rejection = crate::grpc::translate::update_message_body(
+            "Rejection", &update::Rejection::default().encode_to_vec(), "update".into(),
+        ).unwrap();
+        prop_assert_eq!(rejection, tokeira_kernel::UpdateProtocolBody::Rejected {
+            update_id: "update".into(), has_request: false,
+            failure: tokeira_proto::conversions::common::absent_failure_payload(),
         });
 
         // A reset's admitted event carries the request, and the accepted event

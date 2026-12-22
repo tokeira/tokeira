@@ -9,17 +9,17 @@ The plan lands in three code PRs. Each group is test-first: it starts with the t
   measured run showed, on its own, and changes nothing about starts.
 - **Second PR (tasks 4–12, 14 and 15): start admission.** The measurements, the start limit, the checks at the
   new-run points, the refusal, the configuration, the wiring and the metrics.
-- **Third PR (tasks 16–25): the limit acts only on clear overload, and sees it.** Late probes and work in progress
-  count, the wait for an activation slot becomes a signal, and each latency target gets a minimum. A first limit
-  needs five overloaded ticks in a row and ten starts a second, and background work can read whether the engine is
-  overloaded. It is written against the single connection pool of
-  [dsql-healthy-connections](../dsql-healthy-connections/design.md), and lands after it. The offline test of the
-  wait for a slot (task 18.3) runs within the PR. The validation runs (task 13) use this PR's build. The first two
-  finish before it merges, and the third before the release.
+- **Third PR (tasks 16–25): the limit acts only on clear overload, and sees it.** The probe waits behind the whole
+  queue, late probes and work in progress count, and each latency target gets a minimum. A first limit needs five
+  overloaded ticks in a row and ten starts a second, and background work can read whether the engine is overloaded.
+  The wait for an activation slot becomes a signal. It is the last piece (task 22), because the rest lands without
+  it if its test finds no numbers. The PR is written against the single connection pool of
+  [dsql-healthy-connections](../dsql-healthy-connections/design.md), and lands after it. The validation runs
+  (task 13) use this PR's build. The first two finish before it merges, and the third before the release.
 
 Property tests use `proptest`. Properties of pure logic run 256 cases. Properties that drive a runtime or an
-engine run 64, each on a fresh Tokio runtime. No test sleeps or reads a clock: `StartLimit` takes the time as
-an argument, and the tick-loop tests use Tokio's paused time.
+engine run 64, each on a fresh Tokio runtime. No test sleeps: `StartLimit` takes the time as an argument, and the
+tick-loop tests use Tokio's paused time. One test, of the probe, works for 0.2 s of real time (task 16.1).
 
 ## Tasks
 
@@ -373,17 +373,20 @@ an argument, and the tick-loop tests use Tokio's paused time.
       or move its minimum and ceiling in code and in the design's table: readings at rates it can finish stay under
       half the minimum, and readings above that rate exceed the ceiling. If no such values exist, the finding goes
       back to the spec.
-    - _Requirements: 3.1, 3.6, 3.14, 3.16, 5.3_
+    - _Requirements: 3.1, 3.6, 3.14, 3.16, 3.18, 5.3_
   - [ ] 13.3 One overload on DSQL, with 50 connections, in mode `on`
-    - It follows 13.1, 13.2 and 18.3. It needs the owner's yes, with an estimate made that day, because it costs
-      money. The load runs on a second host, against a fresh cluster.
-    - One step: an open-file limit that leaves the engine about 50 connections, and 250 workflows a second for 2
-      minutes.
+    - It follows 13.1, 13.2 and task 22. It needs the owner's yes, with an estimate made that day, because it costs
+      money: about $4 to $5. The load runs on a second host, against a fresh cluster.
+    - An open-file limit leaves the engine about 50 connections. The load is 100 workflows a second for 2 minutes,
+      which it can finish, and then 250 for 2 minutes.
     - Record each second, and keep the file: every signal and target, the waits of each class, the limit, the
       overloaded state, the decision, starts admitted and refused, workflows finished, and their latency.
-    - Name the signal that crosses first and how many seconds after the rate rose, and say how far the limit falls.
-      Expect workflows admitted then to finish, and no poll or completion to be refused. If workflows stop finishing
-      while no signal crosses, the finding goes back to the spec.
+    - From the first step, compare the wait for a slot with half its minimum. It is the only such reading on DSQL.
+    - From the second, name the signal that crosses first and how many seconds after the rate rose, and say how fast
+      and how far the limit falls. Expect workflows admitted then to finish, and no poll or completion to be refused.
+      If workflows stop finishing while no signal crosses, the finding goes back to the spec.
+    - If task 22 left the wait for a slot out, this run waits for that signal: no other is expected to see this
+      overload.
     - _Requirements: 2.1, 3.9, 3.11, 3.13, 3.15, 4.2, 4.3, 4.6, 6.1, 7.8_
 
 - [x] 14. Deferral sweep
@@ -400,26 +403,35 @@ an argument, and the tick-loop tests use Tokio's paused time.
   - DONE — tasks 4–12 and 14 are ticked with their records. The validation runs of task 13 use the third PR's
     build.
 
-- [ ] 16. The probe counts all the time it was late
-  - [ ] 16.1 Property test: Property 19 — the scheduling delay never falls silent
+- [ ] 16. The probe waits behind the whole queue, and counts all the time it was late
+  - [ ] 16.1 Example test: the probe has its turn last
+    - In `tick_tests.rs`, a multi-thread runtime with one worker. A task on it spawns 200 tasks that each work for
+      1 ms, and then takes one turn of the probe. All 200 have run before the probe has its turn, and it reads at
+      least 200 ms.
+    - It fails on today's probe, which has its turn after 60 of them and reads 60 ms.
+    - _Requirements: 3.1, 3.18_
+  - [ ] 16.2 Property test: Property 19 — the scheduling delay never falls silent
     - In `crates/tokeira-runtime/src/admission/`, on the function that turns one turn's lateness into samples.
       Generate turns that are 0 to 10 s late, many of them far later than the target, and ticks 1 to 3 s apart.
       It fails on today's one sample a turn.
     - Tag: `// Feature: load-driven-admission, Property 19: The scheduling delay never falls silent`
     - _Requirements: 3.8, 3.13, 3.14_
-  - [ ] 16.2 Implement it
-    - In `tick.rs`, the probe is due 5 ms after its last turn ended, measures from then, and records one sample for
-      each 5 ms it was late, or one of zero if it was on time. It keeps when it is due where the tick can read it,
-      so that a probe still waiting counts.
+  - [ ] 16.3 Implement it
+    - In `tick.rs`, `probe_once` wakes itself and returns pending, once, in place of `tokio::task::yield_now()`. Say in
+      its comment why: Tokio puts a task woken while it runs at the back of the queue, and `yield_now` does not.
+    - The probe is due 5 ms after its last turn ended, measures from then, and records one sample for each 5 ms it was
+      late, or one of zero if it was on time. It keeps when it is due where the tick can read it, so that a probe still
+      waiting counts.
     - Example test on Tokio's paused clock: a turn 22 ms late leaves 22, 17, 12, 7 and 2 ms.
-    - Rewrite the module comment, which says that the probe takes 200 samples a tick, and the one that says a late
-      probe must not catch up.
-    - This comes before task 13.2, which would otherwise measure a signal that has no value when it matters.
-    - _Requirements: 3.1, 3.13, 3.14, 3.16_
+    - Correct the module comment. It says that a yielded task goes to the back of its worker's queue, which is not so,
+      and that the probe takes 200 samples a tick. Correct the one that says a late probe must not catch up.
+    - This comes before task 13.2, which would otherwise measure a signal that stays low when it matters.
+    - _Requirements: 3.1, 3.13, 3.14, 3.16, 3.18_
 
 - [ ] 17. Work in progress counts, and every commit is timed
   - [ ] 17.1 Property test: Property 21 — work that never ends is seen
-    - Beside Property 6, through the tick loop's own reduction, for each latency signal in turn.
+    - Beside Property 6, through the tick loop's own reduction, for each latency signal in turn. Add the example of
+      one commit that never ends on a node that takes 20 starts a second: the signal has no value.
     - Tag: `// Feature: load-driven-admission, Property 21: Work that never ends is seen`
     - _Requirements: 3.8, 3.9, 3.13_
   - [ ] 17.2 Property test: Property 17 — exactly the commits' and the reads' waits count
@@ -438,96 +450,86 @@ an argument, and the tick-loop tests use Tokio's paused time.
       served at once, leave the p99 of `permit_wait` under 1 ms.
     - _Requirements: 3.1, 3.11, 3.12, 3.13, 7.11_
   - [ ] 17.4 Time every commit once
-    - `do_commit_guarded`, `do_commit_transition_pair`, `persist_new_execution` and `persist_dirty` each begin one
-      timer and count one outcome. Correct the comment on `record_commit_signal` that says every DSQL commit passes
-      through `commit_transition`.
-    - Example tests with the live-database tests: each of the four leaves one sample, a bundle commit leaves one and
+    - `do_commit_guarded`, `do_commit_transition_pair`, `do_commit_successor_fallback`, `do_publish_preparation`,
+      `persist_new_execution` and `persist_dirty` each begin one timer and count one outcome. Correct the comment on
+      `record_commit_signal` that says every DSQL commit passes through `commit_transition`.
+    - Example tests with the live-database tests: each of the six leaves one sample, a bundle commit leaves one and
       not two, a serialization conflict is no failure, and a commit held open counts with its time so far.
     - _Requirements: 3.13, 3.17_
 
-- [ ] 18. The wait for an activation slot
-  - [ ] 18.1 Property test: Property 20 — a run's own queue is not a wait for a slot
-    - In `crates/tokeira-runtime/src/lane/run_queues.rs`, extend the model with a number of slots and a time.
-    - Tag: `// Feature: load-driven-admission, Property 20: A run's own queue is not a wait for a slot`
-    - _Requirements: 3.15, 3.16_
-  - [ ] 18.2 Record it
-    - `RunQueues` keeps when each ready run became ready, from a time its callers pass, and `pop_ready` answers it.
-      The dispatcher records it into the node's `ActivationWaits`. Each tick adds the waits of the runs still in the
-      ready orders. `admission::spawn` takes the `ActivationWaits` with every store.
-    - `activation_wait` joins the signals and is reported like the others.
-    - _Requirements: 3.1, 3.13, 3.15, 3.16, 7.1, 7.2_
-  - [ ] 18.3 The offline test that sets its minimum and ceiling
-    - `activation_wait_separates_load_the_node_can_finish_from_overload`, in
-      `crates/tokeira-runtime/tests/activation_wait_load.rs`, as the design describes it. The in-memory store has no
-      delay of its own, so the test wraps it in one that adds it to each commit. Print the readings of every
-      load on the first run, choose the two numbers by the design's rule, and write them, with the readings behind
-      them, into the code's comments and the design's tables. Then the test checks them.
-    - _Requirements: 3.6, 3.15, 3.16_
-
-- [ ] 19. Targets that an engine which keeps up never reaches
-  - [ ] 19.1 Property test: Property 13 — an engine that keeps up never refuses a start
+- [ ] 18. Targets that an engine which keeps up never reaches
+  - [ ] 18.1 Property test: Property 13 — an engine that keeps up never refuses a start
     - In `crates/tokeira-runtime/src/admission/`, generate work with beginnings and ends, not readings. Up to 1 in 100
       of each signal's samples is slow, without a bound, and any number of starts arrive. Include long quiet spells
-      first, so that the baselines are as low as they can be.
+      first, so that the baselines are as low as they can be, and quiet nodes with one commit that never ends.
     - Tag: `// Feature: load-driven-admission, Property 13: An engine that keeps up never refuses a start`
-    - _Requirements: 3.4, 3.6, 3.10, 3.13, 4.1, 4.12_
-  - [ ] 19.2 Property test: Property 6 — readings follow the signal rules
+    - _Requirements: 3.4, 3.6, 3.8, 3.10, 3.13, 4.1, 4.12_
+  - [ ] 18.2 Property test: Property 6 — readings follow the signal rules
     - Change the reference: no resolution; the work in progress joins the window; fewer than 100 samples give the
-      longest time in progress; the target is held between minimum and ceiling and taken to its bucket's end; a value
-      above its target means that the true one is above it too. Add the two examples of equality: a p99 in the
+      second-longest time in progress; the target is held between minimum and ceiling and taken to its bucket's end; a
+      value above its target means that the true one is above it too. Add the two examples of equality: a p99 in the
       target's own bucket is not above it, and one in the next bucket is.
     - _Requirements: 3.4, 3.5, 3.6, 3.7, 3.8, 3.9, 3.10, 3.13_
-  - [ ] 19.3 Example test: the recorded readings
+  - [ ] 18.3 Example test: the recorded readings
     - Keep the readings of the requirements' *What the signals read* as a table in the test. Each one from an engine
-      that kept up with 10 starts a second or more is at most half its signal's minimum. The healthy 50-connection
-      series, tick by tick at 100 starts a second, never sets a limit. The commit times and waits recorded at 1,000 a
+      that kept up with 10 starts a second or more is at most half its signal's minimum.
+    - Read the healthy series at 100 starts a second from
+      `crates/tokeira-runtime/tests/fixtures/start-admission-healthy-50-connections.csv`, which is there already. Tick
+      by tick, it never sets a limit and never counts as overloaded. The commit times and waits recorded at 1,000 a
       second are above their signals' highest targets.
     - _Requirements: 3.6, 3.9_
-  - [ ] 19.4 Implement the targets
+  - [ ] 18.4 Implement the targets
     - `LatencyHistogram::bucket_end` in `tokeira-observability`. In `signals.rs`, `LatencySpec` loses
       `resolution` and gains `minimum`. Set the constants from the design's *Signals* table, each with its reason
-      and the measurement behind it as its comment.
+      and the measurement behind it as its comment. The wait for a slot gets its two in task 22.
     - _Requirements: 3.3, 3.5, 3.6, 3.8, 3.10_
 
-- [ ] 20. When a limit is set
-  - [ ] 20.1 Property tests: Properties 2 and 3 — the rule and its bounds
-    - Give the reference model the `confirm` and `few_starts` rows, the busiest tick and the lowest limit of 10. Check
-      from the outputs alone that a set follows five overloaded ticks in a row and at least 30 admitted starts in the
-      window, that it is no lower than 0.9 times the busiest tick, and that no cut raises the limit. Generate runs of 1
-      to 8 overloaded ticks, and admitted counts on both sides of 30.
+- [ ] 19. When a limit is set
+  - [ ] 19.1 Property tests: Properties 2 and 3 — the rule and its bounds
+    - Give the reference model the `confirm` and `few_starts` rows, the rates by the time that really passed, the
+      busiest rate and the lowest limit of 10. Check from the outputs alone that a set follows five overloaded ticks in
+      a row and at least 10 admitted starts for each second of the window, that it is 0.9 times the busiest rate or 10,
+      and that no cut raises the limit. Generate runs of 1 to 8 overloaded ticks, ticks from a moment to 5 s apart, and
+      admitted rates on both sides of 10. Add the examples of criteria 4.2 and 4.3.
     - _Requirements: 3.9, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7, 4.8, 4.9, 4.11, 4.12, 4.15_
-  - [ ] 20.2 Property test: Property 18 — one short stall refuses no start
-    - From work with beginnings and ends, as in 19.1. Place the stalls anywhere between two ticks, for every signal and
+  - [ ] 19.2 Property test: Property 22 — late ticks don't stop the cut
+    - Drive the bucket and the rule together, with starts that arrive faster than the limit. It fails on today's
+      `admitted_rate`, which divides by a fixed 3 s.
+    - Tag: `// Feature: load-driven-admission, Property 22: Late ticks don't stop the cut`
+    - _Requirements: 4.2, 4.3_
+  - [ ] 19.3 Property test: Property 18 — one short stall refuses no start
+    - From work with beginnings and ends, as in 18.1. Place the stalls anywhere between two ticks, for every signal and
       several at once.
     - Tag: `// Feature: load-driven-admission, Property 18: One short stall refuses no start`
     - _Requirements: 3.13, 4.2, 4.15, 9.1_
-  - [ ] 20.3 Property test: Property 14 — ten starts a second are never refused
+  - [ ] 19.4 Property test: Property 14 — ten starts a second are never refused
     - Generate any readings, and start times with no more than 10 in any one second. Assert that every start is
       admitted, whether or not a limit is set.
     - Tag: `// Feature: load-driven-admission, Property 14: Ten starts a second are never refused`
     - _Requirements: 4.9, 4.10, 4.11_
-  - [ ] 20.4 Property test: Property 4 — the bucket admits at the limit, with a bounded burst
+  - [ ] 19.5 Property test: Property 4 — the bucket admits at the limit, with a bounded burst
     - Change the bound to `L × T + max(10, 0.1 × L)`, and the tag to the property's name.
     - _Requirements: 2.4, 4.10_
-  - [ ] 20.5 Implement the rule
-    - One constant of 10 starts a second serves the threshold, the lowest limit and the burst. The first limit takes
-      the busiest tick. Add `Decision::Confirm` and `Decision::FewStarts`, labels `confirm` and `few_starts`.
+  - [ ] 19.6 Implement the rule
+    - One constant of 10 starts a second serves the threshold, the lowest limit and the burst. The window keeps each
+      tick's length beside its admitted starts, and `admitted_rate` divides by the lengths. The first limit takes the
+      busiest rate. Add `Decision::Confirm` and `Decision::FewStarts`, labels `confirm` and `few_starts`.
     - _Requirements: 4.2, 4.3, 4.9, 4.10, 4.11, 4.12, 4.15, 7.4_
 
-- [ ] 21. The overloaded state, and what an operator sees
-  - [ ] 21.1 Property test: Property 15 — the overloaded state follows the ticks
+- [ ] 20. The overloaded state, and what an operator sees
+  - [ ] 20.1 Property test: Property 15 — the overloaded state follows the ticks
     - Tag: `// Feature: load-driven-admission, Property 15: The overloaded state follows the ticks`
     - _Requirements: 9.1, 9.2, 9.3, 9.5_
-  - [ ] 21.2 Property test: Property 12 — every decision is reported
+  - [ ] 20.2 Property test: Property 12 — every decision is reported
     - Add the overloaded gauge, the `confirm` and `few_starts` counts, and the log lines at the start and end of an
       overload without a limit. At most one line a tick.
     - _Requirements: 7.1, 7.2, 7.3, 7.4, 7.5, 7.7, 7.8, 7.9, 7.10_
-  - [ ] 21.3 Example tests: mode `off`, and a tick loop that ends
+  - [ ] 20.3 Example tests: mode `off`, and a tick loop that ends
     - Extend `failing_open_opens_a_set_limit` and `dropping_the_tick_loop_opens_a_set_limit`: the engine is overloaded
       before, and is not after, with and without a limit set.
     - An engine in mode `off` hands its background work no start limit, and the work reads it as not overloaded.
     - _Requirements: 9.6, 9.7_
-  - [ ] 21.4 Implement the state
+  - [ ] 20.4 Implement the state
     - `StartLimit::is_overloaded`, one atomic load. The rule keeps `overloaded`, `overloaded_ticks` and
       `healthy_ticks`. The guard lowers the flag when it opens the limit.
     - Register `tokeira_runtime_admission_overloaded`.
@@ -535,13 +537,45 @@ an argument, and the tick-loop tests use Tokio's paused time.
       is not open, change that one call, and the sentences in its spec that say "while the start limit is set".
     - _Requirements: 7.4, 7.7, 7.8, 7.9, 7.10, 9.1, 9.2, 9.3, 9.4, 9.5, 9.6, 9.7_
 
-- [ ] 22. One place a call
-  - [ ] 22.1 Property test: Property 16 — a call takes one place
+- [ ] 21. One place a call
+  - [ ] 21.1 Property test: Property 16 — a call takes one place
     - Beside the lifecycle tests, with a store that makes a call lose a chosen number of races or fail a chosen
       number of commits, and a limit with one place left. In `tokeira-edge`, the same for a create whose fence is
       lost. The code already does this; the test keeps it.
     - Tag: `// Feature: load-driven-admission, Property 16: A call takes one place`
     - _Requirements: 4.13, 4.14_
+
+- [ ] 22. The wait for an activation slot
+  - [ ] 22.1 Property test: Property 20 — a run's own queue is not a wait for a slot
+    - In `crates/tokeira-runtime/src/lane/run_queues.rs`, extend the model with a number of slots and a time.
+    - Tag: `// Feature: load-driven-admission, Property 20: A run's own queue is not a wait for a slot`
+    - _Requirements: 3.15, 3.16_
+  - [ ] 22.2 Example test: an engine with every slot taken
+    - In `crates/tokeira-engine/src/start_admission_tests.rs`, an engine on the in-memory store, with a store hook that
+      holds every commit and Tokio's paused time. Start two more runs than the engine has slots. `activation_wait`
+      reads above its highest target, and the engine becomes overloaded.
+    - It fails on an engine that measures the wait and never hands it to the tick loop.
+    - _Requirements: 3.13, 3.15, 3.16, 9.1_
+  - [ ] 22.3 Record it
+    - `RunQueues` keeps when each ready run became ready, from a time its callers pass, and `pop_ready` answers it.
+      The dispatcher records it into the node's `ActivationWaits`. Each tick adds the waits of the runs still in the
+      ready orders. `admission::spawn` takes the `ActivationWaits` with every store.
+    - `activation_wait` joins the signals and is reported like the others. Add it to the generators of Properties 13,
+      18 and 21.
+    - _Requirements: 3.1, 3.13, 3.15, 3.16, 7.1, 7.2_
+  - [ ] 22.4 The offline tests that set its minimum and ceiling
+    - `activation_wait_separates_load_the_node_can_finish_from_overload`, in
+      `crates/tokeira-runtime/tests/activation_wait_load.rs`, as the design describes it: one test for each of its 36
+      combinations, so that each has its own process and its own time limit. The in-memory store has no delay of its
+      own, so the test wraps it in one that adds it to each commit.
+    - On the first run, print the readings of every load and choose the two numbers by the design's rule. Write them,
+      with the readings behind them, into `LatencySpec`'s comments and the design's tables. Then the tests check them.
+    - _Requirements: 3.6, 3.15, 3.16_
+  - [ ] 22.5 If no two numbers meet the rule
+    - Take the signal out of this PR, and land the rest. Tasks 16 to 21 don't depend on it, and an engine that refuses
+      healthy starts should not wait for it.
+    - Report the readings. The signal, its criteria and this task go back to the design as a change of their own.
+    - _Requirements: 3.6, 3.15_
 
 - [ ] 23. Test engines and documents
   - [ ] 23.1 Every test engine in the default mode
@@ -556,8 +590,11 @@ an argument, and the tick-loop tests use Tokio's paused time.
       overloaded state, the new gauge and the `confirm` and `few_starts` labels. Add what an operator reads when
       `overloaded` is 1, from the design's *What an operator reads*. In
       [065-runtime-auto-tune](../../../docs/architecture/065-runtime-auto-tune.md), the new gauge and signal.
-    - In [dsql-healthy-connections](../dsql-healthy-connections/design.md), *Class admission*: say that
-      `permit_wait` takes the waits of `commit` and `read` alone, those given up and those still going on included.
+    - In dsql-healthy-connections, say that `permit_wait` takes the waits of `commit` and `read` alone, those given up
+      and those still going on included. In its [design](../dsql-healthy-connections/design.md): *Owning
+      relationships*, the paragraph on the permit wait in *Class admission*, and the decision on how the classes take
+      turns, which says that longer visibility waits can make the start limit refuse starts. In its
+      [requirements](../dsql-healthy-connections/requirements.md): the note *The start limit*, which says the same.
     - _Requirements: 3.12, 3.13, 7.8, 9.4_
 
 - [ ] 24. Checkpoint: third PR green
@@ -592,12 +629,12 @@ an argument, and the tick-loop tests use Tokio's paused time.
   "15": ["14"],
   "16": ["15"],
   "17": ["15"],
-  "18": ["17"],
-  "19": ["16", "17", "18"],
+  "18": ["16", "17"],
+  "19": ["18"],
   "20": ["19"],
-  "21": ["20"],
-  "22": ["15"],
-  "23": ["19", "20", "21"],
+  "21": ["15"],
+  "22": ["17", "18", "20"],
+  "23": ["18", "19", "20", "22"],
   "24": ["16", "17", "18", "19", "20", "21", "22", "23"],
   "13": ["24"],
   "25": ["13", "24"]
@@ -613,7 +650,7 @@ an argument, and the tick-loop tests use Tokio's paused time.
   connection, so a limit could be set beside connections nobody uses. The lookup of a start's search attributes
   would still wait as `projection`, where no signal counts it. And the pool rewrites `ClassAdmission::acquire`, so
   recording the waits before it means writing that part twice.
-- **What the runs may change.** Tasks 13.1, 13.2 and 18.3 set or move the minimums and the ceilings of the scheduling
+- **What the runs may change.** Tasks 13.1, 13.2 and 22.4 set or move the minimums and the ceilings of the scheduling
   delay and of the wait for a slot, by the rule in the design's *How a minimum is chosen*. Task 13.3 may do the same
   for the others. The window, the five ticks, the cut, the cooldown, the raise, the reopen, the ten starts a second
   and the burst are fixed by the requirements, and a run that argues against one of them goes back to the spec, not

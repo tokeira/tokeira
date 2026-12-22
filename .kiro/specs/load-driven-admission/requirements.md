@@ -29,7 +29,7 @@ This spec makes three changes:
    little less than it was managing. It raises the limit only while the limit is turning starts away. Once a
    minute passes without a refusal, the limit goes away. A few milliseconds of delay are not overload: each
    latency signal has a lowest target, at least twice what was measured on an engine that kept up with 10 starts
-   a second or more. One short stall is not overload either.
+   a second or more. One short stall is not overload either, on a node with room to catch up after it.
 3. **Task polls lose their count.** A parked poll holds a stream and a waiter, not runtime state or a DSQL
    session, so a count of them says little about load. The only cap left is the operator's emergency cap, and
    a poll over it is refused at once.
@@ -74,11 +74,12 @@ cross-node exchange.
   serves it, at the point where its id and conflict policies have decided it will create a new run, activity
   execution or Nexus operation execution. A call that returns, attaches to or signals an
   existing run is not a new-run start.
-- **Tick**: one second. The engine reads its load signals once a tick.
+- **Tick**: one reading of the load signals. The engine takes one a second. When the CPU is busy a tick can come
+  late, and then it covers all the time since the tick before it.
 - **Window**: the latest three ticks.
 - **Load signal**: a measurement inside the engine's own process that shows how far behind it is falling. For
-  example: how late the runtime's tasks start after they are woken, or how long a durable transition takes to
-  commit.
+  example: how long a task at the back of the runtime's queue waits for its turn, or how long a durable
+  transition takes to commit.
 - **Activation slot**: permission to work on one run's commands. The lanes of a node share a fixed number of them
   ([lane-run-concurrency](../lane-run-concurrency/requirements.md)).
 - **Ready run**: a run that has commands to work on and waits for an activation slot. A run whose commands are
@@ -99,7 +100,9 @@ cross-node exchange.
   and 60 ticks in a row have been healthy. The start limit can stay open throughout.
 - **Start limit**: the most new-run starts a second the engine admits. It is either *open* (no limit) or *set*
   to a rate.
-- **Admitted rate**: new-run starts admitted a second, averaged over the window.
+- **Admitted rate**: the new-run starts admitted in the window, divided by the time its ticks really took.
+- **Busiest tick**: the tick of the window with the most admitted starts a second, each tick's starts divided by the
+  time that really passed since the tick before it.
 - **Too few starts**: an admitted rate below 10 starts a second.
 - **Cut**: setting the start limit from open, or lowering it.
 - **Binding tick**: a tick in which the start limit refused at least one new-run start, or would have in
@@ -121,12 +124,14 @@ cross-node exchange.
   refuses.
 - While the start limit is open, every new-run start is admitted. It stays open, at any rate of starts, as long
   as 99 in 100 of the commits, waits and wake-ups in each window stay within their targets. It also stays open
-  through one short stall, such as a database that stops answering for 0.8 s, and on an overloaded engine with
-  too few starts to be the cause.
+  on an overloaded engine with too few starts to be the cause, and through one short stall. How short depends on
+  how busy the node is. With half its connections in use, a database that stops answering for 0.5 s costs no
+  start. With 90% in use, the work that piled up keeps the node behind for seconds, and a limit can follow.
 - A set limit is never below 10 starts a second.
-- A refused start is refused at once, writes nothing, and gets the overloaded refusal. SDKs retry it after a
-  backoff: the Go SDK retries RESOURCE_EXHAUSTED, and the Rust SDK's client waits longer for it than for other
-  errors (see *Evidence*).
+- A start never waits for a place. A refused one has written nothing and gets the overloaded refusal. It has made
+  its reads by then, and when every connection is in use those reads wait like any other. SDKs retry a refused
+  start after a backoff: the Go SDK retries RESOURCE_EXHAUSTED, and the Rust SDK's client waits longer for it than
+  for other errors (see *Evidence*).
 - Every load signal is measured in process, and measures only what a client's start would share. A backlog of
   visibility writes or housekeeping refuses no start.
 - An engine that is stuck reads as overloaded. Work that has not ended counts with the time it has taken so far,
@@ -178,14 +183,17 @@ Code inspected at `e87dbcbc`. Function names are the stable anchors.
 | A p99 is the upper end of its histogram bucket, a whole number of microseconds. Buckets are up to 12.5% wide. | `LatencyHistogram::p99`, `bucket_upper_bound` in [latency.rs](../../../crates/tokeira-observability/src/latency.rs) |
 | The rule that sets, cuts, raises and opens the limit. | `Rule::tick` in [admission/mod.rs](../../../crates/tokeira-runtime/src/admission/mod.rs) |
 | The probe takes one sample, and starts the next 5 ms after it was due. The later it runs, the fewer samples it leaves: fewer than 100 in a window once it runs more than about 25 ms late each time. | `run_probe`, `probe_once` in [admission/tick.rs](../../../crates/tokeira-runtime/src/admission/tick.rs) |
+| The probe waits with Tokio's `yield_now`. The worker sets such a task aside and runs it again after at most 61 more turns, however many tasks are ready. With 200 ready tasks of 1 ms on one worker it waited 60 ms. A task that wakes itself goes to the back of the queue, and waited 200 ms. | `probe_once`; in tokio 1.51.6, `src/task/yield_now.rs`, `Context::maintenance` and `park_internal` in `src/runtime/scheduler/multi_thread/worker.rs`, and `Handle::yield_now` in `handle.rs` beside it |
+| The admitted rate is the window's starts divided by a fixed 3 s, however late its ticks came. With ticks 1.11 s apart, 0.9 times that rate is no lower than the limit, and the limit is not cut. | `admitted_rate`, `Rule::tick` |
 | A signal with fewer than 100 samples in the window has no value, and counts as within its target. | `LatencySignal::read` |
 | Waits for a connection go into one measurement, whatever the operation's class. A wait is recorded when the connection is granted; a caller that gives up records nothing. When each caller still waiting began is kept too, by class, and used only for a warning after 5 s. | `ClassAdmission::acquire`, `ClassAdmission::admitted`, `ClassPressure` in [dsql/connection.rs](../../../crates/tokeira-storage/src/dsql/connection.rs) |
 | A start reads the workflow id's current run as class `read`, and commits as class `commit`. A standalone activity's start uses the same two. | `do_resolve_execution`, `do_find_latest_run` in [run_repository/load.rs](../../../crates/tokeira-storage/src/dsql/run_repository/load.rs); `do_commit_guarded` in [run_repository/commit.rs](../../../crates/tokeira-storage/src/dsql/run_repository/commit.rs); [chasm_node.rs](../../../crates/tokeira-storage/src/dsql/chasm_node.rs) |
 | A start with custom search attributes first looks up each of them, one read for each, as class `projection`. | `admit` in [search_attribute_admission.rs](../../../crates/tokeira-edge/src/search_attribute_admission.rs); `resolve_attr` in [dsql_store.rs](../../../crates/tokeira-projection/src/dsql_store.rs) |
 | A commit's time includes its wait for a connection. | `do_commit_guarded` |
-| Only a commit of one run's transition is timed. A commit that closes a run and starts its successor is not, nor is one that creates or changes a standalone activity. | `record_commit_signal` in [run_repository/mod.rs](../../../crates/tokeira-storage/src/dsql/run_repository/mod.rs); `do_commit_transition_pair` in [run_repository/pair.rs](../../../crates/tokeira-storage/src/dsql/run_repository/pair.rs); `persist_new_execution`, `persist_dirty` in [chasm_node.rs](../../../crates/tokeira-storage/src/dsql/chasm_node.rs) |
+| Only a commit of one run's transition is timed. These are not: a commit that closes a run and starts its successor, one that closes a run and reserves its successor for later, one that publishes a run written in parts, and one that creates or changes a standalone activity. | `record_commit_signal` in [run_repository/mod.rs](../../../crates/tokeira-storage/src/dsql/run_repository/mod.rs); `do_commit_transition_pair` in [run_repository/pair.rs](../../../crates/tokeira-storage/src/dsql/run_repository/pair.rs); `do_commit_successor_fallback` in [run_repository/successor.rs](../../../crates/tokeira-storage/src/dsql/run_repository/successor.rs); `do_publish_preparation` in [preparation/publish.rs](../../../crates/tokeira-storage/src/dsql/run_repository/preparation/publish.rs); `persist_new_execution`, `persist_dirty` in [chasm_node.rs](../../../crates/tokeira-storage/src/dsql/chasm_node.rs) |
 | A node has as many activation slots as lanes or, if that is more, as connections its process may hold. The in-memory store has no such number, so its engine has one slot a lane, 32 by default. | `node_activation_bound` in [lane.rs](../../../crates/tokeira-runtime/src/lane.rs) |
 | A run waits for a slot in its lane's ready order. How long is not measured. The lane's queue-wait histogram runs from a command's arrival, so it also holds the time a command waits behind its own run's earlier ones. | `dispatch`, `record_lane_queue_wait` in [lane.rs](../../../crates/tokeira-runtime/src/lane.rs); `RunQueues` in [lane/run_queues.rs](../../../crates/tokeira-runtime/src/lane/run_queues.rs) |
+| A start resolves its workflow id, one or more reads, before it asks for its place. | `resolve_conflict`, then `admit_new_run`, in [runtime/lifecycle.rs](../../../crates/tokeira-runtime/src/runtime/lifecycle.rs) |
 | A call asks for its place once and keeps it through a lost start race or a failed commit. | `admit_new_run` in [runtime/lifecycle.rs](../../../crates/tokeira-runtime/src/runtime/lifecycle.rs); `start_activity` in [chasm_activity.rs](../../../crates/tokeira-edge/src/chasm_activity.rs) |
 
 **Behaviour in v1.32.0:**
@@ -227,8 +235,8 @@ Code inspected at `e87dbcbc`. Function names are the stable anchors.
   refused none, and a workflow took 312 / 1,387 ms.
 
 **What the signals read.** Each value is a p99 over the window unless it says otherwise. The waits for a
-connection cover all five classes together. Work still in progress is in none of them, and each probe of the
-scheduling delay counts once, however late it was.
+connection cover all five classes together. Work still in progress is in none of them. Each probe of the
+scheduling delay counts once, however late it was, and waited behind at most 61 other tasks.
 
 - **Few starts, in memory.** The functional corpus ran on a debug build.
   - The scheduling delays logged were between 2.0 and 10.2 ms (18 readings, median 2.6 ms). The engine was then
@@ -240,7 +248,8 @@ scheduling delay counts once, however late it was.
   - With 50 connections, the scheduling delay was at most 1.3 ms.
   - A commit took between 36.9 and 213.0 ms, and up to 360.4 ms in the engine's first seconds.
   - With thousands of connections, an operation waited under 1 ms for one. With 50, it waited between 32.8 and
-    53.2 ms, and up to 131.1 ms in the first seconds.
+    53.2 ms, and up to 131.1 ms in the first seconds. One run's readings, second by second, are kept in
+    [start-admission-healthy-50-connections.csv](../../../crates/tokeira-runtime/tests/fixtures/start-admission-healthy-50-connections.csv).
 - **Overloaded, on DSQL.** The same engine was offered 1,000 workflows a second and completed 197.
   - In the last minute half the commits took more than 0.9 s, and their p99 was 20.3 s. The mean over the whole
     step was 2.0 s. Of 375,031 commits, at most two failed.
@@ -321,7 +330,8 @@ so that my SDK backs off and retries without code of mine.
    aborted (`service/history/api/multioperation/api.go @ v1.32.0`).
 3. THE overloaded refusal of a new-run start SHALL carry the message
    `The server is at capacity; retry the start after a backoff.`
-4. THE Engine SHALL refuse a new-run start without waiting.
+4. THE Engine SHALL NOT make a new-run start wait for a place under the start limit. The start's own reads come
+   before that point, and can wait for a connection.
 5. WHEN the Engine refuses a new-run start, THE Engine SHALL have written nothing for it.
 
 ### Requirement 3: Load signals
@@ -332,7 +342,7 @@ tune a rate or a limit by hand.
 #### Acceptance Criteria
 
 1. THE Engine SHALL include among its load signals:
-   - how late the runtime's tasks start after they are woken;
+   - how long a task at the back of the runtime's queue waits for its turn, the scheduling delay;
    - how long a ready run waits for an activation slot;
    - how long a durable transition takes to commit;
    - how long a commit or a read waits for a DSQL connection;
@@ -345,10 +355,11 @@ tune a rate or a limit by hand.
    more than its ceiling. For example, a commit baseline of 36.9 ms gives a target of 750 ms, the minimum, and
    one of 500 ms gives 1 s.
 7. THE Engine SHALL set an error-ratio signal's target to 1%.
-8. IF a load signal has fewer than 100 samples in the window, THEN THE Engine SHALL take the longest time so far
-   among what a latency signal has in progress as its value, and SHALL treat a signal with nothing in progress, or
-   an error-ratio signal, as within its target. For example, 40 commits that have all been under way for 10 s
-   give a commit time of 10 s, and four commits that ended in the window give none.
+8. IF a load signal has fewer than 100 samples in the window, THEN THE Engine SHALL take the second-longest time so
+   far among what a latency signal has in progress as its value, and SHALL treat a signal with fewer than two pieces
+   of work in progress, or an error-ratio signal, as within its target. For example, 40 commits that have all been
+   under way for 10 s give a commit time of 10 s. One commit stuck on a dead connection gives none, and neither do
+   four commits that ended in the window.
 9. WHEN at least one load signal's value is above its target, THE Engine SHALL treat that tick as overloaded.
 10. IF a latency signal's value equals its target, or its measurement cannot tell the two apart, THEN THE Engine
     SHALL treat that signal as within its target.
@@ -368,7 +379,10 @@ tune a rate or a limit by hand.
     each other and not for a slot.
 16. THE Engine SHALL measure the scheduling delay and the wait for an activation slot whatever its store.
 17. THE Engine SHALL time each of these commits once: one run's transition, a closing run together with its
-    successor, and the creation or change of a standalone activity.
+    successor or with a reservation for it, the publication of a run written in parts, and the creation or change
+    of a standalone activity.
+18. THE scheduling-delay probe SHALL wait behind every task that was ready on its worker before it. For example,
+    behind 200 ready tasks that each run for 1 ms on one worker, it reads at least 200 ms.
 
 ### Requirement 4: The start limit
 
@@ -379,11 +393,14 @@ an overload costs some clients a retry instead of costing every workflow its lat
 
 1. WHILE the start limit is open, THE Engine SHALL admit every new-run start.
 2. WHEN a tick is at least the fifth overloaded tick in a row, while the start limit is open and the admitted rate
-   is at least 10 starts a second, THE Engine SHALL set the start limit to 0.9 times the starts admitted in the
-   window's busiest tick, or to 10 starts a second if that is more. For example, if the last three ticks admitted
-   0, 0 and 300 starts, the limit is 270 a second.
+   is at least 10 starts a second, THE Engine SHALL set the start limit to 0.9 times the rate of the window's
+   busiest tick, or to 10 starts a second if that is more. For example, if the last three ticks took a second each
+   and admitted 0, 0 and 300 starts, the limit is 270 a second. If the last one took 1.5 s, its rate is 200 and the
+   limit is 180.
 3. WHEN a tick is overloaded while the start limit is set and the last cut was at least 6 seconds earlier, THE
-   Engine SHALL cut the start limit to 0.9 times the admitted rate, if that is lower than the limit.
+   Engine SHALL cut the start limit to 0.9 times the admitted rate, if that is lower than the limit. For example, a
+   limit of 100 that let in 450 starts over three ticks of 1.5 s is cut to 90, because 450 starts in 4.5 s are 100
+   a second.
 4. WHILE the last cut was less than 6 seconds earlier, THE Engine SHALL NOT cut the start limit.
 5. THE Engine SHALL NOT cut a set start limit to less than half of its value before the cut.
 6. WHEN a tick is healthy and binding, THE Engine SHALL raise the start limit by the larger of one start a
@@ -404,7 +421,8 @@ an overload costs some clients a retry instead of costing every workflow its lat
 14. WHEN an admitted call ends without creating a run, THE Engine SHALL still count it as admitted. A client's
     retry is a new call and asks for a place of its own.
 15. WHILE fewer than five ticks in a row have been overloaded, THE Engine SHALL NOT set an open start limit. For
-    example, a database that stops answering for 0.8 s and then recovers causes no refusal.
+    example, a database that stops answering for 0.5 s and then recovers causes no refusal on a node that had half
+    its connections in use.
 
 ### Requirement 5: Admission modes
 

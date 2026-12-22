@@ -9077,7 +9077,10 @@ impl WorkflowService {
                             namespace_id: ctx.namespace_id()?,
                             deployment_name: DeploymentName(deployment.0.clone()),
                             build_id: tokeira_storage::BuildId(build_id.0.clone()),
-                            task_queue: req.task_queue.clone(),
+                            task_queue: registered_queue(
+                                &req.task_queue,
+                                req.normal_task_queue.as_deref(),
+                            ),
                             task_queue_type: DeploymentTaskQueueType::Activity,
                             identity: req.worker_identity.clone(),
                         },

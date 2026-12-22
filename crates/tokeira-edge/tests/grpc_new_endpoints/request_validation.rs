@@ -3164,38 +3164,82 @@ fn deployment_poll(build: &str, queue: &str) -> Request<PollWorkflowTaskQueueReq
 }
 
 /// A worker's sticky queue counts as the normal task queue that it belongs to, so
-/// it isn't one of the version's task queues and takes no place among them.
+/// it isn't one of the version's task queues and takes no place among them. This
+/// holds for every type of task (`common/tqid/task_queue_id.go:180-185 @ v1.32.0`).
 #[tokio::test(start_paused = true)]
 async fn a_sticky_poll_registers_its_normal_task_queue() {
-    let sticky_poll = |build: &str| {
-        let mut poll = deployment_poll(build, "one-workers-cache");
-        let queue = poll.get_mut().task_queue.as_mut().unwrap();
-        queue.kind = enums::TaskQueueKind::Sticky as i32;
-        queue.normal_name = QUEUE.into();
-        poll
-    };
-    let normal = VersionTaskQueue {
-        name: QUEUE.into(),
-        task_queue_type: DeploymentTaskQueueType::Workflow,
-    };
+    async fn poll(grpc: &WorkflowServiceGrpc, build: &str, kind: DeploymentTaskQueueType) {
+        let task_queue = Some(TaskQueue {
+            name: "one-workers-cache".into(),
+            kind: enums::TaskQueueKind::Sticky as i32,
+            normal_name: QUEUE.into(),
+        });
+        let (namespace, identity) = ("default".into(), build.into());
+        let deployment_options = Some(worker_deployment_options("d", build));
+        match kind {
+            DeploymentTaskQueueType::Workflow => {
+                let poll = worker_poll(PollWorkflowTaskQueueRequest {
+                    namespace,
+                    task_queue,
+                    identity,
+                    deployment_options,
+                    ..Default::default()
+                });
+                grpc.poll_workflow_task_queue(poll).await.unwrap();
+            }
+            DeploymentTaskQueueType::Activity => {
+                let poll = worker_poll(workflowservice::PollActivityTaskQueueRequest {
+                    namespace,
+                    task_queue,
+                    identity,
+                    deployment_options,
+                    ..Default::default()
+                });
+                grpc.poll_activity_task_queue(poll).await.unwrap();
+            }
+            DeploymentTaskQueueType::Nexus => {
+                let poll = worker_poll(workflowservice::PollNexusTaskQueueRequest {
+                    namespace,
+                    task_queue,
+                    identity,
+                    deployment_options,
+                    ..Default::default()
+                });
+                grpc.poll_nexus_task_queue(poll).await.unwrap();
+            }
+            DeploymentTaskQueueType::Unspecified => unreachable!("not a type of poll"),
+        }
+    }
 
-    // The version already has as many task queues as it may have.
+    // The version already has as many task queues as it may have, among them the
+    // normal one for these two types.
     let (grpc, store, key) = full_deployment().await;
     let full = store.load_deployment(&key).await.unwrap().unwrap();
-    grpc.poll_workflow_task_queue(sticky_poll("b2"))
-        .await
-        .unwrap();
-    let polled = store.load_deployment(&key).await.unwrap().unwrap();
-    assert_eq!(polled.versions, full.versions);
+    for kind in [
+        DeploymentTaskQueueType::Workflow,
+        DeploymentTaskQueueType::Activity,
+    ] {
+        poll(&grpc, "b2", kind).await;
+        let polled = store.load_deployment(&key).await.unwrap().unwrap();
+        assert_eq!(polled.versions, full.versions, "{kind:?}");
+    }
 
     // A worker's sticky poll can arrive before its poll of the normal queue.
-    let (grpc, store) = deployment_queues().await;
-    grpc.poll_workflow_task_queue(sticky_poll("b3"))
-        .await
-        .unwrap();
-    let record = store.load_deployment(&key).await.unwrap().unwrap();
-    let registered = &record.versions[&BuildId("b3".into())].polled_task_queues;
-    assert_eq!(registered.iter().collect::<Vec<_>>(), [&normal]);
+    for task_queue_type in [
+        DeploymentTaskQueueType::Workflow,
+        DeploymentTaskQueueType::Activity,
+        DeploymentTaskQueueType::Nexus,
+    ] {
+        let (grpc, store) = deployment_queues().await;
+        poll(&grpc, "b3", task_queue_type).await;
+        let record = store.load_deployment(&key).await.unwrap().unwrap();
+        let registered = &record.versions[&BuildId("b3".into())].polled_task_queues;
+        let normal = VersionTaskQueue {
+            name: QUEUE.into(),
+            task_queue_type,
+        };
+        assert_eq!(registered.iter().collect::<Vec<_>>(), [&normal]);
+    }
 }
 
 #[tokio::test(start_paused = true)]

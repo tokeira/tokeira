@@ -56,6 +56,10 @@ poll, whichever version its workflow ID routes to.
 1.7 WHEN a start is pinned to a version and reserves that version's poll THEN its started event names no target version,
 where the event of a published task names the queue's.
 
+1.8 WHEN an Update-with-Start starts a workflow AND hands its first workflow task to a waiting poll THEN the task
+arrives without the update. A second task brings the update if the first leaves the workflow open. If the first task
+closes the workflow, the workflow never handles the update, and its caller learns that the workflow closed.
+
 ### Expected Behavior (Correct)
 
 2.1 WHILE a start holds a poll's reservation THE poll SHALL take no workflow task and no query, and SHALL wait for the
@@ -85,6 +89,10 @@ start of a published task records, all from the reading of the routing that chos
 
 2.8 A start SHALL choose its poll without reading storage. IF its node doesn't hold the queue's current routing in
 memory, THEN THE start SHALL reserve no poll, and publication SHALL route the task.
+
+2.9 WHEN an Update-with-Start hands its first workflow task to a waiting poll THE task SHALL carry the update, as it does
+when the task is published. This also holds for a start that replaces a running workflow
+(`service/history/api/multioperation/api.go:235-283 @ v1.32.0`).
 
 ### Unchanged Behavior (Regression Prevention)
 

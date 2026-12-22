@@ -340,10 +340,15 @@ async fn a_start_after_a_cutover_leaves_the_old_workers_poll_waiting() {
 
 #[tokio::test(start_paused = true)]
 async fn every_client_start_reserves_the_current_versions_poll() {
-    for call in ["start", "terminate-existing", "update-with-start"] {
+    for call in [
+        "start",
+        "terminate-existing",
+        "update-with-start",
+        "terminate-existing with an update",
+    ] {
         let f = Fixture::new().await;
         f.set_current(Some("blue")).await;
-        if call == "terminate-existing" {
+        if call.starts_with("terminate-existing") {
             f.start(f.request("client")).await;
             let _incumbent = f.poll_now(Some("blue")).await.expect("incumbent's task");
         }
@@ -362,6 +367,9 @@ async fn every_client_start_reserves_the_current_versions_poll() {
                 f.runtime.start_workflow_with_policy(request).await.unwrap();
             }
             _ => {
+                if call.starts_with("terminate-existing") {
+                    request.conflict_policy = WorkflowIdConflictPolicy::TerminateExisting;
+                }
                 let update_request = RequestContext::unattributed(request.now);
                 f.runtime
                     .execute_multi_operation(
@@ -382,6 +390,13 @@ async fn every_client_start_reserves_the_current_versions_poll() {
         assert_eq!(
             f.state(run_key).await.transition_seq.0,
             HANDED_OVER,
+            "{call}"
+        );
+        // The worker that waited receives the update with the task.
+        let updates = f.runtime.update_registry().take_task_updates(&task.token);
+        assert_eq!(
+            updates.len(),
+            usize::from(call.contains("update")),
             "{call}"
         );
         f.stop([unversioned]).await;

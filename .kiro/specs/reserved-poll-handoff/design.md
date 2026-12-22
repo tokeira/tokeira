@@ -52,6 +52,9 @@ The reservation takes its queue from the start request: the pin if there is one,
 instead looks up the queue's routing for the run it publishes. Two rules decide one question, and only the second knows
 about current and ramping versions.
 
+A workflow task's updates are chosen when a commit starts the task. The choice was made for the command that starts a
+published task and for a completion that starts the next one, but not for a start that starts its own first task.
+
 ## Correctness Properties
 
 Property 1: A reserved poll delivers its start's task
@@ -117,6 +120,10 @@ In the start's lane:
   "Waiting workflow and activity tasks" in the `v132-worker-deployments` design).
 - **Handing over.** Before replying, the lane builds the started task from the committed state, with its execution
   home's epoch, and hands it to the poll. A start that didn't commit returns the reservation through the publisher.
+- **The update.** After the commit, and before it hands the task over, the lane has the update registry choose the
+  updates of a first task that an Update-with-Start has started. `UpdateRegistry::commit_workflow_task` does this for
+  every task that a commit starts, and only for updates that the committed state has admitted. A start that replaces a
+  running workflow commits two runs, so the lane asks once for each.
 - **The publisher.** `DispatchPublisher` gains `reserve_start_poller` and `return_start_poller`. The runtime's
   publisher implements them on the broker and the registry; by default they reserve nothing and drop what they are given.
 - **Eager starts.** An eager start's worker is part of its request, so its task goes to that worker whatever the
@@ -170,10 +177,10 @@ fails. Without the return on a lost home, the lost-home test fails, and with eve
 test of Requirement 3.5 fails.
 
 For Property 4, runtime tests with a registry and paused time run each start with a poll waiting and without one. They
-cover a cutover while an old worker waits, every client call that may reserve, a ramp over many workflow IDs, pins, and
-history and versioning state compared field by field. Another checks that a start on a node without the routing in memory
-reserves nothing and still reaches the right version. A gRPC test repeats the cutover through the public calls. All but
-the test of a queue with no current version fail before the change.
+cover a cutover while an old worker waits, every client call that may reserve and the update that it brings, a ramp over
+many workflow IDs, pins, and history and versioning state compared field by field. Another checks that a start on a node
+without the routing in memory reserves nothing and still reaches the right version. A gRPC test repeats the cutover
+through the public calls. All but the test of a queue with no current version fail before the change.
 
 ### Preservation Checking
 

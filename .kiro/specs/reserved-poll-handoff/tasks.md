@@ -45,3 +45,8 @@
   - DONE. Publication, discovery and the reservation share `routed_queue`. A polled start and a reserved one share
     `resolve_start_versions`.
   - _Requirements: 2.6, 2.7, 2.8_
+
+- [x] 12. Give the waiting worker the update of the Update-with-Start whose task it receives
+  - DONE. The test of every client call checks the updates of the task. Its two cases with an update fail before the
+    change.
+  - _Requirements: 1.8, 2.9_

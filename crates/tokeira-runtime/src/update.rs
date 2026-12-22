@@ -361,6 +361,11 @@ impl UpdateRegistry {
                 return;
             }
             tokeira_kernel::Command::WorkflowTaskStarted(_) => false,
+            // A start that hands its first task to a waiting poll starts that task in
+            // its own commit, and no `WorkflowTaskStarted` follows. v1.32.0 admits the
+            // update before the start is written, so the first task always carries it
+            // (`service/history/api/multioperation/api.go:235-283 @ v1.32.0`).
+            tokeira_kernel::Command::StartAndUpdate(_) => false,
             tokeira_kernel::Command::WorkflowTaskCompleted(request)
             | tokeira_kernel::Command::WorkflowTaskCompletedWithRetry { request, .. }
             | tokeira_kernel::Command::WorkflowTaskCompletedWithCron { request, .. }

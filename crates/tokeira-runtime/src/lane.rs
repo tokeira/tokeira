@@ -2205,6 +2205,13 @@ async fn run_activation_with_cache<K, R, P, C>(
                                         workflow_timeout_tracking,
                                         wft_timeout_tracking,
                                     );
+                                    // The replacing start may have started its first task for
+                                    // a reserved poll. Select that task's updates now, as for
+                                    // the run that this message names, before the hand-over.
+                                    if let Some(command) = message.replacement.as_deref() {
+                                        update_registry
+                                            .commit_workflow_task(&state, command, None, false);
+                                    }
                                     let published = if message.replacement_reply.is_some() {
                                         publisher.publish_committed(&state, home, &dispatch).await
                                     } else {

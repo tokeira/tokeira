@@ -78,8 +78,8 @@ pub struct ForwardedBatchTarget {
 #[async_trait]
 pub trait BatchTargetForwarder: fmt::Debug + Send + Sync + 'static {
     /// Apply `target` on the node at `owner`, within `limit`. An error is that of the
-    /// operation there, or `ServiceUnavailable` when the call itself got no such
-    /// answer: another attempt then looks the owner up again.
+    /// operation there, or `RemoteRouteUnsupported` when the call itself got no such
+    /// answer: the caller then looks the owner up again.
     async fn apply(
         &self,
         owner: &str,

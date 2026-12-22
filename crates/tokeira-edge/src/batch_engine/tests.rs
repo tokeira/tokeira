@@ -17,7 +17,7 @@ use tokeira_storage::{
     BatchCursor, BatchOperationKey, BatchOperationRecord, BatchOperationRepository, InMemoryStore,
     LeaseAfterWrite, LeaseClaim, NewBatchOperation, RecordWrite, StoredBatchRequest,
 };
-use tokeira_types::{EventPrincipal, NamespaceId};
+use tokeira_types::{EventPrincipal, NamespaceId, ShardEpoch, ShardId};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -203,6 +203,41 @@ async fn only_the_frontend_client_retries_an_internal_answer() {
             client == BatchClient::Frontend,
             "{client:?}"
         );
+    }
+}
+
+/// While no node answers for a target's workflow, its shard may be moving. One attempt
+/// then goes on looking for the owner, whatever the operation.
+#[tokio::test(start_paused = true)]
+async fn an_attempt_looks_for_an_owner_until_its_deadline() {
+    let away: [fn() -> EdgeError; 2] = [
+        || EdgeError::RemoteRouteUnsupported {
+            target: "dead:7233".to_owned(),
+        },
+        || EdgeError::NotShardOwner {
+            bundle_id: ShardId(3),
+            current_epoch: ShardEpoch::ZERO,
+            current_owner_node_id: None,
+        },
+    ];
+    for client in [BatchClient::Frontend, BatchClient::Sdk] {
+        for error in away {
+            for (back, calls, found) in [(20, 10, true), (40, 13, false)] {
+                let (pace, _ended) = alone();
+                let began = Instant::now();
+                let made = Cell::new(0);
+                let result =
+                    call_with_client_retry(client, began + ITEM_ATTEMPT_TIMEOUT, &pace, |_| {
+                        made.set(made.get() + 1);
+                        let owned = began.elapsed() >= Duration::from_secs(back);
+                        std::future::ready(if owned { Ok(()) } else { Err(error()) })
+                    })
+                    .await
+                    .expect("the batch goes on");
+                assert_eq!((made.get(), result.is_ok()), (calls, found), "{client:?}");
+                assert!(began.elapsed() < ITEM_ATTEMPT_TIMEOUT);
+            }
+        }
     }
 }
 

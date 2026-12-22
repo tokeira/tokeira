@@ -153,12 +153,13 @@ impl BatchTargetForwarder for RemoteBatchTargets {
         limit: Duration,
     ) -> EdgeResult<()> {
         match self.call(owner, target, limit.min(BATCH_TIMEOUT)).await {
-            Ok(response) => decode_response(response),
+            Ok(response) => decode_response(owner, response),
             // Nothing here is an answer of the operation. The owner may have gone, or
-            // not know the method, and the next attempt looks for it again.
-            Err(error) => Err(EdgeError::ServiceUnavailable(format!(
-                "a batch target did not reach its workflow's owner: {error}"
-            ))),
+            // not know the method, so the batch looks for it again.
+            Err(error) => {
+                tracing::debug!(%error, owner, "a batch target did not reach its workflow's owner");
+                Err(without_owner(owner))
+            }
         }
     }
 }
@@ -197,7 +198,7 @@ fn encode_response(applied: Option<EdgeResult<()>>) -> wire::ApplyBatchTargetRes
     let (outcome, refusal) = match applied {
         None => (wire::BatchTargetOutcome::NotWorked, None),
         Some(Ok(())) => (wire::BatchTargetOutcome::Applied, None),
-        Some(Err(EdgeError::RemoteRouteUnsupported { .. })) => {
+        Some(Err(EdgeError::RemoteRouteUnsupported { .. } | EdgeError::NotShardOwner { .. })) => {
             (wire::BatchTargetOutcome::NotOwner, None)
         }
         Some(Err(error)) => {
@@ -222,18 +223,23 @@ fn encode_response(applied: Option<EdgeResult<()>>) -> wire::ApplyBatchTargetRes
     }
 }
 
-/// Turn the owner's answer back into what the operation would have answered here, so
+/// The node at `owner` didn't answer as the owner of the target's workflow.
+fn without_owner(owner: &str) -> EdgeError {
+    EdgeError::RemoteRouteUnsupported {
+        target: owner.to_owned(),
+    }
+}
+
+/// Turn the answer of `owner` back into what the operation would have answered here, so
 /// that the same rules decide on another attempt.
-fn decode_response(response: wire::ApplyBatchTargetResponse) -> EdgeResult<()> {
+fn decode_response(owner: &str, response: wire::ApplyBatchTargetResponse) -> EdgeResult<()> {
     let outcome = wire::BatchTargetOutcome::try_from(response.outcome);
     match (outcome, response.refusal) {
         (Ok(wire::BatchTargetOutcome::Applied), None) => Ok(()),
         (Ok(wire::BatchTargetOutcome::Refused), Some(refusal)) => Err(refused(refusal)),
-        // The next attempt looks for the owner again. If it is the batch that moved, the
-        // lease stops the work here.
-        (outcome, _) => Err(EdgeError::ServiceUnavailable(format!(
-            "a workflow's owner declined a batch target: {outcome:?}"
-        ))),
+        // The batch looks for the owner again. If it is the batch that moved, the lease
+        // stops the work here.
+        _ => Err(without_owner(owner)),
     }
 }
 

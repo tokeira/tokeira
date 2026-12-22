@@ -59,6 +59,35 @@ impl EdgeRouter for OddsElsewhere {
     }
 }
 
+/// The owner of the odd workflows is dead, and this node takes them over at `at`.
+struct OddsMoveHere {
+    at: Instant,
+}
+
+#[async_trait]
+impl EdgeRouter for OddsMoveHere {
+    async fn route_workflow(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &str,
+    ) -> EdgeResult<RouteTarget> {
+        if Instant::now() < self.at {
+            let dead = OddsElsewhere("dead:7233".to_owned());
+            return dead.route_workflow(namespace_id, workflow_id).await;
+        }
+        Ok(RouteTarget::Local)
+    }
+
+    async fn route_task_queue(
+        &self,
+        _namespace_id: NamespaceId,
+        _task_queue: &str,
+        _task_kind: TaskKind,
+    ) -> EdgeResult<RouteTarget> {
+        Ok(RouteTarget::Local)
+    }
+}
+
 fn peer() -> Arc<PeerOfferEndpoint> {
     let material = PeerMaterial::generate().expect("material");
     Arc::new(PeerOfferEndpoint::new(
@@ -155,16 +184,21 @@ async fn an_owner_applies_only_what_a_running_batch_asks_for() {
     for refused in [&later, &other_life, &unknown] {
         let answer = calls.apply(&owner, refused, limit).await;
         assert!(
-            matches!(answer, Err(EdgeError::ServiceUnavailable(_))),
+            matches!(answer, Err(EdgeError::RemoteRouteUnsupported { .. })),
             "{answer:?}"
         );
     }
     cluster.store.lapse_batch_operation_lease(&key("job")).await;
-    let answer = calls.apply(&owner, &asked, limit).await;
-    assert!(
-        matches!(answer, Err(EdgeError::ServiceUnavailable(_))),
-        "{answer:?}"
-    );
+    let gone = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let nobody = gone.local_addr().expect("address").to_string();
+    drop(gone);
+    for node in [&owner, &nobody] {
+        let answer = calls.apply(node, &asked, limit).await;
+        assert!(
+            matches!(&answer, Err(EdgeError::RemoteRouteUnsupported { target }) if target == node),
+            "{answer:?}"
+        );
+    }
     assert_eq!(b.runtime.calls().len(), 1);
 }
 
@@ -206,6 +240,25 @@ async fn a_batch_that_ends_waits_for_no_other_node() {
         assert!(began.elapsed() < Duration::from_millis(100));
         assert_eq!(cluster.touched(&a.runtime), names(0..1));
     }
+}
+
+/// When a node dies, its workflows belong to nobody until the leases of its shards
+/// lapse. A batch waits for them, and no target fails.
+#[tokio::test(start_paused = true)]
+async fn a_batch_outwaits_the_move_of_a_shard() {
+    let (cluster, targets) = Cluster::with_workflows(20).await;
+    let began = Instant::now();
+    let moved = Duration::from_secs(60);
+    let router = Arc::new(OddsMoveHere { at: began + moved });
+    let a = cluster
+        .node_with("a", RecordingRuntime::default(), router, |host| host)
+        .await;
+    a.start(listed("job", signal(), targets))
+        .await
+        .expect("start");
+    a.finish().await;
+    assert_eq!(a.progress("job").await, (State::Completed, 20, 20, 0));
+    assert!(began.elapsed() < moved + Duration::from_secs(5));
 }
 
 /// A target whose owner can't be reached is retried like any other, and fails by

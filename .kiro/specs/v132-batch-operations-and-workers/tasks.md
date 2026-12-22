@@ -410,6 +410,8 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - DONE. `a_batch_reaches_the_workflows_of_other_nodes`,
       `an_owner_applies_only_what_a_running_batch_asks_for`,
       `a_batch_that_ends_waits_for_no_other_node`,
+      `a_batch_outwaits_the_move_of_a_shard`,
+      `an_attempt_looks_for_an_owner_until_its_deadline`,
       `a_target_without_a_reachable_owner_fails_alone`, `a_busy_owner_lets_calls_wait` and
       `answers_keep_their_meaning_across_nodes`.
   - [x] 6.7 Share one pace while the node is overloaded

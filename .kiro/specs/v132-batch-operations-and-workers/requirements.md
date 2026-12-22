@@ -826,8 +826,12 @@ workflows. It keeps a Batch_Record, and one node at a time works it under a leas
     apply the operation. THE other node SHALL first check in the store that the batch is
     running, is the same life of that job ID, and is worked under the lease the call
     names. The call names the batch and the target and says nothing about the operation,
-    so no caller can have a node do what no client asked for. WHEN the other node can't
-    be reached, the attempt fails with a Retryable_Item_Error.
+    so no caller can have a node do what no client asked for. WHILE no node answers as
+    the workflow's owner, THE attempt SHALL look for the owner again until its 30 seconds
+    end, whatever the operation, with the waits of Requirement 5.9 for a terminate. It
+    then fails with a Retryable_Item_Error. Example: a node dies, and its shards belong to
+    nobody for 30 seconds. A signal batch that meets their workflows waits, and none of
+    them counts as a failure.
 13. A batch SHALL act with the authority checked when it was started, with no further
     check. WHERE events carry principals, those of a batch SHALL name the server itself
     (type `temporal`, name `internal`), as `1.32.0`'s batcher calls through the internal

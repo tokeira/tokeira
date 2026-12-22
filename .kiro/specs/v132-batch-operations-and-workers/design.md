@@ -309,7 +309,17 @@ retried. When it is another node, the target is sent there
   requests of the 16 batches it read last, so that a large request isn't read for every
   target.
 - **Answers.** A refusal arrives with its status and message, and is classified as if it
-  had been made here. A node that can't be reached is `UNAVAILABLE`, which is retried.
+  had been made here.
+- **No owner.** When a node dies, its shards belong to nobody until their leases lapse, 30
+  seconds after the last renewal. An attempt that reaches no owner therefore looks again
+  after 400 ms, 800 ms and so on up to 3 seconds, until its own 30 seconds end. With 51
+  attempts a target outwaits an absence of over 20 minutes. The frontend client's single
+  retry, which other errors get, would use up all attempts in about 10 seconds. `1.32.0`
+  also gives such a call longer: its history client, its frontend and the batcher's
+  client each repeat it (`common/util.go:42-53, 338-374 @ v1.32.0`). The cost is that a
+  target whose owner never returns holds one of the batch's five places for those 20
+  minutes, as a refused terminate does in `1.32.0`. A stop still ends the batch within a
+  second.
 
 #### One pace under load
 
@@ -620,7 +630,8 @@ waits between them equal the reference: for terminate and cancel, a wait of 200 
 before the n-th retry, each capped at one tenth of the time left when the call began and
 at least 200 ms, and no call at or after the 30-second deadline; for any other operation,
 at most two calls 200 ms apart; any answer the client does not retry ends the attempt at
-once.
+once. (A call that reaches no owner is retried as in
+[Targets on other nodes](#targets-on-other-nodes), whatever the operation.)
 
 **Validates: Requirements 5.9**
 

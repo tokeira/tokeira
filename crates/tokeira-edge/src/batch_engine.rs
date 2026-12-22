@@ -177,8 +177,7 @@ impl BatchClient {
         match error {
             EdgeError::LaneOverloaded(_)
             | EdgeError::PersistenceLimitExceeded
-            | EdgeError::ServiceUnavailable(_)
-            | EdgeError::RemoteRouteUnsupported { .. } => true,
+            | EdgeError::ServiceUnavailable(_) => true,
             EdgeError::ForwardedStatus(status) => match status.code() {
                 tonic::Code::Unavailable => true,
                 tonic::Code::Internal => self == Self::Frontend,
@@ -193,6 +192,22 @@ impl BatchClient {
             _ => false,
         }
     }
+}
+
+/// Whether no node answered for the target's workflow, because its shard has no owner
+/// or its owner can't be reached.
+///
+/// When a node dies, its shards belong to nobody until their leases lapse, 30 seconds
+/// after the last renewal. The frontend client's one retry would spend all 51 attempts
+/// in about 10 seconds, and every workflow of that node would count as a failure. So an
+/// attempt goes on looking for the owner, with the SDK's waits, whatever the operation.
+/// v1.32.0 also gives such a call longer: its history client, its frontend and the
+/// batcher's client each repeat it (`common/util.go:42-53, 338-374 @ v1.32.0`).
+fn is_without_owner(error: &EdgeError) -> bool {
+    matches!(
+        error,
+        EdgeError::RemoteRouteUnsupported { .. } | EdgeError::NotShardOwner { .. }
+    )
 }
 
 /// Make one attempt's call, retrying a load refusal as `client` would, until
@@ -235,19 +250,20 @@ where
         // time, holds that against no target.
         deadline += asked.elapsed();
         let result = call(deadline).await;
-        match &result {
-            Err(error) if client.retries(error) => {}
+        let without_owner = match &result {
+            Err(error) if is_without_owner(error) => true,
+            Err(error) if client.retries(error) => false,
             _ => return Some(result),
-        }
+        };
         retries += 1;
-        let wait = match client {
-            BatchClient::Sdk => CLIENT_RETRY_INITIAL_INTERVAL
+        let wait = if without_owner || client == BatchClient::Sdk {
+            CLIENT_RETRY_INITIAL_INTERVAL
                 .saturating_mul(2u32.saturating_pow(retries))
-                .min(longest_wait),
-            BatchClient::Frontend if retries < FRONTEND_CLIENT_MAX_ATTEMPTS => {
-                CLIENT_RETRY_INITIAL_INTERVAL
-            }
-            BatchClient::Frontend => return Some(result),
+                .min(longest_wait)
+        } else if retries < FRONTEND_CLIENT_MAX_ATTEMPTS {
+            CLIENT_RETRY_INITIAL_INTERVAL
+        } else {
+            return Some(result);
         };
         if Instant::now() + wait >= deadline {
             return Some(result);

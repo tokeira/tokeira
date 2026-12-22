@@ -8,6 +8,7 @@ use http_body_util::{BodyExt, Full};
 use proptest::prelude::*;
 use prost::Message;
 use tokeira_auth::peer::{PeerMaterial, PeerVerifier};
+use tokeira_types::{ShardEpoch, ShardId};
 use tokio::sync::Semaphore;
 use tonic::{body::Body, codegen::Service};
 
@@ -183,7 +184,7 @@ proptest! {
         };
         let response = encode_response(Some(Err(error)));
         prop_assert!(response.encoded_len() <= super::super::workflow_offer::MAX_OFFER_RESPONSE_BYTES);
-        let read = decode_response(response).expect_err("a refusal");
+        let read = decode_response("there:7233", response).expect_err("a refusal");
         prop_assert_eq!(matches!(read, EdgeError::LaneOverloaded(_)), overloaded);
     }
 }
@@ -227,29 +228,35 @@ async fn a_busy_owner_lets_calls_wait() {
     }
 }
 
-/// Only what the operation answered counts against a target as such. Whatever else
-/// comes back is retried after another look for the owner.
+/// Only what the operation answered counts against a target as such. Anything else
+/// means that the owner wasn't found there.
 #[test]
 fn answers_keep_their_meaning_across_nodes() {
-    let read = |applied| decode_response(encode_response(applied));
+    let decode = |response| decode_response("there:7233", response);
+    let read = |applied| decode(encode_response(applied));
     assert!(read(Some(Ok(()))).is_ok());
     for error in [
         read(None),
         read(Some(Err(EdgeError::RemoteRouteUnsupported {
             target: "elsewhere".to_owned(),
         }))),
-        decode_response(wire::ApplyBatchTargetResponse::default()),
-        decode_response(wire::ApplyBatchTargetResponse {
+        read(Some(Err(EdgeError::NotShardOwner {
+            bundle_id: ShardId(3),
+            current_epoch: ShardEpoch::ZERO,
+            current_owner_node_id: None,
+        }))),
+        decode(wire::ApplyBatchTargetResponse::default()),
+        decode(wire::ApplyBatchTargetResponse {
             outcome: wire::BatchTargetOutcome::Refused as i32,
             refusal: None,
         }),
-        decode_response(wire::ApplyBatchTargetResponse {
+        decode(wire::ApplyBatchTargetResponse {
             outcome: 99,
             refusal: None,
         }),
     ] {
         assert!(
-            matches!(error, Err(EdgeError::ServiceUnavailable(_))),
+            matches!(&error, Err(EdgeError::RemoteRouteUnsupported { target }) if target == "there:7233"),
             "{error:?}"
         );
     }

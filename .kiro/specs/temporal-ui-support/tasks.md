@@ -69,7 +69,7 @@ deletion portions of Tasks 8 and 13 while preserving the historical completion r
   - [x] 4.3 Implement `get_cluster_info` edge method and gRPC handler
     - Add `get_cluster_info(&self, headers: &HeaderMap) -> EdgeResult<ClusterInfo>` to `WorkflowService`
     - Delegate to `self.operator_api.cluster_info()`, run interceptors with `Action::GetClusterInfo`
-    - Add `cluster_info_to_proto` translation in `grpc/translate.rs` — populate `cluster_name`, `server_version`, `cluster_id`, and empty `supported_clients` map
+    - Add `cluster_info_to_proto` translation in `grpc/translate.rs` — populate `cluster_name`, `server_version`, `cluster_id` and the fields that `edge-describe-pending` lists
     - Wire the gRPC handler to replace the `Status::unimplemented` stub
     - _Requirements: 2.1, 2.2, 2.3, 2.4_
 

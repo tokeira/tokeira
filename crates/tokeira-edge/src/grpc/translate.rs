@@ -102,6 +102,7 @@ use workflow::{
 use super::payload_limits;
 use crate::{
     namespace_cache::NamespaceState,
+    operator_service::{FAILOVER_VERSION_INCREMENT, INITIAL_FAILOVER_VERSION},
     text_admission::{check_text, check_version},
     translate::{
         ActivityExecutionSummary, CommandAdmission, CompletionCallback as EdgeCompletionCallback,
@@ -6115,27 +6116,48 @@ fn activity_execution_list_info_from_summary(
     }
 }
 
+/// The clients that v1.32.0 names, with the versions that it supports. It names no
+/// Python SDK (common/headers/version_checker.go:44-53 @ v1.32.0).
+const SUPPORTED_CLIENTS: [(&str, &str); 8] = [
+    ("temporal-go", "<2.0.0"),
+    ("temporal-java", "<2.0.0"),
+    ("temporal-php", "<2.0.0"),
+    ("temporal-typescript", "<2.0.0"),
+    ("temporal-cli", "<2.0.0"),
+    ("temporal-server", "<2.0.0"),
+    ("temporal-ui", "<3.0.0"),
+    ("Nexus-go-sdk", "<2.0.0"),
+];
+
+/// Answer `GetClusterInfo` (service/frontend/workflow_handler.go:3450-3471
+/// @ v1.32.0).
+///
+/// v1.32.0 fills `version_info` with the reply of an outside service that tells it
+/// about newer releases (service/frontend/version_checker.go:169-185 @ v1.32.0).
+/// Tokeira asks no such service, so it gives the running version and nothing about
+/// others.
 pub fn cluster_info_to_proto(
     resp: crate::operator_service::ClusterInfo,
 ) -> workflowservice::GetClusterInfoResponse {
     workflowservice::GetClusterInfoResponse {
-        supported_clients: resp.supported_clients,
+        supported_clients: SUPPORTED_CLIENTS
+            .map(|(client, versions)| (client.to_string(), versions.to_string()))
+            .into(),
         server_version: resp.version.clone(),
         cluster_id: resp.cluster_name.clone(),
         version_info: Some(version_proto::VersionInfo {
             current: Some(version_proto::ReleaseInfo {
-                version: resp.version.clone(),
-                release_time: None,
-                notes: resp.notes.join("\n"),
+                version: resp.version,
+                ..Default::default()
             }),
             ..Default::default()
         }),
         cluster_name: resp.cluster_name,
         history_shard_count: resp.shard_count.max(1),
-        persistence_store: "in-memory".to_string(),
-        visibility_store: "in-memory".to_string(),
-        initial_failover_version: 0,
-        failover_version_increment: 0,
+        persistence_store: resp.store.clone(),
+        visibility_store: resp.store,
+        initial_failover_version: INITIAL_FAILOVER_VERSION,
+        failover_version_increment: FAILOVER_VERSION_INCREMENT,
     }
 }
 
@@ -14113,22 +14135,48 @@ mod tests {
     }
 
     #[test]
-    fn cluster_info_populated() {
-        let proto = cluster_info_to_proto(ClusterInfo {
-            cluster_name: "tokeira-local".to_string(),
-            address: String::new(),
-            version: "0.1.0+abcdef12".to_string(),
-            notes: vec!["in-memory operator api".to_string()],
-            shard_count: 1,
-            supported_clients: std::collections::BTreeMap::from([(
-                "temporal-go".to_string(),
-                ">=1.26.0".to_string(),
-            )]),
-        });
-
-        assert!(!proto.supported_clients.is_empty());
-        assert!(proto.version_info.is_some());
-        assert!(proto.history_shard_count >= 1);
+    fn cluster_info_answers_every_field() {
+        let below = |client: &str, version: &str| (client.to_string(), format!("<{version}"));
+        assert_eq!(
+            cluster_info_to_proto(ClusterInfo {
+                cluster_name: "north".to_string(),
+                address: "127.0.0.1:7233".to_string(),
+                version: "0.1.0+abcdef12".to_string(),
+                shard_count: 8,
+                store: "dsql".to_string(),
+            }),
+            workflowservice::GetClusterInfoResponse {
+                supported_clients: std::collections::BTreeMap::from([
+                    below("Nexus-go-sdk", "2.0.0"),
+                    below("temporal-cli", "2.0.0"),
+                    below("temporal-go", "2.0.0"),
+                    below("temporal-java", "2.0.0"),
+                    below("temporal-php", "2.0.0"),
+                    below("temporal-server", "2.0.0"),
+                    below("temporal-typescript", "2.0.0"),
+                    below("temporal-ui", "3.0.0"),
+                ]),
+                server_version: "0.1.0+abcdef12".to_string(),
+                cluster_id: "north".to_string(),
+                version_info: Some(version_proto::VersionInfo {
+                    current: Some(version_proto::ReleaseInfo {
+                        version: "0.1.0+abcdef12".to_string(),
+                        release_time: None,
+                        notes: String::new(),
+                    }),
+                    recommended: None,
+                    instructions: String::new(),
+                    alerts: Vec::new(),
+                    last_update_time: None,
+                }),
+                cluster_name: "north".to_string(),
+                history_shard_count: 8,
+                persistence_store: "dsql".to_string(),
+                visibility_store: "dsql".to_string(),
+                initial_failover_version: 1,
+                failover_version_increment: 10,
+            }
+        );
     }
 
     #[test]

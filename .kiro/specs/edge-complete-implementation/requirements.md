@@ -372,7 +372,7 @@ The table below maps every gap identified in `reference/proto-field-audit.md` to
 #### Acceptance Criteria
 
 1. WHEN the Edge_Layer builds a `GetClusterInfoResponse`, THE Edge_Layer SHALL populate `supported_clients` with the SDK client versions that Tokeira supports.
-2. WHEN the Edge_Layer builds a `GetClusterInfoResponse`, THE Edge_Layer SHALL populate `version_info` with the Tokeira server version and supported feature set.
+2. WHEN the Edge_Layer builds a `GetClusterInfoResponse`, THE Edge_Layer SHALL populate `version_info` with the Tokeira server version.
 3. WHEN the Edge_Layer builds a `GetClusterInfoResponse`, THE Edge_Layer SHALL populate `history_shard_count` from the actual shard configuration rather than hardcoding 0.
 
 ### Requirement 4.6: Worker versioning capabilities on PollerInfo

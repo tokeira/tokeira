@@ -3283,6 +3283,28 @@ fn frontend_address(addr: SocketAddr) -> String {
     }
 }
 
+// Every cluster answer comes from the configuration that this node runs with. One
+// setting chooses the store for executions and for visibility, so it names both.
+fn operator_catalog(
+    config: &TokeiraConfig,
+    advertised_addr: SocketAddr,
+) -> Result<InMemoryOperatorApi> {
+    let infrastructure = &config.infrastructure;
+    Ok(InMemoryOperatorApi::new(
+        infrastructure.cluster_name.clone(),
+        tokeira_build_info::SERVER_VERSION,
+    )
+    .with_cluster_metadata(
+        i32::try_from(infrastructure.placement.shard_count)
+            .context("history shard count exceeds the Temporal API range")?,
+        frontend_address(advertised_addr),
+        match infrastructure.storage {
+            ConfigStorageKind::InMemory => "in-memory",
+            ConfigStorageKind::Dsql => "dsql",
+        },
+    ))
+}
+
 #[derive(Debug)]
 enum StackTransport {
     Network(SocketAddr),
@@ -4818,15 +4840,7 @@ where
     );
     let operator_api = Arc::new(
         VisibilityRegistryOperatorApi::new(
-            InMemoryOperatorApi::new(
-                effective_config.infrastructure.cluster_name.clone(),
-                tokeira_build_info::SERVER_VERSION,
-            )
-            .with_cluster_metadata(
-                i32::try_from(effective_config.infrastructure.placement.shard_count)
-                    .context("history shard count exceeds the Temporal API range")?,
-                frontend_address(advertised_addr),
-            ),
+            operator_catalog(&effective_config, advertised_addr)?,
             operator_visibility_store,
             namespaces.clone(),
         )

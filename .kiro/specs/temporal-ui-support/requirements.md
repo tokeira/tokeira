@@ -39,7 +39,7 @@ This feature enables the Temporal UI to connect to tokeirad, either through the 
 
 1. WHEN a GetClusterInfo request is received, THE WorkflowServiceGrpc SHALL return a GetClusterInfoResponse containing the cluster name, server version, and cluster identifier.
 2. THE WorkflowServiceGrpc SHALL delegate to the existing `OperatorApi::cluster_info()` method to retrieve cluster metadata.
-3. THE WorkflowServiceGrpc SHALL populate the `supported_clients` map with an empty map (no client version restrictions).
+3. THE WorkflowServiceGrpc SHALL set every other field as Requirement 5 of [edge-describe-pending](../edge-describe-pending/requirements.md) says.
 4. THE WorkflowServiceGrpc SHALL pass the GetClusterInfo request through Edge_Interceptors for authorization before returning the response.
 
 ### Requirement 3: Namespace Listing — ListNamespaces

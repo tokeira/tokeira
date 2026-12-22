@@ -251,15 +251,27 @@ pub struct SearchAttributeDefinition {
     pub attr_type: String,
 }
 
+/// First failover version of a cluster without peers. v1.32.0 refuses a
+/// configuration with zero, and its own single-cluster ones have this value
+/// (common/cluster/metadata.go:508-511 and
+/// common/config/config_template_embedded.yaml:344,350 @ v1.32.0).
+pub(crate) const INITIAL_FAILOVER_VERSION: i64 = 1;
+/// How far one failover would raise the version, from the same configurations.
+pub(crate) const FAILOVER_VERSION_INCREMENT: i64 = 10;
+
+/// What the running node knows about its cluster, for `GetClusterInfo` and
+/// `ListClusters`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterInfo {
+    /// The configured name, which is also the cluster's ID. No generated ID is
+    /// stored, and the name is the same after a restart and on every node.
     pub cluster_name: String,
     /// Advertisable gRPC endpoint, empty when this deployment has no public listener.
     pub address: String,
     pub version: String,
-    pub notes: Vec<String>,
     pub shard_count: i32,
-    pub supported_clients: BTreeMap<String, String>,
+    /// The store that holds both the executions and their visibility records.
+    pub store: String,
 }
 
 #[async_trait]
@@ -328,23 +340,24 @@ impl InMemoryOperatorApi {
                 cluster_name: cluster_name.into(),
                 address: String::new(),
                 version: server_version.into(),
-                notes: vec!["in-memory operator api".to_string()],
                 shard_count: 1,
-                supported_clients: BTreeMap::from([
-                    ("temporal-go".to_string(), ">=1.26.0".to_string()),
-                    ("temporal-java".to_string(), ">=1.22.0".to_string()),
-                    ("temporal-python".to_string(), ">=1.6.0".to_string()),
-                    ("temporal-typescript".to_string(), ">=1.10.0".to_string()),
-                ]),
+                store: "in-memory".to_string(),
             }),
             attrs: RwLock::new(BTreeMap::new()),
         }
     }
-    /// Supply the effective placement and listener before sharing the catalog.
-    pub fn with_cluster_metadata(mut self, shard_count: i32, address: String) -> Self {
+    /// Supply the effective placement, listener and store before sharing the
+    /// catalog. Only the catalog itself is always in memory.
+    pub fn with_cluster_metadata(
+        mut self,
+        shard_count: i32,
+        address: String,
+        store: impl Into<String>,
+    ) -> Self {
         let info = self.cluster_info.get_mut();
         info.shard_count = shard_count;
         info.address = address;
+        info.store = store.into();
         self
     }
 }

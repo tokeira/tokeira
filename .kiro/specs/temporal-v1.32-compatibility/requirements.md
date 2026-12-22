@@ -589,8 +589,8 @@ token. The next request returns an empty page.
 2. WHEN `page_size` is zero or negative, THE OperatorService SHALL use 100.
 3. WHEN `next_page_token` is empty, THE OperatorService SHALL return one
    `ClusterMetadata` with the configured cluster name as name and ID, the
-   available frontend address, an empty HTTP address, zero initial failover
-   version, the effective history shard count, connection enabled and replication disabled.
+   available frontend address, an empty HTTP address, initial failover version 1,
+   the effective history shard count, connection enabled and replication disabled.
 4. WHEN the page is full, THE OperatorService SHALL return an opaque continuation
    token whose next page has no clusters or token.
 5. WHEN the page is shorter than the requested size, THE OperatorService SHALL

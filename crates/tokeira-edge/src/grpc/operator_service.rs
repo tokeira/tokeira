@@ -19,7 +19,7 @@ use crate::{
     errors::{EdgeError, EdgeResult},
     grpc::metadata::metadata_to_header_map,
     interceptors::Action,
-    operator_service::OperatorService,
+    operator_service::{INITIAL_FAILOVER_VERSION, OperatorService},
 };
 
 #[derive(Clone, Debug)]
@@ -65,8 +65,8 @@ impl OperatorServiceGrpc {
                 ));
             }
         }
-        // Use GetClusterInfo's identity. Only the local cluster is active,
-        // with no peer replication, failover or HTTP frontend
+        // Use GetClusterInfo's identity and failover version. Only the local
+        // cluster is active, with no peer replication or HTTP frontend
         // (temporal/fx.go:793-809 and service/frontend/operator_handler.go:734-750 @ v1.32.0).
         Ok(Response::new(operatorservice::ListClustersResponse {
             clusters: vec![operatorservice::ClusterMetadata {
@@ -75,7 +75,7 @@ impl OperatorServiceGrpc {
                 address: local.address,
                 http_address: String::new(),
                 history_shard_count: local.shard_count,
-                initial_failover_version: 0,
+                initial_failover_version: INITIAL_FAILOVER_VERSION,
                 is_connection_enabled: true,
                 is_replication_enabled: false,
             }],
@@ -390,8 +390,11 @@ mod tests {
             .unwrap();
         OperatorServiceGrpc::new(OperatorService::new(
             Arc::new(
-                InMemoryOperatorApi::new("local", "test")
-                    .with_cluster_metadata(32, "127.0.0.1:7233".to_owned()),
+                InMemoryOperatorApi::new("local", "test").with_cluster_metadata(
+                    32,
+                    "127.0.0.1:7233".to_owned(),
+                    "dsql",
+                ),
             ),
             Arc::new(EdgeInterceptors::permissive(namespaces)),
         ))
@@ -425,7 +428,7 @@ mod tests {
                 assert_eq!(first.clusters, [operatorservice::ClusterMetadata {
                     cluster_name: "local".to_owned(), cluster_id: "local".to_owned(),
                     address: "127.0.0.1:7233".to_owned(), http_address: String::new(),
-                    initial_failover_version: 0, history_shard_count: 32,
+                    initial_failover_version: 1, history_shard_count: 32,
                     is_connection_enabled: true, is_replication_enabled: false,
                 }]);
                 assert_eq!(!first.next_page_token.is_empty(), size == 1);

@@ -4,7 +4,7 @@
 
 This feature adds two top-level kernel commands (Cancel, Terminate) and three workflow commands (CancelWorkflow, RequestCancelActivity, CancelTimer) to `tokeira-kernel`. These implement Temporal's two cancellation paradigms:
 
-- **Cancel** is cooperative: record the request, schedule a WFT, let the workflow decide. Follows the same pattern as Signal (expect_open → emit dedupe → emit event → coalesce WFT).
+- **Cancel** is cooperative: record the request, schedule a WFT, let the workflow decide. Follows the same pattern as Signal (expect_open → emit dedupe, for another run's only → emit event → coalesce WFT).
 - **Terminate** is unconditional: close the run immediately with `Terminated`. Follows the close pattern (like CompleteWorkflow/FailWorkflow): `close` deletes the open timers, and pending activities stay in state, as v1.31.0 keeps a terminated run's activity infos (Requirement 3.2).
 
 The three workflow commands are issued by workflow code within `WorkflowTaskCompleted`:
@@ -31,7 +31,7 @@ graph TD
     AT --> EO
 
     subgraph "Cancel Path (like Signal)"
-        AC --> D1[emit RequestDedupeOp]
+        AC --> D1[another run's: emit RequestDedupeOp]
         D1 --> E1[emit WorkflowExecutionCancelRequested]
         E1 --> WFT{WFT pending?}
         WFT -->|No| S1[schedule_workflow_task]
@@ -55,10 +55,10 @@ graph TD
 
 ### Cancel (`apply_cancel`)
 
-Follows the exact same pattern as `apply_signal`:
+Follows the pattern of `apply_signal`:
 1. `expect_open`
 2. Construct `TransitionBuilder`
-3. Push `RequestDedupeOp`
+3. If another run sent it, push `RequestDedupeOp`, which proves the delivery to that run. A client's cancellation has none: `cancel_requested` answers its repeat
 4. Emit `WorkflowExecutionCancelRequested` event
 5. If no WFT pending, `schedule_workflow_task()`
 6. `finish()`
@@ -222,7 +222,7 @@ No new data model types beyond `ExternalWorkflowExecution`, `CancelRequest`, and
 |---|---|---|---|---|---|---|
 | `history_events` | 2 (CancelRequested + WFTScheduled) | 1 (CancelRequested) | 1 (Terminated) | 1 (Canceled) | 1 (CancelRequested) | 1 (TimerCanceled) |
 | `dispatch_ops` | 1 (EnqueueWFT) | 0 | 0 | 0 | 0 | 0 |
-| `request_dedupe_ops` | 1 | 1 | 1 | 0 | 0 | 0 |
+| `request_dedupe_ops` | 1 from another run, else 0 | 1 from another run, else 0 | 1 | 0 | 0 | 0 |
 | `activity_ops` | 0 | 0 | N (Delete per activity) | 0 | 0 | 0 |
 | `timer_ops` | 0 | 0 | M (Delete per timer) | 0 | 0 | 1 (Delete) |
 | `projection_ops` | 0 | 0 | 1 (CloseExecution) | 1 (CloseExecution) | 0 | 0 |

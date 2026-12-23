@@ -53,7 +53,8 @@ use crate::{
     state::{
         ActivityPauseInfo, ActivityState, AutoResetPoint, ChildWorkflowState,
         DEFAULT_HISTORY_MAX_AUTO_RESET_POINTS, EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
-        EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+        EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED, EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+        EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
         EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED, Link, LoadedRun, NexusOperationCancellation,
         NexusOperationCancellationState, ParentClosePolicy, PauseInfo, PendingExternalCancel,
         PendingExternalSignal, PendingNexusOperation, PendingUpdate, PendingWorkflowTask,
@@ -1283,9 +1284,13 @@ impl BasicKernel {
         // buffered below: idempotency of `SignalWorkflowExecution` is anchored
         // to the request id at durable acceptance, not to the signal's
         // eventual history position (spec: kernel-event-buffering Req 2.1.3).
-        builder.request_dedupe_ops.push(RequestDedupeOp {
-            request_id: req.request.request_id.clone(),
-        });
+        // v1.32.0 keeps no ID for a signal without one, so none is a repeat
+        // (`service/history/api/signalworkflow/api.go:45, 87-89 @ v1.32.0`).
+        if !req.request.request_id.0.is_empty() {
+            builder.request_dedupe_ops.push(RequestDedupeOp {
+                request_id: req.request.request_id.clone(),
+            });
+        }
 
         let kind = HistoryEventKind::WorkflowExecutionSignaled {
             signal_name: req.signal_name,
@@ -1436,9 +1441,17 @@ impl BasicKernel {
             return TransitionBuilder::new(state, req.now, req.request.principal.clone()).finish();
         }
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
-        builder.request_dedupe_ops.push(RequestDedupeOp {
-            request_id: req.request.request_id.clone(),
-        });
+        // `cancel_requested` answers a repeat, so a client's cancellation needs no
+        // request record. With one, a cancellation whose ID an earlier signal used
+        // would be answered as a repeat and never asked of the run. Another run's
+        // cancellation carries the ID of its own delivery, and the record proves
+        // to the sender that this run took it (`external_provenance`,
+        // `crates/tokeira-runtime/src/publisher/outbound/external.rs`).
+        if req.external_initiator.is_some() {
+            builder.request_dedupe_ops.push(RequestDedupeOp {
+                request_id: req.request.request_id.clone(),
+            });
+        }
         let kind = HistoryEventKind::WorkflowExecutionCancelRequested {
             reason: req.reason,
             external_workflow_execution: req.external_initiator,
@@ -1564,10 +1577,11 @@ impl BasicKernel {
             return Err(Reject::AlreadyPaused);
         }
 
+        // No request record: the status and the pause's own ID, above, answer a
+        // repeat. A client can use one ID for a pause, for the next one, or for a
+        // signal before it, and each pause of a running workflow counts
+        // (service/history/api/pauseworkflow/api.go:59-69 @ v1.32.0).
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
-        builder.request_dedupe_ops.push(RequestDedupeOp {
-            request_id: req.request.request_id.clone(),
-        });
         builder.append_external(HistoryEventKind::WorkflowExecutionPaused {
             identity: req.identity.clone(),
             reason: req.reason.clone(),
@@ -1607,10 +1621,9 @@ impl BasicKernel {
             return Err(Reject::NotPaused);
         }
 
+        // No request record, as for a pause: only the status decides
+        // (service/history/api/unpauseworkflow/api.go:59-61 @ v1.32.0).
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
-        builder.request_dedupe_ops.push(RequestDedupeOp {
-            request_id: req.request.request_id.clone(),
-        });
         builder.append_external(HistoryEventKind::WorkflowExecutionUnpaused {
             identity: req.identity,
             reason: req.reason,
@@ -2094,6 +2107,20 @@ impl BasicKernel {
         req: UpdateExecutionOptionsRequest,
     ) -> Result<Transition, Reject> {
         let state = expect_open(loaded)?;
+        // Two copies of a start can both choose to attach before either has. The
+        // run's own map tells the second that its ID is there, for a start or an
+        // update (service/history/api/startworkflow/api.go:338-359 @ v1.32.0). The
+        // workflow's request record can't, because a signal that used the ID holds
+        // the same record, and the start would be answered without attaching. This
+        // comes before the limit, whose last place the first copy may have taken.
+        if req.attached_request_id.as_ref().is_some_and(|id| {
+            state
+                .request_id_infos
+                .get(id)
+                .is_some_and(|info| info.event_type != EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)
+        }) {
+            return Ok(TransitionBuilder::new(state, req.now, None).finish_noop());
+        }
         if let Some(limit) = req.completion_callback_limit {
             let existing = state.completion_callbacks.len();
             // The total must be checked against the state loaded inside the
@@ -2132,9 +2159,6 @@ impl BasicKernel {
             return Ok(TransitionBuilder::new(state, req.now, None).finish_noop());
         }
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
-        builder.request_dedupe_ops.push(RequestDedupeOp {
-            request_id: req.request.request_id.clone(),
-        });
         // Captured before the emit moves it; an attached request id (set when a
         // UseExisting start attaches to this run) authors this options-updated
         // event and must appear in request_id_infos (Req 5.3).
@@ -4465,23 +4489,18 @@ impl BasicKernel {
                     child.child_run_id = Some(child_run_id);
                     child.started_event_id = Some(event_id);
                 }
+                // Request ids attached to mutable state follow the reset in
+                // v1.31.0, so the new run answers a retry of the start that
+                // attached this one, and the start doesn't attach again.
                 if let Some(attached_request_id) = attached_request_id {
                     builder.state.request_id_infos.insert(
-                        attached_request_id.clone(),
+                        attached_request_id,
                         RequestIdInfo {
                             event_id,
                             event_type: EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
                             buffered: false,
                         },
                     );
-                    // Re-point the workflow-scoped dedupe record at the
-                    // successor: request ids attached to mutable state follow
-                    // the reset in v1.31.0, so a retried UseExisting start with
-                    // this request id must dedupe against the successor (no new
-                    // options-updated event) rather than re-attach.
-                    builder.request_dedupe_ops.push(RequestDedupeOp {
-                        request_id: tokeira_types::RequestId(attached_request_id),
-                    });
                 }
             }
         }
@@ -8531,36 +8550,10 @@ fn apply_workflow_command(
                         }
                     }
                     if builder.state.pending_updates.contains_key(&update_id) {
-                        // Double accept. v1.31.0 renders the update's state
-                        // machine state: an id accepted earlier in THIS
-                        // completion is still ProvisionallyAccepted (commit
-                        // pending), one accepted by a previous WFT is
-                        // Accepted (`checkStateSet` + `state.String()`,
-                        // update/update.go:648-656 + state.go:27-55
-                        // @ v1.31.0). The corpus asserts the "invalid state
-                        // transition attempted" prefix
-                        // (TestValidateWorkerMessages "accept-twice").
-                        let accepted_this_transition = builder.history_events.iter().any(|event| {
-                            matches!(
-                                &event.kind,
-                                HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
-                                    update_id: accepted_id,
-                                    ..
-                                } if *accepted_id == update_id
-                            )
-                        });
-                        let state_name = if accepted_this_transition {
-                            "ProvisionallyAccepted"
-                        } else {
-                            "Accepted"
-                        };
-                        return Err(Reject::BadUpdateMessage {
-                            message: format!(
-                                "invalid state transition attempted for Update {update_id}: \
-                                 received *update.Acceptance message while in state {state_name}"
-                            ),
-                            not_found: false,
-                        });
+                        // The corpus asserts the "invalid state transition
+                        // attempted" prefix (TestValidateWorkerMessages
+                        // "accept-twice").
+                        return Err(accepted_update_message(builder, &update_id, "Acceptance"));
                     }
                     // An acceptance without a request is recordable only for
                     // an update that an admitted event of this run carries,
@@ -8800,6 +8793,10 @@ fn knows_update(state: &WorkflowState, id: &str) -> bool {
 /// (`service/history/workflow/mutable_state_impl.go:5786-5807`,
 /// `service/history/workflow/update/registry.go:372-389 @ v1.32.0`).
 ///
+/// A rejection of an accepted update fails the workflow task. History records the
+/// acceptance, and the update's caller may have been told of it, so all that can
+/// follow is a completion.
+///
 /// A rejection of an update that the run doesn't know has nobody to answer. It
 /// passes if it echoes the update's request, which brings the update back for as
 /// long as the completion lasts, and fails the workflow task otherwise. The run's
@@ -8811,9 +8808,10 @@ fn reject_update(
     has_request: bool,
     total_updates: usize,
 ) -> Result<(), Reject> {
-    let held = builder.state.admitted_updates.contains(update_id)
-        || builder.state.pending_updates.contains_key(update_id);
-    if !held {
+    if builder.state.pending_updates.contains_key(update_id) {
+        return Err(accepted_update_message(builder, update_id, "Rejection"));
+    }
+    if !builder.state.admitted_updates.contains(update_id) {
         if builder.state.completed_updates.contains(update_id) {
             return Err(completed_update_message(builder, update_id, "Rejection"));
         }
@@ -8823,7 +8821,6 @@ fn reject_update(
         }
     }
     builder.state.admitted_updates.remove(update_id);
-    builder.state.pending_updates.remove(update_id);
     Ok(())
 }
 
@@ -8832,8 +8829,8 @@ fn reject_update(
 /// Nothing can be recorded any more. An acceptance or a response therefore aborts
 /// its update, whose caller gets the answer of any update that the run closed on. A
 /// rejection records nothing at any time, so it still counts. A message that can't
-/// be read, or for an update that the run doesn't know, fails the workflow task as
-/// it does before a close, and the close with it
+/// be read, or for an update that the run doesn't know, or a rejection of an accepted
+/// update, fails the workflow task as it does before a close, and the close with it
 /// (`service/history/workflow/update/update.go:522-546`,
 /// `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:391-436
 /// @ v1.32.0`).
@@ -8843,7 +8840,7 @@ fn apply_message_after_close(
     total_updates: usize,
 ) -> Result<(), Reject> {
     let known = |builder: &TransitionBuilder, id: &str| {
-        builder.updates_at_close.contains(id) || knows_update(&builder.state, id)
+        builder.updates_at_close.contains_key(id) || knows_update(&builder.state, id)
     };
     match body {
         UpdateProtocolBody::Accepted {
@@ -8855,7 +8852,8 @@ fn apply_message_after_close(
             if accepted_request.is_none() {
                 return Err(update_not_found(&update_id));
             }
-            builder.updates_at_close.insert(update_id);
+            // The acceptance aborts the update instead of accepting it.
+            builder.updates_at_close.insert(update_id, false);
         }
         UpdateProtocolBody::Completed { update_id, .. }
         | UpdateProtocolBody::CompletedWithEmptyOutcome { update_id, .. }
@@ -8867,13 +8865,15 @@ fn apply_message_after_close(
             return Err(update_not_found(&update_id));
         }
         // The close has taken the updates that the run held out of its state.
-        UpdateProtocolBody::Rejected { update_id, .. }
-            if builder.updates_at_close.contains(&update_id) => {}
         UpdateProtocolBody::Rejected {
             update_id,
             has_request,
             ..
-        } => reject_update(builder, &update_id, has_request, total_updates)?,
+        } => match builder.updates_at_close.get(&update_id).copied() {
+            Some(true) => return Err(accepted_update_message(builder, &update_id, "Rejection")),
+            Some(false) => {}
+            None => reject_update(builder, &update_id, has_request, total_updates)?,
+        },
         UpdateProtocolBody::Unreadable { update_id, message } => {
             if let Some(id) = &update_id
                 && !known(builder, id)
@@ -9062,6 +9062,38 @@ fn update_not_found(update_id: &str) -> Reject {
              which will be resolved automatically by retries"
         ),
         not_found: true,
+    }
+}
+
+/// v1.32.0's answer to an acceptance or a rejection of an update that is accepted
+/// already. The workflow task fails, and the update stays as it was
+/// (`checkStateSet`, `service/history/workflow/update/update.go:711-718, 818-824
+/// @ v1.32.0`). `message_type` names the message as Go's `%T` prints it.
+fn accepted_update_message(
+    builder: &TransitionBuilder,
+    update_id: &str,
+    message_type: &str,
+) -> Reject {
+    // An acceptance takes effect when the completion is stored, so a later message
+    // of the same completion still finds the state before that.
+    let accepted_this_transition = builder.history_events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 { update_id: id, .. }
+                if id == update_id
+        )
+    });
+    let state_name = if accepted_this_transition {
+        "ProvisionallyAccepted"
+    } else {
+        "Accepted"
+    };
+    Reject::BadUpdateMessage {
+        message: format!(
+            "invalid state transition attempted for Update {update_id}: received \
+             *update.{message_type} message while in state {state_name}"
+        ),
+        not_found: false,
     }
 }
 
@@ -9483,9 +9515,10 @@ struct TransitionBuilder {
     /// update the run holds neither admitted nor accepted is checked
     /// (`signal-update-limits` criterion 2.13). Zero outside a completion.
     resurrection: UpdateSlots,
-    /// The updates that the run held when it closed. Its state holds none after
-    /// that, but a message in the same completion may still name one.
-    updates_at_close: std::collections::HashSet<String>,
+    /// The updates that the run held when it closed, and whether each was accepted.
+    /// Its state holds none after that, but a message in the same completion may
+    /// still name one.
+    updates_at_close: std::collections::HashMap<String, bool>,
     /// Scheduling also occurs in infallible finishing callbacks. Preserve the
     /// allocation failure until finish, which must never expose a partial copy.
     allocation_error: Option<Reject>,
@@ -9825,6 +9858,9 @@ impl TransitionBuilder {
     /// or the child's initiated id).
     /// A buffered `WorkflowExecutionOptionsUpdated` flips its `RequestIdInfo`
     /// from `buffered:true, event_id:0` to the real id here (`TestBufferedEvents`).
+    /// The runtime relies on the transition that ends the task to write the buffer:
+    /// it looks for a signal's event in the first batch from its request record on
+    /// (`record_is_a_signals`, `crates/tokeira-runtime/src/signal_limits.rs`).
     fn flush_buffered(&mut self) -> usize {
         let buffered = std::mem::take(&mut self.state.buffered_events);
         let count = buffered.len();
@@ -11300,9 +11336,16 @@ impl TransitionBuilder {
         self.state.pause_info = None;
         self.state.pending_external_signals.clear();
         self.state.pending_external_cancels.clear();
-        self.updates_at_close = std::mem::take(&mut self.state.pending_updates)
-            .into_keys()
-            .chain(std::mem::take(&mut self.state.admitted_updates))
+        // An accepted update comes last, so that it stays accepted in a run that
+        // names it in both sets.
+        self.updates_at_close = std::mem::take(&mut self.state.admitted_updates)
+            .into_iter()
+            .map(|id| (id, false))
+            .chain(
+                std::mem::take(&mut self.state.pending_updates)
+                    .into_keys()
+                    .map(|id| (id, true)),
+            )
             .collect();
         self.state.pending_nexus_operations.clear();
         // Buffered events that survive to a close are dropped, not flushed:

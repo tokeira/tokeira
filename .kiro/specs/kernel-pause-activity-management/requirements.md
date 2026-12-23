@@ -68,7 +68,7 @@ This feature depends on Features 1–10 (all complete). The authoritative specif
 
 #### Acceptance Criteria
 
-1. WHEN a PauseWorkflow command is received for a run with ExecutionStatus::Running, THE Kernel SHALL emit a RequestDedupeOp for the request ID.
+1. WHEN a PauseWorkflow command is received for a run with ExecutionStatus::Running, THE Kernel SHALL emit no RequestDedupeOp. The request ID in PauseInfo answers a repeat (criterion 9), and a record would answer a pause as a repeat of any other request with its ID (`service/history/api/pauseworkflow/api.go:59-69 @ v1.32.0`).
 2. WHEN a PauseWorkflow command is received for a running run, THE Kernel SHALL emit a WorkflowExecutionPaused history event carrying identity, reason, and request_id.
 3. WHEN a PauseWorkflow command is received for a running run, THE Kernel SHALL set ExecutionStatus to Paused on next_state.
 4. WHEN a PauseWorkflow command is received for a running run, THE Kernel SHALL set PauseInfo on next_state carrying pause_time, identity, reason, and request_id.
@@ -87,7 +87,7 @@ This feature depends on Features 1–10 (all complete). The authoritative specif
 
 #### Acceptance Criteria
 
-1. WHEN an UnpauseWorkflow command is received for a run with ExecutionStatus::Paused, THE Kernel SHALL emit a RequestDedupeOp for the request ID.
+1. WHEN an UnpauseWorkflow command is received for a run with ExecutionStatus::Paused, THE Kernel SHALL emit no RequestDedupeOp. Only the status decides, so one request ID can serve every pause and unpause (`service/history/api/unpauseworkflow/api.go:59-61 @ v1.32.0`).
 2. WHEN an UnpauseWorkflow command is received for a paused run, THE Kernel SHALL emit a WorkflowExecutionUnpaused history event carrying identity, reason, and request_id.
 3. WHEN an UnpauseWorkflow command is received for a paused run, THE Kernel SHALL set ExecutionStatus back to Running on next_state.
 4. WHEN an UnpauseWorkflow command is received for a paused run, THE Kernel SHALL clear PauseInfo (set to None) on next_state.
@@ -117,7 +117,7 @@ This feature depends on Features 1–10 (all complete). The authoritative specif
 #### Acceptance Criteria
 
 1. WHEN a Signal command is received for a paused run, THE Kernel SHALL emit the WorkflowExecutionSignaled event and RequestDedupeOp, but SHALL NOT schedule a WFT.
-2. WHEN a Cancel command is received for a paused run, THE Kernel SHALL emit the WorkflowExecutionCancelRequested event and RequestDedupeOp, but SHALL NOT schedule a WFT.
+2. WHEN a Cancel command is received for a paused run, THE Kernel SHALL emit the WorkflowExecutionCancelRequested event, and a RequestDedupeOp only if another run sent the command, but SHALL NOT schedule a WFT.
 3. WHEN a Terminate command is received for a paused run, THE Kernel SHALL close the run with Terminated status (same behavior as for a running run). Paused is treated as open.
 4. WHEN a Reset command is received for a paused run, THE Kernel SHALL process the reset (same behavior as for a running run). Paused is treated as open.
 5. WHEN an Update command is received for a paused run, THE Kernel SHALL reject with WorkflowPaused. Updates cannot be accepted while the workflow is paused because there is no active WFT to process them.
@@ -241,7 +241,7 @@ This feature depends on Features 1–10 (all complete). The authoritative specif
 4. THE Command enum SHALL include a `PauseActivity` variant carrying activity_id, identity, reason, request context, and now timestamp.
 5. THE Command enum SHALL include an `UnpauseActivity` variant carrying activity_id, request context, and now timestamp.
 6. THE Command enum SHALL include a `ResetActivity` variant carrying activity_id, reset_heartbeat flag, request context, and now timestamp.
-7. ALL six new commands SHALL carry RequestContext for deduplication and SHALL be classified as operator-initiated external commands.
+7. ALL six new commands SHALL carry RequestContext and SHALL be classified as operator-initiated external commands.
 
 ### Requirement 11.14: Structural Invariants for Feature 11 Transitions
 

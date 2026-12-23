@@ -7,18 +7,24 @@
 //! any of these (`service/history/api/signalworkflow/api.go:40-66 @ v1.31.0`), so a
 //! repeat of a signal the run already applied succeeds. Tokeira's stores check
 //! request ids only when they commit, after the kernel, so before a refusal stands
-//! the caller asks the store whether the run applied the request id
-//! ([`run_applied_request`]). A signal from another workflow reuses its request id
-//! on every delivery, so the publisher asks the same question.
+//! the caller asks whether the run applied a signal with the request id
+//! ([`run_applied_signal`]).
+//!
+//! It asks the same when the store reports that the run holds the id, because the
+//! stores keep one record for each id, whatever kind of request used it. If no
+//! signal did, the caller submits the signal again, to be recorded under an id of
+//! its own ([`signal_record_id`]).
 //!
 //! SignalWithStart's signal to a running run never asks: v1.31.0 checks its count
 //! and closing before its request id (`signal_with_start_workflow.go:273-300 @
 //! v1.31.0`).
 
-use anyhow::Result;
-use tokeira_kernel::{HistoryEventKind, Reject};
-use tokeira_storage::{HISTORY_READ_PAGE, RunRepository};
-use tokeira_types::{ExecutionRef, NamespaceId, RequestId, RunKey, WorkflowId};
+use std::cmp::Ordering;
+
+use anyhow::{Result, anyhow};
+use tokeira_kernel::{HistoryEventKind, LoadedRun, Reject};
+use tokeira_storage::{HISTORY_READ_PAGE, RequestRecord, RunRepository};
+use tokeira_types::{ExecutionRef, RequestId, RunKey, TransitionSeq, dsql_spread_uuid};
 
 use crate::lane::KernelRejected;
 
@@ -62,33 +68,71 @@ pub(crate) const EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND: &str =
 /// `SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_SIGNAL_COUNT_LIMIT_EXCEEDED`.
 pub(crate) const SIGNAL_COUNT_LIMIT_EXCEEDED: &str = "SIGNAL_COUNT_LIMIT_EXCEEDED";
 
-/// Whether the run `run_key` has already applied `request_id`.
+/// The ID under which the store records a signal whose own request ID its run
+/// holds for another kind of request.
 ///
-/// The store keys request ids by workflow, so the record is matched to this run:
-/// a request id an earlier run of the workflow applied is new to this one, as
-/// v1.31.0 keeps request ids in each run's own state. An empty request id was
-/// never recorded.
-pub(crate) async fn run_applied_request<R: RunRepository + ?Sized>(
+/// v1.32.0 keeps the request IDs of a run's signals in a set of their own
+/// (`IsSignalRequested`, `service/history/workflow/mutable_state_impl.go:2511-2530
+/// @ v1.32.0`). The stores keep one record for each request ID of a workflow, so a
+/// signal that comes second needs an ID that no other request uses. The run key is
+/// part of it, so a later run can't take the record over. The hash keeps a request
+/// ID of any length within what a DSQL key may hold.
+///
+/// Only a node that knows this form looks for it. 0.9.1 reads request records by
+/// the client's ID, and by run when it deletes a run with all its records.
+pub(crate) fn signal_record_id(run_key: RunKey, request_id: &RequestId) -> RequestId {
+    let hash = dsql_spread_uuid(&[
+        b"signal-request",
+        run_key.0.as_bytes(),
+        request_id.0.as_bytes(),
+    ]);
+    RequestId(format!("signal-request:{hash}"))
+}
+
+/// Whether the run `run_key` holds `request_id` under [`signal_record_id`].
+pub(crate) async fn run_holds_signal_record<R: RunRepository + ?Sized>(
     repo: &R,
     run_key: RunKey,
-    namespace_id: NamespaceId,
-    workflow_id: &WorkflowId,
+    execution: &ExecutionRef,
+    request_id: &RequestId,
+) -> Result<bool> {
+    let record = repo
+        .lookup_request_dedupe(execution, &signal_record_id(run_key, request_id))
+        .await?;
+    Ok(record.is_some_and(|record| record.run_key == run_key))
+}
+
+/// Whether the run `run_key` has already applied a signal with `request_id`.
+/// `execution` names the workflow and no run. An empty ID is never a repeat.
+///
+/// Ask this outside the lane, once the store has answered
+/// [`Duplicate`](tokeira_storage::CommitResult::Duplicate) or the run has refused
+/// the signal. The answer costs at most 21 reads for a history of 51,200 events,
+/// where a run ends for its length: two request records, the run, the first
+/// event's transition, 16 steps of the search and one batch
+/// ([`record_is_a_signals`]).
+///
+/// One case has no such bound. A later run that used the ID has taken over the
+/// record of a closed run, and with it the place of the signal, so the closed
+/// run's history is read from its start.
+pub(crate) async fn run_applied_signal<R: RunRepository + ?Sized>(
+    repo: &R,
+    run_key: RunKey,
+    execution: &ExecutionRef,
     request_id: &RequestId,
     closed: bool,
 ) -> Result<bool> {
     if request_id.0.is_empty() {
         return Ok(false);
     }
-    let execution = ExecutionRef {
-        namespace_id,
-        workflow_id: workflow_id.clone(),
-        run_id: None,
-    };
-    let Some(record) = repo.lookup_request_dedupe(&execution, request_id).await? else {
+    if run_holds_signal_record(repo, run_key, execution, request_id).await? {
+        return Ok(true);
+    }
+    let Some(record) = repo.lookup_request_dedupe(execution, request_id).await? else {
         return Ok(false);
     };
     if record.run_key == run_key {
-        return Ok(true);
+        return record_is_a_signals(repo, &record).await;
     }
     if !closed {
         return Ok(false);
@@ -105,8 +149,10 @@ pub(crate) async fn run_applied_request<R: RunRepository + ?Sized>(
         let page = repo
             .read_history(run_key, cursor, HISTORY_READ_PAGE)
             .await?;
-        if page.iter().any(|event| matches!(&event.kind,
-            HistoryEventKind::WorkflowExecutionSignaled { request_id: id, .. } if id == &request_id.0)) {
+        if page
+            .iter()
+            .any(|event| is_signal_with(&event.kind, request_id))
+        {
             return Ok(true);
         }
         if page.len() < HISTORY_READ_PAGE {
@@ -117,4 +163,104 @@ pub(crate) async fn run_applied_request<R: RunRepository + ?Sized>(
             .expect("a full history page contains events")
             .event_id;
     }
+}
+
+/// Whether `record` was written by a signal to its run, and not by another kind
+/// of request with the same ID.
+///
+/// The record says in which transition the ID came. A signal's event is written in
+/// that transition or, while a worker holds a workflow task, buffered. A task that
+/// is held lets no other event into the history, and whatever ends it writes the
+/// buffer in the same transition. So the signal's event is still in the buffer or
+/// in the first batch at or after the record's transition, and if it is in neither
+/// the ID is another request's. 0.9.1 buffers and writes by the same rule
+/// (`should_buffer` and `flush_buffered`, `crates/tokeira-kernel/src/kernel.rs @
+/// v0.9.1`), so this holds for its signals too.
+///
+/// The state is read before the history. A signal leaves the buffer only in the
+/// commit that writes its event, so one of the two reads sees it.
+///
+/// No key leads from a transition to its batch, but transitions and event IDs rise
+/// together, so a binary search over the event IDs finds it, each step one lookup
+/// by the primary key. 65,535 events take 16 steps.
+async fn record_is_a_signals<R: RunRepository + ?Sized>(
+    repo: &R,
+    record: &RequestRecord,
+) -> Result<bool> {
+    let run_key = record.run_key;
+    let recorded_at = record.first_seen_transition_seq;
+    let LoadedRun::Existing(state) = repo.load_run(run_key).await? else {
+        return Ok(false);
+    };
+    if state
+        .buffered_events
+        .iter()
+        .any(|event| is_signal_with(&event.kind, &record.request_id))
+    {
+        return Ok(true);
+    }
+    let first_batch = event_sequence(repo, run_key, 1).await?;
+    let event_id = if first_batch >= recorded_at {
+        // A reset writes its whole copied history in its own transition, with its
+        // request's record. The copied signals aren't in v1.32.0's set, so this
+        // record is the reset's, however long the copy is.
+        if state
+            .outbound
+            .as_ref()
+            .is_some_and(|outbound| outbound.reset_request_id.is_some())
+        {
+            return Ok(false);
+        }
+        1
+    } else {
+        // Every event up to `before` was written before the record. Every one from
+        // `from` on, which may be the event that comes next, was written with it
+        // or after it.
+        let (mut before, mut from) = (1, state.last_event_id + 1);
+        while from - before > 1 {
+            let middle = before + (from - before) / 2;
+            match event_sequence(repo, run_key, middle)
+                .await?
+                .cmp(&recorded_at)
+            {
+                Ordering::Less => before = middle,
+                Ordering::Greater => from = middle,
+                // One transition writes one batch.
+                Ordering::Equal => {
+                    from = middle;
+                    break;
+                }
+            }
+        }
+        if from > state.last_event_id {
+            return Ok(false);
+        }
+        from
+    };
+    Ok(repo
+        .read_history_batch(run_key, event_id)
+        .await?
+        .iter()
+        .any(|event| is_signal_with(&event.kind, &record.request_id)))
+}
+
+/// The transition that wrote an event which the run's state says it has.
+async fn event_sequence<R: RunRepository + ?Sized>(
+    repo: &R,
+    run_key: RunKey,
+    event_id: i64,
+) -> Result<TransitionSeq> {
+    repo.history_event_sequence(run_key, event_id)
+        .await?
+        .ok_or_else(|| {
+            anyhow!(
+                "run {} has no event {event_id} in its history; it may just have been deleted",
+                run_key.0
+            )
+        })
+}
+
+fn is_signal_with(kind: &HistoryEventKind, request_id: &RequestId) -> bool {
+    matches!(kind, HistoryEventKind::WorkflowExecutionSignaled { request_id: id, .. }
+        if *id == request_id.0)
 }

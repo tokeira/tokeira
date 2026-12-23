@@ -265,7 +265,7 @@ Lifecycle:
 
 ### Property 6: ProtocolMessage emits the correct event based on body variant
 
-*For any* `WorkflowCommand::ProtocolMessage` within a valid `WorkflowTaskCompleted`: if the body is `Accepted`, the kernel shall emit `WorkflowExecutionUpdateAccepted` and add a `PendingUpdate`; if the body is `Completed`, the kernel shall emit `WorkflowExecutionUpdateCompleted` and remove the pending entry; if the body is `Rejected`, the kernel shall emit `WorkflowExecutionUpdateRejected` and remove the pending entry. In all cases, the run shall not be closed.
+*For any* `WorkflowCommand::ProtocolMessage` within a valid `WorkflowTaskCompleted`: if the body is `Accepted`, the kernel shall emit `WorkflowExecutionUpdateAccepted` and add a `PendingUpdate`; if the body is `Completed`, the kernel shall emit `WorkflowExecutionUpdateCompleted` and remove the pending entry; if the body is `Rejected` and the update is admitted, the kernel shall emit no event and remove the admitted entry. In all cases, the run shall not be closed.
 
 **Validates: Requirements 5.1.6, 5.1.7, 5.1.8, 5.1.9, 5.1.10**
 

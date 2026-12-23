@@ -1,0 +1,5 @@
+kind: fixed
+body: A start that keeps losing its workflow ID to other calls is tried eight times and then answers UNAVAILABLE. A start that attaches to a closing workflow follows its reuse policy.
+time: 2026-12-22T23:21:00+00:00
+custom:
+    Slice: b750d41d-222e-468a-8d8e-c9283b96779d

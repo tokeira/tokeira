@@ -156,8 +156,9 @@ pub enum CommitResult {
         /// v1.31.0`). The DSQL store leaves it empty; read the run instead.
         request_ids: Vec<(String, RequestIdInfo)>,
     },
-    /// A request with the same dedupe key was already
-    /// committed. The caller can short-circuit.
+    /// The run already holds a record of one of the commit's request IDs, and
+    /// nothing was written. The record doesn't say which kind of request used
+    /// the ID.
     Duplicate,
 }
 
@@ -1548,6 +1549,21 @@ pub trait RunRepository: Send + Sync {
         event_id: i64,
     ) -> Result<Option<TransitionSeq>> {
         anyhow::bail!("history sequence unavailable for event {event_id} of {run_key:?}")
+    }
+
+    /// Read the one batch that holds an event: every event that its transition
+    /// wrote. Empty when the run's history doesn't hold the event.
+    ///
+    /// Only a reset's transition has more than one batch, those of the prefix it
+    /// copies. The read costs one batch wherever it lies, unlike
+    /// [`Self::read_history`], which can walk the batches before it. A store
+    /// without this lookup must fail closed, so wrappers forward it.
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        anyhow::bail!("history batch unavailable for event {event_id} of {run_key:?}")
     }
 
     /// Read authoritative history with durable event attribution.
@@ -3746,6 +3762,14 @@ where
         event_id: i64,
     ) -> Result<Option<HistoryEvent>> {
         (**self).read_history_event(run_key, event_id).await
+    }
+
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        (**self).read_history_batch(run_key, event_id).await
     }
 
     async fn read_attributed_history(

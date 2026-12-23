@@ -3518,23 +3518,18 @@ proptest! {
                 prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
                 prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
             }
+            // Only another run's delivery needs a record: it proves that this run took it.
             Command::Cancel(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
+                let delivered = req.external_initiator.map(|_| RequestDedupeOp {
+                    request_id: req.request.request_id,
+                });
+                prop_assert_eq!(transition.request_dedupe_ops.to_vec(), Vec::from_iter(delivered));
             }
             Command::Terminate(req) => {
                 prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
                 prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
             }
             Command::Reset(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
-            }
-            Command::PauseWorkflow(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
-            }
-            Command::UnpauseWorkflow(req) => {
                 prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
                 prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
             }
@@ -3550,10 +3545,8 @@ proptest! {
                 prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
                 prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
             }
-            Command::UpdateExecutionOptions(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
-            }
+            // The run's own state answers the repeat of a pause, an unpause and an
+            // attached start.
             _ => prop_assert!(transition.request_dedupe_ops.is_empty()),
         }
     }
@@ -4554,7 +4547,7 @@ proptest! {
         prop_assert_eq!(pause_info.request_id, req.request.request_id.0);
         prop_assert_eq!(transition.history_events.len(), 1);
         prop_assert_eq!(matches!(transition.history_events[0].kind, HistoryEventKind::WorkflowExecutionPaused { .. }), true);
-        prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
+        prop_assert!(transition.request_dedupe_ops.is_empty());
         prop_assert_eq!(transition.activity_ops.len(), state.activities.len());
         prop_assert_eq!(transition.dispatch_ops.iter().all(|op| !matches!(op, DispatchOp::EnqueueWorkflowTask { .. })), true);
     }
@@ -6535,7 +6528,8 @@ proptest! {
         ).unwrap();
         prop_assert!(!completed.next_state.pending_updates.contains_key("update-1"));
 
-        let started = with_pending_wft(with_pending_update(make_open_state(now), "update-1"), 63, Some(23), 1);
+        let mut started = with_pending_wft(make_open_state(now), 63, Some(23), 1);
+        started.admitted_updates.insert("update-1".into());
         let rejected = kernel().apply(
             LoadedRun::Existing(started.clone()),
             Command::WorkflowTaskCompleted(WorkflowTaskCompletedRequest {
@@ -6577,7 +6571,7 @@ proptest! {
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
-        prop_assert!(!rejected.next_state.pending_updates.contains_key("update-1"));
+        prop_assert!(!rejected.next_state.admitted_updates.contains("update-1"));
     }
 }
 
@@ -6818,8 +6812,7 @@ proptest! {
             Command::UpdateExecutionOptions(req.clone()),
         ).unwrap();
 
-        prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-        prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id.clone() });
+        prop_assert!(transition.request_dedupe_ops.is_empty());
 
         match &transition.history_events[0].kind {
             HistoryEventKind::WorkflowExecutionOptionsUpdated {
@@ -6852,6 +6845,65 @@ proptest! {
                 prop_assert_eq!(priority, &FieldChange::Unchanged);
             }
             other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    // Feature: v132-lifecycle-fidelity, Property 40: a start attaches unless a start or an
+    // update has given the run its ID
+    #[test]
+    fn attachment_is_a_repeat_only_of_a_start_or_an_update(
+        mut req in arb_update_execution_options_request(fixed_now()),
+        holder in prop::option::of(prop::sample::select(vec![
+            tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+            tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+            tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+            tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
+            tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+        ])),
+        buffered in any::<bool>(),
+        full in any::<bool>(),
+    ) {
+        let mut state = make_open_state(fixed_now());
+        let id = req.attached_request_id.clone().expect("the generator attaches an ID");
+        if let Some(event_type) = holder {
+            state.request_id_infos.insert(id.clone(), tokeira_kernel::RequestIdInfo {
+                event_id: if buffered { 0 } else { state.last_event_id },
+                event_type,
+                buffered,
+            });
+        }
+        // The first attachment can have used the last place for a callback.
+        if full {
+            state.completion_callbacks = vec![completion_callback()];
+        }
+        req.completion_callbacks = FieldChange::Unchanged;
+        req.attached_completion_callbacks = vec![completion_callback()];
+        req.completion_callback_limit = Some(1);
+        let repeat = holder.is_some_and(|event_type| {
+            event_type != tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
+        });
+
+        let result = kernel().apply(
+            LoadedRun::Existing(state.clone()),
+            Command::UpdateExecutionOptions(req),
+        );
+        if repeat {
+            let transition = result.unwrap();
+            prop_assert!(transition.is_noop());
+            prop_assert_eq!(transition.next_state, state);
+        } else if full {
+            prop_assert_eq!(
+                result.unwrap_err(),
+                Reject::CompletionCallbackLimitExceeded { limit: 1, existing: 1 }
+            );
+        } else {
+            let transition = result.unwrap();
+            prop_assert_eq!(transition.history_events.len(), 1);
+            prop_assert_eq!(transition.next_state.completion_callbacks.len(), 1);
+            prop_assert_eq!(
+                transition.next_state.request_id_infos[&id].event_type,
+                tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED
+            );
         }
     }
 
@@ -9562,11 +9614,13 @@ proptest! {
                 // is an invalid transition the kernel refuses. An acceptance or
                 // a rejection for a completed update that isn't in flight again
                 // fails the task, as v1.31.0's registry finds it completed
-                // (`update-refusals` criterion 2.7).
+                // (`update-refusals` criterion 2.7). So does a rejection of an
+                // accepted one (`v132-lifecycle-fidelity` criterion 20.14).
                 _ => {
                     let started = with_pending_wft(state.clone(), seq, Some(22), 1);
                     let in_flight = admitted.contains(&update_id) || accepted.contains(&update_id);
-                    let refused = kind != 2 && !in_flight && completed_ids.contains(&update_id);
+                    let refused = kind != 2 && !in_flight && completed_ids.contains(&update_id)
+                        || kind == 3 && accepted.contains(&update_id);
                     let body = match kind {
                         1 => {
                             if accepted.contains(&update_id) {
@@ -9607,7 +9661,7 @@ proptest! {
                                 result,
                                 Err(Reject::BadUpdateMessage { not_found: false, .. })
                             ),
-                            "a message for completed {} answered {:?}",
+                            "a message for {} answered {:?}",
                             update_id,
                             result
                         );
@@ -9626,7 +9680,6 @@ proptest! {
                         }
                         _ => {
                             admitted.remove(&update_id);
-                            accepted.remove(&update_id);
                         }
                     }
                 }

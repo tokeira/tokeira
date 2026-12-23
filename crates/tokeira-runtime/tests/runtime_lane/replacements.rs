@@ -159,9 +159,12 @@ async fn replacement_pair_refusal_and_failure_leave_both_runs_unchanged() -> Res
             if kind == 2 {
                 // A signal-with-start goes on until its deadline
                 // (`service/history/handler.go:1014-1042 @ v1.32.0`).
-                assert!(attempts > 5, "{attempts}");
+                assert!(attempts > 8, "{attempts}");
             } else {
-                assert_eq!(attempts, 5);
+                // v1.32.0 makes a start eight times
+                // (`common/util.go:45-56 @ v1.32.0`); an update-with-start
+                // gets as many here by choice.
+                assert_eq!(attempts, 8);
             }
             assert!(!error.to_string().contains(&old.run_key.0.to_string()));
             assert!(!error.to_string().contains("injected pair refusal"));

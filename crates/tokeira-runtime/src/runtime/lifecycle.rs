@@ -21,8 +21,9 @@ use super::*;
 use crate::{
     VersionReactivation,
     admission::{StartCall, StartRefusedForLoad},
-    lane::{OutboundSubmission, SystemProof},
+    lane::{OutboundSubmission, SystemProof, WorkflowCheck},
     outbound::delivery::{committed_by_attempt, system_request_record},
+    signal_limits::{SignalRefusal, run_applied_signal, run_holds_signal_record, signal_record_id},
 };
 
 /// Temporal v1.31.0's eager-workflow-start compatibility value is enabled by
@@ -39,6 +40,23 @@ const SIGNAL_WITH_START_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// The rounds of a signal-with-start, its first included, that begin without a
 /// pause.
 const IMMEDIATE_ROUNDS: u32 = 5;
+
+/// The rounds in which a start or an update-with-start may lose the workflow's
+/// current run to another call, before it answers `UNAVAILABLE`.
+///
+/// v1.32.0 answers a start's first loss so (`service/history/handler.go:2281-2302 @
+/// v1.32.0`) and makes the call again, twice at each of three levels
+/// (`service/history/fx.go:264-268`; `common/resource/fx.go:328-334`;
+/// `service/frontend/fx.go:386-391`; `common/util.go:45-56 @ v1.32.0`). Each round
+/// here reads the current run anew, as such a repeated call does.
+///
+/// An update-with-start gets the same rounds by choice. v1.32.0 fails it at once,
+/// with `UNKNOWN`, when the store refuses its create: the store's error stays inside
+/// the call's own, where nothing converts it or knows it for one to repeat
+/// (`service/history/api/multioperation/api.go:344-353, 399-418`;
+/// `common/util.go:356-374 @ v1.32.0`). A refused create has written nothing, so
+/// another round is as safe as a start's.
+const START_ROUNDS: usize = 8;
 
 fn workflow_deletion_termination(request: &DeleteWorkflowRequest) -> TerminateRequest {
     let mut terminate_context = request.request.clone();
@@ -212,6 +230,9 @@ where
     /// `Duplicate` commit here is treated as a hard error rather than success:
     /// conflict resolution already established that a fresh start was warranted,
     /// so a dedupe hit indicates an unexpected racing start for the same run key.
+    ///
+    /// A start that loses the workflow's current run to another call in each of eight
+    /// rounds fails with a [`tonic::Status`] of `UNAVAILABLE`. It has started nothing.
     pub async fn start_workflow_with_policy(
         &self,
         request: StartRequest,
@@ -298,10 +319,9 @@ where
         // re-resolve, now seeing the committed incumbent, and apply the request's
         // WorkflowIdConflictPolicy deterministically — exactly one start wins, the
         // rest Fail→Rejected / UseExisting→attach / TerminateExisting→terminate+start
-        // (`ResolveWorkflowIDConflictPolicy @ v1.31.0`). The bound guards against a
-        // pathological churn of repeatedly-terminated incumbents.
-        const MAX_RESOLUTION_ATTEMPTS: usize = 5;
-        for _ in 0..MAX_RESOLUTION_ATTEMPTS {
+        // (`ResolveWorkflowIDConflictPolicy @ v1.31.0`). Only a workflow whose
+        // current run keeps changing takes more than two rounds.
+        for _ in 0..START_ROUNDS {
             let resolution = self
                 .resolve_conflict(
                     request.namespace_id,
@@ -339,7 +359,7 @@ where
                         }
                         CommitResult::Conflict { reason } => {
                             tracing::warn!(%reason, "workflow start conflicted");
-                            return Err(anyhow!("workflow start conflicted"));
+                            continue;
                         }
                         // Lost the start race; the winner is now committed, open
                         // or closed, so re-resolve and apply the request's ID and
@@ -352,12 +372,16 @@ where
                     run_id,
                     first_execution_run_id,
                 } => {
-                    self.apply_start_on_conflict_options(
-                        run_key,
-                        &request,
-                        completion_callback_limit,
-                    )
-                    .await?;
+                    if !self
+                        .apply_start_on_conflict_options(
+                            run_key,
+                            &request,
+                            completion_callback_limit,
+                        )
+                        .await?
+                    {
+                        continue;
+                    }
                     return Ok(StartWorkflowResult::UsedExisting {
                         run_key,
                         run_id,
@@ -436,9 +460,7 @@ where
                 }
             }
         }
-        Err(anyhow!(
-            "workflow start did not converge after {MAX_RESOLUTION_ATTEMPTS} conflict-resolution attempts"
-        ))
+        Err(tonic::Status::unavailable(crate::errors::START_LOST).into())
     }
 
     /// Ask the start limit for a client start's place, where the ID policies
@@ -512,14 +534,18 @@ where
             .map(Some)
     }
 
+    /// Attach what a `USE_EXISTING` start asks for to the running workflow. False
+    /// means that the workflow closed or changed first, and nothing is attached: the
+    /// start's policies must decide again
+    /// (`service/history/api/startworkflow/api.go:728-730, 761-782 @ v1.32.0`).
     async fn apply_start_on_conflict_options(
         &self,
         run_key: RunKey,
         request: &StartRequest,
         completion_callback_limit: Option<usize>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(options) = &request.on_conflict_options else {
-            return Ok(());
+            return Ok(true);
         };
         let attached_request_id = options
             .attach_request_id
@@ -538,7 +564,7 @@ where
             && attached_completion_callbacks.is_empty()
             && attached_links.is_empty()
         {
-            return Ok(());
+            return Ok(true);
         }
 
         // Temporal applies `OnConflictOptions` to the already-running
@@ -557,16 +583,16 @@ where
         };
         match self
             .submit(run_key, Command::UpdateExecutionOptions(update))
-            .await?
+            .await
         {
-            CommitResult::Applied { .. } | CommitResult::Duplicate => Ok(()),
-            CommitResult::Conflict { reason } => {
+            Ok(CommitResult::Applied { .. } | CommitResult::Duplicate) => Ok(true),
+            Ok(CommitResult::Conflict { reason }) => {
                 tracing::warn!(%reason, "start conflict options changed");
-                Err(anyhow!("start conflict options changed"))
+                Ok(false)
             }
-            CommitResult::CurrentExecutionConflict { .. } => {
-                Err(anyhow!("current execution changed"))
-            }
+            Ok(CommitResult::CurrentExecutionConflict { .. }) => Ok(false),
+            Err(error) if refused_by_closed_run(&error) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
@@ -854,8 +880,7 @@ where
 
         // Same bounded re-resolution loop as `start_workflow_with_policy`:
         // a lost start race re-resolves against the committed incumbent.
-        const MAX_RESOLUTION_ATTEMPTS: usize = 5;
-        for _ in 0..MAX_RESOLUTION_ATTEMPTS {
+        for _ in 0..START_ROUNDS {
             let resolution = self
                 .resolve_conflict(
                     request.namespace_id,
@@ -1036,9 +1061,7 @@ where
                 }
             }
         }
-        Err(anyhow!(
-            "update-with-start exceeded conflict resolution attempts"
-        ))
+        Err(MultiOperationError::StartLost.into())
     }
 
     /// Keep the start's admission decision through the commit.
@@ -1143,10 +1166,7 @@ where
             }) => {
                 self.update_registry.remove(request.run_key, update_id);
                 tracing::warn!(%reason, "update-with-start start conflicted");
-                if replacement.is_some() {
-                    return Ok(None);
-                }
-                return Err(anyhow!("update-with-start start conflicted"));
+                return Ok(None);
             }
             Err(error) => {
                 self.update_registry.remove(request.run_key, update_id);
@@ -1556,6 +1576,14 @@ where
     /// before any run-state read, so a lane or run at its bound refuses the
     /// signal for the cost of the run-key resolution alone. Every early return
     /// below drops the claim, which gives it back.
+    ///
+    /// The store calls the signal a duplicate if any request to the run has used
+    /// its id. When that was another kind of request, the signal is submitted once
+    /// more, to be recorded under an id of its own. The check comes between the two
+    /// submissions, so it holds neither the lane nor the run's queue. Nothing is
+    /// written before the second one, so a caller that gives up in between leaves
+    /// the run as it was, and the second meets every refusal again: the run can
+    /// have closed by then.
     async fn signal_run(
         &self,
         execution: ExecutionRef,
@@ -1572,80 +1600,108 @@ where
         // A claim the caller took for a run key that no longer resolves here
         // would admit this signal against another run's queue: give it back and
         // claim for the run this resolution names.
-        let reservation = match reservation {
+        let mut reservation = match reservation {
             Some(reservation) if reservation.run_key() == run_key => reservation,
             stale => {
                 drop(stale);
                 self.reserve_submit(run_key)?
             }
         };
-        let request_id = request.request.request_id.clone();
-        let applied = |closed| {
-            crate::signal_limits::run_applied_request(
-                self.repo.as_ref(),
-                run_key,
-                execution.namespace_id,
-                &execution.workflow_id,
-                &request_id,
-                closed,
-            )
+        let workflow = ExecutionRef {
+            run_id: None,
+            ..execution
         };
-        // A workflow that already ATTEMPTED to close (a close command bounced
-        // off buffered events with UnhandledCommand) rejects new signals while
-        // the retrying WFT is started — otherwise a steady signal stream could
-        // keep the close bouncing forever
-        // (`IsWorkflowCloseAttempted() && HasStartedWorkflowTask()` →
-        // ErrWorkflowClosing, signal_workflow_util.go:63-70 @ v1.31.0).
-        if self
-            .close_attempt_tracking
-            .lock()
-            .expect("close-attempt tracking lock")
-            .contains(&run_key)
-        {
-            match self.repo.load_run(run_key).await? {
-                LoadedRun::Existing(state) if state.status.is_open() => {
-                    // v1.31.0 checks the count before closing
-                    // (`signal_workflow_util.go:53-70 @ v1.31.0`): a run at the
-                    // limit goes on to the kernel, whose refusal answers
-                    // (`signal-update-limits` criterion 2.3).
-                    if state
-                        .pending_workflow_task
-                        .as_ref()
-                        .is_some_and(|pending| pending.started_event_id.is_some())
-                        && state.signal_count
-                            < tokeira_kernel::limits::MAXIMUM_SIGNALS_PER_EXECUTION
-                    {
-                        if order == DuplicateOrder::BeforeRefusals && applied(false).await? {
-                            return Ok(CommitResult::Duplicate);
+        let request_id = request.request.request_id.clone();
+        // Set once the run's record of the request id proves to be another
+        // request's. Only a second copy of this signal can then make it a repeat,
+        // and that copy has the record this id names.
+        let mut own_record: Option<RequestId> = None;
+        let applied = |own_record: bool, closed: bool| {
+            let (repo, workflow, request_id) = (self.repo.as_ref(), &workflow, &request_id);
+            Box::pin(async move {
+                if own_record {
+                    run_holds_signal_record(repo, run_key, workflow, request_id).await
+                } else {
+                    run_applied_signal(repo, run_key, workflow, request_id, closed).await
+                }
+            })
+        };
+        loop {
+            // A workflow that already ATTEMPTED to close (a close command bounced
+            // off buffered events with UnhandledCommand) rejects new signals while
+            // the retrying WFT is started — otherwise a steady signal stream could
+            // keep the close bouncing forever
+            // (`IsWorkflowCloseAttempted() && HasStartedWorkflowTask()` →
+            // ErrWorkflowClosing, signal_workflow_util.go:63-70 @ v1.31.0).
+            if self
+                .close_attempt_tracking
+                .lock()
+                .expect("close-attempt tracking lock")
+                .contains(&run_key)
+            {
+                match self.repo.load_run(run_key).await? {
+                    LoadedRun::Existing(state) if state.status.is_open() => {
+                        // v1.31.0 checks the count before closing
+                        // (`signal_workflow_util.go:53-70 @ v1.31.0`): a run at the
+                        // limit goes on to the kernel, whose refusal answers
+                        // (`signal-update-limits` criterion 2.3). The lane claim isn't
+                        // spent here, so the signal keeps its place in the run's
+                        // queue while the check for a repeat reads the store.
+                        if state
+                            .pending_workflow_task
+                            .as_ref()
+                            .is_some_and(|pending| pending.started_event_id.is_some())
+                            && state.signal_count
+                                < tokeira_kernel::limits::MAXIMUM_SIGNALS_PER_EXECUTION
+                        {
+                            if order == DuplicateOrder::BeforeRefusals
+                                && applied(own_record.is_some(), false).await?
+                            {
+                                return Ok(CommitResult::Duplicate);
+                            }
+                            return Err(crate::errors::WorkflowClosing.into());
                         }
-                        return Err(crate::errors::WorkflowClosing.into());
+                    }
+                    // The run closed (or vanished) without another successful WFT
+                    // completion — drop the stale bit so the set stays bounded.
+                    _ => {
+                        self.close_attempt_tracking
+                            .lock()
+                            .expect("close-attempt tracking lock")
+                            .remove(&run_key);
                     }
                 }
-                // The run closed (or vanished) without another successful WFT
-                // completion — drop the stale bit so the set stays bounded.
-                _ => {
-                    self.close_attempt_tracking
-                        .lock()
-                        .expect("close-attempt tracking lock")
-                        .remove(&run_key);
-                }
             }
-        }
-        match self
-            .submit_reserved(run_key, Command::Signal(request), reservation, outbound)
-            .await
-        {
-            Err(error)
-                if order == DuplicateOrder::BeforeRefusals
-                    && let Some(refusal) = crate::signal_limits::SignalRefusal::of(&error) =>
-            {
-                if applied(refusal == crate::signal_limits::SignalRefusal::RunClosed).await? {
-                    Ok(CommitResult::Duplicate)
-                } else {
-                    Err(error)
+            let result = self
+                .submit_reserved(
+                    run_key,
+                    Command::Signal(request.clone()),
+                    reservation,
+                    own_record.clone().map(WorkflowCheck::SignalRecord),
+                    outbound.clone(),
+                )
+                .await;
+            match result {
+                Ok(CommitResult::Duplicate) if own_record.is_none() => {
+                    if applied(false, false).await? {
+                        return Ok(CommitResult::Duplicate);
+                    }
+                    own_record = Some(signal_record_id(run_key, &request_id));
+                    reservation = self.reserve_submit(run_key)?;
                 }
+                Err(error)
+                    if order == DuplicateOrder::BeforeRefusals
+                        && let Some(refusal) = SignalRefusal::of(&error) =>
+                {
+                    let closed = refusal == SignalRefusal::RunClosed;
+                    return if applied(own_record.is_some(), closed).await? {
+                        Ok(CommitResult::Duplicate)
+                    } else {
+                        Err(error)
+                    };
+                }
+                result => return result,
             }
-            result => result,
         }
     }
 
@@ -2303,10 +2359,7 @@ where
         // again, even if the pointer stayed put. Only a refused command can
         // safely re-enter resolution (service/history/api/signalwithstartworkflow/api.go:35-52,78-85
         // and service/history/api/multioperation/api.go:189-232 @ v1.32.0).
-        if !matches!(
-            error.downcast_ref::<crate::KernelRejected>(),
-            Some(crate::KernelRejected(tokeira_kernel::Reject::RunClosed(_)))
-        ) {
+        if !refused_by_closed_run(error) {
             return Ok(false);
         }
         self.confirm_start_target(namespace_id, workflow_id, selected)
@@ -2509,6 +2562,15 @@ where
             },
         })
     }
+}
+
+/// Whether the run had closed when it was given the command, which then changed
+/// nothing.
+fn refused_by_closed_run(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::KernelRejected>(),
+        Some(crate::KernelRejected(tokeira_kernel::Reject::RunClosed(_)))
+    )
 }
 
 /// Wait before another round of a signal-with-start that lost a race, or fail

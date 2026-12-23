@@ -218,7 +218,7 @@ The feature introduces one top-level command and three workflow commands:
 5. THE `UpdateProtocolBody` enum SHALL include a `Rejected { update_id: String, failure: String }` variant for update rejection.
 6. WHEN a ProtocolMessage with an `Accepted` body is processed, THE Kernel SHALL emit a `WorkflowExecutionUpdateAccepted` event at the current position in the event sequence and add a `PendingUpdate` entry to the pending_updates map.
 7. WHEN a ProtocolMessage with a `Completed` body is processed, THE Kernel SHALL look up the update_id in pending_updates, reject with `UnknownUpdate` if not found, emit a `WorkflowExecutionUpdateCompleted` event, and remove the entry from pending_updates.
-8. WHEN a ProtocolMessage with a `Rejected` body is processed, THE Kernel SHALL look up the update_id in pending_updates, reject with `UnknownUpdate` if not found, emit a `WorkflowExecutionUpdateRejected` event, and remove the entry from pending_updates.
+8. WHEN a ProtocolMessage with a `Rejected` body is processed for an update that the run has admitted, THE Kernel SHALL remove the update from the admitted updates and SHALL emit no event. IF the update is in pending_updates, which means that a worker has accepted it, THEN THE Kernel SHALL reject the completion with `BadUpdateMessage`.
 9. WHEN a ProtocolMessage workflow command is received, THE apply_workflow_command function SHALL return `false` (the run is not closed).
 10. THE ProtocolMessage SHALL NOT emit a standalone "protocol message" event; the event it emits is determined by the body variant.
 

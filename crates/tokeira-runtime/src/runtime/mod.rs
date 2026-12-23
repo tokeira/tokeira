@@ -596,6 +596,15 @@ pub enum MultiOperationError {
     /// `service/history/api/startworkflow/api.go:338-359, 887-900 @ v1.32.0`).
     #[error("Workflow was not started: StartDeduped")]
     StartDeduped,
+    /// The START leg lost the workflow's current run to another call in every
+    /// round it may take, and started nothing; the update leg aborts as the
+    /// sibling. The caller gets Unavailable, as for a lost start, because a later
+    /// try can succeed. That is a deliberate difference: when the store refuses the
+    /// create, v1.32.0 answers Unknown and doesn't try again
+    /// (`service/history/api/multioperation/api.go:344-353, 399-418`;
+    /// `common/util.go:356-374 @ v1.32.0`).
+    #[error("{}", crate::errors::START_LOST)]
+    StartLost,
     /// The START leg would have created a run while the engine is
     /// overloaded; the update leg aborts as the sibling. Nothing was written.
     #[error("update-with-start start leg refused: {0}")]

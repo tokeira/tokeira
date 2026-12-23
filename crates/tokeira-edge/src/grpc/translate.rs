@@ -2335,16 +2335,6 @@ pub fn poll_request_to_edge(
     })
 }
 
-/// Translate a WFT completion from the proto wire format into the edge DTO.
-///
-/// The critical step here is resolving `ProtocolMessage` commands. The SDK
-/// sends update protocol responses as two correlated pieces: a
-/// `ProtocolMessageCommandAttributes` (carrying only a `message_id`) and a
-/// corresponding entry in the top-level `messages` list (carrying the actual
-/// `Any`-typed body). We index the messages by ID, then for each
-/// `ProtocolMessage` command we pop the matching message and decode its body
-/// via `resolve_protocol_message_body`. Any messages not claimed by a command
-/// are passed through as-is for edge-layer processing.
 fn versioning_behavior_from_proto(value: i32) -> Result<VersioningBehavior, ProtoConversionError> {
     Ok(
         match enums::VersioningBehavior::try_from(value).map_err(|_| {
@@ -4389,6 +4379,13 @@ fn is_refused(command: &WorkflowCommand, admission: Option<&CommandAdmission>) -
     })
 }
 
+/// Translate a completion whose request fields have been checked.
+///
+/// An SDK answers an update in two pieces: a `ProtocolMessage` command that holds
+/// only a message ID, and the message itself in the request's `messages`.
+/// `protocol_message_command` reads the message at the command's place, and reads a
+/// message that no command names after the last command.
+///
 /// A refusal replaces the command at its wire index. No command after a refused
 /// one is translated, whether the refusal came with the request or was found
 /// here: history stops at the first command that fails

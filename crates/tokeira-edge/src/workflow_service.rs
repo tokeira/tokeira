@@ -8802,12 +8802,19 @@ impl WorkflowService {
                         // started for the update: the start's own Unavailable,
                         // with the update aborted
                         // (service/history/api/multioperation/api.go:354-367
-                        // @ v1.32.0).
-                        Ok(error @ MultiOperationError::StartDeduped) => Ok(
-                            ExecuteMultiOperationOutcome::Failed(MultiOperationFailure::Start(
-                                EdgeError::ServiceUnavailable(error.to_string()),
+                        // @ v1.32.0). A start that kept losing the current run
+                        // to other calls started nothing either. It is
+                        // Unavailable by choice, since the caller can try
+                        // again; v1.32.0 answers Unknown at the first refused
+                        // create (api.go:344-353, 399-418 @ v1.32.0).
+                        Ok(
+                            error @ (MultiOperationError::StartDeduped
+                            | MultiOperationError::StartLost),
+                        ) => Ok(ExecuteMultiOperationOutcome::Failed(
+                            MultiOperationFailure::Start(EdgeError::ServiceUnavailable(
+                                error.to_string(),
                             )),
-                        ),
+                        )),
                         // The start would create a run while the engine is
                         // overloaded: the start leg carries the overloaded
                         // refusal and the update aborts as the sibling, as

@@ -743,6 +743,33 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       start after a closed run without a race, and a reserved successor. The DSQL
       store's cases pass on an ephemeral cluster.
     - _Requirements: 21.6_
+  - [x] 25.5 Deliver a signal whose request id its run holds for another request.
+    - DONE. Property 38 runs on the kernel, with every way that a workflow task ends.
+      Property 39 runs both signal calls against a run that holds the id in one of four
+      ways or not at all, written or buffered. Further checks cover a reset run, a
+      closed run, an empty id, races, a lost answer, a caller that gives up, a delivery
+      to the system endpoint, and the reads of a history of 51,200 events. The DSQL
+      store's batch read needs an ephemeral cluster and has not run.
+    - _Requirements: 21.7_
+  - [x] 25.6 Carry out a cancellation, pause, unpause or attached start whose request id
+    its run holds for another request.
+    - DONE. Property 40 runs the four requests against a run that holds the id in one of
+      four ways or not at all, with and without a signal, written or buffered. The kernel
+      checks that an attached start is a repeat only of a start's or an update's id, also
+      at the callback limit. Further checks cover two copies of a start that race, one id
+      for every pause and unpause, and a reset run.
+    - _Requirements: 21.8_
+  - [x] 25.7 Fail a workflow task that rejects an accepted update.
+    - DONE. Checks cover an update accepted in the same task and in an earlier one, a
+      speculative task, and a rejection after the command that closes the workflow. The
+      model of the update registry, which runs any sequence of messages, now refuses
+      these rejections too.
+    - _Requirements: 20.14_
+  - [x] 25.8 Repeat a start that loses the current run for eight rounds.
+    - DONE. Checks cover a start and an update-with-start that lose seven, eight and nine
+      creates or every replacement, and a start that attaches to a run which closes
+      first, under a reuse policy that allows another run and under one that doesn't.
+    - _Requirements: 21.9_
 
 ## Task Dependency Graph
 
@@ -773,7 +800,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "12.8": ["12.4"], "12.9": ["12.7"], "12.10": ["12.7"], "12.11": ["12.9"],
   "13.1": [], "13.2": ["13.1"], "13.3": ["13.2"],
   "25.1": ["1.30"], "25.2": ["1.29"], "25.3": ["25.1"],
-  "25.4": ["25.1"]
+  "25.4": ["25.1"], "25.5": ["25.1"], "25.6": ["25.5"],
+  "25.7": [], "25.8": ["25.4"]
 }
 ```
 

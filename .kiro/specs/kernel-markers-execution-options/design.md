@@ -6,7 +6,7 @@ This design adds two simple capabilities to `tokeira-kernel`:
 
 1. **RecordMarker** — a workflow command (within `WorkflowTaskCompleted`) that emits a `MarkerRecorded` event. The kernel treats markers as pure pass-through: emit event, no state change, no dispatch, no projection. SDKs use markers for side effects, local activity results, mutable side effects, and version markers during replay.
 
-2. **UpdateExecutionOptions** — a top-level command that updates versioning overrides and completion callbacks on a running workflow. Follows the same pattern as `Signal`/`Update` for the top-level path: `expect_open` → emit dedup → emit event → update state → `finish`. Does NOT schedule a WFT.
+2. **UpdateExecutionOptions** — a top-level command that updates versioning overrides and completion callbacks on a running workflow. Follows the same pattern as `Signal`/`Update` for the top-level path, without their request record: `expect_open` → emit event → update state → `finish`. Does NOT schedule a WFT.
 
 Both commands are straightforward. `VersioningOverride` and `CompletionCallback` are placeholder types (empty structs) until their respective designs are finalized. `WorkflowState` gains two new fields (`versioning_override`, `completion_callbacks`) initialized to `None`/empty on `Start` and NOT cleared on `close()` (they are metadata, not pending operations).
 
@@ -32,7 +32,7 @@ sequenceDiagram
 
     Note over Operator,Kernel: UpdateExecutionOptions (top-level command)
     Operator->>Kernel: Command::UpdateExecutionOptions(req)
-    Note over Kernel: expect_open<br/>emit RequestDedupeOp<br/>emit WorkflowExecutionOptionsUpdated event<br/>update state fields<br/>NO WFT scheduled
+    Note over Kernel: expect_open<br/>if the run records the attached request ID → noop<br/>emit WorkflowExecutionOptionsUpdated event<br/>update state fields<br/>NO WFT scheduled
     Kernel-->>Operator: transition committed
 ```
 
@@ -123,10 +123,16 @@ fn apply_update_execution_options(
     req: UpdateExecutionOptionsRequest,
 ) -> Result<Transition, Reject> {
     let state = expect_open(loaded)?;
+    // The run's own map answers a repeated attachment, so no request record
+    if req.attached_request_id.as_ref().is_some_and(|id| {
+        state
+            .request_id_infos
+            .get(id)
+            .is_some_and(|info| info.event_type != EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)
+    }) {
+        return Ok(TransitionBuilder::new(state, req.now).finish_noop());
+    }
     let mut builder = TransitionBuilder::new(state, req.now);
-    builder.request_dedupe_ops.push(RequestDedupeOp {
-        request_id: req.request.request_id.clone(),
-    });
     builder.emit(HistoryEventKind::WorkflowExecutionOptionsUpdated {
         versioning_override: req.versioning_override.clone(),
         completion_callbacks: req.completion_callbacks.clone(),
@@ -199,9 +205,9 @@ Lifecycle:
 
 **Validates: Requirements 8.1.2, 8.1.3, 8.1.4, 8.1.5, 8.1.6**
 
-### Property 3: UpdateExecutionOptions produces correct event and dedup op
+### Property 3: UpdateExecutionOptions produces the correct event and no request record
 
-*For any* valid `UpdateExecutionOptionsRequest` against an open run, the transition shall: (a) contain exactly one `RequestDedupeOp` matching the request ID, and (b) contain a `WorkflowExecutionOptionsUpdated` event with the correct `versioning_override`, `completion_callbacks`, and `attached_request_id`.
+*For any* valid `UpdateExecutionOptionsRequest` against an open run, the transition shall: (a) contain no `RequestDedupeOp`, and (b) contain a `WorkflowExecutionOptionsUpdated` event with the correct `versioning_override`, `completion_callbacks`, and `attached_request_id`.
 
 **Validates: Requirements 8.4.1, 8.4.2**
 
@@ -255,7 +261,7 @@ Individual `#[test]` functions covering:
 
 1. `record_marker_happy_path` — WFT completion with a single `RecordMarker`. Assert: `MarkerRecorded` event with correct fields, run still open, no extra dispatch/projection ops.
 2. `record_marker_after_close_rejected` — WFT completion with `CompleteWorkflow` followed by `RecordMarker`. Assert: `Reject::CommandsAfterClose`.
-3. `update_execution_options_happy_path` — `UpdateExecutionOptions` against open state. Assert: `WorkflowExecutionOptionsUpdated` event, dedup op, state fields updated, no WFT scheduled.
+3. `update_execution_options_happy_path` — `UpdateExecutionOptions` against open state. Assert: `WorkflowExecutionOptionsUpdated` event, no request record, state fields updated, no WFT scheduled.
 4. `update_execution_options_clear_versioning` — `UpdateExecutionOptions` with `versioning_override: FieldChange::Clear` against state with existing versioning override. Assert: `versioning_override` is `None`.
 5. `update_execution_options_missing_run` — `UpdateExecutionOptions` against `LoadedRun::Absent`. Assert: `Reject::MissingRun`.
 6. `update_execution_options_closed_run` — `UpdateExecutionOptions` against closed state. Assert: `Reject::RunClosed`.
@@ -280,7 +286,7 @@ This ensures the existing structural property tests (event ID contiguity, transi
 Property tests to implement (one `proptest!` test per property):
 1. Property 1 — new test: generate random `RecordMarker`, apply in WFT completion, assert event fields match.
 2. Property 2 — new test: generate random `RecordMarker`, compare state before/after (only `last_event_id` and `transition_seq` change), assert no extra dispatch/projection ops.
-3. Property 3 — new test: generate random `UpdateExecutionOptionsRequest`, apply, assert event + dedup.
+3. Property 3 — new test: generate random `UpdateExecutionOptionsRequest`, apply, assert the event and no request record.
 4. Property 4 — new test: generate random `UpdateExecutionOptionsRequest`, apply, assert state fields.
 5. Property 5 — new test: generate random `UpdateExecutionOptionsRequest`, apply, assert no WFT dispatch, run open.
 6. Property 6 — extend existing `property_1_start_field_pass_through` to assert `versioning_override` and `completion_callbacks`.

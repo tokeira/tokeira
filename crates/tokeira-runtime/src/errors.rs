@@ -28,6 +28,11 @@ pub const MAX_SERVICE_ERROR_MESSAGE_BYTES: usize = 4_000;
 #[error("workflow task heartbeat timeout")]
 pub struct WorkflowTaskHeartbeatTimedOut;
 
+/// What a start answers, as `UNAVAILABLE`, once it has lost the workflow's current
+/// run in every round it may take. It has started nothing.
+pub(crate) const START_LOST: &str =
+    "another call changed the workflow's current run each time this start was tried";
+
 /// The current run moved or its reservation awaits publication. Only an
 /// effect-free attempt may retry, preserving an explicit successor ID
 /// (service/history/api/consistency_checker.go:255-272 @ v1.32.0).

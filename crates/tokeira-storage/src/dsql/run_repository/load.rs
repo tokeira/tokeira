@@ -594,28 +594,44 @@ impl DsqlRunRepository {
         run_key: RunKey,
         event_id: i64,
     ) -> Result<Option<HistoryEvent>> {
-        record_dsql_operation!(
-            self,
-            "read_history_event",
-            Some(self.shard_for_run_key(run_key)),
-            {
-                let mut permit = self.director.acquire(DbClass::Read).await?;
-                let (read, batches) = BatchRead::Event(event_id)
-                    .whole(&mut permit, run_key)
-                    .await?;
-                metrics::record_dsql_rows_read("read_history_event", read);
-                let Some(batch) = batches.into_iter().next() else {
-                    return Ok(None);
-                };
+        Ok(self
+            .batch_of_event("read_history_event", run_key, event_id)
+            .await?
+            .into_iter()
+            .find(|event| event.event_id == event_id))
+    }
+
+    #[instrument(name = "dsql.read_history_batch", skip(self), fields(run_key = %run_key.0, event_id))]
+    pub(super) async fn do_read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        self.batch_of_event("read_history_batch", run_key, event_id)
+            .await
+    }
+
+    /// The events of the one batch that holds `event_id`, read as `operation`.
+    async fn batch_of_event(
+        &self,
+        operation: &'static str,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        record_dsql_operation!(self, operation, Some(self.shard_for_run_key(run_key)), {
+            let mut permit = self.director.acquire(DbClass::Read).await?;
+            let (read, batches) = BatchRead::Event(event_id)
+                .whole(&mut permit, run_key)
+                .await?;
+            metrics::record_dsql_rows_read(operation, read);
+            match batches.into_iter().next() {
                 // An id past the end of the history finds the last batch.
-                if event_id > batch.last_event_id {
-                    return Ok(None);
+                Some(batch) if event_id <= batch.last_event_id => {
+                    codec::decode_history_events(run_key, &batch.events_data)
                 }
-                Ok(codec::decode_history_events(run_key, &batch.events_data)?
-                    .into_iter()
-                    .find(|event| event.event_id == event_id))
+                _ => Ok(Vec::new()),
             }
-        )
+        })
     }
 
     #[instrument(name = "dsql.read_attributed_history", skip(self), fields(run_key = %run_key.0, after_event_id, limit))]

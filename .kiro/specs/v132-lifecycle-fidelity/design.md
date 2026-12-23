@@ -628,6 +628,64 @@ conflict, and the retry reads the new row. Only a start refused for a closed run
 more: the successor's reservation. A start whose caller applied no policies carries
 nothing and is refused only for an open run.
 
+A start or an update-with-start that the store refuses begins again in the runtime, with
+the run that is current then, for at most `START_ROUNDS` rounds
+(`crates/tokeira-runtime/src/runtime/lifecycle.rs`, Req 21.9). Every way to lose the run
+counts as a round: a refused create, a refused replacement, and a running workflow that
+closes or changes before `apply_start_on_conflict_options` attaches to it. The last loss
+answers `UNAVAILABLE`, as a status for a start and as `MultiOperationError::StartLost`
+for an update-with-start. The edge doesn't repeat either one, so the rounds aren't
+multiplied. Giving an update-with-start the same rounds and the same answer as a start is
+a deliberate difference from `1.32.0`, which fails it at once with `UNKNOWN` when the
+store refuses its create (Req 21.9).
+
+A signal is a repeat only if an earlier signal of its run carried its request id (Req
+21.7). The stores keep one `request_dedupe` record for each request id of a workflow,
+whatever kind of request used it. A client's cancellation, a pause, an unpause and an
+attached start write none: the run's state knows their repeats (Req 21.8), and a record
+would answer such a request as a repeat of a signal with the same id. A cancellation from
+another run does write one, because that run looks for it as proof that its delivery
+arrived. Release 0.9.1 wrote a record for all of them, and its records stay. So when a
+store answers `Duplicate` to a signal, or the run refuses it, `run_applied_signal` (`crates/tokeira-runtime/src/signal_limits.rs`) finds
+out whose record that is, outside the run's lane. The record names a transition. A signal's
+event is written in that transition or, while a worker holds a workflow task, buffered; and
+whatever ends the task writes the buffer in the same commit, before any other batch. The
+event is therefore in the run's buffer or in the first history batch at or after the
+record's transition, or the record is another request's (Property 38). Release 0.9.1 buffers
+and writes by the same rule. A reset writes its whole copied history in one transition,
+with its request's record, and `1.32.0` doesn't count the copied signals, so that record is
+always the reset's.
+
+Transitions and event ids rise together, so a binary search over the event ids finds the
+batch. Each step is one `history_event_sequence`, a lookup by the primary key. **The answer
+costs at most 21 reads for a history of 51,200 events**, the length at which a run ends:
+two request records, the run, the first event's transition, 16 steps and one batch
+(`read_history_batch`). A run or a batch whose value is stored in parts takes a few
+statements more. A signal with a new id costs nothing more than it did.
+
+If the record is another request's, `signal_run`
+(`crates/tokeira-runtime/src/runtime/lifecycle.rs`) submits the signal a second time, to be
+recorded under an id that no client sends: `signal-request:` and a hash of the run key and
+the request id (`signal_record_id`). The lane reads nothing for this
+(`WorkflowCheck::SignalRecord`), and the commit writes one row where a signal writes one
+today. The store looks for that row in the commit's own transaction. Two copies of the
+signal write the same key, so one of them conflicts, and its retry finds the row and is a
+duplicate. A later run can't take the row over, because the run key is part of it, and the
+row goes when its run is deleted. A repeat finds it with the first of the 21 reads. Nodes of
+0.9.1 don't look for it: they answer such a signal as a duplicate, as they always have.
+
+The second submission takes a new place in the lane's queue and meets every refusal again.
+Nothing is written before it, and the caller's one deadline covers the whole call. If the
+run closes in between, the signal is refused as by any closed run, and a signal-with-start
+goes back to its policies. If the answer to the second submission is lost, the caller's
+retry finds the row and is a repeat. For a delivery to the system endpoint,
+`system_request_record` (`crates/tokeira-runtime/src/outbound/delivery.rs`) prefers that row
+to a client's record of the same id, because it carries the delivery's own proof.
+
+One case still reads a whole history: a signal sent to a closed run by its run id, when a
+later run of the workflow has used the same request id and so holds the record. The place
+of the closed run's signal went with that record.
+
 `signal_with_start_body` goes round until it has an answer. `pause_before_round` ends
 it at the 30 seconds that `1.32.0` gives each call to the history service, and a
 caller's own deadline drops the call sooner. On the public endpoint `retry_moved`
@@ -1627,6 +1685,40 @@ race, a start after a closed run is not refused.
 
 **Validates: Requirements 21.6**
 
+### Property 38: A signal's event is where its record says
+
+*For any* sequence of signals, other requests and workflow tasks, and for every way that a
+worker's task ends (completion, failure, timeout, a full buffer, a reset, a termination, a
+workflow timeout, or a close that hasn't seen the signal), each signal's event is in the
+run's buffer or in the first batch at or after the transition that its record names, and
+never in both.
+
+**Validates: Requirements 21.7**
+
+### Property 39: A run takes one signal for each request id, whatever else holds the id
+
+*For any* run that holds a request id for its start, an attached start, an update, a
+cancellation or a reset, or doesn't hold it, a signal or signal-with-start with that id adds
+one signal. A repeat by either call, before or after the signal's workflow task completes,
+changes nothing. Once the run has closed, a repeat succeeds and a signal that it never took
+is refused. This also holds for two copies that race, for a run that closes between the two
+submissions, for a lost answer, and for a commit that lands while the run is asked. For a
+history of 51,200 events the answer costs at most 21 reads.
+
+**Validates: Requirements 21.7**
+
+### Property 40: A request is carried out whatever else used its request id
+
+*For any* run that holds a request id for its start, an attached start, an update, a
+cancellation or a signal, in any combination or not at all, a cancellation, a pause, an
+unpause and a start that attaches with that id are carried out, unless the run's own state
+says that they are repeats. A repeat changes nothing, and the signal with that id is still
+delivered exactly once. This also holds while a worker holds a workflow task, for two
+copies of a start that arrive together, for one id used for every pause and unpause, and
+for a start that attached to the base run of a reset.
+
+**Validates: Requirements 21.8**
+
 ## Outbound delivery and Describe
 
 A host pauses a destination after six consecutive failures. For example,
@@ -1751,6 +1843,8 @@ Standalone activity Describe maps the scheduled state directly
 | Callbacks without request id | `UpdateCallbacksWithoutRequestId` (kernel `Reject::UpdateCallbacksWithoutRequestId`) | `INVALID_ARGUMENT` `"invalid *update.Request: request_id is required when completion_callbacks are set"`; on update-with-start, the update leg |
 | Update-with-start's update request at or over the in-flight payload limit, where the call goes to the start | `MultiOperationError::UpdateFailed` carrying `Reject::UpdateLimitExceeded` | update leg `RESOURCE_EXHAUSTED` `"limit on total payload size of in-flight updates has been reached (<limit> bytes)"`; start leg `"Operation was aborted."` |
 | Update-with-start that goes to the start while the latest run records the start's request id | `MultiOperationError::StartDeduped` | start leg `UNAVAILABLE` `"Workflow was not started: StartDeduped"`; update leg `"Operation was aborted."`; top level `UNAVAILABLE` `"Update-with-Start could not be executed."` |
+| Start or update-with-start that loses the current run in every round | `tonic::Status` or `MultiOperationError::StartLost` | `UNAVAILABLE` `"another call changed the workflow's current run each time this start was tried"`, on update-with-start as the start leg; update leg `"Operation was aborted."` |
+| Worker's rejection of an accepted update | `Reject::BadUpdateMessage` | the workflow task fails with `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE`; `INVALID_ARGUMENT` `"invalid state transition attempted for Update <id>: received *update.Rejection message while in state Accepted"` |
 | Pause with gate off | `EdgeError::Unimplemented` | `UNIMPLEMENTED` `"workflow pause is not enabled for namespace: <ns>"` |
 | Pause/unpause field too long | `EdgeError::BadRequest` | `INVALID_ARGUMENT` `"reason is too long."` / `"request id is too long."` / `"identity is too long."` |
 | Pause/unpause without a workflow id | `EdgeError::BadRequest` | `INVALID_ARGUMENT` `"Can't load workflow execution.  WorkflowId not set."` |

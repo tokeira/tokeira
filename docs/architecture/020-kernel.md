@@ -112,11 +112,13 @@ The transition carries the `TransitionSeq` that was current when the kernel bega
 
 `request_dedupe_ops` is part of the authoritative write set. The request ID is intentionally carried beside history rather than being treated as an edge-only concern. A durable execution platform must survive retries and partial failures without "maybe applied" ambiguity. Persisting request identity in the same fenced commit as the history batch is how Tokeira keeps that story honest.
 
-Any command that originates from an external API call should carry a `RequestContext` with a `request_id`. This includes `Start`, `Signal`, `Update`, `Cancel`, `Terminate`, `UpdateExecutionOptions`, and `Reset`. The kernel emits a `RequestDedupeOp` for each such command.
+Any command that originates from an external API call should carry a `RequestContext` with a `request_id`. This includes `Start`, `Signal`, `Update`, `Cancel`, `Terminate`, `UpdateExecutionOptions`, `PauseWorkflow`, `UnpauseWorkflow`, and `Reset`. The kernel emits a `RequestDedupeOp` for `Start`, `Signal`, `Update`, `Terminate`, `Reset`, and a `Cancel` that another run sent.
+
+A record says which request ID was used, not which kind of request used it. A client's `Cancel`, a pause, an unpause, and an options update therefore have none, or an earlier signal with the same ID would answer them as repeats. The run's state answers them instead: whether a cancellation was requested, which request paused the workflow, whether it is paused, and which start and update IDs the run records. A signal without a request ID has no record either, and is never a repeat.
 
 All remaining commands are internal runtime machinery and do not carry request dedup: `WorkflowTaskStarted`, `WorkflowTaskCompleted`, `WorkflowTaskFailed`, `WorkflowTaskTimedOut`, `ActivityResolved`, `TimerDue`, `ChildStartConfirmed`, `ChildResolved`, `ExternalSignalResolved`, `ExternalCancelResolved`, `NexusOperationResolved`, and `WorkflowExecutionTimedOut`. These are not retryable external requests; they are derived from already-committed state or internal runtime events.
 
-**Note on parent-driven cancellation:** When a parent workflow's close triggers cancellation of a child (via Parent Close Policy), the runtime delivers this as a `Cancel` command to the child run. This is the same top-level `Cancel` command used by external callers, and it carries a `RequestContext` with a runtime-generated request ID. The kernel does not distinguish between externally-initiated and parent-initiated cancellation; both follow the same dedup and event-emission path.
+**Note on parent-driven cancellation:** When a parent workflow's close triggers cancellation of a child (via Parent Close Policy), the runtime delivers this as a `Cancel` command to the child run. This is the same top-level `Cancel` command used by external callers, and it carries a `RequestContext` with a runtime-generated request ID. It also names the parent as its initiator, as a workflow's cancellation of an external workflow names its sender. Such a `Cancel` emits a `RequestDedupeOp`, which proves to the sender that the run took it. Otherwise the kernel treats it as a client's.
 
 Runtime/storage is responsible for checking the dedupe table before calling `apply` and short-circuiting if the request was already committed.
 
@@ -331,7 +333,7 @@ The full command set is:
 | `Start` | External caller | No (requires `Absent`) | Yes |
 | `Signal` | External caller | Yes | Yes |
 | `Update` | External caller | Yes | Yes |
-| `Cancel` | External caller or parent | Yes | Yes |
+| `Cancel` | External caller, another run or parent | Yes | Only from another run |
 | `Terminate` | External caller or operator | Yes | Yes |
 | `WorkflowTaskStarted` | Runtime/delivery | Yes | No |
 | `WorkflowTaskCompleted` | Worker via runtime | Yes | No |
@@ -345,9 +347,9 @@ The full command set is:
 | `ExternalCancelResolved` | Runtime (cancel delivered or failed) | Yes | No |
 | `NexusOperationResolved` | Runtime (Nexus op completed/failed/canceled) | Yes | No |
 | `WorkflowExecutionTimedOut` | Runtime (execution/run timeout) | Yes | No |
-| `UpdateExecutionOptions` | External caller or operator | Yes | Yes |
-| `PauseWorkflow` | External caller or operator | Yes | Yes |
-| `UnpauseWorkflow` | External caller or operator | Yes | Yes |
+| `UpdateExecutionOptions` | External caller or operator | Yes | No |
+| `PauseWorkflow` | External caller or operator | Yes | No |
+| `UnpauseWorkflow` | External caller or operator | Yes | No |
 | `UpdateActivityOptions` | External caller or operator | Yes | Yes |
 | `PauseActivity` | External caller or operator | Yes | Yes |
 | `UnpauseActivity` | External caller or operator | Yes | Yes |
@@ -379,7 +381,7 @@ The following sections describe the exact behavior for each command.
 
 **Behavior:**
 
-1. Emit `RequestDedupeOp` for the request ID (dedupe is durable at *admission*, independent of whether the event buffers below).
+1. Emit `RequestDedupeOp` for the request ID, if the signal has one (dedupe is durable at *admission*, independent of whether the event buffers below).
 2. If a WFT is currently **started** (a worker holds it), append a `WorkflowExecutionSignaled` entry to `WorkflowState.buffered_events` instead of emitting it — see [Buffered events](#buffered-events). No WFT is scheduled (one is by definition pending).
 3. Otherwise emit the `WorkflowExecutionSignaled` event immediately, carrying signal name, input, request ID, and caller identity.
 4. If no WFT is currently pending, schedule one.
@@ -461,7 +463,7 @@ Cancellation is a graceful stop request.[^cancel] It does not immediately close 
 
 **Behavior:**
 
-1. Emit `RequestDedupeOp` for the request ID.
+1. If a cancellation was already requested, do nothing. If another run sent this one, emit `RequestDedupeOp` for the request ID.
 2. Emit `WorkflowExecutionCancelRequested` event carrying the reason, and if applicable, the external workflow execution that initiated the cancellation.
 3. If no WFT is currently pending, schedule one.
 4. If a WFT is already pending, coalesce.
@@ -651,7 +653,7 @@ This command allows updating workflow execution options on a running workflow, s
 
 **Behavior:**
 
-1. Emit `RequestDedupeOp` for the request ID.
+1. If the command attaches a start's request ID that the run already records for a start or an update, do nothing. Emit no `RequestDedupeOp`.
 2. Emit `WorkflowExecutionOptionsUpdated` event carrying versioning override and/or completion callbacks.
 3. Update the relevant fields on `WorkflowState`.
 
@@ -665,7 +667,7 @@ This command allows updating workflow execution options on a running workflow, s
 
 1. If the run is already paused with the same request ID, treat the command as an idempotent no-op.
 2. If the run is already paused with a different request ID, reject with `AlreadyPaused`.
-3. Emit `RequestDedupeOp` for the request ID.
+3. Emit no `RequestDedupeOp`: `pause_info` holds the request ID.
 4. Record `WorkflowExecutionPaused` carrying identity, reason, and request ID through the append rule — buffered while a WFT is started, so a task in flight when the workflow is paused can still complete.
 5. Set `status = Paused`, populate `pause_info`, and increment `wft_stamp`.
 6. Increment every open activity's `stamp` and emit `ActivityOp::Upsert` for each so stale deliveries can be invalidated.
@@ -678,7 +680,7 @@ This command allows updating workflow execution options on a running workflow, s
 **Behavior:**
 
 1. Reject with `NotPaused` if the run is not paused.
-2. Emit `RequestDedupeOp` for the request ID.
+2. Emit no `RequestDedupeOp`: only the status decides.
 3. Record `WorkflowExecutionUnpaused` carrying identity, reason, and request ID through the append rule.
 4. Set `status = Running`, clear `pause_info`, and increment `wft_stamp`.
 5. Increment every open activity's `stamp`, emit `ActivityOp::Upsert`, and emit `DispatchOp::EnqueueActivityTask` for each activity.

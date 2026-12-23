@@ -916,6 +916,26 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         .await
     }
 
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        let call = self.call(
+            "RunRepository",
+            "read_history_batch",
+            StoreAccess::Read,
+            vec![ResourceKey::Run(run_key)],
+        )?;
+        self.invoke(
+            call,
+            self.inner.read_history_batch(run_key, event_id),
+            outcomes::applied,
+            faults::raw,
+        )
+        .await
+    }
+
     async fn read_attributed_history(
         &self,
         run_key: RunKey,

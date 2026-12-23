@@ -1214,6 +1214,16 @@ that replay, reset and history readers see the update that ran.
     client that waits for completion gets stage `COMPLETED` with `outcome {}`, not a
     success without payloads. THE stored history SHALL hold such an event only in a
     batch, or a snapshot, whose version an earlier release refuses.
+14. WHEN a worker rejects an update that it has accepted, THE workflow task SHALL fail
+    with `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE` and the message `invalid state
+    transition attempted for Update <update id>: received *update.Rejection message
+    while in state Accepted`, and the update SHALL stay accepted. IF the same completion
+    accepted the update, THEN the state SHALL be `ProvisionallyAccepted`, and nothing of
+    the completion SHALL be recorded. This holds for a rejection that follows the command
+    that closes the workflow, and for one that a speculative workflow task sends
+    (`service/history/workflow/update/update.go:522-546, 711-718, 818-824 @ v1.32.0`).
+    For example, a worker accepts `u1`, and its next task rejects `u1`: that task fails,
+    and `u1` still waits for its completion.
 
 ### Requirement 21: Start deduplication against the run's request ids
 
@@ -1251,8 +1261,8 @@ reused id never starts a second run.
    it chooses between them it SHALL NOT look its request id up among a run's request
    ids, and it SHALL answer `started = true` only for the run it created
    (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:42-66,
-   287-290 @ v1.32.0`). A signal whose request id the run already holds SHALL NOT be
-   delivered again (`signal_with_start_workflow.go:333-339`;
+   287-290 @ v1.32.0`). A signal whose request id an earlier signal of the run carried
+   SHALL NOT be delivered again (`signal_with_start_workflow.go:333-339`;
    `service/history/api/create_workflow_util.go:76-77 @ v1.32.0`). For example, a
    retry of a signal-with-start whose first attempt started a run that is still
    running answers `started = false`, and the run's history holds one signal.
@@ -1314,6 +1324,64 @@ reused id never starts a second run.
    `UNAVAILABLE`, so that its retry meets the successor. A child's start, a reset and
    the successor of a run that continues as new, retries or follows a cron schedule
    already compare the current run in the transaction that starts them.
+7. WHEN a signal carries a request id that its run holds only for a request of another
+   kind, such as its start, an attached start, a cancellation or the reset that made the
+   run, THE run SHALL take the signal, and SHALL take no later signal with that id.
+   `1.32.0` keeps the ids of a run's signals in a set of their own, to which only a
+   signal and the start of a signal-with-start add
+   (`service/history/api/signalworkflow/api.go:42-60, 87-90`;
+   `service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:333-343`;
+   `service/history/api/create_workflow_util.go:76-77`;
+   `service/history/workflow/mutable_state_impl.go:2511-2530, 2550-2566 @ v1.32.0`). So
+   a reset run doesn't hold the ids of the signals that it copied.
+   For example, a client starts a workflow with request id `r1` and signals it twice
+   with `r1`: the run's history holds one signal. This holds for
+   `SignalWorkflowExecution`, for the signal of a signal-with-start on both endpoints,
+   and for a run that an earlier release recorded. A closed run SHALL answer such a
+   signal as it answers any new one, and SHALL answer a repeat of a signal that it took
+   with success. A signal with an empty request id is never a repeat. THE answer SHALL
+   take at most 21 reads for a run with 51,200 events, the most that a run can have. The
+   exception is a repeat sent to a closed run whose id a later run of the workflow has
+   used: it reads the closed run's history.
+8. WHEN a cancellation, a pause, an unpause or a start that attaches to a running
+   workflow carries a request id that the run holds for a request of another kind, such
+   as a signal, THE run SHALL carry it out. The run's own state alone SHALL decide what
+   is a repeat, as in `1.32.0`: a cancellation is one IF one was already requested; a
+   pause is one IF the workflow is paused under the same id; an unpause of a workflow
+   that isn't paused fails; and a start is answered as criterion 2 says IF the run
+   records its id for a start or an update
+   (`service/history/api/requestcancelworkflow/api.go:73-81`;
+   `service/history/api/pauseworkflow/api.go:59-69`;
+   `service/history/api/unpauseworkflow/api.go:59-61`;
+   `service/history/api/startworkflow/api.go:338-359, 707-740 @ v1.32.0`). For example,
+   a client signals a workflow with request id `r1` and then starts it with `r1`,
+   `USE_EXISTING` and a completion callback: the callback is attached, and a retry of
+   the start attaches it no second time. A client that uses one id for each pause and
+   unpause pauses the workflow every time. A start that attaches its links but not its id
+   leaves the run nothing to know it by, so each copy of it attaches them.
+   Two copies of a start that attaches its id SHALL attach once, also when they arrive
+   together, where `1.32.0` can attach both.
+9. WHEN a `StartWorkflowExecution` or the start of an update-with-start loses the
+   workflow's current run to another call, and criterion 2 gives it no answer, THE call
+   SHALL apply its policies to the run that is current then. It SHALL do so for at most
+   eight rounds in all, and SHALL then have started nothing and fail with `UNAVAILABLE`,
+   which for an update-with-start is the start's error, beside an aborted update.
+   `1.32.0` fails a `StartWorkflowExecution` with `UNAVAILABLE` at its first loss, and
+   makes the call again: twice at each of the three levels that criterion 5 names
+   (`service/history/handler.go:2281-2302 @ v1.32.0`). An update-with-start whose create
+   the store refuses fails there at once, with `UNKNOWN`. The store's error stays inside
+   the call's own, where the handler doesn't convert it and the retry doesn't recognise it
+   (`service/history/api/multioperation/api.go:344-353, 399-418`;
+   `common/util.go:356-374 @ v1.32.0`). `1.32.0` repeats the call only if the start's
+   error is already `UNAVAILABLE`, for example when the run that it was to terminate
+   closed first (`service/history/api/startworkflow/api.go:557-561 @ v1.32.0`).
+   Tokeira deliberately treats both calls alike. The refused start has written nothing,
+   so another round is safe, and `UNAVAILABLE` tells the caller that it can try again,
+   which `UNKNOWN` doesn't. A `USE_EXISTING` start that attaches to a
+   running workflow which closes first has lost it too, so the reuse policy decides
+   (`service/history/api/startworkflow/api.go:728-730, 761-782 @ v1.32.0`). For example,
+   a start with `USE_EXISTING` and `ALLOW_DUPLICATE` finds the workflow running, and the
+   workflow completes before the start's id is attached: the start starts a new run.
 
 ### Requirement 22: Reserved per-namespace task queues on the activity surfaces
 

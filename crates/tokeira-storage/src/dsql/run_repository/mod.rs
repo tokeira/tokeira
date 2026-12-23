@@ -1082,6 +1082,18 @@ impl RunRepository for DsqlRunRepository {
         .await
     }
 
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        in_operation(
+            tracing::debug_span!("dsql.read_history_batch"),
+            async move { self.do_read_history_batch(run_key, event_id).await },
+        )
+        .await
+    }
+
     async fn read_attributed_history(
         &self,
         run_key: RunKey,

@@ -1,0 +1,5 @@
+kind: fixed
+body: A cancellation, a pause, an unpause and a start that attaches to a running workflow are carried out even if their request ID was used before, for example by a signal.
+time: 2026-12-22T22:50:00+00:00
+custom:
+    Slice: 82c236e6-14f8-4888-9060-b73d54834b88

@@ -61,12 +61,14 @@ where
     }
 
     /// Submit as [`submit`](Self::submit) does, spending a reservation already
-    /// taken for `run_key` instead of taking a new one.
+    /// taken for `run_key` instead of taking a new one. `check` goes with the
+    /// command into every lane attempt.
     pub(super) async fn submit_reserved(
         &self,
         run_key: RunKey,
         command: Command,
         reservation: SubmitReservation,
+        check: Option<crate::lane::WorkflowCheck>,
         outbound: Option<crate::lane::OutboundSubmission>,
     ) -> Result<CommitResult> {
         self.submit_admitted(
@@ -74,7 +76,7 @@ where
             command,
             false,
             Some(reservation),
-            None,
+            check,
             None,
             outbound,
         )

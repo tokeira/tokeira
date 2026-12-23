@@ -42,6 +42,14 @@ One node at a time works a batch, under a lease of 30 seconds that it renews eve
 
 A batch starts at most 50 attempts a second. While a node is overloaded, all the batches it works share that one pace. A finished batch is deleted after its namespace's retention. The [batch specification](../../.kiro/specs/v132-batch-operations-and-workers/design.md#durable-batches-requirement-17) has the details.
 
+## How a schedule runs
+
+A schedule is a plain record too: a row in `tokeira_schedule` with its definition, its counts, the starts in flight, the requests not yet applied and what a list shows (`crates/tokeira-storage/src/schedule.rs`). In v1.32.0 each schedule is a workflow of its own in the user's namespace. The record gives the same behaviour without that workflow's history.
+
+Any node answers any request. It writes a change into the row and returns, without waiting for the node that drives the schedule, and every later describe shows an accepted pause or update. The row also says when any node may take the schedule next. Each node looks for due schedules, and for requests on those it drives, once a second through two indexes, so a schedule that waits for its next time costs nothing, however many there are (`crates/tokeira-runtime/src/schedule/driver.rs`).
+
+The node that finds a due schedule takes a lease of 30 seconds and renews it every 10 while there is something to do. It stores each decision before it sends a start, with the start's request ID. If it dies, another node goes on within about 31 seconds, finds what was sent by those IDs and sends the rest. So each scheduled local time runs exactly once, through clock changes, restarts and any gap that is shorter than the schedule's catchup window, which is a year unless the schedule sets another. A node that is stopped gives its schedules up at once. The [lifecycle specification](../../.kiro/specs/v132-lifecycle-fidelity/requirements.md) has the details in Requirement 30.
+
 ## What should become system workflows
 
 The following concerns are a good fit for durable internal workflows:

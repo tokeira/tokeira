@@ -121,7 +121,13 @@ async fn create_contract(backend: &dyn Backend) {
     assert_eq!(head.lease, RecordLease::default());
     assert_eq!((head.wake_at, head.asked_at), (Some(head.store_time), None));
     let stored = load(backend, &name).await;
-    assert_eq!(stored.record, first.record);
+    // The store says when that was, and not the node that asked.
+    let expected = ScheduleRecord {
+        create_time: head.store_time,
+        last_processed: head.store_time,
+        ..first.record.clone()
+    };
+    assert_eq!(stored.record, expected);
     assert_eq!(stored.inbox, first.inbox);
     assert_eq!(stored.listing, first.listing);
 
@@ -194,6 +200,27 @@ async fn repeated_create_contract(backend: &dyn Backend) {
         assert!(head.lease.is_held_by(&other, head.store_time));
     }
     assert!(renews(&other).await);
+
+    // A request of another node comes between a create and its repeat. The repeat stops the
+    // sign that a request waits, so only a load tells its caller of it.
+    let name = new_name("s");
+    let new = self::new(&name, "one", 10, 10);
+    let created = repository.create_schedule(&new, Some("a")).await;
+    assert!(matches!(created.unwrap(), ScheduleCreate::Created { .. }));
+    let mut held = load(backend, &name).await;
+    held.inbox.accept_trigger(trigger());
+    let accepted = repository.accept_schedule_change(&held, None).await;
+    let accepted = accepted.unwrap().applied().expect("the trigger");
+    assert_eq!((accepted.head.version, accepted.claim), (2, None));
+    assert!(accepted.head.asked_at.is_some() && is_due(backend, &name, "a").await);
+    let again = repository.create_schedule(&new, Some("a")).await.unwrap();
+    let ScheduleCreate::Created { head, claim } = again else {
+        panic!("it is the same create");
+    };
+    assert_eq!((head.version, head.asked_at), (2, None));
+    assert_eq!(claim.expect("the lease").epoch, 2);
+    assert!(!is_due(backend, &name, "a").await);
+    assert_eq!(load(backend, &name).await.inbox, held.inbox);
 }
 
 async fn request_contract(backend: &dyn Backend) {
@@ -354,6 +381,24 @@ async fn lease_contract(backend: &dyn Backend) {
     assert_eq!(third.epoch, 3);
     let late = repository.renew_schedule(&name, key, &second).await;
     assert_eq!(late.unwrap(), RecordWrite::Conflict);
+
+    // A node that stops gives its lease up, and any other may go on at once. Another life of
+    // the schedule and a lease of the past are left alone.
+    let other_key = repository.release_schedule(&name, Uuid::new_v4(), &third);
+    assert_eq!(other_key.await.unwrap(), RecordWrite::Conflict);
+    let late = repository.release_schedule(&name, key, &second).await;
+    assert_eq!(late.unwrap(), RecordWrite::Conflict);
+    assert!(!is_due(backend, &name, "c").await);
+    let before = load(backend, &name).await;
+    let released = repository.release_schedule(&name, key, &third).await;
+    assert_eq!(released.unwrap(), RecordWrite::Applied(()));
+    assert!(is_due(backend, &name, "c").await);
+    let after = load(backend, &name).await;
+    assert_eq!(after.head.lease.holder, None);
+    assert_eq!(after.head.version, before.head.version);
+    assert_eq!((after.record, after.inbox), (before.record, before.inbox));
+    let again = repository.release_schedule(&name, key, &third).await;
+    assert_eq!(again.unwrap(), RecordWrite::Conflict);
 
     // Two nodes reach for one schedule at once, and one gets it.
     backend.lapse(&name).await;
@@ -870,6 +915,7 @@ async fn list_contract(backend: &dyn Backend) {
     assert_eq!(listed[0].listing, large.listing);
     assert_eq!(listed[0].listing.memo.get(), None);
     assert!(listed[0].listing.outside_bytes() > INLINE_VALUE_BYTES as u64);
+    assert!(listed[0].bytes > listed[0].listing.outside_bytes());
     let ids = ["e", "c", "a", "none"].map(str::to_owned);
     let loaded = repository.load_listed_schedules(name.namespace_id, &ids);
     let loaded = loaded.await.unwrap();
@@ -892,7 +938,10 @@ async fn unreadable_contract(backend: &dyn Backend) {
     let name = new_name("s");
     create(backend, &name).await;
     backend.damage(&name).await;
-    let newer = |error: anyhow::Error| error.is::<NewerLayoutError>();
+    let newer = |error: anyhow::Error| {
+        assert!(error.is::<UnreadableSchedule>(), "{error:#}");
+        error.is::<NewerLayoutError>()
+    };
     assert!(newer(repository.load_schedule(&name).await.unwrap_err()));
     let claimed = repository.claim_schedule(&name, "a").await;
     assert!(newer(claimed.unwrap_err()));

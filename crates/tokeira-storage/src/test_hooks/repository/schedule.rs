@@ -141,6 +141,27 @@ impl<R: ScheduleRepository + ?Sized> ScheduleRepository for HookedRepository<Arc
         .await
     }
 
+    async fn release_schedule(
+        &self,
+        name: &ScheduleName,
+        key: Uuid,
+        claim: &LeaseClaim,
+    ) -> Result<RecordWrite<()>> {
+        let call = self.call(
+            "ScheduleRepository",
+            "release_schedule",
+            StoreAccess::Write(vec![WriteDomain::ControlPlane]),
+            named_schedule(name),
+        )?;
+        self.invoke(
+            call,
+            self.inner.release_schedule(name, key, claim),
+            written,
+            faults::raw,
+        )
+        .await
+    }
+
     async fn commit_schedule(
         &self,
         schedule: &StoredSchedule,

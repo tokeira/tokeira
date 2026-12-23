@@ -26,7 +26,7 @@ fn daily() -> StructuredCalendarSpec {
 async fn round_trip(input: ScheduleSpec, expected: ScheduleSpec) {
     let namespace = tokeira_types::DEFAULT_NAMESPACE_ID;
     let now = OffsetDateTime::UNIX_EPOCH;
-    let store = domain::ScheduleStore::new();
+    let store = domain::ScheduleStore::default();
     let mut create = create_request("s");
     create.schedule.as_mut().unwrap().spec = Some(input.clone());
     let attributes = admit_create_schedule_request(&EmptyVisibilityApi, namespace, &mut create)
@@ -34,23 +34,24 @@ async fn round_trip(input: ScheduleSpec, expected: ScheduleSpec) {
         .unwrap();
     let (_, id, entry, _) =
         create_schedule_with_attributes(create, namespace, now, Some(attributes)).unwrap();
-    store.create(entry).unwrap();
-    let check = || {
-        let stored = store.describe(namespace, &id).unwrap();
+    store.create(entry).await.unwrap();
+    let check = async || {
+        let stored = store.describe(namespace, &id).await.unwrap();
         let response = describe_schedule_response_to_proto(&stored);
         assert_eq!(
             response.schedule.unwrap().spec.as_ref(),
             Some(&expected),
             "{input:?}"
         );
-        let response = list_schedules_response_to_proto(vec![stored], None);
+        let (page, _) = store.list_page(namespace, 10, &[], None).await.unwrap();
+        let response = list_schedules_response_to_proto(page, None);
         assert_eq!(
             response.schedules[0].info.as_ref().unwrap().spec.as_ref(),
             Some(&expected),
             "{input:?}"
         );
     };
-    check();
+    check().await;
     let mut update = update_request();
     update.schedule.as_mut().unwrap().spec = Some(input.clone());
     let attributes = admit_update_schedule_request(&EmptyVisibilityApi, namespace, &mut update)
@@ -58,8 +59,10 @@ async fn round_trip(input: ScheduleSpec, expected: ScheduleSpec) {
         .unwrap();
     let (_, _, _, replacement) =
         update_schedule_with_attributes(update, namespace, now, Some(attributes)).unwrap();
-    store.replace(replacement, false, now).unwrap();
-    check();
+    // A store of its own takes the update's definition as a new schedule's.
+    store.delete(namespace, &id).await.unwrap();
+    store.create(replacement).await.unwrap();
+    check().await;
 }
 
 #[tokio::test]

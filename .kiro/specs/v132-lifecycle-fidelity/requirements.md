@@ -1734,13 +1734,15 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    unpaused replacement ready in the same wake lets it start with the
    replacement action, whichever request arrived first
    (`service/worker/scheduler/workflow.go:305-335,363-368,841-844,1088-1099 @ v1.32.0`).
-   WHEN an update arrives with a nonzero token, THE scheduler SHALL
-   compare it once with the last published token and immediately return
+   WHEN an update arrives with a nonzero token, THE frontend SHALL
+   compare it once with the schedule's token and refuse it at once with
    `FAILED_PRECONDITION` on mismatch. A zero token skips this check.
-   Pending changes SHALL leave that token unchanged. An accepted update
-   SHALL survive a token advance at application. For example, two updates
-   with the same published token can be accepted during a held start.
-   The second supplies the entire replacement and moves the token once.
+   An accepted update, pause or unpause SHALL move the token when it is
+   accepted, even while starts are being sent. An accepted update SHALL
+   survive a later move. For example, of two updates that carry the same
+   token during a held start the second is refused. It is accepted with
+   the token that a describe shows after the first, and then supplies the
+   entire replacement.
    WHEN multiple patches are ready together, THE scheduler SHALL keep
    the effects of each. For example, a trigger followed by a pause
    still starts the manual action and leaves the schedule paused.
@@ -1826,19 +1828,20 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    precede the next wake
    (`service/frontend/workflow_handler.go:4760-4775,4863-4878` and
    `service/worker/scheduler/workflow.go:363-388,1413-1459 @ v1.32.0`).
-   IF an executor is busy, THE driver SHALL visit other schedules and
-   retry once at the same tick time. THE next available wake SHALL
-   resume at the schedule's cursor and apply its own catchup cutoff.
+   WHILE an executor is busy, THE driver SHALL go on with other
+   schedules. THE next wake SHALL resume at the schedule's cursor and
+   apply its own catchup cutoff.
    IF a wake admits new starts and the next timer falls due during
    that wake, THEN THE executor SHALL process the elapsed time immediately.
    A pass admitting nothing SHALL NOT repeat on its own. For example,
    a wake ending at second fifteen admits second five at the ten-second
    catchup boundary
    (`service/worker/scheduler/workflow.go:214,383-388,727-739,798-844 @ v1.32.0`).
-   WHEN a look-ahead finishes during a permit wait, THE executor SHALL
-   retain that answer if it still covers the same search.
+   WHEN a request arrives while an executor searches for the next time,
+   THE next wake SHALL begin without waiting for that search.
    WHEN the engine stops, THE scheduler SHALL cancel and join its
-   executors. Schedules and unapplied changes live only in memory.
+   executors. Every schedule and every accepted change is in the store
+   (Requirement 30.19).
    WHEN a schedule is created, THE scheduler SHALL set the last processed
    time to creation. WHEN it processes an active range, THE scheduler SHALL
    advance that time to the last automatic action admitted to the buffer,
@@ -1896,17 +1899,17 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    2072-02-29; a daily 03:00 in Asia/Tokyo last fires at 2100-12-30 18:00 UTC, local
    31 December; and a calendar for 30 February created at 09:00 on 17 December 2026
    is removed at 09:00 on 24 December.
-8. WHEN a search for a schedule's next times returns, THE scheduler SHALL hold its
+8. WHEN a search for a schedule's next times returns, THE node SHALL hold its
    times with the schedule's conflict token and the instant searched from, and a
-   later search at that token starting from that instant up to but excluding
-   the first nominal time found SHALL take the held times without searching
+   later search on that node at that token starting from that instant up to but
+   excluding the first nominal time found SHALL take the held times without searching
    when they number at least the count asked for or are all there are.
    A search that hits the hard limit before finding a time SHALL NOT be held.
-   A calendar that never matches costs one such search per change to the
-   schedule. A rare calendar costs at most three per time it fires, one
-   for each count requested. THE tick SHALL consider each outstanding time once and
-   SHALL walk only the unprocessed part of its window. THE scheduler SHALL run
-   the search past it for a spec with exclusions off the tick, with its
+   A calendar that never matches costs a node one such search per change to the
+   schedule. A rare calendar costs it at most three per time it fires, one
+   for each count requested. THE scheduler SHALL consider each outstanding time once
+   and SHALL walk only the part of the past that it hasn't walked. It SHALL run
+   the search past it on the blocking pool, with its
    excluded candidates counted as one search. THE conflict token SHALL move
    on an update, a pause, an unpause (once each, so a patch with both moves
    it twice), a pause after a failed or timed-out run and a charge against
@@ -2132,7 +2135,8 @@ driver was stopped from midnight until noon.
    ten minutes after the schedule is deleted, unless a new schedule has taken its
    ID. For example, a create that is sent again after its schedule was deleted
    succeeds, and the schedule stays deleted. Any other patch or update of a
-   schedule that does not exist SHALL be refused with `NOT_FOUND`
+   schedule that does not exist SHALL be refused with `NOT_FOUND`. It does not
+   matter which nodes receive the copies
    (`service/frontend/workflow_handler.go:3730`,
    `service/history/api/startworkflow/api.go:338-359` and
    `service/history/api/signalworkflow/api.go:45-56,88 @ v1.32.0`).
@@ -2143,13 +2147,12 @@ driver was stopped from midnight until noon.
     The last time inside the window becomes the last processed time even if it
     was dropped. The times that start, the times that are dropped, the buffer,
     the last processed time and the next wake SHALL not depend on how many
-    drivers or ticks covered the gap. The missed count does depend on it, as in
+    nodes or wakes covered the gap. The missed count does depend on it, as in
     v1.32.0: until a time is admitted, each later wake for a due time or a
     signal counts the earlier misses again. For example, an hourly schedule with a 10-minute
     window misses 11:00 and 12:00. A driver that resumes at 12:30 counts two. A
-    driver that ran at 11:30 counted one, and the next at 12:30 adds two more.
-    Schedules live in memory, so a driver can take over from another only within
-    one process (`service/worker/scheduler/workflow.go:319-320,708-748,1354-1367 @ v1.32.0`).
+    driver that ran at 11:30 counted one, and the next at 12:30 adds two more
+    (`service/worker/scheduler/workflow.go:319-320,708-748,1354-1367 @ v1.32.0`).
 11. WHEN a gap spans more than 60 seconds of schedule time, THE scheduler SHALL
     walk it once, on the blocking pool and under a search permit. A walk SHALL
     hold no more times than the buffer has room for. For example, a year of an
@@ -2204,6 +2207,45 @@ driver was stopped from midnight until noon.
     creates a schedule, hears nothing for a minute and sends the create again.
     If another node drives the schedule by then, the answer says that the
     schedule exists and that the caller doesn't have its lease.
+19. THE scheduler SHALL drive each schedule from its stored record, on any node.
+    WHEN a schedule comes due, THE first node that finds it SHALL claim it. A node
+    SHALL look once a second. Wherever nodes stop, stall or take over from one
+    another, each due time SHALL start once, each accepted request SHALL apply
+    once, and the counts SHALL be those of one node without a fault. For example,
+    a node dies after it sent a start and before it stored the result. The next
+    one finds the run by its request ID and counts it once.
+20. THE scheduler SHALL send a start, a cancel or a terminate only while the
+    lease holds by the node's own monotonic clock, counted from before it was
+    asked for. It SHALL compare a schedule's times only with the store's clock.
+    For example, a node whose clock is 30 seconds ahead starts nothing early, and
+    one whose process stood still for a minute sends nothing when it goes on.
+21. WHILE a node drives a schedule, it SHALL renew the lease every 10 seconds, and
+    no search, start or write of that schedule SHALL delay a renewal. IF the node
+    dies, THEN another SHALL continue the schedule within 30 seconds and one look.
+    WHEN a node is told to stop, it SHALL give up each schedule, due at once, so
+    that another continues it at its next look.
+22. Every node SHALL answer every request for a schedule, and none SHALL wait for
+    the node that drives it. A node that doesn't drive schedules SHALL accept
+    requests too and leave their effect to the others. IF the store can't be
+    reached, THEN the request SHALL fail with `UNAVAILABLE`.
+23. WHEN a node has accepted a pause, an unpause or an update, THEN every later
+    describe on any node SHALL show it, with the token that the next update needs,
+    and every later list SHALL show whether the schedule is paused. An accepted
+    trigger or backfill SHALL show once an executor has taken it. For example, a
+    pause that is accepted while a start is held back for a minute shows at once.
+24. A list SHALL return a namespace's schedules in the order of their IDs, and list
+    and count SHALL agree. Neither SHALL search a calendar. A page SHALL end early
+    before it passes 4 MiB, unless its first schedule alone does. A page with a filter SHALL
+    not be empty while a later schedule matches, because an SDK stops at an empty
+    page (`HasNext`, `internal/internal_schedule_client.go` in go.temporal.io/sdk
+    v1.44.0). For example, a filter that matches only the last of 10,000 schedules
+    returns it on the first page.
+25. IF a node can't read a schedule's record, THEN it SHALL log a warning, give up
+    the lease if it has it, and go on with every other schedule. After a minute any
+    node SHALL try again.
+26. WHEN a namespace is deleted, THE scheduler SHALL delete its schedules, then its
+    runs, and SHALL repeat both until neither is left, so that a schedule can't
+    leave a run behind. IF a run can't be deleted, THEN the log SHALL say which.
 
 ## Iteration and Feedback Notes
 

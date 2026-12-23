@@ -600,8 +600,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - DONE 2026-12-17. `compute_next_times` and `ScheduleEntry::future_action_times`
       search to `CALENDAR_END` with or without exclusions, for describe, list, the
       `ScheduleNextActionTime` query and the idle check; `ScheduleStore::may_fire_after`
-      treats no time before then as exhausted. (13.1 and 13.4 take out the query's
-      search and replace `may_fire_after` with `retention_expired`.)
+      treats no time before then as exhausted. (13.1 takes out the query's search, and
+      `ScheduleEntry::next_wake` later replaces `may_fire_after`.)
       `a_calendar_that_never_matches_expires_seven_days_after_its_last_event` and
       `a_leap_day_monday_calendar_shows_its_next_times_and_stays` pin it.
     - _Requirements: 15.8, 27.7_
@@ -665,11 +665,10 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   - [x] 12.4 Show no more future times than remaining actions, and five on a list
     entry
     - DONE 2026-12-17. `future_action_times` caps its count by the remaining actions
-      of a limited schedule. `fill_list_future_action_times` in
-      `crates/tokeira-edge/src/translate/schedule.rs` asks for five, and
+      of a limited schedule. A pass finds five for a list entry, and
       `schedule_list_page_size` caps a page at 1,000.
       `a_limited_schedule_shows_no_more_times_than_actions_left`,
-      `a_list_entry_asks_for_five_future_times` and
+      `a_list_entry_shows_five_future_times` and
       `a_list_page_size_outside_one_to_a_thousand_is_a_thousand` pin them.
     - _Requirements: 13.1, 27.7_
   - [x] 12.5 Match nothing on an empty calendar field and rule calendars out cheaply
@@ -739,12 +738,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       order.
     - _Requirements: 13.5, 13.8_
   - [x] 13.4 Search for describe, list and the idle check on the blocking pool
-    - DONE 2026-12-17. `describe_future_action_times` and
-      `fill_list_future_action_times` search on the blocking pool when no answer is
-      held. `ScheduleStore::check_idle_schedules` judges retention in place where
-      `retention_without_search` can, and otherwise hands the schedule's search to
-      the blocking pool, one at a time for a schedule; `remove_unchanged` removes
-      only a schedule whose token, create time and last event are those judged.
+    - DONE 2026-12-17. `describe_future_action_times` searches on the blocking pool when
+      no answer is held, and a list shows what the last pass found. A pass finds the end
+      of retention with the next time, there too, and removes only the version it judged.
       `a_slow_idle_check_holds_up_no_other_schedule` holds one schedule's search
       while the next tick fires another's action, and
       `a_removal_judged_before_a_change_leaves_the_schedule` pins each guard.
@@ -758,7 +754,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `a_token_that_reads_as_zero_is_not_checked`,
       `only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token`,
       `a_failed_scheduled_start_uses_an_action_and_records_nothing`,
-      `reconciling_running_workflows_writes_nothing_while_they_run` and, in the
+      `reconciling_running_workflows_changes_nothing_while_they_run` and, in the
       conformance build, `a_hard_stop_before_any_time_is_not_held` pin them.
     - _Requirements: 27.8_
   - [x] 13.6 Correct the design's cost, search counts and repeated-time account
@@ -794,10 +790,10 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - DONE 2026-12-17. `search_off_worker` in
       `crates/tokeira-edge/src/translate/schedule.rs` runs `ListScheduleMatchingTimes`,
       each backfill's times, a create's memo times, describe and list on the blocking
-      pool under `ScheduleStore::search_permit`, one permit for each CPU; the tick's
-      look-ahead and idle check take a permit only when one is free.
+      pool under `ScheduleStore::search_permit`, one permit for each CPU; a
+      pass's look-ahead waits for one like the others.
       `matching_times_and_backfills_search_under_a_permit` and
-      `the_tick_leaves_searches_past_the_bound_to_a_later_tick` pin them.
+      `searches_past_the_bound_wait_for_their_turn` pin them.
     - _Requirements: 15.8, 27.8_
   - [x] 14.3 Measure parsed calendars and map entries as Go writes them
     - DONE. `canonical_schedule_size` in
@@ -1006,7 +1002,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
 
 - [x] 21. Run a complete schedule wake before accepting another decision
   - [x] 21.1 Check published tokens and retain ready changes
-    - DONE. `two_replacements_share_the_published_token_and_only_the_last_applies`
+    - DONE. `a_second_replacement_needs_the_token_of_the_first_and_only_it_applies`
       covers acceptance and conflict. `a_ready_pause_precedes_the_replacement_in_either_receipt_order`
       checks zero and nonzero tokens. `a_pause_then_unpause_share_one_elapsed_range`
       and `a_trigger_survives_a_later_pause_in_the_same_wake` check patch order.
@@ -1020,7 +1016,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   - [x] 21.3 Keep start order across waits
     - DONE. `a_trigger_during_a_jitter_permit_wait_uses_the_new_action`,
       `a_pause_during_the_first_catchup_start_waits_for_the_whole_pass`
-      and `a_tick_with_a_hundred_due_starts_returns_and_lets_a_pause_through`
+      and `a_hundred_due_starts_let_a_pause_through`
       check the next wake and the selected order.
     - _Requirements: 27.7, 27.8_
 
@@ -1037,8 +1033,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 27.7_
   - [x] 22.3 Refresh tracked workflows on demand and retain completed searches
     - DONE. `an_idle_wake_skips_refresh_and_the_next_start_sees_a_finished_run`
-      checks the reads before Skip. A held backfill permit test checks that
-      publication preserves a concurrent look-ahead.
+      checks the reads before Skip.
+      `a_request_that_comes_during_a_look_ahead_is_taken_at_once` checks that
+      no request waits for a search. The next pass searches again.
     - _Requirements: 12.3, 27.7_
   - [x] 22.4 Filter custom keyword lists by membership
     - DONE. `schedule_list_and_count_distinguish_empty_keywords_from_null`
@@ -1058,13 +1055,12 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       both sides of registration. `skip_observes_a_close_during_the_search_permit_wait`
       checks the overlap decision after a permit wait.
     - DONE. A local close wakes the executor immediately. Remote closes
-      are observed on the next driver tick, within one interval (1 s by
-      default). `a_notification_that_finds_the_chain_open_renews_the_watch` and
-      `a_failed_chain_read_on_wake_rechecks_the_close_without_a_tick` cover
-      renewal. `a_busy_executor_picks_up_the_close_without_another_signal_or_tick`
+      are observed by a poll once a second. `a_notification_that_finds_the_chain_open_renews_the_watch` and
+      `a_failed_chain_read_on_wake_is_repeated_within_a_second` cover
+      renewal. `a_pass_picks_up_a_close_that_came_during_it`
       isolates delivery during a backfill that admits no start.
-    - DONE. `a_delayed_wake_cannot_consume_a_new_watch_on_the_same_chain`
-      checks that only the token of the current subscription can mark it ready.
+    - DONE. `an_earlier_watch_cannot_end_a_new_one_on_the_same_chain`
+      checks that each subscription hears only of its own.
     - _Requirements: 12.3, 15.5, 27.7_
   - [x] 23.3 Deliver a describe refresh as soon as the reply omits a run
     - DONE. `describe_refresh_recounts_a_miss_after_returning_the_snapshot`
@@ -1193,6 +1189,51 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       and checks that the marker is removed when its time has come. It deletes a
       schedule that can't be read.
     - _Requirements: 30.17_
+- [x] 27. Drive schedules from their durable form
+  - [x] 27.1 Look, claim, renew and give up
+    - DONE. `crates/tokeira-runtime/src/schedule/driver.rs`. One node loses its lease in a
+      crash, another gives it up, and in both cases the next one goes on in time:
+      `another_node_follows_a_crash_when_the_lease_has_lapsed_and_a_stop_at_once`.
+      `an_owner_that_can_not_renew_stops_sending_before_another_begins` and
+      `an_owner_that_wakes_up_too_late_stores_nothing` check the end of a lease.
+      `ten_thousand_waiting_schedules_cost_one_read_a_second`,
+      `one_look_takes_all_that_is_due`, `many_deleted_schedules_hold_no_other_up` and
+      `a_schedule_held_in_a_start_holds_up_no_other` check what a look costs and what can
+      hold it up. `a_node_claims_no_more_schedules_than_it_works_at_once` and
+      `starts_taken_over_keep_no_other_schedule_from_being_worked` check the bound on a
+      node's work, and `an_owner_goes_on_as_soon_as_the_store_answers_again` an outage.
+    - _Requirements: 30.20, 30.21, 30.25_
+  - [x] 27.2 Store each decision before sending, and each outcome after
+    - DONE. `crates/tokeira-runtime/src/schedule/pass.rs`. Property 36 is
+      `a_node_that_stops_anywhere_changes_no_outcome`, which stops a node at each of its
+      store calls, and `two_nodes_that_stop_one_after_the_other_change_no_outcome`. Each
+      overlap policy runs with both.
+      `london_quarters_run_once_each_through_restarts_on_the_nights_the_clocks_change`
+      changes the node on both nights of the year.
+      `a_node_whose_clock_is_wrong_starts_everything_on_time` sets a node's clock wrong,
+      and `a_store_clock_that_is_set_back_repeats_no_time` the store's.
+      `a_new_owner_goes_on_with_a_range_that_was_being_sent`,
+      `a_new_owner_finds_the_run_of_a_start_although_it_has_closed` and
+      `a_refused_start_leaves_its_place_to_the_one_behind_it` check what a pass finds of
+      the one before.
+    - _Requirements: 30.9, 30.10, 30.19, 30.20_
+  - [x] 27.3 Serve every request on every node
+    - DONE. `crates/tokeira-runtime/src/schedule/store.rs`.
+      `every_node_shows_what_was_accepted_while_the_owner_is_in_a_start`,
+      `a_request_repeated_on_another_node_is_done_once`,
+      `an_update_that_comes_between_a_decision_and_its_commit_follows_it`,
+      `a_pause_beside_a_decision_leaves_both_steps_in_the_token`,
+      `a_trigger_that_comes_during_a_commit_repeats_none_before_it`,
+      `a_schedule_created_again_during_a_start_knows_nothing_of_it` and
+      `a_node_without_background_work_accepts_everything_and_drives_nothing`. The owner
+      learns of a request in two ways:
+      `an_owner_hears_of_a_request_by_its_look_and_by_its_renewal`, and
+      `an_owner_that_is_asked_during_its_commit_looks_again_at_once`.
+    - _Requirements: 27.8, 30.22, 30.23, 30.24_
+  - [x] 27.4 Remove schedules at the end of their retention and with their namespace
+    - DONE. `a_trigger_that_comes_before_the_removal_saves_the_schedule` and
+      `a_deleted_namespace_leaves_no_schedule_and_no_driver`.
+    - _Requirements: 15.8, 30.26_
 
 ## Task Dependency Graph
 
@@ -1248,7 +1289,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "25.1": ["24.1"], "25.2": ["25.1"], "25.3": ["25.2"], "25.4": ["25.1"],
   "25.5": ["25.1"],
   "26.1": ["25.5"], "26.2": ["26.1"], "26.3": ["26.2"], "26.4": ["26.3"],
-  "26.5": ["26.3", "25.4"]
+  "26.5": ["26.3", "25.4"],
+  "27.1": ["26.4"], "27.2": ["27.1"], "27.3": ["27.1", "26.5"], "27.4": ["27.2", "27.3"]
 }
 ```
 

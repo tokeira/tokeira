@@ -24,8 +24,8 @@ use crate::{
         SCHEDULE_WAKE_BUCKETS, ScheduleColumns, ScheduleCreate, ScheduleDocuments,
         ScheduleHandover, ScheduleHead, ScheduleLoad, ScheduleName, ScheduleRepository,
         ScheduleRow, ScheduleVersion, StoredSchedule, ValueParts, decide_accept, decide_claim,
-        decide_commit, decide_create, decide_delete, decide_renew, decode_listing, fill_values,
-        node_number, order_due, read_schedule, wake_bucket,
+        decide_commit, decide_create, decide_delete, decide_release, decide_renew, decode_listing,
+        fill_values, node_number, order_due, read_schedule, wake_bucket,
     },
     value_parts::numbered_parts,
 };
@@ -284,6 +284,18 @@ impl ScheduleRepository for InMemoryStore {
         .await
     }
 
+    async fn release_schedule(
+        &self,
+        name: &ScheduleName,
+        key: Uuid,
+        claim: &LeaseClaim,
+    ) -> Result<RecordWrite<()>> {
+        self.change_schedule(name, RowRead::Head, |row, _| {
+            Ok(decide_release(key, claim, row.as_ref()))
+        })
+        .await
+    }
+
     async fn commit_schedule(
         &self,
         schedule: &StoredSchedule,
@@ -346,9 +358,11 @@ impl ScheduleRepository for InMemoryStore {
             .filter(|(_, row)| !row.documents.listing.is_empty())
             .take(limit.min(SCHEDULE_LIST_LIMIT))
             .map(|(name, row)| {
+                let listing = decode_listing(&row.documents.listing)?;
                 Ok(ListedSchedule {
                     schedule_id: name.schedule_id.clone(),
-                    listing: decode_listing(&row.documents.listing)?,
+                    bytes: row.documents.listing.len() as u64 + listing.outside_bytes(),
+                    listing,
                 })
             })
             .collect()
@@ -375,6 +389,7 @@ impl ScheduleRepository for InMemoryStore {
             fill_values(listing.values_mut(), &values)?;
             listed.push(ListedSchedule {
                 schedule_id: name.schedule_id,
+                bytes: row.documents.listing.len() as u64 + listing.outside_bytes(),
                 listing,
             });
         }

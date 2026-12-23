@@ -1,7 +1,14 @@
-//! The idle check off the engine's tick, the removal it makes, and the
-//! bookkeeping the tick leaves alone.
+//! The search that finds a schedule idle, the removal that follows, and the
+//! record that a pass with nothing to do leaves alone.
+
+use tokeira_clock::Clock;
+use tokeira_storage::{
+    RecordWrite,
+    schedule::{ScheduleRecord, ScheduleRepository},
+};
 
 use super::*;
+use crate::test_clock::TestClock;
 
 /// A spec that matches no time before 2100, so only a search to the last
 /// calendar year can say the schedule is idle.
@@ -47,61 +54,73 @@ fn never(id: &str) -> ScheduleEntry {
     entry
 }
 
-// One schedule whose idle check searches cannot hold up another schedule's
-// action: its search waits on the blocking pool while the next tick fires
-// the other schedule, and its removal follows when the search ends.
-#[tokio::test]
-async fn a_slow_idle_check_holds_up_no_other_schedule() {
-    let probe = Arc::new(SearchGate::closed());
-    let store = Arc::new(ScheduleStore::with_search_gate(Arc::clone(&probe)));
-    let slow = never("slow");
+/// Hold the search for the next time of `slow` on the blocking pool while the time of
+/// another schedule comes, and see that this one starts its run on time, although its own
+/// next search waits as well. Returns what is left of `slow`.
+pub(super) async fn hold_up_no_other_schedule(
+    slow: ScheduleEntry,
+) -> Result<ScheduleEntry, ScheduleError> {
+    let gate = Arc::new(SearchGate::closed());
+    let clock = Arc::new(TestClock::new());
+    let store = ScheduleStore::with_clock_and_search_gate(clock.clone(), Arc::clone(&gate));
+    let runtime = clocked_runtime(clock.clone());
     let (namespace_id, slow_id) = keys(&slow);
     store.create(slow).expect("create slow");
     let mut due = sample_entry("due");
     due.namespace_id = namespace_id;
-    due.info = ScheduleInfo::new(day(8) - Duration::minutes(1));
+    due.info = ScheduleInfo::new(clock.now());
     let due_id = due.schedule_id.clone();
     store.create(due).expect("create due");
-    let mut runtime = Arc::new(clocked_runtime(Arc::new(FixedClock(
-        day(8) + Duration::minutes(1),
-    ))));
 
-    let first = day(8) + Duration::seconds(1);
-    tick_and_settle(&store, &runtime, first - Duration::seconds(1), first).await;
-    let arrived = Arc::clone(&probe);
-    tokio::task::spawn_blocking(move || arrived.wait_for_arrivals(1))
+    evaluate_all_schedules(&store, &runtime, clock.now()).await;
+    let arrived = Arc::clone(&gate);
+    tokio::task::spawn_blocking(move || arrived.wait_for_arrivals(2))
         .await
-        .expect("wait for the slow check");
+        .expect("both search for their next time");
+    let (started, release) = store.hold_next_start();
+    // The first whole minute comes after 40 s. A longer step would miss a renewal.
+    for _ in 0..8 {
+        tokio::time::advance(StdDuration::from_secs(5)).await;
+    }
+    started.notified().await;
+    release.notify_one();
+    assert!(store.describe(namespace_id, &slow_id).is_ok());
+    assert_eq!(gate.counts().1, 0);
 
-    let second = day(8) + Duration::minutes(1);
-    tick_and_settle(&store, &runtime, second - Duration::seconds(1), second).await;
+    gate.open();
+    store.settle().await;
     let fired = store.describe(namespace_id, &due_id).expect("due stays");
     assert_eq!(fired.info.action_count, 1);
-    assert!(store.describe(namespace_id, &slow_id).is_ok());
-    assert_eq!(probe.counts(), (1, 0));
-
-    probe.open();
-    store.background_searches_settled().await;
-    assert_eq!(
-        store.describe(namespace_id, &slow_id),
-        Err(ScheduleError::NotFound)
-    );
-    assert!(store.describe(namespace_id, &due_id).is_ok());
-    assert_eq!(probe.counts(), (1, 1));
-    shutdown(Arc::get_mut(&mut runtime).unwrap()).await;
+    let left = store.describe(namespace_id, &slow_id);
+    finish(&store, runtime).await;
+    left
 }
 
-// A removal judged on a copy is made only if nothing that could keep the
-// schedule changed after the copy, and only once.
+#[tokio::test(start_paused = true)]
+async fn a_slow_idle_check_holds_up_no_other_schedule() {
+    let mut slow = never("slow");
+    slow.info = ScheduleInfo::new(TestClock::new().now() - Duration::days(8));
+    let left = hold_up_no_other_schedule(slow).await;
+    assert_eq!(left, Err(ScheduleError::NotFound));
+}
+
+// A removal is judged on what was read. It is made only if nothing has changed since,
+// and only once.
 #[test]
 fn a_removal_judged_before_a_change_leaves_the_schedule() {
     let store = ScheduleStore::new();
     let entry = never("judged");
     let (namespace_id, schedule_id) = keys(&entry);
+    let key = (namespace_id, schedule_id.clone());
     let token = store.create(entry).expect("create");
-    let now = day(8);
-    let judged = store.describe(namespace_id, &schedule_id).expect("judge");
-    assert!(retention_expired(&judged, now));
+    let removed = |judged: &tokeira_storage::schedule::StoredSchedule| {
+        let version = judged.version();
+        let removal = store
+            .repository
+            .delete_schedule(&judged.name, Some(&version));
+        fixture::now(removal).expect("delete")
+    };
+    let judged = store.load(&key).expect("judge");
 
     store
         .record(namespace_id, &schedule_id, |current| {
@@ -113,54 +132,60 @@ fn a_removal_judged_before_a_change_leaves_the_schedule() {
             });
         })
         .expect("act");
-    assert!(!remove_unchanged(&store.schedules, &judged));
+    assert_eq!(removed(&judged), RecordWrite::Conflict);
 
-    let acted = store.describe(namespace_id, &schedule_id).expect("acted");
+    let acted = store.load(&key).expect("acted");
     store
         .update(namespace_id, &schedule_id, &token, |_| {})
         .expect("update");
-    assert!(!remove_unchanged(&store.schedules, &acted));
+    assert_eq!(removed(&acted), RecordWrite::Conflict);
 
-    let updated = store.describe(namespace_id, &schedule_id).expect("updated");
+    let mut updated = store.load(&key).expect("updated");
     store.delete(namespace_id, &schedule_id).expect("delete");
     let mut recreated = never("judged");
     recreated.namespace_id = namespace_id;
     recreated.info = ScheduleInfo::new(day(1));
     store.create(recreated).expect("recreate");
-    let mut stale = updated;
-    stale.conflict_token = encode_token(1);
-    assert!(!remove_unchanged(&store.schedules, &stale));
+    let current = store.load(&key).expect("current");
+    updated.head.version = current.head.version;
+    assert_eq!(removed(&updated), RecordWrite::Conflict);
 
-    let current = store.describe(namespace_id, &schedule_id).expect("current");
-    assert!(remove_unchanged(&store.schedules, &current));
-    assert!(!remove_unchanged(&store.schedules, &current));
+    assert_eq!(removed(&current), RecordWrite::Applied(()));
+    assert_eq!(removed(&current), RecordWrite::NotFound);
 }
 
-// While every scheduled workflow still runs, the engine writes nothing to
-// the schedule.
+// While every scheduled workflow still runs, a refresh leaves the schedule as
+// it was.
 #[tokio::test]
-async fn reconciling_running_workflows_writes_nothing_while_they_run() {
+async fn reconciling_running_workflows_changes_nothing_while_they_run() {
     let store = Arc::new(ScheduleStore::new());
     let entry = sample_entry("running");
     let (namespace_id, schedule_id) = keys(&entry);
     store.create(entry).expect("create");
-    let mut runtime = Arc::new(make_runtime(Arc::new(InMemoryStore::default())));
+    let runtime = make_runtime(Arc::new(InMemoryStore::default()));
     trigger_schedule_action(&store, &runtime, namespace_id, &schedule_id, day(0), true)
         .await
         .expect("trigger");
     let started = store.describe(namespace_id, &schedule_id).expect("started");
     assert_eq!(started.info.running_workflows.len(), 1);
 
-    let records = search::probe::RECORDS.get();
+    let key = (namespace_id, schedule_id.clone());
+    let before = store.load(&key).expect("before");
     reconcile_running_workflows(&store, &runtime).await;
-    assert_eq!(search::probe::RECORDS.get(), records);
-    assert_eq!(
-        store
-            .describe(namespace_id, &schedule_id)
-            .expect("still running"),
-        started
-    );
-    shutdown(Arc::get_mut(&mut runtime).unwrap()).await;
+    let after = store.load(&key).expect("after");
+    // The refresh itself is noted as done.
+    let expected = ScheduleRecord {
+        applied: after.record.applied,
+        ..before.record
+    };
+    assert_eq!(after.record, expected);
+    assert_eq!(after.listing, before.listing);
+    let mut running = store
+        .describe(namespace_id, &schedule_id)
+        .expect("still running");
+    running.info.applied = started.info.applied;
+    assert_eq!(running, started);
+    finish(&store, runtime).await;
 }
 
 // A scheduled start that fails uses one of the remaining actions and moves
@@ -175,7 +200,7 @@ async fn a_failed_scheduled_start_uses_an_action_and_records_nothing() {
     entry.state.remaining_actions = 3;
     let (namespace_id, schedule_id) = keys(&entry);
     let created = store.create(entry).expect("create");
-    let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+    let runtime = make_runtime(Arc::new(InMemoryStore::default()));
     let start = |manual| {
         trigger_schedule_action(&store, &runtime, namespace_id, &schedule_id, day(1), manual)
     };
@@ -202,5 +227,5 @@ async fn a_failed_scheduled_start_uses_an_action_and_records_nothing() {
         store.describe(namespace_id, &schedule_id).expect("manual"),
         refused
     );
-    shutdown(&mut runtime).await;
+    finish(&store, runtime).await;
 }

@@ -2,7 +2,7 @@
 
 ## Overview
 
-Implement the Schedule Transport layer — 7 gRPC handlers for Temporal's Schedule feature, plus the backing `ScheduleStore` and `ScheduleExecutionEngine` in `tokeira-runtime`. The schedule store is in-memory (`DashMap`) with conflict tokens for optimistic concurrency (same pattern as `VersioningRuleStore`). The execution engine is a background ticker that evaluates schedule specs and triggers workflow starts. Proto translation stays in `tokeira-edge`. The kernel stays pure.
+Implement the Schedule Transport layer — 7 gRPC handlers for Temporal's Schedule feature, plus the backing `ScheduleStore` and `ScheduleExecutionEngine` in `tokeira-runtime`. The schedule store keeps one durable row per schedule, with conflict tokens for optimistic concurrency. The execution engine looks for due schedules in the background, evaluates their specs and triggers workflow starts. Proto translation stays in `tokeira-edge`. The kernel stays pure.
 
 Depends on: nothing (no dependencies on other umbrella features).
 
@@ -374,11 +374,10 @@ Depends on: nothing (no dependencies on other umbrella features).
 
 ## Notes
 
-- The `ScheduleStore` uses `DashMap` (same dependency as `VersioningRuleStore`) for lock-free concurrent reads
 - All property-based tests use `proptest` (already a project dependency) with minimum 100 iterations
 - Each property test is tagged with `// Feature: edge-schedule-transport, Property N: <title>`
 - The execution engine uses the `CancellationToken` + `tokio::select!` loop pattern (same as `run_timer_scanner`)
-- Durable persistence of schedule entries is deferred to the DSQL storage spec
+- `v132-lifecycle-fidelity` specifies the stored schedule and how nodes drive it (Requirement 30)
 - The kernel stays pure — schedule evaluation and execution are edge/runtime-layer concerns
 - Schedule-triggered workflow starts use the existing `StartWorkflowExecution` path
 - Tasks reference specific requirements for traceability

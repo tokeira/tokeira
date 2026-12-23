@@ -34,7 +34,9 @@ use tokeira_proto::{
     },
     workflowservice,
 };
-use tokeira_runtime::schedule::{self as domain, SCHEDULE_DESCRIBE_ACTION_COUNT};
+use tokeira_runtime::schedule::{
+    self as domain, SCHEDULE_DESCRIBE_ACTION_COUNT, SCHEDULE_LIST_ACTION_COUNT,
+};
 use tokeira_types::{
     Memo, NamespaceId, RetryPolicy, SearchAttributes, TaskQueueName, WorkflowId, WorkflowType,
 };
@@ -58,12 +60,6 @@ use crate::{
 /// ten entries (`service/worker/scheduler/workflow.go:1151-1161 @ v1.31.0`).
 const SCHEDULE_LIST_SPEC_FIELD_LIMIT: usize = 10;
 
-/// A ListSchedules entry carries the last five recent actions and the first
-/// five future action times (`RecentActionCountForList`,
-/// `FutureActionCountForList`, `service/worker/scheduler/workflow.go:207-209,
-/// 1218-1219 @ v1.32.0`). Describe keeps ten of each.
-pub(crate) const SCHEDULE_LIST_ACTION_COUNT: usize = 5;
-
 /// The most schedules one ListSchedules page holds (the default of
 /// `frontend.visibilityMaxPageSize`, `common/dynamicconfig/constants.go:709-713
 /// @ v1.32.0`). Tokeira keeps it as a constant rather than a setting.
@@ -71,9 +67,7 @@ pub(crate) const SCHEDULE_LIST_MAX_PAGE_SIZE: usize = 1000;
 
 /// The page size a ListSchedules request gets. A size that is unset, below
 /// one or over [`SCHEDULE_LIST_MAX_PAGE_SIZE`] becomes that maximum, with no
-/// error (`service/frontend/workflow_handler.go:5101-5104 @ v1.32.0`). The cap
-/// also bounds the next-time searches one page can make: one per schedule on
-/// it, each held until the schedule changes or processes that time.
+/// error (`service/frontend/workflow_handler.go:5101-5104 @ v1.32.0`).
 pub(crate) fn schedule_list_page_size(requested: i32) -> usize {
     match usize::try_from(requested) {
         Ok(size) if (1..=SCHEDULE_LIST_MAX_PAGE_SIZE).contains(&size) => size,
@@ -101,36 +95,6 @@ pub(crate) async fn search_off_worker<T: Send + 'static>(
     })
     .await
     .map_err(search_failed)
-}
-
-/// Fill each list entry from that schedule's last processed time.
-///
-/// When any schedule on the page has no held answer
-/// ([`domain::ScheduleEntry::held_list_future_action_times`]), the page's times
-/// are found off the async worker ([`search_off_worker`]); a page whose
-/// answers are all held is filled in place.
-pub(crate) async fn fill_list_future_action_times(
-    store: &domain::ScheduleStore,
-    mut entries: Vec<domain::ScheduleEntry>,
-) -> Result<Vec<domain::ScheduleEntry>, Status> {
-    let mut cold = false;
-    for entry in &mut entries {
-        match entry.held_list_future_action_times(SCHEDULE_LIST_ACTION_COUNT) {
-            Some(times) => entry.info.future_action_times = times,
-            None => cold = true,
-        }
-    }
-    if !cold {
-        return Ok(entries);
-    }
-    search_off_worker(store, move || {
-        for entry in &mut entries {
-            entry.info.future_action_times =
-                entry.list_future_action_times(SCHEDULE_LIST_ACTION_COUNT);
-        }
-        entries
-    })
-    .await
 }
 
 /// Describe uses the schedule's own progress even between ticks. Search
@@ -1254,40 +1218,34 @@ pub fn describe_schedule_response_to_proto(
 /// the cleaner's return value (common/dynamicconfig/constants.go:3159-3161,3174-3176
 /// and service/frontend/workflow_handler.go:3895-3902,5117,5128-5131,5219-5237 @ v1.32.0).
 pub fn list_schedules_response_to_proto(
-    entries: Vec<domain::ScheduleEntry>,
+    page: Vec<domain::ListedSchedule>,
     next_page_token: Option<Vec<u8>>,
 ) -> workflowservice::ListSchedulesResponse {
     workflowservice::ListSchedulesResponse {
-        schedules: entries
-            .iter()
-            .map(|entry| proto_schedule::ScheduleListEntry {
-                schedule_id: entry.schedule_id.0.clone(),
-                memo: Some(schedule_memo(&entry.memo)),
+        schedules: page
+            .into_iter()
+            .map(|listed| proto_schedule::ScheduleListEntry {
+                schedule_id: listed.schedule_id.0,
+                memo: Some(schedule_memo(&listed.memo)),
                 search_attributes: schedule_attributes(search_attributes_from_domain(
-                    &entry.search_attributes,
+                    &listed.search_attributes,
                 )),
                 info: Some(proto_schedule::ScheduleListInfo {
                     state_size_bytes: 0,
-                    spec: Some(schedule_spec_to_proto_without_timezone_data(&entry.spec)),
+                    spec: Some(schedule_spec_to_proto_without_timezone_data(&listed.spec)),
                     workflow_type: Some(common::WorkflowType {
-                        name: entry.action.start_workflow.workflow_type.0.clone(),
+                        name: listed.workflow_type.0,
                     }),
-                    notes: entry.state.notes.clone(),
-                    paused: entry.state.paused,
-                    recent_actions: entry.info.recent_actions[entry
-                        .info
+                    notes: listed.notes,
+                    paused: listed.paused,
+                    recent_actions: listed
                         .recent_actions
-                        .len()
-                        .saturating_sub(SCHEDULE_LIST_ACTION_COUNT)..]
                         .iter()
                         .map(schedule_action_result_to_proto)
                         .collect(),
-                    future_action_times: entry
-                        .info
+                    future_action_times: listed
                         .future_action_times
-                        .iter()
-                        .take(SCHEDULE_LIST_ACTION_COUNT)
-                        .copied()
+                        .into_iter()
                         .map(to_proto_timestamp)
                         .collect(),
                 }),
@@ -2091,7 +2049,7 @@ mod tests {
             described.schedule.unwrap().spec.unwrap().timezone_data,
             utc_zone_data()
         );
-        let response = list_schedules_response_to_proto(vec![entry], None);
+        let response = list_schedules_response_to_proto(vec![entry.listed(Vec::new())], None);
         let list_spec = response.schedules[0]
             .info
             .as_ref()
@@ -2822,19 +2780,15 @@ mod tests {
     }
 
     #[test]
-    fn a_list_entry_asks_for_five_future_times() {
+    fn a_list_entry_shows_five_future_times() {
         let (_, _, entry, _) = create_schedule_request_to_edge(
             create_request("every-minute"),
             tokeira_types::DEFAULT_NAMESPACE_ID,
             OffsetDateTime::UNIX_EPOCH,
         )
         .expect("valid schedule");
-        assert_eq!(
-            entry
-                .list_future_action_times(SCHEDULE_LIST_ACTION_COUNT)
-                .len(),
-            5
-        );
+        let listed = entry.listed(entry.future_action_times(SCHEDULE_DESCRIBE_ACTION_COUNT));
+        assert_eq!(listed.future_action_times.len(), 5);
     }
 
     #[test]
@@ -3040,7 +2994,8 @@ mod tests {
             entry.info.future_action_times = (0..future as i64)
                 .map(|second| OffsetDateTime::UNIX_EPOCH + Duration::seconds(second))
                 .collect();
-            let response = list_schedules_response_to_proto(vec![entry], None);
+            let listed = entry.listed(entry.info.future_action_times.clone());
+            let response = list_schedules_response_to_proto(vec![listed], None);
             let info = response.schedules[0].info.as_ref().expect("list info");
             let kept_recent = recent.min(5);
             proptest::prop_assert_eq!(
@@ -3766,7 +3721,7 @@ mod tests {
         while modelled(len + 1) <= limit {
             len += 1;
         }
-        let store = domain::ScheduleStore::new();
+        let store = domain::ScheduleStore::default();
         let check = |request: workflowservice::CreateScheduleRequest| {
             let store = &store;
             async move {

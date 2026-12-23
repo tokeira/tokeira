@@ -173,6 +173,10 @@ pub struct NewSchedule {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduleCreate {
     /// The schedule exists, by this create or by an earlier write of the same one.
+    ///
+    /// Whoever gets a lease with it must load the schedule before going on. After an earlier
+    /// write, requests may have been accepted that are not in what the caller sent, and with
+    /// this claim the store counts them as read.
     Created {
         /// Its row.
         head: ScheduleHead,
@@ -223,11 +227,20 @@ pub enum ScheduleHandover {
     },
 }
 
+/// A schedule that this release can't read. A newer one may have written it, or it is
+/// damaged. An error of a load or a claim that holds this is about the schedule, and not
+/// about the store.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("schedule {0:?} can't be read")]
+pub struct UnreadableSchedule(pub String);
+
 /// A schedule as a list reads it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ListedSchedule {
     /// The schedule ID.
     pub schedule_id: String,
+    /// How many bytes the listing has with all its values.
+    pub bytes: u64,
     /// What the list shows.
     pub listing: ScheduleListing,
 }
@@ -242,7 +255,10 @@ pub struct ListedSchedule {
 /// Nothing here waits for a lease, and no connection outlives one call.
 #[async_trait]
 pub trait ScheduleRepository: std::fmt::Debug + Send + Sync + 'static {
-    /// Store a new schedule in one step, leased to `owner` if one is named. If the answer
+    /// Store a new schedule in one step, leased to `owner` if one is named. The store's time
+    /// becomes the record's create time and its last processed time: a node whose clock is
+    /// ahead would otherwise leave out the first times, and one behind would make up for
+    /// some from before the create. If the answer
     /// to an earlier write of this same create was lost, that write is found and returned.
     /// The lease is then claimed as [`Self::claim_schedule`] claims it, unless another node
     /// holds it.
@@ -276,8 +292,9 @@ pub trait ScheduleRepository: std::fmt::Debug + Send + Sync + 'static {
     /// - Then those that are due and that nobody holds, at most [`SCHEDULE_DUE_PER_BUCKET`]
     ///   of each bucket, the longest due first. The buckets begin at one that depends on
     ///   `owner`, so that nodes which look at the same moment don't all reach for the same
-    ///   rows. A claim takes each out of the way of the ones behind it, whether it succeeds
-    ///   or finds that the schedule can't be read.
+    ///   rows. Among them is what is left of deleted schedules when its time has come. A claim
+    ///   takes each out of the way of the ones behind it, whether it succeeds, removes such a
+    ///   rest or finds that the schedule can't be read.
     async fn due_schedules(&self, owner: &str) -> Result<Vec<FoundSchedule>>;
 
     /// Take the lease if it is free, has lapsed or is `owner`'s, and read the schedule. One
@@ -297,6 +314,15 @@ pub trait ScheduleRepository: std::fmt::Debug + Send + Sync + 'static {
         key: Uuid,
         claim: &LeaseClaim,
     ) -> Result<RecordWrite<ScheduleHead>>;
+
+    /// Give up a lease that `claim` still holds, and make the schedule due at once. For a
+    /// node that stops in the middle of its work: what it had stored stays as it is.
+    async fn release_schedule(
+        &self,
+        name: &ScheduleName,
+        key: Uuid,
+        claim: &LeaseClaim,
+    ) -> Result<RecordWrite<()>>;
 
     /// Store all of `schedule` while `claim` holds the lease.
     async fn commit_schedule(
@@ -630,9 +656,12 @@ pub(crate) fn decide_create<'a>(
         lease,
         store_time,
     };
+    let mut record = new.record.clone();
+    record.create_time = store_time;
+    record.last_processed = store_time;
     let write = RowWrite {
         head: head.clone(),
-        record: Some(encode_document(RECORD_LAYOUT, &new.record)?),
+        record: Some(encode_document(RECORD_LAYOUT, &record)?),
         inbox: Some(encode_inbox(&new.inbox)?),
         listing: Some(encode_document(LISTING_LAYOUT, &new.listing)?),
         values: ValueWrite::only(all_values(&new.record, &new.inbox, &new.listing)),
@@ -662,11 +691,12 @@ pub(crate) fn read_schedule(name: &ScheduleName, row: Option<ScheduleRow>) -> Re
     let Some(row) = row.filter(|row| !row.forgotten()) else {
         return Ok(ScheduleLoad::NotFound);
     };
-    let context = || format!("schedule {:?}", name.schedule_id);
+    let unreadable = || UnreadableSchedule(name.schedule_id.clone());
     if row.deleted {
-        return Ok(ScheduleLoad::Deleted(row.requests().with_context(context)?));
+        let requests = row.requests().with_context(unreadable)?;
+        return Ok(ScheduleLoad::Deleted(requests));
     }
-    let schedule = row.decode(name).with_context(context)?;
+    let schedule = row.decode(name).with_context(unreadable)?;
     Ok(ScheduleLoad::Found(Box::new(schedule)))
 }
 
@@ -746,8 +776,8 @@ pub(crate) fn decide_claim(
         return Decision::Leave(Ok(RecordWrite::Conflict));
     }
     head.claimed();
-    let context = || format!("schedule {:?}", name.schedule_id);
-    match row.decode(name).with_context(context) {
+    let unreadable = || UnreadableSchedule(name.schedule_id.clone());
+    match row.decode(name).with_context(unreadable) {
         Ok(schedule) => {
             let write = RowWrite::head(schedule.head.clone());
             Decision::write(write, Ok(RecordWrite::Applied(schedule)))
@@ -778,6 +808,25 @@ pub(crate) fn decide_renew(
     // `asked_at` stays. The renewal is no sign that the node has read the request.
     head.wake_at = lease_end(&head.lease);
     Decision::write(RowWrite::head(head.clone()), RecordWrite::Applied(head))
+}
+
+/// Give a lease up without storing anything else.
+pub(crate) fn decide_release(
+    key: Uuid,
+    claim: &LeaseClaim,
+    row: Option<&ScheduleRow>,
+) -> Decision<'static, RecordWrite<()>> {
+    let Some(row) = present(row) else {
+        return Decision::Leave(RecordWrite::NotFound);
+    };
+    let mut head = row.head.clone();
+    if head.key != key || !head.lease.renew(claim, head.store_time) {
+        return Decision::Leave(RecordWrite::Conflict);
+    }
+    head.lease.release();
+    head.wake_at = Some(head.store_time);
+    head.asked_at = None;
+    Decision::write(RowWrite::head(head), RecordWrite::Applied(()))
 }
 
 /// Store everything under a lease.
@@ -866,8 +915,9 @@ impl ScheduleHead {
         self.key == key && self.version == version
     }
 
-    /// Follow a claim of the lease. Whoever makes one reads the row before going on, so no
-    /// request waits any more.
+    /// Follow a claim of the lease. No request waits any more: a claim returns the row, a
+    /// request changes the version that its caller has read, and whoever gets a lease with a
+    /// create must load the schedule before going on ([`ScheduleCreate::Created`]).
     fn claimed(&mut self) {
         self.wake_at = lease_end(&self.lease);
         self.asked_at = None;

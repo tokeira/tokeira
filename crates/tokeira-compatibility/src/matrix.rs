@@ -1140,7 +1140,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: Some("supports_schedules"),
         dynamic_config_key: Some("compat.schedules"),
         rpcs: SCHEDULE_RPCS,
-        notes: "The public v1.31.0 schedule behavior is conformance-tested; the native schedule store remains process-local, so restart durability is still open.",
+        notes: "The public v1.31.0 schedule behavior is conformance-tested. Schedules are stored durably, and any node serves and drives them, through restarts too.",
         evidence: &[CompatibilityEvidence {
             kind: crate::CompatibilityEvidenceKind::Test,
             reference: "Temporal functional corpus TestScheduleV1 @ v1.31.0: Tier 5.30",

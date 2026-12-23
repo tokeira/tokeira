@@ -606,7 +606,7 @@ pub(crate) enum ActivityPollResult {
 #[async_trait]
 pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     /// Hand off a successful describe's refresh. A runtime without a
-    /// scheduler has no executor to wake.
+    /// scheduler has nothing to refresh.
     fn request_schedule_refresh(
         &self,
         _store: &Arc<ScheduleStore>,
@@ -618,33 +618,31 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     /// return its first token. A repeat of the request that created it
     /// returns the same token. A runtime without a scheduler can store a
     /// definition but must refuse a patch it will never process.
-    fn create_schedule(
+    async fn create_schedule(
         &self,
         store: &Arc<ScheduleStore>,
         entry: tokeira_runtime::ScheduleEntry,
         patch: Option<SchedulePatch>,
         _request_id: &str,
-        _now: OffsetDateTime,
     ) -> Result<Vec<u8>, tokeira_runtime::ScheduleError> {
         if patch.is_some() {
             return Err(tokeira_runtime::ScheduleError::InvalidArgument(
                 "schedule runtime unavailable".into(),
             ));
         }
-        store.create(entry)
+        store.create(entry).await
     }
 
-    /// Hand the signal to the schedule's executor. A request ID it accepted
+    /// Store the change in the schedule's inbox. A request ID it accepted
     /// before succeeds and changes nothing. A runtime without a scheduler
     /// cannot acknowledge changes it will never process.
-    fn submit_schedule_change(
+    async fn submit_schedule_change(
         &self,
         _store: &Arc<ScheduleStore>,
         _namespace_id: tokeira_types::NamespaceId,
         _schedule_id: &tokeira_runtime::ScheduleId,
         _change: tokeira_runtime::ScheduleChange,
         _request_id: &str,
-        _now: OffsetDateTime,
     ) -> Result<(), tokeira_runtime::ScheduleError> {
         Err(tokeira_runtime::ScheduleError::InvalidArgument(
             "schedule runtime unavailable".into(),
@@ -4865,32 +4863,33 @@ impl WorkflowService {
             .request_schedule_refresh(&self.schedule_store, snapshot);
     }
 
-    pub(crate) fn create_schedule(
+    pub(crate) async fn create_schedule(
         &self,
         entry: tokeira_runtime::ScheduleEntry,
         patch: Option<SchedulePatch>,
         request_id: &str,
     ) -> Result<Vec<u8>, tokeira_runtime::ScheduleError> {
-        let now = self.clock().now();
         self.runtime
-            .create_schedule(&self.schedule_store, entry, patch, request_id, now)
+            .create_schedule(&self.schedule_store, entry, patch, request_id)
+            .await
     }
 
-    pub(crate) fn submit_schedule_change(
+    pub(crate) async fn submit_schedule_change(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         schedule_id: &tokeira_runtime::ScheduleId,
         change: tokeira_runtime::ScheduleChange,
         request_id: &str,
     ) -> Result<(), tokeira_runtime::ScheduleError> {
-        self.runtime.submit_schedule_change(
-            &self.schedule_store,
-            namespace_id,
-            schedule_id,
-            change,
-            request_id,
-            self.clock().now(),
-        )
+        self.runtime
+            .submit_schedule_change(
+                &self.schedule_store,
+                namespace_id,
+                schedule_id,
+                change,
+                request_id,
+            )
+            .await
     }
 
     /// Acknowledge the accepted patch independently of any workflow starts
@@ -4908,6 +4907,7 @@ impl WorkflowService {
             tokeira_runtime::ScheduleChange::Patch(patch),
             request_id,
         )
+        .await
     }
 
     /// Return the validated predicate for list and count. An empty query
@@ -11050,8 +11050,12 @@ impl crate::operator_service::NamespaceDeletionApi for WorkflowService {
         // First, so that no batch goes on working on runs that are being deleted.
         self.batches.delete_namespace(namespace_id).await?;
         loop {
+            // Before the runs, because a schedule starts new ones. The last start of a
+            // node that hasn't noticed, and a schedule that was being created, are found
+            // when nothing else is left.
+            let schedules = self.schedule_store.delete_namespace(namespace_id).await?;
             let run_keys = self.repo.list_runs_for_namespace(namespace_id).await?;
-            if run_keys.is_empty() {
+            if run_keys.is_empty() && schedules == 0 {
                 return Ok(());
             }
 
@@ -11085,7 +11089,17 @@ impl crate::operator_service::NamespaceDeletionApi for WorkflowService {
                         // namespace is empty before final removal.
                         continue;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        // The caller only knows the namespace. A run that can't be read
+                        // keeps it from going away, so say which one.
+                        tracing::warn!(
+                            error = format!("{error:#}"),
+                            namespace_id = %namespace_id.0,
+                            run_key = %run_key.0,
+                            "a run could not be deleted, and its namespace stays until it is"
+                        );
+                        return Err(error);
+                    }
                 };
                 self.visibility.apply_deletion(deletion.tombstone).await?;
             }

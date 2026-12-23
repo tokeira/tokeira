@@ -121,32 +121,29 @@ where
         store.request_refresh(&self.runtime, snapshot);
     }
 
-    fn create_schedule(
+    async fn create_schedule(
         &self,
         store: &Arc<tokeira_runtime::ScheduleStore>,
         entry: tokeira_runtime::ScheduleEntry,
         patch: Option<tokeira_runtime::SchedulePatch>,
         request_id: &str,
-        now: time::OffsetDateTime,
     ) -> Result<Vec<u8>, tokeira_runtime::ScheduleError> {
         store
-            .submit_create(&self.runtime, entry, patch, request_id, now)
-            .map(|(token, _)| token)
+            .submit_create(&self.runtime, entry, patch, request_id)
+            .await
     }
 
-    fn submit_schedule_change(
+    async fn submit_schedule_change(
         &self,
         store: &Arc<tokeira_runtime::ScheduleStore>,
         namespace_id: NamespaceId,
         schedule_id: &tokeira_runtime::ScheduleId,
         change: tokeira_runtime::ScheduleChange,
         request_id: &str,
-        now: time::OffsetDateTime,
     ) -> Result<(), tokeira_runtime::ScheduleError> {
-        let runtime = &self.runtime;
         store
-            .submit_change(runtime, namespace_id, schedule_id, change, request_id, now)
-            .map(drop)
+            .submit_change(&self.runtime, namespace_id, schedule_id, change, request_id)
+            .await
     }
 
     async fn start_workflow(&self, req: StartRequest) -> Result<WorkflowMutationOutcome> {

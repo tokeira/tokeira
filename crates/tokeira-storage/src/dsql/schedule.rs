@@ -34,8 +34,8 @@ use crate::{
         SCHEDULE_WAKE_BUCKETS, ScheduleColumns, ScheduleCreate, ScheduleDocuments,
         ScheduleHandover, ScheduleHead, ScheduleLoad, ScheduleName, ScheduleRepository,
         ScheduleRow, ScheduleVersion, StoredSchedule, ValueParts, decide_accept, decide_claim,
-        decide_commit, decide_create, decide_delete, decide_renew, decode_listing, fill_values,
-        node_number, order_due, read_schedule, wake_bucket,
+        decide_commit, decide_create, decide_delete, decide_release, decide_renew, decode_listing,
+        fill_values, node_number, order_due, read_schedule, wake_bucket,
     },
     value_parts::numbered_parts,
 };
@@ -330,9 +330,12 @@ impl DsqlScheduleRepository {
     }
 
     fn listed(row: &PgRow) -> Result<ListedSchedule> {
+        let bytes: &[u8] = row.try_get("list_data")?;
+        let listing = decode_listing(bytes)?;
         Ok(ListedSchedule {
             schedule_id: row.try_get("schedule_id")?,
-            listing: decode_listing(row.try_get("list_data")?)?,
+            bytes: bytes.len() as u64 + listing.outside_bytes(),
+            listing,
         })
     }
 }
@@ -458,6 +461,21 @@ impl ScheduleRepository for DsqlScheduleRepository {
             tracing::debug_span!("dsql.schedule.renew_schedule"),
             self.write(DbClass::Control, name, RowRead::Head, |row, _| {
                 Ok(decide_renew(key, claim, row.as_ref()))
+            }),
+        )
+        .await
+    }
+
+    async fn release_schedule(
+        &self,
+        name: &ScheduleName,
+        key: Uuid,
+        claim: &LeaseClaim,
+    ) -> Result<RecordWrite<()>> {
+        in_operation(
+            tracing::debug_span!("dsql.schedule.release_schedule"),
+            self.write(DbClass::Control, name, RowRead::Head, |row, _| {
+                Ok(decide_release(key, claim, row.as_ref()))
             }),
         )
         .await

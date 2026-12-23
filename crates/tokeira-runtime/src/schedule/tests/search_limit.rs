@@ -6,7 +6,7 @@ use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 use super::*;
 use crate::{
-    schedule::{dispatch::BUFFER_LIMIT, search::probe},
+    schedule::{pass::BUFFER_LIMIT, search::probe},
     test_clock::TestClock,
 };
 use tokeira_clock::Clock;
@@ -172,6 +172,10 @@ fn assert_counters(recorder: &DebuggingRecorder, namespace: &str, warnings: u64,
     ]);
     expected.retain(|_, count| *count > 0);
     for (key, _, _, value) in counters {
+        // A pass awaits, and the runtime's own tasks then count on this thread too.
+        if !key.key().name().starts_with("schedule_compute_limit") {
+            continue;
+        }
         assert_eq!(
             expected.remove(key.key().name()).map(DebugValue::Counter),
             Some(value)
@@ -477,9 +481,7 @@ async fn a_hard_stop_survives_ticks_until_update_and_obeys_idle_retention() {
     }];
     let (namespace, id) = keys(&entry);
     let token = store.create(entry).unwrap();
-    let mut runtime = Arc::new(clocked_runtime(Arc::new(FixedClock(
-        day(5) + Duration::SECOND,
-    ))));
+    let runtime = clocked_runtime(Arc::new(FixedClock(day(5) + Duration::SECOND)));
     // Only the ticks record on this thread: the runtime's own tasks run
     // while the test waits for the look-ahead.
     for now in [START, day(5)] {
@@ -502,9 +504,10 @@ async fn a_hard_stop_survives_ticks_until_update_and_obeys_idle_retention() {
     idle.create(stopped).unwrap();
     assert!(
         idle.remove_expired(day(7) - Duration::seconds(1))
+            .await
             .is_empty()
     );
-    assert_eq!(idle.remove_expired(day(7)), [(namespace, id.clone())]);
+    assert_eq!(idle.remove_expired(day(7)).await, [(namespace, id.clone())]);
 
     store
         .update(namespace, &id, &token, |current| {
@@ -514,7 +517,7 @@ async fn a_hard_stop_survives_ticks_until_update_and_obeys_idle_retention() {
         .unwrap();
     tick_and_settle(&store, &runtime, day(5), day(5) + Duration::seconds(1)).await;
     assert_eq!(store.describe(namespace, &id).unwrap().info.action_count, 1);
-    shutdown(Arc::get_mut(&mut runtime).unwrap()).await;
+    finish(&store, runtime).await;
 }
 
 #[cfg(feature = "conformance")]

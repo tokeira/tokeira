@@ -17,8 +17,8 @@ use tokeira_proto::{
 };
 use tokeira_runtime::{
     ActivityTimeoutScannerConfig, NexusCompletionDeps, NexusEndpointRegistry,
-    NexusTimeoutScannerConfig, NoopNexusHttpClient, OverlapPolicy, SchedulePatch,
-    StartedWorkflowTask, TriggerImmediately,
+    NexusTimeoutScannerConfig, NoopNexusHttpClient, OverlapPolicy, RuntimeShutdownHandle,
+    ScheduleChange, SchedulePatch, StartedWorkflowTask, TriggerImmediately,
 };
 use tokeira_types::QueueKey;
 use tonic::Request;
@@ -78,15 +78,20 @@ pub(super) async fn fixture() -> (
     let runtime = Arc::new(runtime);
     let cache = Arc::new(InMemoryNamespaceCache::new());
     cache.insert(ResolvedNamespace::default()).await.unwrap();
-    let service = WorkflowService::new(
+    // The store decides when a schedule is due, so it has the clock that the test moves.
+    let schedules = Arc::new(tokeira_runtime::ScheduleStore::new(
+        store.clone(),
+        "node",
+        true,
+        RuntimeShutdownHandle::new(),
+    ));
+    let mut service = WorkflowService::new(
         Arc::new(RuntimeAdapter::new(runtime.clone())),
         Arc::new(NoopResolver),
         Arc::new(EmptyVisibilityApi),
         store,
         Arc::new(InMemoryOperatorApi::new("local", "0.1.0+test0001")),
         cache.clone(),
-        // The edge timestamps schedule admission and the runtime checks
-        // when it is due. Both must use the test clock that we advance.
         Arc::new(EdgeInterceptors::permissive(cache).with_clock(clock.clone())),
         PollerRegistry::default(),
         crate::PendingQueryStore::default(),
@@ -94,6 +99,7 @@ pub(super) async fn fixture() -> (
         LongPollGate::new(None),
         Arc::new(LocalOnlyRouter),
     );
+    service.schedule_store = schedules;
     (service, runtime, clock)
 }
 
@@ -650,10 +656,7 @@ async fn fire_schedule(
     if engine {
         // One interval of the schedule.
         clock.advance(60_000);
-        tokeira_runtime::evaluate_all_schedules(store, runtime, clock.now()).await;
-        while store.describe(namespace, id).unwrap().info.action_count == 0 {
-            tokio::task::yield_now().await;
-        }
+        store.run_due(runtime).await.unwrap();
     } else {
         service
             .apply_schedule_patch(
@@ -670,8 +673,10 @@ async fn fire_schedule(
             )
             .await
             .unwrap();
-        tokeira_runtime::reconcile_running_workflows(store, runtime).await;
+        store.settle().await;
     }
+    let fired = store.describe(namespace, id).await.unwrap();
+    assert_eq!(fired.info.action_count, 1);
 }
 
 async fn check_scheduled_timeouts(execution: i64, run: Option<i64>, expected_run: Option<i64>) {
@@ -694,7 +699,7 @@ async fn check_scheduled_timeouts(execution: i64, run: Option<i64>, expected_run
             clock.now(),
         )
         .unwrap();
-        service.schedule_store.create(entry).unwrap();
+        service.schedule_store.create(entry).await.unwrap();
         fire_schedule(&service, &runtime, &id, &clock, engine).await;
         let task = poll(&runtime).await.unwrap();
         let attrs = started_attributes(&runtime, task.run_key).await;
@@ -726,6 +731,7 @@ async fn check_scheduled_timeouts(execution: i64, run: Option<i64>, expected_run
         let stored = service
             .schedule_store
             .describe(namespace, &id)
+            .await
             .unwrap()
             .action
             .start_workflow;
@@ -778,7 +784,7 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
             clock.now(),
         )
         .unwrap();
-        service.schedule_store.create(entry).unwrap();
+        service.schedule_store.create(entry).await.unwrap();
         let update_time = updated.then(|| clock.now());
         if let Some(now) = update_time {
             let (_, _, _, replacement) = schedule_translate::update_schedule_request_to_edge(
@@ -792,10 +798,22 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
                 now,
             )
             .unwrap();
+            let update = ScheduleChange::Update {
+                replacement: Box::new(replacement),
+                replace_attributes: false,
+            };
             service
                 .schedule_store
-                .replace(replacement, false, now)
+                .submit_change(
+                    &runtime,
+                    tokeira_types::DEFAULT_NAMESPACE_ID,
+                    &id,
+                    update,
+                    "",
+                )
+                .await
                 .unwrap();
+            service.schedule_store.settle().await;
         }
         fire_schedule(&service, &runtime, &id, &clock, engine).await;
         let task = poll(&runtime).await.unwrap();
@@ -812,6 +830,7 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
         let entry = service
             .schedule_store
             .describe(tokeira_types::DEFAULT_NAMESPACE_ID, &id)
+            .await
             .unwrap();
         // Only a full update sets this time. Neither trigger path moves
         // it (service/worker/scheduler/workflow.go:465-518,1027 @ v1.32.0).
@@ -855,7 +874,7 @@ async fn schedule_engine_retry_defaults_apply_when_fired() {
 // one with the token read before a pause does not.
 #[tokio::test(start_paused = true)]
 async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
-    let (service, runtime, clock) = fixture().await;
+    let (service, _runtime, clock) = fixture().await;
     let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let (_, id, entry, _) = schedule_translate::create_schedule_request_to_edge(
         workflowservice::CreateScheduleRequest {
@@ -868,7 +887,7 @@ async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
         clock.now(),
     )
     .unwrap();
-    let token = service.schedule_store.create(entry).unwrap();
+    let token = service.schedule_store.create(entry).await.unwrap();
     let patch = |pause: Option<&str>| SchedulePatch {
         trigger_immediately: pause.is_none().then_some(TriggerImmediately {
             overlap_policy: Some(OverlapPolicy::AllowAll),
@@ -883,8 +902,12 @@ async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
         .apply_schedule_patch(namespace_id, &id, patch(None), "")
         .await
         .unwrap();
-    tokeira_runtime::reconcile_running_workflows(&service.schedule_store, &runtime).await;
-    let triggered = service.schedule_store.describe(namespace_id, &id).unwrap();
+    service.schedule_store.settle().await;
+    let triggered = service
+        .schedule_store
+        .describe(namespace_id, &id)
+        .await
+        .unwrap();
     assert_eq!(triggered.info.action_count, 1);
     assert_eq!(triggered.conflict_token, token);
 
@@ -892,18 +915,29 @@ async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
         .apply_schedule_patch(namespace_id, &id, patch(Some("held")), "")
         .await
         .unwrap();
-    tokeira_runtime::reconcile_running_workflows(&service.schedule_store, &runtime).await;
-    assert!(
-        service
-            .schedule_store
-            .replace(triggered, false, clock.now())
-            .is_err()
+    service.schedule_store.settle().await;
+    let refused = service.submit_schedule_change(
+        namespace_id,
+        &id,
+        ScheduleChange::Update {
+            replacement: Box::new(triggered),
+            replace_attributes: false,
+        },
+        "",
     );
+    assert!(matches!(
+        refused.await,
+        Err(tokeira_runtime::ScheduleError::StaleConflictToken)
+    ));
 
     // A pause and an unpause in one patch move the token once each, and the
     // unpause, applied last, decides the state
     // (`service/worker/scheduler/workflow.go:508-517 @ v1.32.0`).
-    let paused = service.schedule_store.describe(namespace_id, &id).unwrap();
+    let paused = service
+        .schedule_store
+        .describe(namespace_id, &id)
+        .await
+        .unwrap();
     let both = SchedulePatch {
         pause: Some("held".into()),
         unpause: Some("released".into()),
@@ -913,8 +947,12 @@ async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
         .apply_schedule_patch(namespace_id, &id, both, "")
         .await
         .unwrap();
-    tokeira_runtime::reconcile_running_workflows(&service.schedule_store, &runtime).await;
-    let released = service.schedule_store.describe(namespace_id, &id).unwrap();
+    service.schedule_store.settle().await;
+    let released = service
+        .schedule_store
+        .describe(namespace_id, &id)
+        .await
+        .unwrap();
     let number = |token: &[u8]| u64::from_be_bytes(token.try_into().unwrap());
     assert_eq!(
         number(&released.conflict_token),

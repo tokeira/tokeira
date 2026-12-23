@@ -1,0 +1,5 @@
+kind: changed
+body: Save every schedule before the upgrade and create the schedules again after the last 0.9.x node has stopped. This release can't read the schedules that 0.9.x nodes hold.
+time: 2026-12-22T15:01:00+00:00
+custom:
+    Slice: d6a991ed-ed17-4e0f-9e37-75e24b6b8971

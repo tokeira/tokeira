@@ -2,7 +2,6 @@
 //! visibility backend. The workflow history stays independent of projection.
 
 use super::*;
-use std::time::Instant;
 use tokeira_proto::{
     enums::{WorkflowExecutionStatus, WorkflowTaskFailedCause},
     public::temporal::api::{schedule::v1 as schedule, workflow::v1 as workflow},
@@ -207,50 +206,23 @@ pub(super) async fn check_schedule(stack: &mut ManualStack) {
         .create_schedule(Request::new(create))
         .await
         .unwrap();
-    // Create hands the scheduler an initial patch. A single projection pass
-    // can miss the workflow until the scheduler records its successful start
-    // (service/frontend/workflow_handler.go:3667-3670,3698-3707 and
+    // Create hands the scheduler an initial patch, and the pass ends once it has recorded
+    // its successful start (service/frontend/workflow_handler.go:3667-3670,3698-3707 and
     // service/worker/scheduler/workflow.go:285-286,1419-1433,1462-1464 @ v1.32.0).
-    wait_for_schedule(stack, &describe, |result| {
-        result
-            .info
-            .as_ref()
-            .is_some_and(|info| info.action_count > 0)
-    })
-    .await;
+    stack.passes.schedules.run_once().await;
+    let described = stack
+        .workflow
+        .describe_schedule(Request::new(describe))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(described.info.unwrap().action_count, 1);
     stack.passes.projection.run_once().await;
     // The default scheduler appends the trigger's UTC second even with
     // keep_original_workflow_id set
     // (service/worker/scheduler/workflow.go:205,218,468-477,1475-1480 @ v1.32.0).
     check_workflow(stack, "scheduled-1970-01-01T00:00:01Z").await;
     stack.tasks.cancel_and_join().await;
-}
-
-async fn wait_for_schedule(
-    stack: &ManualStack,
-    request: &api::DescribeScheduleRequest,
-    ready: impl Fn(&api::DescribeScheduleResponse) -> bool,
-) {
-    // Yielding keeps the paused Tokio clock from advancing. Use wall time
-    // to report a missed wake at the first slow-test interval in .config/nextest.toml.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let result = stack
-            .workflow
-            .describe_schedule(Request::new(request.clone()))
-            .await
-            .unwrap()
-            .into_inner();
-        if ready(&result) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "schedule {} did not advance, last response {result:?}",
-            request.schedule_id
-        );
-        tokio::task::yield_now().await;
-    }
 }
 
 fn schedule_request() -> api::CreateScheduleRequest {

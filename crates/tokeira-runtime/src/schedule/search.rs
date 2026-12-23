@@ -1,8 +1,8 @@
 //! One ordered stream of nominal schedule times for queries and range processing.
 //! Only a rejected member of that stream consumes a search iteration. A caller's
 //! time window limits the answer, never the search for its next member, except
-//! for the engine's tick, which walks only its own window ([`search_window`])
-//! and leaves the rest of the run to [`look_ahead`] on the blocking pool.
+//! for the walk of the past, which ends at its window ([`search_window`]) and
+//! leaves the rest of the run to [`look_ahead`] on the blocking pool.
 
 use std::{
     collections::BTreeSet,
@@ -69,41 +69,50 @@ impl Limits {
     }
 }
 
+/// What one node has found out about one definition of a schedule, and keeps
+/// between its reads of the schedule. No row has it, and losing it costs a
+/// search or a repeated warning.
 #[derive(Clone, Debug, Default)]
-pub(super) struct SearchState {
-    pub(super) executor: Arc<super::dispatch::Executor>,
-    pub(super) wakeup: Wakeup,
-    // A fresh walk from last_processed to last_tick would find this many
-    // misses before the next new time. Discard with the walk on replacement.
-    pub(super) missed_since_processed: i64,
-    // Maintenance may reach the end before the workflow advances its
-    // cursor. Keep only the visible part of that gap, even without a prior
-    // query. A replacement drops it with the rest of this compilation.
-    pub(super) preview_prefix: Vec<OffsetDateTime>,
-    // Remember the replacement's first qualifying nominal time even
-    // after paused ticks have moved the driver's wakeup past it.
-    pub(super) update_nominal: Option<OffsetDateTime>,
-    // List projects the cache at the signal that skipped a range. Its
-    // first time stays visible even as maintenance walks past it in a
-    // pause (service/worker/scheduler/workflow.go:801-804,1120-1125,1270-1272 @ v1.32.0).
-    pub(super) list_wakeup: Option<OffsetDateTime>,
-    // Walking past a nominal time need not reach its jittered start.
-    // A replacement needs the extent of this compilation's walk, even
-    // when the last processed action is much earlier.
-    pub(super) last_tick: Option<OffsetDateTime>,
+pub(super) struct Known {
     // Independent backfills can overlap each other or revisit a wakeup
     // after it fired. Snapshots share the times that warned until the next
     // full update. Each requires another WARN_ITERATIONS distinct whole seconds
     // before CALENDAR_END, so even a dense spec contributes at most one
     // entry per day of candidates. This never gates an action.
     warned: Arc<Mutex<BTreeSet<OffsetDateTime>>>,
-    // The last answer to "which times follow this instant", so describe,
-    // list and the idle check do not repeat a search that may run to the
-    // last calendar year on every call or tick. Snapshots share it. The
-    // tick's look-ahead answers a different question, the next time of a
-    // run with its excluded count carried, and keeps its answer in the
-    // wakeup.
+    // The last answer to "which times follow this instant", so that describe
+    // and the pass do not repeat a search that may run to the last calendar
+    // year. Snapshots share it. The look-ahead answers a different question,
+    // the next time of a run with its excluded count carried, and keeps its
+    // answer in the wakeup.
     held: Arc<Mutex<Option<HeldTimes>>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct SearchState {
+    pub(super) wakeup: Wakeup,
+    // A fresh walk from last_processed to last_tick would find this many
+    // misses before the next new time. Discard with the walk on replacement.
+    pub(super) missed_since_processed: i64,
+    // The walk may reach the end before the workflow advances its
+    // cursor. Keep only the visible part of that gap, even without a prior
+    // query. A replacement drops it with the rest of this compilation.
+    pub(super) preview_prefix: Vec<OffsetDateTime>,
+    // Remember the replacement's first qualifying nominal time even
+    // after a walk during a pause has moved the wakeup past it.
+    pub(super) update_nominal: Option<OffsetDateTime>,
+    // List projects the cache at the signal that skipped a range. Its
+    // first time stays visible even as a later walk goes past it in a
+    // pause (service/worker/scheduler/workflow.go:801-804,1120-1125,1270-1272 @ v1.32.0).
+    pub(super) list_wakeup: Option<OffsetDateTime>,
+    // Walking past a nominal time need not reach its jittered start.
+    // A replacement needs the extent of this compilation's walk, even
+    // when the last processed action is much earlier.
+    pub(super) last_tick: Option<OffsetDateTime>,
+    /// Set on the copy that a describe works out, so that it reports nothing:
+    /// the pass that applies the same changes for good will.
+    pub(super) quiet: bool,
+    pub(super) known: Known,
 }
 
 /// The times a search found after `since` for one version of a schedule.
@@ -117,7 +126,7 @@ pub(super) struct SearchState {
 /// `service/worker/scheduler/workflow.go:511, 516, 768, 938, 1028 @ v1.32.0`),
 /// and Tokeira moves it at the same points, so an answer found for one
 /// version never speaks for another, even from a snapshot read before the
-/// change. A matching answer still applies when the driver stops, since
+/// change. A matching answer still applies when the walk has ended, since
 /// the query starts at the workflow cursor and can include earlier times
 /// (service/worker/scheduler/workflow.go:1112-1155 @ v1.32.0).
 /// Losing the answer on restart costs one more search.
@@ -142,26 +151,12 @@ impl PartialEq for SearchState {
 }
 
 impl SearchState {
-    // Patches share the warning set with snapshots. Replacements and
-    // recreations allocate a new one even at the same clock instant.
-    pub(super) fn same_compilation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.warned, &other.warned)
-    }
-
+    /// Forget the walk, and all that was found for the definition before.
     pub(super) fn recompile(&mut self) {
         *self = Self {
-            executor: Arc::clone(&self.executor),
+            quiet: self.quiet,
             ..Self::default()
         };
-    }
-
-    pub(super) fn reset_shared(&mut self) {
-        // A caller may create a schedule from a clone of another entry.
-        // Its snapshots must not suppress each other's warnings, and an
-        // answer held for the other entry must not speak for it.
-        self.executor = Arc::default();
-        self.warned = Arc::default();
-        self.held = Arc::default();
     }
 
     /// The first `count` times after `now` of the version at `token`, if an
@@ -172,7 +167,8 @@ impl SearchState {
         now: OffsetDateTime,
         count: usize,
     ) -> Option<Vec<OffsetDateTime>> {
-        let held = self.held.lock().expect("held times lock is not poisoned");
+        let held = self.known.held.lock();
+        let held = held.expect("held times lock is not poisoned");
         let held = held.as_ref()?;
         (held.token == token
             && held.since <= now
@@ -196,7 +192,8 @@ impl SearchState {
         if matches.exceeded && matches.times.is_empty() {
             return;
         }
-        *self.held.lock().expect("held times lock is not poisoned") = Some(HeldTimes {
+        let held = &self.known.held;
+        *held.lock().expect("held times lock is not poisoned") = Some(HeldTimes {
             token: token.to_vec(),
             since,
             until: matches.first_nominal,
@@ -208,7 +205,8 @@ impl SearchState {
     fn first_warning(&self, time: OffsetDateTime) -> bool {
         // Claim the time atomically across snapshots. Release the lock
         // before calling either the metrics recorder or the subscriber.
-        self.warned
+        self.known
+            .warned
             .lock()
             .expect("warning times lock is not poisoned")
             .insert(time)
@@ -269,8 +267,8 @@ pub(super) enum Keep {
         /// Free places in the preview.
         room: usize,
     },
-    /// An elapsed window holds a time for every second since the driver last
-    /// ran, which can be a year ago. Return what the buffer can take and
+    /// An elapsed window holds a time for every second since the last pass,
+    /// which can be a year ago. Return what the buffer can take and
     /// count the rest, so that the answer is never larger than the buffer.
     Due {
         /// Times already processed are neither returned nor counted.
@@ -288,7 +286,7 @@ pub(super) enum Keep {
 ///
 /// v1.32.0 counts the excluded candidates between one time and the next in
 /// one `GetNextTime` call (`service/worker/scheduler/spec.go:308-330
-/// @ v1.32.0`). The tick walks that run a window at a time, so a walk that
+/// @ v1.32.0`). The passes walk that run a window at a time, so a walk that
 /// continues another carries the count the last one ended with, and the
 /// warning and the hard stop fall on the same candidate as in one call.
 #[derive(Clone, Copy, Debug)]
@@ -297,6 +295,8 @@ pub(super) struct Run {
     pub(super) excluded: usize,
     /// The last nominal time this walk may look at.
     pub(super) horizon: OffsetDateTime,
+    /// Find the first time after the window too, however far away it is.
+    to_next: bool,
     /// A time that an earlier walk found and that is due in this window.
     cached: Option<Occurrence>,
     keep: Keep,
@@ -306,6 +306,7 @@ impl Run {
     const WHOLE: Self = Self {
         excluded: 0,
         horizon: NO_WINDOW_END,
+        to_next: false,
         cached: None,
         keep: Keep::All,
     };
@@ -346,10 +347,13 @@ impl Matches {
 
     // The default workflow scheduler reports each search while filling its
     // cache. A hard stop replaces only its own warning. Defer reporting until
-    // the caller accepts the search so stale ticks and reads stay silent
+    // the caller accepts the search, so that reads stay silent
     // (service/worker/scheduler/workflow.go:246-250,578-596,611-628 and
     // common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0).
     pub(super) fn record(&self, entry: &ScheduleEntry) {
+        if entry.info.search.quiet {
+            return;
+        }
         for &time in &self.warnings {
             if let Some(time) = time
                 && !entry.info.search.first_warning(time)
@@ -446,7 +450,7 @@ pub(super) fn search(
     walk(spec, start, end, seed, count, limits, Run::WHOLE)
 }
 
-/// The tick walks every time from `start` through `end`, continuing a run
+/// A pass walks every time from `start` through `end`, continuing a run
 /// that has already counted `excluded` excluded candidates. `cached` is a
 /// time before `start` that an earlier walk of the run found. `keep` bounds
 /// only the retained times. The walk still reaches the same stop.
@@ -475,13 +479,14 @@ pub(super) fn search_window(
         Run {
             excluded,
             horizon: end,
+            to_next: false,
             cached,
             keep,
         },
     )
 }
 
-/// The rest of a run the tick walked through `after`, `excluded` candidates
+/// The rest of a run that passes walked through `after`, `excluded` candidates
 /// in: the run's next time, which lies after `after`, or the hard stop or
 /// the end of the spec. This search may walk to the last calendar year, so
 /// it runs on the blocking pool.
@@ -504,6 +509,7 @@ pub(super) fn look_ahead(
         limits,
         Run {
             excluded,
+            to_next: true,
             ..Run::WHOLE
         },
     )
@@ -574,7 +580,7 @@ fn walk(
         .max(start);
     // With no exclusions the next candidate beyond the window cannot
     // produce an error. Otherwise the same search can span many windows.
-    let ceiling = if spec.exclude_calendars.is_empty() {
+    let ceiling = if spec.exclude_calendars.is_empty() && !run.to_next {
         end.min(CALENDAR_END)
     } else {
         CALENDAR_END
@@ -840,11 +846,9 @@ pub(super) mod probe {
         pub(in super::super) static STEPS: Cell<u64> = const { Cell::new(0) };
         /// Searches for a schedule's next times that no held answer spared.
         pub(in super::super) static NEXT_TIME_SEARCHES: Cell<u64> = const { Cell::new(0) };
-        /// Chain reads by the schedule executor.
+        /// Chain reads by schedule passes.
         pub(in super::super) static RUN_READS: Cell<u64> = const { Cell::new(0) };
         /// Fail only the next chain lookup, leaving lane reads unaffected.
         pub(in super::super) static FAIL_RUN_READ: Cell<bool> = const { Cell::new(false) };
-        /// Bookkeeping writes through `ScheduleStore::record`.
-        pub(in super::super) static RECORDS: Cell<u64> = const { Cell::new(0) };
     }
 }

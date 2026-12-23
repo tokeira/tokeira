@@ -327,6 +327,7 @@ use tokeira_storage::{
         SchemaMigrationPolicy, WarmupDeadline,
     },
     reported_problems::apply_reported_problem_search_attribute,
+    schedule::ScheduleRepository,
 };
 use tokeira_types::{
     ExecutionRef, IncarnationId, NamespaceId, NodeEndpoint, PlacementConfig, ShardEpoch, ShardId,
@@ -3715,6 +3716,9 @@ async fn build_dsql_stack(
     let batches: Arc<dyn BatchOperationRepository> = Arc::new(
         tokeira_storage::dsql::DsqlBatchOperationRepository::new(director.clone()),
     );
+    let schedules: Arc<dyn ScheduleRepository> = Arc::new(
+        tokeira_storage::dsql::DsqlScheduleRepository::new(director.clone()),
+    );
     // The tick loop reads the commit and permit measurements every DSQL
     // surface records through this director (`load-driven-admission`).
     let storage_signals = Some(director.signals());
@@ -3731,6 +3735,7 @@ async fn build_dsql_stack(
         namespace_repository,
         worker_task_provenance,
         batches,
+        schedules,
         projection_log,
         visibility_store.clone(),
         {
@@ -3831,8 +3836,8 @@ async fn build_in_memory_stack_with_construction(
     // no-hook fixtures retain the production repository type and forwarding cost.
     macro_rules! build {
         ($run_repository:expr, $deployments:expr, $compute:expr, $queues:expr,
-         $provenance:expr, $batches:expr, $log:expr, $chasm:expr, $visibility:expr,
-         $sink:expr) => {
+         $provenance:expr, $batches:expr, $schedules:expr, $log:expr, $chasm:expr,
+         $visibility:expr, $sink:expr) => {
             build_service_stack_with_storage(
                 transport,
                 effective_config,
@@ -3843,6 +3848,7 @@ async fn build_in_memory_stack_with_construction(
                 namespace_repository,
                 $provenance,
                 $batches,
+                $schedules,
                 $log,
                 $visibility,
                 $sink,
@@ -3863,7 +3869,8 @@ async fn build_in_memory_stack_with_construction(
     }
     #[cfg(any(test, feature = "test-support"))]
     if let Some(hook) = construction.store_hook().cloned() {
-        let batches = tokeira_storage::test_hooks::repository::HookedRepository::new(
+        // The hooked store of the records that belong to no run: batches and schedules.
+        let records = tokeira_storage::test_hooks::repository::HookedRepository::new(
             Arc::new(store.clone()),
             hook.clone(),
         );
@@ -3891,7 +3898,8 @@ async fn build_in_memory_stack_with_construction(
             compute,
             Arc::new(repository.clone()),
             Arc::new(repository.clone()),
-            Arc::new(batches),
+            Arc::new(records.clone()),
+            Arc::new(records),
             repository,
             chasm,
             tokeira_projection::test_hooks::HookedVisibility::new(
@@ -3916,6 +3924,7 @@ async fn build_in_memory_stack_with_construction(
         worker_compute_repository,
         Arc::new(store.clone()),
         worker_task_provenance,
+        Arc::new(store.clone()),
         Arc::new(store.clone()),
         store,
         chasm_node_repo,
@@ -4115,6 +4124,7 @@ async fn build_service_stack_with_storage<R, L, S, V, F>(
     namespace_repository: Arc<dyn NamespaceRepository>,
     worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore>,
     batches: Arc<dyn BatchOperationRepository>,
+    schedules: Arc<dyn ScheduleRepository>,
     projection_log: L,
     visibility_query_store: V,
     projection_sink: F,
@@ -4267,7 +4277,6 @@ where
 
     // The runtime owns execution orchestration, scanners, brokers, and all
     // run-local in-memory coordination such as buffered consistent queries.
-    let schedule_store = Arc::new(ScheduleStore::default());
     let task_queue_config_store =
         RepositoryBackedTaskQueueConfigStore::new(task_queue_config_repository);
     #[cfg(feature = "test-support")]
@@ -4481,6 +4490,13 @@ where
     };
     let mut startup_guard = StackStartupGuard::new(runtime_tasks.clone(), engine_tasks.clone());
     let background_cancel = engine_tasks.cancellation_token();
+    // A shutdown ends the schedules' tasks before the runtime that starts their workflows.
+    let schedule_store = Arc::new(ScheduleStore::new(
+        schedules,
+        node_id.to_string(),
+        background,
+        engine_tasks.clone(),
+    ));
 
     let recovered_lease = if recover_self_assigned_shard {
         let shard_id = ShardId(0);
@@ -4880,6 +4896,10 @@ where
             runtime.manual_passes(),
             projectors.take().expect("manual projector retained"),
             task_queue_config_store.clone(),
+            manual::SchedulePass {
+                store: schedule_store.clone(),
+                runtime: runtime.clone(),
+            },
             background_cancel.clone(),
         ))
     };

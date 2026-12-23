@@ -6,10 +6,7 @@ use time::macros::datetime;
 use tokeira_clock::Clock;
 
 use super::*;
-use crate::{
-    schedule::dispatch::{BUFFER_LIMIT, Work},
-    test_clock::TestClock,
-};
+use crate::{schedule::pass::BUFFER_LIMIT, test_clock::TestClock};
 
 fn range(start: i32, end: i32, step: i32) -> Range {
     Range { start, end, step }
@@ -466,7 +463,7 @@ impl Case {
     fn starts(mut entry: ScheduleEntry, cuts: &[OffsetDateTime]) -> (Vec<OffsetDateTime>, i64) {
         let mut starts = Vec::new();
         for &now in cuts {
-            let due = entry.elapsed(Work::Tick, now);
+            let due = entry.elapsed(Wake::Timer, now);
             entry.admit(due);
             entry.decide(&tokeira_types::RandomIdentities);
             starts.extend(entry.info.starting.drain(..).map(|s| s.action.nominal_time));
@@ -559,16 +556,15 @@ async fn an_outage_across_a_clock_change_starts_each_local_time_once() {
             excluded_hour: 0,
         };
         let clock = Arc::new(TestClock::new());
-        let mut runtime = Arc::new(clocked_runtime(clock));
+        let runtime = clocked_runtime(clock);
         let store = Arc::new(ScheduleStore::new());
         let mut entry = case.entry(false);
         entry.policies.overlap_policy = OverlapPolicy::AllowAll;
-        let (namespace, id) = keys(&entry);
+        let namespace = entry.namespace_id;
         store.create(entry).unwrap();
         for now in [case.end(), case.end() + Duration::HOUR] {
             evaluate_all_schedules(&store, &runtime, now).await;
-            let entry = store.describe(namespace, &id).unwrap();
-            entry.info.search.executor.settle().await;
+            store.settle().await;
         }
         let repo = runtime.repo();
         let mut started = Vec::new();
@@ -584,7 +580,7 @@ async fn an_outage_across_a_clock_change_starts_each_local_time_once() {
             .map(|time| schedule_workflow_id(&WorkflowId("wf".into()), time))
             .collect();
         assert_eq!(started, expected);
-        shutdown(Arc::get_mut(&mut runtime).unwrap()).await;
+        finish(&store, runtime).await;
     }
 }
 

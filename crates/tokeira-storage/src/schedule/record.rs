@@ -591,6 +591,12 @@ impl ScheduleInbox {
         self.replacement = Some((number, replacement));
     }
 
+    /// Accept a patch that asks for nothing. It has a number all the same, because it wakes
+    /// the scheduler as any other request does.
+    pub fn accept_empty_patch(&mut self) {
+        self.number();
+    }
+
     /// Ask for the runs to be looked at again.
     pub fn request_refresh(&mut self) {
         self.refresh = Some(self.number());

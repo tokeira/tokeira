@@ -1,15 +1,20 @@
 //! Work a schedule has decided and not finished.
 //!
-//! A pass publishes each start, and at most one cancel or terminate, in the
-//! same step as the decision that chose it and before anything is sent. The
+//! A pass stores each start, and at most one cancel or terminate, in the
+//! same write as the decision that chose it and before anything is sent. The
 //! rest is split in two. [`ScheduleStore::send_start`] and
 //! [`ScheduleStore::send_stop`] do all the waiting and change nothing in the
 //! schedule. [`ScheduleEntry::finish_start`] folds one outcome into it.
 //!
-//! An executor that finds unfinished work sends it first, with the stored
+//! A pass that finds unfinished work sends it first, with the stored
 //! IDs, before it takes a change, refreshes a run or decides anything else.
-//! A driver that stops part way therefore loses no start, makes no second
+//! A node that stops part way therefore loses no start, makes no second
 //! one, and charges no second action.
+//!
+//! A node sends only while its lease certainly holds
+//! ([`HeldLease::may_send`]). An attempt takes at most half the time that is
+//! then left, so none of them reaches past the end of the lease, when another
+//! node may send the same.
 
 use std::{collections::VecDeque, time::Duration as StdDuration};
 
@@ -21,7 +26,6 @@ use tokeira_kernel::{
 };
 use tokeira_storage::{CommitResult, RunRepository};
 use tokeira_types::{ExecutionRef, IdentitySource, RequestContext, RequestId, RunId, RunKey};
-use tokio_util::sync::CancellationToken;
 
 use super::{
     BufferedAction, OverlapPolicy, ScheduleActionResult, ScheduleEntry, ScheduleStore,
@@ -30,6 +34,7 @@ use super::{
 };
 use crate::{
     ExecutionNotFound, KernelRejected, NotShardOwner, StartWorkflowResult, TokeiraRuntime,
+    record_lease::HeldLease,
 };
 
 // The scheduler sends through local activities, whose default options give
@@ -105,20 +110,19 @@ impl Attempts {
             .unsigned_abs()
     }
 
-    /// Wait for the next attempt's turn. `false` means that there is none:
-    /// it would begin after the deadline, or the schedule was deleted. The
-    /// SDK gives up before a wait that would pass the deadline, not after it
+    /// Wait for the next attempt's turn. `false` means that there is none,
+    /// because it would begin after the deadline. The SDK gives up before a
+    /// wait that would pass the deadline, not after it
     /// (`getRetryBackoffWithNowTime`, internal/internal_task_handlers.go in
     /// go.temporal.io/sdk v1.44.0, which v1.32.0 builds against).
-    async fn next(&mut self, clock: &dyn Clock, gone: &CancellationToken) -> bool {
+    async fn next(&mut self, clock: &dyn Clock) -> bool {
         if clock.now().saturating_add(self.wait) > self.deadline {
             return false;
         }
         let wait = self.wait.unsigned_abs();
         self.wait = self.wait.saturating_mul(2).min(LONGEST_WAIT);
-        gone.run_until_cancelled(tokio::time::sleep(wait))
-            .await
-            .is_some()
+        tokio::time::sleep(wait).await;
+        true
     }
 }
 
@@ -211,95 +215,8 @@ impl ScheduleEntry {
 }
 
 impl ScheduleStore {
-    fn holds(&self, definition: &ScheduleEntry) -> bool {
-        self.schedules
-            .get(&(definition.namespace_id, definition.schedule_id.clone()))
-            .is_some_and(|current| current.same_schedule(definition))
-    }
-
-    /// Send everything `definition`'s schedule has decided, recording each
-    /// outcome as it arrives, and decide again while a start that wasn't
-    /// made leaves the slot free for a buffered one. Return whether the
-    /// schedule still exists.
-    ///
-    /// `again` says that the last decision itself left out such a start, and
-    /// `sent` that an earlier executor may have sent some of the list.
-    ///
-    /// Changes received meanwhile wait in the schedule, so every attempt
-    /// uses the definition, last result and last failure it was decided
-    /// with.
-    pub(super) async fn finish_decided<R: RunRepository + 'static>(
-        &self,
-        runtime: &TokeiraRuntime<R>,
-        definition: &ScheduleEntry,
-        mut again: bool,
-        mut sent: bool,
-    ) -> bool {
-        let key = (definition.namespace_id, definition.schedule_id.clone());
-        loop {
-            let (stop, start, targets) = {
-                let Some(current) = self
-                    .schedules
-                    .get(&key)
-                    .filter(|current| current.same_schedule(definition))
-                else {
-                    return false;
-                };
-                let stop = current.info.stopping.clone();
-                let targets = match &stop {
-                    Some(_) => current.info.running_workflows.clone(),
-                    None => Vec::new(),
-                };
-                (stop, current.info.starting.front().cloned(), targets)
-            };
-            if let Some(stop) = stop {
-                if !self.send_stop(runtime, definition, &stop, &targets).await {
-                    return false;
-                }
-                // Neither outcome closes the run by itself. The start that
-                // asked for this waits in the buffer until the watcher sees
-                // the close, and a failed request is made again with the
-                // next action (service/worker/scheduler/workflow.go:1656-1658,1674-1676 @ v1.32.0).
-                let _ = self.amend(&key, |current| {
-                    if current.same_schedule(definition) {
-                        current.info.stopping = None;
-                    }
-                });
-            } else if let Some(start) = start {
-                tokio::task::consume_budget().await;
-                let Some(outcome) = self.send_start(runtime, definition, &start, sent).await else {
-                    return false;
-                };
-                again |= matches!(outcome, StartOutcome::Refused);
-                let _ = self.amend(&key, |current| {
-                    if current.same_schedule(definition) {
-                        current.finish_start(&start, outcome);
-                    }
-                });
-            } else if again {
-                // A refusal can free the slot for a buffered start, never
-                // for a time already skipped. Retry before taking new signals
-                // (service/worker/scheduler/workflow.go:363-368,1413-1430,1459 @ v1.32.0).
-                let Some(mut current) = self
-                    .schedules
-                    .get_mut(&key)
-                    .filter(|current| current.same_schedule(definition))
-                else {
-                    return false;
-                };
-                if current.info.buffered_actions.is_empty() {
-                    return true;
-                }
-                again = current.decide(runtime.identities().as_ref());
-                sent = false;
-            } else {
-                return true;
-            }
-        }
-    }
-
     /// Make one decided start, trying again until it succeeds, is refused or
-    /// runs out of time. `None` means that the schedule was deleted.
+    /// runs out of time. `None` means that this node has lost the schedule.
     ///
     /// The deadline and the attempts count from here, after earlier starts
     /// and the namespace's permit, which is taken once however many attempts
@@ -307,6 +224,7 @@ impl ScheduleStore {
     pub(super) async fn send_start<R: RunRepository + 'static>(
         &self,
         runtime: &TokeiraRuntime<R>,
+        lease: &HeldLease,
         definition: &ScheduleEntry,
         start: &DecidedStart,
         mut sent: bool,
@@ -320,9 +238,7 @@ impl ScheduleStore {
             }
         }
         let clock = runtime.clock();
-        let gone = &definition.info.search.executor.gone;
-        gone.run_until_cancelled(self.acquire_start_permit(definition.namespace_id))
-            .await?;
+        self.acquire_start_permit(definition.namespace_id).await;
         // The frontend checks the priority of every start and the scheduler
         // passes it on unchecked, so an invalid one fails each start and
         // never a create or an update
@@ -341,28 +257,25 @@ impl ScheduleStore {
         let begun = clock.now();
         let mut attempts = Attempts::begin(begun, start_limit(definition, &start.action, begun));
         loop {
-            if !self.holds(definition) {
+            if !lease.wait_to_send().await {
                 return None;
             }
-            let attempt = self.attempt_start(runtime, definition, start, sent);
+            let attempt = attempt_start(runtime, definition, start, sent);
             let limit = attempts.limit(clock.now());
             let error = match tokio::time::timeout(limit, attempt).await {
-                Ok(Ok(outcome)) => return outcome,
+                Ok(Ok(outcome)) => return Some(outcome),
                 Ok(Err(error)) => error,
                 Err(elapsed) => elapsed.into(),
             };
             sent = true;
             let uncertain = retryable(&error);
-            if uncertain && attempts.next(clock.as_ref(), gone).await {
+            if uncertain && attempts.next(clock.as_ref()).await {
                 tracing::debug!(
                     %error,
                     schedule_id = %definition.schedule_id.0,
                     "retrying a scheduled start"
                 );
                 continue;
-            }
-            if !self.holds(definition) {
-                return None;
             }
             // The last attempt may have committed without an answer. Look
             // once more before giving its slot to another start, or a Skip
@@ -387,89 +300,29 @@ impl ScheduleStore {
         }
     }
 
-    /// One attempt at a start. After an earlier attempt it first looks for
-    /// the run that attempt may have made, whatever has become of the run
-    /// since: a manual start may reuse a closed ID, so sending it again
-    /// could make a second run.
-    async fn attempt_start<R: RunRepository + 'static>(
-        &self,
-        runtime: &TokeiraRuntime<R>,
-        definition: &ScheduleEntry,
-        start: &DecidedStart,
-        sent: bool,
-    ) -> anyhow::Result<Option<StartOutcome>> {
-        let started = |run| StartOutcome::Started {
-            run,
-            actual_time: runtime.clock().now(),
-        };
-        if sent {
-            if let Some(run) = recorded_run(runtime, definition, start).await? {
-                return Ok(Some(started(run)));
-            }
-            if !self.holds(definition) {
-                return Ok(None);
-            }
-        }
-        let request = start_request(runtime, definition, start);
-        let workflow_id = request.workflow_id.clone();
-        let run = match runtime.start_workflow_with_policy(request).await {
-            Ok(
-                StartWorkflowResult::Started {
-                    run_key, run_id, ..
-                }
-                | StartWorkflowResult::Deduped {
-                    run_key, run_id, ..
-                },
-            ) => Some(WorkflowExecution {
-                namespace_id: definition.namespace_id,
-                workflow_id,
-                run_id,
-                run_key,
-            }),
-            // The run in the way may be our own: an attempt whose answer was
-            // lost can commit after the lookup above, or continue as new
-            // before the runtime looks.
-            Ok(StartWorkflowResult::UsedExisting { .. } | StartWorkflowResult::Rejected { .. }) => {
-                recorded_run(runtime, definition, start).await?
-            }
-            Err(error)
-                if error
-                    .downcast_ref::<KernelRejected>()
-                    .is_some_and(|rejected| matches!(rejected.0, Reject::RunAlreadyExists)) =>
-            {
-                recorded_run(runtime, definition, start).await?
-            }
-            Err(error) => return Err(error),
-        };
-        Ok(Some(match run {
-            Some(run) => started(run),
-            None => {
-                log_refused(definition, start, &"the workflow ID is already in use");
-                StartOutcome::Refused
-            }
-        }))
-    }
-
     /// Cancel or terminate each target, trying again until the request is
-    /// accepted, is refused or runs out of time. Return whether the schedule
-    /// still exists.
+    /// accepted, is refused or runs out of time. `None` means that this node
+    /// has lost the schedule.
     ///
     /// An attempt that repeats a committed one is harmless. The kernel
     /// answers a second cancel, and a cancel of a closed run, without an
     /// event, and refuses to terminate a closed run.
-    async fn send_stop<R: RunRepository + 'static>(
+    pub(super) async fn send_stop<R: RunRepository + 'static>(
         &self,
         runtime: &TokeiraRuntime<R>,
+        lease: &HeldLease,
         definition: &ScheduleEntry,
         stop: &DecidedStop,
         targets: &[WorkflowExecution],
-    ) -> bool {
+    ) -> Option<()> {
         let clock = runtime.clock();
-        let gone = &definition.info.search.executor.gone;
         for target in targets {
             let mut attempts = Attempts::begin(clock.now(), SEND_LIMIT);
             let mut repeated = false;
             loop {
+                if !lease.wait_to_send().await {
+                    return None;
+                }
                 let now = clock.now();
                 let request = schedule_request_context(now, stop.request_id.clone(), definition);
                 let attempt = stop_workflow(runtime, target, stop.terminate, request);
@@ -486,11 +339,7 @@ impl ScheduleStore {
                     break;
                 }
                 repeated = true;
-                let again = retryable(&error) && attempts.next(clock.as_ref(), gone).await;
-                if !self.holds(definition) {
-                    return false;
-                }
-                if !again {
+                if !(retryable(&error) && attempts.next(clock.as_ref()).await) {
                     tracing::warn!(
                         %error,
                         schedule_id = %definition.schedule_id.0,
@@ -502,8 +351,66 @@ impl ScheduleStore {
                 }
             }
         }
-        true
+        Some(())
     }
+}
+
+/// One attempt at a start. After an earlier attempt it first looks for
+/// the run that attempt may have made, whatever has become of the run
+/// since. A second run is impossible either way, because the start's run ID
+/// was fixed with the decision and the kernel refuses one that exists. The
+/// lookup spares the runtime a start that can create nothing.
+async fn attempt_start<R: RunRepository + 'static>(
+    runtime: &TokeiraRuntime<R>,
+    definition: &ScheduleEntry,
+    start: &DecidedStart,
+    sent: bool,
+) -> anyhow::Result<StartOutcome> {
+    let started = |run| StartOutcome::Started {
+        run,
+        actual_time: runtime.clock().now(),
+    };
+    if sent && let Some(run) = recorded_run(runtime, definition, start).await? {
+        return Ok(started(run));
+    }
+    let request = start_request(runtime, definition, start);
+    let workflow_id = request.workflow_id.clone();
+    let run = match runtime.start_workflow_with_policy(request).await {
+        Ok(
+            StartWorkflowResult::Started {
+                run_key, run_id, ..
+            }
+            | StartWorkflowResult::Deduped {
+                run_key, run_id, ..
+            },
+        ) => Some(WorkflowExecution {
+            namespace_id: definition.namespace_id,
+            workflow_id,
+            run_id,
+            run_key,
+        }),
+        // The run in the way may be our own: an attempt whose answer was
+        // lost can commit after the lookup above, or continue as new
+        // before the runtime looks.
+        Ok(StartWorkflowResult::UsedExisting { .. } | StartWorkflowResult::Rejected { .. }) => {
+            recorded_run(runtime, definition, start).await?
+        }
+        Err(error)
+            if error
+                .downcast_ref::<KernelRejected>()
+                .is_some_and(|rejected| matches!(rejected.0, Reject::RunAlreadyExists)) =>
+        {
+            recorded_run(runtime, definition, start).await?
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(match run {
+        Some(run) => started(run),
+        None => {
+            log_refused(definition, start, &"the workflow ID is already in use");
+            StartOutcome::Refused
+        }
+    })
 }
 
 fn log_refused(definition: &ScheduleEntry, start: &DecidedStart, error: &dyn std::fmt::Display) {
@@ -683,7 +590,7 @@ async fn stop_workflow<R: RunRepository + 'static>(
 }
 
 /// Request cancellation of each workflow once, without retrying. A schedule
-/// cancels through its executor, which retries.
+/// cancels through its pass, which retries.
 pub async fn cancel_workflows<R: RunRepository + 'static>(
     runtime: &TokeiraRuntime<R>,
     workflows: &[WorkflowExecution],
@@ -693,7 +600,7 @@ pub async fn cancel_workflows<R: RunRepository + 'static>(
 }
 
 /// Terminate each workflow once, without retrying. A schedule terminates
-/// through its executor, which retries, and even then waits for its watcher
+/// through its pass, which retries, and even then waits for its watcher
 /// to observe the close before the next start
 /// (service/worker/scheduler/workflow.go:1661-1677 @ v1.32.0).
 pub async fn terminate_workflows<R: RunRepository + 'static>(

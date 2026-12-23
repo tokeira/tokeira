@@ -192,14 +192,9 @@ async fn schedule_attributes_use_the_registered_type_and_preserve_update_presenc
             .update_schedule(Request::new(update.clone()))
             .await
             .unwrap();
-        // The RPC acknowledges a signal. Wait for each replacement to advance
-        // the token so the next one cannot overwrite a pending update
-        // (service/frontend/workflow_handler.go:4760-4775 and
-        // service/worker/scheduler/workflow.go:779-782,841-844,1012-1028,1192-1194 @ v1.32.0).
-        wait_for_schedule(&stack, &describe, |result| {
-            result.conflict_token != update.conflict_token
-        })
-        .await;
+        // Describe shows an accepted update and its token before a pass has applied it, so
+        // the next one follows it at once. v1.32.0's scheduler shows it once it has handled
+        // the signal (service/worker/scheduler/workflow.go:779-782,841-844,1012-1028 @ v1.32.0).
     }
     assert_text(
         stack

@@ -581,6 +581,7 @@ fn schedule_error_status(error: ScheduleError) -> Status {
         ScheduleError::NotFound => Status::not_found(error.to_string()),
         ScheduleError::StaleConflictToken => Status::failed_precondition(error.to_string()),
         ScheduleError::InvalidArgument(message) => Status::invalid_argument(message),
+        ScheduleError::Unavailable(message) => Status::unavailable(message),
     }
 }
 
@@ -2900,7 +2901,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         schedule::validate_create_schedule_memo(&store, &memo, &entry).await?;
         let created = self
             .inner
-            .create_schedule(entry, initial_patch, &request_id);
+            .create_schedule(entry, initial_patch, &request_id)
+            .await;
         let conflict_token = match created {
             Ok(token) => token,
             Err(ScheduleError::AlreadyExists) => {
@@ -2937,6 +2939,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let store = self.inner.schedule_store();
         let mut entry = store
             .describe(namespace_id, &schedule_id)
+            .await
             .map_err(schedule_error_status)?;
         entry.info.future_action_times =
             schedule::describe_future_action_times(&store, &entry).await?;
@@ -2999,6 +3002,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 },
                 &request_id,
             )
+            .await
             .map_err(schedule_error_status)?;
         Ok(Response::new(workflowservice::UpdateScheduleResponse {}))
     }
@@ -3045,6 +3049,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let store = self.inner.schedule_store();
         let entry = store
             .describe(namespace_id, &schedule_id)
+            .await
             .map_err(schedule_error_status)?;
         let start = req
             .start_time
@@ -3081,6 +3086,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         self.inner
             .schedule_store()
             .delete(namespace_id, &schedule_id)
+            .await
             .map_err(schedule_error_status)?;
         Ok(Response::new(workflowservice::DeleteScheduleResponse {}))
     }
@@ -3099,16 +3105,19 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .inner
             .check_schedule_query(namespace_id, &req.query)
             .await?;
-        let store = self.inner.schedule_store();
-        let (entries, next_page_token) = store.list_filtered(
-            namespace_id,
-            page_size,
-            &req.next_page_token,
-            filter.as_ref(),
-        );
-        let entries = schedule::fill_list_future_action_times(&store, entries).await?;
+        let (page, next_page_token) = self
+            .inner
+            .schedule_store()
+            .list_page(
+                namespace_id,
+                page_size,
+                &req.next_page_token,
+                filter.as_ref(),
+            )
+            .await
+            .map_err(schedule_error_status)?;
         Ok(Response::new(schedule::list_schedules_response_to_proto(
-            entries,
+            page,
             next_page_token,
         )))
     }
@@ -3406,7 +3415,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let count = self
             .inner
             .schedule_store()
-            .count_filtered(&namespace_id, filter.as_ref());
+            .count(namespace_id, filter.as_ref())
+            .await
+            .map_err(schedule_error_status)?;
         Ok(Response::new(workflowservice::CountSchedulesResponse {
             count: count as i64,
             groups: Vec::new(),

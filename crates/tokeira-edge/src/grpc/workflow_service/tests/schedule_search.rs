@@ -23,12 +23,15 @@ use tokeira_proto::{
         UpdateScheduleRequest,
     },
 };
-use tokeira_runtime::conformance::{OverrideReads, install};
+use tokeira_runtime::{
+    ScheduleId,
+    conformance::{OverrideReads, install},
+};
+use tokeira_types::DEFAULT_NAMESPACE_ID;
 use tonic::{Code, Request};
 
 use super::{WorkflowServiceGrpc, WorkflowServiceGrpcApi, standalone::visibility_service};
 use crate::workflow_service::schedule_test_service;
-use tokeira_runtime::reconcile_running_workflows;
 
 fn calendar_schedule(mirrored: bool) -> Schedule {
     let calendar = CalendarSpec {
@@ -164,7 +167,7 @@ async fn mirrored_calendars_fail_matching_times_after_create_and_update() {
     });
     let key = "scheduler.specMaxIterations";
     overrides().set(key, OverrideValue::Int(1000)).unwrap();
-    let (service, runtime) = schedule_test_service().await;
+    let (service, _runtime) = schedule_test_service().await;
     let grpc = WorkflowServiceGrpc::new(service);
     for (id, update) in [("created", false), ("updated", true)] {
         grpc.create_schedule(Request::new(CreateScheduleRequest {
@@ -205,7 +208,7 @@ async fn mirrored_calendars_fail_matching_times_after_create_and_update() {
             }))
             .await
             .unwrap();
-            reconcile_running_workflows(&grpc.inner.schedule_store(), &runtime).await;
+            grpc.inner.schedule_store().settle().await;
         }
         let error = grpc
             .list_schedule_matching_times(Request::new(request))
@@ -240,7 +243,7 @@ async fn ready_at_once<F: Future>(future: F) -> Poll<F::Output> {
 
 #[tokio::test]
 async fn replacement_receipts_do_not_wait_for_a_jitter_search_permit() {
-    let (service, runtime) = schedule_test_service().await;
+    let (service, _runtime) = schedule_test_service().await;
     let grpc = WorkflowServiceGrpc::new(service);
     let mut jittered = calendar_schedule(false);
     jittered.spec.as_mut().unwrap().jitter = Some(prost_types::Duration {
@@ -257,6 +260,7 @@ async fn replacement_receipts_do_not_wait_for_a_jitter_search_permit() {
     .await
     .unwrap();
     let store = grpc.inner.schedule_store();
+    store.settle().await;
     let mut held = Vec::new();
     while let Poll::Ready(permit) = ready_at_once(store.search_permit()).await {
         held.push(permit);
@@ -273,14 +277,13 @@ async fn replacement_receipts_do_not_wait_for_a_jitter_search_permit() {
             ..Default::default()
         }))
     };
-    // The wake owns the search. Another replacement can be accepted but
-    // cannot publish out of order (service/worker/scheduler/workflow.go:305-335,363-388 @ v1.32.0).
+    // The pass that applies the first one waits for a permit. Another can still be accepted,
+    // and is applied after it (service/worker/scheduler/workflow.go:305-335,363-388 @ v1.32.0).
     assert!(matches!(
         ready_at_once(update(jittered)).await,
         Poll::Ready(Ok(_))
     ));
-    #[cfg(feature = "test-support")]
-    store.wait_for_executor_search().await;
+    store.wait_for_search().await;
     let mut replacement = calendar_schedule(false);
     replacement.state = Some(ScheduleState {
         limited_actions: true,
@@ -290,17 +293,24 @@ async fn replacement_receipts_do_not_wait_for_a_jitter_search_permit() {
         ready_at_once(update(replacement)).await,
         Poll::Ready(Ok(_))
     ));
-    assert!(store.all_schedules()[0].info.update_time.is_none());
+    let read = async || {
+        let id = ScheduleId("inline".into());
+        store.describe(DEFAULT_NAMESPACE_ID, &id).await.unwrap()
+    };
+    let accepted = read().await;
+    assert!(accepted.state.limited_actions);
+    assert!(accepted.spec.jitter.is_none());
     drop(held);
-    reconcile_running_workflows(&store, &runtime).await;
-    let current = &store.all_schedules()[0];
-    assert!(current.state.limited_actions);
-    assert!(current.spec.jitter.is_none());
+    store.settle().await;
+    let applied = read().await;
+    assert!(applied.state.limited_actions);
+    assert!(applied.spec.jitter.is_none());
+    assert_eq!(applied.conflict_token, accepted.conflict_token);
 }
 
 #[tokio::test]
 async fn a_ten_year_backfill_answers_before_search_and_reports_excess_ranges() {
-    let (service, runtime) = schedule_test_service().await;
+    let (service, _runtime) = schedule_test_service().await;
     let grpc = WorkflowServiceGrpc::new(service);
     let mut schedule = calendar_schedule(false);
     schedule.spec.as_mut().unwrap().calendar[0].second = "0".into();
@@ -314,6 +324,7 @@ async fn a_ten_year_backfill_answers_before_search_and_reports_excess_ranges() {
     .await
     .unwrap();
     let store = grpc.inner.schedule_store();
+    store.settle().await;
     let mut held = Vec::new();
     while let Poll::Ready(permit) = ready_at_once(store.search_permit()).await {
         held.push(permit);
@@ -340,9 +351,11 @@ async fn a_ten_year_backfill_answers_before_search_and_reports_excess_ranges() {
         ..Default::default()
     }));
     assert!(matches!(ready_at_once(patch).await, Poll::Ready(Ok(_))));
-    assert_eq!(store.all_schedules()[0].info.action_count, 0);
+    let id = ScheduleId("minutes".into());
+    let accepted = store.describe(DEFAULT_NAMESPACE_ID, &id).await.unwrap();
+    assert_eq!(accepted.info.action_count, 0);
     drop(held);
-    reconcile_running_workflows(&store, &runtime).await;
+    store.settle().await;
     let info = grpc
         .describe_schedule(Request::new(DescribeScheduleRequest {
             namespace: "default".into(),
@@ -366,7 +379,7 @@ async fn a_ten_year_backfill_answers_before_search_and_reports_excess_ranges() {
 
 #[tokio::test]
 async fn matching_times_and_backfills_search_under_a_permit() {
-    let (service, runtime) = schedule_test_service().await;
+    let (service, _runtime) = schedule_test_service().await;
     let grpc = WorkflowServiceGrpc::new(service);
     grpc.create_schedule(Request::new(CreateScheduleRequest {
         namespace: "default".into(),
@@ -378,6 +391,7 @@ async fn matching_times_and_backfills_search_under_a_permit() {
     .await
     .unwrap();
     let store = grpc.inner.schedule_store();
+    store.settle().await;
     let mut held = Vec::new();
     while let Poll::Ready(permit) = ready_at_once(store.search_permit()).await {
         held.push(permit);
@@ -423,7 +437,7 @@ async fn matching_times_and_backfills_search_under_a_permit() {
         ready_at_once(backfill.as_mut()).await,
         Poll::Ready(Ok(_))
     ));
-    let mut completion = pin!(reconcile_running_workflows(&store, &runtime));
+    let mut completion = pin!(store.settle());
     assert!(ready_at_once(completion.as_mut()).await.is_pending());
 
     drop(held);
@@ -437,7 +451,7 @@ async fn matching_times_and_backfills_search_under_a_permit() {
 
 #[tokio::test]
 async fn create_counts_the_division_once_and_update_checks_only_the_supplied_keys() {
-    let (service, runtime) = schedule_test_service().await;
+    let (service, _runtime) = schedule_test_service().await;
     let grpc = WorkflowServiceGrpc::new(service);
     let mut attributes = SearchAttributes {
         indexed_fields: (0..100)
@@ -502,7 +516,6 @@ async fn create_counts_the_division_once_and_update_checks_only_the_supplied_key
     grpc.update_schedule(update(attributes.clone()))
         .await
         .unwrap();
-    reconcile_running_workflows(&grpc.inner.schedule_store(), &runtime).await;
     attributes
         .indexed_fields
         .insert("Key100".into(), Payload::default());
@@ -513,7 +526,7 @@ async fn create_counts_the_division_once_and_update_checks_only_the_supplied_key
 
 #[tokio::test]
 async fn a_negative_action_limit_prevents_create_but_an_update_can_be_corrected() {
-    let (service, runtime) = schedule_test_service().await;
+    let (service, _runtime) = schedule_test_service().await;
     let grpc = WorkflowServiceGrpc::new(service);
     let schedule = |limited_actions, remaining_actions| Schedule {
         state: Some(ScheduleState {
@@ -548,7 +561,6 @@ async fn a_negative_action_limit_prevents_create_but_an_update_can_be_corrected(
         }))
         .await
         .unwrap();
-        reconcile_running_workflows(&grpc.inner.schedule_store(), &runtime).await;
         let description = grpc
             .describe_schedule(Request::new(DescribeScheduleRequest {
                 namespace: "default".into(),

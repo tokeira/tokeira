@@ -803,8 +803,8 @@ Tokeira treats the count as exhausted for scheduled starts and future times.
 This preserves the successful update and lets a caller inspect and correct the
 count without failing a workflow task. Describe works normally, and triggers
 and backfills still run. Unless paused, a schedule left in this state expires
-seven days after its last event (`retention_without_search` in
-`crates/tokeira-runtime/src/schedule.rs`). An update before removal can restore
+seven days after its last event (`ScheduleEntry::next_wake` in
+`crates/tokeira-runtime/src/schedule/pass.rs`). An update before removal can restore
 scheduled starts.
 
 A time zone's data, when set, must read as Go's `LoadLocationFromTZData` reads it,
@@ -1005,7 +1005,7 @@ its mapper for schedule queries under default routing
 - *Catchup window.* `resolve_catchup_window` in `crates/tokeira-runtime/src/schedule.rs`
   resolves the requested window when create or update translates the policies
   (`schedule_policies_to_domain` in `crates/tokeira-edge/src/translate/schedule.rs`),
-  the tick measures spec actions against the stored value, and describe reports it.
+  the scheduler measures spec actions against the stored value, and describe reports it.
   A patch leaves the policies alone. The rule is the default, workflow-backed
   scheduler's: `None` gives 365 days and `Some(w)` gives `max(w, 10 s)`, so a zero or
   negative window becomes 10 s (`getCatchupWindow`,
@@ -1030,18 +1030,16 @@ its mapper for schedule queries under default routing
   The running set and the recent action keep the started run's ID, so the action
   completes with the chain's last run (`service/worker/scheduler/activities.go:116-147,
   workflow.go:1609, 1636 @ v1.32.0`).
-- *Idle retention.* Each engine tick, after the tick's actions,
-  `ScheduleStore::check_idle_schedules` in `crates/tokeira-runtime/src/schedule.rs`
-  removes every unpaused schedule whose last event (`schedule_last_event`: the newest recent
-  action's actual time, the create time and the update time) is at least
-  `SCHEDULE_RETENTION`, 7 days, old and that cannot fire again: it is out of remaining
-  actions, or its spec has no time still to come. An active executor or a first
-  pending backfill that resolves to AllowAll postpones removal. The removal is the map removal delete
-  makes, guarded by the conflict token, the create time and the last event the
-  schedule was judged at (`remove_unchanged`), so a request that changes the
-  schedule, an action taken or a schedule recreated under the same ID meanwhile keeps
-  it, and a schedule judged twice is removed once. The expiration is derived from the stored
-  create time, update time and recent actions, and is never stored itself. Whether the
+- *Idle retention.* The end of an idle schedule is an ordinary wake. A pass that finds
+  an unpaused schedule with no next time (it is out of remaining actions, or its spec
+  has no time still to come) stores `SCHEDULE_RETENTION`, 7 days, after its last event as
+  the time to look again (`ScheduleEntry::next_wake` in
+  `crates/tokeira-runtime/src/schedule/pass.rs`). The last event (`schedule_last_event`)
+  is the latest of the newest recent action's actual time, the create time and the update
+  time. The node that finds the schedule due then takes in what it has accepted, judges it
+  again and deletes it. The delete names the version of the row that was judged, so a
+  request accepted meanwhile keeps the schedule. A first pending backfill that resolves to
+  AllowAll sets an earlier wake and so postpones the removal. Whether the
   spec has a time still to come depends on the next wakeup after the elapsed
   range, searched to the spec's end or the end of 2100 (see Searching to the last calendar year). Finding
   none proves the spec exhausted, as v1.32.0's `compiledCalendar.next` returns no
@@ -1049,10 +1047,8 @@ its mapper for schedule queries under default routing
   (`service/worker/scheduler/calendar.go:30-35, 115-161`, `workflow.go:1679-1691
   @ v1.32.0`). For example, a calendar for 30 February is removed 7 days after its
   last event, and one for 29 February on a Monday is kept for its 2044 time. The
-  search's answer is held on the entry while the version matches and the
-  search starts before its first nominal match (see Searching to the last calendar year), so an idle calendar
-  schedule is searched once rather than every tick, and a schedule that only a search
-  can judge is judged on the blocking pool (see No waiting on a search).
+  record keeps the search's answer, so an idle schedule is searched once and costs
+  nothing until its last day.
 - *Update time.* `ScheduleInfo::update_time` in `crates/tokeira-runtime/src/schedule.rs`
   is `None` until an update applies. Only `UpdateSchedule` sets it.
   Describe omits it for a schedule never updated and keeps the update's time
@@ -1066,7 +1062,7 @@ Count the candidates the schedule rejects while looking for one next time.
 For example, an interval and a calendar that both include midnight contribute
 one candidate. If two calendars exclude it, the count advances by one. An
 accepted time resets the count. The next search starts with the next nominal
-time, even if it falls in another day or tick.
+time, even if it falls in another day or wake.
 
 `crates/tokeira-runtime/src/schedule/search.rs` merges interval and calendar
 matches in time order at whole-second precision, removing ties before
@@ -1092,9 +1088,9 @@ These are the defaults passed to the compiled spec
 (`common/dynamicconfig/constants.go:3517-3530`, `chasm/lib/scheduler/fx.go:22-23`
 and `service/worker/scheduler/spec.go:304-324 @ v1.32.0`). A list query
 turns a hard stop into the public invalid argument and discards its prefix.
-Describe keeps the prefix. The engine keeps due actions and remembers the
-next wakeup or the stop in the in-memory schedule store. This prevents each
-tick from repeating the search or eventually firing a time beyond the bound.
+Describe keeps the prefix. The scheduler keeps due actions and stores the
+next wakeup or the stop with the schedule. This prevents each
+wake from repeating the search or eventually firing a time beyond the bound.
 The stop participates in idle retention without changing the pause flag,
 notes or conflict token. Manual requests and independent list queries still run.
 
@@ -1114,31 +1110,29 @@ with the namespace and schedule ID
 `common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0`).
 
 The scheduler counts the search that finds the next wakeup, including a
-time past the range end, as one search, though the tick's windows and the
-look-ahead walk it in parts: each part carries the excluded candidates counted
-to the next (see No waiting on a search). A tick publishes its results only if
-the schedule and its previous wakeup still match, and the look-ahead only if
-the schedule is still in the run it continued. Later ticks use the saved
-wakeup.
-Overlapping backfills can revisit a time even after it fires, so the
-schedule remembers which resolved times produced warnings until the schedule
-is updated. This set affects only reporting. Each new entry needs at least
+time past the range end, as one search, though the walk of the past and the search
+beyond it are made apart: the first carries the excluded candidates it counted to the
+second (see No waiting on a search). The record keeps the wakeup that was found.
+Overlapping backfills can revisit a time even after it fires, so a node
+remembers which resolved times produced warnings until the schedule
+is updated. This set affects only reporting and isn't stored. A node that takes the
+schedule over can warn of such a time once more. Each new entry needs at least
 86,400 distinct excluded seconds. Matching-time queries and describe previews
 bypass reporting (`service/worker/scheduler/workflow.go:578-596,695-711,857-869,1107-1125,1152-1155,1173-1189 @ v1.32.0`).
 
 A hard stop prevents further automatic searches until the schedule is updated.
 Every successful `UpdateSchedule` recompiles the spec and clears the cache,
 even when only the action, policies or state change. For example, after an
-update to the notes alone, the next tick can count a second hard stop or
+update to the notes alone, the next wake can count a second hard stop or
 warn again for the same time. A patch, including a pause or unpause, leaves
 the cache in place (`service/worker/scheduler/workflow.go:426-430,465-518,593-596,611-628,995-1011 @ v1.32.0`).
 Describe and list include the times between the workflow cursor and
 the stop. For example, a final time missed during an outage remains
-visible even after the driver exhausts the calendar. The driver keeps
-the first ten such times across windows, enough for describe and the
+visible even after the scheduler exhausts the calendar. The record keeps
+the first ten such times, enough for describe and the
 five shown by list. An admission, a wake that skips the range or a
 replacement clears them. A held answer covering the request also
-applies at a stop. Neither read needs a search permit there. Retention
+applies at a stop. Describe needs no search permit there. Retention
 asks for a time after the elapsed range, so those earlier times cannot
 extend the schedule's lifetime
 (`service/worker/scheduler/workflow.go:206-209,305-325,1107-1155,1219,1679-1691 @ v1.32.0`).
@@ -1155,19 +1149,18 @@ start or a backfill cannot advance it. The workflow runs with
 
 A missed time counts again each time the workflow wakes with that time
 still after its cursor. For example, a wake at 31 misses 19.389 with a
-ten-second window. Ticks at 32 through 42 leave the count at one. A
+ten-second window. Passes at 32 through 42 leave the count at one. A
 patch or the next timer at 42.530 counts 19.389 again. Admitting 42.530
 moves the cursor past both times. A trigger or backfill wakes the workflow
 as part of its patch. An update wakes it under the old definition
 (`service/worker/scheduler/workflow.go:305-335,708-740,779-787,811-844,1088-1099 @ v1.32.0`).
 
-**Decision on close delivery.** A local lane wakes a waiting schedule
-as soon as it commits the end of the first blocking chain. A close
-committed on another node is seen on the next driver tick, within one
-tick interval (1 s by default). For example, when A continues as B,
-the start waits through A's close. If B finishes on another node, the
-next tick checks B. Tokeira uses the tick for remote closes because
-it does not forward requests between nodes (`ensure_local` in
+**Decision on close delivery.** While a start waits for a running workflow,
+the node keeps the schedule's lease and reads the first blocking chain once a second.
+A close committed on the same node ends the wait at once. One committed on another node
+is seen by the next read. For example, when A continues as B, the start waits through
+A's close, and if B finishes on another node, the read within the next second finds it.
+Tokeira reads because it does not forward requests between nodes (`ensure_local` in
 `crates/tokeira-edge/src/routing.rs`). Temporal's watcher uses a long
 poll served by the run's shard owner
 (`service/worker/scheduler/activities.go:123-132`,
@@ -1175,57 +1168,35 @@ poll served by the run's shard owner
 `client/history/client_gen.go:662-679` and
 `service/history/handler.go:884-901 @ v1.32.0`).
 
-Describe also wakes the schedule immediately when
-it omits a tracked run. The response uses the snapshot taken before
-refresh. A completion and refresh ready together share a single elapsed
-range, so they recount the missed prefix once
+Describe also wakes the schedule when it omits a tracked run. It answers from
+what it read, and then asks for the refresh through the inbox, like any other request,
+so the node that drives the schedule hears of it wherever the describe ran. It asks for
+nothing while an earlier refresh waits. Nobody waits for this write, and if it fails the
+next describe asks again. A completion and a refresh that are ready together share a single
+elapsed range, so they recount the missed prefix once
 (`service/frontend/workflow_handler.go:4516-4550` and
 `service/worker/scheduler/workflow.go:789-790,836-844,1031-1037,1447-1458,1619-1641 @ v1.32.0`).
 
-A waiting schedule owns one callback keyed by namespace and first run
-ID across all local lanes. There is no sleeping task per tracked run.
-The executor registers before checking the chain again, covering a
-close during the start or overlap request. A terminal commit removes
-the callback and queues one short task to notify the executor. The
+The waiting schedule leaves one entry in an index of this node
+(`crates/tokeira-runtime/src/schedule/watcher.rs`), keyed by namespace and first run
+ID across all local lanes. It enters it before it reads the chain. So a close before that
+shows in the read, and a later one takes the entry out and wakes the schedule. The
 committing lane does one indexed removal and takes no schedule lock.
-A close with a successor leaves the callback armed. Deletion, expiry,
-draining the buffer and shutdown release it. The callback and describe
-both check the original executor under the schedule lock. They either
-wake it or leave the request with its current owner. This also prevents
-a delayed wake from reaching a recreated schedule.
-
-A notification consumes the callback. Only a repository check releases
-the slot. A busy executor sees the spent callback before going idle,
-even if no other signal arrives. If the chain is still open or a read
-fails, the executor registers again before rechecking. This covers a
-close between notification and registration. For example, a notification
-that finds the chain open leaves the next start buffered and the watch armed.
-Each registration has its own token. A queued wake must present that
-token under the schedule guard before marking the callback consumed.
-If the buffer drains and fills again on the same chain, a delayed wake
-cannot mark the new callback consumed or prevent its removal on deletion.
-Renewing the watch adds at most one index insert and one chain read
-per wake that finds the chain open or cannot read it.
+A close with a successor leaves the entry. The entry only prompts a read, and the
+read decides, so losing one costs a second at most. The wait ends with the lease, and the
+entry with the wait.
 
 Each check reads the current pointer and a run, confirming
 the pointer once if the run is closed. An unpublished successor or a
 read error keeps the slot occupied. If another chain owns the ID,
-the executor starts at the original run and follows the recorded
+the schedule's task starts at the original run and follows the recorded
 successor IDs. It reads at most one lookup, one run and one final event
-per run of that chain. No request or tick waits for these reads.
-Registration adds one check of the first chain. Each wake checks the
-first chain while a start waits and at most one full pass over the
-tracked set on admission or describe refresh. The tick retains the
-first-chain check for missed notifications, including remote commits
+per run of that chain. No request waits for these reads. A pass checks the
+first chain while a start waits, and makes at most one full pass over the
+tracked set on admission or describe refresh
 (`service/worker/scheduler/activities.go:123-151,176-203,216-228,314-365 @ v1.32.0`).
-
 Without a waiter, an admission or a refresh, a tracked run costs no
-repository reads. A tick with a future cached deadline or an exhausted
-search and no other work advances the maintenance cursor inline.
-Otherwise a tracked schedule may use one executor task per tick to
-walk the elapsed seconds, even if the tracked run has already finished.
-A wake uses the same bounded elapsed walk as a signal and never
-holds the driver or the describe request for a calendar search.
+repository reads.
 
 The elapsed search caches the number of misses between the cursor and
 the end of its walk. Each wake adds that prefix in constant time. A patch
@@ -1233,7 +1204,7 @@ processes the elapsed range once. Only a full update asks the workflow to
 calculate its next wakeup again. The wake counts each miss once before
 advancing its cursor. For example, a patch at 31 that first finds the
 miss at 19.389 reports one miss. A separate patch at 32 reports two.
-An empty driver tick adds nothing. Admitting a time, skipping a paused or
+A pass for neither a due time nor a signal adds nothing. Admitting a time, skipping a paused or
 exhausted range, or replacing the spec clears the prefix
 (`service/worker/scheduler/workflow.go:305-335,708-740,1088-1099 @ v1.32.0`).
 
@@ -1247,18 +1218,18 @@ already due and keeps later ones. If a pause at 40.1 and an unpause at
 still show it. A fresh describe searches after 40.6. The list adds the
 cached time only if earlier than the fresh answer and still within the
 action count, leaving the shared answer alone. It remembers that one
-time at the signal so a maintenance tick cannot change the sleeping
+time at the signal so that a later pass cannot change the sleeping
 schedule's list entry. Inserting it moves at most five times
 (`service/worker/scheduler/workflow.go:508-517,547-591,698-711,751-773,801-804,1112-1125,1152-1155,1219,1270-1272 @ v1.32.0`).
 
-The schedule entry holds the published definition and conflict token,
-the changes ready for this wake, the next wake's pending changes,
-ongoing backfills and buffered starts. It keeps `ScheduleInfo::last_processed`,
+The record holds the applied definition, ongoing backfills and buffered
+starts, and the inbox the changes for the next wake. The record
+keeps `ScheduleInfo::last_processed`,
 `search.update_nominal` and `search.list_wakeup` because a new search
 cannot reconstruct the nominal match across an update or the extra
-jittered time visible in the list. The driver's progress in
-`SearchState::last_tick` only bounds the next walk. A maintenance tick
-can advance that walk during a pause without moving the preview. Recent
+jittered time visible in the list. The instant that the past has been walked to,
+`SearchState::last_tick`, only bounds the next walk. A pass
+can advance it during a pause without moving the preview. Recent
 actions include manual starts and cannot reconstruct this time. Retention
 uses the next wakeup beyond the processed window, including any pending
 jittered start, and counts from the last event. A paused schedule stays
@@ -1295,14 +1266,17 @@ the buffer. This follows the default workflow scheduler
 receipt, because a caller that gets an error can describe the schedule
 and try again, while one whose update is dropped in silence never learns
 of it. A repeat of a refused update is refused too. A nonzero token must equal
-the last published token. Zero bypasses the check. Pending changes do
-not advance it and acceptance is final. For example, two replacements
-presenting the same token during one held start both succeed. Only the
-last full replacement applies and it advances the token once. A pause
-applied in the same wake cannot invalidate it. Temporal's frontend
+the token in the schedule's row. Zero bypasses the check, and acceptance is final.
+An accepted update, pause or unpause moves the token in the same write, and a describe
+shows the change with that token at once. What a node has answered then holds for the next
+request, whichever node gets it. For example, of two replacements that present the same
+token during one held start, the second is refused, and it succeeds with the token that a
+describe shows after the first. A client that sends pause, describe and update in turn
+succeeds even while a start is held back. Temporal's frontend
 acknowledges signal delivery and the workflow tests the token after
-the patch, discarding a conflicting update
-(`service/frontend/workflow_handler.go:4732-4739,4760-4775` and
+the patch, discarding a conflicting update. Its describe is a query, which waits for the
+signals before it (`service/frontend/workflow_handler.go:4732-4739,4760-4775`,
+`service/history/api/queryworkflow/api.go:156-162` and
 `service/worker/scheduler/workflow.go:508-517,995-1028,1088-1099,1311-1316 @ v1.32.0`).
 
 **Decision on patches.** Tokeira applies every accepted patch in
@@ -1311,13 +1285,13 @@ or backfill. For example, a trigger followed by a pause still runs the
 manual action. Temporal drains all ready messages into one slot per
 channel, so a later patch can replace an earlier one before application
 (`service/worker/scheduler/workflow.go:465-518,779-787,841-844,1088-1099 @ v1.32.0`).
-The entry retains the ordered triggers and ranges, the final pause state
-and note, and one token advance for every pause and unpause. There is
+The inbox keeps the ordered triggers and ranges, the final pause state
+and note, and the number of pauses and unpauses, each of which moves the token. There is
 no intervening buffer decision that could observe an intermediate note.
 
 **Backfills run in bounded passes.** A patch queues ranges and returns without
 searching them. For example, ten years of minute starts occupy one range.
-The in-memory entry keeps up to 1,000 ongoing ranges and 1,000 buffered
+The record keeps up to 1,000 ongoing ranges and 1,000 buffered
 starts independently. Waiting starts precede new automatic times, then
 triggers. Each excess range or start adds one to the same `buffer_dropped`
 count before overlap selection. Describe reports that count
@@ -1341,8 +1315,8 @@ Each exhausted range can cost one final search for a next time, so the
 bound is 1,010 next-time searches, including empty ranges. Each search
 retains the exclusion limit of 1,209,600 candidates and the calendar year
 limit. The executor searches on the blocking pool under one permit.
-At half capacity it needs no permit for backfills. The tick and patch
-never wait for these searches or for workflow starts
+At half capacity it needs no permit for backfills. A patch
+never waits for these searches or for workflow starts, and neither does another schedule
 (`common/dynamicconfig/constants.go:3517-3530` and
 `service/worker/scheduler/spec.go:295-340 @ v1.32.0`).
 
@@ -1351,15 +1325,10 @@ precedence over the current schedule policy. If it resolves to AllowAll,
 the engine sets a deadline one second after the wake finishes, even on a
 paused or exhausted schedule. A Skip range ahead of AllowAll gives no
 hold. A signal or a watched close can wake the executor sooner. The
-ordered timer set holds one deadline per such schedule. Insertion and
-removal cost logarithmic time in the number of held schedules. A timer
-releases the set lock before taking the entry guard and rechecks the
-deadline there. A coincident tick and timer share the same executor.
-The driver serves deadlines between ticks, so a deadline can wait for
-the evaluation pass in progress. That pass never waits for a workflow
-start or a search permit. An early maintenance tick can check for a
-remote close but cannot spend the next pass. A wake that drains the
-queue releases the hold and the ordinary last-event check applies
+deadline is stored with the wake's decision, before anything is sent, so another
+node goes on with the ranges if this one dies. It is less than five seconds away, so the
+node keeps the lease and waits. A wake that drains the
+queue clears the deadline and the ordinary last-event check applies
 (`service/worker/scheduler/workflow.go:371-387,798-844,874-877,1344-1351,1679-1705 @ v1.32.0`).
 
 **Buffer and start order.**
@@ -1394,7 +1363,7 @@ gate can cause another pass over the retained buffer before the next signal
 `service/worker/scheduler/workflow.go:751-774,1344-1352,1390-1468 @ v1.32.0`).
 
 The catchup window applies once. `advance_processed` counts and removes
-times older than the window before a tick or signal admits them. The
+times older than the window before a timer or signal admits them. The
 buffer retains that decision across subsequent overlap waits. For example, a time admitted at the fifteen-second
 boundary stays eligible if an update shortens the window to ten seconds.
 Temporal uses the window again to set the start activity's timeout.
@@ -1434,36 +1403,27 @@ counts as an event at 31.5 for idle retention
 (`service/worker/scheduler/activities.go:67-86` and
 `service/worker/scheduler/workflow.go:1558-1565,1689-1704 @ v1.32.0`).
 
-**Scheduling and shutdown.** The map guard serializes acceptance,
-freezing the inputs to a wake and publishing its decision. A schedule
-retains the frozen changes during calendar searches. Publication consumes
-those changes and records the decision under one guard. Signals accepted
-in the meantime remain on the entry. For example, a trigger received
+**A pass over one schedule.** The executor is the task that a node runs for a schedule
+whose lease it holds. One pass reads the row, walks the elapsed range, takes the inbox,
+decides on a private copy, stores the decision, sends it and stores the outcomes. Nothing
+that it does before the first write can be seen, so a pass that ends early is done again
+from the same row. It stores its decision and the emptied inbox in one write. A change
+that is accepted in the meantime makes that write start again with the new inbox, minus
+what the record says it has applied. For example, a trigger received
 while a replacement waits for a jitter search runs under the replacement
 on the next wake. A permit wait or slow start cannot move the decision
-instant for a later selection. The executor finishes its pass and checks
-for pending work under the same guard used to become idle. No lock spans
-an await. The engine cancels and joins executors on shutdown. All
-schedule state, including accepted changes, is in memory.
+instant for a later selection. If nothing was selected and the inbox was empty, there is
+nothing to store before the pass rests.
 
-A busy schedule gets one retry at the end of the driver's pass at the
-original tick time. The next available wake uses the schedule's own
-cursor. After admitting work the executor checks the clock again.
-For example, if a start at second 1 blocks through 15, a ten-second
+The next wake uses the schedule's own cursor. After admitting work the executor looks at
+the time again. For example, if a start at second 1 blocks through 15, a ten-second
 window counts seconds 2–4 as missed and admits 5–15 immediately.
 Temporal's sleep uses the next deadline and accepts zero delay
-(`service/worker/scheduler/workflow.go:214,383-388,798-844 @ v1.32.0`).
-
-A cached wakeup answers the deadline check in constant time. With no
-known deadline, only a new whole second can contain another nominal
-match. The executor searches just the elapsed interval, at most one
-candidate per second plus the pending jittered time, using the same
-exclusion limit and jitter lookup as a tick. It stops on a pause,
-exhaustion, a future deadline or a pass admitting nothing. Each immediate
-pass advances the searched interval strictly beyond the previous cutoff.
-For any fixed clock reading only finitely many seconds can be visited,
-and a waiting buffer or a missed prefix alone cannot repeat the pass.
-The tick and change requests never wait for an executor's
+(`service/worker/scheduler/workflow.go:214,383-388,798-844 @ v1.32.0`). A pass rests only
+once its next time is known and still ahead. Each immediate
+pass advances the walk strictly beyond the previous cutoff. So
+a waiting buffer or a missed prefix alone cannot repeat the pass.
+No change request waits for an executor's
 calendar searches, namespace permits, starts or overlap requests
 (`service/worker/scheduler/workflow.go:312-368,727-737` and
 `service/frontend/workflow_handler.go:4760-4775,4863-4878 @ v1.32.0`).
@@ -1484,33 +1444,26 @@ match. Each probe and lookup covers at
 most the same jitter span, under 50 days. Each uses the calendar field
 jumps described below.
 
-The executor walks the elapsed window outside the store lock. Only
-one executor can advance a schedule's cursor. A timer checks the
-compilation and search progress before publishing. If a look-ahead
-changed that progress, the timer can repeat the walk once under the
-guard. The executor prepares its decision on a frozen copy outside
-the lock. If a look-ahead finishes while a backfill waits for a permit,
-publication keeps the live result whenever the compilation and the
-start of the search still match. A replacement changes the compilation
-and a new match starts another search. This comparison costs constant
-time and needs no further search. A later timer resumes after the published window,
-so it cannot count an excluded second twice. The executor identity
-protects a new schedule from late results after deletion and recreation.
+The search for the next time comes last, on a copy of the schedule. While it waits for its
+permit or runs, a request or a time that falls due ends the wait: the pass stores what it
+has, and the next one searches again from where the walk of the past ended. For example, a
+trigger starts at once although every permit is taken by other schedules. The walk is
+part of the record, so an excluded second is never counted twice.
 
 #### Searching to the last calendar year
 
 Every search for a schedule's next times runs, with or without exclusions, until it
 has the times asked for or there are none: describe asks for ten
-(`ScheduleEntry::future_action_times`), a list entry for five, and the idle check
-(`retention_expired`) for one. A schedule with limited actions asks for no
+(`ScheduleEntry::future_action_times`), the pass for the five that a list shows, and for
+the one that wakes the schedule next. A schedule with limited actions asks for no
 more times than it has actions left. v1.32.0's default scheduler searches the same
 way (`getFutureActionTimes`, `FutureActionCount`, `FutureActionCountForList`,
 `service/worker/scheduler/workflow.go:206-208, 1107-1150, 1127-1129, 1219 @ v1.32.0`).
 For example, a calendar for noon UTC on 29 February when it is a Monday describes
 2044-02-29 12:00 and 2072-02-29 12:00, and one for 30 February has no next time, so
-idle retention removes it. The tick's own walk for the due actions ends at the
-tick's `now`; for a spec with exclusions the next wakeup past it is found off the
-tick (see No waiting on a search).
+idle retention removes it. The walk for the due actions ends at the pass's
+cutoff, and the next wakeup past it is found on the blocking pool
+(see No waiting on a search).
 
 *The end of 2100.* v1.32.0 ends a search in two ways. A calendar's own walk gives up
 once its local year passes 2100 (`maxCalendarYear`,
@@ -1563,37 +1516,29 @@ bounds the number of calendars on create and update
 (`common/dynamicconfig/constants.go:387-391 @ v1.32.0`, Requirement 13.8).
 
 *Searches per call.* A list or count query searches nothing. Describe makes at most
-one search, for ten times; a list page at most one for each schedule on it, for five,
-so at most 1,000 (Requirement 13.1); `ListScheduleMatchingTimes` one, for the times
-in its range. The executor searches each backfill range it reaches. Create makes at most one search, for
-five, when its memo is near the limit; and each tick's idle check at most one for
-each schedule idle for 7 days, for one, with no second search for a schedule while
-its first runs. Each runs on the blocking pool (see No waiting on a search). Apart
-from these, the tick walks only its own window, and for a spec with exclusions it
-hands the rest of the run to one look-ahead, also on the blocking pool, so a
-schedule that fires rarely costs one look-ahead each time it fires. A held answer
-serves describe, list and the idle check only when it holds as many times as the
+one search, for ten times, and `ListScheduleMatchingTimes` one, for the times
+in its range. Create makes one, for the five that a list shows, and another if its memo is
+near the limit. The executor searches each backfill range it reaches, and at the end of a pass that changed something once for the
+next wakeup and once for the five times. Each runs on the blocking pool (see No waiting on
+a search). Apart from these a pass walks only the past since the one before it. A held
+answer serves describe and the pass only when it holds as many times as the
 call asks for or all the times there are, and each search's answer replaces the one
-held before. So a describe after a list searches again, unless the list found fewer than
-five times; a list after an idle check searches again, unless the check found none;
-and a call after a describe reads the held answer. Between a change to the schedule
-or processing its next time and the next such event, a schedule is searched at
-most three times, once for each of the idle check's one, a list's five and
-describe's ten, and once when the largest count is asked first or the spec has fewer
-times than the smallest count asked.
+held before. So a describe after a pass searches again, unless the pass found fewer than
+five times, and a second describe reads the held answer.
 
-*Answers held.* A preview and a lookup for a held preview use the same
-start computed from the schedule snapshot. The idle check asks from the
-end of its window. The shared answer records its conflict token, search
-start and first nominal match. It covers a request at that token starting
+*Answers held.* Each node keeps the last answer for up to 4,096 schedules, those it drives
+and those it describes. A preview and a lookup for a held preview use the same
+start computed from the schedule that was read. The answer records its conflict token,
+search start and first nominal match. It covers a request at that token starting
 at or after the search start and strictly before the first nominal match.
 The answer must contain enough times or all there are. Wall time passing
 a nominal or jittered time cannot invalidate a paused preview. Processing
 the first action advances the start past that nominal match even if the
 conflict token stays unchanged. A search stopped by the exclusion limit
 before finding a time is never held because a later start can get past
-that limit. A replacement or recreation detaches all earlier snapshots.
-The held answer is disposable and losing it costs one search.
+that limit. The answers are kept by the schedule's key and the number of its last update, so
+a replacement or a new schedule under the ID begins without one.
+An answer is disposable, isn't stored, and losing it costs one search.
 
 *The conflict token.* v1.32.0 moves a schedule's conflict token on an update, on a
 patch's pause and on its unpause, on a pause after a failed or timed-out run, and
@@ -1669,87 +1614,66 @@ by elapsed time, which can carry a match across a local date boundary
 `spec.go:117-174`).
 
 *No waiting on a search.* No search whose length grows with the spec or with the
-distance to 2100 runs under a map lock, on an async worker or on the engine's tick.
-Describe and list read a held answer in place; a describe, or a list page with any
-schedule whose answer is not held, searches a copy of the entries on the blocking
-pool (`describe_future_action_times` and `fill_list_future_action_times` in
-`crates/tokeira-edge/src/translate/schedule.rs`), and `ListScheduleMatchingTimes`, a
-backfill's times and a create's memo near the limit search there too
-(`search_off_worker`), so a search toward 2100 occupies a blocking thread, not the
-async worker that serves other calls. A list or count query reads only stored fields
-and filters in place.
+distance to 2100 runs under a lock or on an async worker, and none keeps a schedule's
+lease from being renewed.
+Describe reads a held answer in place, or else searches a copy of the schedule on the
+blocking pool (`describe_future_action_times` in
+`crates/tokeira-edge/src/translate/schedule.rs`). `ListScheduleMatchingTimes`, a
+backfill's times and a create's five times are searched there too, so a search toward 2100
+occupies a blocking thread, not the async worker that serves other calls. A list or count
+query reads only stored fields and filters in place.
 
-The tick offers each available schedule its elapsed window. The walk runs
-from the last instant walked to the tick's `now`. Its cost grows with the window,
-at most one candidate for each second of it, and never with the distance to 2100.
-The tick itself walks at most a minute and leaves a longer window to the executor
-(see *Gaps*). The previous walk's endpoint is excluded. With or without exclusions, a nominal
-time in the window whose jitter puts it past the tick is saved as `Wakeup::At`.
+A pass walks the past from the last instant walked to its cutoff, `now`. The cost grows
+with that window, at most one candidate for each second of it, and never with the distance
+to 2100. A window of up to a minute is walked in place and a longer one on the blocking
+pool (see *Gaps*). The previous walk's endpoint is excluded. With or without exclusions, a nominal
+time in the window whose jitter puts it past `now` is saved as `Wakeup::At`.
 For example, a start at second 10 with 9.389 seconds of jitter stays pending
-until the tick at second 20. Jitter ends before the next nominal time, so one
+until second 20. Jitter ends before the next nominal time, so one
 wakeup suffices and the search can resume just after it. Retention also
 counts this pending start even if it is the last one
 (`service/worker/scheduler/spec.go:333-340, 403-406`,
 `service/worker/scheduler/workflow.go:578-591, 629-635, 708-711 @ v1.32.0`).
-Without exclusions the next tick can start a fresh search once no jittered
-time is pending. For a spec with exclusions (`search_window` in
-`crates/tokeira-runtime/src/schedule/search.rs`), when the window ends the run without
-a next time, the tick records where the run stands, `Wakeup::Ahead` with the run's
-start, the last instant walked and the excluded candidates counted, and hands the
-rest of the run to the blocking pool (`ScheduleStore::spawn_look_ahead`,
-`search::look_ahead`), one look-ahead at a time for a schedule. The look-ahead
-publishes the next time, or none, only while the schedule is still in that run with
-the same spec, create time and update time. A tick that reaches a time first fires
-it and starts the next run, so the look-ahead's answer for the old run is dropped,
-and one that arrives meanwhile is fired by the tick that reaches it. The windows
-and the look-ahead count excluded candidates together for each run.
-Splitting the walk changes no answer.
+When the window ends the run without a next time, the pass notes how far it got
+(`Wakeup::Ahead`, with the excluded candidates counted) and finds the next time on the
+blocking pool (`search_window` and `look_ahead` in
+`crates/tokeira-runtime/src/schedule/search.rs`). The window and that search count
+excluded candidates together. Splitting the walk changes no answer.
 
 When the scheduler skips a range while paused or out of actions, v1.32.0 asks
 for the next time after the range. It usually answers from its cache, where the
 count of exclusions began at an earlier cached time. The cache compares
-jittered times. If a delayed tick passes one start and jitter puts a second
-start beyond the tick, the second stays pending even if its nominal time
+jittered times. If a delayed wake passes one start and jitter puts a second
+start beyond the wake, the second stays pending even if its nominal time
 passed. Unpausing before it falls due lets it fire
 (`service/worker/scheduler/workflow.go:325-334, 578-591, 698-711 @ v1.32.0`).
-Tokeira keeps one wakeup so the tick need only walk its own window. It retains
-a pending wakeup or a search in progress. When the tick needs a fresh search
+Tokeira keeps one wakeup so a pass need only walk its own window. It retains
+a pending wakeup. When a pass needs a fresh search
 after skipping a range, it starts at `now` with a count of zero. This
 changes a warning or stop only when the exclusions across the range reach 86,400 or
 1,209,600 respectively and those after the restart alone fall short.
 
-The tick judges a schedule's retention in place when its pause, its last event, its
-remaining actions, a pending wakeup or a held answer decides it
-(`retention_without_search`), and hands each schedule that only a search can judge to
-the blocking pool (`ScheduleStore::check_idle_schedules`), one search at a time for a
-schedule. A slow search can delay removals but the tick and due actions do not
-wait for it. The verdict removes the schedule through `remove_unchanged`.
-The check uses the tick's instant even when it finishes later. A schedule with
-no time after that instant has none after any later one, and anything that could keep
-it moves what `remove_unchanged` compares.
-
 Searches on the blocking pool are bounded by the store's search permits, one for each
 CPU the process may use (`std::thread::available_parallelism`, 4 when it is unknown;
-`ScheduleStore::search_permit`). The tick's look-ahead and idle check take a permit
-only if one is free, and otherwise leave the schedule to a later tick; describe,
-list, `ListScheduleMatchingTimes`, a backfill, a replacement with positive jitter
-and a create's memo near the limit wait for one. Tokio queues callers in arrival
+`ScheduleStore::search_permit`). Everything that searches waits for one: a pass, describe,
+`ListScheduleMatchingTimes` and create. A schedule keeps its lease while it waits. No one
+holds a permit while it waits for anything else, or one slow namespace would stop every
+schedule. Tokio queues callers in arrival
 order. The wait can last as long as
 the longest search in flight, plus work queued ahead of it. Each search for one
 next time can reach the hard stop or the end of 2100. With `conformance` the hard
-stop can be off. A list page holds one permit across up to 1,000 schedules, each
-asking for up to five times. There is no fixed time bound. A client deadline
-drops a queued read. An accepted change stays on its schedule. A search
+stop can be off. There is no fixed time bound. A client deadline
+drops a queued read. An accepted change stays in the store. A search
 already running keeps its permit until it ends.
-Sustained demand can delay look-aheads, idle removals and a wake that
+Sustained demand can delay a describe and a wake that
 needs a calendar search. The deadline drops the handler in
 `crates/tokeira-edge/src/grpc/deadline.rs` (`CallDeadline::call`). Tokio 1.51.6
 queues at the front, serves from the back and removes a dropped waiter
 (`src/sync/batch_semaphore.rs:340-359, 566-574, 758-780`).
 
 A search is CPU-bound, so more searches at once than there are cores finish none
-sooner. Without the bound, every schedule idle for 7 days would start its search on
-the first tick after a restart and fill tokio's blocking pool, which the storage layer
+sooner. Without the bound, every schedule that came due in an outage would start its walk
+at once and fill tokio's blocking pool, which the storage layer
 also uses for the DNS lookups that open new database connections.
 
 *Work in flight.* A schedule sends its starts in three steps, so that nothing it
@@ -1765,13 +1689,16 @@ has decided depends on the process that decided it.
    outcome. They change nothing in the schedule.
 3. *Record.* `ScheduleEntry::finish_start` stores the outcome and removes the start,
    in one step. A thousand AllowAll starts are recorded one at a time as each answer
-   arrives.
+   arrives in the pass's private copy.
+
+Publishing the decision is one write to the store. An outcome is in the store within
+about a second, or at the latest with the write that ends the pass, so a hundred quick
+starts share a few writes and a slow one delays the outcome of no other. While a start
+waits for its retry, the outcomes before it are stored.
 
 A pass sends its own decision, and an executor that finds a decision left by an
-earlier driver finishes that one first. Accepted changes wait in the schedule in the
-meantime. The changes a wake is applying stay in `ScheduleInfo::applying` until its
-decision is published, so a pass that is interrupted before then is done again from
-the same inputs. For example, if a driver stops after a start commits and before its
+earlier owner finishes that one first. Accepted changes wait in the inbox in the
+meantime, and stay there until the write that applies them. For example, if a driver stops after a start commits and before its
 answer is recorded, the next driver looks for the run by request ID, records it and
 only then applies the pause that arrived in between.
 
@@ -1796,7 +1723,8 @@ is still missed, as in v1.32.0.
 SDK gives up before a wait that would end after the deadline, so a manual start's
 last attempt begins 31 seconds after its first and not at 60. The deadline is read
 from the injected clock. The wait itself is a tokio timer, because the clock has no
-sleep, and it ends when the schedule is deleted or the driver stops. An attempt that
+sleep, and it ends when the lease does or the node stops. A schedule that another node
+deletes ends its lease at the next renewal. An attempt that
 exceeds its 5 seconds counts as a failure with an unknown outcome. A home on another
 node is final: the request cannot succeed from this node, and retrying it would hold
 the schedule for up to an hour
@@ -1811,23 +1739,22 @@ change to the schedule. The ID is compared before the conflict token, because th
 first copy of an update moves the token that both copies carry
 (`service/history/api/signalworkflow/api.go:45,88 @ v1.32.0`).
 
-A deleted schedule leaves these IDs behind for ten minutes, in `DeletedSchedules`. A
+A deleted schedule leaves these IDs behind for ten minutes, in its row (see After a delete). A
 repeat of one succeeds and changes nothing, and a create under a new request ID
 replaces them. In v1.32.0 the scheduler's closed workflow holds them until the
 namespace's retention ends, and both its dedup checks come before the one that asks
 whether the workflow is open (`service/history/api/signalworkflow/api.go:45-56` and
 `service/history/api/startworkflow/api.go:338-359 @ v1.32.0`). Ten minutes is
-deliberate, for the same reason as the list of 64. For example, a node that sees 100
-schedules created and deleted each second keeps at most 60,000 such entries. Each
-delete clears those that have expired, so no timer visits them. A schedule that ends
-by itself leaves nothing: it does so at least a week after its last event.
+deliberate, for the same reason as the list of 64. For example, a cluster that sees 100
+schedules created and deleted each second keeps about 60,000 such rows. A schedule that
+ends by itself leaves nothing: it does so at least a week after its last event.
 
 *Gaps.* The driver keeps no position. A walk begins after the latest of the schedule's
 own `last_processed`, last walked instant, update time and creation time, so a driver
 that has just started continues exactly where the last one stopped. `Matches` keeps
 only what the buffer can hold and counts the rest, together with the times that missed
-the catchup window and the last time inside it. A walk longer than a minute goes to
-the executor, which runs it once on the blocking pool under a search permit. After an
+the catchup window and the last time inside it. A walk longer than a minute runs
+once on the blocking pool under a search permit. After an
 outage every schedule has such a walk, and the permits keep them from filling the
 pool. For example, a year of an every-second schedule visits 31.5 million times and
 returns at most 1,000. Deleting the schedule gives up its place in line for a permit.
@@ -1841,7 +1768,7 @@ second walk: it holds the misses since the last admitted time and adds them all 
 wake for a due time or a signal.
 
 *The stored schedule.* `tokeira_storage::schedule` keeps a schedule in one row of
-`tokeira_schedule`, and nothing in the scheduler reads or writes it yet. The row has
+`tokeira_schedule`. The row has
 three documents, because different nodes write them and a list reads only one:
 
 | Document | Written by | Holds |
@@ -1870,9 +1797,12 @@ node holds it.
 *Accepting beside the holder.* A request writes the inbox, the listing and the token, and
 never the record. If a node holds the lease, the request also sets `asked_at` to now,
 unless an earlier one has, and `asked_node` to a number made from the node's name.
-Otherwise it sets `wake_at` to now. A claim and a commit clear `asked_at`, because both
-follow a read of the inbox. A renewal keeps it and returns it, so the holder hears of a
-request within 10 seconds even if its looks don't reach it. Each
+Otherwise it sets `wake_at` to now. A claim and a commit clear `asked_at`. A commit follows
+a read of the inbox, and a claim returns the row. A create that takes the lease is the
+exception: if it is a repeat, requests may have come since the first one, and its caller
+has read none of them. So the caller loads the schedule before it goes on. A renewal keeps
+`asked_at` and returns it, so the holder hears of a request within 10 seconds even if its
+looks don't reach it. Each
 trigger and each backfill has a number, and pauses and dropped changes have running
 totals. The record says how far it has applied them. If the holder's commit is refused or
 its answer is lost, it reads the inbox again, removes what its own record says it has
@@ -1945,9 +1875,77 @@ A request is accepted while its schedule's holder is slow or gone. No read or wr
 longer because more schedules are stored: each looks at one row, one page or 17 short
 ranges of two indexes. The deletion of a namespace removes one page of schedules a call.
 
-*One engine at a time.* A cancelled engine stops the store's executors when its task
-next runs. An engine started before that would share the stop, so its caller awaits the
-old engine's handle first.
+*Driving from the store.* A node keeps in memory only the schedules it holds a lease on,
+and only while they have something to do
+(`crates/tokeira-runtime/src/schedule/driver.rs`).
+
+- *Look.* Once a second, and again at once after a full read, a node asks for due schedules
+  and claims them. The same look finds the schedules it holds that have a new request, and
+  their executors are told. A renewal whose answer has `asked_at` tells them too.
+- *Hold.* Each held schedule has two tasks. One makes the passes and the other renews the
+  lease every 10 seconds, so no search, permit or start can delay a renewal. A lease ends
+  for its owner 30 seconds after the last claim or renewal was sent, by the node's monotonic
+  clock. The store's answer comes later than that, so the node stops before the store lets
+  another one begin. `HeldLease::may_send` is asked before every start, cancel and
+  terminate.
+- *Rest.* A pass gives the lease up in its last write if nothing happens for five seconds
+  and no start waits for a running workflow. The same write says when the schedule is due
+  next: at its next jittered time, at the end of its retention, or never if it is paused.
+  If a request came in the meantime, the write leaves the lease and another pass follows.
+- *Stop.* A node that stops claims nothing more, abandons what it is sending and gives each
+  lease up with the schedule due at once. A start that it abandoned is in the record, and the
+  next owner finds its run by the request ID or sends it. The engine's own
+  deadline bounds the stop. A lease that could not be given up lapses.
+
+At most 32 schedules are read, decided or written at once by a node. Those that send or wait
+don't count, so a few slow starts can't hold up the others.
+
+A request reads the row, writes the inbox and is answered. If nobody holds the schedule,
+the same write takes the lease, and the pass begins without waiting for the next look. If
+this node holds it, the executor is told. If another node does, that node's next look finds
+the request. A node with `background` off accepts the same requests but never claims.
+Describe applies what is in the inbox to the copy that it read, with the functions that the
+executor uses. So a pause shows before any executor has seen it.
+
+*Whose clock.* The times of a schedule are compared only with the store's clock, which each
+read and write returns. A pass takes that as its cutoff, or the last processed time if the
+clock was set back. The node's own clock measures only how long to wait. For example, a
+node whose clock is 30 seconds ahead starts everything on time.
+
+*What it costs.* A request costs one read and one write, and a describe one read. A
+firing costs three small writes: the claim, the decision, and the outcome together with the
+next time. A start or a search that takes longer than a second can add one. A schedule that
+waits for a running workflow costs one write every 10 seconds and one look at the run every
+second, and one that waits for its next time nothing at all. Each node reads the two
+indexes once a second, at most 256 rows of one and 64 of the other, however many schedules
+there are. If more are due than one read returns, it reads again as soon as it has claimed
+those. What is left of a deleted schedule comes due after ten minutes in the same order, and
+a claim removes it. That counts as progress too, so thousands of deleted schedules hold up a
+live one behind them only for as long as their removal takes.
+
+The limit of 30 starts a second for a namespace holds on each node. v1.32.0 divides it among
+the namespace's workers (`service/worker/scheduler/fx.go:116-133 @ v1.32.0`). It protects
+against load and decides nothing about an action, so it isn't shared or stored.
+
+*Faults.* If the store can't be reached, a request fails with `UNAVAILABLE` and a pass
+begins again from a new read after a second, for as long as the lease lasts. A record
+that a node can't read is left alone for a minute, with a warning. Then any node tries
+again, because a later release may have written it. A list that contains it fails, and the log says why.
+A namespace's deletion needs no record: it deletes the schedules by their rows, then the
+runs, and looks for both again, because a pass that began earlier can still have made a run.
+A run that can't be deleted is named in the log.
+
+*A rolling upgrade from 0.9.x.* A 0.9.x node keeps its schedules in its memory, and this
+release never reads them. They end with that node. Operators save every definition before
+the upgrade and create the schedules again after the last 0.9.x node has stopped. Until then
+a 0.9.x node ignores the tables, answers not found for a stored schedule, and can accept a
+new schedule that it will lose. The two kinds of node never share a schedule's state. If one
+schedule exists on both, an automatic time still runs once, because both use the same
+workflow ID and refuse duplicates. A trigger or a backfill could run twice.
+
+*One driver at a time.* A node's store has one driver. A cancelled driver gives up its
+leases when its task next runs, and its handle ends after that. A caller that starts a second
+one in the same process awaits the first one's handle.
 
 ### Phase D — reset
 
@@ -2098,7 +2096,7 @@ starts at the original failure, so its twentieth cause can still keep text
 | `MultiOperationError` (runtime) | `+ StartDeduped` | `StartOutcome` `StartDeduped` (`startworkflow/api.go:887-900`) |
 | Request-id info (runtime) | signal entries `{event_type: SIGNALED, event_id: Option, buffered: bool}` behind the override | `WorkflowExtendedInfo.request_id_infos` |
 | `BufferedAction` (runtime) | `+ manual: bool`; `handle_due_action` takes an `ActionOrigin` | `workflow.go:727, 750-753, 1376-1414` |
-| Schedule record (runtime) | resolved `catchup_window`; `state_size_bytes` derived at describe; the never-fires answer held in memory per conflict token, not stored | `service/worker/scheduler/workflow.go:411-413, 1333-1342`, `chasm/lib/scheduler/scheduler.go:745` |
+| Schedule record (runtime) | resolved `catchup_window`; `state_size_bytes` derived at describe; the answers held in a node's memory per conflict token, not stored | `service/worker/scheduler/workflow.go:411-413, 1333-1342`, `chasm/lib/scheduler/scheduler.go:745` |
 | Stored schedule (`tokeira_storage::schedule`) | `tokeira_schedule` (V140, its indexes V141 and V143): `schedule_key`, `version`, `conflict_token`, `wake_bucket`, `wake_at`, the lease, `asked_node`, `asked_at`, and three documents at layout 1; `tokeira_schedule_value` (V142): the values over 64 KiB, in parts | Requirement 30.12–30.18 |
 | Pause gate (edge consult site) | production `false`; conformance override `frontend.WorkflowPauseEnabled` | `constants.go:3634-3638` |
 | Backlinks policy (config) | conformance override `history.enableCHASMSignalBacklinks`, default `false` | `constants.go:3224-3231` |
@@ -2488,6 +2486,14 @@ each document fits a DSQL value, and the create, a full update and the commit th
 applies it each fit one transaction.
 
 **Validates: Requirements 30.16**
+
+### Property 36: A node that stops changes no outcome
+
+*For any* point of a pass at which a node stops, or at which its write fails before or after
+it is made, and *for any* two such faults in turn, the runs, the counts and the stored
+schedule become those that one node without a fault leaves.
+
+**Validates: Requirements 30.1, 30.2, 30.5, 30.14, 30.19**
 
 ## Error Handling
 

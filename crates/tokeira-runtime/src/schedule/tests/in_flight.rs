@@ -10,6 +10,7 @@ use crate::{
         Repository,
         RequestFault::{self, LoseReply, NotOwner, Refuse},
     },
+    schedule::store::default_search_bound,
     test_clock::TestClock,
 };
 
@@ -44,27 +45,22 @@ impl Fixture {
         evaluate_all_schedules(&self.store, &self.runtime, self.clock.now()).await;
     }
 
-    fn submit(
-        &self,
-        change: ScheduleChange,
-        request_id: &str,
-    ) -> Result<ScheduleDispatch, ScheduleError> {
+    fn submit(&self, change: ScheduleChange, request_id: &str) -> Result<Accepted, ScheduleError> {
         let (namespace, id) = &self.key;
         let now = self.clock.now();
         self.store
             .submit_change(&self.runtime, *namespace, id, change, request_id, now)
     }
 
-    fn create(
+    async fn create(
         &self,
         entry: ScheduleEntry,
         request_id: &str,
         patch: Option<SchedulePatch>,
     ) -> Result<Vec<u8>, ScheduleError> {
-        let now = self.clock.now();
         self.store
-            .submit_create(&self.runtime, entry, patch, request_id, now)
-            .map(|(token, _)| token)
+            .submit_create(&self.runtime, entry, patch, request_id)
+            .await
     }
 }
 
@@ -72,8 +68,8 @@ impl Fixture {
     fn new(interval: i64, policy: OverlapPolicy, edit: impl FnOnce(&mut ScheduleEntry)) -> Self {
         let clock = Arc::new(TestClock::new());
         let repo = Repository::over(InMemoryStore::default().with_clock(clock.clone()));
-        let runtime = Arc::new(runtime_over(Arc::new(repo), clock.clone()));
-        let store = Arc::new(ScheduleStore::new());
+        let runtime = runtime_over(Arc::new(repo), clock.clone());
+        let store = Arc::new(ScheduleStore::with_clock(clock.clone()));
         let mut entry = sample_entry("in-flight");
         entry.info = ScheduleInfo::new(clock.now());
         entry.spec.intervals[0].interval = Duration::seconds(interval);
@@ -130,7 +126,7 @@ impl Fixture {
     }
 
     async fn settle(&self) {
-        self.read().info.search.executor.settle().await;
+        self.store.settle().await;
     }
 
     async fn patch(&self, patch: SchedulePatch, request_id: &str) {
@@ -143,8 +139,8 @@ impl Fixture {
     fn drive(&self) -> Driver {
         let cancel = CancellationToken::new();
         let engine = run_schedule_engine(
-            self.store.clone(),
-            self.runtime.clone(),
+            &self.store,
+            &self.runtime,
             ScheduleEngineConfig::default(),
             cancel.clone(),
         );
@@ -174,12 +170,9 @@ impl Fixture {
         runs
     }
 
-    async fn stop(mut self) {
+    async fn stop(self) {
         let _ = self.store.delete(self.key.0, &self.key.1);
-        while Arc::strong_count(&self.runtime) > 1 {
-            tokio::task::yield_now().await;
-        }
-        shutdown(Arc::get_mut(&mut self.runtime).unwrap()).await;
+        finish(&self.store, self.runtime).await;
     }
 }
 
@@ -270,7 +263,6 @@ async fn a_start_gives_up_at_its_deadline() {
         let due = 7200 - f.clock.now().unix_timestamp().rem_euclid(7200);
         f.fault(std::iter::repeat_n(Some(Refuse), 100));
         let (held, release) = f.store.hold_next_start();
-        let executor = f.read().info.search.executor;
         if manual {
             drop(
                 f.submit(ScheduleChange::Patch(trigger()), "trigger")
@@ -282,7 +274,7 @@ async fn a_start_gives_up_at_its_deadline() {
         held.notified().await;
         tokio::time::advance(StdDuration::from_secs(20)).await;
         release.notify_one();
-        executor.settle().await;
+        f.store.settle().await;
         let (ids, gaps) = f.attempts();
         assert_eq!(ids.len(), attempts, "manual {manual}, window {window}");
         assert_eq!(gaps.iter().sum::<u64>(), last);
@@ -408,9 +400,10 @@ async fn changes_received_during_a_retry_leave_the_start_as_it_was_decided() {
         )
         .unwrap(),
     );
+    // A reader sees both at once, the update after the pause. The start doesn't.
     let waiting = f.read();
     assert!(!waiting.state.paused);
-    assert_eq!(waiting.action.start_workflow.workflow_type, original);
+    assert_eq!(waiting.action.start_workflow.workflow_type.0, "replacement");
     f.settle().await;
     let runs = f.runs().await;
     assert_eq!(runs.len(), 1);
@@ -433,9 +426,12 @@ async fn each_start_is_recorded_while_a_later_one_waits() {
     // The namespace's next start takes its turn a thirtieth of a second on.
     tokio::time::advance(StdDuration::from_millis(50)).await;
     f.attempted(2).await;
-    let waiting = f.read();
-    assert!(waiting.info.search.executor.busy());
-    assert_eq!(waiting.info.action_count, 1);
+    assert_eq!(f.read().info.action_count, 0);
+    // The outcome of the first is stored after a second, and the second one waits longer.
+    tokio::time::advance(StdDuration::from_millis(960)).await;
+    f.attempted(2).await;
+    assert!(f.store.busy());
+    assert_eq!(f.read().info.action_count, 1);
     f.settle().await;
     let entry = f.read();
     assert_eq!(entry.info.action_count, 3);
@@ -453,14 +449,13 @@ async fn each_start_is_recorded_while_a_later_one_waits() {
 #[tokio::test(start_paused = true)]
 async fn deleting_a_schedule_ends_its_retries_at_once() {
     let f = Fixture::new(10, OverlapPolicy::Skip, |_| {});
-    let executor = f.read().info.search.executor;
     f.fault(std::iter::repeat_n(Some(Refuse), 100));
     f.tick(10).await;
     f.attempted(1).await;
-    assert!(executor.busy());
+    assert!(f.store.busy());
     let deleted = f.clock.now();
     f.store.delete(f.key.0, &f.key.1).unwrap();
-    executor.settle().await;
+    f.store.settle().await;
     assert_eq!(f.clock.now(), deleted);
     assert_eq!(f.attempts().0.len(), 1);
     f.stop().await;
@@ -476,7 +471,6 @@ async fn deleting_a_schedule_ends_its_wait_for_a_search_permit() {
             .acquire_many_owned(default_search_bound() as u32)
             .await
             .unwrap();
-        let executor = f.read().info.search.executor;
         let mut pending = None;
         if backfill {
             let patch = SchedulePatch {
@@ -491,11 +485,11 @@ async fn deleting_a_schedule_ends_its_wait_for_a_search_permit() {
         } else {
             f.tick(3600).await;
         }
-        f.store.wait_for_executor_search().await;
-        assert!(executor.busy());
+        f.store.wait_for_search().await;
+        assert!(f.store.busy());
         f.store.delete(f.key.0, &f.key.1).unwrap();
         let ended = async {
-            executor.settle().await;
+            f.store.settle().await;
             if let Some(pending) = pending {
                 pending.finish().await;
             }
@@ -564,12 +558,14 @@ async fn no_observer_sees_a_new_schedule_without_its_initial_patch() {
         pause: Some("from the start".into()),
         ..trigger()
     };
-    let token = f.create(entry, "create", Some(patch)).unwrap();
+    let token = f.create(entry, "create", Some(patch)).await.unwrap();
     assert_eq!(token, encode_token(1));
+    // No task has run since.
+    assert!(f.store.has_requests(&(namespace, id.clone())));
     let created = f.store.describe(namespace, &id).unwrap();
-    // No task has run since. A reader can tell that the patch is accepted.
-    assert!(created.info.pending.is_some());
-    created.info.search.executor.settle().await;
+    assert!(created.state.paused);
+    assert_eq!(created.info.action_count, 0);
+    f.settle().await;
     let created = f.store.describe(namespace, &id).unwrap();
     assert!(created.state.paused);
     assert_eq!(created.info.action_count, 1);
@@ -585,19 +581,24 @@ async fn a_repeated_create_answers_with_the_first_token_and_changes_nothing() {
     let mut entry = f.read();
     entry.schedule_id = ScheduleId("twice".into());
     let (namespace, id) = keys(&entry);
-    let create = |request_id: &str| f.create(entry.clone(), request_id, Some(trigger()));
+    let create = async |request_id: &str| {
+        let created = f.create(entry.clone(), request_id, Some(trigger()));
+        created.await
+    };
     let read = || f.store.describe(namespace, &id).unwrap();
-    let token = create("create").unwrap();
-    read().info.search.executor.settle().await;
+    let token = create("create").await.unwrap();
+    f.settle().await;
     f.store
         .pause_and_unpause(namespace, &id, Some("held".into()), None, f.clock.now())
         .unwrap();
     let before = read();
-    assert_eq!(create("create"), Ok(token));
+    assert_eq!(create("create").await, Ok(token));
+    f.settle().await;
     assert_eq!(read(), before);
-    assert!(!before.info.search.executor.busy());
-    assert_eq!(create("another"), Err(ScheduleError::AlreadyExists));
-    assert_eq!(create(""), Err(ScheduleError::AlreadyExists));
+    for unknown in ["another", ""] {
+        let created = create(unknown).await;
+        assert_eq!(created, Err(ScheduleError::AlreadyExists));
+    }
     f.store.delete(namespace, &id).unwrap();
     f.stop().await;
 }
@@ -610,7 +611,7 @@ async fn a_deleted_schedule_still_answers_the_requests_it_accepted() {
     let mut entry = f.read();
     entry.schedule_id = ScheduleId("gone".into());
     let (namespace, id) = keys(&entry);
-    let create = |request_id: &str| f.create(entry.clone(), request_id, None);
+    let create = async |request_id: &str| f.create(entry.clone(), request_id, None).await;
     let read = || f.store.describe(namespace, &id);
     let send = |change, request_id: &str| {
         f.store
@@ -634,13 +635,13 @@ async fn a_deleted_schedule_still_answers_the_requests_it_accepted() {
             request_id,
         )
     };
-    let token = create("create").unwrap();
+    let token = create("create").await.unwrap();
     patch("patch").unwrap();
     update("update").unwrap();
-    read().unwrap().info.search.executor.settle().await;
+    f.settle().await;
     f.store.delete(namespace, &id).unwrap();
 
-    assert_eq!(create("create"), Ok(token.clone()));
+    assert_eq!(create("create").await, Ok(token.clone()));
     assert_eq!(patch("patch"), Ok(()));
     assert_eq!(update("update"), Ok(()));
     assert_eq!(read(), Err(ScheduleError::NotFound));
@@ -651,10 +652,10 @@ async fn a_deleted_schedule_still_answers_the_requests_it_accepted() {
 
     // A schedule created under the ID since then has accepted none of them.
     tokio::time::advance(StdDuration::from_secs(1)).await;
-    create("again").unwrap();
-    assert_eq!(create("create"), Err(ScheduleError::AlreadyExists));
+    create("again").await.unwrap();
+    assert_eq!(create("create").await, Err(ScheduleError::AlreadyExists));
     patch("patch").unwrap();
-    read().unwrap().info.search.executor.settle().await;
+    f.settle().await;
     assert_eq!(read().unwrap().info.action_count, 1);
     tokio::time::advance(StdDuration::from_secs(400)).await;
     f.store.delete(namespace, &id).unwrap();
@@ -664,13 +665,13 @@ async fn a_deleted_schedule_still_answers_the_requests_it_accepted() {
     let mut other = f.read();
     other.schedule_id = ScheduleId("other".into());
     let (_, other_id) = keys(&other);
-    f.create(other, "create", None).unwrap();
+    f.create(other, "create", None).await.unwrap();
     f.store.delete(namespace, &other_id).unwrap();
-    assert_eq!(create("again"), Ok(token));
+    assert_eq!(create("again").await, Ok(token));
     assert_eq!(read(), Err(ScheduleError::NotFound));
     tokio::time::advance(StdDuration::from_secs(200)).await;
     assert_eq!(patch("patch"), Err(ScheduleError::NotFound));
-    create("again").unwrap();
+    create("again").await.unwrap();
     read().unwrap();
     f.stop().await;
 }
@@ -824,7 +825,8 @@ async fn a_restarted_driver_finishes_the_start_its_predecessor_sent() {
         driver.stop().await;
         let stopped = f.read();
         assert_eq!(stopped.info.action_count, 0);
-        assert!(!stopped.state.paused);
+        assert_eq!(stopped.info.starting.len(), 1);
+        assert!(f.store.has_requests(&f.key));
         tokio::time::advance(StdDuration::from_secs(20)).await;
         let driver = f.drive();
         f.pass(2).await;
@@ -882,14 +884,15 @@ async fn an_outage_is_walked_once_and_never_by_the_driver() {
         .await
         .unwrap();
     f.tick(3600).await;
-    f.store.wait_for_executor_search().await;
-    let other = || f.store.describe(f.key.0, &other_id).unwrap();
-    other().info.search.executor.settle().await;
-    assert_eq!(other().info.action_count, 1);
-    let waiting = f.read();
-    assert!(waiting.info.search.executor.busy());
-    assert_eq!(waiting.info.missed_catchup_window, 0);
+    f.store.wait_for_search().await;
+    // The other one's start is stored after a second, because it waits for a search too.
+    f.attempted(1).await;
     f.tick(1).await;
+    f.attempted(1).await;
+    let other = f.store.describe(f.key.0, &other_id).unwrap();
+    assert_eq!(other.info.action_count, 1);
+    assert!(f.store.busy());
+    assert_eq!(f.read().info.missed_catchup_window, 0);
     drop(permits);
     f.settle().await;
     let info = f.read().info;

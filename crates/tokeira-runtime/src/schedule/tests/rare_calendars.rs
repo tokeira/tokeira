@@ -66,8 +66,8 @@ fn calendar_entry(id: &str, calendar: StructuredCalendarSpec) -> ScheduleEntry {
 // schedule has no next time and closes 7 days after its last event
 // (service/worker/scheduler/calendar.go:30-35, 115-161 and
 // workflow.go:1679-1705 @ v1.32.0).
-#[test]
-fn a_calendar_that_never_matches_expires_seven_days_after_its_last_event() {
+#[tokio::test]
+async fn a_calendar_that_never_matches_expires_seven_days_after_its_last_event() {
     let store = ScheduleStore::new();
     let entry = calendar_entry("thirtieth-of-february", thirtieth_of_february());
     let (namespace_id, schedule_id) = keys(&entry);
@@ -76,10 +76,11 @@ fn a_calendar_that_never_matches_expires_seven_days_after_its_last_event() {
     assert!(
         store
             .remove_expired(NOW + Duration::days(7) - Duration::seconds(1))
+            .await
             .is_empty()
     );
     assert_eq!(
-        store.remove_expired(NOW + Duration::days(7)),
+        store.remove_expired(NOW + Duration::days(7)).await,
         vec![(namespace_id, schedule_id.clone())]
     );
     assert_eq!(
@@ -91,8 +92,8 @@ fn a_calendar_that_never_matches_expires_seven_days_after_its_last_event() {
 // 29 February is a Monday in 2044 and 2072 and in no other year to 2100.
 // v1.32.0 shows both as future action times and keeps the schedule
 // (service/worker/scheduler/workflow.go:1107-1150, 1679-1691 @ v1.32.0).
-#[test]
-fn a_leap_day_monday_calendar_shows_its_next_times_and_stays() {
+#[tokio::test]
+async fn a_leap_day_monday_calendar_shows_its_next_times_and_stays() {
     let store = ScheduleStore::new();
     let entry = calendar_entry("leap-day-monday", leap_day_monday());
     let (namespace_id, schedule_id) = keys(&entry);
@@ -115,7 +116,12 @@ fn a_leap_day_monday_calendar_shows_its_next_times_and_stays() {
     );
     store.create(entry).expect("create");
 
-    assert!(store.remove_expired(NOW + Duration::days(8)).is_empty());
+    assert!(
+        store
+            .remove_expired(NOW + Duration::days(8))
+            .await
+            .is_empty()
+    );
     assert!(store.describe(namespace_id, &schedule_id).is_ok());
 }
 
@@ -394,7 +400,7 @@ async fn a_running_workflow_leaves_the_token_and_the_held_times_alone() {
     let entry = calendar_entry("leap-day-monday-running", leap_day_monday());
     let (namespace_id, schedule_id) = keys(&entry);
     store.create(entry).expect("create");
-    let mut runtime = Arc::new(clocked_runtime(Arc::new(FixedClock(NOW))));
+    let runtime = clocked_runtime(Arc::new(FixedClock(NOW)));
     let described = store
         .describe(namespace_id, &schedule_id)
         .expect("describe");
@@ -426,7 +432,7 @@ async fn a_running_workflow_leaves_the_token_and_the_held_times_alone() {
             |entry| entry.state.notes = "edited".into(),
         )
         .expect("an update with the token describe gave");
-    shutdown(Arc::get_mut(&mut runtime).unwrap()).await;
+    finish(&store, runtime).await;
 }
 
 #[test]

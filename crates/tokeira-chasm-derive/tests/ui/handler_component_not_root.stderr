@@ -12,5 +12,7 @@ help: the trait `RootComponent` is not implemented for `Child`
 note: required by a bound in `handler::PureTaskHandler::Component`
   --> tests/ui/../../../tokeira-chasm/src/handler.rs
    |
+   | pub trait PureTaskHandler: Send + Sync + 'static {
+   |     /// Materializable execution root owning the task.
    |     type Component: EngineComponent + RootComponent;
    |                                       ^^^^^^^^^^^^^ required by this bound in `PureTaskHandler::Component`

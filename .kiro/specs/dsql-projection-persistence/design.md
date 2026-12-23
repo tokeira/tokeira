@@ -4,7 +4,7 @@
 
 This design covers Feature 6 (Projection Persistence) from the umbrella `dsql-storage-implementation` spec. It implements the read path for the projection log, projector checkpoint management, the visibility sink that materializes `vis_execution` rows, and the `ExecutionStatus` stable numeric mapping.
 
-The central design principle is **projection reads and writes are lower-priority than the commit path**. All operations use `DbClass::Projection` connections, keeping the projection plane decoupled from the authoritative transition path. The visibility sink is a standalone struct — not a method on `DsqlRunRepository` — because the projection plane's write path has different lifecycle, error handling, and retry semantics than core persistence.
+The central design principle is **the projectors never hold the commit path back**. They use `DbClass::Projection` connections, which take half the turns of any other class while every connection is in use ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.9), keeping the projection plane decoupled from the authoritative transition path. A visibility write that a client's call waits for uses `DbClass::Commit`, because the client would otherwise wait in the slowest line. The visibility sink is a standalone struct — not a method on `DsqlRunRepository` — because the projection plane's write path has different lifecycle, error handling, and retry semantics than core persistence.
 
 ### Key Design Decisions
 

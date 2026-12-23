@@ -59,12 +59,13 @@ Requirement 6 defines.
 - **Ready run**: a run with a non-empty run queue and no activation in flight.
 - **Activation slot**: permission to run one activation. Slots are shared by every lane on the node.
 - **Node activation bound (`N`)**: the number of activation slots on a node.
-- **Commit permits**: the `Commit` class permits of the DSQL connection director
-  ([connection.rs](../../../crates/tokeira-storage/src/dsql/connection.rs), `ClassBudgets`). Every DSQL
-  commit holds one.
-- **Connection ceiling**: the reservoir's configured warm-connection target, which controller budgets can
-  lower but never raise (`reconfigure_target` in
-  [reservoir.rs](../../../crates/tokeira-storage/src/dsql/reservoir.rs)).
+- **Commit permits**: the `Commit` class admissions of the DSQL connection director
+  ([connection.rs](../../../crates/tokeira-storage/src/dsql/connection.rs), `ClassAdmission`). Every DSQL
+  commit holds one. A commit takes any free connection, and none is set aside for commits
+  ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
+- **Connection ceiling**: the most connections the process allows at startup, capped by the fleet ceiling
+  ([dsql-healthy-connections](../dsql-healthy-connections/design.md), component 5). It is fixed for the
+  process's life, and the node can hold fewer.
 - **Lane budget (`L`)**: the most commands one lane holds accepted but not started, summed over its runs.
 - **Run share (`R`)**: the most commands one run holds accepted but not started.
 - **Submit reservation**: a counted claim on one place in a lane's budget and one place in a run's share,
@@ -83,8 +84,8 @@ Requirement 6 defines.
 - One activation per run at a time, commands in arrival order, same-run coalescing up to
   `max_drain_per_activation`, and draining stops at the first failed command, as today.
 - Activations for different runs on one lane run concurrently, up to the node activation bound.
-- `N = max(lane_count, C)`, where `C` is the commit-permit allocation at the connection ceiling. A repository
-  with no commit budget (the in-memory store) gives `N = lane_count`. No configuration option is added.
+- `N = max(lane_count, C)`, where `C` is the connection ceiling. A repository with no ceiling (the in-memory
+  store) gives `N = lane_count`. No configuration option is added.
 - Each lane holds at most `L` accepted-but-unstarted commands, and each run at most `R = L / 2`. `L` is the
   lane's existing mailbox capacity (1024). A submit past either bound is refused at once: past the run share
   with the busy-workflow refusal, past the lane budget with the overloaded refusal.
@@ -226,12 +227,11 @@ actually holds, so that more concurrency never means unbounded memory or a slowe
 #### Acceptance Criteria
 
 1. THE Runtime SHALL hold at most `N` activations in flight across all lanes of a node.
-2. THE Runtime SHALL derive `N` as `max(lane_count, C)`, where `C` is the commit-permit allocation at the
-   connection ceiling.
-3. WHERE the repository reports no commit budget, THE Runtime SHALL use `N = lane_count`.
+2. THE Runtime SHALL derive `N` as `max(lane_count, C)`, where `C` is the connection ceiling.
+3. WHERE the repository reports no ceiling, THE Runtime SHALL use `N = lane_count`.
 4. THE Runtime SHALL fix `N` when it builds its lanes and SHALL NOT read it from configuration.
-5. THE Storage SHALL keep gating every DSQL commit on a commit permit, so the live commit budget still bounds
-   concurrent commits when a controller lowers it below `C`.
+5. THE Storage SHALL keep gating every DSQL commit on a commit permit, so the connections the node holds still
+   bound concurrent commits when they are fewer than `C`.
 6. THE Runtime SHALL count an activation against `N` from before it takes its first command until after it
    has handed its run back.
 

@@ -2,7 +2,10 @@
 
 use std::{future::Future, task::Poll};
 
-use super::*;
+use super::{
+    repair_tests::{Point, Repo},
+    *,
+};
 use crate::test_clock::TestClock;
 use tokeira_storage::InMemoryStore;
 
@@ -17,7 +20,14 @@ pub(super) async fn fixture_on<R: RunRepository + 'static>(
     store: Arc<R>,
     clock: Arc<dyn Clock>,
 ) -> TokeiraRuntime<R> {
-    let mut runtime = TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
+    let mut runtime = running(store, clock);
+    activity_deadline_tests::stop_scanners(&mut runtime).await;
+    runtime
+}
+
+/// A runtime with every background loop running, as production starts it.
+fn running<R: RunRepository + 'static>(store: Arc<R>, clock: Arc<dyn Clock>) -> TokeiraRuntime<R> {
+    TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
         store,
         1,
         LaneConfig::default(),
@@ -34,9 +44,24 @@ pub(super) async fn fixture_on<R: RunRepository + 'static>(
         true,
         None,
         clock,
-    );
-    activity_deadline_tests::stop_scanners(&mut runtime).await;
-    runtime
+    )
+}
+
+// A timer read that never answers does not hold the join of the runtime's own
+// background tasks. No other loop's store call is parked here.
+#[tokio::test(start_paused = true)]
+async fn a_parked_timer_read_does_not_hold_the_runtimes_join() {
+    let repo = Arc::new(Repo::default());
+    let (reading, _parked) = repo.pause(Point::TimerPage);
+    let runtime = running(repo, Arc::new(TestClock::new()));
+    reading.await.unwrap();
+    let shutdown = runtime.shutdown_handle();
+    shutdown.begin_shutdown();
+    shutdown
+        .wait(std::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(shutdown.remaining_tasks(), 0);
 }
 
 pub(super) fn start<R: RunRepository + 'static>(

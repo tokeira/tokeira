@@ -439,19 +439,19 @@ metrics::record_dsql_statement_duration("commit_transition", "load_hot", stmt_st
 
 ### 7. Class Permit Wait Metrics
 
-**Location:** `crates/tokeira-storage/src/dsql/connection.rs`, inside `ClassBudgets::acquire`
+**Location:** `crates/tokeira-storage/src/dsql/connection.rs`, inside `ClassAdmission::acquire`
 
 New metrics:
 - `tokeira_dsql_class_permit_wait_duration_seconds` — histogram with `class` label
 - `tokeira_dsql_pool_waiting` — gauge with `class` label (number of operations currently waiting)
 
 ```rust
-pub async fn acquire(&self, class: DbClass) -> Result<OwnedSemaphorePermit> {
+pub async fn acquire(self: &Arc<Self>, class: DbClass, deadline: Option<Instant>) -> Result<ClassPermit> {
     let label = db_class_label(class);
     metrics::increment_dsql_pool_waiting(label);
     let start = Instant::now();
 
-    let permit = self.semaphores[&class].acquire().await?;
+    let permit = self.admitted(class, deadline).await?; // at once, or at its class's turn
 
     let wait = start.elapsed();
     metrics::decrement_dsql_pool_waiting(label);
@@ -461,7 +461,7 @@ pub async fn acquire(&self, class: DbClass) -> Result<OwnedSemaphorePermit> {
 }
 ```
 
-**Hard isolation invariant:** The `ConnectionDirector` is the sole path for acquiring DSQL connections. All code paths (commit, read, projection, control, maintenance) go through `director.acquire(class)`. The class budget semaphores guarantee that projection operations cannot consume commit-class permits.
+**Hard isolation invariant:** The `ConnectionDirector` is the sole path for acquiring DSQL connections. All code paths (commit, read, projection, control, maintenance) go through `director.acquire(class)`. Class admission lets any class take a free connection. While every connection is in use, the classes take turns, so projection operations cannot keep a waiting commit from a connection for more than one turn of each class ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
 
 ### 8. Generic Storage Metrics from DSQL Path
 
@@ -659,9 +659,9 @@ Any dashboard updates made for this spec must follow the compose observability d
 
 **Validates: Requirements 5.2**
 
-### Property 9: Commit budget isolation from projection
+### Property 9: Projection cannot shut commits out
 
-*For any* state where the projection class budget is fully consumed (all projection permits held), the commit class budget SHALL still have permits available for commit operations.
+*For any* state in which projection operations use every connection the node holds, and any number of them wait, the earliest waiting commit SHALL be admitted by the time five connections have freed.
 
 **Validates: Requirements 7.5**
 
@@ -724,7 +724,7 @@ Metric recording is fire-and-forget. The `metrics` crate guarantees no-op when n
 | 6: Retry delay bounds | `crates/tokeira-projection/src/dsql_store.rs` | Attempt numbers 1..5 |
 | 7: Execution atomicity | `crates/tokeira-projection/src/dsql_store.rs` | Random projection records, injected failures |
 | 8: Rollup independence | `crates/tokeira-projection/src/dsql_store.rs` | Random records, rollup failure injection |
-| 9: Budget isolation | `crates/tokeira-storage/src/dsql/connection.rs` | Saturate projection permits, verify commit available |
+| 9: Budget isolation | `crates/tokeira-storage/src/dsql/connection.rs` | Flood projection while every connection is in use, verify the earliest commit's turn comes |
 | 10: DSQL legacy default promotion | `crates/tokeira-config/src/lib.rs` | Random values around legacy defaults, both storage kinds |
 | 11: DSQL no single-shard | `crates/tokeira-config/src/lib.rs` | DSQL configs with shard_count=1 or unset |
 

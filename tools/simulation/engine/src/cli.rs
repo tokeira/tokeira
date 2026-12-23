@@ -57,7 +57,7 @@ impl Default for CliArgs {
     }
 }
 
-/// Parse process args (skipping argv[0]) against the shared vocabulary plus the
+/// Parse process args (skipping `argv[0]`) against the shared vocabulary plus the
 /// model's extra flags. Panics on an unrecognised flag or a missing value.
 pub fn parse(spec: &CliSpec) -> CliArgs {
     parse_from(std::env::args().skip(1), spec)

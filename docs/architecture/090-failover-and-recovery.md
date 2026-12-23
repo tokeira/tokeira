@@ -145,9 +145,10 @@ Aurora DSQL has hard connection-duration, active-connection, and new-connection-
 
 Recovery policy should therefore be:
 
-- protect control traffic first,
+- give control traffic the first turn of each round at the node's connections, and let a lease renewal wait for one until its lease ends,
 - shape connection creation with budget tokens,
-- allow projections and maintenance to fall behind,
+- allow projections to fall behind, with half the turns of any other class,
+- keep a full turn for maintenance, which recovers the shards a node takes over,
 - prefer reload-on-demand over eager mass rehydration of actors.
 
 This is a direct consequence of DSQL’s connection model.

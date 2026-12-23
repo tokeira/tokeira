@@ -10,10 +10,22 @@ output.
 
 Run every live suite with the repository's `dsql-live` nextest profile
 (`.config/nextest.toml`): it runs one test at a time, never retries, and allows each
-test twenty minutes. On a new cluster the first test that migrates applies the whole
-embedded corpus and waits for every asynchronous index build. With the current corpus
-that has taken about seventeen minutes: far beyond the default profile's three-minute
-ceiling, and close to this profile's limit.
+test forty minutes. On a new cluster the first test that migrates applies the whole
+embedded corpus one migration at a time, and waits for each asynchronous index build to
+finish before the next migration starts. With the current corpus that took 1,209 s, just
+over twenty minutes, and the time grows with every migration added. The profile's limit
+is about twice that, so the first test has room for the migration and its own work; the
+default profile's three-minute ceiling would kill it.
+
+On a new cluster, apply the schema once before the first suite, so that no suite's test
+carries the migration and a slow or failed migration shows up as itself. Run the
+[plain migration runner test](#plain-migration-runner-paths) while the database is still
+empty, with `TOKEIRA_DSQL_MIGRATION_RUNNER_TEST_DATABASE_URL` set to the same URL as
+`TOKEIRA_DSQL_TEST_DATABASE_URL`. It applies the corpus through the path
+`tkr schema setup` uses and leaves the schema in place, so each suite's own migration
+finds nothing to apply. [Schema-bootstrap recovery](#schema-bootstrap-recovery) and
+[the activity state drop](#the-activity-state-drop) also need an empty database: give
+each a new cluster of its own, where it applies the whole corpus itself.
 
 The [activity-dispatch verification matrix](activity-dispatch-verification.md)
 adds strict live selections: nine shared 100-case storage properties, three
@@ -195,17 +207,17 @@ Run the lane-concurrency check against a **separate freshly migrated disposable
 database**, selected through `TOKEIRA_DSQL_TEST_DATABASE_URL`, or in the
 preparation-sensitive order above, before any suite that leaves a lease. It
 migrates the database, prepares eight homes and acquires all of them with
-fenced writes. Its runtime has one lane and a reservoir target whose `Commit`
-class has three permits, so the lane runs up to three activations of
-different runs at once. It starts three times that many runs and signals each
-eight times, every run concurrently with the others. It asserts that every
-submit is answered, that each run's history holds its start and every signal
-once and in order, and that same-lane commits overlapped without exceeding the
-`Commit` permits. A commit counts from its first statement to its COMMIT, which
-both run while it holds its permit. It deletes and purges every run and
-releases its homes before it ends. `--no-capture` shows one summary line: runs,
-signals, the activation bound, the `Commit` allocation, the peak of concurrent
-commits and the elapsed time.
+fenced writes. Its runtime has one lane and its store holds at most nine
+connections, so the lane runs up to nine activations of different runs at once.
+It starts three times that many runs and signals each eight times, every run
+concurrently with the others. It asserts that every submit is answered, that
+each run's history holds its start and every signal once and in order, and that
+same-lane commits overlapped without exceeding the connections held. A commit
+counts from its first statement to its COMMIT, which both run while it holds its
+connection. It deletes and purges every run and releases its homes before it
+ends. `--no-capture` shows one summary line: runs, signals, the activation
+bound, the connections held, the peak of concurrent commits, the attempts and
+the elapsed time.
 
 ```bash
 cargo nextest run -p tokeira-runtime --features dsql-integration --locked --profile dsql-live --test dsql_lane_concurrency --test-threads 1 --no-capture
@@ -524,7 +536,7 @@ corpus through `MigrationRunner::apply_connection`, which `tkr schema setup` use
 checks that `MigrationRunner::apply` finds nothing to apply. Set
 `TOKEIRA_DSQL_MIGRATION_RUNNER_TEST_FIRST=pool` to run the two paths the other way round.
 Use a new empty database for each run. A full migration with its index builds takes
-several minutes.
+about twenty minutes, as above.
 
 ```bash
 cargo nextest run -p tokeira-storage --features dsql-integration --locked --profile dsql-live \
@@ -547,8 +559,8 @@ database whose current schema already contains relations. It runs these steps:
 4. Rebuilds an earlier release's table, with rows and indexes, for the automatic policy to
    drop.
 
-Use a new empty database for each run. The first migration and the rebuilt indexes take
-several minutes.
+Use a new empty database for each run. Its two migrations together apply the whole
+corpus, about twenty minutes as above, before the rebuilt indexes add their own builds.
 
 ```bash
 cargo nextest run -p tokeira-storage --features dsql-integration --locked --profile dsql-live \

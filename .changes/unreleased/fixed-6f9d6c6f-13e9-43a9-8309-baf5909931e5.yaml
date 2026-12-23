@@ -1,0 +1,5 @@
+kind: fixed
+body: On a stop, the timer scanner, the projectors and the namespace and task-queue policy refreshes give up a database read in progress. The scanner starts no further timer.
+time: 2026-12-22T21:21:46+00:00
+custom:
+    Slice: 6f9d6c6f-13e9-43a9-8309-baf5909931e5

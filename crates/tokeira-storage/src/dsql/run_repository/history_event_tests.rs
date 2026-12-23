@@ -227,7 +227,15 @@ impl Fixture {
 /// A dispatch row and a backlog entry that an earlier release wrote with an
 /// activity's input read without it, and the input is read from the activity's
 /// scheduled event. This release writes a row's input empty, and clears an
-/// earlier input when it updates the row.
+/// earlier input when it rewrites the row.
+///
+/// The next commit that touches the run rewrites such a row even when its
+/// activity is unchanged. Commits rewrite only rows that differ from the wanted
+/// row, and the comparison leaves the input out. But every release that wrote an
+/// input wrote no queue key: the column came later and is never backfilled. A row
+/// with no queue key fails to decode, so it never compares equal. The test writes
+/// the earlier row in that shape. A row with both a queue key and an input is one
+/// no release writes, and an unchanged commit would leave it as it is.
 #[tokio::test]
 async fn dsql_previous_release_dispatch_rows_and_backlog_entries() -> Result<()> {
     let Some(fixture) = Fixture::connect().await? else {
@@ -300,12 +308,14 @@ async fn dsql_previous_release_dispatch_rows_and_backlog_entries() -> Result<()>
         other => panic!("not a scheduled event: {other:?}"),
     };
 
-    // The row as an earlier release wrote it, input and all.
-    sqlx::query("UPDATE activity_dispatch SET input_data = $2 WHERE run_key = $1")
-        .bind(run_key.0)
-        .bind(codec::encode(&input)?)
-        .execute(&fixture.pool)
-        .await?;
+    // The row as an earlier release wrote it: an input, and no queue key.
+    sqlx::query(
+        "UPDATE activity_dispatch SET input_data = $2, queue_key = NULL WHERE run_key = $1",
+    )
+    .bind(run_key.0)
+    .bind(codec::encode(&input)?)
+    .execute(&fixture.pool)
+    .await?;
     let rows = repo
         .list_all_dispatchable_activity_tasks(&queue, 10)
         .await?;
@@ -318,7 +328,8 @@ async fn dsql_previous_release_dispatch_rows_and_backlog_entries() -> Result<()>
         scheduled_input(repo.read_history_event(run_key, first).await?),
         input
     );
-    // An update of the row clears the earlier input.
+    // A commit that leaves the activity unchanged still rewrites the row, which
+    // clears the earlier input.
     let mut update = following(&state);
     update.activity_ops = vec![ActivityOp::Upsert(activity.clone())].into();
     applied(commit(&fixture, update).await);

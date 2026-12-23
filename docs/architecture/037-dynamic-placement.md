@@ -124,10 +124,9 @@ Purpose:
 - tune broker budgets,
 - tune edge poll admission,
 - tune delivery fairness,
-- tune projection pacing,
-- protect commit reserves.
+- tune projection pacing.
 
-This loop responds to pressure but does **not** move placement.
+This loop responds to pressure but does **not** move placement. Nor does it change how DSQL's operation classes share a node's connections: no class has a reserve, and their turns are fixed ([055-admission-control](055-admission-control.md), *DSQL admission*).
 
 Typical signals:
 

@@ -227,11 +227,21 @@ where
         let mut report = PassReport::default();
         let mut after = None;
         while !cancel.is_cancelled() {
-            let page = match self
+            let read = self
                 .log
-                .read_page(self.partition_id, self.fanout, after, self.page_size)
-                .await
-            {
+                .read_page(self.partition_id, self.fanout, after, self.page_size);
+            // Only the read gives way to cancellation: it has changed nothing, and
+            // a slow store would otherwise hold a stopping projector. An apply or a
+            // delete that has begun is waited for.
+            let Some(read) = cancel.run_until_cancelled(read).await else {
+                if report.read == 0 {
+                    // Nothing is known about what waits. Recording this pass
+                    // would report an empty partition.
+                    return report;
+                }
+                break;
+            };
+            let page = match read {
                 Ok(page) => page,
                 Err(error) => {
                     report.failed_reads += 1;
@@ -1381,6 +1391,102 @@ mod tests {
         projector(&log, &sink, PAGE_SIZE).run(cancel).await;
 
         assert!(sink.applied.lock().unwrap().is_empty());
+    }
+
+    /// A log whose reads announce themselves and never answer.
+    #[derive(Clone, Default)]
+    struct ParkedLog {
+        reading: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl ProjectionLog for ParkedLog {
+        async fn read_page(
+            &self,
+            _: u32,
+            _: u16,
+            _: Option<ProjectionImageKey>,
+            _: usize,
+        ) -> Result<ProjectionPage> {
+            self.reading.notify_one();
+            std::future::pending().await
+        }
+
+        async fn delete_images(&self, _: u32, _: u16, _: &[ProjectionImageKey]) -> Result<u64> {
+            unreachable!("no page was read")
+        }
+    }
+
+    // The supervisor waits for each projector it stops, so a read that never answers
+    // must not hold the projector.
+    #[tokio::test]
+    async fn a_parked_read_does_not_hold_the_supervisor() {
+        let log = ParkedLog::default();
+        let sink = TestSink::new();
+        let home = ProjectorHome {
+            generation: 1,
+            cancel: CancellationToken::new(),
+        };
+        let supervisor = ProjectorSupervisor {
+            log: log.clone(),
+            sink: move || sink.clone(),
+            partitions: 1,
+            fanout: 1,
+            page_size: PAGE_SIZE,
+            homes: move |_| Some(home.clone()),
+        };
+        let cancel = CancellationToken::new();
+        let supervising = tokio::spawn(supervisor.run(cancel.clone()));
+        log.reading.notified().await;
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(10), supervising)
+            .await
+            .expect("the parked read gives way to cancellation")
+            .unwrap();
+    }
+
+    // A pass that gave up its first read knows nothing about what waits, so it must
+    // not report an age of zero, which means an empty partition.
+    #[test]
+    fn a_read_given_up_reports_no_age() {
+        let recorder = DebuggingRecorder::new();
+        let log = ParkedLog::default();
+        let projector = Projector {
+            log: log.clone(),
+            sink: TestSink::new(),
+            partition_id: 0,
+            fanout: 1,
+            page_size: PAGE_SIZE,
+        };
+        let cancel = CancellationToken::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let report = with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let stop = async {
+                    log.reading.notified().await;
+                    cancel.cancel();
+                };
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::join!(projector.pass(&cancel), stop).0
+                })
+                .await
+                .expect("the parked read gives way to cancellation")
+            })
+        });
+
+        assert_eq!(report, PassReport::default());
+        assert!(
+            recorder
+                .snapshotter()
+                .snapshot()
+                .into_vec()
+                .iter()
+                .all(|(key, ..)| key.key().name() != projection_metrics::OLDEST_IMAGE_AGE_SECONDS)
+        );
     }
 
     // `projection-passes` criterion 2.12.

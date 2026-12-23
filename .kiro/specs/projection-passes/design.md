@@ -66,8 +66,8 @@ never:     a position that outlives its pass
   applies within about a second, inside the four-second visibility settle window
   (`tests/testcore/constants.go:11 @ v1.32.0`).
 - **Throughput.** Applying only each run's newest image skips the superseded ones. Runs of different stripes are
-  applied concurrently, within the projection class's connections; their rows and counter rows are disjoint, so they
-  never conflict. Batched multi-row applies can follow if live measurement asks for them.
+  applied concurrently, each on a connection of the `projection` class; their rows and counter rows are disjoint, so
+  they never conflict. Batched multi-row applies can follow if live measurement asks for them.
 
 ### Image retries
 
@@ -363,11 +363,16 @@ run or stripe, every rollup counter SHALL equal the count over the rows once the
   deleted parts. Stored-row reads join inside the apply's transaction; a list page containing a split memo is
   re-read with its parts in one read-only snapshot. Whole values and legacy rows have no count or overflow rows
   ([large-value-parts](../large-value-parts/design.md)).
-- **Stripe locks** (`dsql_store.rs`). A counter conflict now aborts the whole apply under one retry budget, so the
-  store holds one lock per rollup stripe, shared by its clones, and an apply holds its run's stripe for its whole
-  transaction. Applies in one process, the projector's and CHASM's direct ones alike, never conflict on a counter row,
-  and the projector's one run per stripe at a time (2.10) follows. Applies on different nodes can still conflict, and
-  retry.
+- **Stripe locks** (`dsql_store.rs`). A counter conflict now aborts the whole apply under one retry budget, so applies
+  in one process take turns at a rollup stripe, and never conflict on a counter row.
+  - The visibility writer and the clients' calls each have a store of their own, because their connections are of
+    different classes ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md)
+    Requirements 12.15–12.17). A stripe therefore has a lock in each store, and one that both stores share.
+  - An apply takes its own store's lock for its run's stripe, then a connection, then the shared lock, and only then
+    opens its transaction. After a write conflict it gives the connection and the shared lock back before it pauses.
+  - No apply waits for a connection while it holds the shared lock, so a client's apply never waits out the writer's
+    turn. The projector's one run per stripe at a time (2.10) follows from its own store's lock.
+  - Applies on different nodes can still conflict, and retry.
 - **Grouped counts** (`dsql_store.rs`). The exploration tests found that `count_from_rollup` failed on DSQL whenever
   counter rows existed: `SUM` over the BIGINT `counter` is NUMERIC, which doesn't decode as `i64`. It casts the sum back
   to BIGINT, so an unfiltered Count grouped by status, type or queue answers again.

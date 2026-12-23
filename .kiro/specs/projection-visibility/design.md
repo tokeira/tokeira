@@ -77,7 +77,7 @@ sequenceDiagram
     QS->>VS: list_executions(ns, filter, sort, page)
     VS->>FC: compile_filter_sql(filter)
     FC-->>VS: (where_clause, bind_values)
-    VS->>DIR: acquire(DbClass::Projection)
+    VS->>DIR: acquire(DbClass::Read)
     DIR-->>VS: DsqlPermit
     VS->>DB: SELECT ... FROM vis_execution<br/>WHERE namespace_id = $1<br/>AND {where_clause}<br/>AND {cursor_predicate}<br/>ORDER BY {sort_clause}<br/>LIMIT $N
     DB-->>VS: rows
@@ -87,6 +87,8 @@ sequenceDiagram
 ```
 
 ### Data Flow — Search Attribute Index Write
+
+This diagram and the next show the visibility writer. In a call that a client waits for, the same write takes `DbClass::Commit` ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.15).
 
 ```mermaid
 sequenceDiagram
@@ -779,7 +781,7 @@ All write operations (`accumulate_rollup`, `upsert_search_attr_index`, `remove_s
 
 ### Connection Acquisition Failures
 
-If `director.acquire(DbClass::Projection)` fails, the error propagates immediately. The projection worker backs off and retries.
+If `director.acquire` fails, the error propagates immediately. The projection worker backs off and retries; a client's call returns the error.
 
 ### Unknown Numeric Encodings
 

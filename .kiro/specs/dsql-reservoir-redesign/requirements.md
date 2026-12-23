@@ -70,7 +70,7 @@ The embedded engine's reservoirs follow the managed embedded DSQL specification,
 #### Acceptance Criteria
 
 1. WHEN the Ready_Stack holds at least one connection, THE Reservoir SHALL hand one out at once ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 10.2).
-2. WHEN the Ready_Stack is empty, THE Reservoir SHALL wait up to `CHECKOUT_WAIT` (1 second) for a returned or newly created connection, and SHALL return a backpressure error if none arrives within it.
+2. WHEN the Ready_Stack is empty, THE Reservoir SHALL wait up to `CHECKOUT_WAIT` (1 second) for a returned or newly created connection, and SHALL return a backpressure error if none arrives within it, except that a `control` operation that states a deadline SHALL wait until that deadline ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 14.1).
 3. THE Reservoir SHALL emit a metric each time a checkout returns the backpressure error.
 4. THE Class_Budget holder (the caller) SHALL handle the backpressure error via retry or propagation to the upstream operation.
 5. WHILE a checkout waits, THE Reservoir SHALL NOT create a connection for the caller, call DynamoDB, or perform any other network I/O on the caller's behalf.
@@ -151,16 +151,16 @@ The embedded engine's reservoirs follow the managed embedded DSQL specification,
 
 ### Requirement 9: Class-Based Admission Control
 
-**User Story:** As a tokeira developer, I want commit and control operations to keep the connections their recent use shows they need, so that projection bursts cannot starve commit operations.
+**User Story:** As a tokeira developer, I want every operation class to take any free connection, and the classes to take turns when every connection is in use, so that a burst of one class cannot starve another.
 
 #### Acceptance Criteria
 
-1. THE Class_Budget SHALL give the commit class and the control class each a reserve of its own recent peak use, and at least one connection, and SHALL let every class take any other free connection ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.1–12.4).
-2. THE Class_Budget's reserves SHALL follow the classes' recent use; they SHALL NOT be operator-configurable ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.5).
+1. THE Class_Budget SHALL let every class take any free connection, and SHALL set no connection aside for a class ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.1, 12.2).
+2. THE Class_Budget's turns SHALL be fixed in code; they SHALL NOT be operator-configurable ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 1.1, 12.4).
 3. WHEN a caller acquires a connection, THE Class_Budget SHALL first admit the caller's operation class before checking out from the Ready_Stack ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
-4. FOR ALL valid system states, the projection class SHALL NOT be able to acquire permits reserved for the commit class (class isolation invariant).
+4. FOR ALL valid system states, no class SHALL keep another class's earliest waiter from a connection for more than one turn of each class, or two turns when that waiter is of `projection` (no class starves another) ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.7, 12.10).
 5. THE Class_Budget SHALL emit metrics for each class: total permits, in-use permits, and wait duration.
-6. WHEN the Reservoir's connections or a class's recent peak use change, THE Class_Budget SHALL resize the class reserves ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.5).
+6. WHEN the Reservoir's connections change, THE Class_Budget SHALL admit every waiter that a free connection can take ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.1).
 7. THE Reservoir SHALL begin serving once it holds five connections, one for each class, or once the warmup timeout passes ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 11).
 
 ### Requirement 10: IAM Token Provider
@@ -194,7 +194,7 @@ The embedded engine's reservoirs follow the managed embedded DSQL specification,
 #### Acceptance Criteria
 
 1. THE system SHALL queue operations at the Class_Budget for admission before reservoir checkout ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
-2. WHEN no connection reaches a caller within `CHECKOUT_WAIT` after class admission, THE caller SHALL release the class permit and signal backpressure with `ReservoirError::Empty`.
+2. WHEN no connection reaches a caller within `CHECKOUT_WAIT` after class admission, or by the deadline a `control` operation states ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 14.1), THE caller SHALL release the class permit and signal backpressure with `ReservoirError::Empty`.
 3. WHILE the Reservoir is in a degraded state, THE Reservoir SHALL emit metrics exposing the backpressure: empty reservoir events, refiller in-flight count, and whether the node can reach the Ledger ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 6.5).
 4. WHEN the Refiller encounters repeated connection creation failures, THE Ledger's pauses and probes SHALL pace its retries without stopping the refill loop ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 7).
 5. WHEN DSQL becomes available again after an outage, THE Refiller SHALL resume filling the reservoir without operator intervention.
@@ -272,7 +272,7 @@ The embedded engine's reservoirs follow the managed embedded DSQL specification,
 2. THE documentation SHALL cover: the reservoir as sole connection owner, the refiller's creation loop, the expiry scanner's proactive retirement, the return processor's validation, the class budget admission control, the bounded checkout wait, the Ledger and what a node does when it cannot reach it, and the fleet's connection capacity ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 13).
 3. THE documentation SHALL explain WHY each design decision was made, referencing DSQL's known constraints (100/sec rate limit and 1,000 burst, 10k connection limit, 60-minute connection duration, 5-minute transaction limit, and a 15-minute token checked only at connect).
 4. THE documentation SHALL include a data flow diagram showing the connection lifecycle from creation through checkout, use, return, validation, and retirement.
-5. THE documentation SHALL document the invariants that must hold: class isolation (projection cannot starve commit), bounded checkout, rate-limited creation, guard window enforcement, and live connections within the target.
+5. THE documentation SHALL document the invariants that must hold: no class starves another (the classes take turns when every connection is in use), bounded checkout, rate-limited creation, guard window enforcement, and live connections within the target.
 6. THE documentation SHALL explain the Ledger's DynamoDB table (schema, TTL behaviour, cost model) and what the operator provides for it ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 5.10).
 7. THE documentation SHALL NOT include operator-tunable configuration guidance — all parameters are internal constants.
 

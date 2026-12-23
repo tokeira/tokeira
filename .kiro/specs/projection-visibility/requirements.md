@@ -52,7 +52,7 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 - **No temp tables** — use CTEs and subqueries per DSQL migration guide.
 - **One DDL per transaction** — each migration file contains exactly one DDL statement.
 - **`CREATE INDEX ASYNC`** — non-blocking index creation for all new indexes.
-- **`DbClass::Projection`** — all operations in this spec use `DbClass::Projection` connections.
+- **Connection classes** — the class follows who waits ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12). In a call that a client waits for, a read takes `DbClass::Read` and a write takes `DbClass::Commit`. In the visibility writer, every operation takes `DbClass::Projection`.
 - **Schema version 1** — new DDL files, not ALTER TABLE migrations.
 
 ## Glossary
@@ -79,7 +79,8 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 - **vis_rollup**: The DSQL table storing pre-aggregated rollup counters keyed by `(namespace_id, dimension, value)`.
 - **Filter_SQL_Compiler**: The component that translates a `CompiledFilter` / `FilterExpr` tree into DSQL-compatible SQL WHERE clauses. System fields map to `vis_execution` columns directly. Custom search attribute predicates join against typed side-index tables.
 - **ExecutionStatus**: Enum in `tokeira-types` with stable `SMALLINT` encoding via `to_db_smallint()` / `TryFrom<i16>`.
-- **DbClass::Projection**: The connection class used for all operations in this spec, keeping projection traffic separate from authoritative commit traffic.
+- **Visibility writer**: The projectors and the scan that repairs missed rows. No client waits for them.
+- **DbClass::Projection**: The connection class of the visibility writer. A client's call never takes it.
 
 ## Requirements
 
@@ -152,7 +153,7 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 1. WHEN a `(namespace_id, attr_name)` pair exists in `sa_registry`, THE DsqlVisibilityStore SHALL return the corresponding `AttrDescriptor` containing the `attr_id` and `attr_type`.
 2. WHEN a `(namespace_id, attr_name)` pair does not exist in `sa_registry`, THE DsqlVisibilityStore SHALL return `None`.
 3. THE DsqlVisibilityStore SHALL decode the `attr_type` SMALLINT column back to a `SearchAttrType` variant.
-4. THE DsqlVisibilityStore SHALL use `DbClass::Projection` when acquiring connections.
+4. THE DsqlVisibilityStore SHALL acquire its connection for `DbClass::Read` in a call that a client waits for, and for `DbClass::Projection` in the visibility writer ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.11, 12.16).
 5. FOR ALL `SearchAttrType` variants, encoding to SMALLINT and then decoding SHALL produce the original variant (round-trip property).
 
 ### Requirement 7: Search Attribute Registry — register_attr
@@ -164,7 +165,7 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 1. WHEN a `(namespace_id, attr_name)` pair does not exist in `sa_registry`, THE DsqlVisibilityStore SHALL insert a new row with an application-generated `attr_id` and the provided `attr_type`, and return the new `AttrId`.
 2. WHEN a `(namespace_id, attr_name)` pair already exists in `sa_registry`, THE DsqlVisibilityStore SHALL return the existing `AttrId` without modifying the row.
 3. THE DsqlVisibilityStore SHALL generate `attr_id` values deterministically by hashing `(namespace_id, attr_name)` to a positive i64 (e.g., via `dsql_spread_uuid` lower 63 bits). The same `(namespace_id, attr_name)` always produces the same `attr_id`, making primary-key collisions cryptographically unlikely. IF a primary-key conflict occurs where the existing row has a different `(namespace_id, attr_name)`, THE implementation SHALL return a clear error indicating an `attr_id` hash collision.
-4. THE DsqlVisibilityStore SHALL use `DbClass::Projection` when acquiring connections.
+4. THE DsqlVisibilityStore SHALL acquire its connection for `DbClass::Commit` in a call that a client waits for, and for `DbClass::Projection` in the visibility writer ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.15, 12.16).
 5. THE DsqlVisibilityStore SHALL be instrumented with `tracing::instrument`.
 
 ### Requirement 8: Search Attribute Indexing — upsert_search_attr_index
@@ -180,7 +181,7 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 5. WHEN a Text value is indexed, THE DsqlVisibilityStore SHALL preserve each distinct internal token or the tokenless sentinel and add one `~u1` cell containing all folded words in order.
    - For example, `a a b` has internal tokens `a` and `b` and the sequence `/61/61/62/`. Empty Text has a sentinel and the sequence `/`.
 6. THE typed index table inserts SHALL use `INSERT ... ON CONFLICT DO NOTHING` to handle idempotent re-application.
-7. THE DsqlVisibilityStore SHALL use `DbClass::Projection` when acquiring connections.
+7. THE DsqlVisibilityStore SHALL acquire its connection for `DbClass::Commit` in a call that a client waits for, and for `DbClass::Projection` in the visibility writer ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.15, 12.16).
 8. THE DsqlVisibilityStore SHALL be instrumented with `tracing::instrument`.
 
 ### Requirement 9: Search Attribute Indexing — remove_search_attr_index
@@ -195,7 +196,7 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 4. WHEN removing Text, THE DsqlVisibilityStore SHALL clear its original and all cells for the affected version, including `~u1`.
 5. THE DsqlVisibilityStore SHALL delete the `sa_current` row for the `(run_key, attr_id)` pair.
 6. WHEN no current value exists in `sa_current` for the `(run_key, attr_id)` pair, THE DsqlVisibilityStore SHALL return `Ok(())` without error.
-7. THE DsqlVisibilityStore SHALL use `DbClass::Projection` when acquiring connections.
+7. THE DsqlVisibilityStore SHALL acquire its connection for `DbClass::Commit` in a call that a client waits for, and for `DbClass::Projection` in the visibility writer ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.15, 12.16).
 
 ### Requirement 10: Rollup Accumulation — accumulate_rollup
 
@@ -206,7 +207,7 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 1. WHEN `accumulate_rollup` is called with a slice of `RollupDelta` entries, THE DsqlVisibilityStore SHALL upsert each entry into the `vis_rollup` table, adding the delta to the existing counter value.
 2. THE upsert SHALL use `INSERT ... ON CONFLICT DO UPDATE SET counter = vis_rollup.counter + EXCLUDED.counter` to atomically apply the delta.
 3. THE `dimension` column SHALL be encoded as a stable SMALLINT: `ExecutionStatus = 0`, `WorkflowType = 1`, `TaskQueue = 2`.
-4. THE DsqlVisibilityStore SHALL use `DbClass::Projection` when acquiring connections.
+4. THE DsqlVisibilityStore SHALL acquire its connection for `DbClass::Commit` in a call that a client waits for, and for `DbClass::Projection` in the visibility writer ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.15, 12.16).
 5. THE DsqlVisibilityStore SHALL be instrumented with `tracing::instrument`.
 
 ### Requirement 11: Filter-to-SQL Compilation
@@ -245,7 +246,7 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 5. WHEN the query returns more than `limit` rows, THE DsqlVisibilityStore SHALL construct a `PageToken` from the `limit`-th row's sort-key tuple, return only the first `limit` rows, and include the token in the `ListResult`.
 6. WHEN the query returns `limit` or fewer rows, THE DsqlVisibilityStore SHALL return `None` for `next_page_token`.
 7. THE DsqlVisibilityStore SHALL decode each result row into an `ExecutionRow`, including `ExecutionStatus` via `TryFrom<i16>` and `Memo` via postcard deserialization.
-8. THE DsqlVisibilityStore SHALL use `DbClass::Projection` when acquiring connections.
+8. THE DsqlVisibilityStore SHALL acquire each connection for `DbClass::Read` in a call that a client waits for ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.11).
 9. THE DsqlVisibilityStore SHALL be instrumented with `tracing::instrument`.
 
 ### Requirement 13: Count Executions Query — count_executions
@@ -259,7 +260,7 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 3. WHEN `count_executions` is called with a `group_by` field referencing a custom search attribute of a scalar type (Keyword, Int, Bool, Datetime, Double), THE DsqlVisibilityStore SHALL join against the appropriate typed index table and group by the attribute value.
 4. WHEN `count_executions` is called with a `group_by` field referencing a multi-value custom search attribute (KeywordList, Text), THE DsqlVisibilityStore SHALL return an error because multi-value index tables contain one row per element/token, which would produce incorrect group counts.
 5. THE DsqlVisibilityStore SHALL decode `ExecutionStatus` group-by values from SMALLINT back to the `Debug` format string (e.g., `"Running"`, `"Completed"`) to match the `InMemoryVisibilityStore` behavior.
-6. THE DsqlVisibilityStore SHALL use `DbClass::Projection` when acquiring connections.
+6. THE DsqlVisibilityStore SHALL acquire each connection for `DbClass::Read` in a call that a client waits for ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.11).
 7. THE DsqlVisibilityStore SHALL be instrumented with `tracing::instrument`.
 
 ### Requirement 14: Count from Rollup — count_from_rollup
@@ -270,7 +271,7 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 
 1. WHEN `count_from_rollup` is called, THE DsqlVisibilityStore SHALL query the `vis_rollup` table for all rows matching the `namespace_id` and `dimension` (encoded via `to_db_smallint()`).
 2. THE DsqlVisibilityStore SHALL sum the `counter` values to produce `total_count` and return individual `(value, counter)` pairs as `RollupCounter` groups.
-3. THE DsqlVisibilityStore SHALL use `DbClass::Projection` when acquiring connections.
+3. THE DsqlVisibilityStore SHALL acquire each connection for `DbClass::Read` in a call that a client waits for ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.11).
 4. THE DsqlVisibilityStore SHALL be instrumented with `tracing::instrument`.
 
 ### Requirement 15: Get Row — get_row

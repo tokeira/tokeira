@@ -81,7 +81,7 @@ continue to read run state and do not read these projection tables.
 - **PendingNexusOperation**: A Nexus operation that has been scheduled but not yet reached a terminal state. Contains `operation_id`, `scheduled_event_id`, `schedule_to_close_timeout`, and `scheduled_at`.
 - **QueueKey**: Composite key identifying a dispatch queue: `namespace_id`, `task_queue`, `task_kind`, `deployment`, `build_id`.
 - **ShardId**: A `u32` shard identifier. Stored as UUID in DSQL via `DsqlRunRepository::shard_id_to_uuid`.
-- **DbClass**: Enumerated workload class for connection budget prioritization. All methods in this spec use `DbClass::Read`.
+- **DbClass**: Enumerated workload class, by which the connection director admits operations. Any class takes any free connection, and while every connection is in use the classes take turns ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12). All methods in this spec use `DbClass::Read`.
 - **Codec**: The `tokeira-storage/src/dsql/codec.rs` module providing postcard-based `encode`/`decode` helpers for all BYTEA column types.
 - **StickyAffinity**: Binding a run to a specific worker for cache-local dispatch. Contains `worker_identity` and `expires_at`.
 - **DispatchableWorkflowTask**: Return type for workflow dispatch queries. Contains `run_key`, `queue`, `logical_seq`, `sticky_preferred`, `sticky_expires_at`.
@@ -230,7 +230,7 @@ continue to read run state and do not read these projection tables.
 
 ### Requirement 12: Read Connection Class
 
-**User Story:** As a Tokeira developer, I want all side-table query methods to use `DbClass::Read` connections, so that read traffic does not compete with commit-path connections.
+**User Story:** As a Tokeira developer, I want all side-table query methods to use `DbClass::Read` connections, so that reads and commits wait in lines of their own, and neither can shut the other out.
 
 #### Acceptance Criteria
 

@@ -19,7 +19,7 @@ The design is shaped by DSQL's actual constraints — not by what PostgreSQL wou
 - **100 connections/second sustained rate, 1,000 burst**: rate-limited creation
 - **Single database per cluster**: all tables in the `public` schema for MVP
 
-The official `aurora-dsql-sqlx-connector` (v0.1.2) provides IAM token generation, SQLx-based async PostgreSQL connectivity, connection pooling with background token refresh, and OCC retry helpers. This design layers reservoir buffering, class-based budget allocation, rate-limited creation, and proactive expiry scanning on top of it.
+The official `aurora-dsql-sqlx-connector` (v0.1.2) provides IAM token generation, SQLx-based async PostgreSQL connectivity, connection pooling with background token refresh, and OCC retry helpers. This design layers reservoir buffering, class-based admission, rate-limited creation, and proactive expiry scanning on top of it.
 
 ### Phased Delivery
 
@@ -49,7 +49,7 @@ tokeira-storage/
 │   ├── metrics.rs                # Existing + new connection pool metrics
 │   ├── dsql/
 │   │   ├── mod.rs                # DsqlStore struct, feature gate
-│   │   ├── connection.rs         # DsqlConnectionDirector (reservoir + class budgets)
+│   │   ├── connection.rs         # DsqlConnectionDirector (reservoir + class admission)
 │   │   ├── reservoir.rs          # Reservoir channel, refiller, expiry scanner
 │   │   ├── rate_limiter.rs       # Token-bucket rate limiter for connection creation
 │   │   ├── migration.rs          # MigrationRunner (forward-only, checksum, dry-run)
@@ -127,7 +127,7 @@ graph TB
     end
 
     subgraph "DsqlConnectionDirector"
-        CB[Class Budget — per-DbClass semaphores]
+        CB[Class Admission — one pool, classes take turns]
         RES[Reservoir — async channel buffer]
         RL[Rate Limiter — token bucket]
         EXP[Expiry Scanner — proactive retirement]
@@ -150,7 +150,7 @@ graph TB
     EXP --> RES
 ```
 
-**Design rationale**: The official connector handles IAM token lifecycle and SQLx pool management. Tokeira layers reservoir buffering on top because the official connector's pool does not provide: (a) proactive connection pre-creation to avoid blocking on `acquire`, (b) class-based budget allocation for workload prioritization, (c) rate-limited creation respecting DSQL's 100/sec sustained limit across nodes, or (d) proactive expiry scanning with guard window before the 60-minute hard cutoff.
+**Design rationale**: The official connector handles IAM token lifecycle and SQLx pool management. Tokeira layers reservoir buffering on top because the official connector's pool does not provide: (a) proactive connection pre-creation to avoid blocking on `acquire`, (b) class-based admission, in which no kind of work can shut another out, (c) rate-limited creation respecting DSQL's 100/sec sustained limit across nodes, or (d) proactive expiry scanning with guard window before the 60-minute hard cutoff.
 
 ## Components and Interfaces
 
@@ -259,13 +259,13 @@ pub trait ConnectionDirector: Send + Sync {
 
 #### `DsqlConnectionDirector`
 
-Implements `ConnectionDirector` with `Permit = DsqlPermit`, adding reservoir buffering and class-based budgets.
+Implements `ConnectionDirector` with `Permit = DsqlPermit`, adding reservoir buffering and class-based admission.
 
 ```rust
 /// Production DSQL connection director with reservoir pattern.
 pub struct DsqlConnectionDirector {
     reservoir: Reservoir,
-    class_budgets: ClassBudgets,
+    admission: Arc<ClassAdmission>,
     rate_limiter: TokenBucketRateLimiter,
     metrics: ConnectionMetrics,
 }
@@ -288,7 +288,7 @@ pub struct DsqlPermit {
     connection: Option<PoolConnection<Postgres>>,
     created_at: Instant,
     max_lifetime: Duration,
-    _class_guard: OwnedSemaphorePermit,
+    _class_guard: ClassPermit,
     reservoir_return: mpsc::UnboundedSender<ReservoirEntry>,
 }
 
@@ -452,26 +452,20 @@ impl TokenBucketRateLimiter {
 }
 ```
 
-#### `ClassBudgets`
+#### `ClassAdmission`
 
 ```rust
-/// Per-DbClass semaphore-based connection budget allocation.
-pub struct ClassBudgets {
-    budgets: HashMap<DbClass, Arc<Semaphore>>,
-    total_budget: usize,
-}
+/// Admission of operations, by class, to the connections the node holds.
+pub struct ClassAdmission { /* in use per class, one line of waiters per class, the class served last */ }
 
-impl ClassBudgets {
-    pub fn new(allocations: &HashMap<DbClass, usize>) -> Self;
-
-    /// Acquire a permit for the given class.
-    /// Blocks until a permit is available.
-    pub async fn acquire(&self, class: DbClass) -> Result<OwnedSemaphorePermit>;
-
-    /// Reconfigure budgets at runtime without restart.
-    pub fn reconfigure(&self, allocations: &HashMap<DbClass, usize>);
+impl ClassAdmission {
+    /// Admitted at once while the node holds a connection that no admitted operation uses.
+    /// Otherwise waits for its class's turn.
+    pub async fn acquire(self: &Arc<Self>, class: DbClass, deadline: Option<Instant>) -> Result<ClassPermit>;
 }
 ```
+
+No class has an allocation, so there is nothing to configure. [dsql-healthy-connections](../dsql-healthy-connections/design.md) (component 5) specifies the turns and how long an operation waits.
 
 ### Phase 3: IAM Authentication
 
@@ -811,7 +805,7 @@ New metrics added to `tokeira-storage/src/metrics.rs`:
 | `tokeira_dsql_pool_connections_returned_total` | Counter | — | Connections returned to reservoir |
 | `tokeira_dsql_pool_rate_limiter_tokens` | Gauge | — | Available rate-limit tokens |
 | `tokeira_dsql_pool_rate_limiter_rate` | Gauge | — | Current sustained rate |
-| `tokeira_dsql_pool_class_budget_total` | Gauge | `class` | Allocated budget per class |
+| `tokeira_dsql_pool_class_budget_total` | Gauge | `class` | Connections the class may use: every connection the node holds |
 | `tokeira_dsql_pool_class_in_use` | Gauge | `class` | Current in-use count per class |
 | `tokeira_dsql_pool_class_waiters` | Gauge | `class` | Queued waiters per class |
 
@@ -882,15 +876,15 @@ The following properties are derived from the acceptance criteria prework analys
 
 **Validates: Requirements 9.1, 9.2**
 
-### Property 11: Class Budget Sum Invariant
+### Property 11: One Pool for Every Class
 
-*For any* set of per-class budget allocations configured on the `ClassBudgets`, the sum of all per-class limits SHALL equal the total connection budget. No individual class allocation SHALL be negative.
+*For any* number of connections held, an operation of any class SHALL be admitted at once while fewer operations are admitted than the node holds connections. This is Property 23 of [dsql-healthy-connections](../dsql-healthy-connections/design.md).
 
 **Validates: Requirements 10.2**
 
-### Property 12: Priority Degradation Ordering
+### Property 12: Classes Take Turns
 
-*For any* scenario where the total connection budget is exhausted, the `ClassBudgets` SHALL deny permits to lower-priority classes before higher-priority classes. Specifically, if `Maintenance` has available budget and `Control` does not, the system is in an invalid state. The priority order is: Control > Commit > Read > Projection > Maintenance.
+*For any* scenario where every connection the node holds is in use, the classes with waiters SHALL take turns in the cycle Control, Commit, Read, Projection, Maintenance, with Projection in every second round. This is Property 25 of [dsql-healthy-connections](../dsql-healthy-connections/design.md).
 
 **Validates: Requirements 10.3**
 
@@ -917,7 +911,7 @@ The following properties are derived from the acceptance criteria prework analys
 | Connection creation fails (IAM) | Log error, continue using existing connections | Auto-recovery when IAM token refresh succeeds |
 | Connection broken during use | Discard on return, signal refiller | Auto-recovery via refiller |
 | Rate limiter exhausted | Block until tokens refill | Auto-recovery after token refill interval |
-| Class budget exhausted | Block for high-priority classes; deny for low-priority under degradation | Auto-recovery when permits are returned |
+| Every connection in use | An operation of any class waits for its class's turn; none is refused for its class | Auto-recovery as connections free |
 | DSQL hard cutoff reached (should not happen) | Connection forcibly closed by server; discard and log error | Guard window prevents this; if it occurs, increase guard_window config |
 | All connections expired simultaneously | Reservoir drains; refiller creates new connections rate-limited | Jitter prevents this; if it occurs, increase jitter range |
 
@@ -967,8 +961,7 @@ Property-based tests use `proptest` (already a dev-dependency in `tokeira-storag
 7. **Rate Limiter Token Bucket** (Property 10): Generate random sequences of acquire calls with varying timing and verify the rate is never exceeded.
    - Tag: `Feature: dsql-schema-connection, Property 10: Rate limiter token bucket invariant`
 
-8. **Class Budget Sum Invariant** (Property 11): Generate random per-class allocations and verify they sum to the total budget.
-   - Tag: `Feature: dsql-schema-connection, Property 11: Class budget sum invariant`
+8. **One Pool, Classes Take Turns** (Properties 11 and 12): The tests of Properties 23 and 25 of [dsql-healthy-connections](../dsql-healthy-connections/design.md) cover both.
 
 ### Unit Tests (Example-Based)
 
@@ -991,7 +984,7 @@ Integration tests require a live DSQL cluster and are gated behind a `dsql-integ
 - **Connection reservoir** (Req 8.1–8.7): Start the reservoir against a real DSQL cluster and verify connections are pre-created and checkouts succeed.
 - **Connection lifecycle** (Req 11.1–11.5): Verify connections are retired before the 60-minute cutoff.
 - **IAM authentication** (Req 12.1–12.3): Verify connections authenticate successfully with IAM tokens.
-- **Priority degradation** (Property 12): Exhaust the connection budget and verify class-based degradation ordering.
+- **Turns** (Property 12): Use every connection and verify that the waiting classes take turns.
 
 ### Test Organization
 

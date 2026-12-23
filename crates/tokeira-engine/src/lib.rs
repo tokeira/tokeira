@@ -71,6 +71,8 @@ use chasm_extensions::{
 #[cfg(feature = "chasm-extensions")]
 pub use chasm_extensions::{EngineBuilder, NodeBuilder};
 
+#[cfg(test)]
+mod client_class_tests;
 mod connection;
 pub mod correlation_format;
 #[cfg(all(test, feature = "dsql-integration"))]
@@ -1424,6 +1426,7 @@ async fn start_embedded_dsql(
                     connection_endpoint.clone(),
                     extensions,
                     None,
+                    tokeira_runtime::construction::RuntimeConstruction::default(),
                 ) => result.map_err(embedded_stack_error),
             }
         })
@@ -3421,6 +3424,7 @@ async fn build_and_serve(
                 endpoint,
                 extensions,
                 peer,
+                tokeira_runtime::construction::RuntimeConstruction::default(),
             )
             .await
         }
@@ -3493,6 +3497,7 @@ async fn build_dsql_stack(
     endpoint: String,
     extensions: ChasmExtensions,
     peer: Option<tokeira_edge::grpc::workflow_offer::PeerOfferEndpoint>,
+    construction: tokeira_runtime::construction::RuntimeConstruction,
 ) -> Result<ConstructedStack> {
     let (director, run_repository, projection_log, worker_deployment_repository, _migration_runner) =
         dsql_store.into_parts();
@@ -3546,9 +3551,13 @@ async fn build_dsql_stack(
         projection_log,
         visibility_store.clone(),
         {
-            let visibility_store = visibility_store.clone();
-            move || visibility_store.clone()
+            // No client waits for the projectors or the repair scan. One form for
+            // them all, so they share its stripes' locks.
+            let writer = visibility_store.writer();
+            move || writer.clone()
         },
+        // A client does wait for the row its activity's call writes.
+        Arc::new(visibility_store),
         Some(endpoint),
         chasm_node_repo,
         false,
@@ -3558,7 +3567,7 @@ async fn build_dsql_stack(
         peer,
         // DSQL stores judge their deadlines on the host's clock.
         system_clock(),
-        tokeira_runtime::construction::RuntimeConstruction::default(),
+        construction,
     )
     .await
 }
@@ -3643,7 +3652,8 @@ async fn build_in_memory_stack_with_construction(
     // no-hook fixtures retain the production repository type and forwarding cost.
     macro_rules! build {
         ($run_repository:expr, $deployments:expr, $compute:expr, $queues:expr,
-         $provenance:expr, $log:expr, $chasm:expr, $visibility:expr, $sink:expr) => {
+         $provenance:expr, $log:expr, $chasm:expr, $visibility:expr, $sink:expr,
+         $client_sink:expr) => {
             build_service_stack_with_storage(
                 transport,
                 effective_config,
@@ -3656,6 +3666,7 @@ async fn build_in_memory_stack_with_construction(
                 $log,
                 $visibility,
                 $sink,
+                $client_sink,
                 None,
                 $chasm,
                 recover_self_assigned_shard,
@@ -3689,6 +3700,17 @@ async fn build_in_memory_stack_with_construction(
                 ),
             ) as Arc<dyn WorkerComputeRepository>
         });
+        let queries = tokeira_projection::test_hooks::HookedVisibility::new(
+            visibility_store.clone(),
+            hook.clone(),
+        );
+        let sink = move || {
+            tokeira_projection::test_hooks::HookedVisibility::new(
+                VisibilitySink::new(visibility_store.clone()),
+                hook.clone(),
+            )
+        };
+        let client_sink = Arc::new(sink());
         // Keep the additional monomorphization off the caller's stack; only
         // an instrumented fixture pays for boxing this construction future.
         return Box::pin(build!(
@@ -3699,22 +3721,17 @@ async fn build_in_memory_stack_with_construction(
             Arc::new(repository.clone()),
             repository,
             chasm,
-            tokeira_projection::test_hooks::HookedVisibility::new(
-                visibility_store.clone(),
-                hook.clone()
-            ),
-            {
-                let visibility_store = visibility_store.clone();
-                move || {
-                    tokeira_projection::test_hooks::HookedVisibility::new(
-                        VisibilitySink::new(visibility_store.clone()),
-                        hook.clone(),
-                    )
-                }
-            }
+            queries,
+            sink,
+            client_sink
         ))
         .await;
     }
+    let sink = {
+        let visibility_store = visibility_store.clone();
+        move || VisibilitySink::new(visibility_store.clone())
+    };
+    let client_sink = Arc::new(sink());
     build!(
         Arc::new(store.clone()),
         worker_deployment_repository,
@@ -3723,11 +3740,9 @@ async fn build_in_memory_stack_with_construction(
         worker_task_provenance,
         store,
         chasm_node_repo,
-        visibility_store.clone(),
-        {
-            let visibility_store = visibility_store.clone();
-            move || VisibilitySink::new(visibility_store.clone())
-        }
+        visibility_store,
+        sink,
+        client_sink
     )
     .await
 }
@@ -3740,8 +3755,8 @@ const VISIBILITY_REPAIR_INTERVAL: std::time::Duration = std::time::Duration::fro
 const CHASM_REBUILD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Authorization evidence is derived from task deadlines, so cleanup needs no
-/// operator TTL. One bounded batch per tick prevents expired rows from
-/// monopolizing the shared DSQL connection budget.
+/// operator TTL. One bounded batch per tick keeps each cleanup short, so it soon
+/// gives its DSQL connection back however many rows have expired.
 const WORKER_TASK_PROVENANCE_CLEANUP_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(30);
 const WORKER_TASK_PROVENANCE_CLEANUP_BATCH: usize = 256;
@@ -3909,6 +3924,12 @@ fn spawn_chasm_timer_sweeper(
     });
 }
 
+/// Build the services over one node's storage.
+///
+/// Visibility comes in three handles, by who waits for what is done with it. Clients wait
+/// for `visibility_query_store`, their lists, counts and look-ups, and for `client_sink`,
+/// which writes the row of an activity or component within the call that changed it. No
+/// client waits for `projection_sink`, which the projectors and the repair scan use.
 async fn build_service_stack_with_storage<R, L, S, V, F>(
     transport: StackTransport,
     effective_config: Arc<TokeiraConfig>,
@@ -3921,6 +3942,7 @@ async fn build_service_stack_with_storage<R, L, S, V, F>(
     projection_log: L,
     visibility_query_store: V,
     projection_sink: F,
+    client_sink: Arc<dyn ProjectionSink>,
     dsql_endpoint: Option<String>,
     chasm_node_repo: Arc<dyn tokeira_storage::ChasmNodeRepository>,
     recover_self_assigned_shard: bool,
@@ -4812,7 +4834,7 @@ where
         // visibility worker, so both archetypes land in one logical index.
         let chasm_visibility_sink =
             Arc::new(tokeira_runtime::chasm::ProjectionVisibilitySink::new(
-                Arc::new(projection_sink()),
+                client_sink,
                 effective_config.infrastructure.placement.partition_count,
             ));
         let mut chasm_engine = tokeira_runtime::chasm::ChasmEngine::new(

@@ -205,3 +205,27 @@ async fn failed_hydration_is_reported_and_stale_refresh_cannot_erase_local_write
     );
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_parked_refresh_gives_way_to_cancellation_and_keeps_the_view() -> Result<()> {
+    let repository = Arc::new(ReloadRepository {
+        inner: InMemoryStore::default(),
+        fail: AtomicBool::new(false),
+        captured: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+        pause: AtomicBool::new(false),
+    });
+    let cache = Arc::new(RepositoryBackedNamespaceCache::new(repository.clone()));
+    cache.hydrate().await?;
+    cache.create(ResolvedNamespace::active("kept")).await?;
+    repository.pause.store(true, Ordering::SeqCst);
+    let cancel = CancellationToken::new();
+    let refresh = cache.clone().spawn_refresh(cancel.clone());
+    repository.captured.notified().await;
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), refresh)
+        .await
+        .expect("the parked listing gives way to cancellation")?;
+    assert!(cache.snapshot.read().await.by_name.contains_key("kept"));
+    Ok(())
+}

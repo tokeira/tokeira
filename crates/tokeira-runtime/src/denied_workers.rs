@@ -14,7 +14,8 @@ use tokio::time::{Duration, Instant};
 /// How long a worker gets nothing after it has said that it is stopping.
 const DENIED_FOR: Duration = Duration::from_secs(30);
 
-/// A set over this size forgets the worker that stopped first.
+/// A set over this size forgets the worker that stopped first, whose time is the
+/// closest to its end.
 const MAX_DENIED: usize = 10_000;
 
 /// A worker on the one task queue that it stopped polling.

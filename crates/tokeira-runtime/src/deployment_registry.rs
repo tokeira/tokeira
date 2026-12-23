@@ -1563,8 +1563,16 @@ impl DeploymentRegistry {
                 .routing_cache
                 .lock()
                 .expect("routing cache lock poisoned");
+            // While a refresh runs, and for a second after one has failed, callers get
+            // the listing before it. That refresh can have read before the change, so
+            // it can't settle the doubt either. A listing that has been overtaken needs
+            // nothing more: its callers got it before that, so the read that replaces
+            // it finds the change that they doubt it for.
             if let Some(entry) = cache.namespaces.get_mut(&namespace_id)
-                && entry.last_admitted == doubted.sequence
+                && entry
+                    .last_good
+                    .as_ref()
+                    .is_some_and(|held| held.sequence == doubted.sequence && !held.invalidated())
             {
                 entry.invalidate();
             }

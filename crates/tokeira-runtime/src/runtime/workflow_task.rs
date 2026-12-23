@@ -5735,4 +5735,4 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 #[path = "workflow_start_prepared_tests.rs"]
-mod prepared_tests;
+pub(super) mod prepared_tests;

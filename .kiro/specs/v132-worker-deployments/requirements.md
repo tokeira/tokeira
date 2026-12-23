@@ -628,7 +628,13 @@ each version started serving traffic and why a requested update failed.
     tasks. THE runtime SHALL refuse the query as having no workers only if
     that home answers that there were none
     (`service/matching/task_queue_partition_manager.go:2418-2449 @ v1.32.0`).
-16. WHEN a worker of a version polls a sticky queue for activities or Nexus
+16. IF a worker adds a task queue to a version while the homes are asked, THEN
+    THE registry SHALL ask once more, about that queue and about every
+    version that still lacks an answer. An answer to the second question
+    SHALL count as one to the first. THE registry SHALL NOT ask a third time,
+    and SHALL treat what is still open as a home that does not answer. One
+    request therefore waits at most four seconds for the homes.
+17. WHEN a worker of a version polls a sticky queue for activities or Nexus
     tasks, or polls its own queue for the server's commands, THE edge SHALL
     have the poll wait for that queue's unversioned tasks, because only a normal
     task queue keeps tasks for each version. THE runtime SHALL still start an
@@ -639,12 +645,6 @@ each version started serving traffic and why a requested update failed.
     the poll wait for that version's tasks only. The credentials are checked
     against the normal queue that the poll names, so they don't cover what others
     put on the queue that it polls. v1.32.0 has no such credentials.
-16. IF a worker adds a task queue to a version while the homes are asked, THEN
-    THE registry SHALL ask once more, about that queue and about every
-    version that still lacks an answer. An answer to the second question
-    SHALL count as one to the first. THE registry SHALL NOT ask a third time,
-    and SHALL treat what is still open as a home that does not answer. One
-    request therefore waits at most four seconds for the homes.
 
 ### Requirement 11: Version compute status
 
@@ -1050,11 +1050,13 @@ so that traffic and pinned workflow notifications agree.
     every other node of the placement, all at the same time, and SHALL answer the
     caller without waiting for them. THE node SHALL tell one that doesn't answer
     again after a second, three times in all. A node that is told SHALL read the
-    stored routing before it routes another task of the namespace. IF a node hears
-    nothing, THEN it SHALL follow at the next poll of a named version or at
-    discovery, within about six seconds. For example, node A stores that green is
-    current while tasks for blue wait on node B. Green's waiting poll on node B
-    gets one at once
+    stored routing at once, also when no task waits there, and SHALL route by it
+    from then on. IF that read outlasts the half second that the message may take,
+    THEN THE node SHALL finish it, and starts and polls that need the routing SHALL
+    wait for it instead of being refused. IF a node hears nothing, THEN it SHALL
+    follow at the next poll of a named version or at discovery, within about six
+    seconds. For example, node A stores that green is current while tasks for blue
+    wait on node B. Green's waiting poll on node B gets one at once
     (`service/matching/matching_engine.go:2200-2350` and
     `service/matching/user_data_manager.go:211-218,294-350,579-663 @ v1.32.0`).
 23. WHEN a task arrives on a queue within two seconds after the queue's routing

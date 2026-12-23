@@ -358,6 +358,62 @@ async fn callers_that_doubt_one_listing_share_one_read() {
     assert_eq!(store.listings.load(Ordering::Relaxed), before + 1);
 }
 
+// While a refresh runs, and for a second after one has failed, callers get the
+// listing before it. A caller that doubts that one must not get it again, nor what
+// the refresh read before the change.
+#[tokio::test(start_paused = true)]
+async fn a_doubted_listing_is_read_again_although_a_refresh_runs_or_has_failed() {
+    for failed in [false, true] {
+        let store = Arc::new(ReactivationStore {
+            allow_writes: true,
+            ..Default::default()
+        });
+        let ns = NamespaceId::new();
+        let [registry, other] =
+            [(); 2].map(|()| DeploymentRegistry::new(store.clone(), WorkerRegistry::default()));
+        register(&registry, ns, &[("blue", "q"), ("green", "q")]).await;
+        let held = registry.workflow_task_listing(ns, "q").await.unwrap();
+        tokio::time::advance(ROUTING_CACHE_TTL).await;
+        store.pause_listing.store(true, Ordering::Relaxed);
+        let refresh = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.workflow_task_listing(ns, "q").await }
+        });
+        store.captured.notified().await;
+        other
+            .set_current_version(set_current_cmd(ns, "d", Some("green"), None))
+            .await
+            .unwrap();
+        if failed {
+            store.fail_listing.store(true, Ordering::Relaxed);
+            store.resume.notify_one();
+            while !refresh.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            store.fail_listing.store(false, Ordering::Relaxed);
+        }
+
+        let doubted = registry.workflow_task_listing(ns, "q").await.unwrap();
+        assert_eq!(doubted.sequence(), held.sequence(), "failed: {failed}");
+        let before = store.listings.load(Ordering::Relaxed);
+        let current = async || {
+            let listing = registry.routing_after(ns, &doubted).await.unwrap();
+            listing.workflow_routing("q").current_version
+        };
+        let green = |current: Option<WorkerDeploymentVersionKey>| {
+            current.is_some_and(|version| version.build_id == BuildId("green".into()))
+        };
+        assert!(green(current().await), "failed: {failed}");
+        if !failed {
+            store.resume.notify_one();
+        }
+        refresh.await.unwrap().unwrap();
+        assert!(green(current().await), "failed: {failed}");
+        assert!(green(answer(&registry, ns, "q").await.current_version));
+        assert_eq!(store.listings.load(Ordering::Relaxed), before + 1);
+    }
+}
+
 fn cancel_request() -> crate::NexusTaskRequest {
     crate::NexusTaskRequest::CancelOperation {
         service: "service".into(),

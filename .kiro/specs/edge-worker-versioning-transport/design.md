@@ -43,10 +43,11 @@ the edge handles sticky queue delivery, outstanding polls and an optional
 final heartbeat concurrently. A slow or failed heartbeat cannot prevent
 poll cancellation (`service/frontend/workflow_handler.go:3018-3064 @ v1.32.0`).
 The broker denies sticky deliveries by namespace, sticky queue and worker
-identity. It forgets a worker after thirty seconds, and the one that stopped
-first when it holds 10,000, as v1.32.0 does
-(`service/matching/matching_engine.go:84-90 @ v1.32.0`). The normal queue selects workflow and activity polls by default
-and selects Nexus only when requested.
+identity. It forgets a worker after thirty seconds and holds at most 10,000, as
+v1.32.0 does (`service/matching/matching_engine.go:84-90 @ v1.32.0`). A new one
+over that limit takes the place of the worker that stopped first. The normal
+queue selects workflow and activity polls by default and selects Nexus only when
+requested.
 
 A sticky queue has one home, the node that decides whether a task goes
 there. The home needs a poll of the queue that waits or is less than ten

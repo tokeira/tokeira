@@ -14,7 +14,7 @@
 //! stored before anyone is told, and a node that can't be reached goes by it at its
 //! next read. That is why the sender gives up after a few attempts.
 
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use tokeira_proto::internal::runtime::FollowRoutingRequest;
 use tokeira_runtime::TokeiraRuntime;
@@ -41,8 +41,8 @@ pub(super) const FOLLOW_PATH: &str =
 /// nothing to correct.
 const ATTEMPTS: usize = 3;
 
-/// The pause before nodes that didn't answer are told again. By the second attempt
-/// they no longer go by anything that they read before the change.
+/// The pause before nodes that didn't answer are told again. It gives a slow read or
+/// a lost connection time to recover.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 impl RemotePollRecords {
@@ -113,18 +113,31 @@ async fn tell((channel, authorization): Peer, namespace_id: NamespaceId) -> Resu
 
 /// Follow a change that another node stored. The sender tells this node again if
 /// the routing can't be read now.
+///
+/// The runtime owns the work, because the offer gate drops this call after half a
+/// second and a slow read must outlast that. The node has nothing else to go by
+/// until the read ends. A dropped read counts as a failed one, and for a second
+/// after that the node would refuse the namespace's polls.
 pub(super) async fn accept<R: RunRepository + 'static>(
-    runtime: &TokeiraRuntime<R>,
+    runtime: &Arc<TokeiraRuntime<R>>,
     request: FollowRoutingRequest,
 ) -> Result<(), Status> {
     let namespace_id = Uuid::from_slice(&request.namespace_id)
         .map(NamespaceId)
         .map_err(|_| Status::invalid_argument("malformed notice of a routing change"))?;
-    runtime
-        .follow_new_routing(namespace_id)
-        .await
-        .map_err(|error| {
-            tracing::warn!(?error, "failed to follow a routing change of another node");
-            Status::unavailable("the new routing can't be read")
-        })
+    let runtime = runtime.clone();
+    let shutdown = runtime.shutdown_handle();
+    let cancel = shutdown.cancellation_token();
+    let stopping = || Status::unavailable("this node is stopping");
+    let following = shutdown.spawn(async move {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(stopping()),
+            followed = runtime.follow_new_routing(namespace_id) => followed.map_err(|error| {
+                tracing::warn!(?error, "failed to follow a routing change of another node");
+                Status::unavailable("the new routing can't be read")
+            }),
+        }
+    });
+    following.await.unwrap_or_else(|_| Err(stopping()))
 }

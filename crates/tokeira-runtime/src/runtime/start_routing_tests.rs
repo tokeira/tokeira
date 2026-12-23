@@ -54,9 +54,21 @@ impl<R: RunRepository + 'static> Fixture<R> {
         repo: Arc<R>,
         clock: Arc<dyn tokeira_clock::Clock>,
     ) -> Self {
+        let deployments = store.clone();
+        Self::with_deployments(store, repo, clock, deployments)
+    }
+
+    /// [`Self::over`] for a node that reaches the worker deployments through
+    /// `deployments`.
+    pub(super) fn with_deployments(
+        store: Arc<InMemoryStore>,
+        repo: Arc<R>,
+        clock: Arc<dyn tokeira_clock::Clock>,
+        deployments: Arc<dyn WorkerDeploymentRepository>,
+    ) -> Self {
         let runtime = Arc::new(
             discovery_tests::runtime_over(repo, clock)
-                .with_worker_deployment_repository(store.clone()),
+                .with_worker_deployment_repository(deployments),
         );
         Self {
             registry: runtime.deployment_registry().unwrap(),

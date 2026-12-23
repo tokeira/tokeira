@@ -13,8 +13,10 @@ use crate::{
         completion_inline_tests::completion,
         discovery_tests,
         start_routing_tests::{Fixture, Poll, build_of, delivered, run_by, settle},
+        workflow_task::{prepared_tests::GatedDeployments, route_activity_task_queue},
     },
 };
+use std::sync::atomic::Ordering;
 use tokeira_kernel::VersioningBehavior;
 use tokeira_storage::{DeploymentTaskQueueType, InMemoryStore};
 use tokeira_types::{bundle_for_partition, execution_home_bundle, workflow_queue_partition};
@@ -208,6 +210,42 @@ async fn an_activity_routed_before_the_change_follows_it_when_it_arrives() {
     settle().await;
     assert_eq!(home.waiting(Some("green")).await, 1);
     assert_eq!(home.waiting(None).await, 0);
+    stop([home, other]).await;
+}
+
+// A node that only owns runs has no waiting task to move. It still offers tasks to
+// the homes of their queues, which take them as they come.
+#[tokio::test(start_paused = true)]
+async fn a_node_without_a_queue_routes_by_another_nodes_change_once_it_is_told() {
+    let [home, other] = nodes().await;
+    home.register("green", ACTIVITY).await;
+    let run_key = independent_activity(&home, "pinned").await;
+    let deployments = GatedDeployments::open(home.store.clone());
+    let owner = Fixture::with_deployments(
+        home.store.clone(),
+        home.store.clone(),
+        tokeira_clock::system_clock(),
+        deployments.clone(),
+    );
+    let state = owner.state(run_key).await;
+    let registry = owner.runtime.deployment_registry();
+    let route = async || {
+        let activity = &state.activities["activity"];
+        let queue = activity_dispatch_task(run_key, &state, activity).queue;
+        let routed = route_activity_task_queue(registry.as_ref(), &state, queue, 0).await;
+        routed.unwrap().0.build_id
+    };
+    assert_eq!(route().await, None);
+
+    other.set_current(Some("green")).await;
+    follow(&owner).await;
+    let queues = owner.runtime.broker();
+    let queues = queues.routed_task_queues(owner.queue.namespace_id).await;
+    assert!(queues.is_empty(), "{queues:?}");
+    // What it routes next can't wait for another read.
+    deployments.closed.store(true, Ordering::SeqCst);
+    assert_eq!(route().await, Some(BuildId("green".into())));
+    discovery_tests::stop(&owner.runtime).await;
     stop([home, other]).await;
 }
 

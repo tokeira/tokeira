@@ -50,6 +50,10 @@ where
         };
         // Nexus tasks watch the listing, so for them this is enough.
         registry.invalidate_routing(namespace_id);
+        // A node without a waiting task still routes the tasks of the runs that it
+        // owns. An activity's route takes the listing at hand while the next one is
+        // being read, so without this read the first ones would go by the old routing.
+        registry.routing_after_local_writes(namespace_id).await?;
         let queue = |task_queue, task_kind| QueueKey {
             namespace_id,
             task_queue,

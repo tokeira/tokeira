@@ -886,19 +886,23 @@ partitions wait for it there
 `service/matching/user_data_manager.go:294-350,579-663 @ v1.32.0`). Tokeira
 stores the change first. The node then sends one small message, `FollowRouting`,
 to every other node of the placement at the same time. The message names only the
-namespace. A node that gets it drops the routing it had read and takes the first
-step above for every queue of the namespace that has waiting tasks. Nodes without
-any need the message too, because they own runs and offer tasks.
+namespace. A node that gets it drops the routing it had read, reads it again and
+takes the first step above for every queue of the namespace that has waiting
+tasks. A node without any reads it too, because it can own runs and offer their
+tasks.
 
 The message goes through the gate, credentials and limits of a workflow task
-offer. It writes nothing, and one that comes twice or late does no harm. A node
-that doesn't answer in two seconds is told again a second later, three times in
-all. By then nothing it read before the change is still in use, so only tasks
-that already wait there are late, and discovery brings those to their version
-within about six seconds. A node of an earlier release doesn't know the message
-and follows in the same way. Setting the current or ramping version, deleting a
-version and the first poll of a version on a queue send it. There is no timer and
-no extra commit.
+offer, so a node has half a second to answer. A slow read outlasts that: the
+node's runtime owns it, and starts and polls that need the routing wait for it
+instead of being refused. It ends with the read or when the node stops. The
+message writes nothing, and one that comes twice or late does no harm. The sender
+waits at most two seconds for a node that says nothing at all. It tells a node
+that didn't answer again a second later, three times in all. A node that never
+hears of the change reads the routing again at its next poll of a named version,
+and discovery brings the tasks that wait there to their version within about six
+seconds. A node of an earlier release doesn't know the message and follows in the
+same way. Setting the current or ramping version, deleting a version and the first
+poll of a version on a queue send it. There is no timer and no extra commit.
 
 A worker that caches a run is offered its tasks on its own queue. Matching
 sends such a task back to the normal queue when the workflow's version differs

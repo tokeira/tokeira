@@ -21,7 +21,7 @@ use tokeira_runtime::{
     DeleteVersion, DeploymentRegistry, LaneConfig, RegisterPolledDeployment, RegistryError,
     TimerScannerConfig, WorkerRegistry, WorkerVersionQueue, WorkflowTimeoutScannerConfig,
 };
-use tokeira_storage::InMemoryStore;
+use tokeira_storage::{InMemoryStore, WorkerDeploymentRepository};
 use tokeira_types::{
     BundleOwner, DeploymentId, NodeEndpoint, PlacementConfig, RoutingSnapshot, ShardEpoch, ShardId,
     TaskQueueName, WorkerIdentity, WorkerTaskClass,
@@ -398,6 +398,15 @@ pub(in crate::grpc) fn runtime(
     store: &Arc<InMemoryStore>,
     placement: u32,
 ) -> Arc<TokeiraRuntime<InMemoryStore>> {
+    runtime_with(store, placement, store.clone())
+}
+
+/// [`runtime`] for a node that reaches the worker deployments through `deployments`.
+pub(in crate::grpc) fn runtime_with(
+    store: &Arc<InMemoryStore>,
+    placement: u32,
+    deployments: Arc<dyn WorkerDeploymentRepository>,
+) -> Arc<TokeiraRuntime<InMemoryStore>> {
     Arc::new(
         TokeiraRuntime::new(
             store.clone(),
@@ -407,7 +416,7 @@ pub(in crate::grpc) fn runtime(
             WorkflowTimeoutScannerConfig::default(),
         )
         .with_queue_placement(placement, placement)
-        .with_worker_deployment_repository(store.clone()),
+        .with_worker_deployment_repository(deployments),
     )
 }
 

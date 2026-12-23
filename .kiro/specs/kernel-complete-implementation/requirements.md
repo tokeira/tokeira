@@ -290,7 +290,7 @@ After execution validation, a nonempty run ID selects that run, and an empty one
 
 #### Acceptance Criteria
 
-1. WHEN a matching open run receives its first cancel request, THE Kernel SHALL record the request ID for deduplication.
+1. WHEN a matching open run receives its first cancel request from another run, THE Kernel SHALL record the request ID, which proves the delivery to that run. WHEN the request is a client's, THE Kernel SHALL record none, since criterion 8 answers a repeat.
 2. WHEN cancellation is first requested, THE Kernel SHALL append or buffer `WorkflowExecutionCancelRequested` with the reason and any external initiator.
 3. WHEN cancellation is first requested on a runnable workflow without a pending task, THE Kernel SHALL schedule one.
 4. WHEN a Cancel command is received and a WFT is already pending, THE Kernel SHALL NOT schedule a second workflow task.
@@ -578,7 +578,7 @@ After execution validation, a nonempty run ID selects that run, and an empty one
 
 #### Acceptance Criteria
 
-1. WHEN execution options change or attachments are recorded, THE Kernel SHALL record the request ID. An unchanged request without attachments returns a no-op.
+1. WHEN execution options change or attachments are recorded, THE Kernel SHALL emit no RequestDedupeOp. An unchanged request without attachments returns a no-op, and so does one that attaches a start's request ID which the run already records for a start or an update.
 2. WHEN the request changes the run, THE Kernel SHALL record `WorkflowExecutionOptionsUpdated` with the applicable changes.
 3. WHEN an UpdateExecutionOptions command is received, THE Kernel SHALL update the relevant fields (versioning_override, completion_callbacks) on WorkflowState.
 4. WHEN an UpdateExecutionOptions command is received for a missing run, THE Kernel SHALL reject with MissingRun.

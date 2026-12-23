@@ -1366,11 +1366,18 @@ reused id never starts a second run.
    SHALL apply its policies to the run that is current then. It SHALL do so for at most
    eight rounds in all, and SHALL then have started nothing and fail with `UNAVAILABLE`,
    which for an update-with-start is the start's error, beside an aborted update.
-   `1.32.0` fails such a start with `UNAVAILABLE` at its first loss, and makes the call
-   again: twice at each of the three levels that criterion 5 names
-   (`service/history/handler.go:2281-2302`;
-   `service/history/api/multioperation/api.go:344-353`;
-   `common/util.go:356-374 @ v1.32.0`). A `USE_EXISTING` start that attaches to a
+   `1.32.0` fails a `StartWorkflowExecution` with `UNAVAILABLE` at its first loss, and
+   makes the call again: twice at each of the three levels that criterion 5 names
+   (`service/history/handler.go:2281-2302 @ v1.32.0`). An update-with-start whose create
+   the store refuses fails there at once, with `UNKNOWN`. The store's error stays inside
+   the call's own, where the handler doesn't convert it and the retry doesn't recognise it
+   (`service/history/api/multioperation/api.go:344-353, 399-418`;
+   `common/util.go:356-374 @ v1.32.0`). `1.32.0` repeats the call only if the start's
+   error is already `UNAVAILABLE`, for example when the run that it was to terminate
+   closed first (`service/history/api/startworkflow/api.go:557-561 @ v1.32.0`).
+   Tokeira deliberately treats both calls alike. The refused start has written nothing,
+   so another round is safe, and `UNAVAILABLE` tells the caller that it can try again,
+   which `UNKNOWN` doesn't. A `USE_EXISTING` start that attaches to a
    running workflow which closes first has lost it too, so the reuse policy decides
    (`service/history/api/startworkflow/api.go:728-730, 761-782 @ v1.32.0`). For example,
    a start with `USE_EXISTING` and `ALLOW_DUPLICATE` finds the workflow running, and the

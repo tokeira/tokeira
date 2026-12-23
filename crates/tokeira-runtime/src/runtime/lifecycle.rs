@@ -44,11 +44,18 @@ const IMMEDIATE_ROUNDS: u32 = 5;
 /// The rounds in which a start or an update-with-start may lose the workflow's
 /// current run to another call, before it answers `UNAVAILABLE`.
 ///
-/// v1.32.0 answers the first loss so (`service/history/handler.go:2281-2302 @
+/// v1.32.0 answers a start's first loss so (`service/history/handler.go:2281-2302 @
 /// v1.32.0`) and makes the call again, twice at each of three levels
 /// (`service/history/fx.go:264-268`; `common/resource/fx.go:328-334`;
 /// `service/frontend/fx.go:386-391`; `common/util.go:45-56 @ v1.32.0`). Each round
 /// here reads the current run anew, as such a repeated call does.
+///
+/// An update-with-start gets the same rounds by choice. v1.32.0 fails it at once,
+/// with `UNKNOWN`, when the store refuses its create: the store's error stays inside
+/// the call's own, where nothing converts it or knows it for one to repeat
+/// (`service/history/api/multioperation/api.go:344-353, 399-418`;
+/// `common/util.go:356-374 @ v1.32.0`). A refused create has written nothing, so
+/// another round is as safe as a start's.
 const START_ROUNDS: usize = 8;
 
 fn workflow_deletion_termination(request: &DeleteWorkflowRequest) -> TerminateRequest {
@@ -1637,7 +1644,9 @@ where
                         // v1.31.0 checks the count before closing
                         // (`signal_workflow_util.go:53-70 @ v1.31.0`): a run at the
                         // limit goes on to the kernel, whose refusal answers
-                        // (`signal-update-limits` criterion 2.3).
+                        // (`signal-update-limits` criterion 2.3). The lane claim isn't
+                        // spent here, so the signal keeps its place in the run's
+                        // queue while the check for a repeat reads the store.
                         if state
                             .pending_workflow_task
                             .as_ref()

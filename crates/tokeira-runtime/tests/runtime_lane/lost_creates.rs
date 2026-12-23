@@ -782,7 +782,10 @@ async fn create_lost_in_a_late_round_is_answered_from_its_winner() -> Result<()>
 /// of three levels, so the eighth loss is the caller's
 /// (`service/history/handler.go:2281-2302`; `service/history/fx.go:264-268`;
 /// `common/resource/fx.go:328-334`; `service/frontend/fx.go:386-391`;
-/// `common/util.go:45-56 @ v1.32.0`).
+/// `common/util.go:45-56 @ v1.32.0`). An update-with-start gets the same rounds and
+/// answer by choice: v1.32.0 fails it at its first refused create
+/// (`service/history/api/multioperation/api.go:344-353, 399-418`;
+/// `common/util.go:356-374 @ v1.32.0`).
 #[tokio::test(start_paused = true)]
 async fn start_is_tried_eight_times() -> Result<()> {
     for call in [Call::Start, Call::UpdateWithStart] {

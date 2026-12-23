@@ -635,7 +635,9 @@ counts as a round: a refused create, a refused replacement, and a running workfl
 closes or changes before `apply_start_on_conflict_options` attaches to it. The last loss
 answers `UNAVAILABLE`, as a status for a start and as `MultiOperationError::StartLost`
 for an update-with-start. The edge doesn't repeat either one, so the rounds aren't
-multiplied.
+multiplied. Giving an update-with-start the same rounds and the same answer as a start is
+a deliberate difference from `1.32.0`, which fails it at once with `UNKNOWN` when the
+store refuses its create (Req 21.9).
 
 A signal is a repeat only if an earlier signal of its run carried its request id (Req
 21.7). The stores keep one `request_dedupe` record for each request id of a workflow,

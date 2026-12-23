@@ -8803,8 +8803,10 @@ impl WorkflowService {
                         // with the update aborted
                         // (service/history/api/multioperation/api.go:354-367
                         // @ v1.32.0). A start that kept losing the current run
-                        // to other calls started nothing either, and is
-                        // Unavailable too (api.go:344-353 @ v1.32.0).
+                        // to other calls started nothing either. It is
+                        // Unavailable by choice, since the caller can try
+                        // again; v1.32.0 answers Unknown at the first refused
+                        // create (api.go:344-353, 399-418 @ v1.32.0).
                         Ok(
                             error @ (MultiOperationError::StartDeduped
                             | MultiOperationError::StartLost),

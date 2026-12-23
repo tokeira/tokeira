@@ -37,12 +37,12 @@ sequenceDiagram
 
     Note over Operator,Kernel: PauseWorkflow
     Operator->>Kernel: Command::PauseWorkflow(req)
-    Note over Kernel: expect_open(loaded)<br/>if Paused + same request_id → noop<br/>if Paused + diff request_id → AlreadyPaused<br/>emit RequestDedupeOp<br/>emit WorkflowExecutionPaused event<br/>set status=Paused, set PauseInfo<br/>bump stamps on all activities (ActivityOp::Upsert each)<br/>emit ProjectionOp::UpsertExecution(Paused)<br/>NO WFT scheduled
+    Note over Kernel: expect_open(loaded)<br/>if Paused + same request_id → noop<br/>if Paused + diff request_id → AlreadyPaused<br/>emit WorkflowExecutionPaused event<br/>set status=Paused, set PauseInfo<br/>bump stamps on all activities (ActivityOp::Upsert each)<br/>emit ProjectionOp::UpsertExecution(Paused)<br/>NO WFT scheduled
     Kernel-->>Runtime: Transition committed
 
     Note over Operator,Kernel: UnpauseWorkflow
     Operator->>Kernel: Command::UnpauseWorkflow(req)
-    Note over Kernel: expect_open(loaded)<br/>if status != Paused → NotPaused<br/>emit RequestDedupeOp<br/>emit WorkflowExecutionUnpaused event<br/>set status=Running, clear PauseInfo<br/>bump stamps on all activities (ActivityOp::Upsert each)<br/>emit DispatchOp::EnqueueActivityTask for each activity<br/>schedule_workflow_task()<br/>emit ProjectionOp::UpsertExecution(Running)
+    Note over Kernel: expect_open(loaded)<br/>if status != Paused → NotPaused<br/>emit WorkflowExecutionUnpaused event<br/>set status=Running, clear PauseInfo<br/>bump stamps on all activities (ActivityOp::Upsert each)<br/>emit DispatchOp::EnqueueActivityTask for each activity<br/>schedule_workflow_task()<br/>emit ProjectionOp::UpsertExecution(Running)
     Kernel-->>Runtime: Transition committed
 ```
 
@@ -283,10 +283,8 @@ fn apply_pause_workflow(
         return Err(Reject::AlreadyPaused);
     }
 
+    // No request record: PauseInfo's request_id answers a repeat
     let mut builder = TransitionBuilder::new(state, req.now);
-    builder.request_dedupe_ops.push(RequestDedupeOp {
-        request_id: req.request.request_id.clone(),
-    });
     builder.emit(HistoryEventKind::WorkflowExecutionPaused {
         identity: req.identity.clone(),
         reason: req.reason.clone(),
@@ -332,10 +330,8 @@ fn apply_unpause_workflow(
         return Err(Reject::NotPaused);
     }
 
+    // No request record: only the status decides
     let mut builder = TransitionBuilder::new(state, req.now);
-    builder.request_dedupe_ops.push(RequestDedupeOp {
-        request_id: req.request.request_id.clone(),
-    });
     builder.emit(HistoryEventKind::WorkflowExecutionUnpaused {
         identity: req.identity.clone(),
         reason: req.reason.clone(),
@@ -661,13 +657,13 @@ Lifecycle summary:
 
 ### Property 1: PauseWorkflow produces correct state and event
 
-*For any* valid open `WorkflowState` with `status == Running` and N pending activities, and *for any* valid `PauseWorkflowRequest`, when PauseWorkflow is applied: (a) `next_state.status` shall be `ExecutionStatus::Paused`, (b) `next_state.pause_info` shall be `Some(PauseInfo)` with `pause_time == req.now`, `identity == req.identity`, `reason == req.reason`, `request_id == req.request.request_id.0`, (c) the transition shall contain exactly one `WorkflowExecutionPaused` history event with matching `identity`, `reason`, and `request_id`, (d) the transition shall contain exactly one `RequestDedupeOp` matching the request ID, (e) the transition shall contain exactly one `ProjectionOp::UpsertExecution` with `Paused` status, (f) the transition shall contain exactly N `ActivityOp::Upsert` ops, each with `stamp` incremented by 1 from the input state, (g) the transition shall contain no `DispatchOp::EnqueueWorkflowTask`, (h) `next_state.wft_stamp` shall be the input state's `wft_stamp + 1`.
+*For any* valid open `WorkflowState` with `status == Running` and N pending activities, and *for any* valid `PauseWorkflowRequest`, when PauseWorkflow is applied: (a) `next_state.status` shall be `ExecutionStatus::Paused`, (b) `next_state.pause_info` shall be `Some(PauseInfo)` with `pause_time == req.now`, `identity == req.identity`, `reason == req.reason`, `request_id == req.request.request_id.0`, (c) the transition shall contain exactly one `WorkflowExecutionPaused` history event with matching `identity`, `reason`, and `request_id`, (d) the transition shall contain no `RequestDedupeOp`, (e) the transition shall contain exactly one `ProjectionOp::UpsertExecution` with `Paused` status, (f) the transition shall contain exactly N `ActivityOp::Upsert` ops, each with `stamp` incremented by 1 from the input state, (g) the transition shall contain no `DispatchOp::EnqueueWorkflowTask`, (h) `next_state.wft_stamp` shall be the input state's `wft_stamp + 1`.
 
 **Validates: Requirements 11.3.1, 11.3.2, 11.3.3, 11.3.4, 11.3.5, 11.3.6, 11.3.7, 11.3.8, 11.5.3, 11.14.1, 11.14.6, 11.14.8**
 
 ### Property 2: UnpauseWorkflow produces correct state, events, and dispatch ops
 
-*For any* valid `WorkflowState` with `status == Paused` and N pending activities, and *for any* valid `UnpauseWorkflowRequest`, when UnpauseWorkflow is applied: (a) `next_state.status` shall be `ExecutionStatus::Running`, (b) `next_state.pause_info` shall be `None`, (c) the transition shall contain one `WorkflowExecutionUnpaused` event with matching fields, (d) if no WFT was pending, the transition shall also contain one `WorkflowTaskScheduled` event and one `DispatchOp::EnqueueWorkflowTask`; if a WFT was already pending, neither shall be emitted (at-most-one-WFT invariant), (e) the transition shall contain exactly one `RequestDedupeOp`, (f) the transition shall contain exactly one `ProjectionOp::UpsertExecution` with `Running` status, (g) the transition shall contain exactly N `ActivityOp::Upsert` ops with incremented stamps, (h) the transition shall contain exactly N `DispatchOp::EnqueueActivityTask` ops (one per activity).
+*For any* valid `WorkflowState` with `status == Paused` and N pending activities, and *for any* valid `UnpauseWorkflowRequest`, when UnpauseWorkflow is applied: (a) `next_state.status` shall be `ExecutionStatus::Running`, (b) `next_state.pause_info` shall be `None`, (c) the transition shall contain one `WorkflowExecutionUnpaused` event with matching fields, (d) if no WFT was pending, the transition shall also contain one `WorkflowTaskScheduled` event and one `DispatchOp::EnqueueWorkflowTask`; if a WFT was already pending, neither shall be emitted (at-most-one-WFT invariant), (e) the transition shall contain no `RequestDedupeOp`, (f) the transition shall contain exactly one `ProjectionOp::UpsertExecution` with `Running` status, (g) the transition shall contain exactly N `ActivityOp::Upsert` ops with incremented stamps, (h) the transition shall contain exactly N `DispatchOp::EnqueueActivityTask` ops (one per activity).
 
 **Validates: Requirements 11.4.1, 11.4.2, 11.4.3, 11.4.4, 11.4.5, 11.4.6, 11.4.7, 11.4.8, 11.5.4, 11.14.1, 11.14.7**
 
@@ -784,7 +780,7 @@ Tests extend the existing `golden_tests.rs` and `property_tests.rs` files. No ne
 Individual `#[test]` functions covering:
 
 **PauseWorkflow:**
-1. `pause_workflow_happy_path` — PauseWorkflow against running state with 2 activities. Assert: `WorkflowExecutionPaused` event with correct fields, status=Paused, pause_info=Some, 2 ActivityOp::Upsert with stamp=1, ProjectionOp::UpsertExecution(Paused), one RequestDedupeOp, no EnqueueWorkflowTask.
+1. `pause_workflow_happy_path` — PauseWorkflow against running state with 2 activities. Assert: `WorkflowExecutionPaused` event with correct fields, status=Paused, pause_info=Some, 2 ActivityOp::Upsert with stamp=1, ProjectionOp::UpsertExecution(Paused), no RequestDedupeOp, no EnqueueWorkflowTask.
 2. `pause_workflow_no_activities` — PauseWorkflow against running state with 0 activities. Assert: same as above but 0 ActivityOp::Upsert.
 3. `pause_workflow_idempotent_same_request_id` — PauseWorkflow against paused state with matching request_id. Assert: Ok, no events, no ops, next_state identical except transition_seq.
 4. `pause_workflow_rejects_different_request_id` — PauseWorkflow against paused state with different request_id. Assert: `Reject::AlreadyPaused`.

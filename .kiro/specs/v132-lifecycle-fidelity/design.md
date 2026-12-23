@@ -1253,9 +1253,10 @@ and a subtraction per preview, with no extra parse or calendar search
 and selection. For example, when a start at second 10 holds it until 14, the next
 wake admits all elapsed times through 14 with the published calendar and
 catchup window. A pause received during that start applies after admission
-and suppresses the selected automatic actions. If an unpaused replacement
-is ready too, it supplies the action, policies and limit in either receipt
-order. The executor recalculates the next wake with that definition,
+and suppresses the selected automatic actions. If a replacement is ready too,
+it supplies the action, policies and limit, and whichever of the two arrived
+last decides whether the schedule is paused and what its note says. The
+executor recalculates the next wake with that definition,
 including equality at the update time, then runs backfills and decides
 the buffer. This follows the default workflow scheduler
 (`common/dynamicconfig/constants.go:3159-3163`,
@@ -1288,6 +1289,15 @@ channel, so a later patch can replace an earlier one before application
 The inbox keeps the ordered triggers and ranges, the final pause state
 and note, and the number of pauses and unpauses, each of which moves the token. There is
 no intervening buffer decision that could observe an intermediate note.
+
+The same order holds between a pause and an update. For example, an update arrives during
+a start and then a pause: both have been answered, and the schedule gets the new definition
+and stays paused. v1.32.0 applies the pause first whichever came first. That moves the
+token, so it then drops an update that has one, and an update without one undoes the pause
+(`service/worker/scheduler/workflow.go:995-999,1088-1099,1311-1316 @ v1.32.0`). An update
+that arrives after a pause replaces the pause here too. Of two waiting updates the last is
+applied. If it leaves out the search attributes, it takes over those of the first, because
+the first would have set them and the second would have kept them.
 
 **Backfills run in bounded passes.** A patch queues ranges and returns without
 searching them. For example, ten years of minute starts occupy one range.
@@ -1896,6 +1906,9 @@ and only while they have something to do
   lease up with the schedule due at once. A start that it abandoned is in the record, and the
   next owner finds its run by the request ID or sends it. The engine's own
   deadline bounds the stop. A lease that could not be given up lapses.
+- *A run that is gone.* If a run was started, its result wasn't stored, and somebody deletes
+  the run before the next owner takes over, that owner starts it again. It finds no run
+  under the request ID, just as after a start that never arrived.
 
 At most 32 schedules are read, decided or written at once by a node. Those that send or wait
 don't count, so a few slow starts can't hold up the others.
@@ -1928,7 +1941,18 @@ the namespace's workers (`service/worker/scheduler/fx.go:116-133 @ v1.32.0`). It
 against load and decides nothing about an action, so it isn't shared or stored.
 
 *Faults.* If the store can't be reached, a request fails with `UNAVAILABLE` and a pass
-begins again from a new read after a second, for as long as the lease lasts. A record
+begins again from a new read after a second, for as long as the lease lasts. A look, a
+claim, and each read and write of a pass wait five seconds for the store's answer and then
+count as failed (`record_lease::answer`). Without that limit a connection that falls silent
+could hold one up for as long as TCP keeps it, while the renewals of its schedule go on and
+no other node takes over.
+
+A call that failed may still have reached the store. So a pass that begins again reads the
+inbox and its own record first. A claim that failed is asked for once more, because a node
+may claim its own lease again. Without that the row would name this node, no look would find
+it, and the schedule would stand still until the lease lapsed. The same is done for a request
+whose write takes the lease along: the caller gets `UNAVAILABLE`, and the node claims the
+schedule by itself. If the second claim fails too, the lease lapses. A record
 that a node can't read is left alone for a minute, with a warning. Then any node tries
 again, because a later release may have written it. A list that contains it fails, and the log says why.
 A namespace's deletion needs no record: it deletes the schedules by their rows, then the

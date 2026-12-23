@@ -303,7 +303,7 @@ impl ScheduleStore {
         patch: Option<SchedulePatch>,
         request_id: &str,
         claimant: Option<&str>,
-        hold: impl FnOnce(ScheduleName, Uuid, LeaseClaim, Instant),
+        hold: impl FnOnce(ScheduleName, Uuid, Option<LeaseClaim>, Instant),
     ) -> Result<Vec<u8>, ScheduleError> {
         const FIRST_TOKEN: i64 = 1;
         let first = encode_token(FIRST_TOKEN as u64);
@@ -330,16 +330,23 @@ impl ScheduleStore {
             listing,
         };
         let sent = Instant::now();
-        let created = self.repository.create_schedule(&new, claimant).await;
-        match created.map_err(unavailable)? {
-            ScheduleCreate::Created { head, claim } => {
-                if let Some(claim) = claim {
+        match self.repository.create_schedule(&new, claimant).await {
+            Ok(ScheduleCreate::Created { head, claim }) => {
+                if claim.is_some() {
                     hold(new.name, head.key, claim, sent);
                 }
                 Ok(first)
             }
-            ScheduleCreate::Exists { requests, .. } if requests.created(request_id) => Ok(first),
-            ScheduleCreate::Exists { .. } => Err(ScheduleError::AlreadyExists),
+            Ok(ScheduleCreate::Exists { requests, .. }) if requests.created(request_id) => {
+                Ok(first)
+            }
+            Ok(ScheduleCreate::Exists { .. }) => Err(ScheduleError::AlreadyExists),
+            Err(error) => {
+                if claimant.is_some() {
+                    hold(new.name, new.key, None, sent);
+                }
+                Err(unavailable(error))
+            }
         }
     }
 
@@ -445,7 +452,7 @@ impl ScheduleStore {
     async fn accept(
         &self,
         name: &ScheduleName,
-        hold: &mut (dyn FnMut(ScheduleName, Uuid, LeaseClaim, Instant) + Send),
+        hold: &mut (dyn FnMut(ScheduleName, Uuid, Option<LeaseClaim>, Instant) + Send),
         change: impl Fn(&mut StoredSchedule) -> Result<bool, ScheduleError> + Send,
     ) -> Result<(), Refused> {
         for _ in 0..REQUEST_TRIES {
@@ -460,21 +467,26 @@ impl ScheduleStore {
             }
             let paused = paused_after(&schedule.inbox);
             schedule.listing.paused = paused.unwrap_or(schedule.listing.paused);
+            let (key, claimant) = (schedule.head.key, self.claimant());
             let sent = Instant::now();
-            let accepted = self
-                .repository
-                .accept_schedule_change(&schedule, self.claimant());
-            match accepted.await.map_err(unavailable)? {
-                RecordWrite::Applied(AcceptedChange { head, claim }) => {
-                    if let Some(claim) = claim {
-                        hold(name.clone(), head.key, claim, sent);
-                    } else if let Some(held) = self.held(head.key) {
+            let accepted = self.repository.accept_schedule_change(&schedule, claimant);
+            match accepted.await {
+                Ok(RecordWrite::Applied(AcceptedChange { claim, .. })) => {
+                    if claim.is_some() {
+                        hold(name.clone(), key, claim, sent);
+                    } else if let Some(held) = self.held(key) {
                         held.tell(self);
                     }
                     return Ok(());
                 }
                 // If it has been deleted, the next read tells which requests it accepted.
-                RecordWrite::NotFound | RecordWrite::Conflict => {}
+                Ok(RecordWrite::NotFound | RecordWrite::Conflict) => {}
+                Err(error) => {
+                    if claimant.is_some() {
+                        hold(name.clone(), key, None, sent);
+                    }
+                    return Err(unavailable(error).into());
+                }
             }
         }
         Err(Refused::Error(ScheduleError::Unavailable(
@@ -752,13 +764,13 @@ pub(super) fn name_of(namespace_id: NamespaceId, schedule_id: &ScheduleId) -> Sc
 }
 
 /// Whether the schedule is paused once the inbox is applied, or `None` if nothing in the
-/// inbox changes that. An update is applied last
-/// (`service/worker/scheduler/workflow.go:325-335 @ v1.32.0`).
+/// inbox changes that. The last request decides, as in [`ScheduleEntry::apply_definition`].
 pub(super) fn paused_after(inbox: &ScheduleInbox) -> Option<bool> {
-    let updated = inbox.replacement();
-    updated
-        .map(|replacement| replacement.definition.state.paused)
-        .or_else(|| inbox.pause().map(|pause| pause.paused))
+    let paused = inbox.pause().map(|pause| pause.paused);
+    paused.or_else(|| {
+        let updated = inbox.replacement();
+        updated.map(|replacement| replacement.definition.state.paused)
+    })
 }
 
 /// The filters read the ID, the pause and the attributes alone. The default scheduler

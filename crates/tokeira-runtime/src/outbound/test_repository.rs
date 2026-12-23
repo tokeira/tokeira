@@ -63,6 +63,8 @@ pub(crate) struct Repository {
     pub(crate) request_faults: Mutex<VecDeque<Option<RequestFault>>>,
     /// Every request ID that reached a commit, and when it did.
     pub(crate) requests: Mutex<Vec<(RequestId, tokio::time::Instant)>>,
+    /// How many of the next lookups of a run get no answer.
+    pub(crate) silent_lookups: AtomicUsize,
 }
 
 impl Repository {
@@ -468,6 +470,11 @@ impl RunRepository for Repository {
         workflow_id: &WorkflowId,
         run_id: Option<RunId>,
     ) -> Result<Option<tokeira_storage::RunLookup>> {
+        let left = |left: usize| left.checked_sub(1);
+        let silent = &self.silent_lookups;
+        if (silent.try_update(Ordering::SeqCst, Ordering::SeqCst, left)).is_ok() {
+            std::future::pending::<()>().await;
+        }
         self.inner
             .lookup_run(namespace_id, workflow_id, run_id)
             .await

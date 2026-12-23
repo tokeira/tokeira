@@ -49,7 +49,7 @@ use tokeira_types::{
 };
 use uuid::Uuid;
 
-use crate::TokeiraRuntime;
+use crate::{TokeiraRuntime, record_lease::answer};
 
 /// Describe asks for ten times and list for five. This also bounds the
 /// times a pass keeps across a missed or paused range
@@ -1335,11 +1335,13 @@ async fn load_chain_latest_run<R: RunRepository + 'static>(
         workflow_id: workflow.workflow_id.clone(),
         run_id: None,
     };
+    // Each read has its own limit, because a chain can have any number of runs.
     loop {
-        let Some(key) = crate::resolve_published_run(repo.as_ref(), &target).await? else {
+        let found = answer(crate::resolve_published_run(repo.as_ref(), &target)).await?;
+        let Some(key) = found else {
             return Ok(None);
         };
-        let LoadedRun::Existing(state) = repo.load_run(key).await? else {
+        let LoadedRun::Existing(state) = answer(repo.load_run(key)).await? else {
             return Ok(None);
         };
         if chain_root(&state) != workflow.run_id {
@@ -1353,14 +1355,15 @@ async fn load_chain_latest_run<R: RunRepository + 'static>(
         if target.run_id.is_none() {
             // A continuation can commit between resolving the key and
             // reading it. Confirm closure against the current pointer.
-            if crate::resolve_published_run(repo.as_ref(), &target).await? == Some(key) {
+            let now = answer(crate::resolve_published_run(repo.as_ref(), &target)).await?;
+            if now == Some(key) {
                 return Ok(Some(state));
             }
         }
         // Each committed link advances to a distinct successor. Reuse
         // fixes the length of this historical chain. Never scan a run's
         // payload history during the walk.
-        let close = repo.read_history(key, state.last_event_id - 1, 1).await?;
+        let close = answer(repo.read_history(key, state.last_event_id - 1, 1)).await?;
         let next = match close.first().map(|event| &event.kind) {
             Some(HistoryEventKind::WorkflowExecutionContinuedAsNew { new_run_id, .. }) => {
                 Some(*new_run_id)

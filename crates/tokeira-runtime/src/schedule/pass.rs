@@ -22,7 +22,7 @@ use time::{Duration, OffsetDateTime};
 use tokeira_kernel::deadline_after;
 use tokeira_storage::{
     RecordWrite, RunRepository,
-    schedule::{AppliedChanges, ScheduleHandover, ScheduleInbox},
+    schedule::{AppliedChanges, ScheduleHandover, ScheduleInbox, ScheduleReplacement},
 };
 use tokeira_types::IdentitySource;
 use tokio::time::{Instant, sleep, sleep_until};
@@ -36,7 +36,7 @@ use super::{
     increment_token, log_removed, refresh_schedule, schedule_last_event, search,
     stored::{adds_jitter, definition_of},
 };
-use crate::TokeiraRuntime;
+use crate::{TokeiraRuntime, record_lease::answer};
 
 // The default workflow caps both queues independently. A backfill may
 // begin below half capacity and spends at most ten starts per wake
@@ -159,20 +159,31 @@ impl ScheduleEntry {
         self.info.applied = inbox.applied();
     }
 
-    /// Apply the pause and the update in `inbox`. The token has counted them since they
+    /// Apply the update and the pause in `inbox`. The token has counted them since they
     /// were accepted.
+    ///
+    /// The order is the one in which they were accepted. An update replaces the whole state,
+    /// so a pause before it leaves nothing, and the inbox shows only one that came after it.
+    ///
+    /// This differs from v1.32.0 on purpose. If one wake finds both, it applies the pause
+    /// first. Then it drops an update that has a token, because the pause moved it, and one
+    /// without a token undoes the pause
+    /// (`service/worker/scheduler/workflow.go:995-999,1088-1099,1311-1316 @ v1.32.0`).
+    /// Tokeira has told both clients that their request was accepted.
     pub(super) fn apply_definition(&mut self, inbox: &ScheduleInbox, now: OffsetDateTime) {
+        if let Some(update) = inbox.replacement() {
+            self.replace_definition(update, now);
+        }
         if let Some(pause) = inbox.pause() {
             self.state.paused = pause.paused;
             self.state.notes.clone_from(&pause.note);
         }
-        let Some(update) = inbox.replacement() else {
-            return;
-        };
-        // A pause in this wake cannot invalidate an update we already
-        // accepted. Re-evaluation keeps equality at the new boundary
-        // but ignores earlier times from the replacement calendar
-        // (service/worker/scheduler/workflow.go:325-335,715-720,995-1029,1088-1099 @ v1.32.0).
+    }
+
+    /// Give this entry another definition. A search from now keeps equality at the new
+    /// boundary but ignores earlier times from the replacement calendar
+    /// (`service/worker/scheduler/workflow.go:325-335,715-720,995-1029 @ v1.32.0`).
+    fn replace_definition(&mut self, update: &ScheduleReplacement, now: OffsetDateTime) {
         let (spec, action, policies, state) = definition_of(&update.definition);
         (self.spec, self.action, self.policies, self.state) = (spec, action, policies, state);
         if let Some(attributes) = &update.search_attributes {
@@ -637,11 +648,8 @@ impl ScheduleStore {
     /// accepted meanwhile has changed its version, and then it stays.
     async fn remove(&self, held: &Held, draft: &Draft) -> Result<Rest, Interrupted> {
         let version = draft.stored.version();
-        let removed = self
-            .repository
-            .delete_schedule(&held.name, Some(&version))
-            .await;
-        match removed.map_err(Interrupted::Store)? {
+        let removed = self.repository.delete_schedule(&held.name, Some(&version));
+        match answer(removed).await.map_err(Interrupted::Store)? {
             RecordWrite::Applied(()) => {
                 log_removed(&draft.entry);
                 Ok(Rest::Done)

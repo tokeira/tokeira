@@ -941,30 +941,40 @@ fn assert_replaced_actions(entry: &ScheduleEntry, id: &str) {
     }));
 }
 
-// The pause is applied before the update whichever came first, so the update decides, and
-// a describe says so at once. v1.32.0 drains both channels before it handles either
-// (service/worker/scheduler/workflow.go:779-787,841-844,995-1006,1088-1099 @ v1.32.0). An
-// update that carries the token from before an accepted pause is refused, where v1.32.0
-// answers success and may drop it later.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Token {
+    None,
+    /// The one from before the pause.
+    Published,
+    /// The one that a describe shows right before the update.
+    Shown,
+}
+
+// Whichever of a pause and an update came last decides, and a describe says so at once.
+// v1.32.0 drains both channels before it handles either, and handles the pause first
+// (service/worker/scheduler/workflow.go:779-787,841-844,995-1006,1088-1099 @ v1.32.0). So it
+// stays paused after an update and a pause too if the update has a token, by dropping the
+// update. An update that carries the token from before an accepted pause is refused here,
+// where v1.32.0 answers success and may drop it later.
 #[tokio::test(start_paused = true)]
-async fn a_ready_pause_precedes_the_replacement_in_either_receipt_order() {
-    for checked in [false, true] {
+async fn the_last_of_a_pause_and_a_replacement_decides() {
+    for token in [Token::None, Token::Published, Token::Shown] {
         for pause_first in [false, true] {
             let (s, release) = Scheduler::held().await;
             let published = s.entry().await.conflict_token;
-            let token = if checked {
-                published.clone()
-            } else {
-                vec![0; 8]
-            };
             if pause_first {
                 s.patch(pause()).await;
                 assert!(s.entry().await.state.paused);
             }
+            let sent = match token {
+                Token::None => vec![0; 8],
+                Token::Published => published.clone(),
+                Token::Shown => s.entry().await.conflict_token,
+            };
             let updated = s
-                .update("updated", token, ScheduleOverlapPolicy::AllowAll)
+                .update("updated", sent, ScheduleOverlapPolicy::AllowAll)
                 .await;
-            if checked && pause_first {
+            if token == Token::Published && pause_first {
                 assert_eq!(updated.unwrap_err().code(), Code::FailedPrecondition);
                 assert_eq!(s.entry().await.conflict_token, later(&published, 1));
                 release.notify_one();
@@ -978,12 +988,22 @@ async fn a_ready_pause_precedes_the_replacement_in_either_receipt_order() {
             if !pause_first {
                 s.patch(pause()).await;
             }
-            assert_eq!(s.entry().await.conflict_token, later(&published, 2));
-            assert!(!s.entry().await.state.paused);
+            let shown = s.entry().await;
+            assert_eq!(shown.conflict_token, later(&published, 2));
+            assert_eq!(shown.state.paused, !pause_first);
+            assert_eq!(shown.action.start_workflow.workflow_id.0, "updated");
             release.notify_one();
             s.settle_starts().await;
-            assert_replaced(&s.entry().await, "updated");
-            assert_eq!(s.entry().await.conflict_token, later(&published, 2));
+            let entry = s.entry().await;
+            if pause_first {
+                assert_replaced(&entry, "updated");
+            } else {
+                // The times that elapsed don't run, as after a pause alone.
+                assert_eq!(entry.state, shown.state);
+                assert_eq!(entry.action, shown.action);
+                assert_eq!(entry.info.action_count, 1);
+            }
+            assert_eq!(entry.conflict_token, later(&published, 2));
         }
     }
 }

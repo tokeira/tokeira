@@ -576,6 +576,56 @@ fn the_inbox_counts_what_it_has_no_room_for() {
 }
 
 #[test]
+fn an_inbox_shows_a_pause_only_after_the_last_update() {
+    let mut inbox = ScheduleInbox::new("");
+    accept(&mut inbox, &[Change::Replace, Change::Pause(true)]);
+    assert!(inbox.pause().is_some_and(|pause| pause.paused));
+    accept(&mut inbox, &[Change::Replace]);
+    assert_eq!(inbox.pause(), None);
+    accept(&mut inbox, &[Change::Pause(false)]);
+    assert!(inbox.pause().is_some_and(|pause| !pause.paused));
+    // The token has moved for each of them.
+    assert_eq!(inbox.pause_changes(), 2);
+
+    // Once the update is applied, it hides no later pause.
+    let applied = inbox.applied();
+    inbox.remove_applied(&applied);
+    assert_eq!((inbox.pause(), inbox.replacement()), (None, None));
+    accept(&mut inbox, &[Change::Pause(true)]);
+    assert!(inbox.pause().is_some());
+}
+
+#[test]
+fn an_update_keeps_the_attributes_of_the_one_that_waits_unless_it_has_some() {
+    let update = |attributes: Option<&SearchAttributes>| ScheduleReplacement {
+        definition: definition(ScheduleSpec::default(), 0, ""),
+        search_attributes: attributes.cloned(),
+    };
+    let attributes = full_listing().search_attributes;
+    let waiting = |inbox: &ScheduleInbox| {
+        let waiting = inbox.replacement().expect("an update waits");
+        waiting.search_attributes.clone()
+    };
+    let mut inbox = ScheduleInbox::new("");
+    inbox.accept_replacement(update(None));
+    assert_eq!(waiting(&inbox), None);
+    inbox.accept_replacement(update(Some(&attributes)));
+    inbox.accept_replacement(update(None));
+    assert_eq!(waiting(&inbox), Some(attributes.clone()));
+    // None at all is an answer too: it removes them.
+    let none = SearchAttributes::default();
+    inbox.accept_replacement(update(Some(&none)));
+    inbox.accept_replacement(update(None));
+    assert_eq!(waiting(&inbox), Some(none));
+
+    // Those of an applied one are in the record.
+    let applied = inbox.applied();
+    inbox.remove_applied(&applied);
+    inbox.accept_replacement(update(None));
+    assert_eq!(waiting(&inbox), None);
+}
+
+#[test]
 fn a_schedule_remembers_its_last_requests() {
     let mut requests = AcceptedRequests::new("create");
     requests.remember("");

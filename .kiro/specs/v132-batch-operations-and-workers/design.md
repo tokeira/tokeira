@@ -308,7 +308,9 @@ other.
   batches go on when another node looks, within about a second. A batch that a node fails
   to take over is tried again with the next look. Only if the node can't read its request
   do the waits grow, each twice as long as the last, up to a minute, because a request may
-  be large and is loaded for every try.
+  be large and is loaded for every try. A claim that fails is asked for once more at once.
+  It may have reached the store, and then the row names this node, which may claim its own
+  lease again. No look would find the batch until that lease had lapsed.
 - **Old batches, every 10 minutes.** These are the finished ones whose namespace's
   retention has passed. The node reads the whole table for them, 1,000 rows a second. A
   delay harms nobody here: `1.32.0` deletes a closed workflow up to 30 minutes after its
@@ -416,7 +418,10 @@ target or setting of its own.
   `UNAVAILABLE`: it never accepts a batch that would be lost.
 - **Describe, list and stop** need DSQL too, and answer `UNAVAILABLE` without it.
 - **While DSQL is away** a Working_Node stops sending within 20 seconds of its last
-  renewal. The batch goes on, from its last finished page, once DSQL answers.
+  renewal. The batch goes on, from its last finished page, once DSQL answers. A look, a
+  takeover, and each read and write of a running batch wait five seconds for an answer and
+  then count as failed. One connection that falls silent therefore delays a batch, or the
+  stop of one, by seconds, although the renewals go on.
 - **Load on DSQL.** A node looks for abandoned batches once a second, in an index range
   that is empty while nobody has to take one over. A running batch costs one write a page,
   one renewal every 10

@@ -10,9 +10,12 @@ use async_trait::async_trait;
 use tokeira_edge::{BatchHost, LocalOnlyRouter};
 use tokeira_proto::public::temporal::api::enums::v1::BatchOperationState as State;
 use tokeira_runtime::RuntimeShutdownHandle;
-use tokeira_storage::test_hooks::{
-    StoreCall, StoreCompletion, StoreDecision, StoreFault, StoreHook, TaskKey, in_task,
-    repository::HookedRepository,
+use tokeira_storage::{
+    BatchOperationState,
+    test_hooks::{
+        StoreCall, StoreCompletion, StoreDecision, StoreFault, StoreHook, TaskKey, in_task,
+        repository::HookedRepository,
+    },
 };
 use tokeira_types::DEFAULT_NAMESPACE_ID;
 use tonic::Code;
@@ -25,11 +28,20 @@ use super::{
     recording_runtime::RecordingRuntime,
 };
 
-/// Fails those of the first calls of one method that have a fault.
+/// What becomes of a call.
+#[derive(Clone, Copy, Debug)]
+enum Call {
+    Pass,
+    Fail(StoreFault),
+    /// It never arrives, and no answer comes.
+    Vanish,
+}
+
+/// Decides what becomes of the first calls of one method.
 #[derive(Debug)]
 struct Faults {
     method: &'static str,
-    left: Mutex<VecDeque<Option<StoreFault>>>,
+    left: Mutex<VecDeque<Call>>,
 }
 
 #[async_trait]
@@ -38,13 +50,16 @@ impl StoreHook for Faults {
         if call.method != self.method {
             return StoreDecision::Apply;
         }
-        let fault = self
+        let next = self
             .left
             .lock()
             .expect("no test panics with this lock")
-            .pop_front()
-            .flatten();
-        fault.map_or(StoreDecision::Apply, StoreDecision::Fault)
+            .pop_front();
+        match next.unwrap_or(Call::Pass) {
+            Call::Pass => StoreDecision::Apply,
+            Call::Fail(fault) => StoreDecision::Fault(fault),
+            Call::Vanish => std::future::pending().await,
+        }
     }
 
     fn after(&self, _: &StoreCall, _: &StoreCompletion) {}
@@ -53,29 +68,33 @@ impl StoreHook for Faults {
 }
 
 async fn node(cluster: &Cluster, method: &'static str, faults: &[StoreFault]) -> Node {
-    node_that_meets(cluster, method, faults.iter().copied().map(Some)).await
+    node_that_meets(cluster, method, faults.iter().copied().map(Call::Fail)).await
 }
 
 async fn node_that_meets(
     cluster: &Cluster,
     method: &'static str,
-    faults: impl Iterator<Item = Option<StoreFault>>,
+    calls: impl IntoIterator<Item = Call>,
+) -> Node {
+    node_over(cluster, method, calls, RecordingRuntime::default()).await
+}
+
+async fn node_over(
+    cluster: &Cluster,
+    method: &'static str,
+    calls: impl IntoIterator<Item = Call>,
+    runtime: RecordingRuntime,
 ) -> Node {
     let hook = Arc::new(Faults {
         method,
-        left: Mutex::new(faults.collect()),
+        left: Mutex::new(calls.into_iter().collect()),
     });
     let repository = Arc::new(HookedRepository::new(cluster.store.clone(), hook));
     // The boundary names the task of each call, which only this owner passes on.
     let tasks = RuntimeShutdownHandle::manual();
     let host = BatchHost::new(repository, "a", tasks.clone());
     cluster
-        .node_of(
-            host,
-            tasks,
-            RecordingRuntime::default(),
-            Arc::new(LocalOnlyRouter),
-        )
+        .node_of(host, tasks, runtime, Arc::new(LocalOnlyRouter))
         .await
 }
 
@@ -123,6 +142,87 @@ async fn a_store_that_failed_delays_a_takeover_to_the_next_look() {
     in_task(TaskKey::root("test"), test).await;
 }
 
+/// How long after its node died a batch has ended, up to three minutes. Another node begins to
+/// look for it at once, and meets `calls`.
+async fn time_to_complete(method: &'static str, calls: &[Call]) -> Duration {
+    let (cluster, _) = Cluster::with_workflows(3).await;
+    left_behind(&cluster, DEFAULT_NAMESPACE_ID, queried("job", signal())).await;
+    let a = node_that_meets(&cluster, method, calls.iter().copied()).await;
+    let begun = tokio::time::Instant::now();
+    a.sweep();
+    let completed = async || {
+        let row = cluster.stored("job").await.expect("the batch");
+        row.record.state == BatchOperationState::Completed
+    };
+    while begun.elapsed() < Duration::from_secs(180) && !completed().await {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let elapsed = begun.elapsed();
+    assert_eq!(cluster.touched(&a.runtime), names(0..3));
+    a.finish().await;
+    elapsed
+}
+
+/// A connection falls silent during each call that a takeover or the work on a batch waits
+/// for. The renewals of a held one go on, so no other node would take it over.
+#[tokio::test(start_paused = true)]
+async fn a_store_call_without_an_answer_holds_a_batch_up_for_seconds() {
+    let test = async {
+        let usual = time_to_complete("", &[]).await;
+        for method in [
+            "scan_unheld_batch_operations",
+            "load_batch_request",
+            "claim_batch_operation",
+            "commit_batch_operation",
+        ] {
+            // The lease lapses after thirty seconds, and only the looks come before that.
+            let before = if method.starts_with("scan") { 28 } else { 0 };
+            let calls = std::iter::repeat_n(Call::Pass, before).chain([Call::Vanish]);
+            let elapsed = time_to_complete(method, &calls.collect::<Vec<_>>()).await;
+            assert!(
+                elapsed <= usual + Duration::from_secs(8),
+                "{method}: {elapsed:?} instead of {usual:?}"
+            );
+        }
+    };
+    in_task(TaskKey::root("test"), test).await;
+}
+
+/// A stop that reached another node ends the work here with the next look at the row.
+#[tokio::test(start_paused = true)]
+async fn a_look_without_an_answer_delays_a_stop_for_seconds() {
+    let test = async {
+        // Five calls at a time make this a hundred seconds of work. Those on their way end
+        // before the batch does.
+        let (cluster, targets) = Cluster::with_workflows(500).await;
+        let runtime = RecordingRuntime::taking(Duration::from_secs(1));
+        let looks = [Call::Vanish];
+        let a = node_over(&cluster, "load_batch_operation", looks, runtime).await;
+        a.start(listed("job", signal(), targets))
+            .await
+            .expect("start");
+        let b = cluster.node("b", RecordingRuntime::default()).await;
+        b.stop("job").await.expect("stop");
+        let ended = tokio::time::timeout(Duration::from_secs(9), a.finish()).await;
+        assert!(ended.is_ok());
+        b.finish().await;
+    };
+    in_task(TaskKey::root("test"), test).await;
+}
+
+/// The row names the node that asked, so no look of any node finds the batch for as long as a
+/// lease lasts.
+#[tokio::test(start_paused = true)]
+async fn a_take_over_whose_answer_is_lost_is_made_again_at_once() {
+    let test = async {
+        let usual = time_to_complete("", &[]).await;
+        let lost = Call::Fail(StoreFault::AmbiguousAfterApply);
+        let elapsed = time_to_complete("claim_batch_operation", &[lost]).await;
+        assert_eq!(elapsed, usual);
+    };
+    in_task(TaskKey::root("test"), test).await;
+}
+
 /// A look that fails doesn't make the node forget which batches it can't read. It would
 /// load the request of each again with the next look, and warn of it again.
 #[tokio::test(start_paused = true)]
@@ -137,7 +237,7 @@ async fn a_failed_look_shortens_no_wait() {
         let (cluster, _) = Cluster::with_workflows(0).await;
         left_with_an_unreadable_request(&cluster).await;
         cluster.store.lapse_batch_operation_lease(&key("bad")).await;
-        let faults = [None, Some(StoreFault::TimeoutBeforeApply)];
+        let faults = [Call::Pass, Call::Fail(StoreFault::TimeoutBeforeApply)];
         let looks = faults.into_iter().cycle().take(60);
         let a = node_that_meets(&cluster, "scan_unheld_batch_operations", looks).await;
         a.sweep();

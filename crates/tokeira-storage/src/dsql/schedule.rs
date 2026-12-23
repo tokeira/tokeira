@@ -65,7 +65,7 @@ const SELECT_ROW: &str = "SELECT schedule_key, version, conflict_token, wake_at,
 /// and looks up all that is due. A schedule that nobody may take has a later wake time
 /// instead.
 ///
-/// The index has every column that this returns. With one more, the planner would read the
+/// The index has every column that this returns. With one more, the planner could read the
 /// whole table by its primary key for as long as it takes that for a small one. The version
 /// is left out, because each write of a schedule would then write the index too.
 pub(crate) static SELECT_DUE: LazyLock<String> = LazyLock::new(|| {

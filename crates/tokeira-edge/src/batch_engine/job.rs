@@ -17,7 +17,10 @@ use std::{
     time::Duration,
 };
 
-use tokeira_runtime::{WorkflowExecutionRef, record_lease::HeldLease};
+use tokeira_runtime::{
+    WorkflowExecutionRef,
+    record_lease::{HeldLease, answer},
+};
 use tokeira_storage::{
     BatchCursor, BatchOperationId, BatchOperationRecord, BatchOperationRepository,
     BatchOperationState, LeaseAfterWrite, RecordWrite, StoredBatchOperation,
@@ -78,7 +81,7 @@ pub(super) async fn guard(
     let watch = async {
         loop {
             sleep(WATCH_INTERVAL).await;
-            match repository.load_batch_operation(&id.key).await {
+            match answer(repository.load_batch_operation(&id.key)).await {
                 Ok(Some(row))
                     if row.record.incarnation == id.incarnation
                         && row.record.state == BatchOperationState::Running
@@ -229,15 +232,14 @@ impl BatchJob {
         let repository = self.host.repository();
         while self.lease.wait_to_send().await {
             let sent = Instant::now();
-            let written = repository
-                .commit_batch_operation(
-                    &row.version(),
-                    self.lease.claim(),
-                    &record,
-                    LeaseAfterWrite::Keep,
-                )
-                .await;
-            let found = match written {
+            let version = row.version();
+            let written = repository.commit_batch_operation(
+                &version,
+                self.lease.claim(),
+                &record,
+                LeaseAfterWrite::Keep,
+            );
+            let found = match answer(written).await {
                 Ok(RecordWrite::Applied(after)) => {
                     self.lease.confirm(sent);
                     *row = after;
@@ -246,7 +248,9 @@ impl BatchJob {
                 Ok(RecordWrite::NotFound) => return None,
                 // Either the batch is no longer this node's, or an earlier try of this
                 // very write arrived and its answer was lost.
-                Ok(RecordWrite::Conflict) => repository.load_batch_operation(&self.id.key).await,
+                Ok(RecordWrite::Conflict) => {
+                    answer(repository.load_batch_operation(&self.id.key)).await
+                }
                 Err(error) => Err(error),
             };
             match found {
@@ -274,17 +278,14 @@ impl BatchJob {
         if !self.lease.may_send() {
             return;
         }
-        let passed_on = self
-            .host
-            .repository()
-            .commit_batch_operation(
-                &row.version(),
-                self.lease.claim(),
-                &row.record,
-                LeaseAfterWrite::Release,
-            )
-            .await;
-        if let Err(error) = passed_on {
+        let version = row.version();
+        let release = self.host.repository().commit_batch_operation(
+            &version,
+            self.lease.claim(),
+            &row.record,
+            LeaseAfterWrite::Release,
+        );
+        if let Err(error) = answer(release).await {
             // Nothing is lost by it: the lease lapses by itself.
             tracing::debug!(%error, id = ?self.id, "a batch's lease was not released");
         }

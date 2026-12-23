@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use tokeira_storage::{
     LeaseClaim, RECORD_LEASE, RECORD_LEASE_MARGIN, RECORD_LEASE_RENEWAL, RecordWrite,
 };
@@ -40,6 +40,23 @@ const RENEWAL_LIMIT: Duration = Duration::from_secs(5);
 /// The pause after a renewal that failed. A store that comes back finds the
 /// holder within a second.
 const RENEWAL_RETRY: Duration = Duration::from_secs(1);
+
+/// How long any other call to the store may take. See [`answer`].
+const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+
+/// Wait for the store's answer to `call`, for five seconds at most.
+///
+/// Every call goes through this that a look for records or the work on a held one
+/// waits for. A connection can fall silent, and nothing below ends the wait. A look
+/// would then find no record any more. The work on one would stand still while its
+/// renewals go on, and no other node could take it.
+///
+/// No answer is an error like any other: a write may have been made.
+pub async fn answer<T>(call: impl Future<Output = Result<T>>) -> Result<T> {
+    timeout(ANSWER_LIMIT, call)
+        .await
+        .context("the store did not answer")?
+}
 
 /// One node's hold on a record, from a claim until the lease ends.
 ///

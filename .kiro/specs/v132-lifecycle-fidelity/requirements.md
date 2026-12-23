@@ -1727,13 +1727,20 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    of jitter falls due on the tick at second 20, even after a notes update
    at second 15.5.
    WHEN a schedule wakes, THE scheduler SHALL admit elapsed times under
-   the published definition, apply every ready patch in receipt order,
-   apply the last accepted full update, recalculate the next wake after
-   that update, process backfills and decide the buffer in that order.
+   the published definition, apply every ready patch and the last accepted
+   full update in receipt order, recalculate the next wake after that
+   update, process backfills and decide the buffer in that order.
    For example, a pause at 19.5 prevents a start due at 19.389. An
-   unpaused replacement ready in the same wake lets it start with the
-   replacement action, whichever request arrived first
+   unpaused replacement that arrives after the pause and is ready in the
+   same wake lets it start with the replacement action. If the pause
+   arrives after the replacement, the schedule has the new definition and
+   stays paused with the note of the pause
    (`service/worker/scheduler/workflow.go:305-335,363-368,841-844,1088-1099 @ v1.32.0`).
+   WHEN an update leaves out the search attributes while an earlier one that
+   set them is still waiting, THE scheduler SHALL keep the attributes of the
+   earlier one, because a describe has already shown them
+   (`updateCustomSearchAttributes`,
+   `service/worker/scheduler/workflow.go:1012,1223-1229 @ v1.32.0`).
    WHEN an update arrives with a nonzero token, THE frontend SHALL
    compare it once with the schedule's token and refuse it at once with
    `FAILED_PRECONDITION` on mismatch. A zero token skips this check.

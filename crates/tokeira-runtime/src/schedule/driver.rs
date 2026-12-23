@@ -45,7 +45,10 @@ use super::{
     store::paused_after,
     stored::{entry_of, listing_of, record_of, token_of},
 };
-use crate::{TokeiraRuntime, record_lease::HeldLease};
+use crate::{
+    TokeiraRuntime,
+    record_lease::{HeldLease, answer},
+};
 
 /// How many schedules a node reads, decides or writes at once. What waits for a start or
 /// for time doesn't count.
@@ -352,7 +355,7 @@ impl ScheduleStore {
     ) -> Result<()> {
         loop {
             let mut claims = Vec::new();
-            for found in self.repository.due_schedules(&self.node).await? {
+            for found in answer(self.repository.due_schedules(&self.node)).await? {
                 if let Some(held) = self.held(found.key) {
                     held.tell(self);
                     continue;
@@ -384,9 +387,19 @@ impl ScheduleStore {
         name: ScheduleName,
         permit: OwnedSemaphorePermit,
     ) -> bool {
-        let sent = Instant::now();
-        let claim = self.repository.claim_schedule(&name, &self.node);
-        match claim.await {
+        let claim = async || {
+            let sent = Instant::now();
+            let claim = self.repository.claim_schedule(&name, &self.node);
+            (sent, answer(claim).await)
+        };
+        let (mut sent, mut claimed) = claim().await;
+        // The claim may have been made and only its answer lost. The row then names this node
+        // for the length of a lease, and no look finds it. A node may claim its own lease
+        // again, so ask once more. If that fails too, the lease lapses.
+        if (claimed.as_ref()).is_err_and(|error| !error.is::<UnreadableSchedule>()) {
+            (sent, claimed) = claim().await;
+        }
+        match claimed {
             Ok(RecordWrite::Applied(schedule)) => {
                 let claim = LeaseClaim {
                     owner: self.node.clone(),
@@ -414,16 +427,43 @@ impl ScheduleStore {
         }
     }
 
-    /// Drive a schedule that a request of this node has claimed.
+    /// Drive a schedule that a request of this node has claimed with a write sent at `sent`.
+    ///
+    /// Without a `claim` the write failed. It may have been made all the same, and then this
+    /// node holds a schedule that it doesn't drive. The client's next try changes nothing and
+    /// so claims nothing, so ask here.
     pub(super) fn hold<R: RunRepository + 'static>(
         self: &Arc<Self>,
         runtime: &Arc<TokeiraRuntime<R>>,
         name: ScheduleName,
         key: Uuid,
-        claim: LeaseClaim,
+        claim: Option<LeaseClaim>,
         sent: Instant,
     ) {
-        self.drive(runtime, name, key, claim, sent, None);
+        if let Some(claim) = claim {
+            self.drive(runtime, name, key, claim, sent, None);
+            return;
+        }
+        // Another claim would end what this node is doing for the schedule. A create that
+        // failed can have met one with another key.
+        let held = (self.held.lock().expect("held schedules").values())
+            .find(|held| held.name == name)
+            .cloned();
+        if let Some(held) = held {
+            held.tell(self);
+            return;
+        }
+        // While the store fails every request, they must not queue up here. A schedule that
+        // is left out waits until its lease lapses.
+        let Ok(permit) = Arc::clone(&self.work_permits).try_acquire_owned() else {
+            return;
+        };
+        self.at_work.send_modify(|count| *count += 1);
+        let (store, runtime) = (Arc::clone(self), Arc::clone(runtime));
+        let _claim = self.spawn(async move {
+            let _at_work = AtWork(&store);
+            store.claim(&runtime, name, permit).await;
+        });
     }
 
     fn drive<R: RunRepository + 'static>(
@@ -591,7 +631,7 @@ impl ScheduleStore {
 
     async fn read_row(&self, held: &Held) -> Result<(StoredSchedule, Instant), Interrupted> {
         let read_at = Instant::now();
-        let load = self.repository.load_schedule(&held.name).await;
+        let load = answer(self.repository.load_schedule(&held.name)).await;
         let ScheduleLoad::Found(schedule) = load.map_err(Interrupted::Store)? else {
             return Err(Interrupted::Lost);
         };
@@ -635,7 +675,7 @@ impl ScheduleStore {
             let commit = self
                 .repository
                 .commit_schedule(&next, held.lease.claim(), handover);
-            match commit.await.map_err(Interrupted::Store)? {
+            match answer(commit).await.map_err(Interrupted::Store)? {
                 RecordWrite::Applied(head) => {
                     next.head = head;
                     draft.stored = next;

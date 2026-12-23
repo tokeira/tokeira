@@ -400,9 +400,9 @@ async fn changes_received_during_a_retry_leave_the_start_as_it_was_decided() {
         )
         .unwrap(),
     );
-    // A reader sees both at once, the update after the pause. The start doesn't.
+    // A reader sees both at once, the pause after the update. The start doesn't.
     let waiting = f.read();
-    assert!(!waiting.state.paused);
+    assert!(waiting.state.paused);
     assert_eq!(waiting.action.start_workflow.workflow_type.0, "replacement");
     f.settle().await;
     let runs = f.runs().await;
@@ -410,6 +410,7 @@ async fn changes_received_during_a_retry_leave_the_start_as_it_was_decided() {
     assert_eq!(runs[0].workflow_type, original);
     let entry = f.read();
     assert_eq!(entry.info.action_count, 1);
+    assert!(entry.state.paused);
     assert_eq!(entry.action.start_workflow.workflow_type.0, "replacement");
     f.stop().await;
 }

@@ -18,7 +18,8 @@ use time::OffsetDateTime;
 use tokeira_proto::workflowservice;
 use tokeira_runtime::{
     BatchOperationInfo, BatchOperationSnapshot, JobId, RuntimeShutdownHandle, StartLimit,
-    WorkflowExecutionRef, record_lease::HeldLease,
+    WorkflowExecutionRef,
+    record_lease::{HeldLease, answer},
 };
 use tokeira_storage::{
     BatchOperationCreate, BatchOperationId, BatchOperationKey, BatchOperationRepository,
@@ -512,8 +513,8 @@ impl BatchHost {
         loop {
             let page = self
                 .repository
-                .scan_unheld_batch_operations(after.as_ref(), TAKEOVER_PAGE_ROWS)
-                .await?;
+                .scan_unheld_batch_operations(after.as_ref(), TAKEOVER_PAGE_ROWS);
+            let page = answer(page).await?;
             for (key, error) in page.unreadable {
                 if !trouble.unreadable.contains(&key) {
                     warn_unreadable(&key, &error);
@@ -578,24 +579,29 @@ impl BatchHost {
             return Ok(());
         }
         // A batch that was started while its namespace went away.
-        if retentions
-            .of(service, row.key.namespace_id)
-            .await?
-            .is_none()
-        {
-            return self.delete(&row).await;
+        let retention = retentions.of(service, row.key.namespace_id);
+        if answer(retention).await?.is_none() {
+            return answer(self.delete(&row)).await;
         }
         // Before the claim, so that a request this node can't read is left for one that
         // can.
-        let Some(batch) = self.read_request(&row.id()).await? else {
+        let id = row.id();
+        let Some(batch) = answer(self.read_request(&id)).await? else {
             return Ok(());
         };
-        let sent = Instant::now();
-        let claimed = self
-            .repository
-            .claim_batch_operation(&row.id(), &self.node)
-            .await?;
-        let RecordWrite::Applied(row) = claimed else {
+        let claim = async || {
+            let sent = Instant::now();
+            let claim = self.repository.claim_batch_operation(&id, &self.node);
+            (sent, answer(claim).await)
+        };
+        let (mut sent, mut claimed) = claim().await;
+        // The claim may have been made and only its answer lost. The row then names this node
+        // for the length of a lease, and no look finds it. A node may claim its own lease
+        // again, so ask once more. If that fails too, the lease lapses.
+        if claimed.is_err() {
+            (sent, claimed) = claim().await;
+        }
+        let RecordWrite::Applied(row) = claimed? else {
             return Ok(());
         };
         tracing::info!(job_id = %row.key.job_id, epoch = row.lease.epoch, "took over a batch operation");
@@ -631,15 +637,16 @@ impl BatchHost {
     ) -> Result<Option<BatchOperationKey>> {
         let page = self
             .repository
-            .scan_batch_operations(after, CLEANUP_PAGE_ROWS)
-            .await?;
+            .scan_batch_operations(after, CLEANUP_PAGE_ROWS);
+        let page = answer(page).await?;
         for (key, error) in &page.unreadable {
             warn_unreadable(key, error);
         }
         let mut retentions = Retentions::default();
         for row in page.jobs {
             // One bad row must not keep the others from their turn.
-            if let Err(error) = self.delete_if_old(service, &row, &mut retentions).await {
+            let deleted = self.delete_if_old(service, &row, &mut retentions);
+            if let Err(error) = answer(deleted).await {
                 tracing::warn!(%error, key = ?row.key, "an old batch operation was not deleted");
             }
         }

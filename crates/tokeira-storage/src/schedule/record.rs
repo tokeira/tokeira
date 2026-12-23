@@ -525,9 +525,12 @@ impl ScheduleInbox {
         self.backfills.iter().map(|(_, backfill)| backfill)
     }
 
-    /// The last pause or unpause.
+    /// The last pause or unpause, unless an update came after it: an update says itself
+    /// whether the schedule is paused. So apply this one after [`Self::replacement`].
     pub fn pause(&self) -> Option<&SchedulePause> {
-        self.pause.as_ref().map(|(_, pause)| pause)
+        let updated = self.replacement.as_ref().map(|(number, _)| *number);
+        let (number, pause) = self.pause.as_ref()?;
+        (Some(*number) > updated).then_some(pause)
     }
 
     /// The last full update.
@@ -585,9 +588,14 @@ impl ScheduleInbox {
         self.pause_changes += 1;
     }
 
-    /// Accept a full update. The last one wins.
-    pub fn accept_replacement(&mut self, replacement: ScheduleReplacement) {
+    /// Accept a full update. The last one wins, but one that keeps the search attributes
+    /// keeps those of an update that still waits: its sender has seen them in a describe.
+    pub fn accept_replacement(&mut self, mut replacement: ScheduleReplacement) {
         let number = self.number();
+        let waiting = self.replacement.take();
+        replacement.search_attributes = replacement
+            .search_attributes
+            .or_else(|| waiting.and_then(|(_, waiting)| waiting.search_attributes));
         self.replacement = Some((number, replacement));
     }
 

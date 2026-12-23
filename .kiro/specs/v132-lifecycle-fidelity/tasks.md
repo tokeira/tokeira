@@ -1003,8 +1003,11 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
 - [x] 21. Run a complete schedule wake before accepting another decision
   - [x] 21.1 Check published tokens and retain ready changes
     - DONE. `a_second_replacement_needs_the_token_of_the_first_and_only_it_applies`
-      covers acceptance and conflict. `a_ready_pause_precedes_the_replacement_in_either_receipt_order`
-      checks zero and nonzero tokens. `a_pause_then_unpause_share_one_elapsed_range`
+      covers acceptance and conflict. `the_last_of_a_pause_and_a_replacement_decides`
+      checks both orders with a zero token, the published one and the one a describe
+      shows. `a_pause_or_an_unpause_after_a_waiting_update_holds` does so on two nodes, and
+      `an_update_without_attributes_keeps_those_of_one_that_waits` checks what a second
+      update leaves of the first. `a_pause_then_unpause_share_one_elapsed_range`
       and `a_trigger_survives_a_later_pause_in_the_same_wake` check patch order.
     - _Requirements: 27.7, 27.8_
   - [x] 21.2 Resolve overlap and backfills at the wake
@@ -1195,7 +1198,13 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       crash, another gives it up, and in both cases the next one goes on in time:
       `another_node_follows_a_crash_when_the_lease_has_lapsed_and_a_stop_at_once`.
       `an_owner_that_can_not_renew_stops_sending_before_another_begins` and
-      `an_owner_that_wakes_up_too_late_stores_nothing` check the end of a lease.
+      `an_owner_that_comes_back_too_late_stores_nothing` check the end of a lease.
+      `a_store_call_without_an_answer_holds_a_schedule_up_for_seconds`,
+      `a_removal_without_an_answer_is_made_again` and
+      `a_look_at_a_run_without_an_answer_is_made_again` let one call after the other hang.
+      `a_claim_whose_answer_is_lost_is_made_again_at_once` loses the answer to a claim, a
+      request and a create, and `failing_requests_wait_for_no_claim` checks what many failed
+      requests cost.
       `ten_thousand_waiting_schedules_cost_one_read_a_second`,
       `one_look_takes_all_that_is_due`, `many_deleted_schedules_hold_no_other_up` and
       `a_schedule_held_in_a_start_holds_up_no_other` check what a look costs and what can

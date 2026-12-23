@@ -11,7 +11,7 @@ use time::macros::datetime;
 use tokeira_clock::Clock;
 use tokeira_kernel::{WorkflowCommand, WorkflowState};
 use tokeira_storage::{
-    RecordWrite,
+    LeaseClaim, RecordWrite,
     schedule::{
         DELETED_SCHEDULE_KEPT, NewSchedule, SCHEDULE_DUE_PER_BUCKET, ScheduleCreate,
         ScheduleHandover, ScheduleInbox, ScheduleLoad, ScheduleRepository, StoredSchedule,
@@ -33,6 +33,7 @@ use crate::{
     schedule::{
         driver::WORK_AT_ONCE,
         store::{ScheduleStore as Schedules, name_of},
+        stored::token_of,
     },
     test_clock::TestClock,
 };
@@ -86,6 +87,8 @@ struct Hook {
     calls: std::sync::Mutex<HashMap<String, usize>>,
     arrived: Notify,
     go_on: Notify,
+    /// Whether the node hears nothing from the store.
+    cut_off: tokio::sync::watch::Sender<bool>,
     /// Whose schedules hear of a request after the next commit, before its answer comes.
     asked_after_commit: std::sync::Mutex<Option<Arc<Schedules>>>,
 }
@@ -117,6 +120,8 @@ impl StoreHook for Hook {
         *(self.calls.lock().unwrap())
             .entry(call.method.clone())
             .or_default() += 1;
+        let mut cut_off = self.cut_off.subscribe();
+        let _ = cut_off.wait_for(|cut_off| !cut_off).await;
         let next = (self.script.lock().unwrap())
             .get_mut(call.method.as_str())
             .and_then(VecDeque::pop_front);
@@ -257,6 +262,18 @@ impl Cluster {
                 node.schedules.settle().await;
             }
         }
+    }
+
+    /// How long it takes until the schedule has counted `actions`, up to a minute. This only
+    /// sleeps, so a node that hangs can't stop it, and no time passes during a search.
+    async fn time_to_count(&self, actions: i64) -> StdDuration {
+        let begun = tokio::time::Instant::now();
+        while begun.elapsed() < StdDuration::from_secs(60)
+            && self.stored().await.record.counts.actions < actions
+        {
+            tokio::time::sleep(StdDuration::from_millis(100)).await;
+        }
+        begun.elapsed()
     }
 
     async fn stored(&self) -> StoredSchedule {
@@ -664,31 +681,39 @@ async fn an_owner_that_can_not_renew_stops_sending_before_another_begins() {
     }
 }
 
-/// The first node stands still with its start sent and nothing stored of it.
+/// The first node loses the store with its start sent and nothing stored of it.
 #[tokio::test(start_paused = true)]
-async fn an_owner_that_wakes_up_too_late_stores_nothing() {
+async fn an_owner_that_comes_back_too_late_stores_nothing() {
     hooked(async {
         let cluster = Cluster::new(NIGHT, |_| {}).await;
         cluster.trigger("trigger").await;
         let mut first = cluster.idle_node("first");
         first.hook.hold("commit_schedule", 2);
-        first.hook.script("renew_schedule", vec![Call::Vanish; 100]);
-        // Or it could take the schedule again itself.
-        let looks = [Call::Pass, Call::Vanish];
-        first.hook.script("due_schedules", looks);
         first.drive(&cluster);
         first.hook.arrived.notified().await;
+        first.hook.cut_off.send_replace(true);
         assert_eq!(cluster.runs().await.len(), 1);
+        let decided = cluster.stored().await;
         let second = cluster.node("second");
         cluster.pass(32, &[&second]).await;
+        assert_eq!(first.holds(), 0);
         assert_eq!(second.hook.count("claim_schedule"), 1);
         let stored = cluster.stored().await;
         assert_eq!(stored.record.counts.actions, 1);
         assert_eq!(stored.head.lease.epoch, 2);
-        first.hook.go_on.notify_one();
+        first.hook.cut_off.send_replace(false);
         cluster.pass(2, &[&first, &second]).await;
         assert_eq!(cluster.stored().await.record, stored.record);
         assert_eq!(cluster.runs().await.len(), 1);
+        // Even what it had sent before, and what the network delivers only now.
+        let claim = LeaseClaim {
+            owner: "first".into(),
+            epoch: 1,
+        };
+        let late = cluster
+            .repository
+            .commit_schedule(&decided, &claim, ScheduleHandover::Keep);
+        assert_eq!(late.await.unwrap(), RecordWrite::Conflict);
         first.stop().await;
         second.stop().await;
         cluster.stop().await;
@@ -758,6 +783,293 @@ async fn every_node_shows_what_was_accepted_while_the_owner_is_in_a_start() {
         assert_eq!(applied.info.action_count, 1);
         owner.stop().await;
         other.crash().await;
+        cluster.stop().await;
+    })
+    .await;
+}
+
+/// An update brings a state of its own, and what a client asks for after it still holds.
+#[tokio::test(start_paused = true)]
+async fn a_pause_or_an_unpause_after_a_waiting_update_holds() {
+    for paused in [true, false] {
+        hooked(async {
+            let (cluster, owner, release) = in_a_start().await;
+            let (namespace, id) = cluster.key.clone();
+            let other = cluster.idle_node("other");
+            let mut replacement = cluster.describe().await;
+            replacement.state.paused = !paused;
+            replacement.action.start_workflow.workflow_type = WorkflowType("new".into());
+            let updated = cluster
+                .change(&other.schedules, update(&replacement, "updated"), "update")
+                .await;
+            updated.expect("update");
+            assert_eq!(cluster.describe().await.state.paused, !paused);
+            let last = patch(SchedulePatch {
+                pause: paused.then(|| "last".into()),
+                unpause: (!paused).then(|| "last".into()),
+                ..Default::default()
+            });
+            let accepted = cluster.change(&other.schedules, last, "last").await;
+            accepted.expect("the pause or the unpause");
+
+            let waiting = cluster.describe().await;
+            let moved = token_of(&waiting.conflict_token) - token_of(&replacement.conflict_token);
+            assert_eq!(moved, 2);
+            let holds = async |on: &Node| {
+                let seen = on.schedules.describe(namespace, &id).await;
+                let seen = seen.expect("describe");
+                assert_eq!(seen.state.paused, paused);
+                assert_eq!(seen.state.notes, "last");
+                assert_eq!(seen.action.start_workflow.workflow_type.0, "new");
+                assert_eq!(seen.conflict_token, waiting.conflict_token);
+                let page = on.schedules.list_page(namespace, 10, &[], None).await;
+                assert_eq!(page.expect("list").0[0].paused, paused);
+            };
+            holds(&owner).await;
+            holds(&other).await;
+            release.notify_one();
+            cluster.pass(2, &[&owner]).await;
+            let stored = cluster.stored().await;
+            assert!(stored.inbox.is_empty(&stored.record.applied));
+            holds(&owner).await;
+            holds(&other).await;
+            // A time comes while the run of the trigger is still open.
+            cluster.pass(12, &[&owner]).await;
+            let info = cluster.describe().await.info;
+            assert_eq!(info.overlap_skipped, i64::from(!paused));
+            owner.stop().await;
+            other.crash().await;
+            cluster.stop().await;
+        })
+        .await;
+    }
+}
+
+/// A client that has seen the attributes of the first update leaves them out of the second,
+/// which means that they stay.
+#[tokio::test(start_paused = true)]
+async fn an_update_without_attributes_keeps_those_of_one_that_waits() {
+    hooked(async {
+        let (cluster, owner, release) = in_a_start().await;
+        let mut replacement = cluster.describe().await;
+        let attribute = SearchAttrValue::Keyword("a".into());
+        let attributes = SearchAttributes([("Team".to_owned(), attribute)].into());
+        replacement.search_attributes = attributes.clone();
+        let first = ScheduleChange::Update {
+            replacement: Box::new(replacement),
+            replace_attributes: true,
+        };
+        let accepted = cluster.change(&cluster.front, first, "first").await;
+        accepted.expect("the first update");
+        let seen = cluster.describe().await;
+        assert_eq!(seen.search_attributes, attributes);
+        let mut second = seen.clone();
+        // The edge leaves these empty when the request has none.
+        second.search_attributes = SearchAttributes::default();
+        let accepted = cluster
+            .change(&cluster.front, update(&second, "second"), "second")
+            .await;
+        accepted.expect("the second update");
+        let waiting = cluster.describe().await;
+        assert_eq!(waiting.state.notes, "second");
+        assert_eq!(waiting.search_attributes, attributes);
+        release.notify_one();
+        cluster.pass(2, &[&owner]).await;
+        let applied = cluster.stored().await;
+        assert!(applied.inbox.is_empty(&applied.record.applied));
+        assert_eq!(applied.record.search_attributes, attributes);
+        assert_eq!(applied.listing.search_attributes, attributes);
+        owner.stop().await;
+        cluster.stop().await;
+    })
+    .await;
+}
+
+/// A connection falls silent during each call that the driver waits for. The renewals go
+/// on, so no other node would take the schedule over.
+#[tokio::test(start_paused = true)]
+async fn a_store_call_without_an_answer_holds_a_schedule_up_for_seconds() {
+    type Silent = &'static [(&'static str, &'static [Call])];
+    // Five seconds for each call, and one more before a pass begins again. The next look and
+    // the second claim follow at once.
+    let cases: [(Silent, u64); 6] = [
+        (&[("due_schedules", &[Call::Vanish])], 5),
+        (&[("claim_schedule", &[Call::Vanish])], 5),
+        (&[("claim_schedule", &[Call::Vanish, Call::Vanish])], 10),
+        (&[("commit_schedule", &[Call::Vanish])], 6),
+        // The start is made and its outcome isn't stored.
+        (&[("commit_schedule", &[Call::Pass, Call::Vanish])], 6),
+        (
+            &[
+                ("commit_schedule", &[Call::Vanish]),
+                ("load_schedule", &[Call::Vanish]),
+            ],
+            12,
+        ),
+    ];
+    for (silent, seconds) in cases {
+        hooked(async {
+            // No time of the schedule's own comes while the test runs.
+            let cluster = Cluster::new(NIGHT - Duration::minutes(10), |_| {}).await;
+            cluster.trigger("trigger").await;
+            let mut node = cluster.idle_node("node");
+            for (method, calls) in silent {
+                node.hook.script(method, calls.iter().copied());
+            }
+            node.drive(&cluster);
+            let waited = cluster.time_to_count(1).await;
+            assert_eq!(waited.as_secs(), seconds, "{silent:?}");
+            assert_eq!(cluster.runs().await.len(), 1);
+            node.stop().await;
+            cluster.stop().await;
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_without_an_answer_is_made_again() {
+    hooked(async {
+        // Its only time is long past.
+        let cluster = Cluster::new(NIGHT, |entry| {
+            entry.spec.end_time = Some(NIGHT - Duration::DAY);
+        })
+        .await;
+        advance(SCHEDULE_RETENTION.unsigned_abs() + StdDuration::from_secs(1)).await;
+        let mut node = cluster.idle_node("node");
+        node.hook.script("delete_schedule", [Call::Vanish]);
+        node.drive(&cluster);
+        tokio::time::sleep(StdDuration::from_secs(8)).await;
+        assert_eq!(node.hook.count("delete_schedule"), 2);
+        let (namespace, id) = &cluster.key;
+        let gone = cluster.front.describe(*namespace, id).await;
+        assert_eq!(gone, Err(ScheduleError::NotFound));
+        node.stop().await;
+        cluster.stop().await;
+    })
+    .await;
+}
+
+/// The owner looks once a second whether the run is closed, and one look gets no answer.
+#[test]
+fn a_look_at_a_run_without_an_answer_is_made_again() {
+    with_room(|| async {
+        let (cluster, owner) = waiting_for_a_run().await;
+        let silent = &cluster.runtime.repo().silent_lookups;
+        silent.store(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(StdDuration::from_millis(1_500)).await;
+        assert_eq!(silent.load(std::sync::atomic::Ordering::SeqCst), 0);
+        cluster.close_next_run().await;
+        let waited = cluster.time_to_count(2).await;
+        assert!(waited <= StdDuration::from_secs(6), "{waited:?}");
+        owner.stop().await;
+        cluster.stop().await;
+    });
+}
+
+/// The row names the node that asked, so no look of any node finds the schedule for as long
+/// as a lease lasts.
+#[tokio::test(start_paused = true)]
+async fn a_claim_whose_answer_is_lost_is_made_again_at_once() {
+    let lost = Call::Fail(StoreFault::AmbiguousAfterApply);
+    for method in [
+        "claim_schedule",
+        "accept_schedule_change",
+        "create_schedule",
+    ] {
+        hooked(async {
+            let start = NIGHT - Duration::minutes(10);
+            let mut cluster = Cluster::new(start, |_| {}).await;
+            // Some time before the driver's first look, or that would find the schedule too.
+            let mut node = cluster.idle_node("node");
+            node.hook.script(method, [lost]);
+            match method {
+                "claim_schedule" => {
+                    cluster.trigger("trigger").await;
+                    node.drive(&cluster);
+                }
+                "accept_schedule_change" => {
+                    let asked = cluster.change(&node.schedules, trigger(), "trigger").await;
+                    assert!(matches!(asked, Err(ScheduleError::Unavailable(_))));
+                    // The client's next try has nothing left to do.
+                    let again = cluster.change(&node.schedules, trigger(), "trigger").await;
+                    assert_eq!(again, Ok(()));
+                }
+                _ => {
+                    let mut entry = cluster.describe().await;
+                    entry.schedule_id = ScheduleId("created".into());
+                    cluster.key = keys(&entry);
+                    let ScheduleChange::Patch(trigger) = trigger() else {
+                        panic!("a trigger is a patch");
+                    };
+                    let created = node
+                        .schedules
+                        .submit_create(&cluster.runtime, entry, Some(trigger), "create")
+                        .await;
+                    assert!(matches!(created, Err(ScheduleError::Unavailable(_))));
+                }
+            }
+            cluster.pass(1, &[&node]).await;
+            assert_eq!(cluster.stored().await.head.lease.epoch, 2, "{method}");
+            assert_eq!(cluster.describe().await.info.action_count, 1, "{method}");
+            assert_eq!(cluster.runs().await.len(), 1);
+            if node.driver.is_none() {
+                node.drive(&cluster);
+            }
+            node.stop().await;
+            cluster.stop().await;
+        })
+        .await;
+    }
+}
+
+/// Another claim would end the node's own hold, and with it what it is sending.
+#[tokio::test(start_paused = true)]
+async fn an_owner_that_loses_the_answer_to_a_request_keeps_its_hold() {
+    hooked(async {
+        let (cluster, owner) = waiting_for_a_run().await;
+        let lost = Call::Fail(StoreFault::AmbiguousAfterApply);
+        owner.hook.script("accept_schedule_change", [lost]);
+        // So that no look tells it of the request.
+        let refused = Call::Fail(StoreFault::TimeoutBeforeApply);
+        owner.hook.script("due_schedules", [refused; 100]);
+        let paused = cluster.change(&owner.schedules, pause("hold"), "pause");
+        assert!(matches!(paused.await, Err(ScheduleError::Unavailable(_))));
+        cluster.pass(1, &[&owner]).await;
+        let stored = cluster.stored().await;
+        assert!(stored.inbox.is_empty(&stored.record.applied));
+        assert_eq!(stored.head.lease.epoch, 1);
+        owner.stop().await;
+        cluster.stop().await;
+    })
+    .await;
+}
+
+/// The store fails every request of a node for a while. What each may have left behind is
+/// not worth a queue.
+#[tokio::test(start_paused = true)]
+async fn failing_requests_wait_for_no_claim() {
+    hooked(async {
+        let cluster = Cluster::new(NIGHT, |_| {}).await;
+        let mut entry = cluster.describe().await;
+        let node = cluster.idle_node("node");
+        let refused = Call::Fail(StoreFault::TimeoutBeforeApply);
+        node.hook
+            .script("accept_schedule_change", [refused; WORK_AT_ONCE * 2]);
+        node.hook
+            .script("claim_schedule", [Call::Vanish; WORK_AT_ONCE * 2]);
+        for number in 0..WORK_AT_ONCE * 2 {
+            entry.schedule_id = ScheduleId(format!("asked-{number}"));
+            cluster.front.create(entry.clone()).await.expect("create");
+            let (namespace, id) = keys(&entry);
+            let schedules = &node.schedules;
+            let asked = schedules.submit_change(&cluster.runtime, namespace, &id, trigger(), "");
+            assert!(matches!(asked.await, Err(ScheduleError::Unavailable(_))));
+        }
+        cluster.pass(3, &[]).await;
+        assert_eq!(node.hook.count("claim_schedule"), WORK_AT_ONCE);
+        assert_eq!(node.schedules.tasks.len(), WORK_AT_ONCE);
+        node.crash().await;
         cluster.stop().await;
     })
     .await;

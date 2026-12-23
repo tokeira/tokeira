@@ -301,12 +301,13 @@ use tokeira_runtime::{
 };
 use tokeira_storage::{
     ConnectionDirector, DbClass, InMemoryStore, InMemoryWorkerComputeRepository, LeaseOutcome,
-    LeaseRepository, ProjectionLog, RunRepository, TaskQueueConfigRepository,
-    WorkerComputeRepository, WorkerDeploymentRepository, WorkerTaskProvenanceStore,
+    LeaseRepository, PersistenceCapacityExhausted, ProjectionLog, RunRepository,
+    TaskQueueConfigRepository, WorkerComputeRepository, WorkerDeploymentRepository,
+    WorkerTaskProvenanceStore,
     dsql::{
         ConnectionControlLeaseRepository, ControlLeaseAcquireOutcome, ControlLeaseAcquireRequest,
         ControlLeaseClusterIdentity, ControlLeaseError, DsqlAuthConfig, DsqlConnectionDirector,
-        DsqlCoordinationConfig, DsqlPoolConfig, DsqlStore, EXPIRED_TAKEOVER_QUIESCENCE,
+        DsqlCoordinationConfig, DsqlPermit, DsqlPoolConfig, DsqlStore, EXPIRED_TAKEOVER_QUIESCENCE,
         EmbeddedDsqlPoolConfig, MigrationRunner, OWNER_ADMISSION_MARGIN, OWNER_LEASE_DURATION,
         OwnershipAdmissionGate, SCHEMA_MIGRATION_ADMISSION_MARGIN, SCHEMA_MIGRATION_LEASE_DURATION,
         SchemaCompatibilityError, SchemaDecision, SchemaMigrationPolicy, WarmupDeadline,
@@ -1249,8 +1250,8 @@ impl EmbeddedShutdownCoordinator {
         // RPC admission is already closed and both task groups have joined, so
         // shard release is the last operation allowed through ordinary owner
         // admission. Closing earlier makes that conditional DSQL release unable
-        // to acquire its bounded Control connection and also prevents already
-        // admitted RPCs from draining gracefully.
+        // to acquire its connection and also prevents already admitted RPCs
+        // from draining gracefully.
         if let Some(ownership) = &self.ownership {
             ownership.gate.begin_closing();
         }
@@ -1840,6 +1841,27 @@ fn embedded_schema_outcome(decision: &SchemaDecision) -> Result<SchemaStartupOut
     })
 }
 
+/// The control connection of one step of an embedded start, waited for until
+/// the start's `deadline`: the start cannot go on without it.
+async fn startup_connection(
+    director: &DsqlConnectionDirector,
+    deadline: Instant,
+    phase: EmbeddedStartupPhase,
+) -> Result<DsqlPermit> {
+    director
+        .acquire_control(deadline.into())
+        .await
+        .map_err(|error| {
+            // The wait ended with the start's deadline, which is what the
+            // host is told.
+            if error.is::<PersistenceCapacityExhausted>() {
+                EmbeddedEngineStartError::DeadlineExceeded { phase }.into()
+            } else {
+                error
+            }
+        })
+}
+
 async fn apply_embedded_schema(
     director: Arc<DsqlConnectionDirector>,
     cluster: &ResolvedCluster,
@@ -1849,7 +1871,7 @@ async fn apply_embedded_schema(
     let runner = MigrationRunner::embedded();
     let contract = MigrationRunner::compatibility_contract();
     let leases = ConnectionControlLeaseRepository::new();
-    let mut permit = director.acquire(DbClass::Control).await?;
+    let mut permit = startup_connection(&director, deadline, EmbeddedStartupPhase::Schema).await?;
     let decision = runner
         .assess_connection(permit.connection()?, &contract, policy)
         .await?;
@@ -1916,7 +1938,8 @@ async fn acquire_embedded_ownership(
     deadline: Instant,
 ) -> Result<(EmbeddedOwnership, OwnershipStartupReport)> {
     let repository = ConnectionControlLeaseRepository::new();
-    let mut permit = director.acquire(DbClass::Control).await?;
+    let mut permit =
+        startup_connection(&director, deadline, EmbeddedStartupPhase::Ownership).await?;
     repository.bootstrap(permit.connection()?).await?;
     let guard = repository
         .acquire(
@@ -1932,8 +1955,8 @@ async fn acquire_embedded_ownership(
         )
         .await
         .map_err(owner_acquire_error)?;
-    // Return the acquisition checkout before the independent claim task can
-    // need the bounded Control budget, including while its gate is closed.
+    // Return the acquisition's connection before the claim's own task starts:
+    // its renewals need one, and they must not wait for this step to end.
     drop(permit);
     let quiescence_deadline = guard.quiescence_deadline();
     let report = OwnershipStartupReport {

@@ -38,12 +38,18 @@
 //! The reservoir checks liveness itself: it pings a connection idle for a
 //! second before handing it out, and pings idle connections every few minutes
 //! (`reservoir`).
+//!
+//! The scope also carries whether the operation has a connection's admission.
+//! An operation that asked for a second while holding the first could wait on
+//! itself: with every connection held that way, none would ever free. In
+//! builds with debug assertions such an ask panics ([`hold_admission`]), so a
+//! test that reaches it fails instead of passing on a pool with room to spare.
 
 use std::{
     future::Future,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 
@@ -52,9 +58,18 @@ use tokeira_observability::statement_accounting;
 use tracing::Span;
 
 tokio::task_local! {
-    /// The flags of every connection checked out in the current operation.
-    /// Nested operations open their own scope.
-    static OPERATION_CHECKOUTS: Checkouts;
+    /// The operation this task is in. Nested operations open their own scope.
+    static OPERATION: Operation;
+}
+
+#[derive(Debug)]
+struct Operation {
+    /// The flags of every connection checked out in this operation.
+    checkouts: Checkouts,
+    /// Whether this operation or one around it has an admission, or waits for
+    /// one. One flag for them all: a nested operation runs while the one
+    /// around it still holds its connection.
+    admission: Arc<AtomicBool>,
 }
 
 /// The flags registered in one operation's scope, shared with the guard that
@@ -170,11 +185,59 @@ where
         checkouts: Arc::clone(&checkouts),
         armed: true,
     };
-    OPERATION_CHECKOUTS.scope(checkouts, async move {
-        let outcome = operation.await;
-        unfinished.finish(&outcome);
-        outcome
-    })
+    async move {
+        // Looked up when the operation first runs, not when it was made: a
+        // future made in one operation may be spawned, and is then in none.
+        let admission = OPERATION
+            .try_with(|around| Arc::clone(&around.admission))
+            .unwrap_or_default();
+        let scope = Operation {
+            checkouts,
+            admission,
+        };
+        OPERATION
+            .scope(scope, async move {
+                let outcome = operation.await;
+                unfinished.finish(&outcome);
+                outcome
+            })
+            .await
+    }
+}
+
+/// The current operation's admission, from the moment it asks for one until
+/// its permit drops.
+#[derive(Debug)]
+pub(crate) struct HeldAdmission(Arc<AtomicBool>);
+
+impl Drop for HeldAdmission {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Note that the current operation asks for an admission. `None` outside any
+/// operation, and in builds without debug assertions, where nothing is
+/// checked.
+///
+/// # Panics
+///
+/// In builds with debug assertions, when the operation or one around it has an
+/// admission already. It panics on asking, whether or not a connection is free
+/// just then, so the fault shows on an idle pool too.
+pub(crate) fn hold_admission() -> Option<HeldAdmission> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let admission = OPERATION
+        .try_with(|operation| Arc::clone(&operation.admission))
+        .ok()?;
+    assert!(
+        !admission.swap(true, Ordering::AcqRel),
+        "a DSQL storage operation asked for a second connection while it holds one, and could \
+         wait on itself forever: run its statements on the connection it holds"
+    );
+    Some(HeldAdmission(admission))
 }
 
 /// Report `error` to the enclosing operation now, for an operation whose own
@@ -183,8 +246,8 @@ where
 pub(crate) fn note_failure(error: &anyhow::Error) {
     if breaks_connection(error) {
         // Outside any operation there is nothing registered to mark.
-        let _ = OPERATION_CHECKOUTS
-            .try_with(|checkouts| mark_all(checkouts, ConnectionFlags::mark_broken));
+        let _ = OPERATION
+            .try_with(|operation| mark_all(&operation.checkouts, ConnectionFlags::mark_broken));
     }
 }
 
@@ -194,8 +257,9 @@ pub(crate) fn note_failure(error: &anyhow::Error) {
 /// own permit saw a transaction start interrupted.
 pub(crate) fn note_checkout(flags: &ConnectionFlags) {
     // `try_with` fails only outside a scope, which is the untracked case.
-    let _ = OPERATION_CHECKOUTS.try_with(|checkouts| {
-        checkouts
+    let _ = OPERATION.try_with(|operation| {
+        operation
+            .checkouts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(flags.clone());
@@ -397,5 +461,69 @@ mod tests {
     #[test]
     fn a_checkout_outside_any_operation_is_untracked() {
         note_checkout(&ConnectionFlags::default());
+        assert!(hold_admission().is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn an_operation_may_take_one_admission_after_another() {
+        let outcome: anyhow::Result<()> = in_operation(debug_span!("dsql.test"), async {
+            for _ in 0..2 {
+                assert!(hold_admission().is_some());
+            }
+            // A nested operation has the one its caller gave back.
+            in_operation(debug_span!("dsql.inner"), async {
+                assert!(hold_admission().is_some());
+                anyhow::Ok(())
+            })
+            .await?;
+            assert!(hold_admission().is_some());
+            Ok(())
+        })
+        .await;
+        assert!(outcome.is_ok());
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    #[should_panic(expected = "asked for a second connection while it holds one")]
+    async fn an_operation_that_asks_for_a_second_admission_panics() {
+        let _ = in_operation(debug_span!("dsql.test"), async {
+            let _held = hold_admission();
+            let _second = hold_admission();
+            anyhow::Ok(())
+        })
+        .await;
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    #[should_panic(expected = "asked for a second connection while it holds one")]
+    async fn an_operation_inside_one_that_holds_an_admission_panics() {
+        let _ = in_operation(debug_span!("dsql.outer"), async {
+            let _held = hold_admission();
+            in_operation(debug_span!("dsql.inner"), async {
+                let _second = hold_admission();
+                anyhow::Ok(())
+            })
+            .await
+        })
+        .await;
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn a_task_spawned_inside_an_operation_is_outside_it() {
+        let outcome: anyhow::Result<()> = in_operation(debug_span!("dsql.outer"), async {
+            let _held = hold_admission();
+            // Made here and run elsewhere: it waits for no one here.
+            let elsewhere = in_operation(debug_span!("dsql.elsewhere"), async {
+                assert!(hold_admission().is_some());
+                anyhow::Ok(())
+            });
+            tokio::spawn(elsewhere).await?
+        })
+        .await;
+        assert!(outcome.is_ok());
     }
 }

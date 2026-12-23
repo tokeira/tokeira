@@ -38,7 +38,7 @@ use crate::{ConnectionDirector, DbClass, PersistenceCapacityExhausted, StorageSi
 use super::{
     MIN_TARGET, Reservoir, ReservoirEntry, ReservoirError,
     control_lease::{OwnershipAdmissionGate, OwnershipAdmissionPermit, OwnershipAdmissionState},
-    operation::note_checkout,
+    operation::{HeldAdmission, hold_admission, note_checkout},
     reservoir::{CHECKOUT_WAIT, Demand, EntryState, LiveCount, ReturnPath},
 };
 
@@ -54,8 +54,13 @@ pub(crate) const PEAK_WINDOW: StdDuration = StdDuration::from_secs(60);
 
 #[cfg(test)]
 mod admission_tests;
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
 #[cfg(test)]
 mod transaction_tests;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use test_support::TestConnections;
 
 #[derive(Debug, Default)]
 struct ClassPressure {
@@ -403,17 +408,27 @@ impl ClassAdmission {
     /// Admit one operation of `class`: at once while the node holds a free
     /// connection, and otherwise when its turn at a freed one comes.
     ///
-    /// A wait that lasts [`CHECKOUT_WAIT`] while the node holds fewer than its
-    /// starting connections gives up as persistence capacity spent: the node
-    /// cannot connect, and no admitted operation will bring a connection
-    /// back. Otherwise the wait lasts until its turn comes, as a wait for a
-    /// busy pool does. Cancellation leaves the counts as they were.
-    pub async fn acquire(self: &Arc<Self>, class: DbClass) -> Result<ClassPermit> {
+    /// With a `deadline` it waits until then, however few connections the
+    /// node holds: its caller loses more by giving up early than by waiting.
+    /// Without one, a wait that lasts [`CHECKOUT_WAIT`] while the node holds
+    /// fewer than its starting connections gives up: the node cannot connect,
+    /// and no admitted operation will bring a connection back. Otherwise the
+    /// wait lasts until its turn comes, as a wait for a busy pool does. Either
+    /// way, giving up reports persistence capacity spent.
+    ///
+    /// Once admission is closed, every wait ends at once with
+    /// [`ReservoirError::Closed`]. Cancellation leaves the counts as they
+    /// were.
+    pub async fn acquire(
+        self: &Arc<Self>,
+        class: DbClass,
+        deadline: Option<TokioInstant>,
+    ) -> Result<ClassPermit> {
         let started = Instant::now();
         let (earlier, queued) = {
             let mut state = self.lock();
             if state.closed {
-                bail!("DSQL class admission is closed");
+                return Err(ReservoirError::Closed.into());
             }
             let held = self.supply.held();
             // Those who wait come first. The connections held may have risen
@@ -441,7 +456,7 @@ impl ClassAdmission {
                     ticket,
                     granted,
                 }
-                .admitted()
+                .admitted(deadline)
                 .await?
             }
         };
@@ -566,8 +581,9 @@ impl ClassAdmission {
         self.lock().in_use[class_index(class)]
     }
 
-    #[cfg(test)]
-    fn waiting(&self, class: DbClass) -> usize {
+    /// The operations of `class` that wait for a connection, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn waiting(&self, class: DbClass) -> usize {
         self.lock().lines[class_index(class)].len()
     }
 }
@@ -581,25 +597,28 @@ struct InLine<'a> {
 }
 
 impl InLine<'_> {
-    /// Wait until the operation's turn comes.
-    async fn admitted(mut self) -> Result<ClassPermit> {
+    /// Wait until the operation's turn comes, or until its wait has lasted as
+    /// long as [`ClassAdmission::acquire`] says.
+    async fn admitted(mut self, deadline: Option<TokioInstant>) -> Result<ClassPermit> {
         loop {
-            match tokio::time::timeout(CHECKOUT_WAIT, &mut self.granted).await {
-                Ok(Ok(permit)) => return Ok(permit),
-                Ok(Err(_closed)) => bail!("DSQL class admission is closed"),
-                // A node holding fewer than its starting connections cannot
-                // connect: no admitted operation brings a connection back for
-                // this waiter, so waiting longer only holds the request.
-                Err(_elapsed) if self.admission.supply.held() < MIN_TARGET => {
+            let until = deadline.unwrap_or_else(|| TokioInstant::now() + CHECKOUT_WAIT);
+            match tokio::time::timeout_at(until, &mut self.granted).await {
+                Ok(granted) => return granted.map_err(|_closed| ReservoirError::Closed.into()),
+                // A node holding its starting connections or more can
+                // connect: a connection comes back, or one opens.
+                Err(_elapsed)
+                    if deadline.is_none() && self.admission.supply.held() >= MIN_TARGET => {}
+                Err(_elapsed) => {
                     if self.admission.withdraw(self.class, self.ticket) {
                         metrics::record_dsql_pool_empty_reservoir();
-                        return Err(anyhow::Error::new(ReservoirError::Empty)
-                            .context(PersistenceCapacityExhausted));
+                        return Err(capacity_exhausted());
                     }
-                    // Out of the line already: the grant is sent or on its
-                    // way, and the next look takes it.
+                    // Out of the line already: its grant is sent or on its
+                    // way, or admission closed. Either tells it at once.
+                    return (&mut self.granted)
+                        .await
+                        .map_err(|_closed| ReservoirError::Closed.into());
                 }
-                Err(_elapsed) => {}
             }
         }
     }
@@ -612,6 +631,13 @@ impl Drop for InLine<'_> {
         // or refused by it, and the connection goes to the next in turn.
         self.admission.withdraw(self.class, self.ticket);
     }
+}
+
+/// No connection came in time. The typed context lets the edge answer as
+/// v1.31.0 does when persistence capacity is spent, and the reservoir's error
+/// stays underneath for callers that retry on it.
+fn capacity_exhausted() -> anyhow::Error {
+    anyhow::Error::new(ReservoirError::Empty).context(PersistenceCapacityExhausted)
 }
 
 /// How a director runs its reservoir: as one node of a `tokeirad` fleet, or
@@ -739,22 +765,32 @@ impl DsqlConnectionDirector {
         Ok(())
     }
 
+    /// Acquire a control connection, waiting for it until `deadline` however
+    /// few connections the node holds.
+    ///
+    /// For work that a node must not give up while there is time: the renewal
+    /// of a shard's lease, the acquisition of the owner claim, and the schema
+    /// step of an embedded engine's start. Other control work states no
+    /// deadline and gives up after a second on a node that cannot connect.
+    pub async fn acquire_control(&self, deadline: TokioInstant) -> Result<DsqlPermit> {
+        self.acquire_with(DbClass::Control, true, Some(deadline))
+            .await
+    }
+
     /// Acquire a control connection past the owner gate, for the owner
     /// claim's own renewals and its conditional release once ordinary
-    /// admission has closed.
+    /// admission has closed. It waits as [`Self::acquire_control`] does.
     ///
     /// This narrow seam bypasses only the owner gate. Director shutdown
     /// admission, class admission and the reservoir still apply.
-    pub async fn acquire_shutdown_control(&self) -> Result<DsqlPermit> {
-        self.acquire_with(DbClass::Control, false).await
+    pub async fn acquire_shutdown_control(&self, deadline: TokioInstant) -> Result<DsqlPermit> {
+        self.acquire_with(DbClass::Control, false, Some(deadline))
+            .await
     }
 
     pub async fn shutdown(&self) -> Result<()> {
         match self.mode {
-            Mode::Distributed => {
-                self.stop_tasks();
-                self.reservoir.shutdown().await
-            }
+            Mode::Distributed => self.stop_at_once().await,
             Mode::Embedded => {
                 self.shutdown_with_deadline(Instant::now() + EMBEDDED_SHUTDOWN_TIMEOUT)
                     .await
@@ -762,12 +798,23 @@ impl DsqlConnectionDirector {
         }
     }
 
+    /// Stop a fleet node's director: end every wait for a connection, close
+    /// the idle ones, and leave the ledger. Connections in use close as their
+    /// permits drop.
+    async fn stop_at_once(&self) -> Result<()> {
+        // First, so that no one waits on for a connection that can no longer
+        // open. A wait with a deadline would last until then, and one without
+        // on a node that holds its starting connections would never end.
+        self.admission.close();
+        self.stop_tasks();
+        self.reservoir.shutdown().await
+    }
+
     /// Close admission, drain the connections checked out, and leave the
     /// ledger, all within `deadline`. A fleet node stops at once.
     pub async fn shutdown_with_deadline(&self, deadline: Instant) -> Result<()> {
         if self.mode == Mode::Distributed {
-            self.stop_tasks();
-            return self.reservoir.shutdown().await;
+            return self.stop_at_once().await;
         }
         {
             let _guard = self.admission_lock.lock().await;
@@ -838,13 +885,19 @@ impl DsqlConnectionDirector {
         }
     }
 
-    async fn acquire_with(&self, class: DbClass, enforce_ownership: bool) -> Result<DsqlPermit> {
+    async fn acquire_with(
+        &self,
+        class: DbClass,
+        enforce_ownership: bool,
+        deadline: Option<TokioInstant>,
+    ) -> Result<DsqlPermit> {
+        let operation = hold_admission();
         if self.mode == Mode::Embedded && !self.accepting.load(Ordering::Acquire) {
             bail!("embedded DSQL connection director is closed");
         }
-        // Class admission, then a checkout bounded by `CHECKOUT_WAIT`. An
-        // installed owner gate admits the checkout first and holds its
-        // admission until the permit drops.
+        // Class admission, then a checkout, each bounded by the deadline or,
+        // without one, by `CHECKOUT_WAIT`. An installed owner gate admits the
+        // checkout first and holds its admission until the permit drops.
         let ownership_gate = enforce_ownership
             .then(|| {
                 self.ownership_gate
@@ -858,7 +911,7 @@ impl DsqlConnectionDirector {
             .map(OwnershipAdmissionGate::admit)
             .transpose()?;
         let started = Instant::now();
-        let class_permit = self.admission.acquire(class).await?;
+        let class_permit = self.admission.acquire(class, deadline).await?;
         // Admission may have waited while the gate closed: a closed gate
         // starts no checkout, though the admission it counted drains normally.
         if ownership_gate
@@ -867,19 +920,15 @@ impl DsqlConnectionDirector {
         {
             bail!("DSQL connection admission is closed");
         }
-        // A reservoir still empty after `CHECKOUT_WAIT` is backpressure: the
-        // admission drops with this frame. The typed context lets the edge
-        // answer as v1.31.0 does when persistence capacity is spent, and the
-        // reservoir error stays underneath for callers that retry on it.
+        // A reservoir still empty when the wait ends is backpressure: the
+        // admission drops with this frame.
         let entry = self
             .reservoir
-            .checkout()
+            .checkout_until(deadline.unwrap_or_else(|| TokioInstant::now() + CHECKOUT_WAIT))
             .await
             .map_err(|error| match error {
-                ReservoirError::Empty => {
-                    anyhow::Error::new(error).context(PersistenceCapacityExhausted)
-                }
-                ReservoirError::Closed => anyhow::Error::new(error),
+                ReservoirError::Empty => capacity_exhausted(),
+                ReservoirError::Closed => error.into(),
             })?;
         let return_path = self.reservoir.return_path();
         let in_flight = if self.mode == Mode::Embedded {
@@ -915,6 +964,7 @@ impl DsqlConnectionDirector {
             marked_bad: false,
             unsettled: false,
             _ownership_guard: ownership_guard,
+            _operation: operation,
         })
     }
 }
@@ -924,7 +974,7 @@ impl ConnectionDirector for DsqlConnectionDirector {
     type Permit = DsqlPermit;
 
     async fn acquire(&self, class: DbClass) -> Result<DsqlPermit> {
-        self.acquire_with(class, true).await
+        self.acquire_with(class, true, None).await
     }
 }
 
@@ -938,6 +988,12 @@ impl Drop for DsqlConnectionDirector {
 pub(crate) trait DsqlConnectionAcquirer: std::fmt::Debug + Send + Sync {
     async fn acquire(&self, class: DbClass) -> Result<DsqlPermit>;
 
+    /// See [`DsqlConnectionDirector::acquire_control`]. Test acquirers never
+    /// wait, so the deadline says nothing to them.
+    async fn acquire_control(&self, _deadline: TokioInstant) -> Result<DsqlPermit> {
+        self.acquire(DbClass::Control).await
+    }
+
     /// See [`DsqlConnectionDirector::commit_concurrency_ceiling`]. Test
     /// acquirers have no class admission and report none.
     fn commit_concurrency_ceiling(&self) -> Option<usize> {
@@ -949,6 +1005,10 @@ pub(crate) trait DsqlConnectionAcquirer: std::fmt::Debug + Send + Sync {
 impl DsqlConnectionAcquirer for DsqlConnectionDirector {
     async fn acquire(&self, class: DbClass) -> Result<DsqlPermit> {
         ConnectionDirector::acquire(self, class).await
+    }
+
+    async fn acquire_control(&self, deadline: TokioInstant) -> Result<DsqlPermit> {
+        DsqlConnectionDirector::acquire_control(self, deadline).await
     }
 
     fn commit_concurrency_ceiling(&self) -> Option<usize> {
@@ -1062,6 +1122,9 @@ pub struct DsqlPermit {
     unsettled: bool,
     /// Owner admission held for the checkout lifetime, when a gate is installed.
     _ownership_guard: Option<OwnershipAdmissionPermit>,
+    /// Notes in the operation's scope that it holds an admission, in builds
+    /// that check for a second.
+    _operation: Option<HeldAdmission>,
 }
 
 impl DsqlPermit {
@@ -1271,7 +1334,12 @@ mod tests {
 
     pub(super) fn acquiring(admission: &Arc<ClassAdmission>, class: DbClass) -> Acquire {
         let admission = Arc::clone(admission);
-        Box::pin(async move { admission.acquire(class).await })
+        Box::pin(async move { admission.acquire(class, None).await })
+    }
+
+    /// A permit for `class`, where a connection is free.
+    fn acquired(admission: &Arc<ClassAdmission>, class: DbClass) -> ClassPermit {
+        poll(&mut acquiring(admission, class)).expect("a connection is free")
     }
 
     fn poll(acquire: &mut Acquire) -> Option<ClassPermit> {
@@ -1341,15 +1409,15 @@ mod tests {
     async fn a_waiter_that_gives_up_leaves_no_place_behind() {
         let (live, _charges) = holding(2);
         let admission = ClassAdmission::new(live, Arc::default());
-        let commit = admission.acquire(DbClass::Commit).await.unwrap();
-        let control = admission.acquire(DbClass::Control).await.unwrap();
+        let commit = acquired(&admission, DbClass::Commit);
+        let control = acquired(&admission, DbClass::Control);
         let mut waiting = acquiring(&admission, DbClass::Commit);
         assert!(poll(&mut waiting).is_none());
         drop(waiting);
         drop(commit);
         assert_eq!(admission.in_use(DbClass::Commit), 0);
         // The connection it gave up its wait for serves the next at once.
-        let _read = poll(&mut acquiring(&admission, DbClass::Read)).expect("one is free");
+        let _read = acquired(&admission, DbClass::Read);
         // Granted, then dropped before it was polled again.
         let mut granted = acquiring(&admission, DbClass::Control);
         assert!(poll(&mut granted).is_none());
@@ -1364,7 +1432,7 @@ mod tests {
     {
         let (live, _charges) = holding(1);
         let admission = ClassAdmission::new(Arc::clone(&live), Arc::default());
-        let running = admission.acquire(DbClass::Read).await.unwrap();
+        let running = acquired(&admission, DbClass::Read);
         let mut gives_up = acquiring(&admission, DbClass::Commit);
         let mut next = acquiring(&admission, DbClass::Read);
         assert!(poll(&mut gives_up).is_none());
@@ -1426,7 +1494,7 @@ mod tests {
         }
         let waiting = tokio::spawn({
             let admission = Arc::clone(&admission);
-            async move { admission.acquire(DbClass::Read).await.map(drop) }
+            async move { admission.acquire(DbClass::Read, None).await.map(drop) }
         });
         charges.push(hold(&live));
         waiting.await.unwrap().unwrap();
@@ -1437,17 +1505,111 @@ mod tests {
     async fn a_node_that_cannot_connect_reports_its_capacity_spent() {
         let (live, _charges) = holding(2);
         let admission = ClassAdmission::new(live, Arc::default());
-        let _commit = admission.acquire(DbClass::Commit).await.unwrap();
-        let _control = admission.acquire(DbClass::Control).await.unwrap();
-        let started = tokio::time::Instant::now();
-        let error = admission.acquire(DbClass::Read).await.unwrap_err();
-        assert!(
-            error
-                .downcast_ref::<PersistenceCapacityExhausted>()
-                .is_some()
-        );
+        let _commit = acquired(&admission, DbClass::Commit);
+        let control = acquired(&admission, DbClass::Control);
+        let started = TokioInstant::now();
+        let error = admission.acquire(DbClass::Read, None).await.unwrap_err();
+        assert!(error.is::<PersistenceCapacityExhausted>());
         assert_eq!(started.elapsed(), CHECKOUT_WAIT);
         assert_eq!(admission.in_use(DbClass::Read), 0);
+
+        // One that states a deadline waits until then, and no longer.
+        let deadline = TokioInstant::now() + 20 * CHECKOUT_WAIT;
+        let error = admission
+            .acquire(DbClass::Control, Some(deadline))
+            .await
+            .unwrap_err();
+        assert!(error.is::<PersistenceCapacityExhausted>());
+        assert_eq!(TokioInstant::now(), deadline);
+        assert_eq!(admission.waiting(DbClass::Control), 0);
+
+        // It takes a connection that frees before then.
+        let deadline = TokioInstant::now() + 20 * CHECKOUT_WAIT;
+        let waiting = tokio::spawn({
+            let admission = Arc::clone(&admission);
+            async move { admission.acquire(DbClass::Control, Some(deadline)).await }
+        });
+        tokio::time::sleep(10 * CHECKOUT_WAIT).await;
+        assert_eq!(admission.waiting(DbClass::Control), 1);
+        drop(control);
+        assert!(waiting.await.unwrap().is_ok());
+        assert!(TokioInstant::now() < deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_admitted_operation_waits_for_a_ready_connection_as_long_as_it_may() {
+        let reservoir = Reservoir::idle_for_tests(ReservoirConfig::default());
+        // Held, and not ready: DSQL is rolling its last transaction back.
+        let _settling = hold(reservoir.live());
+        let director = DsqlConnectionDirector::start(reservoir).unwrap();
+        let started = TokioInstant::now();
+        let error = ConnectionDirector::acquire(&director, DbClass::Read)
+            .await
+            .unwrap_err();
+        assert!(error.is::<PersistenceCapacityExhausted>());
+        assert_eq!(started.elapsed(), CHECKOUT_WAIT);
+
+        let deadline = TokioInstant::now() + 20 * CHECKOUT_WAIT;
+        let error = director.acquire_control(deadline).await.unwrap_err();
+        assert!(error.is::<PersistenceCapacityExhausted>());
+        assert_eq!(TokioInstant::now(), deadline);
+        assert_eq!(director.admission.in_use(DbClass::Control), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_admission_ends_every_wait_at_once() {
+        let (live, _charges) = holding(MIN_TARGET);
+        let admission = ClassAdmission::new(live, Arc::default());
+        let running: Vec<_> = (0..MIN_TARGET)
+            .map(|_| acquired(&admission, DbClass::Commit))
+            .collect();
+        // Neither would end by itself soon: one waits for its turn as long as
+        // it takes, and the other until a far deadline.
+        let far = TokioInstant::now() + 1_000 * CHECKOUT_WAIT;
+        let mut waits = [
+            Box::pin(admission.acquire(DbClass::Read, None)),
+            Box::pin(admission.acquire(DbClass::Control, Some(far))),
+        ];
+        for wait in &mut waits {
+            let waited = tokio::time::timeout(5 * CHECKOUT_WAIT, wait).await;
+            assert!(waited.is_err(), "every connection is in use");
+        }
+        let closed_at = TokioInstant::now();
+        admission.close();
+        for wait in waits {
+            let error = wait.await.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<ReservoirError>(),
+                Some(ReservoirError::Closed)
+            ));
+        }
+        let late = admission.acquire(DbClass::Control, Some(far)).await;
+        assert!(late.is_err());
+        assert_eq!(TokioInstant::now(), closed_at);
+        drop(running);
+        assert_eq!(admission.in_use(DbClass::Commit), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fleet_nodes_shutdown_ends_its_waits_for_a_connection() {
+        let reservoir = Reservoir::idle_for_tests(ReservoirConfig::default());
+        let director = Arc::new(DsqlConnectionDirector::start(reservoir).unwrap());
+        let started = TokioInstant::now();
+        let waiting = tokio::spawn({
+            let director = Arc::clone(&director);
+            async move {
+                let renewal = started + 30 * CHECKOUT_WAIT;
+                director.acquire_control(renewal).await.map(drop)
+            }
+        });
+        while director.admission.waiting(DbClass::Control) == 0 {
+            tokio::task::yield_now().await;
+        }
+        director.shutdown().await.unwrap();
+        assert!(waiting.await.unwrap().is_err());
+        assert_eq!(TokioInstant::now(), started);
+        assert!(director.acquire(DbClass::Read).await.is_err());
+        assert_eq!(TokioInstant::now(), started);
     }
 
     #[test]
@@ -1468,7 +1630,7 @@ mod tests {
     async fn dsql_permit_mark_bad_and_connection_error_paths_are_stable() {
         let (live, _charges) = holding(MIN_TARGET);
         let admission = ClassAdmission::new(live, Arc::default());
-        let class_permit = admission.acquire(DbClass::Commit).await.unwrap();
+        let class_permit = acquired(&admission, DbClass::Commit);
         let reservoir = Reservoir::idle_for_tests(ReservoirConfig::default());
         let in_flight = Arc::new(AtomicUsize::new(1));
         let leak_tracker = Arc::new(CheckoutLeakTracker::default());
@@ -1485,6 +1647,7 @@ mod tests {
             marked_bad: false,
             unsettled: false,
             _ownership_guard: None,
+            _operation: None,
         };
 
         assert!(permit.connection().is_err());

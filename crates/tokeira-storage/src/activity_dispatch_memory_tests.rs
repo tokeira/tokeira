@@ -218,7 +218,7 @@ proptest! {
                 if orphan { inner.runs.remove(&run); }
                 else { inner.activity_dispatch.clear(); }
             }
-            if loss == 0 { store.renew_bundle(home, "old".into(), epoch, "endpoint".into()).await.unwrap(); }
+            if loss == 0 { store.renew_bundle(home, "old".into(), epoch, "endpoint".into(), None).await.unwrap(); }
             else {
                 store.relinquish_bundle(home, "old".into(), epoch).await.unwrap();
                 if loss == 2 { store.try_acquire_bundle(home, "new".into(), "endpoint".into()).await.unwrap(); }

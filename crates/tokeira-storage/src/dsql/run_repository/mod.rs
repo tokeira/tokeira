@@ -2455,6 +2455,7 @@ mod tests {
                 "owner".to_owned(),
                 ShardEpoch(1),
                 "127.0.0.1:7233".to_owned(),
+                None,
             )
             .await;
 

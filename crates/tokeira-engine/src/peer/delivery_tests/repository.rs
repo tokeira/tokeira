@@ -821,10 +821,11 @@ where
         owner: String,
         epoch: ShardEpoch,
         node_endpoint: String,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<LeaseOutcome> {
         let _renewal = self.renewal.read().await;
         self.inner
-            .renew_bundle(bundle, owner, epoch, node_endpoint)
+            .renew_bundle(bundle, owner, epoch, node_endpoint, deadline)
             .await
     }
 

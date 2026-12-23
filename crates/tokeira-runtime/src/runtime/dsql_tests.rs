@@ -669,9 +669,15 @@ fn workflow_dispatch_live_fenced_repair_final_gate() {
             let lease_change = async {
                 if loss == 0 || loss == 3 {
                     assert_eq!(
-                        repo.renew_bundle(home, "repair-gate-old".into(), epoch, "endpoint".into())
-                            .await
-                            .unwrap(),
+                        repo.renew_bundle(
+                            home,
+                            "repair-gate-old".into(),
+                            epoch,
+                            "endpoint".into(),
+                            None,
+                        )
+                        .await
+                        .unwrap(),
                         LeaseOutcome::Renewed { epoch }
                     );
                 } else {

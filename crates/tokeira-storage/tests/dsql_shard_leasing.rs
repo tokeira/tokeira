@@ -58,6 +58,7 @@ async fn acquire_renew_expire_takeover_cycle() -> Result<()> {
                 "owner-a".to_owned(),
                 ShardEpoch(1),
                 "127.0.0.1:7233".to_owned(),
+                None,
             )
             .await?,
         LeaseOutcome::Renewed {
@@ -218,6 +219,7 @@ async fn active_same_owner_reacquire_is_idempotent() -> Result<()> {
                 "owner-a".to_owned(),
                 ShardEpoch(1),
                 "127.0.0.1:7233".to_owned(),
+                None,
             )
             .await?,
         LeaseOutcome::Renewed {

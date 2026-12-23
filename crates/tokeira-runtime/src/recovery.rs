@@ -600,7 +600,15 @@ where
 /// failures before also signalling loss, so a brief storage blip does not
 /// surrender an otherwise-owned shard. `on_lost` is a one-shot, fired at most
 /// once; the caller uses it to tear the shard down. Cancelling `cancel` (e.g. on
-/// graceful relinquish) exits without signalling loss.
+/// graceful relinquish) exits without signalling loss, and ends a renewal in
+/// its midst.
+///
+/// The renewer of an acquired shard knows when its lease ends and states that
+/// as each renewal's deadline. A renewal therefore waits for a connection as
+/// long as the lease lasts: on a node whose connections are all in use, or
+/// that can open none, it fails only once there is no lease left to keep.
+/// Then the shard is given up with one warning, and the node's other shards
+/// stay. This function has no acquisition to ask, so it states no deadline.
 pub async fn run_lease_renewer<R>(
     repo: Arc<R>,
     shard_id: ShardId,
@@ -659,22 +667,44 @@ pub(crate) async fn run_lease_renewer_scoped<R>(
                 .lock()
                 .expect("acquisition deadline lock poisoned")
         });
-        let renewal = repo.renew_bundle(shard_id, owner.clone(), epoch, node_endpoint.clone());
-        let outcome = if let Some(deadline) = deadline {
+        let renewal = repo.renew_bundle(
+            shard_id,
+            owner.clone(),
+            epoch,
+            node_endpoint.clone(),
+            deadline,
+        );
+        let in_time = async {
+            let Some(deadline) = deadline else {
+                return Some(renewal.await);
+            };
             match tokio::time::timeout_at(deadline, renewal).await {
                 Ok(outcome) if started < deadline && tokio::time::Instant::now() < deadline => {
-                    outcome
+                    Some(outcome)
                 }
-                _ => {
-                    cancel.cancel();
-                    if let Some(tx) = on_lost.take() {
-                        let _ = tx.send(());
-                    }
-                    break;
-                }
+                _ => None,
             }
-        } else {
-            renewal.await
+        };
+        let outcome = tokio::select! {
+            biased;
+            // The shard is released or the node stops: no one needs the lease,
+            // and the renewal may be waiting for a connection that the release
+            // itself wants. One already sent changes nothing after the release,
+            // which moves the epoch on.
+            _ = cancel.cancelled() => break,
+            outcome = in_time => outcome,
+        };
+        let Some(outcome) = outcome else {
+            tracing::warn!(
+                shard_id = ?shard_id,
+                waited_ms = started.elapsed().as_millis(),
+                "gave up a shard: its lease ended before a renewal could finish"
+            );
+            cancel.cancel();
+            if let Some(tx) = on_lost.take() {
+                let _ = tx.send(());
+            }
+            break;
         };
         if matches!(
             outcome,
@@ -728,6 +758,9 @@ pub(crate) async fn run_lease_renewer_scoped<R>(
 pub(crate) fn lease_rejected_error(shard_id: ShardId) -> anyhow::Error {
     anyhow!("shard lease rejected for {:?}", shard_id)
 }
+
+#[cfg(test)]
+mod renewal_tests;
 
 #[cfg(test)]
 mod tests {

@@ -24,7 +24,7 @@ use tokeira_types::{
     ArchetypeId, ExecutionStatus, Memo, NamespaceId, RunKey, SearchAttrValue, SearchAttributes,
     TransitionSeq, VisibilityLifecycleState, dsql_spread_uuid,
 };
-use tracing::{instrument, warn};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
@@ -513,42 +513,62 @@ enum SingleAttempt {
 // is DEBUG, out of logs and traces at the default filter.
 #[async_trait]
 impl VisibilityStore for DsqlVisibilityStore {
-    #[instrument(name = "dsql.visibility.upsert_execution", skip_all, fields(run_key = %row.run_key.0))]
     async fn upsert_execution(&self, row: &ExecutionRow) -> Result<()> {
-        let memo = codec::encode(&row.memo)?;
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
-        // Preserve the one-statement whole-value write. The extra guard refuses to
-        // overwrite a split row here; that case must read its count and remove its
-        // old tail in one transaction. A stale image never writes any parts.
-        if memo.len() <= value_parts::PART_BYTES
-            && upsert_execution_row(permit.connection()?, row, Some(memo.clone()), None, true)
-                .await?
-        {
-            return Ok(());
-        }
-        let mut tx = permit.begin().await?;
-        let (previous, count) = Self::read_stored_row(&mut tx, row).await?;
-        if visibility_version_is_newer(
-            previous.as_ref(),
-            row.authority_epoch,
-            row.source_transition_seq,
-        ) {
-            let cost = memo_parts::replacement_rows(value_parts::parts_of(memo.len()), count)?;
-            anyhow::ensure!(
-                cost < TRANSACTION_ROW_BUDGET,
-                "memo replacement exceeds the row budget"
-            );
-            upsert_execution_row(&mut tx, row, Some(memo), count, false).await?;
-        }
-        tx.commit().await?;
-        Ok(())
+        in_operation(
+            tracing::info_span!("dsql.visibility.upsert_execution", run_key = %row.run_key.0),
+            async move {
+                let memo = codec::encode(&row.memo)?;
+                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                // Preserve the one-statement whole-value write. The extra guard refuses to
+                // overwrite a split row here; that case must read its count and remove its
+                // old tail in one transaction. A stale image never writes any parts.
+                if memo.len() <= value_parts::PART_BYTES
+                    && upsert_execution_row(
+                        permit.connection()?,
+                        row,
+                        Some(memo.clone()),
+                        None,
+                        true,
+                    )
+                    .await?
+                {
+                    return Ok(());
+                }
+                let mut tx = permit.begin().await?;
+                let (previous, count) = Self::read_stored_row(&mut tx, row).await?;
+                if visibility_version_is_newer(
+                    previous.as_ref(),
+                    row.authority_epoch,
+                    row.source_transition_seq,
+                ) {
+                    let cost =
+                        memo_parts::replacement_rows(value_parts::parts_of(memo.len()), count)?;
+                    anyhow::ensure!(
+                        cost < TRANSACTION_ROW_BUDGET,
+                        "memo replacement exceeds the row budget"
+                    );
+                    upsert_execution_row(&mut tx, row, Some(memo), count, false).await?;
+                }
+                tx.commit().await?;
+                Ok(())
+            },
+        )
+        .await
     }
 
-    #[instrument(name = "dsql.visibility.apply_deletion", skip_all, fields(run_key = %tombstone.run_key.0))]
     async fn apply_deletion(&self, tombstone: &ProjectionRecord) -> Result<()> {
-        self.apply_tombstone(tombstone, tombstone.partition_id)
-            .await
-            .map(|_| ())
+        in_operation(
+            tracing::info_span!(
+                "dsql.visibility.apply_deletion",
+                run_key = %tombstone.run_key.0
+            ),
+            async move {
+                self.apply_tombstone(tombstone, tombstone.partition_id)
+                    .await
+                    .map(|_| ())
+            },
+        )
+        .await
     }
 
     /// Replace one attribute's cells and value at the run's current version, in one
@@ -898,8 +918,28 @@ impl VisibilityStore for DsqlVisibilityStore {
 // is DEBUG, out of logs and traces at the default filter.
 #[async_trait]
 impl ProjectionSink for DsqlVisibilityStore {
-    #[instrument(name = "dsql.projection_sink.apply", skip_all, fields(run_key = %record.run_key.0, transition_seq = record.transition_seq.0))]
     async fn apply(&self, record: &ProjectionRecord, partition_id: u32) -> Result<ApplyOutcome> {
+        in_operation(
+            tracing::info_span!(
+                "dsql.projection_sink.apply",
+                run_key = %record.run_key.0,
+                transition_seq = record.transition_seq.0
+            ),
+            self.apply_record(record, partition_id),
+        )
+        .await
+    }
+}
+
+impl DsqlVisibilityStore {
+    /// Apply one record: a deletion's tombstone, or the image of a run after a
+    /// transition. The connections it takes, one after another, are the sink's
+    /// operation's.
+    async fn apply_record(
+        &self,
+        record: &ProjectionRecord,
+        partition_id: u32,
+    ) -> Result<ApplyOutcome> {
         let sink_started = Instant::now();
         if record.context.lifecycle_state == VisibilityLifecycleState::Deleted {
             let outcome = self.apply_tombstone(record, partition_id).await?;

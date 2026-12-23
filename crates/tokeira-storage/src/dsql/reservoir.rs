@@ -907,15 +907,23 @@ impl Reservoir {
         }
     }
 
+    /// [`Self::checkout_until`], waiting [`CHECKOUT_WAIT`] at most.
+    pub async fn checkout(&self) -> Result<ReservoirEntry, ReservoirError> {
+        self.checkout_until(tokio::time::Instant::now() + CHECKOUT_WAIT)
+            .await
+    }
+
     /// Take the ready connection returned most recently, or one that arrives
-    /// within [`CHECKOUT_WAIT`], or report the reservoir empty.
+    /// before `deadline`, or report the reservoir empty.
     ///
     /// A connection idle for `CHECKOUT_PING_IDLE` is pinged first; one whose
     /// ping fails is retired and checkout takes the next, within the same
     /// wait. Dropping this future takes no connection out of service: a
     /// connection being pinged goes to the settler.
-    pub async fn checkout(&self) -> Result<ReservoirEntry, ReservoirError> {
-        let deadline = tokio::time::Instant::now() + CHECKOUT_WAIT;
+    pub async fn checkout_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<ReservoirEntry, ReservoirError> {
         loop {
             let Some(entry) = self.shared.ready.pop_top()? else {
                 self.wait_for_arrival(deadline).await?;
@@ -1071,7 +1079,7 @@ impl Reservoir {
     /// A reservoir with an empty ready stack, no ledger, and no background
     /// task but its settler, for tests of checkout and the return path.
     /// Connections reach it through [`Self::add_ready_for_tests`].
-    #[cfg(any(test, feature = "dsql-integration"))]
+    #[cfg(any(test, feature = "dsql-integration", feature = "test-support"))]
     pub fn idle_for_tests(config: ReservoirConfig) -> Self {
         let (settle_tx, settle_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
@@ -1099,7 +1107,7 @@ impl Reservoir {
 
     /// Put `connection` on top of the ready stack as a connection just
     /// returned, taking a place in the live count for it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn add_ready_for_tests(&self, connection: PgConnection) -> ConnectionFlags {
         self.add_aged_for_tests(connection, StdDuration::ZERO, StdDuration::ZERO)
     }
@@ -1107,7 +1115,7 @@ impl Reservoir {
     /// Put `connection` on top of the ready stack as one opened `age` ago and
     /// idle for `idle`, taking a place in the live count for it. Returns its
     /// flags, shared with whoever checks it out.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn add_aged_for_tests(
         &self,
         connection: PgConnection,

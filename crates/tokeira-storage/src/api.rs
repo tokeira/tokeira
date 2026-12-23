@@ -3111,12 +3111,20 @@ pub trait LeaseRepository: Send + Sync {
     ) -> Result<LeaseOutcome>;
     /// Renew an existing lease for `bundle` at the
     /// given `epoch`. Fails if the epoch is stale.
+    ///
+    /// `deadline` is when the lease the caller holds ends. A backend that
+    /// shares a pool of connections waits for one until then, because giving
+    /// up earlier would lose the shard while there was still time to keep it.
+    /// `None` states no deadline, and the renewal then gives up as soon as the
+    /// backend's other operations would. A backend without connections has
+    /// nothing to wait for and ignores it.
     async fn renew_bundle(
         &self,
         bundle: ShardId,
         owner: String,
         epoch: ShardEpoch,
         node_endpoint: String,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<LeaseOutcome>;
 
     /// List all bundle leases known to the repository.
@@ -3974,9 +3982,10 @@ where
         owner: String,
         epoch: ShardEpoch,
         node_endpoint: String,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<LeaseOutcome> {
         (**self)
-            .renew_bundle(bundle, owner, epoch, node_endpoint)
+            .renew_bundle(bundle, owner, epoch, node_endpoint, deadline)
             .await
     }
 

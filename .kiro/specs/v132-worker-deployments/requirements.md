@@ -961,12 +961,14 @@ so that traffic and pinned workflow notifications agree.
     SHALL require a listing started after that write or return a retryable
     error. WHEN a non-root caller finds a delivery during a refresh or
     retry delay, THE registry SHALL return the latest delivery immediately,
-    even when that caller starts the refresh. WHEN a detached success supplies the
+    even when that caller starts the refresh. WHEN a workflow root caller goes
+    away while the read that it began still runs, THE registry SHALL finish the
+    read for the callers that wait for it. WHEN a detached success supplies the
     first delivery during a retry delay, THE registry SHALL wake the non-root
     initializer without waiting for the retry. For example, after promotion
     from C to R, an activity can start the read and dispatch to C while a
     workflow root waits for R
-    (`service/matching/user_data_manager.go:164-176,193-214,266-275,314-350,560-576,861-865`,
+    (`service/matching/user_data_manager.go:164-177,193-214,237-256,266-275,314-350,560-576,861-865`,
     `service/matching/task_queue_partition_manager.go:2144-2156,2451-2457`,
     `common/dynamicconfig/constants.go:1320-1324 @ v1.32.0`).
 15. WHEN the watcher observes changed routing for a live waiting Nexus task,
@@ -1048,15 +1050,16 @@ so that traffic and pinned workflow notifications agree.
     `service/matching/task_queue_partition_manager.go:2156-2240,2355-2374 @ v1.32.0`).
 22. WHEN a node stores a change of a namespace's routing, THE node SHALL tell
     every other node of the placement, all at the same time, and SHALL answer the
-    caller without waiting for them. THE node SHALL tell one that doesn't answer
-    again after a second, three times in all. A node that is told SHALL read the
-    stored routing at once, also when no task waits there, and SHALL route by it
-    from then on. IF that read outlasts the half second that the message may take,
-    THEN THE node SHALL finish it, and starts and polls that need the routing SHALL
-    wait for it instead of being refused. IF a node hears nothing, THEN it SHALL
-    follow at the next poll of a named version or at discovery, within about six
-    seconds. For example, node A stores that green is current while tasks for blue
-    wait on node B. Green's waiting poll on node B gets one at once
+    caller without waiting for them. THE node SHALL tell one that doesn't answer,
+    or that can't read the routing, again after a second, three times in all. A
+    node that is told SHALL read the stored routing at once, also when no task
+    waits there, and SHALL route by it from then on. IF that read outlasts the
+    half second that the message may take, THEN THE node SHALL finish it without
+    being told again, and starts and polls that need the routing SHALL wait for
+    it instead of being refused. IF a node hears nothing, THEN it SHALL follow at
+    the next poll of a named version or at discovery, within about six seconds.
+    For example, node A stores that green is current while tasks for blue wait on
+    node B. Green's waiting poll on node B gets one at once
     (`service/matching/matching_engine.go:2200-2350` and
     `service/matching/user_data_manager.go:211-218,294-350,579-663 @ v1.32.0`).
 23. WHEN a task arrives on a queue within two seconds after the queue's routing

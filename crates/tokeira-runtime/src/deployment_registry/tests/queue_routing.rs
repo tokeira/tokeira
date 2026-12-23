@@ -414,6 +414,40 @@ async fn a_doubted_listing_is_read_again_although_a_refresh_runs_or_has_failed()
     }
 }
 
+// A worker can disconnect, or its deadline pass, while its start reads the routing
+// for everyone who asks meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_read_goes_on_for_the_others_when_the_caller_that_began_it_goes_away() {
+    for written_here in [false, true] {
+        let (registry, store, ns) = promotion_fixture().await;
+        let doubted = registry.workflow_task_listing(ns, "q").await.unwrap();
+        let writer = if written_here {
+            registry.clone()
+        } else {
+            DeploymentRegistry::new(store.clone(), WorkerRegistry::default())
+        };
+        writer
+            .set_current_version(set_current_cmd(ns, "d", Some("R"), None))
+            .await
+            .unwrap();
+        let before = store.listings.load(Ordering::Relaxed);
+        store.pause_listing.store(true, Ordering::Relaxed);
+        let caller = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.routing_after(ns, &doubted).await }
+        });
+        store.captured.notified().await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+
+        store.resume.notify_one();
+        let current = registry.workflow_task_routing_config(ns, "q").await;
+        let current = current.map(|routing| routing.current_version.unwrap().build_id.0);
+        assert_eq!(current, Ok("R".into()), "written here: {written_here}");
+        assert_eq!(store.listings.load(Ordering::Relaxed), before + 1);
+    }
+}
+
 fn cancel_request() -> crate::NexusTaskRequest {
     crate::NexusTaskRequest::CancelOperation {
         service: "service".into(),
@@ -1289,6 +1323,29 @@ async fn shutdown_releases_a_pending_refresh_started_by_nexus_dispatch() {
         RegistryError::RoutingUnavailable
     );
     assert_eq!(store.listings.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_answers_a_workflow_root_that_waits_for_its_read() {
+    let (registry, store, ns) = promotion_fixture().await;
+    let shutdown = RuntimeShutdownHandle::new();
+    let registry = registry.with_shutdown(shutdown.clone());
+    registry
+        .set_current_version(set_current_cmd(ns, "d", Some("R"), None))
+        .await
+        .unwrap();
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let start = tokio::time::Instant::now();
+    let (root, ()) = tokio::join!(registry.workflow_task_routing_config(ns, "q"), async {
+        store.captured.notified().await;
+        shutdown.begin_shutdown();
+    });
+    assert_eq!(root.unwrap_err(), RegistryError::RoutingUnavailable);
+    shutdown
+        .wait(Instant::now() + ROUTING_CACHE_TTL)
+        .await
+        .unwrap();
+    assert_eq!(start.elapsed(), StdDuration::ZERO);
 }
 
 #[tokio::test(start_paused = true)]

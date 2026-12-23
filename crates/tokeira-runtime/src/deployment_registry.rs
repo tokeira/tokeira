@@ -51,6 +51,7 @@ use tokeira_types::{
 
 use tokio::{
     sync::{OnceCell, watch},
+    task::JoinHandle,
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -1239,10 +1240,13 @@ impl DeploymentRegistry {
         self.spawn_until_shutdown(task);
     }
 
-    fn spawn_until_shutdown(&self, task: impl Future<Output = ()> + Send + 'static) {
+    fn spawn_until_shutdown(
+        &self,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) -> JoinHandle<()> {
         if let Some(shutdown) = &self.shutdown {
             let cancel = shutdown.cancellation_token();
-            let _task = shutdown.spawn(async move {
+            shutdown.spawn(async move {
                 // Waiting out a storage deadline could leave no time to
                 // release shards. Dropping the owner releases its permit.
                 tokio::select! {
@@ -1250,9 +1254,9 @@ impl DeploymentRegistry {
                     () = cancel.cancelled() => {}
                     () = task => {}
                 }
-            });
+            })
         } else {
-            tokio::spawn(task);
+            tokio::spawn(task)
         }
     }
 
@@ -1654,27 +1658,40 @@ impl DeploymentRegistry {
         };
         if let Some((load, invalidated, fallback)) = owner {
             let read = load.fetch(self.repository.clone(), invalidated);
-            if let Some(snapshot) = fallback {
-                // A child uses loaded data even when it initiates a parent
-                // fetch. Take an immediately ready result, but transfer a
-                // pending read intact so root callers can still join it.
+            if source == RoutingSource::Parent && fallback.is_none() {
+                // Nothing has been delivered here yet. The caller owns such a
+                // read, and `wait_for_routing` hands the next one to a waiter.
+                read.await;
+            } else {
+                // Take an immediately ready result, but transfer a pending read
+                // intact, so that everyone who joined it still gets its answer
+                // when this caller goes away. A dropped read counts as failed,
+                // and for a second after that workflow roots would be refused.
+                // In Matching too, the root loads its data in a task of its own.
                 // Once independent of this request it needs its own matching
                 // deadline to release the shared slot if storage hangs.
-                // service/matching/user_data_manager.go:164-176,193-202,314-350,
-                // service/matching/task_queue_partition_manager.go:2451-2457 @ v1.32.0
-                let mut refresh = Box::pin(tokio::time::timeout(MATCHING_CALL_TIMEOUT, read));
+                // service/matching/user_data_manager.go:164-177,193-202,237-256,314-350
+                // @ v1.32.0
+                let mut read = Box::pin(tokio::time::timeout(MATCHING_CALL_TIMEOUT, read));
                 tokio::select! {
                     biased;
-                    _ = &mut refresh => {}
+                    _ = &mut read => {}
                     () = std::future::ready(()) => {
-                        self.spawn_until_shutdown(async move {
-                            let _ = refresh.await;
+                        let task = self.spawn_until_shutdown(async move {
+                            let _ = read.await;
                         });
-                        return Ok(snapshot);
+                        // A child uses loaded data even when it initiates a parent
+                        // fetch (service/matching/task_queue_partition_manager.go:2451-2457
+                        // @ v1.32.0).
+                        if let Some(snapshot) = fallback {
+                            return Ok(snapshot);
+                        }
+                        // Wait for the task, not for `result` below: a watch channel
+                        // wakes its waiters in random order, and a replayed schedule
+                        // must take the same course each time.
+                        let _ = task.await;
                     }
                 }
-            } else {
-                read.await;
             }
         }
         result.changed().await.expect("load publishes on drop");

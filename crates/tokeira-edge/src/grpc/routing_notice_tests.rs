@@ -14,8 +14,9 @@ use tokeira_proto::{
     public::temporal::api::deployment::v1::WorkerDeploymentOptions,
     taskqueue::TaskQueue,
     workflowservice::{
-        PollWorkflowTaskQueueRequest, SetWorkerDeploymentCurrentVersionRequest,
-        StartWorkflowExecutionRequest, workflow_service_server::WorkflowService as _,
+        PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse,
+        SetWorkerDeploymentCurrentVersionRequest, StartWorkflowExecutionRequest,
+        workflow_service_server::WorkflowService as _,
     },
 };
 use tokeira_runtime::RegisterPolledDeployment;
@@ -26,8 +27,10 @@ use tokeira_storage::{
 use tokeira_types::{DEFAULT_NAMESPACE_ID, TaskKind};
 use tokio::{
     sync::{mpsc, watch},
+    task::JoinHandle,
     time::Instant,
 };
+use tonic::Response;
 
 use super::*;
 use crate::{
@@ -63,14 +66,14 @@ fn queue() -> Option<TaskQueue> {
     })
 }
 
-fn blues_poll() -> Request<PollWorkflowTaskQueueRequest> {
+fn poll(build: &str) -> Request<PollWorkflowTaskQueueRequest> {
     let mut request = Request::new(PollWorkflowTaskQueueRequest {
         namespace: "default".into(),
         task_queue: queue(),
         identity: "worker".into(),
         deployment_options: Some(WorkerDeploymentOptions {
             deployment_name: "orders".into(),
-            build_id: "blue".into(),
+            build_id: build.into(),
             worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
         }),
         ..Default::default()
@@ -94,13 +97,29 @@ fn start(workflow: &str) -> Request<StartWorkflowExecutionRequest> {
     })
 }
 
-async fn make_blue_current(operator: &WorkflowServiceGrpc) {
+/// Have `node` know blue, as if a worker of it had polled there.
+async fn register_blue(node: &TokeiraRuntime<InMemoryStore>) {
+    node.deployment_registry()
+        .unwrap()
+        .register_polled_deployment(RegisterPolledDeployment {
+            namespace_id: DEFAULT_NAMESPACE_ID,
+            deployment_name: DeploymentName("orders".into()),
+            build_id: BuildId("blue".into()),
+            task_queue: QUEUE.into(),
+            task_queue_type: DeploymentTaskQueueType::Workflow,
+            identity: "worker".into(),
+        })
+        .await
+        .unwrap();
+}
+
+async fn make_current(operator: &WorkflowServiceGrpc, build: &str) {
     operator
         .set_worker_deployment_current_version(Request::new(
             SetWorkerDeploymentCurrentVersionRequest {
                 namespace: "default".into(),
                 deployment_name: "orders".into(),
-                build_id: "blue".into(),
+                build_id: build.into(),
                 identity: "operator".into(),
                 allow_no_pollers: true,
                 ..Default::default()
@@ -129,8 +148,8 @@ async fn settle() {
     }
 }
 
-/// The worker deployments behind a database that has no connection to spare while
-/// their listings are held.
+/// The worker deployments behind a database whose answers are held back. A listing
+/// is as old as the question, however late its answer comes.
 struct HeldListings {
     store: Arc<InMemoryStore>,
     held: watch::Sender<bool>,
@@ -146,14 +165,19 @@ impl HeldListings {
         })
     }
 
-    async fn until_one_waits(&self) {
+    /// How many reads have been held back so far.
+    fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    async fn until_waiting(&self, reads: usize) {
         for _ in 0..100_000 {
-            if self.waiting.load(Ordering::SeqCst) > 0 {
+            if self.waiting() >= reads {
                 return;
             }
             tokio::task::yield_now().await;
         }
-        panic!("nobody reads the listing");
+        panic!("{} instead of {reads} reads of the listing", self.waiting());
     }
 }
 
@@ -205,27 +229,27 @@ impl WorkerDeploymentRepository for HeldListings {
         &self,
         namespace_id: NamespaceId,
     ) -> anyhow::Result<Vec<StoredWorkerDeployment>> {
+        let listing = self.store.list_all_for_namespace(namespace_id).await;
         let mut held = self.held.subscribe();
         if *held.borrow() {
             self.waiting.fetch_add(1, Ordering::SeqCst);
         }
         held.wait_for(|held| !held).await?;
-        self.store.list_all_for_namespace(namespace_id).await
+        listing
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_poll_receives_the_tasks_of_a_change_that_another_node_serves() {
-    let store = Arc::new(InMemoryStore::default());
-    let [serving, home] = [(); 2].map(|()| runtime(&store, 1));
-    let peer = endpoint();
-    let homes = serve(dispatch(home.clone(), peer.clone()).into_service());
-    connect(&serving, 2, peer, homes);
-    let [operator, worker] = [public_service(&serving).await, public_service(&home).await];
+type Polling = JoinHandle<Result<Response<PollWorkflowTaskQueueResponse>, Status>>;
 
+/// Have a worker of `build` wait on `home`, and a workflow task that isn't for it.
+async fn wait_for_a_change(
+    home: &TokeiraRuntime<InMemoryStore>,
+    worker: &WorkflowServiceGrpc,
+    build: &'static str,
+) -> Polling {
     let polling = tokio::spawn({
         let worker = worker.clone();
-        async move { worker.poll_workflow_task_queue(blues_poll()).await }
+        async move { worker.poll_workflow_task_queue(poll(build)).await }
     });
     let waits = || async {
         let queues = home.broker().queues_with_waiters().await;
@@ -240,9 +264,21 @@ async fn a_poll_receives_the_tasks_of_a_change_that_another_node_serves() {
         .start_workflow_execution(start("waiting"))
         .await
         .unwrap();
+    polling
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_receives_the_tasks_of_a_change_that_another_node_serves() {
+    let store = Arc::new(InMemoryStore::default());
+    let [serving, home] = [(); 2].map(|()| runtime(&store, 1));
+    let peer = endpoint();
+    let homes = serve(dispatch(home.clone(), peer.clone()).into_service());
+    connect(&serving, 2, peer, homes);
+    let [operator, worker] = [public_service(&serving).await, public_service(&home).await];
+    let polling = wait_for_a_change(&home, &worker, "blue").await;
 
     let changed = Instant::now();
-    make_blue_current(&operator).await;
+    make_current(&operator, "blue").await;
     let task = polling.await.unwrap().unwrap().into_inner();
     assert_eq!(task.workflow_execution.unwrap().workflow_id, "waiting");
     assert!(changed.elapsed().is_zero(), "{:?}", changed.elapsed());
@@ -259,34 +295,22 @@ async fn a_slow_read_after_a_notice_refuses_no_start_and_no_poll() {
     let listings = HeldListings::open(&store);
     let serving = runtime(&store, 1);
     let home = runtime_with(&store, 1, listings.clone());
-    serving
-        .deployment_registry()
-        .unwrap()
-        .register_polled_deployment(RegisterPolledDeployment {
-            namespace_id: DEFAULT_NAMESPACE_ID,
-            deployment_name: DeploymentName("orders".into()),
-            build_id: BuildId("blue".into()),
-            task_queue: QUEUE.into(),
-            task_queue_type: DeploymentTaskQueueType::Workflow,
-            identity: "worker".into(),
-        })
-        .await
-        .unwrap();
+    register_blue(&serving).await;
     let peer = endpoint();
     let homes = serve(dispatch(home.clone(), peer.clone()).into_service());
     connect(&serving, 2, peer, homes);
     let [operator, worker] = [public_service(&serving).await, public_service(&home).await];
 
     listings.held.send_replace(true);
-    make_blue_current(&operator).await;
-    listings.until_one_waits().await;
+    make_current(&operator, "blue").await;
+    listings.until_waiting(1).await;
     tokio::time::advance(OFFER_TIMEOUT + Duration::from_millis(1)).await;
     settle().await;
     let starting = tokio::spawn({
         let worker = worker.clone();
         async move { worker.start_workflow_execution(start("meanwhile")).await }
     });
-    let polling = tokio::spawn(async move { worker.poll_workflow_task_queue(blues_poll()).await });
+    let polling = tokio::spawn(async move { worker.poll_workflow_task_queue(poll("blue")).await });
     settle().await;
 
     let released = Instant::now();
@@ -294,6 +318,42 @@ async fn a_slow_read_after_a_notice_refuses_no_start_and_no_poll() {
     starting.await.unwrap().unwrap();
     let task = polling.await.unwrap().unwrap().into_inner();
     assert_eq!(task.workflow_execution.unwrap().workflow_id, "meanwhile");
+    assert!(released.elapsed().is_zero(), "{:?}", released.elapsed());
+    for node in [serving, home] {
+        node.shutdown_handle().begin_shutdown();
+    }
+}
+
+// The answer to a notice is cut off while the node still reads. It isn't told again,
+// so what the notice began must also move the tasks that wait there.
+#[tokio::test(start_paused = true)]
+async fn a_second_change_during_a_slow_read_decides_where_the_waiting_tasks_go() {
+    let store = Arc::new(InMemoryStore::default());
+    let listings = HeldListings::open(&store);
+    let serving = runtime(&store, 1);
+    let home = runtime_with(&store, 1, listings.clone());
+    register_blue(&serving).await;
+    let peer = endpoint();
+    let homes = serve(dispatch(home.clone(), peer.clone()).into_service());
+    connect(&serving, 2, peer, homes);
+    let [operator, worker] = [public_service(&serving).await, public_service(&home).await];
+    let polling = wait_for_a_change(&home, &worker, "green").await;
+
+    listings.held.send_replace(true);
+    for (reads, build) in [(1, "blue"), (2, "green")] {
+        make_current(&operator, build).await;
+        listings.until_waiting(reads).await;
+        for pause in [OFFER_TIMEOUT, RETRY_DELAY] {
+            tokio::time::advance(pause + Duration::from_millis(1)).await;
+            settle().await;
+        }
+        assert_eq!(listings.waiting(), reads, "{build}");
+    }
+
+    let released = Instant::now();
+    listings.held.send_replace(false);
+    let task = polling.await.unwrap().unwrap().into_inner();
+    assert_eq!(task.workflow_execution.unwrap().workflow_id, "waiting");
     assert!(released.elapsed().is_zero(), "{:?}", released.elapsed());
     for node in [serving, home] {
         node.shutdown_handle().begin_shutdown();
@@ -312,7 +372,7 @@ async fn a_node_that_stops_ends_the_read_that_a_notice_began() {
         let notice = Request::new(FollowRoutingRequest { namespace_id });
         service.follow_routing(notice).await
     });
-    listings.until_one_waits().await;
+    listings.until_waiting(1).await;
 
     let stopped = Instant::now();
     node.shutdown_handle().begin_shutdown();
@@ -352,6 +412,7 @@ async fn a_node_that_does_not_answer_is_told_again_a_few_times() {
         ("never can read", Home::failing_first(usize::MAX), ATTEMPTS),
         // It follows by its own reads, and telling it again changes nothing.
         ("an earlier release", Home::refusing(Code::Unimplemented), 1),
+        ("still reads", Home::refusing(Code::DeadlineExceeded), 1),
     ] {
         let peer = endpoint();
         let took = tell_all(home.clone().serve(&peer), peer, 2).await;
@@ -393,7 +454,7 @@ async fn a_node_that_hangs_holds_up_neither_the_change_nor_the_other_nodes() {
     connect(&serving, 3, peer, homes);
     let operator = public_service(&serving).await;
     let changed = Instant::now();
-    make_blue_current(&operator).await;
+    make_current(&operator, "blue").await;
     while healthy.calls.load(Ordering::SeqCst) == 1 {
         tokio::task::yield_now().await;
     }

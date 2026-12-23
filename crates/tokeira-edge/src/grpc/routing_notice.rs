@@ -41,13 +41,14 @@ pub(super) const FOLLOW_PATH: &str =
 /// nothing to correct.
 const ATTEMPTS: usize = 3;
 
-/// The pause before nodes that didn't answer are told again. It gives a slow read or
-/// a lost connection time to recover.
+/// The pause before nodes that didn't answer, or couldn't read the routing, are told
+/// again. It gives their database or the connection time to recover.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 impl RemotePollRecords {
     /// Tell every other node of the placement, all at the same time, and tell those
-    /// that don't answer again. Each attempt goes by the placement of its time.
+    /// that don't answer or can't read the routing again. Each attempt goes by the
+    /// placement of its time.
     pub(super) async fn tell_routing_changed(&self, namespace_id: NamespaceId) {
         let mut told = HashSet::new();
         for attempt in 1..=ATTEMPTS {
@@ -107,6 +108,10 @@ async fn tell((channel, authorization): Peer, namespace_id: NamespaceId) -> Resu
     match offer_client(channel).follow_routing(request).await {
         // A node of an earlier release. It follows as it always did, by its own reads.
         Err(status) if status.code() == Code::Unimplemented => Ok(()),
+        // The node's own gate ended the call, but not what the notice began there.
+        // Another notice would only have it read the routing once more. A node that
+        // says nothing at all is the caller's to give up on.
+        Err(status) if status.code() == Code::DeadlineExceeded => Ok(()),
         answer => answer.map(|_| ()),
     }
 }
@@ -115,9 +120,8 @@ async fn tell((channel, authorization): Peer, namespace_id: NamespaceId) -> Resu
 /// the routing can't be read now.
 ///
 /// The runtime owns the work, because the offer gate drops this call after half a
-/// second and a slow read must outlast that. The node has nothing else to go by
-/// until the read ends. A dropped read counts as a failed one, and for a second
-/// after that the node would refuse the namespace's polls.
+/// second. The sender then takes the node as told, so the tasks that wait here must
+/// still move once a slow read has ended.
 pub(super) async fn accept<R: RunRepository + 'static>(
     runtime: &Arc<TokeiraRuntime<R>>,
     request: FollowRoutingRequest,

@@ -684,8 +684,12 @@ root caller and a Nexus watcher refreshing invalidated data wait for that
 read. A non-root caller with a delivery takes a new result if it is ready
 immediately. Otherwise it uses its last delivery, even if it started the
 read. The pending read continues under its own one-minute matching
-deadline. A registry with a shutdown handle cancels it on runtime shutdown.
-The production runtime supplies that handle.
+deadline. So does the read that a workflow root caller began, also when that
+caller goes away: its worker can disconnect while others wait for the same
+read. In Temporal the root loads its data itself and its callers only wait
+(`service/matching/user_data_manager.go:171-177,237-256 @ v1.32.0`).
+A registry with a shutdown handle cancels both on runtime shutdown. The
+production runtime supplies that handle.
 
 The workflow root is the workflow partition named for the queue family.
 For example, workflow partition `/_sys/q/1` and the activity and Nexus
@@ -742,9 +746,10 @@ failure or cancellation of the current read starts a one-second delay.
 For example, a read detached by promotion cannot delay the next read
 or change its retry time. A zero budget passed to `wait_for_routing`
 expires before any cache lookup or read. An outer timeout can still poll
-the lookup once and cancel a read owned by the caller. The reader
-publishes the retry time before waking its callers so short deadlines
-cannot bypass the delay. Matching shares partition initialization
+the lookup once and cancel a read owned by the caller. Only a non-root
+caller without a delivery owns its read. The reader publishes the retry
+time before waking its callers so short deadlines cannot bypass the
+delay. Matching shares partition initialization
 (`service/matching/matching_engine.go:462-483,526-541` and
 `service/matching/task_queue_partition_manager.go:236-247,487-493 @ v1.32.0`).
 Between local writes Tokeira uses the same one-second interval after
@@ -894,15 +899,20 @@ tasks.
 The message goes through the gate, credentials and limits of a workflow task
 offer, so a node has half a second to answer. A slow read outlasts that: the
 node's runtime owns it, and starts and polls that need the routing wait for it
-instead of being refused. It ends with the read or when the node stops. The
-message writes nothing, and one that comes twice or late does no harm. The sender
-waits at most two seconds for a node that says nothing at all. It tells a node
-that didn't answer again a second later, three times in all. A node that never
-hears of the change reads the routing again at its next poll of a named version,
-and discovery brings the tasks that wait there to their version within about six
-seconds. A node of an earlier release doesn't know the message and follows in the
-same way. Setting the current or ramping version, deleting a version and the first
-poll of a version on a queue send it. There is no timer and no extra commit.
+instead of being refused. It ends when the database answers, after 60 seconds at
+most, or when the node stops. A node whose half second ran out counts as told,
+because it goes on by itself and another message would only start another read.
+If its read then fails, it follows like a node that never heard of the change.
+The message writes nothing, and one that comes twice or late does no harm.
+
+The sender waits at most two seconds for a node that says nothing at all. It
+tells such a node, or one that can't read the routing, again a second later,
+three times in all. A node that never hears of the change reads the routing again
+at its next poll of a named version, and discovery brings the tasks that wait
+there to their version within about six seconds. A node of an earlier release
+doesn't know the message and follows in the same way. Setting the current or
+ramping version, deleting a version and the first poll of a version on a queue
+send it. There is no timer and no extra commit.
 
 A worker that caches a run is offered its tasks on its own queue. Matching
 sends such a task back to the normal queue when the workflow's version differs

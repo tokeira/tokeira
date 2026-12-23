@@ -404,7 +404,11 @@ impl RepositoryBackedTaskQueueConfigStore {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = interval.tick() => {
-                        if let Err(error) = self.refresh_once().await {
+                        // A listing given up leaves the cache as it was, so a
+                        // slow store never holds the engine at shutdown.
+                        if let Some(Err(error)) =
+                            cancel.run_until_cancelled(self.refresh_once()).await
+                        {
                             tracing::warn!(%error, "task-queue policy refresh failed");
                         }
                     }
@@ -935,6 +939,51 @@ mod tests {
             reader.get(&key).await.expect("refreshed read"),
             Some(expected)
         );
+    }
+
+    /// A repository whose listing announces itself and never answers.
+    #[derive(Default)]
+    struct ParkedRepository {
+        reading: Notify,
+    }
+
+    #[async_trait]
+    impl TaskQueueConfigRepository for ParkedRepository {
+        async fn load_task_queue_config(
+            &self,
+            _: &StoredTaskQueueConfigKey,
+        ) -> anyhow::Result<Option<StoredTaskQueueConfig>> {
+            unreachable!("a refresh only lists")
+        }
+
+        async fn compare_and_swap_task_queue_config(
+            &self,
+            _: StoredTaskQueueConfig,
+            _: Option<u64>,
+        ) -> anyhow::Result<TaskQueueConfigCasResult> {
+            unreachable!("a refresh only lists")
+        }
+
+        async fn list_all_task_queue_configs(&self) -> anyhow::Result<Vec<StoredTaskQueueConfig>> {
+            self.reading.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_refresh_gives_way_to_cancellation() {
+        let repository = Arc::new(ParkedRepository::default());
+        let store = Arc::new(RepositoryBackedTaskQueueConfigStore::new(
+            repository.clone(),
+        ));
+        let cancel = CancellationToken::new();
+        let refresh = store.spawn_refresh(cancel.clone());
+        repository.reading.notified().await;
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(10), refresh)
+            .await
+            .expect("the parked listing gives way to cancellation")
+            .unwrap();
     }
 
     proptest! {

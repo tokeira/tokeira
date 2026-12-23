@@ -373,7 +373,7 @@ impl EdgeError {
             EdgeError::TooManyLongPolls => StatusCode::TOO_MANY_REQUESTS,
             EdgeError::RemoteRouteUnsupported { .. } => StatusCode::BAD_GATEWAY,
             EdgeError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            EdgeError::NotShardOwner { .. } => StatusCode::CONFLICT,
+            EdgeError::NotShardOwner { .. } => StatusCode::SERVICE_UNAVAILABLE,
             EdgeError::FailedPrecondition(_) => StatusCode::PRECONDITION_FAILED,
             EdgeError::ForwardedStatus(status) => match status.code() {
                 tonic::Code::Unauthenticated => StatusCode::UNAUTHORIZED,

@@ -203,7 +203,7 @@ All code is Rust. The implementation spans `tokeira-types` (no changes needed â€
     - **Validates: Requirements 2.4, 15.1**
     - After `mark_draining` on a shard, `is_active()` returns false and `owns()` returns None
 
-- [x] 11. Implement epoch fencing on task tokens in `TokeiraRuntime`
+- [x] 11. Implement the shard epoch on task tokens in `TokeiraRuntime`
   - [x] 11.1 Update `start_polled_workflow_task` to set `token.shard_epoch` from `ShardOwner`
     - Look up `shard_for(run_key)`, get epoch from `shard_owner.owns(shard_id)`, set on token
     - Return error if shard not owned
@@ -213,29 +213,42 @@ All code is Rust. The implementation spans `tokeira-types` (no changes needed â€
     - Same pattern as workflow task start
     - _Requirements: 3.2_
 
-  - [x] 11.3 Update `validate_activity_token` to check `shard_epoch` against current epoch
-    - Check `token.shard_epoch` matches `shard_owner.epoch_of(shard_for(token.run_key))` â€” use `epoch_of()` not `owns()` so that in-flight completions succeed during Draining (Req 15.3)
-    - Replace the existing `ShardEpoch::ZERO` check with a lookup against `ShardOwner`
-    - _Requirements: 3.3_
+  - [x] 11.3 Decide activity replies by the stored attempt
+    - `validate_activity_token` and the heartbeat require a valid acquisition of the run's execution home before they judge the attempt, and never compare `token.shard_epoch`
+    - A home held elsewhere is `NotShardOwner`, also when a reply by ID resolves its activity
+    - _Requirements: 3.3, 3.4, 3.5_
 
-  - [x] 11.4 Update `complete_workflow_task` to validate `shard_epoch` against current epoch
-    - Check `token.shard_epoch` matches `shard_owner.epoch_of(shard_for(token.run_key))` â€” use `epoch_of()` not `owns()` so that in-flight completions succeed during Draining (Req 15.3)
-    - _Requirements: 3.3_
+  - [x] 11.4 Decide workflow-task replies by the stored task
+    - `ensure_reply_home_held` requires the run's execution home to be held and never reads the token
+    - The lane judges a refusal from a cached run image again on the stored state
+    - A failure recorded in the place of a refused completion answers `NotShardOwner` when its lease is lost
+    - _Requirements: 3.3, 3.4, 3.5_
 
   - [x] 11.5 Write property test for task tokens carrying current shard epoch
     - **Property 3: Task tokens carry current shard epoch**
     - **Validates: Requirements 3.1, 3.2**
     - For any owned shard with epoch E, started workflow/activity tokens have `shard_epoch == E`
 
-  - [x] 11.6 Write property test for stale epoch completion rejection
-    - **Property 4: Stale epoch completions are rejected**
-    - **Validates: Requirements 3.3**
-    - For any token with `shard_epoch != current_epoch`, completion is rejected and state is unchanged
+  - [x] 11.6 Test replies to tasks that were running when their shard moved
+    - **Property 4: A reply outlives its shard's epoch**
+    - **Validates: Requirements 3.3, 3.4, 3.5, 3.8**
+    - DONE. `reply_after_move_tests` moves the home between two nodes over one store, once and back again, for every kind of reply: accepted once, refused when repeated, refused by the former owner. It also takes the home behind a node's back, lets a lease run out, and sends replies while no node serves the home. `a_new_acquisition_replaces_the_fenced_epoch` covers the fence for any two epochs
+    - DONE. `a_reply_through_two_nodes_is_recorded_once` and `a_second_copy_of_a_reply_answers_no_later_activity` send one reply twice
+    - DONE. `a_speculative_task_from_before_a_move_completes_its_update` gives the update's caller its outcome and records the update once
 
   - [x] 11.7 Write property test for epoch fencing rejecting stale commits
     - **Property 2: Epoch fencing rejects stale commits**
     - **Validates: Requirements 1.5**
     - For any shard with epoch E in storage, a commit with epoch E' â‰  E is rejected
+
+  - [x] 11.8 Pass a reply on to the run's owner
+    - The edge routes activity replies by task token and by ID as it routes workflow-task replies, over one hop
+    - DONE. `an_activity_reply_reaches_the_new_owner_from_any_node` and `a_workflow_task_reply_reaches_the_new_owner_from_any_node` send every reply over the wire to a node that never owned the run
+    - _Requirements: 3.6_
+
+  - [x] 11.9 Keep the token's encoded bytes
+    - DONE. `a_token_keeps_the_bytes_that_0_9_1_reads`
+    - _Requirements: 3.7_
 
 - [x] 12. Checkpoint - Verify epoch fencing
   - Ensure all tests pass, ask the user if questions arise.

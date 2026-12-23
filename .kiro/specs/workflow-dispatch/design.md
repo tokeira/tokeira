@@ -327,6 +327,11 @@ are preserved. A second forwarding hop returns `Unavailable` so a stale routing
 snapshot cannot produce a loop. These replies retain the existing public RPC
 payload limits; the internal start-envelope limits do not redefine them.
 
+Activity completions, failures, cancellations and heartbeats go to the execution
+owner in the same way, over the same single hop. A reply by task token is routed
+by its run and one by ID by the workflow ID it names. A reply to a standalone
+activity is answered where it arrives.
+
 ### Execution-home count validation
 
 Startup requires `infrastructure.placement.shard_count` and
@@ -676,9 +681,11 @@ cold load. Token minting, heartbeat and activity completion paths already holdin
 state derive the home directly. The run hash remains a local-lane routing input; processing spans record the
 execution home when state becomes available, without another load. The regressions exercise start,
 delivery and completion with only the execution home held, distinct non-zero epochs,
-wrong-shard token epochs, and activity heartbeat/completion. Reacquiring the same
-home at epoch 18 rejects workflow completions and activity heartbeats minted at
-epoch 17 without changing durable state.
+and activity heartbeat/completion. A token's epoch decides no reply: a home
+reacquired at epoch 18 accepts workflow completions, activity completions and
+heartbeats minted at epoch 17, and refuses each once its task is answered. Between
+the two acquisitions the same replies answer `NotShardOwner` and change nothing
+(`runtime-sweeper-recovery` Requirement 3).
 
 When enabled, acquisition first publishes Sweeping and drains a per-home writer
 barrier before either walk. Lane commits retain admission through post-commit

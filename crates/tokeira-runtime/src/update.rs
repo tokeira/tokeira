@@ -802,6 +802,16 @@ impl UpdateRegistry {
             .expect("inner lock poisoned")
             .contains_key(&(run_key, update_id.to_string()))
     }
+
+    /// Whether a caller is still listening for the update's outcome.
+    #[cfg(test)]
+    pub(crate) fn has_waiting_caller(&self, run_key: RunKey, update_id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("inner lock poisoned")
+            .get(&(run_key, update_id.to_string()))
+            .is_some_and(|entry| entry.waiters.iter().any(|waiter| !waiter.tx.is_closed()))
+    }
 }
 
 #[cfg(test)]

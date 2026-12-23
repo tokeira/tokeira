@@ -10,9 +10,11 @@
 //!
 //! Invariants this slice upholds:
 //! - The broker and `activity_tracking` are delivery aids, never authority. A
-//!   task token is honoured only after its `(schedule_event_id, attempt,
-//!   shard_epoch)` identity is revalidated against durable state, so a stale
-//!   or replayed token cannot mutate a run.
+//!   task token is honoured only after its `(schedule_event_id, attempt)`
+//!   identity is revalidated against durable state, so a stale or replayed
+//!   token cannot mutate a run. The token's shard epoch takes no part: the
+//!   home may have moved since the task started, and the write is fenced by the
+//!   lease its owner holds now.
 //! - Retry transitions retain canonical eligibility; discovery reconstructs lost
 //!   offers. Start OCC retries retain their request UUID and original acquisition,
 //!   so neither retry nor lost replies can authorize a second start.
@@ -1141,6 +1143,13 @@ where
                 }
                 .into());
             };
+            // Judged before the attempt, as for every reply
+            // ([`Self::validate_activity_token`]). The epoch in the token is not
+            // compared: the attempt below decides the heartbeat, as in v1.32.0
+            // (service/history/api/recordactivitytaskheartbeat/api.go:55-75 @
+            // v1.32.0), so one from before the home moved is recorded too. The
+            // lease fence below is this node's own.
+            self.shard_epoch_for_completion(&state).await?;
             ensure_run_open(&state)?;
             let Some(current) = state.activities.get(&token.activity_id).cloned() else {
                 return Err(ActivityTaskNotFound {
@@ -1169,9 +1178,6 @@ where
                     cause: ActivityTaskNotFoundCause::Other,
                 }
                 .into());
-            }
-            if token.shard_epoch != self.shard_epoch_for_completion(&state).await? {
-                return Err(anyhow!("activity heartbeat shard epoch mismatch"));
             }
 
             let mut next_state = state.clone();
@@ -1290,8 +1296,11 @@ where
     /// Used by RecordActivityTaskHeartbeatById / RespondActivityTask*ById,
     /// where the caller addresses the activity by `(run_key, activity_id)`
     /// instead of presenting a token. Stamps the token with the *live* shard
-    /// epoch so a token minted here is fenced identically to one handed out at
-    /// poll time. Fails with [`ActivityTokenResolutionError::RunClosed`] if the
+    /// epoch, as one handed out at poll time is. Fails with
+    /// [`ActivityTokenResolutionError::NotOwner`] while another node holds the
+    /// run's home, whatever the state of the activity, since only the owner
+    /// answers for it. Fails with
+    /// [`ActivityTokenResolutionError::RunClosed`] if the
     /// run is closed, and otherwise with
     /// [`ActivityTokenResolutionError::ActivityNotStarted`] if the activity has
     /// no `started_event_id`, because a not-yet-started activity has no
@@ -1309,6 +1318,13 @@ where
         let LoadedRun::Existing(state) = loaded else {
             return Err(ActivityTokenResolutionError::RunNotFound { run_key });
         };
+        let shard_epoch =
+            self.shard_epoch_for_completion(&state)
+                .await
+                .map_err(|error| match error.downcast::<NotShardOwner>() {
+                    Ok(not_owner) => ActivityTokenResolutionError::NotOwner(not_owner),
+                    Err(error) => ActivityTokenResolutionError::Runtime(error.to_string()),
+                })?;
         // Every by-id verb checks that the run is running before it resolves
         // the activity id, so a closed run answers `ErrWorkflowCompleted` even
         // when its activity is gone or never started
@@ -1331,10 +1347,6 @@ where
                 activity_id: activity_id.to_string(),
             });
         }
-        let shard_epoch = self
-            .shard_epoch_for_completion(&state)
-            .await
-            .map_err(|error| ActivityTokenResolutionError::Runtime(error.to_string()))?;
         Ok(ActivityTaskToken {
             run_key,
             activity_id: activity_id.to_string(),
@@ -2474,30 +2486,37 @@ where
     /// Read what a worker's response needs before it reaches its lane, and
     /// refuse early a token that already cannot be honoured.
     ///
-    /// A token is honoured only if its `(schedule_event_id, attempt)` name the
-    /// live activity's current attempt, a worker started that attempt, AND its
-    /// `shard_epoch` matches the shard's current epoch. The epoch check rejects
-    /// completions from a worker that polled while this node owned the shard
-    /// but is reporting after ownership moved, so a stale owner cannot resolve
-    /// an activity on a shard it no longer owns. Returns the activity state
-    /// plus the workflow-level retry policy (the fallback when the activity
-    /// has no policy of its own) and the run's home.
+    /// A token is honoured if its `(schedule_event_id, attempt)` name the live
+    /// activity's current attempt and a worker started that attempt. Its
+    /// `shard_epoch` is not compared: the home may have moved since the attempt
+    /// started, and v1.32.0 accepts such a response from the shard's new owner
+    /// (service/history/api/respondactivitytaskcompleted/api.go:64-86,
+    /// service/history/api/activity_util.go:58-80 @ v1.32.0). A node that has
+    /// lost the home still changes nothing, because each write is fenced by
+    /// the lease that node believes it holds. Returns the activity state and
+    /// the run's home, which this node must hold.
     ///
     /// This read is not the fence for the attempt: a retry or reset can commit
     /// after it. The response's own write repeats the attempt check against
     /// the state it changes ([`ActivityResponseCheck`] in the lane, and the
     /// retry commit's reload). The read stays because the response needs the
-    /// home, the retry decision's inputs and the epoch check, and because a
-    /// missing run or activity is answered here as a missing task.
+    /// home and the retry decision's inputs, and because a missing run or
+    /// activity is answered here as a missing task.
     ///
     /// Identity failures (gone run/activity, stale `schedule_event_id` or
     /// `attempt`, an attempt no worker started) are the typed
     /// [`ActivityTaskNotFound`] so the edge can surface v1.31.0's
     /// `ErrActivityTaskNotFound` (`RespondActivityTask*` /
     /// `RecordActivityTaskHeartbeat` all funnel token mismatches there via
-    /// `IsActivityTaskNotFoundForToken`, activity_util.go:58-79 @ v1.31.0). The
-    /// epoch check stays an internal error: it is tokeira placement fencing,
-    /// not a Temporal-visible condition.
+    /// `IsActivityTaskNotFoundForToken`, activity_util.go:58-79 @ v1.31.0).
+    ///
+    /// A home that another node holds is [`NotShardOwner`], which the worker
+    /// retries. It is judged before the identity, because only the owner answers
+    /// for a task, as v1.32.0's history node finds its shard before it loads the
+    /// run (service/history/handler.go:426 @ v1.32.0). A node whose lease was taken
+    /// without its knowing passes that check, and its refusal is still the
+    /// owner's: the store is read after the reply arrived, so it holds the start
+    /// that gave out the token, and an attempt that has ended never runs again.
     async fn validate_activity_token(
         &self,
         token: &ActivityTaskToken,
@@ -2510,6 +2529,8 @@ where
             }
             .into());
         };
+        let home = self.execution_home(&state);
+        self.epoch_for_completion_home(home)?;
         ensure_run_open(&state)?;
         let Some(activity) = state.activities.get(&token.activity_id).cloned() else {
             return Err(ActivityTaskNotFound {
@@ -2519,10 +2540,7 @@ where
             .into());
         };
         activity_answers_token(&activity, token.schedule_event_id, token.attempt)?;
-        if token.shard_epoch != self.shard_epoch_for_completion(&state).await? {
-            return Err(anyhow!("activity shard epoch mismatch"));
-        }
-        Ok((activity, self.execution_home(&state)))
+        Ok((activity, home))
     }
 
     /// Re-dispatch an activity at its next attempt after a retryable failure.
@@ -6133,7 +6151,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn execution_home_activity_heartbeat_and_completion_check_current_and_stale_epochs() {
+    async fn execution_home_accepts_activity_replies_from_any_epoch() {
         for (repair, reacquire) in [(false, false), (true, false), (false, true), (true, true)] {
             let repo = Arc::new(InMemoryStore::with_shard_count(8));
             let runtime =
@@ -6163,65 +6181,87 @@ pub(crate) mod tests {
                 owner.mark_active(other);
             }
             assert_eq!(token.shard_epoch, ShardEpoch(17));
-            let wrong_epoch = ActivityTaskToken {
-                shard_epoch: ShardEpoch(33),
-                ..token.clone()
-            };
-            assert!(
-                runtime
-                    .record_activity_heartbeat(wrong_epoch.clone(), None, None)
+            let token = if reacquire {
+                // Between two acquisitions the worker is told to send it again.
+                runtime.shard_owner.write().unwrap().remove(home);
+                let before = repo.snapshot().await.unwrap();
+                let error = runtime
+                    .record_activity_heartbeat(token.clone(), None, None)
                     .await
-                    .is_err()
+                    .unwrap_err();
+                assert!(
+                    error.is::<crate::errors::NotShardOwner>(),
+                    "a heartbeat without an owner: {error:?}"
+                );
+                let error = runtime
+                    .complete_activity_task(
+                        token.clone(),
+                        Payloads::default(),
+                        None,
+                        RequestContext::unattributed(OffsetDateTime::now_utc()),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.is::<crate::errors::NotShardOwner>(),
+                    "a completion without an owner: {error:?}"
+                );
+                assert_eq!(repo.snapshot().await.unwrap(), before);
+                let mut owner = runtime.shard_owner.write().unwrap();
+                owner.record_acquired(home, ShardEpoch(18));
+                owner.mark_active(home);
+                token
+            } else {
+                // An epoch this home never had: the activity's attempt decides.
+                ActivityTaskToken {
+                    shard_epoch: ShardEpoch(33),
+                    ..token
+                }
+            };
+            runtime
+                .record_activity_heartbeat(token.clone(), Some(payloads(b"later-heartbeat")), None)
+                .await
+                .unwrap();
+            let LoadedRun::Existing(recorded) = repo.load_run(token.run_key).await.unwrap() else {
+                panic!("run")
+            };
+            assert_eq!(
+                recorded.activities[&token.activity_id].heartbeat_details,
+                Some(payloads(b"later-heartbeat"))
             );
-            assert!(
+            let identity_requests = runtime
+                .pick_lane(token.run_key)
+                .identity_requests
+                .load(std::sync::atomic::Ordering::Relaxed);
+            assert!(matches!(
                 runtime
                     .complete_activity_task(
-                        wrong_epoch,
+                        token.clone(),
                         Payloads::default(),
                         None,
                         RequestContext::unattributed(OffsetDateTime::now_utc())
                     )
                     .await
-                    .is_err()
-            );
-            if reacquire {
-                {
-                    let mut owner = runtime.shard_owner.write().unwrap();
-                    owner.record_acquired(home, ShardEpoch(18));
-                    owner.mark_active(home);
-                }
-                let before = repo.snapshot().await.unwrap();
-                let error = runtime
-                    .record_activity_heartbeat(token, Some(payloads(b"stale-heartbeat")), None)
-                    .await
-                    .unwrap_err();
-                assert_eq!(error.to_string(), "activity heartbeat shard epoch mismatch");
-                assert_eq!(repo.snapshot().await.unwrap(), before);
-            } else {
-                let identity_requests = runtime
-                    .pick_lane(token.run_key)
+                    .unwrap(),
+                CommitResult::Applied { .. }
+            ));
+            assert_eq!(
+                runtime.lanes[0]
                     .identity_requests
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                assert!(matches!(
-                    runtime
-                        .complete_activity_task(
-                            token,
-                            Payloads::default(),
-                            None,
-                            RequestContext::unattributed(OffsetDateTime::now_utc())
-                        )
-                        .await
-                        .unwrap(),
-                    CommitResult::Applied { .. }
-                ));
-                assert_eq!(
-                    runtime.lanes[0]
-                        .identity_requests
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                    identity_requests,
-                    "completion already holds the execution home"
-                );
-            }
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                identity_requests,
+                "completion already holds the execution home"
+            );
+            let repeated = runtime
+                .complete_activity_task(
+                    token,
+                    Payloads::default(),
+                    None,
+                    RequestContext::unattributed(OffsetDateTime::now_utc()),
+                )
+                .await
+                .unwrap_err();
+            assert!(repeated.is::<ActivityTaskNotFound>(), "{repeated:?}");
             runtime.runtime_shutdown.begin_shutdown();
             runtime
                 .runtime_shutdown

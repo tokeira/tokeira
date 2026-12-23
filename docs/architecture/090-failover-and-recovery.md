@@ -95,10 +95,13 @@ A task token should encode enough information to reject stale completions:
 - run key,
 - logical task sequence,
 - started event ID,
-- attempt,
-- owner epoch.
+- attempt.
 
-If a worker completes a task after failover or retry has already invalidated that token, the runtime/storage path should reject it cleanly without mutating state.
+If a worker completes a task after a retry, a timeout or another answer has already invalidated that token, the runtime/storage path should reject it cleanly without mutating state.
+
+A failover on its own invalidates no token. The new owner finds the task still started in the run's stored state and accepts the reply, from any node that passes it on. A node that lost the shard can't commit the reply, because its write is fenced by its lease and not by the token. While the shard has no active owner, the worker is told to send the reply again.
+
+A token also carries the epoch the task started under. No reply is judged by it.
 
 This is a major part of making worker failure and failover idempotent.
 

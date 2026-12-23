@@ -500,6 +500,7 @@ async fn workflow_reply_local_fallback_reuses_admission() {
     .await
     .unwrap();
     policy.check(Action::RespondActivityTaskCompleted, Some("default"));
+    assert_eq!(router.0.load(Ordering::SeqCst), 3);
     let next = runtime
         .poll_workflow_task(
             QueueKey {
@@ -526,7 +527,7 @@ async fn workflow_reply_local_fallback_reuses_admission() {
     .await
     .unwrap();
     policy.check(Action::RespondWorkflowTaskCompleted, Some("default"));
-    assert_eq!(router.0.load(Ordering::SeqCst), 3);
+    assert_eq!(router.0.load(Ordering::SeqCst), 4);
 }
 
 proptest! {

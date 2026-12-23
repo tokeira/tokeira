@@ -1698,7 +1698,7 @@ impl<T> WorkerReply<T> {
     }
 }
 
-impl WorkerReply<tokeira_types::WorkflowTaskToken> {
+impl<T> WorkerReply<T> {
     /// Only the original token crosses the peer boundary. The owner must
     /// authenticate the forwarded request with its own policy.
     pub(crate) fn into_task_token(self) -> Vec<u8> {
@@ -2985,17 +2985,58 @@ impl WorkflowService {
             .await;
     }
 
-    /// Owner selection cannot consume admission. A missing run or a local
-    /// owner leaves the same decision available for the local handler.
+    /// The node that owns the run of a workflow-task reply.
     pub(crate) async fn workflow_task_reply_route(
         &self,
         reply: &WorkerReply<tokeira_types::WorkflowTaskToken>,
     ) -> EdgeResult<crate::RouteTarget> {
+        self.task_reply_route(reply.token.run_key, &reply.context)
+            .await
+    }
+
+    /// The node that owns the run of an activity reply by task token. The run's
+    /// home can have moved since the attempt started, so the node that started
+    /// it is no guide. Any node answers for a standalone activity, whose
+    /// transitions no execution home fences.
+    pub(crate) async fn activity_reply_route(
+        &self,
+        reply: &WorkerReply<ActivityReplyToken<'_>>,
+    ) -> EdgeResult<crate::RouteTarget> {
+        match &reply.token {
+            ActivityReplyToken::Workflow(token) => {
+                self.task_reply_route(token.run_key, &reply.context).await
+            }
+            ActivityReplyToken::Standalone(..) => Ok(crate::RouteTarget::Local),
+        }
+    }
+
+    /// The node that owns the workflow an activity reply by ID names. The
+    /// request already names it, so no run is read. An empty workflow ID means
+    /// a standalone activity, as for [`Self::activity_reply_route`].
+    pub(crate) async fn activity_reply_by_id_route(
+        &self,
+        context: &EdgeContext,
+        workflow_id: &str,
+    ) -> EdgeResult<crate::RouteTarget> {
+        if workflow_id.is_empty() || self.router.routes_locally() {
+            return Ok(crate::RouteTarget::Local);
+        }
+        self.router
+            .route_workflow(context.namespace_id()?, workflow_id)
+            .await
+    }
+
+    /// Owner selection cannot consume admission. A missing run or a local
+    /// owner leaves the same decision available for the local handler.
+    async fn task_reply_route(
+        &self,
+        run_key: RunKey,
+        context: &EdgeContext,
+    ) -> EdgeResult<crate::RouteTarget> {
         if self.router.routes_locally() {
             return Ok(crate::RouteTarget::Local);
         }
-        let WorkerReply { token, context, .. } = reply;
-        let LoadedRun::Existing(state) = self.repo.load_run(token.run_key).await? else {
+        let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
             // Leave the existing handler responsible for its missing-task reply.
             return Ok(crate::RouteTarget::Local);
         };
@@ -11139,6 +11180,9 @@ impl WorkflowService {
                         .to_string(),
                 )
             }
+            ActivityTokenResolutionError::NotOwner(not_owner) => {
+                EdgeError::from(anyhow::Error::from(not_owner))
+            }
             ActivityTokenResolutionError::Runtime(message) => EdgeError::Internal(message),
         }
     }
@@ -11734,7 +11778,7 @@ pub(crate) fn grpc_error_code(error: &EdgeError) -> &'static str {
         EdgeError::TooManyLongPolls => "resource_exhausted",
         EdgeError::RemoteRouteUnsupported { .. } => "unavailable",
         EdgeError::ServiceUnavailable(_) => "unavailable",
-        EdgeError::NotShardOwner { .. } => "aborted",
+        EdgeError::NotShardOwner { .. } => "unavailable",
         EdgeError::FailedPrecondition(_) => "failed_precondition",
         EdgeError::ForwardedStatus(_) => "forwarded_status",
         EdgeError::Internal(_) => "internal",
@@ -12928,7 +12972,7 @@ mod tests {
         };
         let expected = tonic::Status::from(error());
         let status = tonic::Status::from(super::public_start_error(error()));
-        assert_eq!(status.code(), tonic::Code::Aborted);
+        assert_eq!(status.code(), tonic::Code::Unavailable);
         assert_eq!(status.message(), expected.message());
         assert_eq!(status.metadata().get("tokeira-bundle-id").unwrap(), "4");
         assert_eq!(

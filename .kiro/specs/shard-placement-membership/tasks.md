@@ -392,7 +392,7 @@ Key changes from the previous plan:
     - Define `NotShardOwner { bundle_id: BundleId, current_epoch: ShardEpoch, current_owner_node_id: Option<IncarnationId> }` error variant
     - In runtime request handling: when a request arrives for a bundle the node does not own, return `NotShardOwner` with bundle_id, current_epoch, and optional current_owner_node_id hint
     - Runtime fast-fails if `observed_bundle_epoch` from edge differs from local epoch, before trying a DSQL transaction
-    - Map `NotShardOwner` to appropriate gRPC status code (e.g., `ABORTED` with metadata)
+    - Map `NotShardOwner` to `UNAVAILABLE`, `shard unavailable, please backoff and retry` (`common/rpc/interceptor/frontend_service_error.go:41-42 @ v1.32.0`), with the bundle, epoch and owner as metadata
     - _Requirements: 5.2.1_
 
   - [x] 9.4 Implement NotShardOwner multi-path retry logic in edge routing

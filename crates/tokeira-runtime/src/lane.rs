@@ -806,6 +806,18 @@ fn completion_request(command: &Command) -> Option<&tokeira_kernel::WorkflowTask
     }
 }
 
+/// Whether a command carries a worker's reply to a workflow task, or the
+/// failure this node records in the place of a reply it refused.
+fn is_workflow_task_reply(command: &Command) -> bool {
+    completion_request(command).is_some()
+        || matches!(
+            command,
+            Command::WorkflowTaskCompletionFailed(_)
+                | Command::WorkflowTaskFailed(_)
+                | Command::TerminateOnWorkflowTaskFailed(_)
+        )
+}
+
 impl WorkflowCheck {
     fn validate(&self, loaded: &LoadedRun, command: &Command) -> Result<()> {
         match self {
@@ -2921,10 +2933,16 @@ where
         };
         if original_acquisition.is_none() {
             let owner = shard_owner.read().expect("shard owner lock poisoned");
+            // The home can leave this node after its command was accepted here.
+            // That is the refusal `admit` gives below, not a conflict: the
+            // caller has to find the new owner, and trying again here cannot
+            // succeed.
             let Some(acquisition) = owner.acquisition(execution_home_bundle) else {
-                return Ok(LaneOutcome::bare(CommitResult::Conflict {
-                    reason: format!("not owner of execution-home shard {execution_home_bundle:?}"),
-                }));
+                return Err(crate::NotShardOwner::local(
+                    execution_home_bundle,
+                    tokeira_types::ShardEpoch::ZERO,
+                )
+                .into());
             };
             let fence = owner.fence_at(execution_home_bundle, acquisition.epoch);
             original_acquisition = Some((acquisition, fence));
@@ -3044,7 +3062,21 @@ where
             // is judged again on the stored state, where the attempt check
             // comes first, as it does under v1.31.0's workflow lock
             // (service/history/api/respondactivitytaskcanceled/api.go:81-88 @ v1.31.0).
-            Err(_) if cached && matches!(activity_check, Some(ActivityCheck::Response(_))) => {
+            //
+            // A worker's workflow-task reply is judged the same way. A node that
+            // lost the home without noticing keeps the images it cached, and the
+            // task its new owner started is not in them. Refusing from such an
+            // image would tell the worker that its task is gone. On the stored
+            // state the reply is accepted instead, and its fenced commit finds
+            // the lost lease. v1.32.0 compares the token's shard clock for this,
+            // and reloads an image that is behind the token
+            // (service/history/api/consistency_checker.go:201-226,
+            // service/history/api/respondworkflowtaskcompleted/api.go:132-144 @ v1.32.0).
+            Err(_)
+                if cached
+                    && (matches!(activity_check, Some(ActivityCheck::Response(_)))
+                        || is_workflow_task_reply(command)) =>
+            {
                 cache.evict(run_key);
                 continue;
             }

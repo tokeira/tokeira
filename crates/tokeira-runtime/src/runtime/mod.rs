@@ -155,6 +155,8 @@ mod ramp;
 mod ramp_tests;
 #[cfg(test)]
 pub(crate) mod repair_tests;
+#[cfg(test)]
+mod reply_after_move_tests;
 mod reset;
 mod routing_change;
 #[cfg(test)]
@@ -1940,24 +1942,25 @@ where
         )
     }
 
-    /// Reject a workflow-task completion whose token was minted under a
-    /// superseded shard epoch.
+    /// Refuse a worker's workflow-task reply as [`NotShardOwner`] while this
+    /// node doesn't hold the run's home, so the worker sends it again.
     ///
-    /// A worker may have polled a task while this node owned the shard, then
-    /// completed it after ownership moved (or this node's lease was fenced).
-    /// Comparing the token's epoch against the current local epoch ensures a
-    /// stale worker's completion can't be admitted on a shard we no longer own;
-    /// the authoritative fence is still the storage commit, this is the cheap
-    /// front-line check.
-    pub(super) async fn validate_workflow_task_token(
-        &self,
-        token: &WorkflowTaskToken,
-    ) -> Result<()> {
-        let shard_id = self.shard_id_for(token.run_key).await?;
-        let current_epoch = self.epoch_for_completion_home(shard_id)?;
-        if token.shard_epoch != current_epoch {
-            return Err(NotShardOwner::local(shard_id, current_epoch).into());
-        }
+    /// This is only an early check. It takes the run, not the token, because
+    /// the epoch in a token says nothing about the reply: a home moves while
+    /// workers hold tasks, and v1.32.0 accepts the reply from whichever node
+    /// owns the shard then. The run's stored task decides whether the token
+    /// still names it (service/history/api/respondworkflowtaskcompleted/api.go:202-212,
+    /// service/history/api/respondworkflowtaskfailed/api.go:59-70 @ v1.32.0),
+    /// and the commit is fenced by the home's lease at the epoch this node
+    /// holds now, never by the token's.
+    ///
+    /// It comes before the task is judged, because only the owner answers for
+    /// a task. A node whose lease was taken without its knowing passes it. The
+    /// lane then refuses only on the stored state, read after the reply
+    /// arrived, where a task that has ended never runs again.
+    pub(super) async fn ensure_reply_home_held(&self, run_key: RunKey) -> Result<()> {
+        let shard_id = self.shard_id_for(run_key).await?;
+        self.epoch_for_completion_home(shard_id)?;
         Ok(())
     }
 

@@ -1646,7 +1646,7 @@ pub(super) fn signal_start(start: StartRequest) -> SignalWithStartRequest {
 }
 
 #[tokio::test]
-async fn execution_home_admission_delivery_and_completion_check_current_and_stale_epochs() {
+async fn execution_home_admits_and_delivers_and_accepts_a_completion_from_any_epoch() {
     for (repair, reacquire) in [(false, false), (true, false), (false, true), (true, true)] {
         let repo = Arc::new(Repo {
             inner: InMemoryStore::with_shard_count(8),
@@ -1707,38 +1707,46 @@ async fn execution_home_admission_delivery_and_completion_check_current_and_stal
             request: RequestContext::unattributed(request.now),
             now: request.now,
         };
-        completion.token.shard_epoch = ShardEpoch(33);
-        assert!(
-            runtime
-                .complete_workflow_task(completion.clone())
-                .await
-                .unwrap_err()
-                .is::<crate::errors::NotShardOwner>()
-        );
-        completion.token.shard_epoch = ShardEpoch(17);
         if reacquire {
-            {
-                let mut owner = runtime.shard_owner.write().unwrap();
-                owner.record_acquired(home, ShardEpoch(18));
-                owner.mark_active(home);
-            }
+            // Between two acquisitions the worker is told to send it again.
+            runtime.shard_owner.write().unwrap().remove(home);
             let before = repo.inner.snapshot().await.unwrap();
             let error = runtime
-                .complete_workflow_task(completion)
+                .complete_workflow_task(completion.clone())
                 .await
                 .unwrap_err();
             let not_owner = error
                 .downcast_ref::<crate::errors::NotShardOwner>()
                 .unwrap();
             assert_eq!(not_owner.bundle_id, home);
-            assert_eq!(not_owner.current_epoch, ShardEpoch(18));
             assert_eq!(repo.inner.snapshot().await.unwrap(), before);
+            let mut owner = runtime.shard_owner.write().unwrap();
+            owner.record_acquired(home, ShardEpoch(18));
+            owner.mark_active(home);
         } else {
-            assert!(matches!(
-                runtime.complete_workflow_task(completion).await.unwrap(),
-                CommitResult::Applied { .. }
-            ));
+            // An epoch this home never had: the run's started task decides.
+            completion.token.shard_epoch = ShardEpoch(33);
         }
+        assert!(matches!(
+            runtime
+                .complete_workflow_task(completion.clone())
+                .await
+                .unwrap(),
+            CommitResult::Applied { .. }
+        ));
+        let repeated = runtime
+            .complete_workflow_task(completion)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                repeated.downcast_ref::<crate::KernelRejected>(),
+                Some(crate::KernelRejected(
+                    tokeira_kernel::Reject::NoPendingWorkflowTask
+                ))
+            ),
+            "{repeated:?}"
+        );
         stop(&runtime).await;
 
         let wrong = home_runtime(

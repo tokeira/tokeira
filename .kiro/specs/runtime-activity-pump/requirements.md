@@ -22,7 +22,7 @@ This feature depends on Feature 1 (Lane OCC Retry and Mailbox Coalescing), which
 - **DispatchOp**: A value emitted by the Kernel in a committed Transition telling the runtime what task delivery action to perform.
 - **Lane**: A single-thread serial command processor that routes commands to the kernel, commits transitions, and publishes dispatch ops.
 - **ActivityResolution**: The terminal outcome of an activity: Completed, Failed, TimedOut, or Canceled.
-- **Shard_Epoch**: Monotonically increasing fencing token for shard ownership, embedded in activity task tokens to detect stale completions.
+- **Shard_Epoch**: Monotonically increasing fencing token for shard ownership. An activity task token names the epoch its attempt started under, which decides no reply (`runtime-sweeper-recovery` Requirement 3).
 - **DispatchableActivityTask**: The storage-level representation of an activity task ready for dispatch, carrying run_key, queue, activity_id, schedule_event_id, and attempt.
 
 ## Requirements
@@ -82,7 +82,7 @@ This feature depends on Feature 1 (Lane OCC Retry and Mailbox Coalescing), which
 2. THE Activity_Task_Token SHALL encode run_key, activity_id, schedule_event_id, attempt, and shard_epoch as a structured value.
 3. WHEN a completion or failure arrives with an Activity_Task_Token whose attempt does not match the current Activity_State attempt, THE Runtime SHALL reject the request.
 4. WHEN a completion or failure arrives with an Activity_Task_Token whose activity_id is not present in the run's Activity_State, THE Runtime SHALL reject the request.
-5. WHEN a completion or failure arrives with an Activity_Task_Token whose shard_epoch does not match the current shard epoch, THE Runtime SHALL reject the request. Note: until shard lease ownership is implemented (Feature 11: Sweeper and Recovery), the runtime uses `ShardEpoch::ZERO` for all tokens and this check is a no-op. The field is present for forward compatibility.
+5. WHEN a completion or failure arrives with an Activity_Task_Token whose shard_epoch is not the current shard epoch, THE Runtime SHALL decide it by the Activity_State alone, as criteria 3 and 4 do. A shard that moved while the attempt ran doesn't lose the attempt's result (`service/history/api/activity_util.go:58-80 @ v1.32.0`).
 6. THE Runtime SHALL record the activity start by updating the Activity_State through a storage commit (updating the activity row in the same fenced transaction model used for run state), preserving the history-as-authority invariant that all durable state is explained by committed transitions.
 
 
@@ -93,8 +93,8 @@ This feature depends on Feature 1 (Lane OCC Retry and Mailbox Coalescing), which
 #### Acceptance Criteria
 
 1. THE Runtime SHALL expose a `complete_activity_task` method that accepts an Activity_Task_Token and a result payload (Payloads).
-2. WHEN the Activity_Task_Token is valid (activity_id exists, attempt matches, shard_epoch matches), THE Runtime SHALL submit an `ActivityResolved` command with a Completed resolution carrying the result payload to the owning run via the Lane.
-3. WHEN the Activity_Task_Token is stale (mismatched attempt, unknown activity_id, or mismatched shard_epoch), THE Runtime SHALL reject the completion and return an error without mutating any state.
+2. WHEN the Activity_Task_Token is valid (activity_id exists, attempt matches), THE Runtime SHALL submit an `ActivityResolved` command with a Completed resolution carrying the result payload to the owning run via the Lane.
+3. WHEN the Activity_Task_Token is stale (mismatched attempt or unknown activity_id), THE Runtime SHALL reject the completion and return an error without mutating any state.
 4. THE `ActivityResolved` command SHALL carry the activity_id, the Completed resolution with the result payload, and the worker_identity from the token or request context.
 
 ### Requirement 5: Fail Activity Task Endpoint
@@ -104,7 +104,7 @@ This feature depends on Feature 1 (Lane OCC Retry and Mailbox Coalescing), which
 #### Acceptance Criteria
 
 1. THE Runtime SHALL expose a `fail_activity_task` method that accepts an Activity_Task_Token, a failure message (String), and an optional list of non-retryable error type names.
-2. WHEN the Activity_Task_Token is stale (mismatched attempt, unknown activity_id, or mismatched shard_epoch), THE Runtime SHALL reject the failure and return an error without mutating any state.
+2. WHEN the Activity_Task_Token is stale (mismatched attempt or unknown activity_id), THE Runtime SHALL reject the failure and return an error without mutating any state.
 3. WHEN the Activity_Task_Token is valid, the durable activity cancellation bit is unset, and the Retry_Policy permits retry, THE Runtime SHALL re-dispatch the activity to the Activity_Broker with an incremented attempt count rather than submitting an ActivityResolved command.
 4. WHEN the Activity_Task_Token is valid and retry processing ends without parking or retrying the attempt, THE Runtime SHALL submit an `ActivityResolved` command with a Failed resolution to the owning run via the Lane.
 5. THE Runtime SHALL evaluate retry policy logic (maximum_attempts check, non_retryable_error_types check, backoff interval computation) outside the kernel, as a runtime concern.
@@ -147,7 +147,7 @@ This feature depends on Feature 1 (Lane OCC Retry and Mailbox Coalescing), which
 1. THE Activity_Task_Token SHALL be a structured type containing run_key (RunKey), activity_id (String), schedule_event_id (i64), attempt (u32), and shard_epoch (ShardEpoch).
 2. THE Activity_Task_Token SHALL implement Clone, Debug, and PartialEq.
 3. THE Activity_Task_Token SHALL be constructable from the fields available at activity-task-start time (run_key from the dispatchable task, activity_id and schedule_event_id from the Activity_State, attempt from the current attempt, shard_epoch from the current shard ownership).
-4. THE Runtime SHALL use the Activity_Task_Token fields to validate incoming completions and failures against the current Activity_State before processing them.
+4. THE Runtime SHALL use the Activity_Task_Token's activity_id, schedule_event_id and attempt to validate incoming completions and failures against the current Activity_State before processing them.
 
 ### Requirement 9: Activity Broker Sweep Support
 

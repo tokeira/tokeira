@@ -400,7 +400,7 @@ change is introduced; V001–V080 remain byte-for-byte unchanged.
 |---|---|
 | `runtime/commit.rs::submit` and `submit_for_owned_shard` | Start, signal-with-start and start-and-update commands supply namespace/workflow identity; other commands share the lane cache's ordinary load. |
 | `runtime/commit.rs::shard_id_for` | Asks the owning local lane for immutable execution identity; derives the home using the configured shard count. |
-| `runtime/mod.rs::validate_workflow_task_token` | Resolves the home once through that cache, then checks its current completion epoch. |
+| `runtime/mod.rs::ensure_reply_home_held` | Resolves the home once through that cache, then checks that this node holds it. |
 | `runtime/workflow_task.rs` normal and reserved task-token minting | Passes already-loaded committed state to `current_shard_epoch`. |
 | `runtime/activity.rs` activity task-token minting | Passes already-loaded committed state to `current_shard_epoch`. |
 | `runtime/activity.rs` heartbeat, by-ID resolution, forced-start token creation and completion validation | Passes existing loaded state to `shard_epoch_for_completion`. |
@@ -427,8 +427,8 @@ exact SQL used by first and deep continuation pages. Runtime regressions cover
 both construction modes with only the execution home held, distinct nonzero
 epochs, wrong-home rejection, heartbeat and completion, cold-load reuse and no
 extra hot-cache load. Both modes mint tokens at the home's epoch 17, reacquire
-that home at 18, and reject the original workflow completion and activity
-heartbeat without mutating storage. The history-notifying wrapper preserves
+that home at 18, and accept the original workflow completion and activity
+replies once. While the home is not held they mutate nothing. The history-notifying wrapper preserves
 not-ready status for a restored memory snapshot and completes its scan through
 the wrapper. Retry coverage checks warning-level causes and consecutive attempts
 beyond the backoff cap, as well as cancellation without restart.

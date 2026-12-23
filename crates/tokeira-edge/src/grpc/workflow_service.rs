@@ -192,14 +192,65 @@ impl WorkflowServiceGrpc {
         headers: &http::HeaderMap,
         reply: &WorkerReply<tokeira_types::WorkflowTaskToken>,
     ) -> Result<Option<WorkflowServiceClient<PeerChannel>>, Status> {
-        let RouteTarget::Remote { target } = self.inner.workflow_task_reply_route(reply).await?
-        else {
+        self.reply_owner_client(headers, self.inner.workflow_task_reply_route(reply).await?)
+    }
+
+    /// The owner of an activity reply by task token, or `None` when this node
+    /// answers it. Only the node that holds the run's home can record a reply,
+    /// and a load balancer gives a worker any node, so the reply is passed on,
+    /// as v1.32.0's history client follows a shard to its owner
+    /// (client/history/caching_redirector.go:123 @ v1.32.0).
+    ///
+    /// A route that cannot be followed is counted here, since neither node's
+    /// handler sees the call.
+    async fn activity_reply_client(
+        &self,
+        method: &'static str,
+        started: std::time::Instant,
+        headers: &http::HeaderMap,
+        reply: &WorkerReply<ActivityReplyToken<'_>>,
+    ) -> Result<Option<WorkflowServiceClient<PeerChannel>>, Status> {
+        let client = match self.inner.activity_reply_route(reply).await {
+            Ok(route) => self.reply_owner_client(headers, route),
+            Err(error) => Err(error.into()),
+        };
+        client.inspect_err(|status| {
+            crate::workflow_service::record_unobserved_edge_error(
+                method,
+                started,
+                crate::workflow_service::status_error_code(status.code()),
+            );
+        })
+    }
+
+    /// The owner of an activity reply by ID, or `None` when this node answers
+    /// it, as [`Self::activity_reply_client`]. The call is already observed.
+    async fn activity_reply_by_id_client(
+        &self,
+        headers: &http::HeaderMap,
+        context: &EdgeContext,
+        workflow_id: &str,
+    ) -> EdgeResult<Option<WorkflowServiceClient<PeerChannel>>> {
+        let route = self
+            .inner
+            .activity_reply_by_id_route(context, workflow_id)
+            .await?;
+        self.reply_owner_client(headers, route)
+            .map_err(Self::forwarded_status)
+    }
+
+    fn reply_owner_client(
+        &self,
+        headers: &http::HeaderMap,
+        route: RouteTarget,
+    ) -> Result<Option<WorkflowServiceClient<PeerChannel>>, Status> {
+        let RouteTarget::Remote { target } = route else {
             return Ok(None);
         };
         // A changing routing snapshot may point back to the forwarding node.
         // One hop is enough; a stale route must fail and let the caller retry.
         if headers.contains_key("x-tokeira-workflow-reply-forwarded") {
-            return Err(Status::unavailable("workflow-task owner route changed"));
+            return Err(Status::unavailable("the run's owner route changed"));
         }
         let channel = self.peer_channels.get(&target)?;
         Ok(Some(
@@ -239,6 +290,37 @@ impl WorkflowServiceGrpc {
     pub(super) fn forwarded_peer_error(mut status: Status) -> Status {
         Self::clear_peer_framing(status.metadata_mut());
         status
+    }
+
+    /// The owner's answer to a call that [`WorkflowService::observe_namespace_call`]
+    /// already counts.
+    fn forwarded_status(status: Status) -> EdgeError {
+        EdgeError::ForwardedStatus(Box::new(Self::forwarded_peer_error(status)))
+    }
+
+    /// The owner's refusal of a forwarded reply, counted here only when no
+    /// answer arrived.
+    ///
+    /// The owner counts every call it answers. A status the
+    /// client built from a transport error carries that error
+    /// as its source and means no answer arrived, so this node
+    /// counts the call. If the owner did handle it and only its
+    /// answer was lost, both count it: the two cannot be told
+    /// apart here, and a call nobody counts would hide the
+    /// failure from operators.
+    fn forwarded_reply_error(
+        method: &'static str,
+        started: std::time::Instant,
+        status: Status,
+    ) -> Status {
+        if std::error::Error::source(&status).is_some() {
+            crate::workflow_service::record_unobserved_edge_error(
+                method,
+                started,
+                crate::workflow_service::status_error_code(status.code()),
+            );
+        }
+        Self::forwarded_peer_error(status)
     }
 
     fn forwarded_workflow_reply<T>(mut request: Request<T>) -> Request<T> {
@@ -1432,23 +1514,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 .respond_workflow_task_completed(Self::forwarded_workflow_reply(request))
                 .await
                 .map(Self::forwarded_workflow_reply_response)
-                .map_err(|status| {
-                    // The owner counts every call it answers. A status the
-                    // client built from a transport error carries that error
-                    // as its source and means no answer arrived, so this node
-                    // counts the call. If the owner did handle it and only its
-                    // answer was lost, both count it: the two cannot be told
-                    // apart here, and a call nobody counts would hide the
-                    // failure from operators.
-                    if std::error::Error::source(&status).is_some() {
-                        crate::workflow_service::record_unobserved_edge_error(
-                            METHOD,
-                            started,
-                            crate::workflow_service::status_error_code(status.code()),
-                        );
-                    }
-                    Self::forwarded_peer_error(status)
-                });
+                .map_err(|status| Self::forwarded_reply_error(METHOD, started, status));
         }
         let request = request.into_inner();
         debug!(
@@ -1682,10 +1748,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
 
     async fn respond_activity_task_completed(
         &self,
-        request: Request<workflowservice::RespondActivityTaskCompletedRequest>,
+        mut request: Request<workflowservice::RespondActivityTaskCompletedRequest>,
     ) -> Result<Response<workflowservice::RespondActivityTaskCompletedResponse>, Status> {
+        const METHOD: &str = "respond_activity_task_completed";
+        let started = std::time::Instant::now();
         let headers = metadata_to_header_map(request.metadata());
-        let mut req = request.into_inner();
+        let req = request.get_mut();
         let reply = self
             .inner
             .admit_activity_reply(
@@ -1696,6 +1764,20 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 self.chasm_activity.as_deref(),
             )
             .await?;
+        // Forwarded before any limit below changes it, so the run's owner judges
+        // what the worker sent.
+        if let Some(mut client) = self
+            .activity_reply_client(METHOD, started, &headers, &reply)
+            .await?
+        {
+            request.get_mut().task_token = reply.into_task_token();
+            return client
+                .respond_activity_task_completed(Self::forwarded_workflow_reply(request))
+                .await
+                .map(Self::forwarded_workflow_reply_response)
+                .map_err(|status| Self::forwarded_reply_error(METHOD, started, status));
+        }
+        let mut req = request.into_inner();
         // `payload-admission-limits` criterion 2.5.
         if payload_limits::blob_exceeds_limit(
             payload_limits::encoded_size(req.result.as_ref()),
@@ -1753,10 +1835,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
 
     async fn respond_activity_task_failed(
         &self,
-        request: Request<workflowservice::RespondActivityTaskFailedRequest>,
+        mut request: Request<workflowservice::RespondActivityTaskFailedRequest>,
     ) -> Result<Response<workflowservice::RespondActivityTaskFailedResponse>, Status> {
+        const METHOD: &str = "respond_activity_task_failed";
+        let started = std::time::Instant::now();
         let headers = metadata_to_header_map(request.metadata());
-        let mut req = request.into_inner();
+        let req = request.get_mut();
         let reply = self
             .inner
             .admit_activity_reply(
@@ -1767,6 +1851,20 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 self.chasm_activity.as_deref(),
             )
             .await?;
+        // Forwarded before any limit below changes it, so the run's owner judges
+        // what the worker sent.
+        if let Some(mut client) = self
+            .activity_reply_client(METHOD, started, &headers, &reply)
+            .await?
+        {
+            request.get_mut().task_token = reply.into_task_token();
+            return client
+                .respond_activity_task_failed(Self::forwarded_workflow_reply(request))
+                .await
+                .map(Self::forwarded_workflow_reply_response)
+                .map_err(|status| Self::forwarded_reply_error(METHOD, started, status));
+        }
+        let mut req = request.into_inner();
         // Judged on the failure the worker sent, before an oversized one is
         // replaced below by a server failure
         // (`service/frontend/workflow_handler.go:1851-1867 @ v1.32.0`).
@@ -1793,10 +1891,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
 
     async fn record_activity_task_heartbeat(
         &self,
-        request: Request<workflowservice::RecordActivityTaskHeartbeatRequest>,
+        mut request: Request<workflowservice::RecordActivityTaskHeartbeatRequest>,
     ) -> Result<Response<workflowservice::RecordActivityTaskHeartbeatResponse>, Status> {
+        const METHOD: &str = "record_activity_task_heartbeat";
+        let started = std::time::Instant::now();
         let headers = metadata_to_header_map(request.metadata());
-        let mut req = request.into_inner();
+        let req = request.get_mut();
         let reply = self
             .inner
             .admit_activity_reply(
@@ -1807,6 +1907,20 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 self.chasm_activity.as_deref(),
             )
             .await?;
+        // Forwarded before any limit below changes it, so the run's owner judges
+        // what the worker sent.
+        if let Some(mut client) = self
+            .activity_reply_client(METHOD, started, &headers, &reply)
+            .await?
+        {
+            request.get_mut().task_token = reply.into_task_token();
+            return client
+                .record_activity_task_heartbeat(Self::forwarded_workflow_reply(request))
+                .await
+                .map(Self::forwarded_workflow_reply_response)
+                .map_err(|status| Self::forwarded_reply_error(METHOD, started, status));
+        }
+        let req = request.into_inner();
         // `payload-admission-limits` criterion 2.7.
         if payload_limits::blob_exceeds_limit(
             payload_limits::encoded_size(req.details.as_ref()),
@@ -2259,14 +2373,30 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::RecordActivityTaskHeartbeatByIdRequest>,
     ) -> Result<Response<workflowservice::RecordActivityTaskHeartbeatByIdResponse>, Status> {
-        let headers = metadata_to_header_map(request.metadata());
+        let headers = &metadata_to_header_map(request.metadata());
         let namespace = request.get_ref().namespace.clone();
         self.inner
             .observe_namespace_call(
-                &headers,
+                headers,
                 &namespace,
                 Action::RecordActivityTaskHeartbeatById,
                 |context| async move {
+                    if let Some(mut client) = self
+                        .activity_reply_by_id_client(
+                            headers,
+                            &context,
+                            &request.get_ref().workflow_id,
+                        )
+                        .await?
+                    {
+                        return client
+                            .record_activity_task_heartbeat_by_id(Self::forwarded_workflow_reply(
+                                request,
+                            ))
+                            .await
+                            .map(Self::forwarded_workflow_reply_response)
+                            .map_err(Self::forwarded_status);
+                    }
                     let req = request.into_inner();
                     // The heartbeat has no identity check
                     // (service/frontend/workflow_handler.go:1510-1537 @ v1.32.0).
@@ -2341,14 +2471,30 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::RespondActivityTaskCompletedByIdRequest>,
     ) -> Result<Response<workflowservice::RespondActivityTaskCompletedByIdResponse>, Status> {
-        let headers = metadata_to_header_map(request.metadata());
+        let headers = &metadata_to_header_map(request.metadata());
         let namespace = request.get_ref().namespace.clone();
         self.inner
             .observe_namespace_call(
-                &headers,
+                headers,
                 &namespace,
                 Action::RespondActivityTaskCompletedById,
                 |context| async move {
+                    if let Some(mut client) = self
+                        .activity_reply_by_id_client(
+                            headers,
+                            &context,
+                            &request.get_ref().workflow_id,
+                        )
+                        .await?
+                    {
+                        return client
+                            .respond_activity_task_completed_by_id(Self::forwarded_workflow_reply(
+                                request,
+                            ))
+                            .await
+                            .map(Self::forwarded_workflow_reply_response)
+                            .map_err(Self::forwarded_status);
+                    }
                     let req = request.into_inner();
                     self.validate_activity_by_id(
                         &req.activity_id,
@@ -2418,14 +2564,30 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::RespondActivityTaskFailedByIdRequest>,
     ) -> Result<Response<workflowservice::RespondActivityTaskFailedByIdResponse>, Status> {
-        let headers = metadata_to_header_map(request.metadata());
+        let headers = &metadata_to_header_map(request.metadata());
         let namespace = request.get_ref().namespace.clone();
         self.inner
             .observe_namespace_call(
-                &headers,
+                headers,
                 &namespace,
                 Action::RespondActivityTaskFailedById,
                 |context| async move {
+                    if let Some(mut client) = self
+                        .activity_reply_by_id_client(
+                            headers,
+                            &context,
+                            &request.get_ref().workflow_id,
+                        )
+                        .await?
+                    {
+                        return client
+                            .respond_activity_task_failed_by_id(Self::forwarded_workflow_reply(
+                                request,
+                            ))
+                            .await
+                            .map(Self::forwarded_workflow_reply_response)
+                            .map_err(Self::forwarded_status);
+                    }
                     let mut req = request.into_inner();
                     // The call by ID accepts any kind of failure: only the call by task
                     // token requires an application failure
@@ -2458,10 +2620,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     }
     async fn respond_activity_task_canceled(
         &self,
-        request: Request<workflowservice::RespondActivityTaskCanceledRequest>,
+        mut request: Request<workflowservice::RespondActivityTaskCanceledRequest>,
     ) -> Result<Response<workflowservice::RespondActivityTaskCanceledResponse>, Status> {
+        const METHOD: &str = "respond_activity_task_canceled";
+        let started = std::time::Instant::now();
         let headers = metadata_to_header_map(request.metadata());
-        let mut req = request.into_inner();
+        let req = request.get_mut();
         let reply = self
             .inner
             .admit_activity_reply(
@@ -2472,6 +2636,20 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 self.chasm_activity.as_deref(),
             )
             .await?;
+        // Forwarded before any limit below changes it, so the run's owner judges
+        // what the worker sent.
+        if let Some(mut client) = self
+            .activity_reply_client(METHOD, started, &headers, &reply)
+            .await?
+        {
+            request.get_mut().task_token = reply.into_task_token();
+            return client
+                .respond_activity_task_canceled(Self::forwarded_workflow_reply(request))
+                .await
+                .map(Self::forwarded_workflow_reply_response)
+                .map_err(|status| Self::forwarded_reply_error(METHOD, started, status));
+        }
+        let req = request.into_inner();
         // `payload-admission-limits` criterion 2.5.
         if payload_limits::blob_exceeds_limit(
             payload_limits::encoded_size(req.details.as_ref()),
@@ -2521,14 +2699,30 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::RespondActivityTaskCanceledByIdRequest>,
     ) -> Result<Response<workflowservice::RespondActivityTaskCanceledByIdResponse>, Status> {
-        let headers = metadata_to_header_map(request.metadata());
+        let headers = &metadata_to_header_map(request.metadata());
         let namespace = request.get_ref().namespace.clone();
         self.inner
             .observe_namespace_call(
-                &headers,
+                headers,
                 &namespace,
                 Action::RespondActivityTaskCanceledById,
                 |context| async move {
+                    if let Some(mut client) = self
+                        .activity_reply_by_id_client(
+                            headers,
+                            &context,
+                            &request.get_ref().workflow_id,
+                        )
+                        .await?
+                    {
+                        return client
+                            .respond_activity_task_canceled_by_id(Self::forwarded_workflow_reply(
+                                request,
+                            ))
+                            .await
+                            .map(Self::forwarded_workflow_reply_response)
+                            .map_err(Self::forwarded_status);
+                    }
                     let req = request.into_inner();
                     self.validate_activity_by_id(
                         &req.activity_id,

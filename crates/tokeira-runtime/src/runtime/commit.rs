@@ -4,8 +4,8 @@
 //! This `impl` continuation is the chokepoint every state-changing command
 //! passes through on its way to a lane. Its job is to enforce, before any
 //! command reaches the kernel, that this node may act on the run's shard —
-//! and to expose the shard-epoch lookups that token minting and completion
-//! validation depend on.
+//! and to expose the shard-epoch lookups that token minting and worker replies
+//! depend on.
 //!
 //! The ownership model here is layered and deliberately distinct:
 //! - [`submit`](TokeiraRuntime::submit) is the external entry point. It refuses
@@ -433,7 +433,7 @@ where
     /// handed out mid-sweep or mid-drain. Errors with [`NotShardOwner`] when the
     /// shard is not actively owned. Contrast
     /// [`shard_epoch_for_completion`](Self::shard_epoch_for_completion), which
-    /// is laxer because it validates *already-issued* tokens.
+    /// is laxer because it serves replies to *already-issued* tokens.
     pub(super) async fn current_shard_epoch(&self, state: &WorkflowState) -> Result<ShardEpoch> {
         let shard_id = self.execution_home(state);
         let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
@@ -448,14 +448,16 @@ where
         })
     }
 
-    /// The epoch of the loaded state's execution home, accepting any owned state.
+    /// The epoch of the loaded state's execution home, which this node must hold
+    /// and may still be recovering.
     ///
-    /// Used to validate completions of work that was already started: it reads
-    /// the epoch via `epoch_of`, which still returns a value while the shard is
-    /// `Draining`. That is deliberate — a worker that polled before the shard
-    /// began draining must still be able to report its result during the drain
-    /// window, so completion validation must not require `Active`. Errors with
-    /// [`NotShardOwner`] only when the shard is not owned at all.
+    /// Used before a reply to work that was already started. Only the answer
+    /// matters to a reply, which never compares this epoch with its token's;
+    /// the lane and the direct commits require `Active` themselves. Errors with
+    /// [`NotShardOwner`] when the home is another node's, and also when this
+    /// node's lease was withdrawn or has run out by its own clock: the entry
+    /// can outlive the lease until its cleanup, and by then another node may
+    /// answer for the home.
     pub(super) async fn shard_epoch_for_completion(
         &self,
         state: &WorkflowState,
@@ -463,16 +465,21 @@ where
         self.epoch_for_completion_home(self.execution_home(state))
     }
 
-    /// Validate an already-resolved home without loading the run again.
+    /// The epoch of an already-resolved home, without loading the run again.
     pub(super) fn epoch_for_completion_home(&self, shard_id: ShardId) -> Result<ShardEpoch> {
         let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
-        owner.epoch_of(shard_id).ok_or_else(|| {
-            runtime_metrics::record_not_shard_owner(
-                NotShardOwnerOperationLabel::ShardEpochForCompletion,
-            );
-            mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
-            NotShardOwner::local(shard_id, ShardEpoch::ZERO).into()
-        })
+        let acquisition = owner.acquisition(shard_id);
+        match acquisition {
+            Some(acquisition) if acquisition.valid() => Ok(acquisition.epoch),
+            lost => {
+                runtime_metrics::record_not_shard_owner(
+                    NotShardOwnerOperationLabel::ShardEpochForCompletion,
+                );
+                mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
+                let epoch = lost.map_or(ShardEpoch::ZERO, |acquisition| acquisition.epoch);
+                Err(NotShardOwner::local(shard_id, epoch).into())
+            }
+        }
     }
 
     /// Stable execution identity, never the run hash used for local lane choice.

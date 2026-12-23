@@ -176,6 +176,12 @@ pub enum ActivityTokenResolutionError {
         activity_id: String,
     },
 
+    /// Another node holds the run's execution home, so this one can't answer
+    /// for the activity. The caller retries, as for any other call that finds
+    /// its home elsewhere.
+    #[error(transparent)]
+    NotOwner(#[from] NotShardOwner),
+
     /// Catch-all for lower-level runtime failures encountered during resolution.
     #[error("activity token resolution failed: {0}")]
     Runtime(String),

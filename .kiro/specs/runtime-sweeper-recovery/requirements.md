@@ -90,15 +90,22 @@ Depends on: Feature 1 (Lane OCC Retry and Mailbox Coalescing), Feature 2 (Activi
 
 ---
 
-### Requirement 3: Epoch Fencing on Task Tokens
+### Requirement 3: Shard Epoch on Task Tokens
 
-**User Story:** As a Tokeira developer, I want task tokens to carry the current shard epoch, so that completions from workers holding tokens issued under a previous epoch are rejected.
+**User Story:** As a worker author, I want the result of a task that was running when its shard moved to be accepted, so that a failover or an upgrade loses no work a worker has done.
 
 #### Acceptance Criteria
 
 1. WHEN a workflow task is started, THE Runtime SHALL set the `shard_epoch` field on the `WorkflowTaskToken` to the current epoch of the shard owning that run.
 2. WHEN an activity task is started, THE Runtime SHALL set the `shard_epoch` field on the `ActivityTaskToken` to the current epoch of the shard owning that run.
-3. WHEN a task completion or failure arrives with a `shard_epoch` that does not match the current epoch for the run's shard, THE Runtime SHALL reject the completion without mutating state.
+3. WHEN a worker's reply (a completion, failure, cancellation or heartbeat) arrives at the node that owns the run's shard, THE Runtime SHALL decide it by the run's durable state alone, whatever `shard_epoch` its token carries. A reply to an attempt that timed out, was retried, was answered already or belongs to another start SHALL be refused as v1.32.0 refuses it (`service/history/api/activity_util.go:58-80`, `service/history/api/respondworkflowtaskcompleted/api.go:202-212`, `service/history/api/respondworkflowtaskfailed/api.go:59-70 @ v1.32.0`).
+4. THE Runtime SHALL fence the write of a reply with the lease of its present acquisition of the shard, never with the token's epoch.
+5. WHEN a reply arrives at a node that doesn't hold the run's shard, or whose lease of it was withdrawn or has run out by its own clock, THE Runtime SHALL answer `NotShardOwner` before it judges the task, running or gone. WHEN the reply would be accepted at a node that lost the shard without noticing or is still recovering it, THE Runtime SHALL change nothing and answer `NotShardOwner`. No node SHALL answer that a task was not found from anything but the stored state, read after the reply arrived. The edge answers `UNAVAILABLE`, `shard unavailable, please backoff and retry` (`common/rpc/interceptor/frontend_service_error.go:41-42 @ v1.32.0`), which SDKs retry.
+6. WHEN a reply reaches a node other than the run's owner, THE edge SHALL pass it on to the owner, over one hop at most.
+7. THE encoded task tokens SHALL keep the `shard_epoch` field, because release 0.9.1 can't decode a token without it and serves the same workers during an upgrade.
+8. WHEN a completion answers a speculative workflow task that was running when its shard moved, THE Runtime SHALL accept it as any other. This is a deliberate choice: Tokeira stores the task with its run, while v1.32.0 keeps it only in memory and answers that it was not found (`docs/architecture/speculative-workflow-task.md:37, 98-101 @ v1.32.0`). The caller gets what v1.32.0 gives when no shard moves, and an update the worker has finished isn't thrown away. The update's caller SHALL get its outcome from the new owner, and history SHALL record its acceptance and its completion once.
+
+Availability: while a shard has no active owner, replies to its runs are answered `UNAVAILABLE`. The worker's retry is accepted once an owner is active, so a move delays a reply and never loses it.
 
 ---
 

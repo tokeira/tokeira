@@ -46,15 +46,14 @@ impl TestClock {
     }
 }
 
-pub(super) async fn fixture() -> (
-    WorkflowService,
-    Arc<TokeiraRuntime<InMemoryStore>>,
-    Arc<TestClock>,
-) {
-    let clock = Arc::new(TestClock::default());
-    let store = Arc::new(InMemoryStore::default().with_clock(clock.clone()));
+/// A runtime over `store` that owns the only home there is, or none.
+pub(super) async fn runtime_over(
+    store: Arc<InMemoryStore>,
+    clock: Arc<TestClock>,
+    owns_the_home: bool,
+) -> Arc<TokeiraRuntime<InMemoryStore>> {
     let mut runtime = TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
-        store.clone(),
+        store,
         1,
         LaneConfig::default(),
         TimerScannerConfig::default(),
@@ -67,15 +66,25 @@ pub(super) async fn fixture() -> (
         1,
         "owner".into(),
         "node".into(),
-        true,
+        owns_the_home,
         None,
-        clock.clone(),
+        clock,
     );
     runtime.shutdown_wft_timeout_scanner().await.unwrap();
     runtime.shutdown_workflow_timeout_scanner().await.unwrap();
     runtime.shutdown_activity_timeout_scanner().await.unwrap();
     runtime.shutdown_nexus_timeout_scanner().await.unwrap();
-    let runtime = Arc::new(runtime);
+    Arc::new(runtime)
+}
+
+pub(super) async fn fixture() -> (
+    WorkflowService,
+    Arc<TokeiraRuntime<InMemoryStore>>,
+    Arc<TestClock>,
+) {
+    let clock = Arc::new(TestClock::default());
+    let store = Arc::new(InMemoryStore::default().with_clock(clock.clone()));
+    let runtime = runtime_over(store.clone(), clock.clone(), true).await;
     let cache = Arc::new(InMemoryNamespaceCache::new());
     cache.insert(ResolvedNamespace::default()).await.unwrap();
     // The store decides when a schedule is due, so it has the clock that the test moves.

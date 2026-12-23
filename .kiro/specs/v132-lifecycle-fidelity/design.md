@@ -1160,8 +1160,8 @@ the node keeps the schedule's lease and reads the first blocking chain once a se
 A close committed on the same node ends the wait at once. One committed on another node
 is seen by the next read. For example, when A continues as B, the start waits through
 A's close, and if B finishes on another node, the read within the next second finds it.
-Tokeira reads because it does not forward requests between nodes (`ensure_local` in
-`crates/tokeira-edge/src/routing.rs`). Temporal's watcher uses a long
+Tokeira reads because a call to the run's owner would stay open for as long as the run
+does, and would have to follow the home whenever that moves. Temporal's watcher uses a long
 poll served by the run's shard owner
 (`service/worker/scheduler/activities.go:123-132`,
 `service/worker/scheduler/workflow.go:1619-1639`,
@@ -1727,7 +1727,8 @@ attempt did start a workflow, v1.32.0 has lost sight of it, and a Skip schedule 
 the next one beside it. Tokeira finds the run, counts the action and holds the slot, so
 the schedule keeps to its overlap policy. The lookup can only find the start's own run,
 because the request ID is new for each start. An attempt that commits after the lookup
-is still missed, as in v1.32.0.
+is still missed, as in v1.32.0. Such an attempt has read the schedule before its outcome
+was stored. One that begins later finds nothing to do.
 
 *Retries.* The intervals and deadlines are those of v1.32.0's local activities. The
 SDK gives up before a wait that would end after the deadline, so a manual start's
@@ -1735,11 +1736,49 @@ last attempt begins 31 seconds after its first and not at 60. The deadline is re
 from the injected clock. The wait itself is a tokio timer, because the clock has no
 sleep, and it ends when the lease does or the node stops. A schedule that another node
 deletes ends its lease at the next renewal. An attempt that
-exceeds its 5 seconds counts as a failure with an unknown outcome. A home on another
-node is final: the request cannot succeed from this node, and retrying it would hold
-the schedule for up to an hour
+exceeds its 5 seconds counts as a failure with an unknown outcome
 (`service/worker/scheduler/workflow.go:182-194,1483-1496,1535-1545` and
-`service/worker/scheduler/activities.go:278-290 @ v1.32.0`).
+`service/worker/scheduler/activities.go:278-290 @ v1.32.0`). The first repeat is logged as
+a warning with its reason, because a start can stay without a success for an hour.
+
+*Homes on other nodes.* Each firing has a workflow ID of its own, and so a home of its own
+(`execution_home_bundle`). Only the owner of a home can write its workflows, and in a
+cluster most homes belong to nodes other than the one that drives the schedule. In v1.32.0
+the scheduler's activities go through the frontend and the history client, which route by
+workflow ID (`service/worker/scheduler/activities.go:67-86,233-275 @ v1.32.0`). In Tokeira
+the driving node asks the owner of the home (`crates/tokeira-runtime/src/schedule/forward.rs`
+and `crates/tokeira-edge/src/grpc/schedule_delivery.rs`). It keeps the decision, the
+retries, the start permit and the outcome.
+
+The call is a reference: namespace, schedule ID, schedule key, home, request ID and, for a
+stop, the run. The owner loads the schedule from the store, finds the entry with that
+request ID and runs the same `start_here` or `stop_here` that it runs for a schedule of its
+own. So the two histories can't differ, and a node can't ask for a workflow that no
+schedule has decided. The owner answers one of four things:
+
+| Answer | When | What the driving node does |
+|---|---|---|
+| Done, with the run of a start | This call did it, or an earlier one with the same request ID | Records it |
+| Refused | No other attempt can succeed | Treats it as its own refusal |
+| Retry | The receiver doesn't own the home, or something failed | Makes the next attempt |
+| Gone | The store no longer has the schedule or the entry | Lets the schedule go: its own copy is old |
+
+Everything else counts as a retry: no known owner, a broken connection, a deadline, an
+unknown method and an answer that doesn't fit. The owner is looked up again for each
+attempt. A receiver that doesn't own the home never passes the call on, so two nodes that
+take each other for the owner can't send it in circles.
+
+The owner can be slow. If the driving node loses its lease meanwhile, the next one finds the
+start in the record and sends it too, maybe to another owner. All these calls name the
+request ID and lead to the run ID in the record, so there is one run. The owner looks for a
+run with the request ID before every start, because only the store knows whether an earlier
+attempt arrived.
+
+A schedule waits for one call at a time. A node serves 64 at once, apart from the calls of
+other purposes, and lets further ones wait. A refusal would cost an attempt, and an automatic
+start whose catchup window is over has only one. The caller's deadline of 5 seconds ends the
+wait. Nodes authenticate each other as for the other calls between them, with a credential
+that is good for this purpose alone.
 
 *Repeated requests.* A schedule remembers the ID of the request that created it and
 the last 64 patch and update IDs it accepted. v1.32.0 remembers every signal ID until
@@ -2518,6 +2557,15 @@ it is made, and *for any* two such faults in turn, the runs, the counts and the 
 schedule become those that one node without a fault leaves.
 
 **Validates: Requirements 30.1, 30.2, 30.5, 30.14, 30.19**
+
+### Property 37: The owner of a home changes no outcome
+
+*For any* overlap policy, the runs and their histories, the counts and the recent actions are
+the same whether the node that drives a schedule or another one owns the workflows' homes.
+*For any* call between them that is lost, repeated, not understood or left without its
+answer, the runs, the counts and the recent actions stay the same too.
+
+**Validates: Requirements 30.5, 30.27, 30.28**
 
 ## Error Handling
 

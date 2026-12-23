@@ -16,18 +16,21 @@ use tokeira_proto::{
     },
 };
 use tokeira_runtime::{
-    ScheduleEngineConfig, ScheduleEntry, ScheduleId, ScheduleStore, TokeiraRuntime,
-    run_schedule_engine, terminate_workflows,
+    RuntimeShutdownHandle, ScheduleEngineConfig, ScheduleEntry, ScheduleId, ScheduleStore,
+    TokeiraRuntime, WorkflowExecutionStatus, run_schedule_engine, terminate_workflows,
 };
 use tokeira_storage::{
     InMemoryStore,
     schedule::{ScheduleLoad, ScheduleName, ScheduleRecord, ScheduleRepository},
 };
-use tokeira_types::{DEFAULT_NAMESPACE_ID, RequestContext};
-use tonic::{Code, Request};
+use tokeira_types::{DEFAULT_NAMESPACE_ID, RequestContext, ShardId};
+use tonic::{Code, Request, service::Routes};
 
-use super::retry_defaults_tests::{TestClock, fixture, schedule};
-use crate::grpc::workflow_service::WorkflowServiceGrpc;
+use super::retry_defaults_tests::{TestClock, fixture, runtime_over, schedule};
+use crate::grpc::{
+    schedule_delivery::{ScheduleDeliveryGrpc, tests as delivery},
+    workflow_service::WorkflowServiceGrpc,
+};
 
 const ID: &str = "jittered";
 const EPOCH: i64 = 1_700_000_000;
@@ -419,6 +422,48 @@ async fn engine_shutdown_abandons_a_trigger_waiting_for_a_held_start() {
     cancel.cancel();
     engine.await.unwrap();
     assert_eq!(scheduler.entry().await.info.action_count, 0);
+}
+
+/// The node that drives the schedule owns no home. Only the connection between it and the
+/// owner isn't a real one.
+#[tokio::test(start_paused = true)]
+async fn a_schedule_starts_and_stops_workflows_whose_home_is_on_another_node() {
+    let scheduler = Scheduler::with(overlapping(ScheduleOverlapPolicy::TerminateOther)).await;
+    let peer = delivery::endpoint();
+    let owner = ScheduleDeliveryGrpc::new(
+        scheduler.store.clone(),
+        scheduler.runtime.clone(),
+        Some(peer.clone()),
+    );
+    let calls = delivery::calls_to(Routes::new(owner.into_service()), peer, ShardId(0));
+    let repo = scheduler.runtime.repo();
+    let driving = runtime_over(repo.clone(), scheduler.clock.clone(), false).await;
+    let store = Arc::new(ScheduleStore::new(
+        repo,
+        "driving",
+        true,
+        RuntimeShutdownHandle::new(),
+    ));
+    store.set_forwarder(Arc::new(calls));
+    for (seconds, count) in [(20, 1), (30, 2)] {
+        scheduler.clock.advance(seconds * 1_000);
+        // The second start waits until the first run is closed.
+        for _ in 0..3 {
+            store.run_due(&driving).await.unwrap();
+        }
+        let info = scheduler.entry().await.info;
+        assert_eq!((info.action_count, info.buffer_size), (count, 0));
+        assert_eq!(info.running_workflows.len(), 1);
+    }
+    let info = scheduler.entry().await.info;
+    let statuses = info.recent_actions.iter().map(|a| a.start_workflow_status);
+    assert_eq!(
+        statuses.collect::<Vec<_>>(),
+        [
+            WorkflowExecutionStatus::Terminated,
+            WorkflowExecutionStatus::Running
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]

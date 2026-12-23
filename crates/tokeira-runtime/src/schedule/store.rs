@@ -14,7 +14,7 @@
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration as StdDuration,
 };
 
@@ -32,8 +32,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 use super::{
-    ListedSchedule, SCHEDULE_LIST_ACTION_COUNT, ScheduleChange, ScheduleEntry, ScheduleError,
-    ScheduleId, SchedulePatch,
+    ListedSchedule, SCHEDULE_LIST_ACTION_COUNT, ScheduleActionForwarder, ScheduleChange,
+    ScheduleEntry, ScheduleError, ScheduleId, SchedulePatch,
     driver::{AtWork, Held, WORK_AT_ONCE},
     encode_token, schedule_namespace_start_workflow_rps,
     search::Known,
@@ -91,6 +91,8 @@ pub struct ScheduleStore {
     /// [`Self::search_permit`].
     pub(super) search_permits: Arc<tokio::sync::Semaphore>,
     next_start: tokio::sync::Mutex<HashMap<NamespaceId, Instant>>,
+    /// Reaches the workflows whose home is on another node.
+    pub(super) forwarder: OnceLock<Arc<dyn ScheduleActionForwarder>>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) start_gate: Mutex<Option<StartGate>>,
     /// How many searches wait for a permit.
@@ -147,6 +149,7 @@ impl ScheduleStore {
             work_permits: Arc::new(tokio::sync::Semaphore::new(WORK_AT_ONCE)),
             search_permits: Arc::new(tokio::sync::Semaphore::new(default_search_bound())),
             next_start: tokio::sync::Mutex::default(),
+            forwarder: OnceLock::new(),
             #[cfg(any(test, feature = "test-support"))]
             start_gate: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]

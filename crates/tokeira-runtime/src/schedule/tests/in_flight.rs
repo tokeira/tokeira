@@ -167,6 +167,7 @@ impl Fixture {
             };
             runs.push(state);
         }
+        runs.sort_by(|a, b| a.workflow_id.0.cmp(&b.workflow_id.0));
         runs
     }
 
@@ -288,28 +289,25 @@ async fn a_start_gives_up_at_its_deadline() {
     }
 }
 
+/// The home can be lost between the check of who owns it and the write.
 #[tokio::test(start_paused = true)]
-async fn a_request_that_reaches_the_wrong_node_fails_at_once() {
+async fn a_request_that_loses_its_home_on_the_way_is_sent_again() {
     for policy in [OverlapPolicy::CancelOther, OverlapPolicy::TerminateOther] {
         let f = Fixture::new(10, policy, |_| {});
-        f.fault([Some(NotOwner)]);
-        f.tick(10).await;
-        let sent = f.clock.now();
-        f.settle().await;
-        assert_eq!(f.clock.now(), sent);
-        assert_eq!(f.attempts().0.len(), 1);
-        assert_eq!(f.read().info.action_count, 0);
-
-        f.tick(10).await;
-        f.settle().await;
-        f.fault([Some(NotOwner)]);
-        f.tick(10).await;
-        let sent = f.clock.now();
-        f.settle().await;
-        assert_eq!(f.clock.now(), sent);
-        assert_eq!(f.attempts().0.len(), 1);
-        assert_eq!(f.read().info.buffer_size, 1);
-        assert!(f.runs().await[0].is_open());
+        for runs in [1, 2] {
+            f.fault([Some(NotOwner)]);
+            f.tick(10).await;
+            f.settle().await;
+            let (ids, gaps) = f.attempts();
+            assert_eq!(gaps[0], 1);
+            assert_eq!(ids[0], ids[1]);
+            let first = &f.runs().await[0];
+            assert_eq!(
+                first.is_open(),
+                runs == 1 || policy == OverlapPolicy::CancelOther
+            );
+            assert_eq!(first.cancel_requested, runs == 2 && first.is_open());
+        }
         f.stop().await;
     }
 }

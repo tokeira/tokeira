@@ -12,6 +12,7 @@
 //! - `search` finds the times of a spec, and `stored` converts to and from what is stored.
 
 mod driver;
+mod forward;
 mod in_flight;
 mod local_time;
 mod pass;
@@ -24,7 +25,8 @@ mod workflow_cron;
 pub(crate) use watcher::ScheduleWatchers;
 
 pub use driver::{ScheduleEngineConfig, run_schedule_engine};
-pub use in_flight::{cancel_workflows, terminate_workflows};
+pub use forward::{ScheduleActionForwarder, ScheduleActionOutcome, ScheduleActionRef};
+pub use in_flight::{SCHEDULE_ATTEMPT_LIMIT, cancel_workflows, terminate_workflows};
 pub use pass::ScheduleChange;
 use search::{Keep, Limits, Matches, Occurrence, SearchState, search};
 pub use search::{list_schedule_matching_times, schedule_backfill_times};

@@ -53,6 +53,11 @@ pub const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(5);
 /// number waits.
 const BATCH_HANDLERS: usize = 64;
 
+/// Starts, cancels and terminates of schedules on other nodes that are made at one time. A
+/// call over this number waits too, so many schedules that fire together can't fill the
+/// node that owns the workflows.
+const SCHEDULE_HANDLERS: usize = 64;
+
 /// What a peer credential is good for. Each purpose has an audience and handler
 /// slots of its own.
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +65,7 @@ enum PeerPurpose {
     Offer,
     Outbound,
     Batch,
+    Schedule,
 }
 
 /// Validated bootstrap capability. Construction is restricted to peer startup.
@@ -72,6 +78,7 @@ pub struct PeerOfferEndpoint {
     outbound_handlers: Arc<Semaphore>,
     activity_start_handlers: Arc<Semaphore>,
     batch_handlers: Arc<Semaphore>,
+    schedule_handlers: Arc<Semaphore>,
 }
 
 impl fmt::Debug for PeerOfferEndpoint {
@@ -91,6 +98,7 @@ impl PeerOfferEndpoint {
             outbound_handlers: Arc::new(Semaphore::new(32)),
             activity_start_handlers: Arc::new(Semaphore::new(32)),
             batch_handlers: Arc::new(Semaphore::new(BATCH_HANDLERS)),
+            schedule_handlers: Arc::new(Semaphore::new(SCHEDULE_HANDLERS)),
         }
     }
 
@@ -159,6 +167,7 @@ impl PeerOfferEndpoint {
             PeerPurpose::Offer => self.verifier.verify_at(value, now),
             PeerPurpose::Outbound => self.verifier.verify_outbound_at(value, now),
             PeerPurpose::Batch => self.verifier.verify_batch_at(value, now),
+            PeerPurpose::Schedule => self.verifier.verify_schedule_at(value, now),
         }
         .map_err(peer_status)
     }
@@ -206,6 +215,7 @@ impl PeerOfferEndpoint {
             PeerPurpose::Offer => &self.handlers,
             PeerPurpose::Outbound => &self.outbound_handlers,
             PeerPurpose::Batch => &self.batch_handlers,
+            PeerPurpose::Schedule => &self.schedule_handlers,
         }
     }
 }
@@ -280,8 +290,19 @@ where
         let offer = request.uri().path() == OFFER_PATH;
         let outbound = request.uri().path() == OUTBOUND_PATH;
         let activity_start = request.uri().path() == super::activity_dispatch::START_PATH;
-        let batch = request.uri().path() == super::batch_delivery::BATCH_PATH;
-        if !offer && !activity_offer && !outbound && !activity_start && !batch {
+        // A caller of these waits for a slot. A refusal would use up one of its attempts, and
+        // it has nothing better to do.
+        let patient = match request.uri().path() {
+            super::batch_delivery::BATCH_PATH => {
+                Some((PeerPurpose::Batch, super::batch_delivery::BATCH_TIMEOUT))
+            }
+            super::schedule_delivery::SCHEDULE_PATH => {
+                let longest = super::schedule_delivery::SCHEDULE_TIMEOUT;
+                Some((PeerPurpose::Schedule, longest))
+            }
+            _ => None,
+        };
+        if !offer && !activity_offer && !outbound && !activity_start && patient.is_none() {
             return Box::pin(self.inner.call(request));
         }
         let start = tokio::time::Instant::now();
@@ -302,8 +323,7 @@ where
                     extension = Some((budget, start + requested.min(cap)));
                 }
                 requested.min(OUTBOUND_TIMEOUT)
-            } else if batch {
-                let longest = super::batch_delivery::BATCH_TIMEOUT;
+            } else if let Some((_, longest)) = patient {
                 super::deadline::grpc_timeout(request.headers())
                     .map_or(longest, |requested| requested.min(longest))
             } else {
@@ -318,11 +338,9 @@ where
                 } else if outbound {
                     peer.enter_purpose(headers, now, PeerPurpose::Outbound)
                         .map(Slot::Taken)
-                } else if batch {
-                    // A refusal would cost the target one of its attempts, and the
-                    // caller has nothing better to do than wait.
-                    peer.authenticate(headers, now, PeerPurpose::Batch)
-                        .map(|()| Slot::Awaited(peer.handlers_for(PeerPurpose::Batch).clone()))
+                } else if let Some((purpose, _)) = patient {
+                    peer.authenticate(headers, now, purpose)
+                        .map(|()| Slot::Awaited(peer.handlers_for(purpose).clone()))
                 } else {
                     peer.enter(headers, now).map(Slot::Taken)
                 }
@@ -438,7 +456,8 @@ where
             OFFER_PATH
             | OUTBOUND_PATH
             | super::activity_dispatch::offer::OFFER_PATH
-            | super::batch_delivery::BATCH_PATH => Some(MAX_OFFER_RESPONSE_BYTES),
+            | super::batch_delivery::BATCH_PATH
+            | super::schedule_delivery::SCHEDULE_PATH => Some(MAX_OFFER_RESPONSE_BYTES),
             super::activity_dispatch::START_PATH => Some(super::activity_dispatch::MAX_RESPONSE),
             _ => None,
         };

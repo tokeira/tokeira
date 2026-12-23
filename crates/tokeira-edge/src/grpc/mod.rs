@@ -8,6 +8,7 @@ pub mod operator_service;
 pub(crate) mod payload_limits;
 pub mod resource_exhausted;
 pub mod runtime_adapter;
+pub mod schedule_delivery;
 pub mod status_limit;
 pub mod tracing_interceptor;
 pub mod translate;

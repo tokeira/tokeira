@@ -698,7 +698,8 @@ like `1.32.0`.
    same chain, a delayed notification leaves the new watch in place.
    WHEN another node commits the close, THE scheduler SHALL observe it on the
    next driver tick, within one tick interval (1 s by default). This is a
-   deliberate choice because Tokeira does not forward requests between nodes.
+   deliberate choice: the node that drives the schedule reads the chain from the
+   store, and holds no call open on the run's owner for as long as the run lasts.
    Temporal polls the run's shard owner
    (`service/worker/scheduler/activities.go:123-132,216-228`,
    `service/worker/scheduler/workflow.go:1619-1639` and
@@ -2104,10 +2105,8 @@ driver was stopped from midnight until noon.
    (`service/worker/scheduler/workflow.go:182-194,1483-1496,1535-1545,1643-1677 @ v1.32.0`).
 4. IF a request is refused because its argument is invalid, the execution is
    not found or the workflow ID is in use, THEN THE scheduler SHALL not send it
-   again (`service/worker/scheduler/activities.go:278-290` and
-   `common/util.go:302-321 @ v1.32.0`). IF the workflow belongs to another
-   node, THEN the request SHALL fail at once, because Tokeira does not forward
-   requests between nodes.
+   again, whichever node refused it (`service/worker/scheduler/activities.go:278-290`
+   and `common/util.go:302-321 @ v1.32.0`).
 5. WHEN a start is sent again, THE scheduler SHALL first look for a run that
    its request ID made. That run is the result, whether it is open, has closed
    or has continued as new. For example, a trigger whose answer was lost makes
@@ -2253,6 +2252,27 @@ driver was stopped from midnight until noon.
 26. WHEN a namespace is deleted, THE scheduler SHALL delete its schedules, then its
     runs, and SHALL repeat both until neither is left, so that a schedule can't
     leave a run behind. IF a run can't be deleted, THEN the log SHALL say which.
+27. WHEN a workflow that a schedule starts, cancels or terminates has its home on
+    another node, THE scheduler SHALL have the owner of that home do it. The call
+    SHALL name the schedule, its key, the home, the request ID and, for a stop,
+    the run, and nothing else. The owner SHALL read the schedule from the store and
+    build the request as it does for a schedule that it drives, so that the run's
+    history is the same. It SHALL write nothing to the schedule and pass the call on
+    to no other node. IF the schedule no longer has the request in flight, THEN the
+    owner SHALL do nothing. For example, a call that arrives after its schedule was
+    deleted, or after another node has stored the start's outcome, starts nothing
+    (`service/worker/scheduler/activities.go:67-86,233-275 @ v1.32.0`).
+28. WHILE that home has no owner, or its owner can't be reached, no longer has the
+    home or doesn't know such calls, THE scheduler SHALL count each attempt as
+    failed and look the owner up again before the next one, as criterion 3 says.
+    THE log SHALL say why, once for each request. For example, a home has no owner
+    for ten seconds. The start is sent again with the same request ID, and one run
+    is made once the home has an owner.
+29. A node SHALL accept such a call only from a node of its cluster, with a
+    credential for this purpose, and SHALL check that before it reads the call. It
+    SHALL serve at most 64 at once. A further call SHALL wait for a place until the
+    caller's attempt ends. For example, a burst of 1,000 starts from other nodes
+    keeps no request of a client from being served.
 
 ## Iteration and Feedback Notes
 

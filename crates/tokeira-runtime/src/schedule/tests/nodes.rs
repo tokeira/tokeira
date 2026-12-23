@@ -2,7 +2,10 @@
 //! any of them does and shows, and what a crash, a stall or a wrong clock can't change.
 //!
 //! Each node has its own driver and its own hook on the repository. They share the workflow
-//! runtime, because where a run lives has nothing to do with who drives its schedule.
+//! runtime, because where a run lives has nothing to do with who drives its schedule. In
+//! [`homes`] another node owns the workflows' homes.
+
+mod homes;
 
 use std::collections::VecDeque;
 
@@ -162,9 +165,13 @@ struct Node {
 
 impl Node {
     fn drive(&mut self, cluster: &Cluster) {
+        self.drive_with(&cluster.runtime);
+    }
+
+    fn drive_with(&mut self, runtime: &Arc<TokeiraRuntime<Repository>>) {
         self.driver = Some(crate::schedule::run_schedule_engine(
             self.schedules.clone(),
-            cluster.runtime.clone(),
+            runtime.clone(),
             ScheduleEngineConfig::default(),
             self.cancel.clone(),
         ));
@@ -317,6 +324,32 @@ impl Cluster {
         }
         runs.sort_by(|a, b| a.workflow_id.0.cmp(&b.workflow_id.0));
         runs
+    }
+
+    /// What is left once the schedule has nothing in flight.
+    async fn outcome(&self) -> Outcome {
+        let stored = self.stored().await;
+        assert!(stored.record.starting.is_empty() && stored.record.stopping.is_none());
+        assert!(stored.inbox.is_empty(&stored.record.applied));
+        let entry = self.describe().await;
+        let info = &entry.info;
+        let action = |action: &ScheduleActionResult| {
+            let run = action.start_workflow_result.as_ref().expect("a run");
+            (action.schedule_time, run.workflow_id.0.clone())
+        };
+        let run = |run: WorkflowState| (run.workflow_id.0, run.status, run.cancel_requested);
+        Outcome {
+            runs: self.runs().await.into_iter().map(run).collect(),
+            actions: info.recent_actions.iter().map(action).collect(),
+            counts: [
+                info.action_count,
+                info.overlap_skipped,
+                info.buffer_dropped,
+                info.missed_catchup_window,
+                info.buffer_size,
+            ],
+            token: entry.conflict_token.clone(),
+        }
     }
 
     fn fault(&self, faults: impl IntoIterator<Item = RequestFault>) {
@@ -514,29 +547,7 @@ async fn outcome(policy: OverlapPolicy, manual: bool, troubles: &[Trouble]) -> O
     }
     cluster.pass(5, &[&last]).await;
     last.stop().await;
-
-    let stored = cluster.stored().await;
-    assert!(stored.record.starting.is_empty() && stored.record.stopping.is_none());
-    assert!(stored.inbox.is_empty(&stored.record.applied));
-    let entry = cluster.describe().await;
-    let info = &entry.info;
-    let action = |action: &ScheduleActionResult| {
-        let run = action.start_workflow_result.as_ref().expect("a run");
-        (action.schedule_time, run.workflow_id.0.clone())
-    };
-    let run = |run: WorkflowState| (run.workflow_id.0, run.status, run.cancel_requested);
-    let outcome = Outcome {
-        runs: cluster.runs().await.into_iter().map(run).collect(),
-        actions: info.recent_actions.iter().map(action).collect(),
-        counts: [
-            info.action_count,
-            info.overlap_skipped,
-            info.buffer_dropped,
-            info.missed_catchup_window,
-            info.buffer_size,
-        ],
-        token: entry.conflict_token.clone(),
-    };
+    let outcome = cluster.outcome().await;
     cluster.stop().await;
     outcome
 }

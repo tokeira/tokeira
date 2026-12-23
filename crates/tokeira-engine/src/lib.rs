@@ -4687,15 +4687,6 @@ where
     if let Some(membership_client) = membership_client {
         let _membership_client = engine_tasks.track_join(membership_client);
     }
-    if background {
-        let schedule_engine = run_schedule_engine(
-            schedule_store.clone(),
-            runtime.clone(),
-            ScheduleEngineConfig::default(),
-            background_cancel.clone(),
-        );
-        let _schedule_engine = engine_tasks.track_join(schedule_engine);
-    }
     let authorization = build_authorization_stack(&effective_config, background).await?;
     let interceptors = EdgeInterceptors::configured(
         namespaces.clone(),
@@ -4771,6 +4762,11 @@ where
                 );
             let mut remote_targets =
                 tokeira_edge::grpc::batch_delivery::RemoteBatchTargets::new(peer.clone());
+            let mut schedule_actions =
+                tokeira_edge::grpc::schedule_delivery::RemoteScheduleActions::new(
+                    routing_cache.clone(),
+                    peer.clone(),
+                );
             let mut offer_sink =
                 tokeira_edge::grpc::workflow_offer::delivery::PeerWorkflowOfferSink::new(
                     routing_cache.clone(),
@@ -4789,17 +4785,30 @@ where
                 activity_starter = activity_starter.with_peer_connector(connector.clone());
                 outbound_delivery = outbound_delivery.with_peer_connector(connector.clone());
                 remote_targets = remote_targets.with_peer_connector(connector.clone());
+                schedule_actions = schedule_actions.with_peer_connector(connector.clone());
             }
             runtime.set_workflow_offer_sink(Arc::new(offer_sink));
             runtime.set_activity_offer_sink(Arc::new(activity_offer_sink));
             runtime.set_activity_task_starter(Arc::new(activity_starter));
             runtime.set_outbound_delivery_transport(Arc::new(outbound_delivery));
+            schedule_store.set_forwarder(Arc::new(schedule_actions));
             batch_targets = Some(Arc::new(remote_targets));
         }
         Arc::new(CacheBackedRouter::new(routing_cache, node_id))
     } else {
         Arc::new(LocalOnlyRouter)
     };
+    if background {
+        // Not before the store can reach the other nodes. An automatic start whose catchup
+        // window is over has a single attempt.
+        let schedule_engine = run_schedule_engine(
+            schedule_store.clone(),
+            runtime.clone(),
+            ScheduleEngineConfig::default(),
+            background_cancel.clone(),
+        );
+        let _schedule_engine = engine_tasks.track_join(schedule_engine);
+    }
     let workflow_broker = runtime.broker();
     let buffered_queries = runtime.buffered_queries();
     let worker_registry = runtime.worker_registry();
@@ -4935,7 +4944,7 @@ where
             history_waits,
             worker_registry,
             runtime.heartbeat_store(),
-            schedule_store,
+            schedule_store.clone(),
             task_queue_config_store,
             batches.clone(),
         )
@@ -4984,6 +4993,11 @@ where
         );
     let batch_grpc = tokeira_edge::grpc::batch_delivery::BatchDeliveryGrpc::new(
         workflow_service.clone(),
+        peer.clone(),
+    );
+    let schedule_grpc = tokeira_edge::grpc::schedule_delivery::ScheduleDeliveryGrpc::new(
+        schedule_store,
+        runtime.clone(),
         peer.clone(),
     );
     let outbound_grpc =
@@ -5394,6 +5408,7 @@ where
                     .add_service(activity_dispatch_grpc.into_service())
                     .add_service(outbound_grpc.into_service())
                     .add_service(batch_grpc.into_service())
+                    .add_service(schedule_grpc.into_service())
                     .add_service(reflection_v1)
                     .add_service(reflection_v1alpha)
                     .serve_with_incoming_shutdown(incoming, shutdown_signal)
@@ -5416,6 +5431,7 @@ where
                     .add_service(activity_dispatch_grpc.into_service())
                     .add_service(outbound_grpc.into_service())
                     .add_service(batch_grpc.into_service())
+                    .add_service(schedule_grpc.into_service())
                     .add_service(reflection_v1)
                     .add_service(reflection_v1alpha)
                     .serve_with_incoming_shutdown(incoming, shutdown_signal)

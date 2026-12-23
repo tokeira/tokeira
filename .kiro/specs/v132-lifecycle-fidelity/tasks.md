@@ -1243,6 +1243,30 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - DONE. `a_trigger_that_comes_before_the_removal_saves_the_schedule` and
       `a_deleted_namespace_leaves_no_schedule_and_no_driver`.
     - _Requirements: 15.8, 30.26_
+- [x] 28. Start and stop workflows whose home is on another node
+  - [x] 28.1 Have the owner of the home do what a schedule has in flight
+    - DONE. `crates/tokeira-runtime/src/schedule/forward.rs`. Property 37 is
+      `a_home_on_another_node_changes_no_outcome`, which runs every overlap policy with
+      each fault at each of the first three calls, and compares the histories.
+      `a_call_that_arrives_after_the_lease_has_moved_makes_no_second_run`,
+      `a_call_for_a_deleted_schedule_starts_nothing` and
+      `an_owner_does_only_what_the_schedule_has_in_flight` send calls that come late or
+      name something else, and `an_owner_that_finds_nothing_decides_nothing` checks what
+      follows from such an answer. `a_start_follows_its_home` lets the home have no owner, an old
+      one or one that doesn't know the call, and then moves it.
+      `a_start_that_the_owner_refuses_is_not_sent_again` and
+      `a_node_without_others_waits_for_the_home_and_says_why` check the rest.
+    - _Requirements: 30.4, 30.27, 30.28_
+  - [x] 28.2 Carry the call between nodes
+    - DONE. `proto/tokeira/internal/runtime/v1/schedule.proto` and
+      `crates/tokeira-edge/src/grpc/schedule_delivery.rs`.
+      `a_schedule_starts_and_stops_workflows_whose_home_is_on_another_node` runs a schedule
+      through the real service and client.
+      `credentials_and_size_are_checked_before_an_action_is_read` and
+      `schedule_credentials_are_purpose_and_cluster_scoped` check who may call,
+      `a_busy_owner_lets_calls_wait` the bound, and `a_call_that_fails_is_no_verdict` and
+      `an_answer_that_does_not_fit_is_no_verdict` what is tried again.
+    - _Requirements: 30.27, 30.28, 30.29_
 
 ## Task Dependency Graph
 
@@ -1299,7 +1323,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "25.5": ["25.1"],
   "26.1": ["25.5"], "26.2": ["26.1"], "26.3": ["26.2"], "26.4": ["26.3"],
   "26.5": ["26.3", "25.4"],
-  "27.1": ["26.4"], "27.2": ["27.1"], "27.3": ["27.1", "26.5"], "27.4": ["27.2", "27.3"]
+  "27.1": ["26.4"], "27.2": ["27.1"], "27.3": ["27.1", "26.5"], "27.4": ["27.2", "27.3"],
+  "28.1": ["27.2"], "28.2": ["28.1"]
 }
 ```
 

@@ -161,7 +161,7 @@ impl Cluster {
         let attempt = Connection {
             cluster: Arc::clone(self),
             open: outcome == Connect::Connected,
-            _place: place,
+            place,
         };
         (outcome, attempt)
     }
@@ -172,7 +172,15 @@ impl Cluster {
 struct Connection {
     cluster: Arc<Cluster>,
     open: bool,
-    _place: LiveCharge,
+    place: LiveCharge,
+}
+
+/// Put a connection a node opened among those it holds, which counts it as
+/// held, as the reservoir's ready stack does.
+fn hold(held: &Mutex<Vec<Connection>>, mut connection: Connection) {
+    let mut held = held.lock().unwrap();
+    connection.place.opened();
+    held.push(connection);
 }
 
 impl Drop for Connection {
@@ -288,18 +296,18 @@ impl Rotation {
         let Some(admission) = book_rotation(&self.ledger).await else {
             return Turn::NotReplaced;
         };
-        let connecting = Connecting::start(&self.live);
         let (outcome, replacement) = self.cluster.attempt(self.index, place, &self.attempts);
         tokio::time::sleep(CONNECT_LATENCY).await;
-        drop(connecting);
+        let turn = if replacement.open {
+            hold(&self.held, replacement);
+            self.held.lock().unwrap().remove(0);
+            Turn::Rotated
+        } else {
+            drop(replacement);
+            Turn::NotReplaced
+        };
         report(admission, outcome, &self.live).await;
-        if !replacement.open {
-            return Turn::NotReplaced;
-        }
-        let mut held = self.held.lock().unwrap();
-        held.push(replacement);
-        held.remove(0);
-        Turn::Rotated
+        turn
     }
 }
 
@@ -373,7 +381,7 @@ impl Fleet {
                 async move {
                     tokio::time::sleep(CONNECT_LATENCY).await;
                     if attempt.open {
-                        connections.lock().unwrap().push(attempt);
+                        hold(&connections, attempt);
                     }
                     outcome
                 }

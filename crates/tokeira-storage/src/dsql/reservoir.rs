@@ -18,6 +18,11 @@
 //!   one place in the `LiveCount`, as a `LiveCharge` taken before the
 //!   connect and given back when it is dropped. No path releases a place by
 //!   hand, so none can release one twice or forget to.
+//! - **A connection counts as held only once it is open.** Class admission
+//!   admits one operation for each connection held. A place counts as being
+//!   opened from the change that takes it, through the wait for the ledger and
+//!   the connect, until its connection is in the ready stack. Counted sooner,
+//!   it would admit an operation that finds no connection.
 //! - **Replacement comes first, inside the node's share.** The rotator connects
 //!   a replacement before it retires the connection it replaces, so the node
 //!   never dips while it renews its connections. The replacement takes a place
@@ -147,20 +152,35 @@ pub(crate) fn hand_out_age(guard_window: StdDuration) -> StdDuration {
         .saturating_sub(guard_window)
 }
 
+/// The places a node has taken, and how many of them have no connection yet.
+#[derive(Clone, Copy, Debug, Default)]
+struct Places {
+    /// Every place taken: connections held, and connections being opened.
+    taken: usize,
+    /// Of those, the places whose connection has not reached the ready stack:
+    /// they wait for the ledger, or for their connect.
+    opening: usize,
+}
+
 /// The number of live connections a reservoir holds, against the most it may.
 ///
 /// Live connections are the ready ones, the ones checked out, the ones
-/// settling and the ones being created. Each holds one [`LiveCharge`], so the
+/// settling and the ones being opened. Each holds one [`LiveCharge`], so the
 /// count changes only when a charge is taken or dropped. The most the node may
 /// hold is the lower of its target, what its process allows, and its
 /// allocation, the share the fleet's ledger gives it.
+///
+/// Class admission admits operations against the connections *held*: the live
+/// ones less those being opened.
 #[derive(Debug)]
 pub(crate) struct LiveCount {
-    count: AtomicUsize,
+    /// One lock over both counts, so a place is never seen as taken and not
+    /// yet as being opened. Admission would read such a place as a connection
+    /// and admit an operation on it, while the ledger may book nothing for
+    /// minutes. Two atomic counts leave that gap however they are ordered.
+    places: Mutex<Places>,
     target: AtomicUsize,
     allocation: AtomicUsize,
-    /// Charges held by connects that have not yet ended.
-    connecting: AtomicUsize,
     /// Notified whenever the connections held change, for class admission.
     held_changed: Notify,
 }
@@ -171,15 +191,21 @@ impl LiveCount {
     pub(crate) fn new(target: usize) -> Arc<Self> {
         metrics::set_dsql_reservoir_live_connections(0);
         Arc::new(Self {
-            count: AtomicUsize::new(0),
+            places: Mutex::default(),
             target: AtomicUsize::new(target),
             allocation: AtomicUsize::new(usize::MAX),
-            connecting: AtomicUsize::new(0),
             held_changed: Notify::new(),
         })
     }
 
-    /// Take a place if the count is below the most the node may hold.
+    fn places(&self) -> MutexGuard<'_, Places> {
+        // Every critical section leaves the two counts consistent.
+        self.places.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take a place if the count is below the most the node may hold. The
+    /// place counts as being opened until its connection reaches the ready
+    /// stack.
     pub(crate) fn try_charge(self: &Arc<Self>) -> Option<LiveCharge> {
         self.try_charge_within(self.limit())
     }
@@ -206,41 +232,36 @@ impl LiveCount {
         limit - usize::from(limit > MIN_TARGET)
     }
 
-    /// A compare-and-swap loop, so two creations can never both take the last
-    /// place, and the count never passes a limit that was not lowered under
-    /// it.
+    /// The count is compared and raised under one lock, so two creations can
+    /// never both take the last place, and the count never passes a limit that
+    /// was not lowered under it.
     fn try_charge_within(self: &Arc<Self>, limit: usize) -> Option<LiveCharge> {
-        let mut current = self.count.load(Ordering::Acquire);
-        loop {
-            if current >= limit {
+        let taken = {
+            let mut places = self.places();
+            if places.taken >= limit {
                 return None;
             }
-            match self.count.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    metrics::set_dsql_reservoir_live_connections(current + 1);
-                    return Some(LiveCharge {
-                        live: Arc::clone(self),
-                    });
-                }
-                Err(actual) => current = actual,
-            }
-        }
+            places.taken += 1;
+            places.opening += 1;
+            places.taken
+        };
+        metrics::set_dsql_reservoir_live_connections(taken);
+        Some(LiveCharge {
+            live: Arc::clone(self),
+            opening: true,
+        })
     }
 
     pub(crate) fn count(&self) -> usize {
-        self.count.load(Ordering::Acquire)
+        self.places().taken
     }
 
-    /// Live connections that have connected: those ready, checked out and
-    /// settling.
+    /// Live connections that have opened: those ready, checked out, being
+    /// pinged and settling. Never more than are open, so an operation admitted
+    /// against this count has a connection to wait for.
     pub(crate) fn held(&self) -> usize {
-        self.count()
-            .saturating_sub(self.connecting.load(Ordering::Acquire))
+        let places = self.places();
+        places.taken - places.opening
     }
 
     pub(crate) fn target(&self) -> usize {
@@ -282,40 +303,47 @@ impl LiveCount {
 
 /// One place in a reservoir's [`LiveCount`].
 ///
-/// Taken before a connect, never cloned, and given back exactly once, when it
-/// is dropped — with a failed attempt, or with the connection it travels with,
-/// wherever that connection is dropped.
+/// Taken before the ledger is asked for a connect, never cloned, and given
+/// back exactly once, when it is dropped — with a failed attempt, or with the
+/// connection it travels with, wherever that connection is dropped.
+///
+/// The place itself carries whether it still counts as being opened, so an
+/// attempt that fails, is refused, times out or is cancelled gives up both
+/// counts in the one change its drop makes, and no path can give up one of
+/// them alone.
 #[derive(Debug)]
 pub(crate) struct LiveCharge {
     live: Arc<LiveCount>,
+    opening: bool,
 }
 
-impl Drop for LiveCharge {
-    fn drop(&mut self) {
-        let previous = self.live.count.fetch_sub(1, Ordering::AcqRel);
-        metrics::set_dsql_reservoir_live_connections(previous.saturating_sub(1));
+impl LiveCharge {
+    /// Count this place's connection as held. The ready stack calls this as
+    /// it takes the connection in; for a connection that comes back to it,
+    /// nothing changes.
+    pub(crate) fn opened(&mut self) {
+        if !std::mem::replace(&mut self.opening, false) {
+            return;
+        }
+        self.live.places().opening -= 1;
         self.live.held_changed.notify_waiters();
     }
 }
 
-/// Marks one connect in flight in a [`LiveCount`] for as long as it lives,
-/// so the count of connections held leaves it out.
-#[derive(Debug)]
-pub(crate) struct Connecting(Arc<LiveCount>);
-
-impl Connecting {
-    pub(crate) fn start(live: &Arc<LiveCount>) -> Self {
-        live.connecting.fetch_add(1, Ordering::AcqRel);
-        Self(Arc::clone(live))
-    }
-}
-
-impl Drop for Connecting {
+impl Drop for LiveCharge {
     fn drop(&mut self) {
-        self.0.connecting.fetch_sub(1, Ordering::AcqRel);
-        // A connect that succeeded leaves its charge with the connection, so
-        // the node holds one more.
-        self.0.held_changed.notify_waiters();
+        let taken = {
+            let mut places = self.live.places();
+            places.taken -= 1;
+            if self.opening {
+                places.opening -= 1;
+            }
+            places.taken
+        };
+        metrics::set_dsql_reservoir_live_connections(taken);
+        if !self.opening {
+            self.live.held_changed.notify_waiters();
+        }
     }
 }
 
@@ -391,7 +419,7 @@ pub struct ReservoirEntry {
     pub(crate) state: EntryState,
     /// This connection's place in the live count, given back when the entry
     /// is dropped, wherever that is.
-    _place: LiveCharge,
+    place: LiveCharge,
     /// Unique within its reservoir, so the rotator and the scanner can take a
     /// particular entry out of the ready stack.
     pub(crate) id: u64,
@@ -475,12 +503,16 @@ impl ReadyStack {
         self.push(entry, false)
     }
 
-    fn push(&self, entry: ReservoirEntry, top: bool) -> Result<(), ReservoirEntry> {
+    fn push(&self, mut entry: ReservoirEntry, top: bool) -> Result<(), ReservoirEntry> {
         let len = {
             let mut stack = self.lock();
             if stack.closed {
                 return Err(entry);
             }
+            // Counted as held under the lock that puts it in the stack, so an
+            // operation admitted on it finds it here, and no path can put a
+            // connection in without counting it.
+            entry.place.opened();
             if top {
                 stack.entries.push_back(entry);
             } else {
@@ -610,7 +642,7 @@ impl Shared {
             last_used: now,
             flags: ConnectionFlags::default(),
             state: EntryState::Ready,
-            _place: live,
+            place: live,
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -1401,8 +1433,9 @@ async fn connect(
 }
 
 /// The refiller's loop. `create` makes one connection under the charge it is
-/// given and reports how the connect ended; the fleet simulations drive this
-/// same loop with a simulated cluster.
+/// given, puts it in the ready stack, which counts it as held, and reports how
+/// the connect ended; the fleet simulations drive this same loop with a
+/// simulated cluster.
 ///
 /// One task decides, in this order: an in-flight permit, a place in the live
 /// count, a booking from the ledger. Each booked connect then runs as its own
@@ -1462,7 +1495,6 @@ pub(crate) async fn refill<C, F>(
             }
         };
         let probe = admission.is_probe();
-        let connecting = Connecting::start(&live);
         let attempt = create(charge, refill_started);
         let live = Arc::clone(&live);
         creating.spawn(async move {
@@ -1481,7 +1513,6 @@ pub(crate) async fn refill<C, F>(
             } else {
                 attempt.await
             };
-            drop(connecting);
             report(admission, ended, &live).await;
         });
     }
@@ -1648,7 +1679,6 @@ where
     let Some(admission) = book_rotation(ledger).await else {
         return Turn::NotReplaced;
     };
-    let connecting = Connecting::start(&shared.live);
     let attempt = create(charge);
     let (ended, replacement) = if admission.is_probe() {
         // A rotation can take the fleet's probe like any connect, and one
@@ -1663,23 +1693,28 @@ where
     } else {
         attempt.await
     };
-    drop(connecting);
-    report(admission, ended, &shared.live).await;
-    let Some(replacement) = replacement else {
-        return Turn::NotReplaced;
+    let turn = match replacement.map(|entry| shared.ready.push_bottom(entry)) {
+        None => Turn::NotReplaced,
+        // Shutdown won the race after the connection was made.
+        Some(Err(replacement)) => {
+            retire(replacement, "shutdown");
+            Turn::NotReplaced
+        }
+        Some(Ok(())) => {
+            // Marked first, so a caller that took the old connection
+            // meanwhile retires it on return, and checkout and the scanner
+            // retire it wherever they meet it.
+            old_flags.mark_rotated();
+            for entry in shared.ready.take_ids(&HashSet::from([old])) {
+                retire(entry, "expired");
+            }
+            Turn::Rotated
+        }
     };
-    if let Err(replacement) = shared.ready.push_bottom(replacement) {
-        retire(replacement, "shutdown");
-        return Turn::NotReplaced;
-    }
-    // Marked first, so a caller that took the old connection meanwhile
-    // retires it on return, and checkout and the scanner retire it wherever
-    // they meet it.
-    old_flags.mark_rotated();
-    for entry in shared.ready.take_ids(&HashSet::from([old])) {
-        retire(entry, "expired");
-    }
-    Turn::Rotated
+    // Reported last: telling the ledger is a store write that can take its
+    // whole timeout, and a replacement already open serves meanwhile.
+    report(admission, ended, &shared.live).await;
+    turn
 }
 
 /// Book a rotation's connect, or `None` to skip the turn.
@@ -1990,6 +2025,8 @@ fn to_std(value: time::Duration, fallback: StdDuration) -> StdDuration {
 mod fake_server;
 #[cfg(test)]
 mod fleet_tests;
+#[cfg(test)]
+mod held_tests;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod live_tests;
 #[cfg(test)]

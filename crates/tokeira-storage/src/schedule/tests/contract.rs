@@ -1339,7 +1339,8 @@ mod live {
             limit: SCHEDULE_ASKED_LIMIT,
         };
         let looks = [due, asked];
-        check_looks(&backend.pool, "tokeira_schedule", &looks, &OTHER_FORMS).await?;
+        let analyze = "ANALYZE tokeira_schedule";
+        check_looks(&backend.pool, analyze, &looks, &OTHER_FORMS).await?;
         // A lease that an earlier part of the contract left can lapse now. Its schedule comes
         // after all of these.
         let found = async |owner: &str| {

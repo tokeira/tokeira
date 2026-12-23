@@ -9,7 +9,7 @@
 use std::{fmt::Write as _, fs::OpenOptions, io::Write as _};
 
 use anyhow::Result;
-use sqlx::{AssertSqlSafe, PgExecutor, PgPool, Postgres, QueryBuilder, postgres::PgArguments};
+use sqlx::{PgExecutor, PgPool, Postgres, QueryBuilder, postgres::PgArguments};
 
 /// How many entries the lowest step of a plan, the B-tree scan, reads at least if the range
 /// has them. It reads a page of so many and stops there. The step above it applies the limit,
@@ -128,21 +128,22 @@ pub(crate) async fn keep_costs(
     keep(&report)
 }
 
-/// Check the plans of `looks` at `table`, before its statistics are renewed and after.
+/// Check the plans of `looks` at one table, before `analyze` renews its statistics and after.
+/// `analyze` is `ANALYZE` and the table's name.
 ///
 /// `other_forms` are statements that no node sends. Their plans say what else the planner
 /// could be asked, should it ever turn away from an index. If `TOKEIRA_LOOK_PLAN_OUTPUT`
 /// names a file, every plan is added to it.
 pub(crate) async fn check_looks(
     pool: &PgPool,
-    table: &str,
+    analyze: &'static str,
     looks: &[Look<'_>],
     other_forms: &[&str],
 ) -> Result<()> {
+    let table = analyze.strip_prefix("ANALYZE ").expect("a table's name");
     let (mut report, mut faults) = (String::new(), Vec::new());
     for renewed in [false, true] {
         if renewed {
-            let analyze = AssertSqlSafe(format!("ANALYZE {table}"));
             sqlx::query(analyze).execute(pool).await?;
         }
         let estimate: f32 = sqlx::query_scalar("SELECT reltuples FROM pg_class WHERE relname = $1")

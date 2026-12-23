@@ -1009,8 +1009,8 @@ mod live {
             bounds: &["lease_expires_at"],
             limit: LIMIT,
         });
-        let table = "tokeira_batch_operation";
-        check_looks(&backend.pool, table, &looks, &OTHER_FORMS).await?;
+        let analyze = "ANALYZE tokeira_batch_operation";
+        check_looks(&backend.pool, analyze, &looks, &OTHER_FORMS).await?;
 
         let (mut found, _) = super::unheld(backend, LIMIT).await;
         found.retain(|key| key.namespace_id == namespace_id);

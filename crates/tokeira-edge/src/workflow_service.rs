@@ -12360,7 +12360,16 @@ fn map_update_lifecycle_error(
         Ok(UpdateLifecycleError::UpdateNotFound { update_id, .. }) => {
             EdgeError::NotFound(format!("update {update_id} not found"))
         }
-        Err(error) if error.to_string().contains("execution not found") => {
+        // The lane refuses a run that is gone with the type, and the update's own
+        // lookups with the words.
+        Err(error)
+            if matches!(
+                error.downcast_ref::<tokeira_runtime::KernelRejected>(),
+                Some(tokeira_runtime::KernelRejected(
+                    tokeira_kernel::Reject::MissingRun
+                ))
+            ) || error.to_string().contains("execution not found") =>
+        {
             EdgeError::WorkflowNotFound {
                 namespace: namespace.to_string(),
                 workflow_id: workflow_id.to_string(),

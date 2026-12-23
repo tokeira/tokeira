@@ -1,0 +1,5 @@
+kind: fixed
+body: A worker that answers an update again after rejecting it, or rejects it after closing the workflow, fails its workflow task, as in v1.32.0.
+time: 2026-12-23T12:00:00+00:00
+custom:
+    Slice: e4ffb174-1a8d-4c6f-800f-e8a7a5ef409f

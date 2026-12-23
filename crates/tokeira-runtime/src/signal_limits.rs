@@ -22,7 +22,7 @@
 use std::cmp::Ordering;
 
 use anyhow::{Result, anyhow};
-use tokeira_kernel::{HistoryEventKind, LoadedRun, Reject};
+use tokeira_kernel::{HistoryEventKind, LoadedRun, Reject, WorkflowState};
 use tokeira_storage::{HISTORY_READ_PAGE, RequestRecord, RunRepository};
 use tokeira_types::{ExecutionRef, RequestId, RunKey, TransitionSeq, dsql_spread_uuid};
 
@@ -115,6 +115,9 @@ pub(crate) async fn run_holds_signal_record<R: RunRepository + ?Sized>(
 /// One case has no such bound. A later run that used the ID has taken over the
 /// record of a closed run, and with it the place of the signal, so the closed
 /// run's history is read from its start.
+///
+/// Fails with [`Reject::MissingRun`] when the run is deleted meanwhile, which is
+/// what the lane answers for a run that is gone.
 pub(crate) async fn run_applied_signal<R: RunRepository + ?Sized>(
     repo: &R,
     run_key: RunKey,
@@ -149,13 +152,17 @@ pub(crate) async fn run_applied_signal<R: RunRepository + ?Sized>(
         let page = repo
             .read_history(run_key, cursor, HISTORY_READ_PAGE)
             .await?;
-        if page
-            .iter()
-            .any(|event| is_signal_with(&event.kind, request_id))
-        {
-            return Ok(true);
+        for event in &page {
+            if is_signal_with(&event.kind, request_id)
+                && !came_with_a_reset(repo, run_key, event.event_id).await?
+            {
+                return Ok(true);
+            }
         }
         if page.len() < HISTORY_READ_PAGE {
+            // A deletion removes the state first and then the history, so the
+            // history was whole if the state is still there.
+            existing_run(repo, run_key).await?;
             return Ok(false);
         }
         cursor = page
@@ -189,9 +196,7 @@ async fn record_is_a_signals<R: RunRepository + ?Sized>(
 ) -> Result<bool> {
     let run_key = record.run_key;
     let recorded_at = record.first_seen_transition_seq;
-    let LoadedRun::Existing(state) = repo.load_run(run_key).await? else {
-        return Ok(false);
-    };
+    let state = existing_run(repo, run_key).await?;
     if state
         .buffered_events
         .iter()
@@ -204,11 +209,7 @@ async fn record_is_a_signals<R: RunRepository + ?Sized>(
         // A reset writes its whole copied history in its own transition, with its
         // request's record. The copied signals aren't in v1.32.0's set, so this
         // record is the reset's, however long the copy is.
-        if state
-            .outbound
-            .as_ref()
-            .is_some_and(|outbound| outbound.reset_request_id.is_some())
-        {
+        if made_by_a_reset(&state) {
             return Ok(false);
         }
         1
@@ -237,11 +238,49 @@ async fn record_is_a_signals<R: RunRepository + ?Sized>(
         }
         from
     };
-    Ok(repo
-        .read_history_batch(run_key, event_id)
-        .await?
+    let batch = repo.read_history_batch(run_key, event_id).await?;
+    if batch.is_empty() {
+        return Err(missing_event(repo, run_key, event_id).await);
+    }
+    Ok(batch
         .iter()
         .any(|event| is_signal_with(&event.kind, &record.request_id)))
+}
+
+/// Whether a reset made the run and put the event at `event_id` into it, as a copy
+/// or by applying it again. A reset does both in the run's first transition.
+///
+/// Such a signal isn't in the run's set of request IDs. v1.32.0 adds an ID only
+/// where a call delivers its signal, and not where it applies a signal's event to
+/// rebuild a run (`service/history/api/signalworkflow/api.go:87-89`;
+/// `service/history/workflow/mutable_state_rebuilder.go:517-522`;
+/// `service/history/ndc/workflow_resetter.go:954-969 @ v1.32.0`).
+async fn came_with_a_reset<R: RunRepository + ?Sized>(
+    repo: &R,
+    run_key: RunKey,
+    event_id: i64,
+) -> Result<bool> {
+    Ok(made_by_a_reset(&existing_run(repo, run_key).await?)
+        && event_sequence(repo, run_key, event_id).await?
+            == event_sequence(repo, run_key, 1).await?)
+}
+
+fn made_by_a_reset(state: &WorkflowState) -> bool {
+    state
+        .outbound
+        .as_ref()
+        .is_some_and(|outbound| outbound.reset_request_id.is_some())
+}
+
+/// The run's state, or the lane's answer for a run that is gone.
+async fn existing_run<R: RunRepository + ?Sized>(
+    repo: &R,
+    run_key: RunKey,
+) -> Result<WorkflowState> {
+    match repo.load_run(run_key).await? {
+        LoadedRun::Existing(state) => Ok(state),
+        LoadedRun::Absent => Err(KernelRejected(Reject::MissingRun).into()),
+    }
 }
 
 /// The transition that wrote an event which the run's state says it has.
@@ -250,14 +289,27 @@ async fn event_sequence<R: RunRepository + ?Sized>(
     run_key: RunKey,
     event_id: i64,
 ) -> Result<TransitionSeq> {
-    repo.history_event_sequence(run_key, event_id)
-        .await?
-        .ok_or_else(|| {
-            anyhow!(
-                "run {} has no event {event_id} in its history; it may just have been deleted",
-                run_key.0
-            )
-        })
+    match repo.history_event_sequence(run_key, event_id).await? {
+        Some(sequence) => Ok(sequence),
+        None => Err(missing_event(repo, run_key, event_id).await),
+    }
+}
+
+/// Why the run's history lacks an event that its state said it has. A deletion
+/// removes the state before the history, so a run that still has its state is
+/// damaged.
+async fn missing_event<R: RunRepository + ?Sized>(
+    repo: &R,
+    run_key: RunKey,
+    event_id: i64,
+) -> anyhow::Error {
+    match existing_run(repo, run_key).await {
+        Ok(_) => anyhow!(
+            "run {} has no event {event_id} in its history, though its state counts it",
+            run_key.0
+        ),
+        Err(error) => error,
+    }
 }
 
 fn is_signal_with(kind: &HistoryEventKind, request_id: &RequestId) -> bool {

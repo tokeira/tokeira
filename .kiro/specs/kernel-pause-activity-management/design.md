@@ -53,7 +53,7 @@ sequenceDiagram
 
     Note over Operator,Kernel: Activity Management Commands (no history events)
     Operator->>Kernel: Command::UpdateActivityOptions / PauseActivity / UnpauseActivity / ResetActivity
-    Note over Kernel: expect_open(loaded)<br/>lookup activity by activity_id<br/>emit RequestDedupeOp<br/>mutate ActivityState (stamp++, field changes)<br/>emit ActivityOp::Upsert<br/>[UnpauseActivity/ResetActivity: emit DispatchOp::EnqueueActivityTask]<br/>NO history events, NO WFT scheduled
+    Note over Kernel: expect_open(loaded)<br/>lookup activity by activity_id<br/>mutate ActivityState (stamp++, field changes)<br/>emit ActivityOp::Upsert<br/>[UnpauseActivity/ResetActivity: emit DispatchOp::EnqueueActivityTask]<br/>NO history events, NO WFT scheduled
     Kernel-->>Operator: Transition committed
 ```
 
@@ -388,10 +388,8 @@ fn apply_update_activity_options(
         return Err(Reject::UnknownActivity(req.activity_id));
     }
 
+    // No RequestDedupeOp: every call is carried out
     let mut builder = TransitionBuilder::new(state, req.now);
-    builder.request_dedupe_ops.push(RequestDedupeOp {
-        request_id: req.request.request_id.clone(),
-    });
 
     let activity = builder.state.activities.get_mut(&req.activity_id).unwrap();
     match req.task_queue {
@@ -439,10 +437,8 @@ fn apply_pause_activity(
         return Err(Reject::UnknownActivity(req.activity_id));
     }
 
+    // No RequestDedupeOp: the activity keeps the request ID of its pause
     let mut builder = TransitionBuilder::new(state, req.now);
-    builder.request_dedupe_ops.push(RequestDedupeOp {
-        request_id: req.request.request_id.clone(),
-    });
 
     let activity = builder.state.activities.get_mut(&req.activity_id).unwrap();
     activity.pause_info = Some(ActivityPauseInfo {
@@ -472,10 +468,8 @@ fn apply_unpause_activity(
         return Err(Reject::ActivityNotPaused(req.activity_id));
     }
 
+    // No RequestDedupeOp: every call is carried out
     let mut builder = TransitionBuilder::new(state, req.now);
-    builder.request_dedupe_ops.push(RequestDedupeOp {
-        request_id: req.request.request_id.clone(),
-    });
 
     let activity = builder.state.activities.get_mut(&req.activity_id).unwrap();
     activity.pause_info = None;
@@ -519,10 +513,8 @@ fn apply_reset_activity(
         return Err(Reject::UnknownActivity(req.activity_id));
     }
 
+    // No RequestDedupeOp: every call is carried out
     let mut builder = TransitionBuilder::new(state, req.now);
-    builder.request_dedupe_ops.push(RequestDedupeOp {
-        request_id: req.request.request_id.clone(),
-    });
 
     let activity = builder.state.activities.get_mut(&req.activity_id).unwrap();
     activity.attempt = 1;
@@ -687,7 +679,7 @@ Lifecycle summary:
 
 ### Property 6: Activity management commands emit no history events and no WFT
 
-*For any* valid open `WorkflowState` with at least one pending activity, and *for any* valid activity management command (UpdateActivityOptions, PauseActivity, UnpauseActivity, ResetActivity), when the command is applied: (a) the transition shall contain zero history events, (b) the transition shall contain no `DispatchOp::EnqueueWorkflowTask`, (c) the transition shall contain exactly one `RequestDedupeOp`, (d) `transition_seq` shall increment exactly once.
+*For any* valid open `WorkflowState` with at least one pending activity, and *for any* valid activity management command (UpdateActivityOptions, PauseActivity, UnpauseActivity, ResetActivity), when the command is applied: (a) the transition shall contain zero history events, (b) the transition shall contain no `DispatchOp::EnqueueWorkflowTask`, (c) the transition shall contain no `RequestDedupeOp`, (d) `transition_seq` shall increment exactly once.
 
 **Validates: Requirements 11.8.5, 11.8.6, 11.9.5, 11.9.6, 11.10.6, 11.10.7, 11.11.7, 11.11.8, 11.14.3, 11.14.4**
 
@@ -805,7 +797,7 @@ Individual `#[test]` functions covering:
 19. `wft_completed_paused_workflow_no_force_wft` — WorkflowTaskCompleted with force_new_workflow_task=true against paused state. Assert: completion proceeds, no new WFT scheduled.
 
 **Activity Management:**
-20. `update_activity_options_happy_path` — UpdateActivityOptions with Set timeouts. Assert: no events, stamp incremented, fields updated, one ActivityOp::Upsert, one RequestDedupeOp.
+20. `update_activity_options_happy_path` — UpdateActivityOptions with Set timeouts. Assert: no events, stamp incremented, fields updated, one ActivityOp::Upsert, no RequestDedupeOp.
 21. `update_activity_options_unknown_activity` — Assert: `Reject::UnknownActivity`.
 22. `pause_activity_happy_path` — PauseActivity. Assert: pause_info set, stamp incremented, one ActivityOp::Upsert, no events.
 23. `pause_activity_unknown_activity` — Assert: `Reject::UnknownActivity`.

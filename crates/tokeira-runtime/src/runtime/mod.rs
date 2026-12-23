@@ -2410,7 +2410,7 @@ pub struct UpdateActivitiesOptionsRequest {
     pub priority: tokeira_kernel::ActivityPriorityPatch,
     /// Whether every selected activity restores its first-schedule options.
     pub restore_original_options: bool,
-    /// Caller context used for request dedupe.
+    /// Caller context. Its request id is not recorded, so every call is carried out.
     pub request: RequestContext,
     /// Admission time supplied to the deterministic transition.
     pub now: OffsetDateTime,
@@ -2427,7 +2427,7 @@ pub struct UnpauseActivitiesRequest {
     pub reset_heartbeat: bool,
     /// Maximum random delay before a scheduled activity becomes eligible.
     pub jitter: Option<Duration>,
-    /// Caller context used for request dedupe.
+    /// Caller context. Its request id is not recorded, so every call is carried out.
     pub request: RequestContext,
     /// Admission time supplied to the deterministic transition.
     pub now: OffsetDateTime,
@@ -2446,7 +2446,7 @@ pub struct ResetActivitiesRequest {
     pub jitter: Option<Duration>,
     /// Whether options are restored from the first schedule event.
     pub restore_original_options: bool,
-    /// Caller context used for request dedupe.
+    /// Caller context. Its request id is not recorded, so every call is carried out.
     pub request: RequestContext,
     /// Admission time supplied to the deterministic transition.
     pub now: OffsetDateTime,

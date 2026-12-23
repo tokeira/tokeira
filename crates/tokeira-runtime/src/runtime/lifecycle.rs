@@ -1593,11 +1593,12 @@ where
         reservation: Option<SubmitReservation>,
         outbound: Option<OutboundSubmission>,
     ) -> Result<CommitResult> {
+        // The caller found the run, so it has just been deleted if it is gone.
         let run_key = self
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
         // A claim the caller took for a run key that no longer resolves here
         // would admit this signal against another run's queue: give it back and
         // claim for the run this resolution names.
@@ -1706,7 +1707,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
         self.submit(
             run_key,
             Command::ResetSticky(tokeira_kernel::ResetStickyRequest {
@@ -1726,7 +1727,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
         self.submit(run_key, Command::Terminate(request)).await
     }
 
@@ -1925,7 +1926,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
         let update = UpdateExecutionOptionsRequest {
             versioning_override,
             completion_callbacks: FieldChange::Unchanged,
@@ -2057,7 +2058,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
         self.submit(run_key, Command::Cancel(request)).await
     }
 
@@ -2071,7 +2072,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
         self.submit(run_key, Command::PauseWorkflow(request)).await
     }
 
@@ -2087,7 +2088,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
         self.submit(run_key, Command::UnpauseWorkflow(request))
             .await
     }
@@ -2118,7 +2119,7 @@ where
         Option<tokeira_kernel::ActivityOriginalOptions>,
     )> {
         let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
-            return Err(anyhow!("run not found while updating activity options"));
+            return Err(crate::KernelRejected(tokeira_kernel::Reject::MissingRun).into());
         };
         let original_options = if request.restore_original_options {
             self.original_activity_options(run_key, &state, &request.target)
@@ -2196,8 +2197,8 @@ where
             .await?;
 
         // A selected activity can finish before the lane applies the
-        // command. Return the last one actually restored in ID order.
-        // Duplicate commits have no image, so use the resolved selection.
+        // command. Return the last one actually restored in ID order. Only an
+        // applied command has an image to tell.
         let restored = original_options
             .into_iter()
             .rev()
@@ -2241,7 +2242,7 @@ where
     ) -> Result<CommitResult> {
         let original_options = if request.restore_original_options {
             let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
-                return Err(anyhow!("run not found while resetting activities"));
+                return Err(crate::KernelRejected(tokeira_kernel::Reject::MissingRun).into());
             };
             self.original_activity_options(run_key, &state, &request.target)
                 .await?
@@ -2348,7 +2349,13 @@ where
         // again, even if the pointer stayed put. Only a refused command can
         // safely re-enter resolution (service/history/api/signalwithstartworkflow/api.go:35-52,78-85
         // and service/history/api/multioperation/api.go:189-232 @ v1.32.0).
-        if !refused_by_closed_run(error) {
+        // A run deleted before the submission took no command either, and the
+        // policies then see what is left of the workflow.
+        let deleted = matches!(
+            error.downcast_ref::<crate::KernelRejected>(),
+            Some(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))
+        );
+        if !deleted && !refused_by_closed_run(error) {
             return Ok(false);
         }
         self.confirm_start_target(namespace_id, workflow_id, selected)
@@ -2647,10 +2654,10 @@ pub(crate) async fn run_records_request<R: RunRepository>(
 /// `service/history/workflow/mutable_state_impl.go:2584-2601, 5640-5643,
 /// 5717-5721, 5897-5917 @ v1.32.0`). A signal's request ID is not among them:
 /// Tokeira keeps signal IDs in the same map for Describe, so entries of the
-/// signaled event type are passed over. A signal that reused an attached ID
-/// has replaced that entry, and the start is then not deduplicated. An update
-/// that reused the start's own ID has replaced the start's entry, so that ID
-/// then answers `Some(false)`, as v1.32.0's does.
+/// signaled event type are passed over, and a signal that reused an attached or
+/// update ID has left that entry alone. An update that reused the start's own ID
+/// has replaced the start's entry, so that ID then answers `Some(false)`, as
+/// v1.32.0's does.
 ///
 /// `dedupe_run` is signal-with-start's, and names the run that call is itself
 /// creating. v1.32.0's signal-with-start signals a running workflow and

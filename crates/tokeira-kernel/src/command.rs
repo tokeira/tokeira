@@ -1028,7 +1028,7 @@ pub struct UpdateActivityOptionsRequest {
     /// Concrete retry eligibility times computed by the runtime for scheduled
     /// matches whose timers must be regenerated.
     pub reschedule_at: BTreeMap<String, OffsetDateTime>,
-    /// Caller-supplied request context for dedupe and tracing.
+    /// Caller-supplied request context for tracing. Its request ID is not recorded.
     pub request: RequestContext,
     /// Wall-clock time the command was accepted.
     pub now: OffsetDateTime,
@@ -1278,7 +1278,7 @@ pub struct PauseActivityRequest {
     pub identity: String,
     /// Human-readable reason for the pause.
     pub reason: String,
-    /// Caller-supplied request context for dedupe and tracing.
+    /// Caller-supplied request context for tracing. Its request ID is not recorded.
     pub request: RequestContext,
     /// Wall-clock time the command was accepted.
     pub now: OffsetDateTime,
@@ -1299,7 +1299,7 @@ pub struct UnpauseActivityRequest {
     /// Runtime-selected time at which scheduled matches become eligible for
     /// dispatch. Supplying the concrete time keeps jitter outside the kernel.
     pub dispatch_at: OffsetDateTime,
-    /// Caller-supplied request context for dedupe and tracing.
+    /// Caller-supplied request context for tracing. Its request ID is not recorded.
     pub request: RequestContext,
     /// Wall-clock time the command was accepted.
     pub now: OffsetDateTime,
@@ -1322,7 +1322,7 @@ pub struct ResetActivityRequest {
     pub original_options: BTreeMap<String, ActivityOriginalOptions>,
     /// Whether every selected activity must restore the options above.
     pub restore_original_options: bool,
-    /// Caller-supplied request context for dedupe and tracing.
+    /// Caller-supplied request context for tracing. Its request ID is not recorded.
     pub request: RequestContext,
     /// Wall-clock time the command was accepted.
     pub now: OffsetDateTime,

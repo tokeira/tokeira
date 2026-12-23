@@ -1354,6 +1354,9 @@ where
             workflow_id: state.workflow_id,
             run_id: Some(state.run_id),
         }),
-        LoadedRun::Absent => Err(anyhow!("run not found: {:?}", run_key)),
+        // The caller resolved the key, so the run has just been deleted.
+        LoadedRun::Absent => {
+            Err(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::MissingRun).into())
+        }
     }
 }

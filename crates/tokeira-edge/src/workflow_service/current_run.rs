@@ -15,13 +15,15 @@ use tokeira_runtime::{CurrentRunChanged, ResetPublicationConflict, lane::KernelR
 use tokeira_types::{RunKey, WorkflowId};
 use uuid::Uuid;
 
-use super::{EdgeError, EdgeResult, WorkflowService, parse_request_run_id};
+use super::{EdgeError, EdgeResult, WorkflowService, missing_execution, parse_request_run_id};
 
 /// Keep a closed refusal distinct until the pointer check. Other refusals
 /// can share its public status and text without permitting another attempt.
 pub(super) enum AttemptError {
     Failed(EdgeError),
     Closed(EdgeError),
+    /// The run was deleted after the call had found it.
+    Missing(EdgeError),
     Moved,
 }
 
@@ -44,14 +46,12 @@ impl AttemptError {
         map: impl FnOnce(anyhow::Error) -> EdgeError,
     ) -> Self {
         if error.is::<CurrentRunChanged>() {
-            Self::Moved
-        } else if matches!(
-            error.downcast_ref::<KernelRejected>(),
-            Some(KernelRejected(Reject::RunClosed(_)))
-        ) {
-            Self::Closed(map(error))
-        } else {
-            Self::Failed(map(error))
+            return Self::Moved;
+        }
+        match error.downcast_ref::<KernelRejected>() {
+            Some(KernelRejected(Reject::RunClosed(_))) => Self::Closed(map(error)),
+            Some(KernelRejected(Reject::MissingRun)) => Self::Missing(map(error)),
+            _ => Self::Failed(map(error)),
         }
     }
 }
@@ -154,6 +154,13 @@ impl WorkflowService {
                     target.confirm_closed().await?;
                     Err(AttemptError::Failed(error))
                 }
+                // A run deleted meanwhile answers as one that was never there:
+                // v1.32.0 loads it when it takes the lease, and then holds it
+                // (service/history/api/consistency_checker.go:236-300,
+                // common/persistence/execution_manager.go:474-481 @ v1.32.0).
+                Err(AttemptError::Missing(_)) => {
+                    Err(missing_execution(namespace, workflow_id, run_id).into())
+                }
                 result => result.map(|value| (key, value)),
             }
         })
@@ -206,7 +213,9 @@ impl WorkflowService {
             .await
             .map_err(|error| match error {
                 AttemptError::Moved => unavailable(),
-                AttemptError::Failed(error) | AttemptError::Closed(error) => error,
+                AttemptError::Failed(error)
+                | AttemptError::Closed(error)
+                | AttemptError::Missing(error) => error,
             })
     }
 
@@ -274,6 +283,38 @@ mod tests {
 
     use super::*;
     use crate::{grpc::deadline::within_deadline, workflow_service::tests::update_test_service};
+
+    // A run deleted after a call found it answers as one that isn't there, and
+    // names the run ID if the caller did
+    // (common/persistence/execution_manager.go:474-481 @ v1.32.0).
+    #[tokio::test]
+    async fn a_run_deleted_during_a_call_is_not_found() {
+        let (service, _runtime, _, workflow_id, run_id) = update_test_service().await.unwrap();
+        let run_id = run_id.0.to_string();
+        for named in [None, Some(run_id.as_str())] {
+            let error = service
+                .with_run("default", &workflow_id.0, named, |_| async {
+                    Err::<(), _>(anyhow::Error::new(KernelRejected(Reject::MissingRun)).into())
+                })
+                .await
+                .unwrap_err();
+            match named {
+                None => assert!(
+                    matches!(&error, EdgeError::WorkflowNotFound { workflow_id: id, .. }
+                        if *id == workflow_id.0),
+                    "{error:?}"
+                ),
+                Some(run_id) => assert!(
+                    matches!(&error, EdgeError::NotFound(message) if *message == format!(
+                        "workflow execution not found for workflow ID \"{}\" and run ID \"{run_id}\"",
+                        workflow_id.0
+                    )),
+                    "{error:?}"
+                ),
+            }
+            assert_eq!(error.status_code(), http::StatusCode::NOT_FOUND);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn client_delay_can_fit_when_history_delay_would_cross_the_deadline() {

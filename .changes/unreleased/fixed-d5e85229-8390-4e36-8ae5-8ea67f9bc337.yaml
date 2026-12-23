@@ -1,0 +1,5 @@
+kind: fixed
+body: A signal, cancellation, termination, pause or update of a run that is deleted while the call is being handled answers NOT_FOUND instead of an internal error.
+time: 2026-12-23T12:03:00+00:00
+custom:
+    Slice: d5e85229-8390-4e36-8ae5-8ea67f9bc337

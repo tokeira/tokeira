@@ -770,6 +770,28 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       creates or every replacement, and a start that attaches to a run which closes
       first, under a reuse policy that allows another run and under one that doesn't.
     - _Requirements: 21.9_
+  - [x] 25.9 Fail a workflow task that names an update again after it has rejected it, or
+    that rejects an update after the workflow's close has aborted it.
+    - DONE. Property 41 runs on the kernel, over sequences of up to four messages for an
+      update in each of its states, with the closing command at any place among them.
+    - _Requirements: 20.15_
+  - [x] 25.10 Keep no request id of a call on an activity.
+    - DONE. The kernel's properties find no record in any of the four commands' commits.
+      A check repeats the options update, pause, unpause and reset under one id, which the
+      run's start holds or nothing does, and then delivers a signal with that id.
+    - _Requirements: 21.10_
+  - [x] 25.11 Count no signal that a reset put into a closed run, and answer for a run that
+    is deleted while it is asked.
+    - DONE. A check resets a run whose signals lie before and after the fork, closes the
+      reset run and lets a later run use every id. Another deletes the run before each of
+      the search's reads, with and without its history, for both signal calls. An edge
+      check covers a call that names the run and one that doesn't.
+    - _Requirements: 21.7_
+  - [x] 25.12 Leave the entry of an attached start or an update alone when a signal has its
+    id, and let an update's further callbacks attach under a signal's id.
+    - DONE. Property 9's model also starts from an entry of each kind. A check retries the
+      attached start against its run and against a reset of it.
+    - _Requirements: 5.5, 5.6, 21.1_
 
 ## Task Dependency Graph
 
@@ -801,7 +823,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "13.1": [], "13.2": ["13.1"], "13.3": ["13.2"],
   "25.1": ["1.30"], "25.2": ["1.29"], "25.3": ["25.1"],
   "25.4": ["25.1"], "25.5": ["25.1"], "25.6": ["25.5"],
-  "25.7": [], "25.8": ["25.4"]
+  "25.7": [], "25.8": ["25.4"], "25.9": ["25.7"], "25.10": ["25.6"],
+  "25.11": ["25.5"], "25.12": ["25.5"]
 }
 ```
 

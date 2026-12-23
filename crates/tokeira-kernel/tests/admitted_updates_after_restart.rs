@@ -1083,7 +1083,7 @@ fn a_rejection_of_an_unknown_update_needs_its_request() {
 /// run (`update/update.go:522-534 @ v1.32.0`).
 #[test]
 fn a_message_after_the_close_records_nothing() {
-    let admitted = BTreeSet::from(["admitted".to_string(), "second".to_string()]);
+    let admitted = ["admitted", "second", "third"].map(String::from).into();
     let mut state = with_task(
         with_updates(open_state(), &admitted, &BTreeSet::new(), 1),
         WorkflowTaskType::Normal,
@@ -1139,7 +1139,7 @@ fn a_message_after_the_close_records_nothing() {
             accepted("unknown"),
             responded("unknown"),
             empty("unknown"),
-            requestless_rejection("second"),
+            requestless_rejection("third"),
             rejected("unheard"),
         ],
         0,

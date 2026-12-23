@@ -41,9 +41,14 @@ use crate::{
 /// claim. More than two of them at once is already unusual.
 const WRITE_ATTEMPTS: usize = 8;
 
-const SELECT_ROW: &str = "SELECT namespace_id, job_id, version, state, lease_owner, lease_epoch,
-            lease_expires_at, record_data, now() AS store_time
+pub(crate) const SELECT_ROW: &str = "SELECT namespace_id, job_id, version, state, lease_owner,
+            lease_epoch, lease_expires_at, record_data, now() AS store_time
      FROM tokeira_batch_operation
+     WHERE namespace_id = $1 AND job_key = $2";
+
+pub(crate) const UPDATE_ROW: &str = "UPDATE tokeira_batch_operation
+     SET version = $3, state = $4, lease_owner = $5, lease_epoch = $6,
+         lease_expires_at = $7, record_data = $8, updated_at = now()
      WHERE namespace_id = $1 AND job_key = $2";
 
 // The first condition gives the key range its start. The nil namespace holds no job, so it
@@ -58,7 +63,7 @@ const SCAN: &str = "SELECT namespace_id, job_id, version, state, lease_owner, le
 /// The running jobs that any node may take, from those on that have been free since `$1`.
 ///
 /// This names no column that `idx_batch_operation_running` doesn't have. With one more, the
-/// planner would read the whole table by its primary key for as long as it takes that for a
+/// planner could read the whole table by its primary key for as long as it takes that for a
 /// small one. The state is written out, not bound: only so can the planner see that the index
 /// has every row it needs.
 ///
@@ -163,22 +168,17 @@ impl DsqlBatchOperationRepository {
         key: &BatchOperationKey,
         columns: &BatchOperationColumns,
     ) -> Result<()> {
-        sqlx::query(
-            "UPDATE tokeira_batch_operation
-             SET version = $3, state = $4, lease_owner = $5, lease_epoch = $6,
-                 lease_expires_at = $7, record_data = $8, updated_at = now()
-             WHERE namespace_id = $1 AND job_key = $2",
-        )
-        .bind(key.namespace_id.0)
-        .bind(job_key(&key.job_id))
-        .bind(columns.version)
-        .bind(&columns.state)
-        .bind(&columns.lease_owner)
-        .bind(columns.lease_epoch)
-        .bind(columns.lease_expires_at)
-        .bind(&columns.record_data)
-        .execute(connection)
-        .await?;
+        sqlx::query(UPDATE_ROW)
+            .bind(key.namespace_id.0)
+            .bind(job_key(&key.job_id))
+            .bind(columns.version)
+            .bind(&columns.state)
+            .bind(&columns.lease_owner)
+            .bind(columns.lease_epoch)
+            .bind(columns.lease_expires_at)
+            .bind(&columns.record_data)
+            .execute(connection)
+            .await?;
         Ok(())
     }
 
@@ -257,9 +257,8 @@ impl DsqlBatchOperationRepository {
         let more = full || found.len() > limit;
         found.truncate(limit);
         let next = found.last().filter(|_| more).cloned();
-        // One read each, and no join: the planner could answer that with the whole table
-        // too. There is mostly nothing to read, and a node reads each job that it takes over
-        // again in any case.
+        // One read each, and no join. There is mostly nothing to read, and a node reads each
+        // job that it takes over again in any case.
         let mut rows = Vec::new();
         for position in &found {
             let row = sqlx::query(SELECT_ROW)

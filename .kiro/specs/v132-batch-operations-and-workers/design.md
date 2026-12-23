@@ -299,7 +299,7 @@ other.
   ones nor those that go on. One that was released has the time of the release. Each
   renewal and each page commit writes one entry of that index. The look takes only keys
   from it, and then reads each batch by its primary key. With one more column to look up,
-  DSQL's planner would read the whole table for as long as it takes that for a small one.
+  DSQL's planner could read the whole table for as long as it takes that for a small one.
   The node reads up to 100 batches at a time, without a pause, and takes over one after
   the other. Two nodes may find the same batch, and the store lets one of them have it. A
   batch is therefore found within about 31 seconds of its node's last renewal, hardly

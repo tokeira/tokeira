@@ -1,4 +1,4 @@
-//! What the looks for work read on a live cluster.
+//! What the looks for work read on a live cluster, and what other statements cost there.
 //!
 //! Every node sends these statements once a second, so each must read a few rows however many
 //! the table has. The planner is asked twice: with the statistics as they are after many rows
@@ -9,7 +9,13 @@
 use std::{fmt::Write as _, fs::OpenOptions, io::Write as _};
 
 use anyhow::Result;
-use sqlx::{AssertSqlSafe, PgPool, Postgres, QueryBuilder, postgres::PgArguments};
+use sqlx::{AssertSqlSafe, PgExecutor, PgPool, Postgres, QueryBuilder, postgres::PgArguments};
+
+/// How many entries the lowest step of a plan, the B-tree scan, reads at least if the range
+/// has them. It reads a page of so many and stops there. The step above it applies the limit,
+/// and nothing beyond that leaves the storage. A live cluster read 100 of 157 entries for a
+/// limit of 16, and 100 for one of 64.
+const BTREE_PAGE_ENTRIES: usize = 100;
 
 /// A look, and what its plan may read.
 pub(crate) struct Look<'a> {
@@ -21,7 +27,8 @@ pub(crate) struct Look<'a> {
     pub(crate) ranges: usize,
     /// The columns that bound each range.
     pub(crate) bounds: &'a [&'a str],
-    /// The most rows that a step may read.
+    /// The most rows that a step may return, at most [`BTREE_PAGE_ENTRIES`]. The B-tree scan
+    /// may return a page of those.
     pub(crate) limit: usize,
 }
 
@@ -57,18 +64,68 @@ impl Look<'_> {
             return Some("a range isn't in the order of the look");
         }
         let steps = lines(self.index);
-        let read: Vec<_> = steps.iter().filter_map(|line| actual_rows(line)).collect();
-        if read.len() < self.ranges || read.iter().any(|rows| *rows > self.limit) {
-            return Some("a step reads more rows than the limit");
+        let (lowest, others): (Vec<_>, Vec<_>) = steps
+            .into_iter()
+            .filter_map(|line| Some((line.contains("B-Tree Scan "), actual_rows(line)?)))
+            .partition(|(lowest, _)| *lowest);
+        // Each range has one of the lowest, and above it the two that the limit holds for.
+        if lowest.len() != self.ranges || others.len() != 2 * self.ranges {
+            return Some("a range has other steps than expected");
+        }
+        if others.iter().any(|(_, rows)| *rows > self.limit) {
+            return Some("a step returns more rows than the limit");
+        }
+        if lowest.iter().any(|(_, rows)| *rows > BTREE_PAGE_ENTRIES) {
+            return Some("a range is read further than one page");
         }
         None
     }
 }
 
-async fn explain(pool: &PgPool, sql: &str, arguments: PgArguments) -> Result<Vec<String>> {
-    let mut explain = QueryBuilder::<Postgres>::with_arguments("EXPLAIN ANALYZE ", arguments);
+async fn explain(
+    executor: impl PgExecutor<'_>,
+    how: &str,
+    sql: &str,
+    arguments: PgArguments,
+) -> Result<Vec<String>> {
+    let mut explain = QueryBuilder::<Postgres>::with_arguments(how, arguments);
     explain.push(sql);
-    Ok(explain.build_query_scalar().fetch_all(pool).await?)
+    Ok(explain.build_query_scalar().fetch_all(executor).await?)
+}
+
+fn plan_or_error(plan: Result<Vec<String>>) -> String {
+    match plan {
+        Ok(plan) => plan.join("\n"),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// Add `report` to the file that `TOKEIRA_LOOK_PLAN_OUTPUT` names, if it names one.
+fn keep(report: &str) -> Result<()> {
+    if let Some(path) = std::env::var_os("TOKEIRA_LOOK_PLAN_OUTPUT") {
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        file.write_all(report.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Run `statements` in one transaction, and keep what DSQL says each of them costs. That is an
+/// estimate in the units it bills, so it is there to be read, and no test depends on it: if
+/// DSQL doesn't explain a statement, its answer is kept instead.
+pub(crate) async fn keep_costs(
+    pool: &PgPool,
+    title: &str,
+    statements: Vec<(&str, PgArguments)>,
+) -> Result<()> {
+    let mut report = format!("\n{title}\n");
+    let mut tx = pool.begin().await?;
+    for (sql, arguments) in statements {
+        let plan = explain(&mut *tx, "EXPLAIN ANALYZE VERBOSE ", sql, arguments);
+        let plan = plan_or_error(plan.await);
+        writeln!(report, "\n{sql}\n{plan}")?;
+    }
+    tx.commit().await?;
+    keep(&report)
 }
 
 /// Check the plans of `looks` at `table`, before its statistics are renewed and after.
@@ -95,24 +152,19 @@ pub(crate) async fn check_looks(
         let state = format!("{table}, statistics renewed: {renewed}, estimated rows: {estimate}");
         writeln!(report, "\n{state}")?;
         for look in looks {
-            let plan = explain(pool, look.sql, (look.arguments)()?).await?;
+            let plan = explain(pool, "EXPLAIN ANALYZE ", look.sql, (look.arguments)()?).await?;
             if let Some(fault) = look.fault(&plan) {
                 faults.push(format!("{state}, {}: {fault}", look.index));
             }
             writeln!(report, "\n{}\n{}", look.sql, plan.join("\n"))?;
         }
         for sql in other_forms {
-            let plan = match explain(pool, sql, PgArguments::default()).await {
-                Ok(plan) => plan.join("\n"),
-                Err(error) => error.to_string(),
-            };
+            let plan = explain(pool, "EXPLAIN ANALYZE ", sql, PgArguments::default());
+            let plan = plan_or_error(plan.await);
             writeln!(report, "\nnot sent by any node: {sql}\n{plan}")?;
         }
     }
-    if let Some(path) = std::env::var_os("TOKEIRA_LOOK_PLAN_OUTPUT") {
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        file.write_all(report.as_bytes())?;
-    }
+    keep(&report)?;
     assert!(faults.is_empty(), "{faults:#?}\n{report}");
     Ok(())
 }
@@ -136,31 +188,48 @@ fn a_plan_that_reads_more_than_its_ranges_is_a_fault() {
     let scan = "->  Index Only Scan using idx_schedule_wake on tokeira_schedule  (cost=100.16..104.18 rows=1 width=59) (actual time=0.374..0.374 rows=16 loops=1)";
     let range = "Index Cond: ((wake_bucket = '2'::smallint) AND (wake_at <= now()))";
     let storage = "-> Storage Scan on idx_schedule_wake  (cost=100.16..104.18 rows=1 width=59 loops=1) (actual rows=16 loops=1)";
-    assert_eq!(fault(&[scan, range, storage]), None);
+    let lowest = "-> B-Tree Scan on idx_schedule_wake  (cost=100.14..104.15 rows=1 width=83 loops=1) (actual rows=100 loops=1)";
+    assert_eq!(fault(&[scan, range, storage, lowest]), None);
 
     let alone = "it doesn't read its ranges from the index alone";
     let whole_table = "->  Index Only Scan using tokeira_schedule_pkey on tokeira_schedule  (cost=100.14..115.73 rows=1 width=59) (actual time=0.886..10.532 rows=157 loops=1)";
     let looked_up = "->  Index Scan using idx_schedule_wake on tokeira_schedule  (cost=228.15..234.07 rows=96 width=59) (actual time=2.415..2.445 rows=16 loops=1)";
     for path in [whole_table, looked_up] {
-        assert_eq!(fault(&[path, range, storage]), Some(alone));
+        assert_eq!(fault(&[path, range, storage, lowest]), Some(alone));
     }
-    assert_eq!(fault(&[scan, scan, range, storage]), Some(alone));
+    assert_eq!(fault(&[scan, scan, range, storage, lowest]), Some(alone));
     assert_eq!(fault(&[]), Some(alone));
 
     let open = "Index Cond: (wake_bucket = '2'::smallint)";
-    assert_eq!(fault(&[scan, open, storage]), Some("a range is open"));
-    assert_eq!(fault(&[scan, storage]), Some("a range is open"));
+    for conditions in [&[scan, open, storage, lowest][..], &[scan, storage, lowest]] {
+        assert_eq!(fault(conditions), Some("a range is open"));
+    }
     assert_eq!(
-        fault(&[scan, range, "Rows Removed by Filter: 468", storage]),
+        fault(&[scan, range, "Rows Removed by Filter: 468", storage, lowest]),
         Some("the index can't test every condition")
     );
     assert_eq!(
-        fault(&["Sort Key: wake_at", scan, range, storage]),
+        fault(&["Sort Key: wake_at", scan, range, storage, lowest]),
         Some("a range isn't in the order of the look")
     );
-    let past_the_limit = "-> B-Tree Scan on idx_schedule_wake  (cost=100.16..104.18 rows=1 width=59 loops=1) (actual rows=157 loops=1)";
+    let other_steps = Some("a range has other steps than expected");
+    assert_eq!(fault(&[scan, range, lowest]), other_steps);
+    assert_eq!(fault(&[scan, range, storage]), other_steps);
+
+    // Only the lowest step may go past the limit, and not past its page.
+    let more = |line: &str, rows: &str, now: &str| {
+        let longer = line.replace(rows, now);
+        assert_ne!(longer, line);
+        longer
+    };
+    let returned = Some("a step returns more rows than the limit");
+    let longer = more(scan, "rows=16", "rows=17");
+    assert_eq!(fault(&[&longer, range, storage, lowest]), returned);
+    let longer = more(storage, "rows=16", "rows=17");
+    assert_eq!(fault(&[scan, range, &longer, lowest]), returned);
+    let longer = more(lowest, "rows=100", "rows=157");
     assert_eq!(
-        fault(&[scan, range, storage, past_the_limit]),
-        Some("a step reads more rows than the limit")
+        fault(&[scan, range, storage, &longer]),
+        Some("a range is read further than one page")
     );
 }

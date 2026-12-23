@@ -779,8 +779,8 @@ mod live {
     use super::*;
     use crate::dsql::{
         DsqlBatchOperationRepository, DsqlPoolConfig, DsqlStore, MigrationRunner, ReservoirConfig,
-        batch_operation::SELECT_UNHELD,
-        look_plan_tests::{Look, check_looks},
+        batch_operation::{SELECT_ROW, SELECT_UNHELD, UPDATE_ROW},
+        look_plan_tests::{Look, check_looks, keep_costs},
     };
 
     struct Dsql {
@@ -902,11 +902,46 @@ mod live {
          ORDER BY found.lease_expires_at, namespace_id, job_key",
     ];
 
-    // Among 4,000 finished jobs and 1,000 that nodes hold, the look for work reads only
-    // those of the 40 others that fit into its page. The index has none of the finished ones,
-    // and the held ones come after the present.
+    // Keeps what DSQL charges for a renewal, for a job with a small request and for one whose
+    // request fills its row. The request isn't written, but it is in the same row, and a node
+    // renews each job that it works every ten seconds.
+    async fn keep_renewal_costs(backend: &Dsql) -> Result<()> {
+        let error = anyhow::Error::from_boxed;
+        for bytes in [10, PART_BYTES - 1_000] {
+            let key = new_key("renewed");
+            // Bytes that nothing can compress.
+            let request = std::iter::repeat_with(Uuid::new_v4).flat_map(Uuid::into_bytes);
+            let new = batch(&key, "a", request.take(bytes).collect());
+            let mut row = create(&backend.repository, &new).await;
+            let claim = claim_of(&row);
+            assert!(row.lease.renew(&claim, row.store_time));
+            let columns = BatchOperationColumns::encode(&row)?;
+            let by_key = || {
+                let mut arguments = PgArguments::default();
+                arguments.add(key.namespace_id.0).map_err(error)?;
+                arguments.add(job_key(&key.job_id)).map_err(error)?;
+                anyhow::Ok(arguments)
+            };
+            let mut update = by_key()?;
+            update.add(columns.version).map_err(error)?;
+            update.add(&columns.state).map_err(error)?;
+            update.add(&columns.lease_owner).map_err(error)?;
+            update.add(columns.lease_epoch).map_err(error)?;
+            update.add(columns.lease_expires_at).map_err(error)?;
+            update.add(&columns.record_data).map_err(error)?;
+            let title = format!("a renewal of a batch whose request has {bytes} bytes");
+            let statements = vec![(SELECT_ROW, by_key()?), (UPDATE_ROW, update)];
+            keep_costs(&backend.pool, &title, statements).await?;
+        }
+        Ok(())
+    }
+
+    // Among 4,000 finished jobs and 1,000 that nodes hold, the look for work reads only a
+    // page of the 1,000 others. The index has none of the finished ones, and the held ones
+    // come after the present.
     async fn plan_contract(backend: &Dsql) -> Result<()> {
         const LIMIT: usize = 16;
+        const UNHELD: usize = 1_000;
         let namespace_id = NamespaceId::new();
         let now = OffsetDateTime::now_utc();
         let mut held = new_row(&batch(&new_key("planned"), "a", Vec::new()), now);
@@ -917,18 +952,18 @@ mod live {
         held.lease.holder.as_mut().unwrap().expires_at = now + Duration::hours(1);
         let [held, unheld, finished] =
             [&held, &unheld, &finished].map(|row| BatchOperationColumns::encode(row).unwrap());
-        for block in 0..11 {
+        for block in 0..12 {
             let mut insert = QueryBuilder::<Postgres>::new(
                 "INSERT INTO tokeira_batch_operation
                  (namespace_id, job_key, job_id, incarnation, version, state, lease_owner,
                   lease_epoch, lease_expires_at, request_data, record_data) ",
             );
-            let (columns, rows) = match block {
-                0..8 => (&finished, 500),
-                8..10 => (&held, 500),
-                _ => (&unheld, 40),
+            let columns = match block {
+                0..8 => &finished,
+                8..10 => &held,
+                _ => &unheld,
             };
-            insert.push_values(0..rows, |mut row, index| {
+            insert.push_values(0..500, |mut row, index| {
                 let job_id = format!("{block:02}-{index}");
                 // More than a page of them became free at the same moment.
                 let earlier = Duration::minutes(1 + index / 20);
@@ -979,8 +1014,8 @@ mod live {
 
         let (mut found, _) = super::unheld(backend, LIMIT).await;
         found.retain(|key| key.namespace_id == namespace_id);
-        assert_eq!(found.len(), 40);
-        for block in 0..11 {
+        assert_eq!(found.len(), UNHELD);
+        for block in 0..12 {
             sqlx::query(
                 "DELETE FROM tokeira_batch_operation
                  WHERE namespace_id = $1 AND job_id >= $2 AND job_id < $3",
@@ -1019,6 +1054,7 @@ mod live {
         contract(&backend).await;
         race_contract(&backend).await;
         plan_contract(&backend).await?;
+        keep_renewal_costs(&backend).await?;
         backend.pool.close().await;
         store.shutdown().await?;
         Ok(())

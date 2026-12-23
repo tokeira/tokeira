@@ -1181,9 +1181,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       has been tried, and behind 16 that a node drives and has requests for. Of 65
       requests it finds the 64 that wait the longest. On DSQL it checks the plans of both
       looks: one range of `idx_schedule_wake` for each bucket and one of
-      `idx_schedule_asked`, read from the index alone, with no filter, and no step that
-      reads more rows than its limit. It does so before the planner's statistics are
-      renewed and after.
+      `idx_schedule_asked`, read from the index alone, with no filter. No step returns more
+      rows than its limit, and none reads more than one page of the index. It does so before
+      the planner's statistics are renewed and after.
       `a_schedule_that_can_not_be_read_is_put_off_and_not_claimed` checks the minute, and
       `a_schedule_comes_due_by_itself_when_its_node_dies` the end of a lease that nobody
       gave up. The live run does the same against the clock of a cluster.

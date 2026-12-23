@@ -1231,15 +1231,25 @@ mod live {
         }
     }
 
-    /// How long after `now` a row of [`plan_contract`] is due. Each bucket has 625 rows. The
-    /// first has none that is due, the second five, and the others over a hundred. The rest
-    /// come due later or never.
+    /// The bucket of a row of [`plan_contract`] and its turn there. Each bucket has 625 of the
+    /// first 10,000 rows, and the third has the last 1,000 too.
+    fn planned_place(row: i64) -> (i64, i64) {
+        if row < 10_000 {
+            (row % 16, row / 16)
+        } else {
+            (2, row)
+        }
+    }
+
+    /// How long after `now` a row of [`plan_contract`] is due. The first bucket has none that
+    /// is due, the second five, the third over a thousand and the others over a hundred. The
+    /// rest come due later or never.
     fn planned_wake(row: i64) -> Option<Duration> {
-        let (turn, bucket) = (row / 16, row % 16);
+        let (bucket, turn) = planned_place(row);
         let due = match bucket {
             0 => false,
             1 => turn < 5,
-            _ => turn % 4 == 0,
+            _ => turn % 4 == 0 || row >= 10_000,
         };
         if due {
             Some(-Duration::minutes(1) - Duration::seconds(turn))
@@ -1248,11 +1258,11 @@ mod live {
         }
     }
 
-    /// Whether a row of [`plan_contract`] has a request for its node, which has more of them
-    /// than one look finds. They are in the first bucket and never due.
+    /// Whether a row of [`plan_contract`] has a request for its node, which has 313 of them.
+    /// They are in the first bucket and never due.
     fn planned_request(row: i64) -> bool {
-        let (turn, bucket) = (row / 16, row % 16);
-        bucket == 0 && turn % 2 == 0 && turn < 200
+        let (bucket, turn) = planned_place(row);
+        bucket == 0 && turn % 2 == 0
     }
 
     /// Two ways to the versions of the schedules that are due, which the index doesn't have.
@@ -1269,7 +1279,7 @@ mod live {
          ORDER BY found.wake_at",
     ];
 
-    // Among 10,000 schedules, a look reads one short range of the index for each bucket. It
+    // Among 11,000 schedules, a look reads one short range of the index for each bucket. It
     // ends at the present, or a bucket whose schedules come due later would be read whole. It
     // reads one more for the node's own schedules.
     async fn plan_contract(backend: &Dsql) -> Result<()> {
@@ -1277,7 +1287,7 @@ mod live {
         let namespace_id = NamespaceId::new();
         let now = OffsetDateTime::now_utc();
         let later = now + Duration::hours(1);
-        for block in 0..20 {
+        for block in 0..22 {
             let mut insert = QueryBuilder::<Postgres>::new(
                 "INSERT INTO tokeira_schedule
                  (namespace_id, schedule_id, schedule_key, version, conflict_token, wake_bucket,
@@ -1293,7 +1303,7 @@ mod live {
                     .push_bind(Uuid::new_v4())
                     .push_bind(1i64)
                     .push_bind(1i64)
-                    .push_bind((number % 16) as i16)
+                    .push_bind(planned_place(number).0 as i16)
                     .push_bind(if asked { Some(later) } else { wake_at })
                     .push_bind(asked.then_some("a"))
                     .push_bind(asked.then_some(later))
@@ -1343,7 +1353,7 @@ mod live {
         let due = found("nobody").await?;
         assert_eq!(due, 5 + 14 * SCHEDULE_DUE_PER_BUCKET);
         assert_eq!(found("a").await?, SCHEDULE_ASKED_LIMIT + due);
-        for block in 0..20 {
+        for block in 0..22 {
             sqlx::query(
                 "DELETE FROM tokeira_schedule
                  WHERE namespace_id = $1 AND schedule_id >= $2 AND schedule_id < $3",

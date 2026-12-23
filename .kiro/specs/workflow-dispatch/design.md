@@ -681,7 +681,7 @@ cold load. Token minting, heartbeat and activity completion paths already holdin
 state derive the home directly. The run hash remains a local-lane routing input; processing spans record the
 execution home when state becomes available, without another load. The regressions exercise start,
 delivery and completion with only the execution home held, distinct non-zero epochs,
-and activity heartbeat/completion. A token's epoch decides no reply: a home
+and activity heartbeat/completion. An older epoch in a token decides no reply: a home
 reacquired at epoch 18 accepts workflow completions, activity completions and
 heartbeats minted at epoch 17, and refuses each once its task is answered. Between
 the two acquisitions the same replies answer `NotShardOwner` and change nothing

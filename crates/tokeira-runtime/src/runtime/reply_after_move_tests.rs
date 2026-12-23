@@ -507,33 +507,78 @@ async fn a_workflow_task_reply_from_before_a_move_is_accepted_once() {
     }
 }
 
-/// Send the update that [`admit`] sent, as its caller does again, and wait for
-/// its outcome.
+fn execution(task: &StartedWorkflowTask) -> ExecutionRef {
+    ExecutionRef {
+        namespace_id: task.origin.namespace_id,
+        workflow_id: task.workflow_id.clone(),
+        run_id: Some(task.run_id),
+    }
+}
+
+fn update() -> AdmittedUpdateRequest {
+    AdmittedUpdateRequest::new(
+        "update".to_string(),
+        "handler".to_string(),
+        Payloads::default(),
+    )
+}
+
+/// Send the update that [`admit`] sends, and wait until it has completed.
+async fn send_update(
+    node: &Node,
+    task: &StartedWorkflowTask,
+) -> Result<crate::UpdateLifecycleSnapshot> {
+    node.update_workflow(
+        execution(task),
+        update(),
+        RequestContext {
+            request_id: RequestId(uuid::Uuid::new_v4().to_string()),
+            ..request()
+        },
+        Duration::seconds(30),
+        crate::UpdateWaitPolicy::Completed,
+        0,
+        false,
+    )
+    .await
+}
+
+/// Send the update again, as its caller does, and return its outcome.
 async fn ask_again(node: &Node, task: &StartedWorkflowTask) -> crate::UpdateOutcome {
-    let answer = node
-        .update_workflow(
-            ExecutionRef {
-                namespace_id: task.origin.namespace_id,
-                workflow_id: task.workflow_id.clone(),
-                run_id: Some(task.run_id),
-            },
-            AdmittedUpdateRequest::new(
-                "update".to_string(),
-                "handler".to_string(),
-                Payloads::default(),
-            ),
-            RequestContext {
-                request_id: RequestId(uuid::Uuid::new_v4().to_string()),
-                ..request()
-            },
-            Duration::seconds(30),
-            crate::UpdateWaitPolicy::Completed,
-            0,
-            false,
-        )
-        .await
-        .unwrap();
+    let answer = send_update(node, task).await.unwrap();
     answer.outcome.expect("the update's outcome")
+}
+
+fn update_accepted() -> WorkflowCommand {
+    WorkflowCommand::ProtocolMessage {
+        message_id: "accept".into(),
+        body: UpdateProtocolBody::Accepted {
+            update_id: "update".into(),
+            accepted_request: Some(update()),
+            sequencing_event_id: 1,
+        },
+    }
+}
+
+fn update_completed() -> WorkflowCommand {
+    WorkflowCommand::ProtocolMessage {
+        message_id: "complete".into(),
+        body: UpdateProtocolBody::Completed {
+            update_id: "update".into(),
+            result: payloads("result"),
+            failure: None,
+            identity: String::new(),
+            meta_update_id: Some("update".into()),
+        },
+    }
+}
+
+fn assert_update_completed(outcome: &crate::UpdateOutcome, case: &str) {
+    assert!(
+        matches!(outcome, crate::UpdateOutcome::Completed { result, .. }
+            if *result == payloads("result")),
+        "{case}: {outcome:?}"
+    );
 }
 
 /// A speculative task is stored with its run, so its reply is accepted after a
@@ -567,52 +612,22 @@ async fn a_speculative_task_from_before_a_move_completes_its_update() {
         );
         let (owner, _) = nodes.moved(back).await;
         let mut reply = completion(&task, false);
-        reply.commands = vec![
-            WorkflowCommand::ProtocolMessage {
-                message_id: "accept".into(),
-                body: UpdateProtocolBody::Accepted {
-                    update_id: "update".into(),
-                    accepted_request: Some(AdmittedUpdateRequest::new(
-                        "update".to_string(),
-                        "handler".to_string(),
-                        Payloads::default(),
-                    )),
-                    sequencing_event_id: 1,
-                },
-            },
-            WorkflowCommand::ProtocolMessage {
-                message_id: "complete".into(),
-                body: UpdateProtocolBody::Completed {
-                    update_id: "update".into(),
-                    result: payloads("result"),
-                    failure: None,
-                    identity: String::new(),
-                    meta_update_id: Some("update".into()),
-                },
-            },
-        ];
-        let expected = |outcome: &crate::UpdateOutcome| {
-            assert!(
-                matches!(outcome, crate::UpdateOutcome::Completed { result, .. }
-                    if *result == payloads("result")),
-                "{case}: {outcome:?}"
-            );
-        };
+        reply.commands = vec![update_accepted(), update_completed()];
         let before = nodes.state(task.run_key).await.transition_seq;
         let caller = async {
             if waiting {
-                expected(&ask_again(owner, &task).await);
+                assert_update_completed(&ask_again(owner, &task).await, &case);
             }
         };
         let worker = async {
-            // The caller waits before the reply arrives. A node that never held
-            // the update admits it again first; the one that admitted it still
-            // has it, and the caller joins it without a write.
+            // The caller waits before the reply arrives. The owner admits the
+            // update again first, also where it was admitted before: a node
+            // forgets its updates with its home.
             while waiting
                 && (!owner
                     .update_registry
                     .has_waiting_caller(task.run_key, "update")
-                    || (!back && nodes.state(task.run_key).await.transition_seq == before))
+                    || nodes.state(task.run_key).await.transition_seq == before)
             {
                 tokio::task::yield_now().await;
             }
@@ -648,9 +663,172 @@ async fn a_speculative_task_from_before_a_move_completes_its_update() {
         assert_eq!((accepted, completed), (1, 1), "{case}");
         let repeated = owner.complete_workflow_task(reply).await.map(|_| ());
         assert_workflow_task_gone(repeated, &case);
-        expected(&ask_again(owner, &task).await);
+        assert_update_completed(&ask_again(owner, &task).await, &case);
         assert_eq!(nodes.history(task.run_key).await, history, "{case}");
         assert_eq!(nodes.state(task.run_key).await, state, "{case}");
+    }
+}
+
+/// Bring a run on `a` past its first workflow task, so that its next one is
+/// whatever a caller asks for. Returns the task that is done.
+async fn idle_run(nodes: &Nodes) -> (QueueKey, StartedWorkflowTask) {
+    let queue = start(&nodes.a).await;
+    let first = workflow_task(&nodes.a, &queue).await;
+    TaskReply::Completed.send(&nodes.a, &first).await.unwrap();
+    (queue, first)
+}
+
+/// An update that another node decided is never refused by the node that admitted
+/// it. Its first caller, who still waits there when the home leaves, is told to
+/// ask again, and gets the stored outcome even from that node when the home is
+/// back.
+#[tokio::test]
+async fn a_caller_from_before_a_move_learns_the_outcome_stored_elsewhere() {
+    let nodes = Nodes::new(false).await;
+    let (queue, run) = idle_run(&nodes).await;
+    let caller = send_update(&nodes.a, &run);
+    let steps = async {
+        let task = workflow_task(&nodes.a, &queue).await;
+        hand_over(&nodes.a, &nodes.b).await;
+        let mut reply = completion(&task, false);
+        reply.commands = vec![update_accepted(), update_completed()];
+        nodes.b.complete_workflow_task(reply).await.unwrap();
+        hand_over(&nodes.b, &nodes.a).await;
+        nodes.a.submit(run.run_key, signal()).await.unwrap();
+        let next = workflow_task(&nodes.a, &queue).await;
+        TaskReply::Completed.send(&nodes.a, &next).await.unwrap();
+    };
+    let (answer, ()) = tokio::time::timeout(WAIT, async { tokio::join!(caller, steps) })
+        .await
+        .expect("an answer to the first caller");
+    let error = answer.expect_err("the first caller");
+    assert!(error.is::<crate::UpdateAbortedByServer>(), "{error:?}");
+    assert_update_completed(&ask_again(&nodes.a, &run).await, "asked again");
+}
+
+/// How a home leaves the node that callers wait at.
+#[derive(Clone, Copy, Debug)]
+enum Departure {
+    /// The node gives it up.
+    GivenUp,
+    /// The node learns that it lost the lease.
+    LeaseLost,
+    /// The node lost the lease and takes a new one before it noticed.
+    TakenAnew,
+}
+
+impl Departure {
+    const ALL: [Self; 3] = [Self::GivenUp, Self::LeaseLost, Self::TakenAnew];
+
+    async fn leave_a(self, nodes: &Nodes) {
+        match self {
+            Self::GivenUp => MembershipShardLifecycle::relinquish_shard(&nodes.a, HOME)
+                .await
+                .unwrap(),
+            Self::LeaseLost => {
+                let held = epoch(&nodes.a).unwrap();
+                nodes.taken_over().await;
+                let owner = nodes.a.shard_owner.read().unwrap();
+                owner.cancel_lost_acquisition(HOME, held);
+            }
+            Self::TakenAnew => {
+                nodes.taken_over().await;
+                hand_over(&nodes.b, &nodes.a).await;
+            }
+        }
+    }
+}
+
+/// A caller who waits for an update when its home leaves is answered at once, not
+/// when its time is up. An accepted update is in history, so its caller gets that
+/// stage; any other caller is told to ask again.
+#[tokio::test]
+async fn an_update_caller_is_answered_when_the_home_leaves() {
+    for departure in Departure::ALL {
+        for accepted in [false, true] {
+            let case = format!("{departure:?}, accepted {accepted}");
+            let nodes = Nodes::new(false).await;
+            let (queue, run) = idle_run(&nodes).await;
+            let caller = send_update(&nodes.a, &run);
+            let steps = async {
+                let task = workflow_task(&nodes.a, &queue).await;
+                if accepted {
+                    let mut reply = completion(&task, false);
+                    reply.commands = vec![update_accepted()];
+                    nodes.a.complete_workflow_task(reply).await.unwrap();
+                }
+                departure.leave_a(&nodes).await;
+            };
+            let (answer, ()) = tokio::time::timeout(WAIT, async { tokio::join!(caller, steps) })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: no answer"));
+            if accepted {
+                let answer = answer.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                assert_eq!(answer.stage, UpdateLifecycleStage::Accepted, "{case}");
+                assert_eq!(answer.outcome, None, "{case}");
+            } else {
+                let error = answer.expect_err(&case);
+                assert!(
+                    error.is::<crate::UpdateAbortedByServer>(),
+                    "{case}: {error:?}"
+                );
+            }
+            assert!(
+                !nodes
+                    .a
+                    .update_registry
+                    .contains_registered_update(run.run_key, "update"),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// A buffered query waits for a workflow task that only the home's owner
+/// completes. Its caller is told to ask again when the home leaves, whether the
+/// query is still in the buffer or already with the task that a worker runs. A
+/// node without the home buffers none.
+#[tokio::test]
+async fn a_buffered_query_is_answered_when_the_home_leaves() {
+    let ask = async |node: &Node, run: &StartedWorkflowTask| {
+        let (query, arguments) = ("query".to_string(), Payloads::default());
+        node.query_workflow(execution(run), query, arguments, Duration::seconds(30))
+            .await
+            .map(|_| ())
+    };
+    for departure in Departure::ALL {
+        for with_task in [false, true] {
+            let case = format!("{departure:?}, with the task {with_task}");
+            let nodes = Nodes::new(false).await;
+            let (queue, run) = idle_run(&nodes).await;
+            nodes.a.submit(run.run_key, signal()).await.unwrap();
+            workflow_task(&nodes.a, &queue).await;
+            let queries = nodes.a.buffered_queries();
+            let steps = async {
+                while !queries.has_buffered(run.run_key) {
+                    tokio::task::yield_now().await;
+                }
+                // The task takes the query out of the buffer, and holds its
+                // answer's sender until the worker replies.
+                let taken = with_task.then(|| queries.drain_all(run.run_key));
+                departure.leave_a(&nodes).await;
+                taken
+            };
+            let asked = async { tokio::join!(ask(&nodes.a, &run), steps) };
+            let (answer, _taken) = tokio::time::timeout(WAIT, asked)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: no answer"));
+            let error = answer.expect_err(&case);
+            assert!(
+                error.is::<crate::BufferedQueryCleared>(),
+                "{case}: {error:?}"
+            );
+            assert!(!queries.has_buffered(run.run_key), "{case}");
+            if !matches!(departure, Departure::TakenAnew) {
+                let case = format!("{case}, asked again");
+                assert_not_owner(ask(&nodes.a, &run).await, &case);
+            }
+        }
     }
 }
 
@@ -702,6 +880,104 @@ async fn a_second_copy_of_a_reply_answers_no_later_activity() {
             .send(owner, &again.token)
             .await
             .unwrap();
+    }
+}
+
+/// A reset starts an activity again at attempt 1 under its scheduled event, so
+/// v1.32.0's checks can't tell the new first attempt from the old one: a late
+/// reply to the old one is recorded while the new one runs, and the new one's own
+/// reply is refused (service/history/workflow/activity.go:319,
+/// service/history/api/activity_util.go:58-80 @ v1.32.0). Before a worker has
+/// started the new attempt, the late reply is refused.
+#[tokio::test]
+async fn a_late_reply_answers_the_attempt_that_a_reset_started() {
+    for moved in [false, true] {
+        let nodes = Nodes::new(false).await;
+        let (queue, first) = running_activity(&nodes.a, true).await;
+        let owner = if moved {
+            nodes.moved(false).await.0
+        } else {
+            &nodes.a
+        };
+        ActivityReply::Failed
+            .send(owner, &first.token)
+            .await
+            .unwrap();
+        assert_eq!(
+            nodes.state(first.run_key).await.activities[ACTIVITY].attempt,
+            2
+        );
+        let reset = ResetActivitiesRequest {
+            target: ActivityControlTarget::Id(ACTIVITY.into()),
+            reset_heartbeat: false,
+            keep_paused: false,
+            jitter: None,
+            restore_original_options: false,
+            request: request(),
+            now: OffsetDateTime::now_utc(),
+        };
+        owner.reset_activities(first.run_key, reset).await.unwrap();
+        for late in ACTIVITY_REPLIES {
+            let case = format!("{late:?} before the new start, moved {moved}");
+            assert_activity_gone(late.send(owner, &first.token).await, &case);
+        }
+
+        let again = activity_task(owner, &queue).await;
+        assert_eq!(
+            (again.token.schedule_event_id, again.token.attempt),
+            (first.token.schedule_event_id, first.token.attempt)
+        );
+        ActivityReply::Completed
+            .send(owner, &first.token)
+            .await
+            .unwrap();
+        let case = format!("the new attempt's reply, moved {moved}");
+        let answer = ActivityReply::Completed.send(owner, &again.token).await;
+        assert_activity_gone(answer, &case);
+        let completed = count(&nodes.history(first.run_key).await, |kind| {
+            matches!(kind, HistoryEventKind::ActivityTaskCompleted { .. })
+        });
+        assert_eq!(completed, 1, "moved {moved}");
+    }
+}
+
+/// A reply that a workflow task failed must name the attempt that runs, as a
+/// completion must (service/history/api/respondworkflowtaskfailed/api.go:61-69 @
+/// v1.32.0), whether the failure starts another attempt or ends the run.
+#[tokio::test]
+async fn a_failed_task_reply_names_the_running_attempt() {
+    for cause in [
+        WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
+        WorkflowTaskFailedCause::GrpcMessageTooLarge,
+    ] {
+        let nodes = Nodes::new(false).await;
+        let queue = start(&nodes.a).await;
+        let first = workflow_task(&nodes.a, &queue).await;
+        TaskReply::Failed.send(&nodes.a, &first).await.unwrap();
+        let task = workflow_task(&nodes.a, &queue).await;
+        assert_eq!(task.token.attempt, 2);
+        let before = nodes.state(task.run_key).await;
+        let fail = async |attempt: u32| {
+            let token = WorkflowTaskToken {
+                attempt,
+                ..task.token.clone()
+            };
+            let (cause, now) = (cause.clone(), OffsetDateTime::now_utc());
+            nodes
+                .a
+                .fail_workflow_task(token, cause, None, worker(), request(), now)
+                .await
+        };
+        for attempt in [1, 3] {
+            let case = format!("{cause:?}, attempt {attempt}");
+            assert_workflow_task_gone(fail(attempt).await.map(|_| ()), &case);
+            assert_eq!(nodes.state(task.run_key).await, before, "{case}");
+        }
+        let failed = fail(2).await.unwrap();
+        assert!(
+            matches!(failed, CommitResult::Applied { .. }),
+            "{cause:?}: {failed:?}"
+        );
     }
 }
 
@@ -860,9 +1136,55 @@ async fn an_owner_that_lost_its_home_records_no_reply() {
     }
 }
 
+/// A token with a newer epoch than its node holds the home at was given out by a
+/// later owner. The node answers for no such task, running or gone, though it
+/// hasn't noticed its loss and a refusal would write nothing. It learns that loss
+/// from its lease, not from a client's token.
+#[tokio::test]
+async fn a_token_from_a_later_owner_shows_that_the_home_moved() {
+    let nodes = Nodes::new(false).await;
+    let (activities, _) = scheduled_activity(&nodes.a, true).await;
+    let queue = start(&nodes.a).await;
+    let held = epoch(&nodes.a).unwrap();
+    nodes.taken_over().await;
+    let activity = activity_task(&nodes.b, &activities).await;
+    let task = workflow_task(&nodes.b, &queue).await;
+    let refused = |answer: Result<()>, case: &str| {
+        let error = answer.expect_err(case);
+        assert_eq!(
+            error.downcast_ref::<NotShardOwner>(),
+            Some(&NotShardOwner::local(HOME, held)),
+            "{case}: {error:?}"
+        );
+    };
+    for gone in [false, true] {
+        if gone {
+            ActivityReply::Completed
+                .send(&nodes.b, &activity.token)
+                .await
+                .unwrap();
+            TaskReply::Completed.send(&nodes.b, &task).await.unwrap();
+        }
+        for reply in ACTIVITY_REPLIES {
+            let case = format!("{reply:?}, gone {gone}");
+            refused(reply.send(&nodes.a, &activity.token).await, &case);
+        }
+        for reply in [
+            TaskReply::Completed,
+            TaskReply::Failed,
+            TaskReply::BadCommand,
+        ] {
+            let case = format!("{reply:?}, gone {gone}");
+            refused(reply.send(&nodes.a, &task).await, &case);
+        }
+        assert!(nodes.a.shard_owner.read().unwrap().is_active(HOME));
+    }
+}
+
 /// A node that lost its home still has the run as it was then, without the task
 /// that the new owner started. It must not call that task gone, because a worker
-/// told so drops its result.
+/// told so drops its result. The tokens here carry an epoch that shows nothing,
+/// so the node has only the stored state to go by.
 #[tokio::test]
 async fn a_former_owner_calls_no_running_task_gone() {
     for reply in [
@@ -874,7 +1196,8 @@ async fn a_former_owner_calls_no_running_task_gone() {
         let nodes = Nodes::new(false).await;
         let queue = start(&nodes.a).await;
         nodes.taken_over().await;
-        let task = workflow_task(&nodes.b, &queue).await;
+        let mut task = workflow_task(&nodes.b, &queue).await;
+        task.token.shard_epoch = ShardEpoch::ZERO;
         assert_not_owner(reply.send(&nodes.a, &task).await, &case);
         let pending = nodes.state(task.run_key).await.pending_workflow_task;
         assert_eq!(
@@ -892,7 +1215,8 @@ async fn a_former_owner_calls_no_running_task_gone() {
         let nodes = Nodes::new(false).await;
         let (queue, _) = scheduled_activity(&nodes.a, true).await;
         nodes.taken_over().await;
-        let task = activity_task(&nodes.b, &queue).await;
+        let mut task = activity_task(&nodes.b, &queue).await;
+        task.token.shard_epoch = ShardEpoch::ZERO;
         let before = nodes.state(task.run_key).await;
         assert_not_owner(reply.send(&nodes.a, &task.token).await, &case);
         assert_eq!(nodes.state(task.run_key).await, before, "{case}");

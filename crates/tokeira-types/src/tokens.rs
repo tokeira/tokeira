@@ -8,11 +8,10 @@
 //!
 //! The shard epoch takes no part in that decision. The run's shard can move to
 //! another node while a worker holds the task, and v1.32.0 accepts the reply
-//! there. The shard clock in its own tokens refuses no reply: it only shows a
-//! node that it no longer owns the shard
-//! (service/history/api/consistency_checker.go:201-226 @ v1.32.0). Here the lease
-//! that fences the commit keeps such a node from recording the reply. The field
-//! stays, filled with the epoch of the start, because 0.9.1 reads it: both
+//! there. An epoch newer than the one a node holds its lease at only shows that
+//! node that it no longer owns the shard, as the shard clock in v1.32.0's tokens
+//! does (service/history/api/consistency_checker.go:201-226 @ v1.32.0). It then
+//! asks the worker to send the reply again. 0.9.1 reads the field too: both
 //! releases serve one store during an upgrade, and each gets the tokens the
 //! other issued.
 
@@ -26,9 +25,9 @@ use crate::{LogicalTaskSeq, RunKey, ShardEpoch};
 /// Workflow-task tokens carry enough information for the
 /// server to reject stale completions after retries or
 /// delayed network delivery. When a worker completes a
-/// workflow task it echoes this token back; the kernel
-/// accepts the completion only for the run's started task
-/// of this sequence, started event, and attempt.
+/// workflow task, or reports that it failed, it echoes this
+/// token back; the reply is accepted only for the run's
+/// started task of this sequence, started event, and attempt.
 ///
 /// See `docs/architecture/010-history-as-authority.md` for
 /// the fencing model that relies on these tokens.
@@ -45,8 +44,9 @@ pub struct WorkflowTaskToken {
     /// One-based attempt counter for this task. Incremented
     /// on each retry of the same logical task.
     pub attempt: u32,
-    /// Shard epoch at the time the task was dispatched, which
-    /// no reply is judged by (see the module documentation).
+    /// Shard epoch at the time the task was dispatched. It never
+    /// decides whether the token still names its task (see the
+    /// module documentation).
     pub shard_epoch: ShardEpoch,
 }
 
@@ -67,8 +67,9 @@ pub struct ActivityTaskToken {
     pub schedule_event_id: i64,
     /// One-based attempt counter. Incremented on each retry.
     pub attempt: u32,
-    /// Shard epoch at the time the task was dispatched, which
-    /// no reply is judged by (see the module documentation).
+    /// Shard epoch at the time the task was dispatched. It never
+    /// decides whether the token still names its task (see the
+    /// module documentation).
     pub shard_epoch: ShardEpoch,
 }
 

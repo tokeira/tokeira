@@ -607,22 +607,22 @@ impl LaneHandle {
         command: Command,
         successor_plan: Option<SuccessorPlan>,
     ) -> Result<CommitResult> {
-        self.submit_with_completion_check(run_key, command, successor_plan, None)
+        self.submit_with_workflow_check(run_key, command, successor_plan, None)
             .await
     }
 
-    /// Retain the original wire deployment form across retries. A legacy
-    /// deployment and versioned options can translate to the same version.
-    pub(crate) async fn submit_with_completion_check(
+    /// Submit a command with the check its lane repeats on every run image it
+    /// applies the command to.
+    pub(crate) async fn submit_with_workflow_check(
         &self,
         run_key: RunKey,
         command: Command,
         successor_plan: Option<SuccessorPlan>,
-        deployment: Option<crate::CompletionDeployment>,
+        check: Option<WorkflowCheck>,
     ) -> Result<CommitResult> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let mut message = LaneMessage::new(self.lane_id, run_key, command, reply_tx);
-        message.workflow_check = deployment.map(WorkflowCheck::Completion);
+        message.workflow_check = check;
         message.successor_plan = successor_plan;
         self.send(message, reply_rx).await
     }
@@ -770,7 +770,13 @@ pub(crate) enum WorkflowCheck {
     /// Recheck the prepared worker routing decision.
     Start(Box<crate::runtime::workflow_task::WorkflowStartCheck>),
     /// Recheck the worker before applying its commands or publishing any effects.
+    /// The original wire deployment form is kept across retries: a legacy
+    /// deployment and versioned options can translate to the same version.
     Completion(crate::CompletionDeployment),
+    /// The attempt a worker's failed-task reply names. The kernel compares it
+    /// for a completion, and the task and its start for both
+    /// (service/history/api/respondworkflowtaskfailed/api.go:61-69 @ v1.32.0).
+    FailedAttempt(u32),
     /// A late refusal must never clear a successor's sticky cache.
     ResetSpeculativeSticky(tokeira_types::WorkflowTaskToken),
     /// The run that a start's caller saw as the workflow's current one. It joins
@@ -826,6 +832,19 @@ impl WorkflowCheck {
                 let req = completion_request(command)
                     .expect("a completion check accompanies a completion");
                 crate::runtime::workflow_task::validate_completion_version(loaded, req, *deployment)
+            }
+            Self::FailedAttempt(attempt) => {
+                // A closed run or a missing task is the kernel's to refuse.
+                if let LoadedRun::Existing(state) = loaded
+                    && state.is_open()
+                    && let Some(task) = &state.pending_workflow_task
+                    && task.attempt != *attempt
+                {
+                    return Err(
+                        KernelRejected(tokeira_kernel::Reject::WorkflowTaskTokenMismatch).into(),
+                    );
+                }
+                Ok(())
             }
             Self::ResetSpeculativeSticky(token) => {
                 if !crate::runtime::workflow_task::speculative_sticky_matches(loaded, token) {

@@ -144,6 +144,11 @@ Temporal.
 5. WHEN the server maximum wait time expires before the requested stage is reached, THE call SHALL
    return without error, reporting the actual reached `stage` (per the proto, `UNSPECIFIED` relative
    to the request when the requested stage was not reached), so the client may retry.
+6. WHEN the run's shard leaves the server while the call waits, THE call SHALL return at once. An
+   accepted update SHALL answer with its stage. Any other SHALL answer `UNAVAILABLE`, `workflow
+   update was aborted`, and the client's retry SHALL reach the shard's owner
+   (`WaitLifecycleStage`, `service/history/workflow/update/update.go:210-240 @ v1.32.0`;
+   `runtime-sweeper-recovery` Requirement 15). A poll that waits SHALL answer in the same way.
 
 ### Requirement 3: Poll Update Consistency
 

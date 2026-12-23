@@ -134,6 +134,7 @@ In other words: the query is released when `observable_last_event_id ≥ require
 | **Run close (completed / failed / terminated / cancelled / continued-as-new / timed out)** | When the run transitions to a closed status, the runtime calls `drain_all(run_key)` on the `BufferedQueryRegistry`. Each drained query's `response_tx` is sent a `QueryResult::Failed { message: "workflow execution completed" }` (matching Temporal's behavior for queries on closed workflows). The entry is then dropped. |
 | **Worker crash / WFT timeout** | The started WFT times out and the runtime schedules a new WFT (or the run becomes quiescent if no retry). Buffered queries are NOT affected — they remain in the registry. On the next successful poll or post-completion check, the normal barrier-release logic applies. No special cleanup is needed because queries are not tied to a specific WFT; they are tied to the run. |
 | **Abandoned poll (poller disconnects before completion)** | If a poll response was built and queries were moved from the `BufferedQueryRegistry` to the `PendingQueryStore`, but the worker never completes the WFT (abandoned poll / network failure), the WFT will eventually time out. The `PendingQueryStore` entries for that task token become orphaned. They are cleaned up when the task token's WFT times out and the runtime schedules a replacement WFT. The query callers' oneshot channels will be dropped, causing timeout errors. This is acceptable — the callers retry. |
+| **The run's shard leaves the server** | The caller's wait ends at once with `UNAVAILABLE`, `buffered query cleared, please retry`, and the entry is removed. A query already moved to the `PendingQueryStore` ends in the same way, and the worker's later answer to it is discarded (`runtime-sweeper-recovery` Requirement 15). |
 | **Server restart** | The `BufferedQueryRegistry` is in-memory and non-durable. On restart, all buffered queries are lost. Query callers experience timeouts and retry. This matches Temporal's behavior — the `QueryRegistry` is also in-memory on mutable state and lost on shard movement. |
 
 ### Fast-Path Preservation for Idle Runs
@@ -357,6 +358,7 @@ All other DTOs remain as currently implemented.
 | Query caller times out before worker responds | `BufferedQueryRegistry` entry removed; `PendingQueryStore` entry dropped; worker's `query_results` entry silently discarded |
 | Buffered query count exceeds per-run limit | Query rejected with error |
 | Update caller times out before worker responds | `UpdateRegistry` entry removed; worker's response message silently discarded |
+| The run's shard leaves the server while a caller waits | An accepted update answers with its stage; any other update, and a buffered query, answers `UNAVAILABLE` at once (`runtime-sweeper-recovery` Requirement 15) |
 | Worker returns `query_results` for unknown query ID | Silently discarded |
 | Worker returns update response for unknown update ID | Silently discarded |
 | `query_results` entry has `QUERY_RESULT_TYPE_FAILED` | Translated to `QueryResult::Failed { message }` |

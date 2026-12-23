@@ -1119,6 +1119,7 @@ where
         let (wait_tx, wait_rx) = oneshot::channel();
         let update_id = update.update_id.as_str();
         self.update_registry.register(
+            self.home_for_identity(request.namespace_id, &request.workflow_id),
             request.run_key,
             update.clone(),
             update_request_bytes,

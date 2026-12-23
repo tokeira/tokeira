@@ -784,6 +784,15 @@ impl From<anyhow::Error> for EdgeError {
         {
             return Self::NotFound("workflow update was aborted by closing workflow".to_string());
         }
+        // The run's shard left this node while the caller waited. v1.32.0 answers
+        // both waits UNAVAILABLE, with the texts these errors carry
+        // (service/history/workflow/update/errors_failures.go:12,
+        // service/history/consts/const.go:89 @ v1.32.0).
+        if value.is::<tokeira_runtime::UpdateAbortedByServer>()
+            || value.is::<tokeira_runtime::BufferedQueryCleared>()
+        {
+            return Self::ServiceUnavailable(value.to_string());
+        }
         // A completion referencing an unknown update with no resurrect
         // payload already failed the WFT server-side; the call surfaces
         // NotFound "update {id} wasn't found on the server…"

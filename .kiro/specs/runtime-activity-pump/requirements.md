@@ -22,7 +22,7 @@ This feature depends on Feature 1 (Lane OCC Retry and Mailbox Coalescing), which
 - **DispatchOp**: A value emitted by the Kernel in a committed Transition telling the runtime what task delivery action to perform.
 - **Lane**: A single-thread serial command processor that routes commands to the kernel, commits transitions, and publishes dispatch ops.
 - **ActivityResolution**: The terminal outcome of an activity: Completed, Failed, TimedOut, or Canceled.
-- **Shard_Epoch**: Monotonically increasing fencing token for shard ownership. An activity task token names the epoch its attempt started under, which decides no reply (`runtime-sweeper-recovery` Requirement 3).
+- **Shard_Epoch**: Monotonically increasing fencing token for shard ownership. An activity task token names the epoch its attempt started under, which decides no reply at the shard's owner (`runtime-sweeper-recovery` Requirement 3).
 - **DispatchableActivityTask**: The storage-level representation of an activity task ready for dispatch, carrying run_key, queue, activity_id, schedule_event_id, and attempt.
 
 ## Requirements
@@ -82,7 +82,7 @@ This feature depends on Feature 1 (Lane OCC Retry and Mailbox Coalescing), which
 2. THE Activity_Task_Token SHALL encode run_key, activity_id, schedule_event_id, attempt, and shard_epoch as a structured value.
 3. WHEN a completion or failure arrives with an Activity_Task_Token whose attempt does not match the current Activity_State attempt, THE Runtime SHALL reject the request.
 4. WHEN a completion or failure arrives with an Activity_Task_Token whose activity_id is not present in the run's Activity_State, THE Runtime SHALL reject the request.
-5. WHEN a completion or failure arrives with an Activity_Task_Token whose shard_epoch is not the current shard epoch, THE Runtime SHALL decide it by the Activity_State alone, as criteria 3 and 4 do. A shard that moved while the attempt ran doesn't lose the attempt's result (`service/history/api/activity_util.go:58-80 @ v1.32.0`).
+5. WHEN a completion or failure arrives with an Activity_Task_Token whose shard_epoch is older than the current shard epoch, THE Runtime SHALL decide it by the Activity_State alone, as criteria 3 and 4 do. A shard that moved while the attempt ran doesn't lose the attempt's result (`service/history/api/activity_util.go:58-80 @ v1.32.0`).
 6. THE Runtime SHALL record the activity start by updating the Activity_State through a storage commit (updating the activity row in the same fenced transaction model used for run state), preserving the history-as-authority invariant that all durable state is explained by committed transitions.
 
 

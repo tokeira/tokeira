@@ -512,6 +512,7 @@ async fn history_failure_preserves_close_and_update_waiter() {
         let mut completion = seed_history(&runtime, &start, history_mode).await;
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         runtime.update_registry.register(
+            ShardId(0),
             start.run_key,
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "update".into(),

@@ -82,6 +82,15 @@ where
             .await?
             .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
 
+        // Taken before the run is read: if the home leaves this node after the
+        // read, even if it comes back at once, the workflow task that a buffered
+        // query waits for may complete elsewhere.
+        let home = self.home_for_identity(execution.namespace_id, &execution.workflow_id);
+        let acquisition = self
+            .shard_owner
+            .read()
+            .expect("shard_owner lock poisoned")
+            .acquisition(home);
         let state = match self.repo.load_run(run_key).await? {
             LoadedRun::Existing(state) => state,
             LoadedRun::Absent => {
@@ -256,6 +265,16 @@ where
         let safe_to_dispatch_directly = has_completed_any_wft
             && (!state.status.is_open() || state.pending_workflow_task.is_none());
         let buffer_query = !safe_to_dispatch_directly;
+        // Only the home's owner starts the workflow task that answers a buffered
+        // query, so one that waits here ends with this node's hold.
+        let hold = match acquisition {
+            _ if !buffer_query => None,
+            Some(held) if held.valid() => Some(held.cancel),
+            lost => {
+                let epoch = lost.map_or(ShardEpoch::ZERO, |lost| lost.epoch);
+                return Err(NotShardOwner::local(home, epoch).into());
+            }
+        };
 
         if buffer_query {
             self.buffered_queries
@@ -319,7 +338,23 @@ where
             enabled: buffer_query,
         };
 
-        match tokio::time::timeout(timeout_after, response_rx).await {
+        let answer = tokio::time::timeout(timeout_after, response_rx);
+        let answer = match hold {
+            // v1.32.0 fails the buffered queries of each run when its shard
+            // unloads (service/history/workflow/context.go:145-157,
+            // service/history/workflow/query_registry.go:154-165 @ v1.32.0).
+            // The hold is watched here, not at the registry, because the query
+            // may already be with a workflow task that a worker runs.
+            Some(hold) => tokio::select! {
+                biased;
+                answer = answer => answer,
+                _ = hold.cancelled() => {
+                    return Err(crate::errors::BufferedQueryCleared.into());
+                }
+            },
+            None => answer.await,
+        };
+        match answer {
             Ok(Ok(result)) => {
                 cleanup.disarm();
                 Ok(result)
@@ -431,6 +466,7 @@ where
         let update_name = update.update_name.clone();
         let input = update.input.clone().unwrap_or_default();
         let created = self.update_registry.register(
+            self.home_for_identity(execution.namespace_id, &execution.workflow_id),
             run_key,
             update,
             request_bytes,
@@ -817,6 +853,18 @@ where
                 stage: UpdateLifecycleStage::Completed,
                 outcome: Some(UpdateOutcome::RejectedUnprocessed),
             }),
+            // An accepted update stays in history, so its caller gets the stage
+            // it has reached and can ask for the outcome at the next owner. Any
+            // other may be lost with this node's hold, so its caller asks again
+            // (`WaitLifecycleStage`,
+            // service/history/workflow/update/update.go:210-240 @ v1.32.0).
+            Ok(Ok(UpdateResolution::ShardLeft { accepted: true })) => {
+                self.snapshot_or_update_not_found(run_key, execution, &update_id)
+                    .await
+            }
+            Ok(Ok(UpdateResolution::ShardLeft { accepted: false })) => {
+                Err(crate::errors::UpdateAbortedByServer.into())
+            }
             Ok(Err(_)) => Err(anyhow!("update response channel closed")),
             Err(_) => {
                 self.update_registry.clear_waiter(run_key, &update_id);

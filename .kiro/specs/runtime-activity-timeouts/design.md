@@ -530,7 +530,7 @@ TokeiraRuntime::shutdown (or Drop):
 
 ### Stale heartbeat token
 
-When `record_activity_heartbeat` receives a token that fails its check (activity not found, attempt mismatch, or an attempt no worker has started), the runtime returns an `ActivityTaskNotFound`. The token's shard epoch is not checked, so a heartbeat from before the shard moved is recorded with its details (`runtime-sweeper-recovery` Requirement 3). The heartbeat checks the token on the state it loads for its own commit, which that commit's sequence fences; completion, failure and cancellation check theirs where they are written (`api-conformance-activity-by-id` Requirement 13). No tracking state is modified. This is the expected path for heartbeats that arrive after a retry, a timeout or an answer.
+When `record_activity_heartbeat` receives a token that fails its check (activity not found, attempt mismatch, or an attempt no worker has started), the runtime returns an `ActivityTaskNotFound`. An older shard epoch in the token decides nothing, so a heartbeat from before the shard moved is recorded with its details (`runtime-sweeper-recovery` Requirement 3). The heartbeat checks the token on the state it loads for its own commit, which that commit's sequence fences; completion, failure and cancellation check theirs where they are written (`api-conformance-activity-by-id` Requirement 13). No tracking state is modified. This is the expected path for heartbeats that arrive after a retry, a timeout or an answer.
 
 ### Activity not in tracking state during heartbeat
 

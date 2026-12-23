@@ -186,6 +186,9 @@ where
             self.nexus_timeout_tracking.remove_all_for_shard(shard_id);
             self.completion_callback_tracking
                 .remove_all_for_shard(shard_id);
+            // A lease lost and won back before its cleanup ran is cleaned up
+            // only here: that cleanup leaves the new acquisition alone.
+            self.update_registry.clear_shard(shard_id);
             owner
                 .acquisition(shard_id)
                 .expect("just recorded acquisition")
@@ -198,6 +201,7 @@ where
             activity: self.activity_tracking.clone(),
             nexus: self.nexus_timeout_tracking.clone(),
             callbacks: self.completion_callback_tracking.clone(),
+            updates: self.update_registry.clone(),
             armed: true,
         }
     }
@@ -360,10 +364,12 @@ where
     }
 
     /// Voluntarily give up a shard: stop accepting work, purge its tracking,
-    /// and drop ownership.
+    /// answer the callers that wait for its updates and buffered queries, and
+    /// drop ownership.
     ///
     /// Marks the shard `Draining` first (which cancels its shard-scoped tasks
-    /// and halts new admission), clears every per-shard tracking map, then
+    /// and buffered queries, and halts new admission), clears every per-shard
+    /// tracking map and the shard's updates, then
     /// removes it from the ownership view. This is the graceful counterpart to
     /// lease-loss handling in [`acquire_shard`](Self::acquire_shard); the
     /// durable lease is expected to be released by the caller / controller flow.
@@ -379,6 +385,7 @@ where
         self.nexus_timeout_tracking.remove_all_for_shard(shard_id);
         self.completion_callback_tracking
             .remove_all_for_shard(shard_id);
+        self.update_registry.clear_shard(shard_id);
         owner.remove(shard_id);
     }
 }
@@ -467,6 +474,7 @@ struct AcquisitionCleanup {
     activity: ActivityTrackingState,
     nexus: NexusTimeoutTrackingState,
     callbacks: CompletionCallbackTrackingState,
+    updates: crate::update::UpdateRegistry,
     armed: bool,
 }
 
@@ -506,6 +514,7 @@ impl Drop for AcquisitionCleanup {
         self.activity.remove_all_for_shard(shard_id);
         self.nexus.remove_all_for_shard(shard_id);
         self.callbacks.remove_all_for_shard(shard_id);
+        self.updates.clear_shard(shard_id);
         owner.remove(shard_id);
     }
 }

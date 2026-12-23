@@ -1,0 +1,5 @@
+kind: fixed
+body: Callers waiting for an update or a buffered query are answered at once when the shard leaves their node, and an update applied elsewhere is no longer reported as rejected.
+time: 2026-12-23T00:00:00+00:00
+custom:
+    Slice: ee326ab6-592c-42e8-9455-0d9e3a550f09

@@ -354,6 +354,25 @@ pub struct ConsistentQueryBufferExceeded;
 #[error("workflow update was aborted by closing workflow")]
 pub struct UpdateAbortedByClosingWorkflow;
 
+/// The run's shard left this node while the caller of an update that wasn't yet
+/// accepted waited. It answers UNAVAILABLE with this exact message, so the
+/// caller asks again and the next owner decides the update: v1.32.0's
+/// `update.AbortedByServerErr`
+/// (service/history/workflow/update/errors_failures.go:12,
+/// service/history/workflow/update/update.go:238-240 @ v1.32.0).
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[error("workflow update was aborted")]
+pub struct UpdateAbortedByServer;
+
+/// The run's shard left this node while a buffered query waited for its answer.
+/// It answers UNAVAILABLE with this exact message, so the caller asks again:
+/// v1.32.0's `consts.ErrBufferedQueryCleared`
+/// (service/history/consts/const.go:89,
+/// service/history/workflow/query_registry.go:154-165 @ v1.32.0).
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[error("buffered query cleared, please retry")]
+pub struct BufferedQueryCleared;
+
 /// A second closing abort exhausted the one server-side update-with-start retry.
 /// The wire code is ABORTED with the original closing-abort message
 /// (`service/history/api/multioperation/api.go:154-158 @ v1.32.0`).

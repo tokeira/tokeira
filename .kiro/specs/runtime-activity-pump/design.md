@@ -62,7 +62,7 @@ flowchart TD
 
 Worker failures and timeout scanning share the retry decision: no policy returns `RETRY_POLICY_NOT_SET`; otherwise the loaded activity's durable `cancel_requested` bit returns `CANCEL_REQUESTED` before other retry conditions (`service/history/workflow/mutable_state_impl.go:6243-6248 @ v1.31.0`). The retry commit rechecks that bit after reloading and validating the attempt and schedule event on every OCC attempt. A typed cancellation outcome sends the original failure back through the caller's existing fenced terminal path, including timeout revalidation (`service/history/api/respondactivitytaskfailed/api.go:105-118 @ v1.31.0`). Cancellation retains the original timeout type; only `TIMEOUT` converts it to schedule-to-close (`service/history/timer_queue_active_task_executor.go:302-316 @ v1.31.0`). The tracking flag is only a heartbeat delivery aid.
 
-**Token validation before any mutation.** Every `complete_activity_task` and `fail_activity_task` call validates the `ActivityTaskToken` against the current `ActivityState` before doing anything. The checks are: (1) `activity_id` exists in the run's activities map with the token's `schedule_event_id`, (2) `attempt` matches the current attempt, (3) a worker started that attempt. If any check fails, the request is rejected with an error. The token's `shard_epoch` is not checked: the shard may have moved while the attempt ran, and the commit is fenced by the lease of the node that writes it (`runtime-sweeper-recovery` Requirement 3).
+**Token validation before any mutation.** Every `complete_activity_task` and `fail_activity_task` call validates the `ActivityTaskToken` against the current `ActivityState` before doing anything. The checks are: (1) `activity_id` exists in the run's activities map with the token's `schedule_event_id`, (2) `attempt` matches the current attempt, (3) a worker started that attempt. If any check fails, the request is rejected with an error. An older `shard_epoch` in the token decides nothing: the shard may have moved while the attempt ran, and the commit is fenced by the lease of the node that writes it. A newer one shows only that the node isn't the shard's owner (`runtime-sweeper-recovery` Requirement 3).
 
 **Deduplication in the activity broker by `(run_key, activity_id, attempt)`.** This is the natural composite key because a single activity can have multiple attempts over its lifetime, and each attempt is a distinct deliverable unit. This differs from the workflow broker which deduplicates by `(run_key, logical_seq)`.
 
@@ -344,7 +344,7 @@ Input: ActivityTaskToken { run_key, activity_id, schedule_event_id, attempt, sha
 
 *For any* `ActivityTaskToken` where at least one of the following holds — (a) `activity_id` is not present in the run's `ActivityState` map, or (b) `attempt` does not match the current `ActivityState.attempt` — both `complete_activity_task` and `fail_activity_task` shall reject the request with an error and shall not mutate any state.
 
-The token's `shard_epoch` changes neither outcome.
+At the shard's owner, the token's `shard_epoch` changes neither outcome.
 
 **Validates: Requirements 3.3, 3.4, 3.5, 4.3, 5.2, 8.4**
 

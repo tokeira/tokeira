@@ -12,9 +12,10 @@
 //! - The broker and `activity_tracking` are delivery aids, never authority. A
 //!   task token is honoured only after its `(schedule_event_id, attempt)`
 //!   identity is revalidated against durable state, so a stale or replayed
-//!   token cannot mutate a run. The token's shard epoch takes no part: the
-//!   home may have moved since the task started, and the write is fenced by the
-//!   lease its owner holds now.
+//!   token cannot mutate a run. The token's shard epoch takes no part in that:
+//!   the home may have moved since the task started, and the write is fenced by
+//!   the lease its owner holds now. A newer epoch than this node's shows only
+//!   that another node is the owner.
 //! - Retry transitions retain canonical eligibility; discovery reconstructs lost
 //!   offers. Start OCC retries retain their request UUID and original acquisition,
 //!   so neither retry nor lost replies can authorize a second start.
@@ -1144,12 +1145,12 @@ where
                 .into());
             };
             // Judged before the attempt, as for every reply
-            // ([`Self::validate_activity_token`]). The epoch in the token is not
-            // compared: the attempt below decides the heartbeat, as in v1.32.0
+            // ([`Self::validate_activity_token`]). The attempt below decides the
+            // heartbeat, as in v1.32.0
             // (service/history/api/recordactivitytaskheartbeat/api.go:55-75 @
             // v1.32.0), so one from before the home moved is recorded too. The
             // lease fence below is this node's own.
-            self.shard_epoch_for_completion(&state).await?;
+            self.ensure_home_answers(self.execution_home(&state), token.shard_epoch)?;
             ensure_run_open(&state)?;
             let Some(current) = state.activities.get(&token.activity_id).cloned() else {
                 return Err(ActivityTaskNotFound {
@@ -2488,9 +2489,9 @@ where
     ///
     /// A token is honoured if its `(schedule_event_id, attempt)` name the live
     /// activity's current attempt and a worker started that attempt. Its
-    /// `shard_epoch` is not compared: the home may have moved since the attempt
-    /// started, and v1.32.0 accepts such a response from the shard's new owner
-    /// (service/history/api/respondactivitytaskcompleted/api.go:64-86,
+    /// `shard_epoch` never decides that: the home may have moved since the
+    /// attempt started, and v1.32.0 accepts such a response from the shard's new
+    /// owner (service/history/api/respondactivitytaskcompleted/api.go:64-86,
     /// service/history/api/activity_util.go:58-80 @ v1.32.0). A node that has
     /// lost the home still changes nothing, because each write is fenced by
     /// the lease that node believes it holds. Returns the activity state and
@@ -2514,9 +2515,16 @@ where
     /// retries. It is judged before the identity, because only the owner answers
     /// for a task, as v1.32.0's history node finds its shard before it loads the
     /// run (service/history/handler.go:426 @ v1.32.0). A node whose lease was taken
-    /// without its knowing passes that check, and its refusal is still the
+    /// without its knowing can pass that check, and its refusal is still the
     /// owner's: the store is read after the reply arrived, so it holds the start
-    /// that gave out the token, and an attempt that has ended never runs again.
+    /// that gave out the token, and an attempt that has ended stays ended.
+    ///
+    /// A reset is the exception. It starts the activity again at attempt 1 under
+    /// the same scheduled event, so a late reply to the first attempt 1 also
+    /// names the new one. If the new one runs, the reply is taken for its reply,
+    /// as in v1.32.0, whose token check compares the same three values
+    /// (service/history/workflow/activity.go:319, 403,
+    /// service/history/api/activity_util.go:58-80 @ v1.32.0).
     async fn validate_activity_token(
         &self,
         token: &ActivityTaskToken,
@@ -2530,7 +2538,7 @@ where
             .into());
         };
         let home = self.execution_home(&state);
-        self.epoch_for_completion_home(home)?;
+        self.ensure_home_answers(home, token.shard_epoch)?;
         ensure_run_open(&state)?;
         let Some(activity) = state.activities.get(&token.activity_id).cloned() else {
             return Err(ActivityTaskNotFound {

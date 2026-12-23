@@ -44,6 +44,7 @@ This feature wires query and update dispatch through the edge layer so that the 
 5. THE `BufferedQueryRegistry` SHALL support cancellation/deadline cleanup: when a query caller times out, the entry SHALL be removed and the response channel dropped.
 6. WHEN a run transitions to a closed status, THE runtime SHALL drain all buffered queries for that run and send each a `QueryResult::Failed` with an appropriate message.
 7. WHEN a server restarts, buffered queries are lost (the registry is in-memory). Query callers experience timeouts and retry. This matches Temporal's behavior.
+8. WHEN the run's shard leaves the server, THE runtime SHALL answer the run's buffered queries at once, so that their callers ask again (`runtime-sweeper-recovery` Requirement 15).
 
 ### Requirement 2: Barrier-Gated Query Piggybacking on WFT Poll Response
 

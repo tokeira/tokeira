@@ -127,7 +127,7 @@ Add the activity task delivery pipeline to `tokeira-runtime`, completing the sec
 - [x] 7. Implement token validation and `complete_activity_task`
   - [x] 7.1 Implement token validation helper on `TokeiraRuntime`
     - Load `WorkflowState` for `token.run_key`
-    - Check this node holds the run's shard; the token's `shard_epoch` is not compared
+    - Check this node holds the run's shard; a newer `shard_epoch` in the token than its lease's shows that it doesn't
     - Check `activity_id` exists in `state.activities`
     - Check `token.attempt == activity_state.attempt`
     - Return error describing which check failed if any fails

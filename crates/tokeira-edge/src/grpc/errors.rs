@@ -150,9 +150,8 @@ impl From<EdgeError> for Status {
             } => {
                 // v1.32.0's frontend answers a history shard that has moved
                 // with this status and text
-                // (common/rpc/interceptor/frontend_service_error.go:41-42 @ v1.32.0),
-                // which every SDK retries. The metadata names the home for an
-                // operator.
+                // (common/rpc/interceptor/frontend_service_error.go:41-42 @ v1.32.0).
+                // The metadata names the home for an operator.
                 let mut status = Status::unavailable("shard unavailable, please backoff and retry");
                 insert_metadata_value(
                     &mut status,
@@ -896,6 +895,24 @@ mod tests {
             status.metadata().get("tokeira-current-epoch").unwrap(),
             "11"
         );
+    }
+
+    #[test]
+    fn callers_waiting_while_the_shard_leaves_are_told_to_ask_again() {
+        for (error, message) in [
+            (
+                anyhow::Error::new(tokeira_runtime::UpdateAbortedByServer),
+                "workflow update was aborted",
+            ),
+            (
+                anyhow::Error::new(tokeira_runtime::BufferedQueryCleared),
+                "buffered query cleared, please retry",
+            ),
+        ] {
+            let status: Status = EdgeError::from(error).into();
+            assert_eq!(status.code(), Code::Unavailable, "{message}");
+            assert_eq!(status.message(), message);
+        }
     }
 
     #[test]

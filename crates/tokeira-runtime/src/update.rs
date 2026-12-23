@@ -9,7 +9,9 @@
 //! caller's connection lifetime, not durable state, determines how long
 //! the entry lives. When a run closes, `drain_for_run` aborts each waiter
 //! per v1.31.0's abort matrix (closing / continuing / accepted-closed)
-//! to all waiting callers so they don't hang indefinitely.
+//! to all waiting callers so they don't hang indefinitely. When a run's shard
+//! leaves this node, `clear_shard` answers them, because the next owner decides
+//! the update.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -21,7 +23,9 @@ use tokeira_kernel::{
     UpdateProtocolBody, WorkflowCommand,
     limits::{self, UpdateLimits},
 };
-use tokeira_types::{ExecutionRef, LogicalTaskSeq, Payload, Payloads, RunKey, WorkflowTaskToken};
+use tokeira_types::{
+    ExecutionRef, LogicalTaskSeq, Payload, Payloads, RunKey, ShardId, WorkflowTaskToken,
+};
 use tokio::sync::oneshot;
 
 /// An update limit: v1.31.0's value, which only the Temporal functional
@@ -186,6 +190,13 @@ pub(crate) enum UpdateResolution {
     /// (`rejectUnprocessedUpdates`, workflow_task_completed_handler.go:213-262
     /// @ v1.31.0).
     RejectedUnprocessed,
+    /// The run's shard left this node while the caller waited. The caller of an
+    /// accepted update gets that stage, which history keeps. Any other caller
+    /// gets a retryable error, and its retry admits the update at the new owner
+    /// (service/history/workflow/update/update.go:166-235 @ v1.32.0).
+    ShardLeft {
+        accepted: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -196,6 +207,8 @@ pub(crate) struct UpdateWaiter {
 
 #[derive(Debug)]
 pub(crate) struct UpdateRegistryEntry {
+    /// The run's execution home, whose departure ends the entry.
+    home: ShardId,
     /// The request as admitted. The worker's message carries it whole, and
     /// the accepted event records it, so the worker and a replay see one
     /// request (`Update.Admit`, `Update.Send` and `onAcceptanceMsg`,
@@ -257,9 +270,10 @@ impl UpdateRegistry {
     /// the update to the kernel) and `false` when it attached to an
     /// in-flight update — v1.31.0's `FindOrCreate` dedupe: every caller
     /// sharing an update id shares one update and one outcome
-    /// (registry.go:398-452 @ v1.31.0).
+    /// (registry.go:398-452 @ v1.31.0). `home` is the run's execution home.
     pub(crate) fn register(
         &self,
+        home: ShardId,
         run_key: RunKey,
         request: AdmittedUpdateRequest,
         request_bytes: u64,
@@ -280,6 +294,7 @@ impl UpdateRegistry {
                     .next_seq
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 vacant.insert(UpdateRegistryEntry {
+                    home,
                     request,
                     waiters: vec![UpdateWaiter { wait_policy, tx }],
                     accepted: false,
@@ -775,6 +790,31 @@ impl UpdateRegistry {
         count
     }
 
+    /// Forget the updates of every run at `home`, and answer their callers at
+    /// once, because the shard leaves this node or is taken anew.
+    ///
+    /// Another owner may decide these updates in the meantime. An entry kept
+    /// across its turn would still call the update sent and undecided, so the
+    /// next completion here would tell the caller that an update already
+    /// applied was rejected. v1.32.0 clears the registry of each run when its
+    /// shard unloads (service/history/shard/context_impl.go:1486-1488,
+    /// service/history/workflow/context.go:145-157,
+    /// service/history/workflow/update/registry.go:360-365 @ v1.32.0).
+    pub(crate) fn clear_shard(&self, home: ShardId) {
+        let cleared: Vec<_> = self
+            .inner
+            .lock()
+            .expect("inner lock poisoned")
+            .extract_if(|_, entry| entry.home == home)
+            .collect();
+        for (_, entry) in cleared {
+            let resolution = UpdateResolution::ShardLeft {
+                accepted: entry.accepted,
+            };
+            self.resolve_waiters(entry.waiters, resolution);
+        }
+    }
+
     /// The admitted request the registry holds for an update, left in place.
     pub fn peek_update_info(
         &self,
@@ -851,6 +891,7 @@ mod tests {
         let run = RunKey::new();
         let (tx, _rx) = oneshot::channel();
         registry.register(
+            ShardId(0),
             run,
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "first".into(),
@@ -867,6 +908,7 @@ mod tests {
         let prepared = registry.snapshot_pending_updates(run);
         let (tx, _rx) = oneshot::channel();
         registry.register(
+            ShardId(0),
             run,
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "second".into(),
@@ -918,6 +960,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
 
         registry.register(
+            ShardId(0),
             run_key,
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "update-1".into(),
@@ -960,6 +1003,7 @@ mod tests {
         let (tx, _rx) = oneshot::channel();
 
         registry.register(
+            ShardId(0),
             run_key,
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "update-1".into(),
@@ -1008,6 +1052,7 @@ mod tests {
         let (tx2, rx2) = oneshot::channel();
 
         registry.register(
+            ShardId(0),
             run_key,
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "update-1".into(),
@@ -1022,6 +1067,7 @@ mod tests {
             tx1,
         );
         registry.register(
+            ShardId(0),
             run_key,
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "update-2".into(),
@@ -1313,6 +1359,7 @@ mod tests {
                     let uid = format!("upd-{i}");
                     let (tx, rx) = oneshot::channel();
                     registry.register(
+                        ShardId(0),
                         run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.clone(), update_name: format!("name-{i}"), input: Some(Payloads::default()), header: None, identity: format!("worker-{i}"), ..Default::default() },
                         0,
                         UpdateWaitPolicy::Completed,
@@ -1521,6 +1568,7 @@ mod tests {
                     let uid = format!("upd-{i}");
                     let (tx, rx) = oneshot::channel();
                     registry.register(
+                        ShardId(0),
                         run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.clone(), update_name: format!("name-{i}"), input: Some(Payloads::default()), header: None, identity: format!("worker-{i}"), ..Default::default() },
                         0,
                         UpdateWaitPolicy::Completed,
@@ -1588,6 +1636,7 @@ mod tests {
                     let uid = format!("upd-{i}");
                     let (tx, rx) = oneshot::channel();
                     registry.register(
+                        ShardId(0),
                         run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.clone(), update_name: format!("name-{i}"), input: Some(Payloads::default()), header: None, identity: format!("worker-{i}"), ..Default::default() },
                         0,
                         UpdateWaitPolicy::Completed,
@@ -1641,6 +1690,7 @@ mod tests {
             let uid = "cleanup-test";
             let (tx, rx) = oneshot::channel();
             registry.register(
+                ShardId(0),
                 run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.into(), update_name: "name".into(), input: Some(Payloads::default()), header: None, identity: "worker".into(), ..Default::default() },
                 0,
                 UpdateWaitPolicy::Completed,

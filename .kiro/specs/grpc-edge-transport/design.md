@@ -1730,7 +1730,7 @@ The `ActivityTaskToken` is serialized to/from bytes using `serde_json`. This mat
 | `activity_id` | `String` | Activity identifier within the run |
 | `schedule_event_id` | `i64` | History event ID of the schedule event |
 | `attempt` | `u32` | Current attempt number (1-based) |
-| `shard_epoch` | `ShardEpoch` | Shard epoch the attempt started under; decides no reply |
+| `shard_epoch` | `ShardEpoch` | Shard epoch the attempt started under; decides no reply at the shard's owner |
 
 The token is opaque to the SDK — it receives bytes from `PollActivityTaskQueueResponse.task_token` and echoes them back in completion/failure/heartbeat requests. The edge layer deserializes the bytes to extract the `ActivityTaskToken` struct, which the runtime uses for validation and routing.
 

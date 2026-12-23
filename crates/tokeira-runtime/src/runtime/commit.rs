@@ -255,23 +255,18 @@ where
             .await
     }
 
-    /// Submit a close and its runtime-only successor inputs under owned-home admission.
+    /// Submit a workflow-task reply under owned-home admission, with the check its
+    /// lane makes and the runtime-only inputs of a close's successor.
     pub(super) async fn submit_for_owned_shard_with_successor(
         &self,
         run_key: RunKey,
         command: Command,
         successor_plan: Option<SuccessorPlan>,
-        deployment: Option<super::CompletionDeployment>,
+        check: Option<crate::lane::WorkflowCheck>,
     ) -> Result<CommitResult> {
         let shard_id = self.command_home(run_key, &command).await?;
-        self.submit_for_owned_home_with_successor(
-            run_key,
-            shard_id,
-            command,
-            successor_plan,
-            deployment,
-        )
-        .await
+        self.submit_for_owned_home_with_successor(run_key, shard_id, command, successor_plan, check)
+            .await
     }
 
     /// Submit using identity already validated from the run's state. The lane
@@ -293,14 +288,14 @@ where
         shard_id: ShardId,
         command: Command,
         successor_plan: Option<SuccessorPlan>,
-        deployment: Option<super::CompletionDeployment>,
+        check: Option<crate::lane::WorkflowCheck>,
     ) -> Result<CommitResult> {
         self.ensure_home_recorded(shard_id)?;
         let lane = self.pick_lane(run_key);
         let lane_id = lane_index_for_run_key(run_key, self.lanes.len());
         let started = std::time::Instant::now();
         let result = lane
-            .submit_with_completion_check(run_key, command, successor_plan, deployment)
+            .submit_with_workflow_check(run_key, command, successor_plan, check)
             .await?;
         runtime_metrics::record_lane_submit_duration(lane_id, started.elapsed());
         self.handle_post_commit(run_key, &result);
@@ -451,9 +446,9 @@ where
     /// The epoch of the loaded state's execution home, which this node must hold
     /// and may still be recovering.
     ///
-    /// Used before a reply to work that was already started. Only the answer
-    /// matters to a reply, which never compares this epoch with its token's;
-    /// the lane and the direct commits require `Active` themselves. Errors with
+    /// Used before a reply to work that was already started, which needs only the
+    /// answer ([`Self::ensure_home_answers`] also reads the reply's token); the
+    /// lane and the direct commits require `Active` themselves. Errors with
     /// [`NotShardOwner`] when the home is another node's, and also when this
     /// node's lease was withdrawn or has run out by its own clock: the entry
     /// can outlive the lease until its cleanup, and by then another node may
@@ -482,12 +477,48 @@ where
         }
     }
 
+    /// Refuse a reply as [`NotShardOwner`] unless this node answers for its home:
+    /// it holds the home, and the epoch in the reply's token isn't newer than
+    /// the one it holds.
+    ///
+    /// A home's epoch only grows, so a newer one was given out by a later owner,
+    /// and this node has lost the home without noticing. A fenced write would
+    /// find that out, but some refusals write nothing. An older epoch says
+    /// nothing about the reply, because the home may have moved here since the
+    /// task started.
+    ///
+    /// v1.32.0 compares the token's shard clock for this, and unloads its shard
+    /// (service/history/api/consistency_checker.go:201-226 @ v1.32.0). A token
+    /// comes from a client, so this node only refuses the reply; its lease
+    /// renewal ends the hold. A node that assigns itself its homes has no
+    /// lease, and the epochs it holds them at order nothing.
+    pub(super) fn ensure_home_answers(
+        &self,
+        shard_id: ShardId,
+        token_epoch: ShardEpoch,
+    ) -> Result<()> {
+        let held = self.epoch_for_completion_home(shard_id)?;
+        if self.config.controller_managed_placement && token_epoch.0 > held.0 {
+            runtime_metrics::record_not_shard_owner(
+                NotShardOwnerOperationLabel::ShardEpochForCompletion,
+            );
+            mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
+            return Err(NotShardOwner::local(shard_id, held).into());
+        }
+        Ok(())
+    }
+
     /// Stable execution identity, never the run hash used for local lane choice.
     pub(super) fn execution_home(&self, state: &WorkflowState) -> ShardId {
         self.home_for_identity(state.namespace_id, &state.workflow_id)
     }
 
-    fn home_for_identity(&self, namespace_id: NamespaceId, workflow_id: &WorkflowId) -> ShardId {
+    /// [`Self::execution_home`] of a run that isn't loaded.
+    pub(super) fn home_for_identity(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+    ) -> ShardId {
         tokeira_types::execution_home_bundle(
             namespace_id.0.as_bytes(),
             workflow_id.0.as_bytes(),

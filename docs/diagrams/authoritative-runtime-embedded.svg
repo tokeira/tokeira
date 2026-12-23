@@ -60,7 +60,7 @@
 <rect x="108" y="782" width="266" height="112" rx="14" fill="#F6F3EE" stroke="#D8D2C8" stroke-width="1.4" opacity="1"/>
 <text x="128" y="814" class="subhead" fill="#5C564E">Edge retry behaviour</text>
 <text x="128" y="842" class="small">
-<tspan x="128" dy="0">NotShardOwner → ABORTED +</tspan>
+<tspan x="128" dy="0">NotShardOwner → UNAVAILABLE +</tspan>
 <tspan x="128" dy="20">routing metadata; client retries</tspan>
 </text>
 <rect x="480" y="172" width="900" height="960" rx="24" fill="#ffffff" stroke="#DFBFA8" stroke-width="2.1" opacity="1"/>

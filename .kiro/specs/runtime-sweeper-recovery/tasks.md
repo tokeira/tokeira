@@ -214,13 +214,13 @@ All code is Rust. The implementation spans `tokeira-types` (no changes needed â€
     - _Requirements: 3.2_
 
   - [x] 11.3 Decide activity replies by the stored attempt
-    - `validate_activity_token` and the heartbeat require a valid acquisition of the run's execution home before they judge the attempt, and never compare `token.shard_epoch`
+    - `validate_activity_token` and the heartbeat require a valid acquisition of the run's execution home before they judge the attempt; `token.shard_epoch` never decides the reply
     - A home held elsewhere is `NotShardOwner`, also when a reply by ID resolves its activity
     - _Requirements: 3.3, 3.4, 3.5_
 
   - [x] 11.4 Decide workflow-task replies by the stored task
-    - `ensure_reply_home_held` requires the run's execution home to be held and never reads the token
-    - The lane judges a refusal from a cached run image again on the stored state
+    - `ensure_reply_home_held` requires the run's execution home to be held; `token.shard_epoch` never decides the reply
+    - The lane judges a refusal from a cached run image again on the stored state, and compares the attempt that a failed-task reply names
     - A failure recorded in the place of a refused completion answers `NotShardOwner` when its lease is lost
     - _Requirements: 3.3, 3.4, 3.5_
 
@@ -235,6 +235,7 @@ All code is Rust. The implementation spans `tokeira-types` (no changes needed â€
     - DONE. `reply_after_move_tests` moves the home between two nodes over one store, once and back again, for every kind of reply: accepted once, refused when repeated, refused by the former owner. It also takes the home behind a node's back, lets a lease run out, and sends replies while no node serves the home. `a_new_acquisition_replaces_the_fenced_epoch` covers the fence for any two epochs
     - DONE. `a_reply_through_two_nodes_is_recorded_once` and `a_second_copy_of_a_reply_answers_no_later_activity` send one reply twice
     - DONE. `a_speculative_task_from_before_a_move_completes_its_update` gives the update's caller its outcome and records the update once
+    - DONE. `a_late_reply_answers_the_attempt_that_a_reset_started` pins the one late reply that is accepted, and `a_failed_task_reply_names_the_running_attempt` the attempt of a failed-task reply
 
   - [x] 11.7 Write property test for epoch fencing rejecting stale commits
     - **Property 2: Epoch fencing rejects stale commits**
@@ -249,6 +250,11 @@ All code is Rust. The implementation spans `tokeira-types` (no changes needed â€
   - [x] 11.9 Keep the token's encoded bytes
     - DONE. `a_token_keeps_the_bytes_that_0_9_1_reads`
     - _Requirements: 3.7_
+
+  - [x] 11.10 Take a newer epoch in a token as a sign of a lost shard
+    - `ensure_home_answers` refuses the reply as `NotShardOwner` when this node's lease has an older epoch than the token
+    - DONE. `a_token_from_a_later_owner_shows_that_the_home_moved` sends every kind of reply, to a running task and to one that is gone
+    - _Requirements: 3.5_
 
 - [x] 12. Checkpoint - Verify epoch fencing
   - Ensure all tests pass, ask the user if questions arise.
@@ -276,6 +282,12 @@ All code is Rust. The implementation spans `tokeira-types` (no changes needed â€
     - Before routing to lane, check `shard_owner.is_active(shard_for(run_key))`
     - Return error if shard not active
     - _Requirements: 11.1, 11.2, 15.1_
+
+  - [x] 13.5 Answer the callers that wait when a shard leaves
+    - `UpdateRegistry::clear_shard` runs in `relinquish_shard`, in the cleanup of a lost acquisition and in `begin_acquisition`
+    - `query_workflow` ends the wait of a buffered query with the acquisition it began under
+    - DONE. `a_caller_from_before_a_move_learns_the_outcome_stored_elsewhere` takes the home away and back while the caller waits. `an_update_caller_is_answered_when_the_home_leaves` and `a_buffered_query_is_answered_when_the_home_leaves` cover each way a home leaves. `callers_waiting_while_the_shard_leaves_are_told_to_ask_again` checks the status and text on the wire
+    - _Requirements: 15.6, 15.7_
 
 - [x] 14. Implement shard-scoped timer scanning
   - [x] 14.1 Update timer scanner to accept shard filter

@@ -33,7 +33,8 @@ history-authored and partly transient:
 | `COMPLETED` (rejection) | committed `WorkflowExecutionUpdateRejected` history event | Yes (replay) |
 
 This keeps correctness weight on history for the durable stages (AGENTS.md §3) and confines the
-registry to the transient admitted/wait coordination state. The kernel already emits the three
+registry to the transient admitted/wait coordination state. The registry holds a run's updates only
+while the server holds the run's shard (`runtime-sweeper-recovery` Requirement 15). The kernel already emits the three
 update history events (`crates/tokeira-kernel/src/event.rs`), so the durable stages are derivable
 from the run snapshot without new kernel commands.
 

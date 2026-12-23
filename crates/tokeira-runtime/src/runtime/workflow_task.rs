@@ -1471,7 +1471,7 @@ where
         deployment: CompletionDeployment,
     ) -> Result<()> {
         let result = async {
-            self.ensure_reply_home_held(req.token.run_key).await?;
+            self.ensure_reply_home_held(&req.token).await?;
             self.load_completion_for_commands(req, deployment).await
         }
         .await;
@@ -1533,7 +1533,7 @@ where
         deployment: CompletionDeployment,
     ) -> Result<std::convert::Infallible> {
         let result = async {
-            self.ensure_reply_home_held(req.token.run_key).await?;
+            self.ensure_reply_home_held(&req.token).await?;
             // This refusal has no commit fence. Read the authoritative image once
             // so a cached task cannot mask a concurrent completion or timeout.
             let loaded = self.load_completion_for_commands(&req, deployment).await?;
@@ -1692,7 +1692,7 @@ where
         deployment: CompletionDeployment,
         successor_error: Option<ContinueAsNewError>,
     ) -> Result<(CommitResult, Vec<(WorkflowCommand, uuid::Uuid)>)> {
-        self.ensure_reply_home_held(req.token.run_key).await?;
+        self.ensure_reply_home_held(&req.token).await?;
         let run_key = req.token.run_key;
         let completion_token = req.token.clone();
         let completion_identity = req.identity.clone();
@@ -1780,7 +1780,7 @@ where
                 run_key,
                 command,
                 successor_plan,
-                Some(deployment),
+                Some(crate::lane::WorkflowCheck::Completion(deployment)),
             )
             .await;
         // Version refusals precede the task outcome counters and failed-task
@@ -1939,7 +1939,7 @@ where
         request: RequestContext,
         now: OffsetDateTime,
     ) -> Result<CommitResult> {
-        self.ensure_reply_home_held(token.run_key).await?;
+        self.ensure_reply_home_held(&token).await?;
         let run_key = token.run_key;
         let command = if matches!(
             failure_cause,
@@ -1979,7 +1979,9 @@ where
         // transition that records them, mirroring v1.31.0's single
         // `failWorkflowTask` funnel
         // (`workflow_task_state_machine.go:1010-1027 @ v1.31.0`).
-        self.submit_for_owned_shard(run_key, command).await
+        let check = crate::lane::WorkflowCheck::FailedAttempt(token.attempt);
+        self.submit_for_owned_shard_with_successor(run_key, command, None, Some(check))
+            .await
     }
 
     /// Select once before submission; original history and the clock survive lane OCC retries.

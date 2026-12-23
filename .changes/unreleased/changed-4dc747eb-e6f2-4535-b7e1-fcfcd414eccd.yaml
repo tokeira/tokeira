@@ -1,5 +1,5 @@
 kind: changed
-body: A call that reaches a node without the run's shard answers UNAVAILABLE instead of ABORTED, so SDKs retry it, as in v1.32.0.
+body: A call that reaches a node without the run's shard answers UNAVAILABLE instead of ABORTED, with v1.32.0's text.
 time: 2026-12-22T00:00:00+00:00
 custom:
     Slice: 4dc747eb-e6f2-4535-b7e1-fcfcd414eccd

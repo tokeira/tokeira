@@ -95,9 +95,10 @@ fn windows_and_the_look_ahead_answer_as_one_search() {
                 (from, at(cut)),
                 &entry.jitter_seed(),
                 limits,
-                carried,
-                None,
-                Keep::All,
+                Run {
+                    excluded: carried,
+                    ..Run::WHOLE
+                },
             );
             times.extend(&window.times);
             warnings.extend(&window.warnings);
@@ -113,7 +114,8 @@ fn windows_and_the_look_ahead_answer_as_one_search() {
         let next = if stopped {
             None
         } else {
-            let ahead = look_ahead(&entry.spec, end, &entry.jitter_seed(), limits, carried);
+            let seed = entry.jitter_seed();
+            let ahead = look_ahead(&entry.spec, end, &seed, limits, carried, Turns::NONE);
             assert!(ahead.times.is_empty());
             assert!(!ahead.unfinished);
             warnings.extend(&ahead.warnings);

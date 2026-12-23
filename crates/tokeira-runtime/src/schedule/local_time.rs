@@ -15,8 +15,12 @@ use jiff::{
 /// @ v1.32.0, Go 1.26.8 src/time/zoneinfo.go:663-695). Treat Local as UTC
 /// so moving a schedule between hosts cannot change its times.
 pub(super) fn zone(name: &str) -> Option<TimeZone> {
-    if matches!(name, "" | "UTC" | "Local") {
+    if !is_named(name) {
         return Some(TimeZone::UTC);
+    }
+    #[cfg(all(test, feature = "test-support"))]
+    if let Some(zone) = releases::zone(name) {
+        return Some(zone);
     }
     TimeZoneDatabase::bundled()
         .get(name)
@@ -24,15 +28,23 @@ pub(super) fn zone(name: &str) -> Option<TimeZone> {
         .filter(|tz| tz.iana_name() == Some(name))
 }
 
+/// Whether the time zone data says what the clock of `name` shows.
+pub(super) fn is_named(name: &str) -> bool {
+    !matches!(name, "" | "UTC" | "Local")
+}
+
 /// Find the first whole second in the inclusive window. The callback gives
 /// the wait in civil seconds to a possible match, zero at a match, or None
 /// if no match is possible in this stretch of the clock. Each scheduled
 /// local time denotes one event, even when a search starts inside a fold.
+/// `is_over` gets each match with the second that it comes at, and says
+/// whether to leave it out.
 pub(super) fn next(
     zone: &TimeZone,
     first: i64,
     last: i64,
     wait: impl Fn(DateTime) -> Option<i64>,
+    is_over: impl Fn(DateTime, i64) -> bool,
 ) -> Option<i64> {
     let mut start = first;
     while start <= last {
@@ -75,13 +87,14 @@ pub(super) fn next(
             let mut local = reading.to_datetime(at);
             let mut remaining = end - start;
             loop {
-                let step = wait(local)?;
+                let mut step = wait(local)?;
                 if step == 0 {
-                    return zone
-                        .to_ambiguous_timestamp(local)
-                        .compatible()
-                        .ok()
-                        .map(|time| time.as_second());
+                    let time = zone.to_ambiguous_timestamp(local).compatible().ok()?;
+                    let second = time.as_second();
+                    if !is_over(local, second) {
+                        return Some(second);
+                    }
+                    step = 1;
                 }
                 if step > remaining {
                     return None;
@@ -100,4 +113,25 @@ pub(super) fn next(
         start = end.checked_add(1)?;
     }
     None
+}
+
+/// Zones whose rules a test sets, as the data of one release after another has them.
+#[cfg(all(test, feature = "test-support"))]
+pub(super) mod releases {
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    use jiff::tz::TimeZone;
+
+    static ZONES: Mutex<BTreeMap<String, TimeZone>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn zone(name: &str) -> Option<TimeZone> {
+        ZONES.lock().expect("zones of the tests").get(name).cloned()
+    }
+
+    /// Have `name` follow a POSIX `rule` from now on.
+    pub(in super::super) fn read_zone(name: &str, rule: &str) {
+        let zone = TimeZone::posix(rule).expect("a POSIX rule");
+        let mut zones = ZONES.lock().expect("zones of the tests");
+        zones.insert(name.into(), zone);
+    }
 }

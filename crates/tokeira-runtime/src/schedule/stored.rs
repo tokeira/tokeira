@@ -18,6 +18,7 @@ use super::{
     in_flight::{DecidedStart, DecidedStop},
     search::{Known, SearchState},
     token_number,
+    turns::{OffsetChange, Reading, ZoneClock},
 };
 
 /// What a list keeps of each part of a spec (`SpecFieldLengthLimit`,
@@ -133,8 +134,8 @@ fn value<T>(large: &LargeValue<T>) -> &T {
         .expect("only a list reads a schedule without its large values")
 }
 
-/// The scheduler's view of `schedule`. What this node found out about it before, which no
-/// row has, comes from `known`.
+/// The scheduler's view of `schedule` under this node's time zone data. What this node found
+/// out about it before, which no row has, comes from `known`.
 pub(super) fn entry_of(schedule: &StoredSchedule, known: Known) -> ScheduleEntry {
     let stored::ScheduleRecord {
         namespace,
@@ -160,13 +161,14 @@ pub(super) fn entry_of(schedule: &StoredSchedule, known: Known) -> ScheduleEntry
         applied,
     } = &schedule.record;
     let (spec, action, policies, state) = definition_of(definition);
+    let clock = search.as_ref().and_then(|search| search.clock.as_ref());
     let stored::ScheduleCounts {
         actions,
         missed_catchup_window,
         overlap_skipped,
         buffer_dropped,
     } = *counts;
-    ScheduleEntry {
+    let mut entry = ScheduleEntry {
         schedule_id: ScheduleId(schedule.name.schedule_id.clone()),
         namespace_id: schedule.name.namespace_id,
         namespace: namespace.clone(),
@@ -203,7 +205,11 @@ pub(super) fn entry_of(schedule: &StoredSchedule, known: Known) -> ScheduleEntry
         last_completion_result: last_completion_result.as_ref().map(|v| value(v).clone()),
         continued_failure: continued_failure.as_ref().map(|v| value(v).clone()),
         conflict_token: encode_token(u64::try_from(schedule.head.conflict_token).unwrap_or(0)),
+    };
+    if let Some(clock) = clock {
+        entry.follow_zone_data(clock.into());
     }
+    entry
 }
 
 /// What the store keeps of `entry`. The large values that haven't changed since `before`
@@ -295,7 +301,7 @@ pub(super) fn record_of(
         backfill_wakeup: *backfill_wakeup,
         last_processed: *last_processed,
         due_before_change: due_before_change.iter().map(Into::into).collect(),
-        search: Some(stored_search(search)),
+        search: Some(stored_search(search, entry.zone_clock())),
         applied: *applied,
     }
 }
@@ -468,6 +474,7 @@ fn search_of(search: Option<&stored::ScheduleSearch>, known: Known) -> SearchSta
         update_nominal,
         list_wakeup,
         last_tick,
+        clock: _,
     } = search;
     SearchState {
         wakeup: wakeup.into(),
@@ -476,12 +483,14 @@ fn search_of(search: Option<&stored::ScheduleSearch>, known: Known) -> SearchSta
         update_nominal: *update_nominal,
         list_wakeup: *list_wakeup,
         last_tick: *last_tick,
+        // `follow_zone_data` takes them from the clock.
+        readings: Vec::new(),
         quiet: false,
         known,
     }
 }
 
-fn stored_search(search: &SearchState) -> stored::ScheduleSearch {
+fn stored_search(search: &SearchState, clock: Option<ZoneClock>) -> stored::ScheduleSearch {
     let SearchState {
         wakeup,
         missed_since_processed,
@@ -489,6 +498,8 @@ fn stored_search(search: &SearchState) -> stored::ScheduleSearch {
         update_nominal,
         list_wakeup,
         last_tick,
+        // The clock has those that still matter.
+        readings: _,
         quiet: _,
         known: _,
     } = search;
@@ -499,6 +510,7 @@ fn stored_search(search: &SearchState) -> stored::ScheduleSearch {
         update_nominal: *update_nominal,
         list_wakeup: *list_wakeup,
         last_tick: *last_tick,
+        clock: clock.as_ref().map(Into::into),
     }
 }
 
@@ -540,6 +552,7 @@ macro_rules! shared {
 shared!(
     bool,
     i32,
+    i64,
     String,
     OffsetDateTime,
     time::Duration,
@@ -612,8 +625,20 @@ nested!(
     WorkflowExecution, ScheduledRun;
     WorkflowExecutionStatus, ScheduledRunStatus;
     BufferedAction, BufferedAction;
+    Reading, ClockReading;
+    OffsetChange, ClockChange;
 );
 
+mirror!(ZoneClock, ScheduleClock { here, next, before });
+mirror!(
+    Reading,
+    ClockReading {
+        through,
+        offset,
+        change,
+    }
+);
+mirror!(OffsetChange, ClockChange { at, before });
 mirror!(Range, ScheduleRange { start, end, step });
 mirror!(
     StructuredCalendarSpec,

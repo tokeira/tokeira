@@ -241,9 +241,9 @@ impl Calendar {
             .to_ambiguous_timestamp(last)
             .compatible()
             .unwrap_or(Timestamp::MAX);
-        local_time::next(&self.zone, first, end.as_second(), |local| {
-            (local.year() <= limit).then(|| self.wait(local))
-        })
+        // A run doesn't record how the zone's data read the clock when it was scheduled.
+        let wait = |local: DateTime| (local.year() <= limit).then(|| self.wait(local));
+        local_time::next(&self.zone, first, end.as_second(), wait, |_, _| false)
     }
 
     fn wait(&self, local: DateTime) -> i64 {

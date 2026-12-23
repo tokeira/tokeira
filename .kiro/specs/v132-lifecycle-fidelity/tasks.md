@@ -1267,6 +1267,26 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `a_busy_owner_lets_calls_wait` the bound, and `a_call_that_fails_is_no_verdict` and
       `an_answer_that_does_not_fit_is_no_verdict` what is tried again.
     - _Requirements: 30.27, 30.28, 30.29_
+- [x] 29. Follow new time zone data
+  - [x] 29.1 Keep apart which local times are over under each version of the data
+    - DONE. `crates/tokeira-runtime/src/schedule/turns.rs`, and `ScheduleClock` in the
+      stored record. Property 38 is `prop_each_local_time_runs_once_across_releases` and
+      `prop_a_reading_stands_for_its_zone`. The tests run nodes whose data has another rule
+      for the same zone: `a_time_that_newer_data_moves_runs_when_the_clock_shows_it`,
+      `a_time_that_has_run_doesnt_run_again`,
+      `a_time_that_newer_data_puts_into_the_past_still_runs`,
+      `a_node_that_stops_before_its_walk_decides_nothing`,
+      `a_time_whose_instant_was_left_out_still_runs`,
+      `a_time_that_waits_for_its_jitter_moves_too`,
+      `hourly_times_run_once_when_the_clock_moves`, `an_interval_keeps_its_rhythm`,
+      `newer_data_makes_up_for_nothing_in_a_pause` and
+      `an_update_repeats_a_time_only_with_another_spec`.
+    - _Requirements: 27.12, 30.30, 30.31_
+  - [x] 29.2 Look at each schedule that follows a zone once a day
+    - DONE. `the_daily_look_changes_nothing_that_a_client_sees`,
+      `next_times_follow_the_data_of_the_node_that_shows_them` and
+      `a_node_doesnt_show_a_time_that_ran_under_other_data`.
+    - _Requirements: 30.30, 30.32_
 
 ## Task Dependency Graph
 
@@ -1324,7 +1344,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "26.1": ["25.5"], "26.2": ["26.1"], "26.3": ["26.2"], "26.4": ["26.3"],
   "26.5": ["26.3", "25.4"],
   "27.1": ["26.4"], "27.2": ["27.1"], "27.3": ["27.1", "26.5"], "27.4": ["27.2", "27.3"],
-  "28.1": ["27.2"], "28.2": ["28.1"]
+  "28.1": ["27.2"], "28.2": ["28.1"],
+  "29.1": ["26.2"], "29.2": ["29.1", "26.4"]
 }
 ```
 

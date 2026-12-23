@@ -6,6 +6,7 @@
 //! [`homes`] another node owns the workflows' homes.
 
 mod homes;
+mod zones;
 
 use std::collections::VecDeque;
 

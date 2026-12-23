@@ -232,6 +232,43 @@ pub struct ScheduleSearch {
     pub list_wakeup: Option<OffsetDateTime>,
     /// How far this spec has been walked.
     pub last_tick: Option<OffsetDateTime>,
+    /// How the zone's data read the clock on the way. Only a spec whose times depend on that
+    /// data has this.
+    pub clock: Option<ScheduleClock>,
+}
+
+/// How the time zone data in use read the clock where the walk of a schedule stands.
+///
+/// The next release can bring data that reads it differently. From this a node tells whether
+/// its own data does, and which local times had their turn before.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleClock {
+    /// At the place up to which every time has had its turn.
+    pub here: ClockReading,
+    /// At the next time, if it is known.
+    pub next: Option<ClockReading>,
+    /// At the last place under other data, for each that was in use in the last two days.
+    pub before: Vec<ClockReading>,
+}
+
+/// A clock and its last change in the two days up to a second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockReading {
+    /// That second since the Unix epoch.
+    pub through: i64,
+    /// The offset from UTC then, in seconds.
+    pub offset: i32,
+    /// The change to that offset, if it lies in those days.
+    pub change: Option<ClockChange>,
+}
+
+/// A change of a clock's offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockChange {
+    /// The first second with the new offset, since the Unix epoch.
+    pub at: i64,
+    /// The offset before, in seconds.
+    pub before: i32,
 }
 
 /// A run that a schedule started.

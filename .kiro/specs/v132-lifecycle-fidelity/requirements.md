@@ -1999,6 +1999,8 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
     BST, then at 02:00 GMT. WHEN the clock skips a time, THE runtime SHALL
     use the offset in force before the change (RFC 5545 §3.3.5). In London
     a daily 01:30 then runs at 02:30 BST.
+    A schedule SHALL keep this rule when a release of the server brings other
+    data for its zone (Requirement 30.30).
     WHEN several matches resolve to one instant, THE scheduler SHALL count
     it once. THE scheduler SHALL check exclusions against the time the clock
     shows at that instant before applying jitter. A Sunday exclusion from
@@ -2273,6 +2275,27 @@ driver was stopped from midnight until noon.
     SHALL serve at most 64 at once. A further call SHALL wait for a place until the
     caller's attempt ends. For example, a burst of 1,000 starts from other nodes
     keeps no request of a client from being served.
+30. WHEN a node reads a schedule in a named zone, and its time zone data gives the
+    clock another reading, at the schedule's place or at its next time, than the data
+    the schedule was last worked with, THEN the node SHALL search for the next time
+    again. It SHALL leave out each local time that had its turn under other data, and
+    SHALL run each one that didn't, even if it now lies in the past. For example, a
+    daily job runs at 09:00, and a new release reads 08:00 for that moment. The job
+    doesn't run again an hour later. If a node first works the schedule at 08:30 with
+    data that reads 09:30 for that moment, the job hasn't run and starts at once. The
+    rule SHALL also hold while nodes of two releases take turns with a schedule. v1.32.0
+    stores up to 14 next times and still uses them after an upgrade
+    (`service/worker/scheduler/workflow.go:216,547-662 @ v1.32.0`).
+31. An interval SHALL keep its rhythm whatever the data says, and one instant SHALL
+    have one action, also when two local times come at it under different data. A pause
+    SHALL cover the times that newer data puts into it. WHEN an update changes the
+    spec, THEN the local times of the new one SHALL have had no turn yet. An update
+    that leaves the spec as it is SHALL change nothing about them.
+32. WHILE the next time of a schedule that criterion 30 covers is more than a day
+    ahead, a node SHALL look at the schedule at least once a day, so that a time which
+    newer data moves forward runs at most a day late. That look SHALL change nothing
+    that a client sees. A paused schedule, one in UTC and one that has only intervals
+    need no such look.
 
 ## Iteration and Feedback Notes
 

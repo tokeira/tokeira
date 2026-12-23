@@ -292,6 +292,23 @@ fn full_record() -> ScheduleRecord {
             update_nominal: Some(CREATED),
             list_wakeup: Some(CREATED),
             last_tick: Some(CREATED),
+            clock: Some(ScheduleClock {
+                here: ClockReading {
+                    through: 11,
+                    offset: -12,
+                    change: Some(ClockChange { at: 13, before: 14 }),
+                },
+                next: Some(ClockReading {
+                    through: 15,
+                    offset: 16,
+                    change: None,
+                }),
+                before: vec![ClockReading {
+                    through: 17,
+                    offset: 18,
+                    change: None,
+                }],
+            }),
         }),
         applied: AppliedChanges {
             through: 6,
@@ -710,25 +727,52 @@ fn search_state() -> impl Strategy<Value = ScheduleSearch> {
     ];
     let option = || prop::option::of(time());
     let prefix = prop::collection::vec(time(), 0..10);
-    (wakeup, any::<i64>(), prefix, option(), option(), option()).prop_map(
-        |(
-            wakeup,
-            missed_since_processed,
-            preview_prefix,
-            update_nominal,
-            list_wakeup,
-            last_tick,
-        )| {
-            ScheduleSearch {
+    let change = prop::option::of(any::<(i64, i32)>());
+    let change = change.prop_map(|change| change.map(|(at, before)| ClockChange { at, before }));
+    let reading =
+        (any::<i64>(), any::<i32>(), change).prop_map(|(through, offset, change)| ClockReading {
+            through,
+            offset,
+            change,
+        });
+    let next = prop::option::of(reading.clone());
+    let before = prop::collection::vec(reading.clone(), 0..3);
+    let clock = (reading, next, before).prop_map(|(here, next, before)| ScheduleClock {
+        here,
+        next,
+        before,
+    });
+    let clock = prop::option::of(clock);
+    (
+        wakeup,
+        any::<i64>(),
+        prefix,
+        option(),
+        option(),
+        option(),
+        clock,
+    )
+        .prop_map(
+            |(
                 wakeup,
                 missed_since_processed,
                 preview_prefix,
                 update_nominal,
                 list_wakeup,
                 last_tick,
-            }
-        },
-    )
+                clock,
+            )| {
+                ScheduleSearch {
+                    wakeup,
+                    missed_since_processed,
+                    preview_prefix,
+                    update_nominal,
+                    list_wakeup,
+                    last_tick,
+                    clock,
+                }
+            },
+        )
 }
 
 proptest! {

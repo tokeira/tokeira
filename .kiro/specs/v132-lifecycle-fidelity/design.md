@@ -1623,6 +1623,57 @@ by elapsed time, which can carry a match across a local date boundary
 (`common/backoff/cron.go:19-23,38-54 @ v1.32.0`, robfig/cron v3.0.1
 `spec.go:117-174`).
 
+*New time zone data.* A release can bring newer data for a zone, and for a while nodes of
+two releases can take turns with one schedule. The same instant then has two readings, so
+the place of the walk alone no longer tells which local times are over. The record
+therefore holds readings of the clock (`crates/tokeira-runtime/src/schedule/turns.rs`):
+
+| Stored | Meaning |
+|---|---|
+| `here` | How the data in use read the clock in the two days up to the place of the walk: the offset at the end, and the last change of it with the offset before |
+| `next` | The same up to the next time, if it is known |
+| `before` | The readings of other data at the place where each was last in use |
+
+Two days is more than two versions can differ: offsets lie between -12 and +14 hours, and a
+zone that crosses the date line skips a day. Jiff doesn't tell the version of its data, and
+a new version changes few zones, so a node compares readings. It does so each time it
+loads a schedule. If its own data gives the same ones, the stored next time holds.
+Otherwise it moves `here` to `before` and searches again, from two days before the place but
+not from before the definition. If `here` lies before the last reading in `before`, the node
+that stored it stopped before it walked. Then nothing has had its turn under its data, and
+`here` is dropped. A calendar match is left out in two cases:
+
+- It was over under one of the earlier readings: the instant at which its turn came lies at
+  or before the place of that reading.
+- Its instant had an action under an earlier reading, although the clock showed another time
+  then. The workflow ID names the instant, so a second start would be the same workflow.
+
+So a match that no earlier walk reached is found even if it now lies in the past. It starts
+at once, without jitter, if the catchup window allows. For example, a job runs daily at
+09:00, and a node of the new release first works it when it is 08:30 by the old reading and
+09:30 by its own. The job starts then. An interval counts elapsed time, so its times go on
+from the place itself.
+
+An earlier reading is dropped once the walk is two days past it. It is dropped sooner if the
+data in use gives the same one and has walked past the places of all the others. Until then
+it still says what a node with other data left out. For example, an hourly job runs at
+09:00. Newer data shows 09:00 again at 10:00, so that is left out. If the earlier data then
+returns, its 10:00 has had no action, and only the reading from 09:00 tells so. The list
+stays short however often nodes of two releases take turns.
+
+If only `next` differs, the place stands and the node searches from there. A time that newer
+data moves forward would still be missed until the old one, so a schedule whose next time is
+further away rests for at most a day, less a part of an hour that depends on its key, so that
+schedules don't all look together. Such a look claims the schedule, finds nothing to do
+and releases it. It writes only the lease and the next look.
+
+Three cases are accepted. A time that newer data moves forward can run at its old wake, so
+late by the change, if no node looks at the schedule before that. If nodes of three
+versions that disagree take turns within two days, and two local times fall on one instant,
+a node can judge wrongly whether that instant had its action. The times that a list shows
+for a paused schedule are those of its last pass, while describe always uses the data of the
+node that answers.
+
 *No waiting on a search.* No search whose length grows with the spec or with the
 distance to 2100 runs under a lock or on an async worker, and none keeps a schedule's
 lease from being renewed.
@@ -2566,6 +2617,17 @@ the same whether the node that drives a schedule or another one owns the workflo
 answer, the runs, the counts and the recent actions stay the same too.
 
 **Validates: Requirements 30.5, 30.27, 30.28**
+
+### Property 38: Each local time has one turn under changing data
+
+*For any* two versions of a zone's data and *for any* order in which nodes of both take
+turns with a schedule, no instant has two actions, and every action belongs to a local time
+that has had no turn or to an interval. Each local time whose instants under both versions
+lie in the past has had its turn, by its own action or by the one of its instant. Every time
+of an interval has its action. A reading says what its zone's data says about each instant
+and each local time of the two days that it covers.
+
+**Validates: Requirements 27.12, 30.30, 30.31**
 
 ## Error Handling
 

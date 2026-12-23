@@ -185,6 +185,10 @@ impl ScheduleEntry {
     /// (`service/worker/scheduler/workflow.go:325-335,715-720,995-1029 @ v1.32.0`).
     fn replace_definition(&mut self, update: &ScheduleReplacement, now: OffsetDateTime) {
         let (spec, action, policies, state) = definition_of(&update.definition);
+        if spec != self.spec {
+            // The local times of another spec are others.
+            self.info.search.readings.clear();
+        }
         (self.spec, self.action, self.policies, self.state) = (spec, action, policies, state);
         if let Some(attributes) = &update.search_attributes {
             self.search_attributes.clone_from(attributes);
@@ -423,7 +427,9 @@ impl ScheduleEntry {
             Wakeup::At(_) | Wakeup::Exhausted | Wakeup::LimitExceeded => return,
         };
         let seed = self.jitter_seed();
-        let matches = search::look_ahead(&self.spec, after, &seed, Limits::current(), excluded);
+        let turns = self.info.search.turns();
+        let limits = Limits::current();
+        let matches = search::look_ahead(&self.spec, after, &seed, limits, excluded, turns);
         self.info.search.wakeup = match matches.next {
             _ if matches.exceeded => Wakeup::LimitExceeded,
             Some(next) => Wakeup::At(next),
@@ -459,7 +465,8 @@ impl ScheduleStore {
         let next = draft.entry.next_wake();
         let early = next.time().map_or(next == NextWake::Never, |at| at > now);
         if early && !signal && waiting == 0 {
-            // Claimed for no reason: its last owner died while it was waiting.
+            // Nothing to do. Its last owner died while it was waiting, or this was a look at
+            // the time zone data.
             return self.rest(held, draft, false, None).await;
         }
 
@@ -627,7 +634,11 @@ impl ScheduleStore {
         let run = run.filter(|_| waits).cloned();
         let soon = next.time().is_some_and(|at| at - now < KEEP_FOR);
         if run.is_none() && !soon {
-            let wake_at = next.time();
+            // A look that finds nothing changed ends here again, like any claim without a
+            // reason, and moves nothing that a client can see.
+            let look = draft.entry.next_look(now);
+            let look = look.filter(|look| matches!(next, NextWake::At(at) if at > *look));
+            let wake_at = look.or_else(|| next.time());
             let release = ScheduleHandover::Release { wake_at };
             let released = self.commit(held, &mut draft, release).await?;
             return Ok(if released { Rest::Done } else { Rest::Again });

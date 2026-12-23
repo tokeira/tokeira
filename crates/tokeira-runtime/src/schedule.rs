@@ -10,6 +10,8 @@
 //!   when it works each of them.
 //! - `pass` is one such piece of work, and `in_flight` sends what it decided.
 //! - `search` finds the times of a spec, and `stored` converts to and from what is stored.
+//! - `local_time` says when a local time comes, and `turns` which ones are over when the
+//!   time zone data changes.
 
 mod driver;
 mod forward;
@@ -19,6 +21,7 @@ mod pass;
 mod search;
 mod store;
 mod stored;
+mod turns;
 mod watcher;
 mod workflow_cron;
 
@@ -28,11 +31,12 @@ pub use driver::{ScheduleEngineConfig, run_schedule_engine};
 pub use forward::{ScheduleActionForwarder, ScheduleActionOutcome, ScheduleActionRef};
 pub use in_flight::{SCHEDULE_ATTEMPT_LIMIT, cancel_workflows, terminate_workflows};
 pub use pass::ScheduleChange;
-use search::{Keep, Limits, Matches, Occurrence, SearchState, search};
+use search::{Keep, Limits, Matches, Occurrence, Run, SearchState, search};
 pub use search::{list_schedule_matching_times, schedule_backfill_times};
 pub use store::ScheduleStore;
 pub use stored::{ListedSchedule, SCHEDULE_LIST_ACTION_COUNT};
 use tokeira_kernel::deadline_after;
+use turns::Turns;
 pub use workflow_cron::{cron_backoff_for_next_schedule, cron_initial_backoff};
 
 use std::{
@@ -133,7 +137,8 @@ impl ScheduleEntry {
         let count = self.future_action_count(count);
         #[cfg(test)]
         search::probe::NEXT_TIME_SEARCHES.set(search::probe::NEXT_TIME_SEARCHES.get() + 1);
-        let matches = next_times(&self.spec, after, count, &self.jitter_seed());
+        let turns = self.info.search.turns();
+        let matches = search::next_times(&self.spec, after, count, &self.jitter_seed(), turns);
         self.info
             .search
             .hold_times(&self.conflict_token, after, count, &matches);
@@ -772,26 +777,7 @@ pub fn compute_next_times(
     count: usize,
     schedule_id: &ScheduleId,
 ) -> Vec<OffsetDateTime> {
-    next_times(spec, now, count, &schedule_id.0).scheduled_times()
-}
-
-fn next_times(
-    spec: &ScheduleSpec,
-    now: OffsetDateTime,
-    count: usize,
-    seed: &str,
-) -> search::Matches {
-    let Some(start) = now.checked_add(Duration::nanoseconds(1)) else {
-        return search::Matches::default();
-    };
-    search(
-        spec,
-        start,
-        search::NO_WINDOW_END,
-        seed,
-        count,
-        Limits::current(),
-    )
+    search::next_times(spec, now, count, &schedule_id.0, Turns::NONE).scheduled_times()
 }
 
 /// Return firing times in the inclusive range up to the first search that
@@ -1059,7 +1045,8 @@ impl ScheduleEntry {
             self.info.search.last_tick = Some(now);
         }
         if let Some(last) = matches.last_due {
-            self.info.last_processed = last;
+            // Newer time zone data can put a time into the past that hasn't run.
+            self.info.last_processed = self.info.last_processed.max(last);
             self.info.search.missed_since_processed = 0;
             self.info.search.preview_prefix.clear();
         } else {
@@ -1075,24 +1062,11 @@ impl ScheduleEntry {
     /// position of its own, so one that has just claimed a schedule nobody
     /// drove for an hour leaves no time out and takes none twice.
     fn span(&self, now: OffsetDateTime, wake: Wake) -> Option<Span> {
-        // A replacement already recovered any earlier nominal time
-        // still pending. Equality with the update is due too
-        // (service/worker/scheduler/workflow.go:715-719 @ v1.32.0).
-        let mut start = self.walked_to();
-        if let Some(update) = self.info.update_time {
-            // The store's clock may have been set back since the update.
-            if now < update {
-                return None;
-            }
-            // If the old spec fired exactly at the update, a new jitter
-            // must not turn that same nominal second into a second start.
-            let boundary = if self.info.last_processed >= update {
-                update
-            } else {
-                update.saturating_sub(Duration::nanoseconds(1))
-            };
-            start = start.max(boundary);
+        // The store's clock may have been set back since the update.
+        if self.info.update_time.is_some_and(|update| now < update) {
+            return None;
         }
+        let start = self.walk_start();
         // A skipped range still needs the next wakeup. v1.32.0 asks
         // from its end but usually reuses a cache whose exclusion count
         // began earlier (service/worker/scheduler/workflow.go:548-596,
@@ -1147,6 +1121,25 @@ impl ScheduleEntry {
         walked.max(self.info.last_processed)
     }
 
+    /// The last instant before the times of this definition.
+    fn before_definition(&self) -> OffsetDateTime {
+        // A replacement already recovered any earlier nominal time
+        // still pending. Equality with the update is due too
+        // (service/worker/scheduler/workflow.go:715-719 @ v1.32.0).
+        match self.info.update_time {
+            None => self.info.create_time,
+            // If the old spec fired exactly at the update, a new jitter
+            // must not turn that same nominal second into a second start.
+            Some(update) if self.info.last_processed >= update => update,
+            Some(update) => update.saturating_sub(Duration::NANOSECOND),
+        }
+    }
+
+    /// Where a walk begins that no earlier one has left anything to.
+    fn walk_start(&self) -> OffsetDateTime {
+        self.walked_to().max(self.before_definition())
+    }
+
     /// Whether the walk up to `now` is too long for an async worker. A node
     /// that keeps up walks a second or two.
     fn long_gap(&self, now: OffsetDateTime, wake: Wake) -> bool {
@@ -1165,6 +1158,7 @@ impl ScheduleEntry {
         };
         let skip = self.skips_actions();
         let after = self.info.last_processed;
+        let turns = self.info.search.turns();
         // Skipped times can only fill the remaining describe preview.
         // Signals advance the cursor across the whole range
         // (service/worker/scheduler/workflow.go:206-209,698-705,1107-1155 @ v1.32.0).
@@ -1178,7 +1172,13 @@ impl ScheduleEntry {
         } else {
             let waiting = self.info.buffered_actions.len() + self.info.due_before_change.len();
             Keep::Due {
-                after,
+                // After a change of the time zone data, a time from before the last processed
+                // one can still be due. The turns tell which.
+                after: if turns.is_empty() {
+                    after
+                } else {
+                    self.info.create_time
+                },
                 since: now.saturating_sub(self.policies.catchup_window),
                 room: pass::BUFFER_LIMIT.saturating_sub(waiting),
                 preview: self.preview_room(),
@@ -1192,9 +1192,13 @@ impl ScheduleEntry {
             (first, now),
             &self.jitter_seed(),
             Limits::current(),
-            span.excluded,
-            span.cached,
-            keep,
+            Run {
+                excluded: span.excluded,
+                cached: span.cached,
+                keep,
+                turns,
+                ..Run::WHOLE
+            },
         );
         // The cache compares jittered times (service/worker/scheduler/workflow.go:
         // 578-591, 698-711 @ v1.32.0). Even if an earlier action passed while

@@ -8,7 +8,8 @@ measurement shows overload. Three pieces do this:
 1. **Measurements.** Five load signals are recorded as the work happens: how long a task at the back of the
    runtime's queue waits for its turn, how long a run with work waits for an activation slot, how long a DSQL
    commit takes, how long a commit or a read waits for a DSQL connection, and how many DSQL commits fail. Work
-   that has not ended counts too, so an engine that is stuck does not read as healthy.
+   that has not ended counts too, so an engine that is stuck stops reading as healthy once two pieces of work of the
+   same kind hang.
 2. **The start limit.** Once a tick, a deterministic rule reads the signals and the tick's start counts and
    decides whether the limit is open, set, cut, held, raised or reopened. A token bucket applies the limit.
    The rule sets a limit only when a signal stays above its target for longer than one short stall can hold it
@@ -219,7 +220,8 @@ without end. A standalone activity uses no lane; its commits show in the other s
 pub struct ActivationWaits { ended: LatencyHistogram, /* and each lane's ready order */ }
 ```
 
-`RunQueues` reads no clock. Its callers pass the time.
+`RunQueues` reads no clock. Its callers pass the time, from Tokio's clock. The test below pauses that clock, and a time
+from the system's clock would then show every wait as about zero.
 
 **The test that sets this signal's minimum and ceiling** is
 `activation_wait_separates_load_the_node_can_finish_from_overload`, in
@@ -238,10 +240,11 @@ pub struct ActivationWaits { ended: LatencyHistogram, /* and each lane's ready o
   above the minimum, and its bucket ends below the shortest wait read under an overload from the tenth second on.
 - With the two numbers in the code, the tests stay, and check both halves of the choice.
 
-**If no two numbers meet both**, the rest of this change lands without this signal. The signal then comes back to
-this design as a change of its own. The minimums, the five ticks and the other signals don't depend on it, and the
-engine should not go on refusing healthy starts while it is worked out. Until it lands, a node with about as many
-slots as connections has no signal for this overload (*Availability*).
+**Nothing of this change lands before this test has given both numbers.** With 50 connections at 250 starts a second, no
+workflow finished. The rule in the code refuses starts there, because it calls a wait of more than 2 ms for a
+connection an overload. With the targets of this design, the wait for a slot is the only signal expected to pass its
+target there. Without it, the engine would admit every start and finish nothing. If no two numbers meet both
+conditions, the readings go to the owner, who decides what happens next.
 
 ### Start admission (`tokeira-runtime`, new module `admission`)
 
@@ -325,8 +328,8 @@ pub struct SignalReading {
 - **Why the second-longest.** One piece of work that hangs says something about that piece, and not about the engine.
   A node that takes 20 starts a second, each with one commit, has 60 commits in a window. If the longest counted, one
   commit on a dead connection would set a limit there and cut it to 10. The p99 of 100 samples ignores exactly the
-  longest one, so the two rules meet where one takes over from the other. A store that hangs holds more than one
-  piece within moments, and still shows.
+  longest one, so the two rules meet where one takes over from the other. A store that hangs shows as soon as it
+  holds two commits, or keeps two commits or reads waiting for a connection.
 - A tick is overloaded when any value is above its target (Requirement 3.9).
 
 #### The start limit
@@ -697,8 +700,9 @@ second, about 4,000 of the starts admitted meanwhile are the price of waiting fo
 ## Availability
 
 - **What can be refused:** a client's start that would create a run, while the engine is overloaded and admits at
-  least 10 starts a second. At least 10 a second are always admitted. Everything else keeps being answered:
-  polls, completions, signals, updates, queries, lists, and starts that return a run already there.
+  least 10 starts a second. Each server process always admits at least 10 a second, so five nodes admit at least 50
+  between them. Everything else keeps being answered: polls, completions, signals, updates, queries, lists, and
+  starts that return a run already there.
 - **How:** the start never waits for a place, and gets an error that SDKs retry after a backoff. Nothing has been
   written. By then the start has made its reads, to look up its search attributes and its workflow id. When every
   connection is in use, those reads wait, so a refusal can take as long to arrive as a read does. A refused start
@@ -713,8 +717,9 @@ second, about 4,000 of the starts admitted meanwhile are the price of waiting fo
   slower, and some starts are admitted and then time out at the client instead of being refused.
 - **If an overload is not seen:** nothing is refused, and every start is admitted. Work piles up in the engine, starts
   time out at the client after its own deadline, and in the worst case no workflow finishes until the clients send
-  less. That happened with 50 connections at 250 starts a second. The wait for a slot, and counting work that has not
-  ended, are there to see it. *Known Limits* names the overloads that are still not seen.
+  less. That happened with 50 connections at 250 starts a second. The wait for a slot is there to see that overload,
+  so nothing lands before that signal has its two numbers (*The wait for an activation slot*). *Known Limits* names
+  the overloads that are still not seen.
 - **At a start or restart:** the limit is open and nothing waits for it. All its state is in memory. Nothing here
   grows with stored data.
 - **If this feature fails:** the limit opens.
@@ -960,9 +965,10 @@ highest target has passed too, every reading is above its target.
 
 ### Property 22: Late ticks don't stop the cut
 
-*For any* set limit above 20 starts a second, any ticks from 1 to 5 s apart that are all overloaded, and starts that
-arrive faster than the limit throughout: the limit is lower after every tick that comes at least 6 seconds after the
-last cut, until it is 20 or less.
+*For any* ticks from 1 to 5 s apart that are all overloaded, and starts that arrive at one even rate, before the limit
+is set too: once it is set, the limit is lower after every tick that comes at least 6 seconds after the last cut, as
+long as it was above 30 starts a second. At 30 or less, the ten starts that the bucket can save up may raise the rate
+of one window enough for the tick to hold. The cut then comes a tick later.
 
 **Validates: Requirements 4.2, 4.3**
 
@@ -991,8 +997,8 @@ last cut, until it is 20 or less.
   - The recorded readings against the constants. Every reading that [requirements](requirements.md) gives for an
     engine that kept up with 10 starts a second or more is at most half its signal's minimum. The recorded healthy
     series, tick by tick, never sets a limit. It is
-    `crates/tokeira-runtime/tests/fixtures/start-admission-healthy-50-connections.csv`. The readings at 1,000 starts
-    a second are above their signals' highest targets.
+    `crates/tokeira-runtime/tests/fixtures/start-admission-healthy-50-connections.csv`. In each run at 1,000 starts a
+    second, at least one signal is above its highest target.
   - The probe, on Tokio's paused clock, leaves the samples of the example in Requirement 3.14.
   - The probe, on a multi-thread runtime with one worker and 200 ready tasks that each work for 1 ms, has its turn
     after all 200 and reads at least 200 ms (Requirement 3.18). This is the one test that works for real time, about
@@ -1029,7 +1035,7 @@ last cut, until it is 20 or less.
   target, it must stay there for five ticks in a row, and the test must be starting at least 10 runs a second. A
   manually driven engine runs no tick loop, so its limit stays open unless the test drives it.
 - **The offline tests of the wait for a slot** set that signal's two numbers before the change merges, and then stay
-  (*The wait for an activation slot*). Without two such numbers, the signal is left out and the rest merges.
+  (*The wait for an activation slot*). Without two such numbers nothing merges, and the owner decides.
 - **Validation runs (later tasks, outside `cargo test`).**
   1. The corpus suites most sensitive to a refused start, at default settings. No start is refused and no limit is
      set. Any overloaded tick is reported with its signal and value.
@@ -1063,7 +1069,9 @@ last cut, until it is 20 or less.
   work slows down until a minute after one of them ends. From 10 up to where a window holds 100 commits, a limit is
   set too, and falls towards 10 while both hang. One stuck commit does neither.
 - **On a quiet node, one piece of work that hangs alone is not seen.** If the store hangs while a single commit is
-  under way and nothing else arrives, no signal shows it. The next piece of work to hang does.
+  under way and nothing else arrives, no signal shows it. A second commit that hangs does, and so do two commits or
+  reads that hang waiting for a connection. A read that hangs while it holds a connection is timed by no signal. A
+  start reads its workflow id before it asks for its place, so on such a node it can hang there and not be refused.
 - **An overload is not seen while every signal stays under its target.** Commits must stay under 750 ms, waits for a
   connection under 300 ms, and waits for a slot and scheduling delays under their own minimums, for 99 in 100 of each.
   That is the price of targets that an engine which keeps up never reaches.
@@ -1096,11 +1104,17 @@ last cut, until it is 20 or less.
 **Two are the owner's:**
 
 6. **Ten starts a second are always admitted.** Recommended. It is a promise to clients: no engine stops taking new
-   work, and one that gets at most ten starts a second refuses none, whatever else loads it. The ten are for the
-   whole engine, not for each client. The cost: a node with about ten slow connections finishes at most about 9
-   workflows a second, and no limit protects it. A lower floor would protect it, and would refuse starts on quiet
-   nodes that something else has overloaded.
+   work, and one that gets at most ten starts a second refuses none, whatever else loads it. The ten are for each
+   server process, not for each client and not for the whole service: five nodes always admit 50. The cost: a node
+   with about ten slow connections finishes at most about 9 workflows a second, and no limit protects it. A lower
+   floor would protect it, and would refuse starts on quiet nodes that something else has overloaded.
 7. **The overload run on DSQL.** Recommended, after everything that costs nothing. It holds the engine to 50
    connections and offers 100 workflows a second for two minutes, then 250 for two. It costs about $4 to $5, with an
    estimate made on the day. Without it, no run has shown that the engine sees and sheds the overload it could not
    see before, and the wait for a slot rests on an in-memory test alone.
+
+**One question comes back to the owner before anything lands,** if the offline test finds no two numbers for the wait
+for a slot. This change would then be worse than the rule in the code in one measured overload. With 50 connections at
+250 starts a second no workflow finished. The rule in the code refuses there, and this one would not without that
+signal. It is unlikely: in small models, the longest wait on a node that keeps up was 164 ms, and the shortest under
+overload 1,550 ms.

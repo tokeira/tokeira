@@ -12,8 +12,8 @@ The plan lands in three code PRs. Each group is test-first: it starts with the t
 - **Third PR (tasks 16–25): the limit acts only on clear overload, and sees it.** The probe waits behind the whole
   queue, late probes and work in progress count, and each latency target gets a minimum. A first limit needs five
   overloaded ticks in a row and ten starts a second, and background work can read whether the engine is overloaded.
-  The wait for an activation slot becomes a signal. It is the last piece (task 22), because the rest lands without
-  it if its test finds no numbers. The PR is written against the single connection pool of
+  The wait for an activation slot becomes a signal (task 22). Nothing of this PR lands before the test of that signal
+  has given its two numbers. The PR is written against the single connection pool of
   [dsql-healthy-connections](../dsql-healthy-connections/design.md), and lands after it. The validation runs
   (task 13) use this PR's build. The first two finish before it merges, and the third before the release.
 
@@ -385,8 +385,6 @@ tick-loop tests use Tokio's paused time. One test, of the probe, works for 0.2 s
     - From the second, name the signal that crosses first and how many seconds after the rate rose, and say how fast
       and how far the limit falls. Expect workflows admitted then to finish, and no poll or completion to be refused.
       If workflows stop finishing while no signal crosses, the finding goes back to the spec.
-    - If task 22 left the wait for a slot out, this run waits for that signal: no other is expected to see this
-      overload.
     - _Requirements: 2.1, 3.9, 3.11, 3.13, 3.15, 4.2, 4.3, 4.6, 6.1, 7.8_
 
 - [x] 14. Deferral sweep
@@ -475,8 +473,9 @@ tick-loop tests use Tokio's paused time. One test, of the probe, works for 0.2 s
       that kept up with 10 starts a second or more is at most half its signal's minimum.
     - Read the healthy series at 100 starts a second from
       `crates/tokeira-runtime/tests/fixtures/start-admission-healthy-50-connections.csv`, which is there already. Tick
-      by tick, it never sets a limit and never counts as overloaded. The commit times and waits recorded at 1,000 a
-      second are above their signals' highest targets.
+      by tick, it never sets a limit and never counts as overloaded.
+    - In each run at 1,000 starts a second, at least one signal is above its highest target. With 9,000 connections
+      both the commit time and the wait for a connection are. With 50 only the wait is: a commit took at most 122.9 ms.
     - _Requirements: 3.6, 3.9_
   - [ ] 18.4 Implement the targets
     - `LatencyHistogram::bucket_end` in `tokeira-observability`. In `signals.rs`, `LatencySpec` loses
@@ -493,8 +492,9 @@ tick-loop tests use Tokio's paused time. One test, of the probe, works for 0.2 s
       admitted rates on both sides of 10. Add the examples of criteria 4.2 and 4.3.
     - _Requirements: 3.9, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7, 4.8, 4.9, 4.11, 4.12, 4.15_
   - [ ] 19.2 Property test: Property 22 — late ticks don't stop the cut
-    - Drive the bucket and the rule together, with starts that arrive faster than the limit. It fails on today's
-      `admitted_rate`, which divides by a fixed 3 s.
+    - Drive the bucket and the rule together from an open limit, with starts at one even rate from the first tick on,
+      and check each due tick at which the limit was above 30. It fails on today's `admitted_rate`, which divides by a
+      fixed 3 s.
     - Tag: `// Feature: load-driven-admission, Property 22: Late ticks don't stop the cut`
     - _Requirements: 4.2, 4.3_
   - [ ] 19.3 Property test: Property 18 — one short stall refuses no start
@@ -560,6 +560,8 @@ tick-loop tests use Tokio's paused time. One test, of the probe, works for 0.2 s
     - `RunQueues` keeps when each ready run became ready, from a time its callers pass, and `pop_ready` answers it.
       The dispatcher records it into the node's `ActivationWaits`. Each tick adds the waits of the runs still in the
       ready orders. `admission::spawn` takes the `ActivationWaits` with every store.
+    - Take these times from Tokio's clock. `lane.rs` reads the system's, which paused-time tests can't move: every wait
+      in task 22.4 would read about zero.
     - `activation_wait` joins the signals and is reported like the others. Add it to the generators of Properties 13,
       18 and 21.
     - _Requirements: 3.1, 3.13, 3.15, 3.16, 7.1, 7.2_
@@ -570,11 +572,16 @@ tick-loop tests use Tokio's paused time. One test, of the probe, works for 0.2 s
       own, so the test wraps it in one that adds it to each commit.
     - On the first run, print the readings of every load and choose the two numbers by the design's rule. Write them,
       with the readings behind them, into `LatencySpec`'s comments and the design's tables. Then the tests check them.
+    - Report how long the largest case takes. Nextest ends a test after 180 s.
     - _Requirements: 3.6, 3.15, 3.16_
-  - [ ] 22.5 If no two numbers meet the rule
-    - Take the signal out of this PR, and land the rest. Tasks 16 to 21 don't depend on it, and an engine that refuses
-      healthy starts should not wait for it.
-    - Report the readings. The signal, its criteria and this task go back to the design as a change of their own.
+  - [ ] 22.5 If no two numbers meet the rule, stop and ask the owner
+    - Nothing of this PR lands. Report the readings. Without this signal, the PR would be worse than the rule in the
+      code in one measured overload: with 50 connections at 250 starts a second no workflow finished, the rule in the
+      code refuses there, and this one would not.
+    - If the owner decides to land the rest without the signal, change the spec first. In the requirements: criteria
+      3.1, 3.15 and 3.16. In the design: *The wait for an activation slot*, *Availability*, *Known Limits*, Property 20,
+      and decisions 2 and 7. Here: the overview and tasks 13.1, 13.2, 13.3 and 23.2. The run of 13.3 then has to wait
+      for the signal, so say when it follows, before the release or after it.
     - _Requirements: 3.6, 3.15_
 
 - [ ] 23. Test engines and documents

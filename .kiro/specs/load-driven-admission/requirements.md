@@ -100,9 +100,10 @@ cross-node exchange.
   and 60 ticks in a row have been healthy. The start limit can stay open throughout.
 - **Start limit**: the most new-run starts a second the engine admits. It is either *open* (no limit) or *set*
   to a rate.
-- **Admitted rate**: the new-run starts admitted in the window, divided by the time its ticks really took.
-- **Busiest tick**: the tick of the window with the most admitted starts a second, each tick's starts divided by the
-  time that really passed since the tick before it.
+- **Length of a tick**: the time that really passed since the tick before it, and never less than one second.
+- **Admitted rate**: the new-run starts admitted in the window, divided by the length of its ticks together.
+- **Busiest tick**: the tick of the window with the most admitted starts a second, each tick's starts divided by its
+  length.
 - **Too few starts**: an admitted rate below 10 starts a second.
 - **Cut**: setting the start limit from open, or lowering it.
 - **Binding tick**: a tick in which the start limit refused at least one new-run start, or would have in
@@ -127,15 +128,17 @@ cross-node exchange.
   on an overloaded engine with too few starts to be the cause, and through one short stall. How short depends on
   how busy the node is. With half its connections in use, a database that stops answering for 0.5 s costs no
   start. With 90% in use, the work that piled up keeps the node behind for seconds, and a limit can follow.
-- A set limit is never below 10 starts a second.
+- A set limit is never below 10 starts a second. That holds for each server process, so five nodes admit at least 50
+  between them.
 - A start never waits for a place. A refused one has written nothing and gets the overloaded refusal. It has made
   its reads by then, and when every connection is in use those reads wait like any other. SDKs retry a refused
   start after a backoff: the Go SDK retries RESOURCE_EXHAUSTED, and the Rust SDK's client waits longer for it than
   for other errors (see *Evidence*).
 - Every load signal is measured in process, and measures only what a client's start would share. A backlog of
   visibility writes or housekeeping refuses no start.
-- An engine that is stuck reads as overloaded. Work that has not ended counts with the time it has taken so far,
-  so a signal does not fall silent when nothing finishes or the CPU is spent.
+- An engine that is stuck reads as overloaded once two pieces of work of the same kind hang: two commits, two waits
+  for a connection, or two waits for a slot. Work that has not ended counts with the time it has taken so far, so a
+  signal does not fall silent when nothing finishes or the CPU is spent.
 - Every latency target is, in practice, a fixed number: its minimum. It is higher only where the lowest value of
   the last ten minutes was more than half the minimum, for example a commit p99 above 375 ms, and it never
   passes its ceiling. Every constant (window, ticks before a first limit, cut, cooldown, probe, reopen, burst,
@@ -260,6 +263,9 @@ scheduling delay counts once, however late it was, and waited behind at most 61 
     commits had ended in the window, so the signal read as healthy.
   - With 50 connections, 250 a second was already too many, and so was 500: no workflow finished in time, and
     starts timed out. A commit took at most 262.1 ms and a wait at most 229.4 ms.
+  - The rule in the code would refuse there. These runs were in mode `shadow`, and at 250 a second its limit stood at
+    1 a second for the whole step of 203 seconds. It would have refused 34,860 of 35,000 starts. It would also have
+    refused 13,319 of 14,000 at 100 a second, where every workflow finished.
   - The starts were not waiting for connections. The engine warns when a wait reaches 5 s, and it did so only at
     1,000 a second, with 22,514 reads waiting. At 250 and 500 it is likely, from the code, that they waited for
     activation slots: that build had 32 for its 50 connections, and nothing measured the wait.

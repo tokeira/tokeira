@@ -42,7 +42,7 @@
 //! The scope also carries whether the operation has a connection's admission.
 //! An operation that asked for a second while holding the first could wait on
 //! itself: with every connection held that way, none would ever free. In
-//! builds with debug assertions such an ask panics ([`hold_admission`]), so a
+//! builds with debug assertions such an ask panics (`hold_admission`), so a
 //! test that reaches it fails instead of passing on a pool with room to spare.
 
 use std::{

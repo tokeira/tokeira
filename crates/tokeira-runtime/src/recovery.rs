@@ -116,9 +116,9 @@ pub(crate) const RECOVERY_PAGE: usize = 100;
 /// so repairing all of it together holds nothing more. Each repair is its own
 /// one-run transaction on rows no other run's repair writes, and its fence
 /// read takes the lease row `FOR KEY SHARE`, which concurrent readers share,
-/// so the repairs do not conflict with one another. Their connections come
-/// through class admission's `maintenance` class, which waits behind commits
-/// whenever the node's connections run short.
+/// so the repairs do not conflict with one another. They take connections in the
+/// `maintenance` class: whatever is free, and one turn in each round, as commits
+/// and reads have, while every connection the node holds is in use.
 const REPAIRS_AT_ONCE: NonZeroUsize = NonZeroUsize::new(RECOVERY_PAGE).expect("a page holds runs");
 
 /// Shards a node acquires and recovers at once: at boot without a placement

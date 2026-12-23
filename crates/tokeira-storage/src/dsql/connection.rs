@@ -346,7 +346,7 @@ impl AdmissionState {
 /// An operation is admitted at once while the node holds a connection that no
 /// admitted operation uses, whatever its class and whatever any class used
 /// before. While every connection is in use it waits in its class's line, and
-/// the classes that wait take turns at the connections that free ([`Turns`]).
+/// the classes that wait take turns at the connections that free (`Turns`).
 /// The earliest waiter of `control`, `commit`, `read` or `maintenance` is
 /// admitted by the time five connections have freed, and the earliest of
 /// `projection` by the time nine have.
@@ -585,6 +585,15 @@ impl ClassAdmission {
     #[cfg(any(test, feature = "test-support"))]
     pub fn waiting(&self, class: DbClass) -> usize {
         self.lock().lines[class_index(class)].len()
+    }
+
+    /// Whether an operation waits though a connection is free, for tests. A
+    /// connection that has just opened may show so until the supply watcher
+    /// grants it, a moment later.
+    #[cfg(any(test, feature = "test-support"))]
+    fn waits_beside_a_free_connection(&self) -> bool {
+        let state = self.lock();
+        state.lines.iter().any(|line| !line.is_empty()) && state.has_free(self.supply.held())
     }
 }
 
@@ -1311,6 +1320,7 @@ mod tests {
         task::{Context, Poll, Waker},
     };
 
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use proptest::prelude::*;
 
     use super::*;
@@ -1481,6 +1491,103 @@ mod tests {
             assert_eq!(admission.in_use(class), 0, "{class:?}");
             assert_eq!(admission.waiting(class), 0, "{class:?}");
         }
+    }
+
+    /// Every `metric` in `recorder` that has a class, by its class: a gauge's
+    /// value, or how many values a histogram took.
+    fn by_class(recorder: &DebuggingRecorder, metric: &str) -> HashMap<String, f64> {
+        recorder
+            .snapshotter()
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == metric)
+            .map(|(key, _, _, value)| {
+                let class = key
+                    .key()
+                    .labels()
+                    .find(|label| label.key() == "class")
+                    .expect("the metric names its class");
+                let value = match value {
+                    DebugValue::Gauge(value) => value.into_inner(),
+                    DebugValue::Histogram(values) => values.len() as f64,
+                    DebugValue::Counter(_) => panic!("{metric} is not a counter"),
+                };
+                (class.value().to_owned(), value)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn each_class_reports_its_connections_its_waiters_and_its_waits() {
+        let (live, _charges) = holding(3);
+        let admission = ClassAdmission::new(live, Arc::default());
+        let reported = |metric: &str, act: &mut dyn FnMut()| {
+            let recorder = DebuggingRecorder::new();
+            ::metrics::with_local_recorder(&recorder, || {
+                act();
+                admission.record_metrics();
+            });
+            by_class(&recorder, metric)
+        };
+        let classes = |[control, commit, read, projection, maintenance]: [f64; 5]| {
+            HashMap::from([
+                ("control".to_owned(), control),
+                ("commit".to_owned(), commit),
+                ("read".to_owned(), read),
+                ("projection".to_owned(), projection),
+                ("maintenance".to_owned(), maintenance),
+            ])
+        };
+
+        let mut running: Vec<_> = [DbClass::Commit, DbClass::Commit, DbClass::Read]
+            .map(|class| acquired(&admission, class))
+            .into();
+        let mut waiting = [DbClass::Commit, DbClass::Projection, DbClass::Projection]
+            .map(|class| acquiring(&admission, class));
+        for operation in &mut waiting {
+            assert!(poll(operation).is_none());
+        }
+        let nothing = &mut || {};
+        assert_eq!(
+            reported(metrics::DSQL_POOL_CLASS_IN_USE, nothing),
+            classes([0.0, 2.0, 1.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            reported(metrics::DSQL_POOL_CLASS_WAITERS, nothing),
+            classes([0.0, 1.0, 0.0, 2.0, 0.0])
+        );
+        // Every class may use every connection the node holds.
+        assert_eq!(
+            reported(metrics::DSQL_POOL_CLASS_BUDGET_TOTAL, nothing),
+            classes([3.0; 5])
+        );
+        // An admission reports its wait when its turn comes.
+        let mut permit = None;
+        let waits = reported(
+            metrics::DSQL_CLASS_PERMIT_WAIT_DURATION_SECONDS,
+            &mut || {
+                drop(running.pop());
+                permit = poll(&mut waiting[0]);
+            },
+        );
+        assert!(permit.is_some(), "the freed connection goes to the commit");
+        assert_eq!(waits, HashMap::from([("commit".to_owned(), 1.0)]));
+    }
+
+    #[tokio::test]
+    async fn a_look_finds_an_operation_left_waiting_beside_a_free_connection() {
+        let (live, mut charges) = holding(1);
+        let admission = ClassAdmission::new(Arc::clone(&live), Arc::default());
+        let _running = acquired(&admission, DbClass::Commit);
+        let mut waiting = acquiring(&admission, DbClass::Read);
+        assert!(poll(&mut waiting).is_none());
+        assert!(!admission.waits_beside_a_free_connection());
+        // No watcher runs here to grant the connection that opens.
+        charges.push(hold(&live));
+        assert!(admission.waits_beside_a_free_connection());
+        admission.grant_waiting();
+        assert!(!admission.waits_beside_a_free_connection());
     }
 
     #[tokio::test]

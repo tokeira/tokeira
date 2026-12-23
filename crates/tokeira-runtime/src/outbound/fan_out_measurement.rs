@@ -163,6 +163,7 @@ impl FanOutMeasurement {
         );
         let mut counts = BTreeMap::<(String, String), u64>::new();
         let mut commit_durations = Vec::new();
+        let mut class_waits = BTreeMap::<String, Vec<f64>>::new();
         if let Some(snapshotter) = &self.snapshotter {
             for (key, _, _, value) in snapshotter.snapshot().into_vec() {
                 let name = key.key().name();
@@ -194,6 +195,20 @@ impl FanOutMeasurement {
                         // second sample under its own label; do not double-count it.
                         commit_durations.extend(values.into_iter().map(|value| value.into_inner()));
                     }
+                    // Every admission to a connection records its wait, however short.
+                    DebugValue::Histogram(values)
+                        if name
+                            == tokeira_storage::metrics::DSQL_CLASS_PERMIT_WAIT_DURATION_SECONDS =>
+                    {
+                        if let Some(class) =
+                            key.key().labels().find(|label| label.key() == "class")
+                        {
+                            class_waits
+                                .entry(class.value().to_owned())
+                                .or_default()
+                                .extend(values.into_iter().map(|value| value.into_inner()));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -210,16 +225,15 @@ impl FanOutMeasurement {
             }
         };
         commit_durations.sort_by(f64::total_cmp);
-        // Nearest-rank percentiles over raw observations, pooled across outcomes.
-        // Memory emits no DSQL histogram; absence is not a zero-duration commit.
+        // Pooled across outcomes. Memory emits no DSQL histogram; absence is not a
+        // zero-duration commit.
         let percentile_ms = |percent: usize| {
             if self.snapshotter.is_none() {
                 "unavailable".to_owned()
             } else if commit_durations.is_empty() {
                 "n/a".to_owned()
             } else {
-                let rank = (commit_durations.len() * percent).div_ceil(100);
-                format!("{:.3}", commit_durations[rank - 1] * 1_000.0)
+                nearest_rank_ms(&commit_durations, percent)
             }
         };
         let parent_commits =
@@ -235,5 +249,22 @@ impl FanOutMeasurement {
             percentile_ms(50),
             percentile_ms(95),
         );
+        for (class, mut waits) in class_waits {
+            waits.sort_by(f64::total_cmp);
+            println!(
+                "fan-out: class={class} admissions={} wait_p50_ms={} wait_p99_ms={} wait_max_ms={}",
+                waits.len(),
+                nearest_rank_ms(&waits, 50),
+                nearest_rank_ms(&waits, 99),
+                nearest_rank_ms(&waits, 100),
+            );
+        }
     }
+}
+
+/// The nearest-rank percentile of `seconds`, which is sorted and not empty, in
+/// milliseconds.
+fn nearest_rank_ms(seconds: &[f64], percent: usize) -> String {
+    let rank = (seconds.len() * percent).div_ceil(100);
+    format!("{:.3}", seconds[rank - 1] * 1_000.0)
 }

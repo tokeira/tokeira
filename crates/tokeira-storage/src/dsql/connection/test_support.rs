@@ -76,4 +76,11 @@ impl DsqlConnectionDirector {
     pub fn waiting_for_tests(&self, class: DbClass) -> usize {
         self.admission.waiting(class)
     }
+
+    /// Whether an operation waits though a connection is free. One look may
+    /// find that just after a connection opened; two looks in a row, a while
+    /// apart, find it only if operations are left waiting.
+    pub fn waits_beside_a_free_connection_for_tests(&self) -> bool {
+        self.admission.waits_beside_a_free_connection()
+    }
 }

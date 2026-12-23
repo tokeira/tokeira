@@ -38,14 +38,14 @@ groups:
           summary: DSQL connection creation is throttled
           description: Distributed DSQL rate limiting is delaying new connection creation.
       - alert: DsqlClassBudgetSaturation
-        expr: max(tokeira_dsql_pool_class_in_use / clamp_min(tokeira_dsql_pool_class_budget_total, 1)) > 0.9
+        expr: max by (instance, class) (tokeira_dsql_pool_class_waiters) > 0
         for: 5m
         labels:
           severity: warning
           service: tokeirad
         annotations:
-          summary: DSQL class budget is saturated
-          description: A DSQL class budget is above its saturation threshold.
+          summary: "{{ $labels.class }} operations wait for a DSQL connection on {{ $labels.instance }}"
+          description: "Every DSQL connection that {{ $labels.instance }} holds is in use, and its {{ $labels.class }} operations have waited for one at every observation for five minutes."
       - alert: ScrapeFailing
         expr: up == 0
         for: 2m

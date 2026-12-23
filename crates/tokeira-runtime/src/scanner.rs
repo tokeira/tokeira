@@ -214,11 +214,11 @@ struct DuePage {
 /// distinct runs' timers would rarely reach.
 ///
 /// `admit` runs just before each submission; once it answers `false` (the
-/// shard's acquisition was lost) every group stops, so nothing more is
-/// submitted. Each row belongs to exactly one group and each group visits a
-/// row once, so a timer is submitted at most once however the replies
-/// interleave. A failed submission is settled in its group before that lane's
-/// next submission and is reported in `failed`.
+/// shard's acquisition was lost, or the scanner is stopping) every group stops,
+/// so nothing more is submitted. Each row belongs to exactly one group and each
+/// group visits a row once, so a timer is submitted at most once however the
+/// replies interleave. A failed submission is settled in its group before that
+/// lane's next submission and is reported in `failed`.
 async fn submit_due_page<R, A, F, Fut>(
     repo: &R,
     shard_id: Option<ShardId>,
@@ -583,15 +583,17 @@ impl TimerPass {
 
     /// Consume the planned page work, retaining failed rows and unvisited continuation.
     ///
-    /// Only the storage read gives way to `cancel`. A read can wait on the store
-    /// for as long as the store is slow, and giving it up loses nothing, because
-    /// the shard stays due at the same cursor. A submitted timer is waited for
-    /// instead. Its lane owns the command from the moment it accepts it and
-    /// commits it whether or not anyone is waiting, so leaving early would only
-    /// hide the outcome and lose the settlement of a refused row. If the process
-    /// exits before the reply, the commit either landed, which removed the
-    /// timer's row in the same transaction, or did not, and the row is still due
-    /// for the shard's next owner.
+    /// Once `cancel` fires, nothing new begins: a storage read in progress is given
+    /// up, and the rest of a page already read is not submitted. Either could
+    /// wait on the store for as long as it is slow, and neither loses a timer,
+    /// because the shard stays due from a place at or before the rows it still
+    /// has. A submitted timer is waited for instead. Its lane owns the command
+    /// from the moment it accepts it and commits it whether or not anyone is
+    /// waiting, so leaving early would only hide the outcome and lose the
+    /// settlement of a refused row. If the process exits before the reply, the
+    /// commit either landed, which removed the timer's row in the same
+    /// transaction, or did not, and the row is still due for the shard's next
+    /// owner.
     pub(crate) async fn run_once<R, F, Fut>(
         &mut self,
         repo: &R,
@@ -693,10 +695,11 @@ impl TimerPass {
                 lane_count,
                 now,
                 || {
-                    let active = owner
-                        .read()
-                        .expect("shard owner lock poisoned")
-                        .acquisition_active(acquisition);
+                    let active = !cancel.is_cancelled()
+                        && owner
+                            .read()
+                            .expect("shard owner lock poisoned")
+                            .acquisition_active(acquisition);
                     if active {
                         runtime_metrics::record_scanner_dispatched("timer", shard.0);
                     }
@@ -711,6 +714,14 @@ impl TimerPass {
             }
             if page.deleted > 0 {
                 runtime_metrics::record_scanner_stale_deleted("timer", shard.0, page.deleted);
+            }
+            if cancel.is_cancelled() {
+                // The cursor passed the whole page before its first submission,
+                // so it may be beyond rows that no lane was given. Start the
+                // shard again: a timer that fired has no row left to find.
+                scan.after = None;
+                scan.next = Some(now);
+                return;
             }
         }
     }

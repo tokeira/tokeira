@@ -648,3 +648,47 @@ async fn a_submitted_timer_finishes_before_the_scanner_stops() {
     .unwrap();
     assert_eq!(*repo.timer_reads.lock().unwrap(), [ShardId(0)]);
 }
+
+// A stop between two timers of one lane submits no further timer, and the next
+// pass takes up the one left over, whether or not the page was a full one.
+#[tokio::test(start_paused = true)]
+async fn a_stop_submits_no_further_timer_and_keeps_the_rest_due() {
+    for page in [2, 10] {
+        let clock = TestClock::new();
+        let now = clock.now();
+        let repo = Repo::default();
+        let rows = runs_on_lane(0, 2)
+            .into_iter()
+            .zip([("first", 2), ("second", 1)])
+            .map(|(run, (id, age))| due(run, id, now - time::Duration::seconds(age)))
+            .collect();
+        *repo.timer_fixture.lock().unwrap() = Some([(ShardId(0), rows)].into());
+        let owner = owner();
+        let config = config(page);
+        let stop = CancellationToken::new();
+        let submitted = Mutex::new(Vec::new());
+        let submit = |due: DueTimer, _: OffsetDateTime| {
+            stop.cancel();
+            commit(&repo, &due);
+            submitted.lock().unwrap().push(due.timer_id);
+            std::future::ready(Ok(()))
+        };
+        let mut pass = TimerPass::new(config.scan_interval, now);
+
+        pass.plan(&owner, &clock);
+        pass.run_once(&repo, &owner, &config, &clock, &stop, LANES, &submit)
+            .await;
+        assert_eq!(*submitted.lock().unwrap(), ["first"], "page of {page}");
+        assert_eq!(*repo.timer_reads.lock().unwrap(), [ShardId(0)]);
+
+        assert!(pass.plan(&owner, &clock).is_zero());
+        let next = CancellationToken::new();
+        pass.run_once(&repo, &owner, &config, &clock, &next, LANES, &submit)
+            .await;
+        assert_eq!(
+            *submitted.lock().unwrap(),
+            ["first", "second"],
+            "page of {page}"
+        );
+    }
+}

@@ -47,10 +47,10 @@ fn running<R: RunRepository + 'static>(store: Arc<R>, clock: Arc<dyn Clock>) -> 
     )
 }
 
-// A timer read that never answers does not hold the runtime at shutdown: every
-// background task joins within the grace period.
+// A timer read that never answers does not hold the join of the runtime's own
+// background tasks. No other loop's store call is parked here.
 #[tokio::test(start_paused = true)]
-async fn shutdown_joins_every_task_while_the_timer_read_is_parked() {
+async fn a_parked_timer_read_does_not_hold_the_runtimes_join() {
     let repo = Arc::new(Repo::default());
     let (reading, _parked) = repo.pause(Point::TimerPage);
     let runtime = running(repo, Arc::new(TestClock::new()));

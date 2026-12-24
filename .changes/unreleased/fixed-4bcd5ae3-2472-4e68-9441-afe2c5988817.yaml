@@ -1,0 +1,5 @@
+kind: fixed
+body: A query that no worker answers no longer stays in a node's memory after its caller has gone.
+time: 2026-12-24T00:00:00+00:00
+custom:
+    Slice: 4bcd5ae3-2472-4e68-9441-afe2c5988817

@@ -490,8 +490,9 @@ where
     /// v1.32.0 compares the token's shard clock for this, and unloads its shard
     /// (service/history/api/consistency_checker.go:201-226 @ v1.32.0). A token
     /// comes from a client, so this node only refuses the reply; its lease
-    /// renewal ends the hold. A node that assigns itself its homes has no
-    /// lease, and the epochs it holds them at order nothing.
+    /// renewal ends the hold. A node that assigns itself its homes is the only
+    /// owner. It doesn't fence its writes with its leases, so a newer epoch
+    /// can't point to a later owner, and it compares none.
     pub(super) fn ensure_home_answers(
         &self,
         shard_id: ShardId,

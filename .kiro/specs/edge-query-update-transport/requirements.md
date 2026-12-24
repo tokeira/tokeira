@@ -61,6 +61,7 @@ A buffered query with `required_barrier = B` may be attached to a poll response 
 5. FOR EACH attached query, THE Edge_Layer SHALL use the query's unique identifier as the map key and populate the `WorkflowQuery` proto with the `query_type` and `query_args`.
 6. THE Edge_Layer SHALL retain the query response channels (in the `PendingQueryStore`) so that query results from the Completion_Request can be routed back to the waiting callers.
 7. WHEN no buffered queries have a satisfied barrier for the polled task, THE Edge_Layer SHALL return the Poll_Response with an empty `queries` map.
+8. WHEN the caller of a query stops waiting, because it has an answer, its time is up, its client hung up or its shard left the server, THE Edge_Layer SHALL let go of what it retains for that caller, also when no worker ever answers. The `PendingQueryStore` SHALL be empty whenever no caller waits (`service/history/api/queryworkflow/api.go:196`, `service/matching/matching_engine.go:1139-1140 @ v1.32.0`).
 
 ### Requirement 3: Query Result Routing from WFT Completion
 

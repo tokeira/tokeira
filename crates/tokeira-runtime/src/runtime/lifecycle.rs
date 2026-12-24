@@ -1116,8 +1116,8 @@ where
     ) -> Result<Option<MultiOperationResult>> {
         let mut request = request.clone();
         prepare_start_request(&mut request, false)?;
-        let (wait_tx, wait_rx) = oneshot::channel();
         let update_id = update.update_id.as_str();
+        let (wait_tx, wait) = self.update_registry.open_wait(request.run_key, update_id);
         self.update_registry.register(
             self.home_for_identity(request.namespace_id, &request.workflow_id),
             request.run_key,
@@ -1158,19 +1158,19 @@ where
                 commit_result: CommitResult::CurrentExecutionConflict { .. },
                 ..
             }) => {
-                self.update_registry.remove(request.run_key, update_id);
+                self.update_registry.abandon(request.run_key, update_id);
                 return Ok(None);
             }
             Ok(StartCommitOutcome {
                 commit_result: CommitResult::Conflict { reason },
                 ..
             }) => {
-                self.update_registry.remove(request.run_key, update_id);
+                self.update_registry.abandon(request.run_key, update_id);
                 tracing::warn!(%reason, "update-with-start start conflicted");
                 return Ok(None);
             }
             Err(error) => {
-                self.update_registry.remove(request.run_key, update_id);
+                self.update_registry.abandon(request.run_key, update_id);
                 return Err(error);
             }
         }
@@ -1186,7 +1186,7 @@ where
                 update_id.to_string(),
                 wait_policy,
                 update_timeout,
-                wait_rx,
+                wait,
             )
             .await
             .map_err(|source| MultiOperationError::UpdateFailed {
@@ -1634,12 +1634,7 @@ where
             // keep the close bouncing forever
             // (`IsWorkflowCloseAttempted() && HasStartedWorkflowTask()` →
             // ErrWorkflowClosing, signal_workflow_util.go:63-70 @ v1.31.0).
-            if self
-                .close_attempt_tracking
-                .lock()
-                .expect("close-attempt tracking lock")
-                .contains(&run_key)
-            {
+            if self.close_attempt_tracking.contains(run_key) {
                 match self.repo.load_run(run_key).await? {
                     LoadedRun::Existing(state) if state.status.is_open() => {
                         // v1.31.0 checks the count before closing
@@ -1664,13 +1659,9 @@ where
                         }
                     }
                     // The run closed (or vanished) without another successful WFT
-                    // completion — drop the stale bit so the set stays bounded.
-                    _ => {
-                        self.close_attempt_tracking
-                            .lock()
-                            .expect("close-attempt tracking lock")
-                            .remove(&run_key);
-                    }
+                    // completion — drop the stale mark so that their number
+                    // stays bounded.
+                    _ => self.close_attempt_tracking.remove(run_key),
                 }
             }
             let result = self
@@ -1911,10 +1902,7 @@ where
         self.update_registry.drain_for_run(run_key, false);
         self.buffered_queries
             .fail_run_queries(run_key, "workflow execution was deleted");
-        self.close_attempt_tracking
-            .lock()
-            .expect("close-attempt tracking lock")
-            .remove(&run_key);
+        self.close_attempt_tracking.remove(run_key);
         self.broker.remove_run(run_key).await;
         self.activity_broker.remove_run(run_key).await;
         self.nexus_task_broker.remove_run(run_key).await;

@@ -10512,6 +10512,9 @@ impl WorkflowService {
                     run_id,
                 };
 
+                // Declared before the wait, so that it is dropped after it, also
+                // when the client hangs up: the store then lets go of the query.
+                let _waiting = self.pending_queries.waiting_caller();
                 // Only resolution can report a move. Once pinned, the
                 // query stays with that run even if it closes
                 // (service/history/api/queryworkflow/api.go:52-73 @ v1.32.0).
@@ -14928,6 +14931,56 @@ mod tests {
                 .insert("q".into(), Default::default());
             grpc.respond_workflow_task_completed(request).await?;
             assert!(rx.try_recv().is_ok(), "held with IDs: {ids_on_hold}");
+        }
+        Ok(())
+    }
+
+    // The client of a query hangs up, or its time runs out, while the worker
+    // that took the query never answers. The caller takes its entry along
+    // (service/history/api/queryworkflow/api.go:196 @ v1.32.0).
+    #[tokio::test(start_paused = true)]
+    async fn a_query_without_an_answer_leaves_nothing_in_the_store() -> Result<()> {
+        for hangs_up in [true, false] {
+            let (mut service, runtime, namespace_id, workflow_id, run_id) =
+                update_test_service().await?;
+            service.buffered_queries = runtime.buffered_queries();
+            let task = poll_default_task(&runtime, namespace_id).await?;
+            let token = crate::task_token::encode(task.token.clone(), namespace_id)?;
+            let headers = HeaderMap::new();
+            let mut query = Box::pin(service.query_workflow(
+                &headers,
+                crate::translate::QueryWorkflowRequest {
+                    namespace: "default".into(),
+                    workflow_id: workflow_id.0,
+                    run_id: Some(run_id.0.to_string()),
+                    query_type: "read".into(),
+                    query_args: Payloads::default(),
+                    timeout: std::time::Duration::from_secs(10),
+                },
+            ));
+            let taken = async {
+                loop {
+                    let queries = service.buffered_queries.snapshot(task.run_key);
+                    if !queries.is_empty() {
+                        break service
+                            .bind_prepared_queries(task.run_key, i64::MAX, &token, queries)
+                            .await;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                answer = &mut query => panic!("answered: {answer:?}"),
+                taken = taken => assert_eq!(taken.len(), 1),
+            }
+            assert!(!service.pending_queries.is_empty());
+            if !hangs_up {
+                query.await.expect_err("no answer in time");
+                assert!(service.pending_queries.is_empty(), "out of time");
+                continue;
+            }
+            drop(query);
+            assert!(service.pending_queries.is_empty(), "hung up");
         }
         Ok(())
     }

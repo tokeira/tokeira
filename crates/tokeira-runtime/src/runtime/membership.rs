@@ -189,6 +189,7 @@ where
             // A lease lost and won back before its cleanup ran is cleaned up
             // only here: that cleanup leaves the new acquisition alone.
             self.update_registry.clear_shard(shard_id);
+            self.close_attempt_tracking.clear_shard(shard_id);
             owner
                 .acquisition(shard_id)
                 .expect("just recorded acquisition")
@@ -202,6 +203,7 @@ where
             nexus: self.nexus_timeout_tracking.clone(),
             callbacks: self.completion_callback_tracking.clone(),
             updates: self.update_registry.clone(),
+            close_attempts: self.close_attempt_tracking.clone(),
             armed: true,
         }
     }
@@ -369,8 +371,8 @@ where
     ///
     /// Marks the shard `Draining` first (which cancels its shard-scoped tasks
     /// and buffered queries, and halts new admission), clears every per-shard
-    /// tracking map and the shard's updates, then
-    /// removes it from the ownership view. This is the graceful counterpart to
+    /// tracking map, the shard's updates and its runs' marks of an attempted
+    /// close, then removes it from the ownership view. This is the graceful counterpart to
     /// lease-loss handling in [`acquire_shard`](Self::acquire_shard); the
     /// durable lease is expected to be released by the caller / controller flow.
     pub async fn relinquish_shard(&self, shard_id: ShardId) {
@@ -386,6 +388,7 @@ where
         self.completion_callback_tracking
             .remove_all_for_shard(shard_id);
         self.update_registry.clear_shard(shard_id);
+        self.close_attempt_tracking.clear_shard(shard_id);
         owner.remove(shard_id);
     }
 }
@@ -475,6 +478,7 @@ struct AcquisitionCleanup {
     nexus: NexusTimeoutTrackingState,
     callbacks: CompletionCallbackTrackingState,
     updates: crate::update::UpdateRegistry,
+    close_attempts: CloseAttempts,
     armed: bool,
 }
 
@@ -515,6 +519,7 @@ impl Drop for AcquisitionCleanup {
         self.nexus.remove_all_for_shard(shard_id);
         self.callbacks.remove_all_for_shard(shard_id);
         self.updates.clear_shard(shard_id);
+        self.close_attempts.clear_shard(shard_id);
         owner.remove(shard_id);
     }
 }

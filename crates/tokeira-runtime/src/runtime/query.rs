@@ -462,7 +462,7 @@ where
             UpdateLookup::Unknown => false,
         };
 
-        let (wait_tx, wait_rx) = oneshot::channel::<UpdateResolution>();
+        let (wait_tx, wait) = self.update_registry.open_wait(run_key, &update_id);
         let update_name = update.update_name.clone();
         let input = update.input.clone().unwrap_or_default();
         let created = self.update_registry.register(
@@ -490,7 +490,7 @@ where
                     update_id,
                     wait_policy,
                     timeout_after,
-                    wait_rx,
+                    wait,
                 )
                 .await;
         }
@@ -530,12 +530,12 @@ where
                         update_id,
                         wait_policy,
                         timeout_after,
-                        wait_rx,
+                        wait,
                     )
                     .await;
             }
             Err(error) => {
-                self.update_registry.remove(run_key, &update_id);
+                self.update_registry.abandon(run_key, &update_id);
                 return Err(update_refusal(error));
             }
         };
@@ -547,7 +547,7 @@ where
         match commit_result {
             CommitResult::Applied { .. } => {}
             CommitResult::Duplicate => {
-                self.update_registry.remove(run_key, &update_id);
+                self.update_registry.abandon(run_key, &update_id);
                 return self
                     .wait_for_update_stage(
                         run_key,
@@ -559,12 +559,12 @@ where
                     .await;
             }
             CommitResult::Conflict { reason } => {
-                self.update_registry.remove(run_key, &update_id);
+                self.update_registry.abandon(run_key, &update_id);
                 return Err(anyhow!("update commit conflicted: {reason}"));
             }
             CommitResult::CurrentExecutionConflict { .. } => {
                 // Unreachable for an update (not a zero-seq start).
-                self.update_registry.remove(run_key, &update_id);
+                self.update_registry.abandon(run_key, &update_id);
                 return Err(anyhow!(
                     "unexpected current-execution conflict on update commit"
                 ));
@@ -577,7 +577,7 @@ where
             update_id,
             wait_policy,
             timeout_after,
-            wait_rx,
+            wait,
         )
         .await
     }
@@ -609,34 +609,28 @@ where
         attachment: Option<tokeira_kernel::WorkflowUpdateOptionsUpdate>,
         request: &RequestContext,
     ) -> Result<UpdateLifecycleSnapshot> {
-        let receiver = if attachment.is_some()
+        let attached = if attachment.is_some()
             && matches!(
                 wait_policy,
                 UpdateWaitPolicy::Accepted | UpdateWaitPolicy::Completed
             ) {
-            let (tx, rx) = oneshot::channel();
+            let (tx, wait) = self.update_registry.open_wait(run_key, &update_id);
             self.update_registry
                 .attach_waiter(run_key, &update_id, wait_policy.clone(), tx)
-                .then_some(rx)
+                .then_some(wait)
         } else {
             None
         };
-        if let Err(error) = self
-            .attach_update_callbacks(run_key, attachment, request)
-            .await
-        {
-            drop(receiver);
-            self.update_registry.clear_waiter(run_key, &update_id);
-            return Err(error);
-        }
-        if let Some(rx) = receiver {
+        self.attach_update_callbacks(run_key, attachment, request)
+            .await?;
+        if let Some(wait) = attached {
             self.wait_for_update_stage_with_receiver(
                 run_key,
                 execution,
                 update_id,
                 wait_policy,
                 timeout_after,
-                rx,
+                wait,
             )
             .await
         } else {
@@ -695,6 +689,8 @@ where
             .await
     }
 
+    /// Answer with the stage of an update that the run already knows, and wait
+    /// at its entry while it hasn't reached the stage the caller asks for.
     pub(crate) async fn wait_for_update_stage(
         &self,
         run_key: RunKey,
@@ -703,52 +699,68 @@ where
         wait_policy: UpdateWaitPolicy,
         timeout_after: Duration,
     ) -> Result<UpdateLifecycleSnapshot> {
-        let (tx, rx) = oneshot::channel::<UpdateResolution>();
         let snapshot = self
-            .update_lifecycle_snapshot(run_key, execution.clone(), &update_id)
-            .await?
-            .ok_or_else(|| UpdateLifecycleError::UpdateNotFound {
-                run_key,
-                update_id: update_id.clone(),
-            })?;
+            .snapshot_or_update_not_found(run_key, execution.clone(), &update_id)
+            .await?;
         let requested = requested_stage(wait_policy.clone());
         if requested <= UpdateLifecycleStage::Admitted || snapshot.stage >= requested {
             return Ok(snapshot);
         }
 
-        if matches!(
-            wait_policy,
-            UpdateWaitPolicy::Accepted | UpdateWaitPolicy::Completed
-        ) && self
-            .update_registry
-            .contains_registered_update(run_key, &update_id)
-            && self
-                .update_registry
-                .attach_waiter(run_key, &update_id, wait_policy.clone(), tx)
-        {
-            return self
-                .wait_for_update_stage_with_receiver(
-                    run_key,
-                    execution,
-                    update_id,
-                    wait_policy,
-                    timeout_after,
-                    rx,
-                )
-                .await;
-        }
-
-        self.wait_for_history_stage(
+        let (tx, wait) = self.update_registry.open_wait(run_key, &update_id);
+        let accepted = snapshot.stage == UpdateLifecycleStage::Accepted;
+        self.join_update(
+            run_key,
+            &execution,
+            &update_id,
+            accepted,
+            wait_policy.clone(),
+            tx,
+        )?;
+        self.wait_for_update_stage_with_receiver(
             run_key,
             execution,
             update_id,
-            requested,
+            wait_policy,
             timeout_after,
-            snapshot,
+            wait,
         )
         .await
     }
 
+    /// Attach a caller to the entry of an update that the run's state holds, and
+    /// make the entry if a former owner of the run took the update.
+    ///
+    /// Only the home's owner may: the lane that ends the wait is there. The
+    /// owner lock is held until the entry is in, so the home can't leave in
+    /// between, and its departure clears the entry with the others.
+    pub(super) fn join_update(
+        &self,
+        run_key: RunKey,
+        execution: &ExecutionRef,
+        update_id: &str,
+        accepted: bool,
+        wait_policy: UpdateWaitPolicy,
+        tx: oneshot::Sender<UpdateResolution>,
+    ) -> Result<()> {
+        let home = self.home_for_identity(execution.namespace_id, &execution.workflow_id);
+        let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
+        match owner.acquisition(home) {
+            Some(held) if held.valid() => {
+                self.update_registry
+                    .join(home, run_key, update_id, accepted, wait_policy, tx);
+                Ok(())
+            }
+            lost => {
+                let epoch = lost.map_or(ShardEpoch::ZERO, |lost| lost.epoch);
+                Err(NotShardOwner::local(home, epoch).into())
+            }
+        }
+    }
+
+    /// Wait at the update's entry, to which `wait` is attached, until the update
+    /// reaches the stage the caller asks for, this node lets go of it, or the
+    /// time is up. Nothing is read from the store while nothing happens.
     pub(crate) async fn wait_for_update_stage_with_receiver(
         &self,
         run_key: RunKey,
@@ -756,7 +768,7 @@ where
         update_id: String,
         wait_policy: UpdateWaitPolicy,
         timeout_after: Duration,
-        response_rx: oneshot::Receiver<UpdateResolution>,
+        mut wait: UpdateWait,
     ) -> Result<UpdateLifecycleSnapshot> {
         let requested = requested_stage(wait_policy.clone());
         if requested <= UpdateLifecycleStage::Admitted {
@@ -765,19 +777,39 @@ where
                 .await;
         }
 
-        if let Some(snapshot) = self
+        // The run is read again now that the caller is attached. Whatever was
+        // committed before is in what this reads, and whatever is committed
+        // later finds the caller at the entry.
+        match self
             .update_lifecycle_snapshot(run_key, execution.clone(), &update_id)
             .await?
-            .filter(|snapshot| snapshot.stage >= requested)
         {
-            return Ok(snapshot);
+            Some(snapshot) if snapshot.stage >= requested => return Ok(snapshot),
+            // The lane may have told an acceptance before this entry was made, so
+            // the entry learns it here. One that has gone since the read may have
+            // been answered as if the update weren't accepted, but what ended it
+            // is in the store by now.
+            Some(snapshot)
+                if snapshot.stage == UpdateLifecycleStage::Accepted
+                    && !self.update_registry.mark_accepted(run_key, &update_id) =>
+            {
+                return self
+                    .snapshot_or_update_not_found(run_key, execution, &update_id)
+                    .await;
+            }
+            // The run dropped the update before this entry was made, so nothing
+            // would end the wait.
+            None if self.update_registry.made_from_state(run_key, &update_id) => {
+                return Err(UpdateLifecycleError::UpdateNotFound { run_key, update_id }.into());
+            }
+            _ => {}
         }
 
         let timeout_after: std::time::Duration = timeout_after
             .try_into()
             .map_err(|_| anyhow!("update timeout must be non-negative"))?;
 
-        match tokio::time::timeout(timeout_after, response_rx).await {
+        match tokio::time::timeout(timeout_after, &mut wait.rx).await {
             Ok(Ok(UpdateResolution::Accepted { accepted_event_id })) => {
                 let _ = accepted_event_id;
                 self.snapshot_or_update_not_found(run_key, execution, &update_id)
@@ -855,19 +887,19 @@ where
             }),
             // An accepted update stays in history, so its caller gets the stage
             // it has reached and can ask for the outcome at the next owner. Any
-            // other may be lost with this node's hold, so its caller asks again
-            // (`WaitLifecycleStage`,
+            // other may be lost with this node's hold, or was never admitted, so
+            // its caller asks again (`WaitLifecycleStage`,
             // service/history/workflow/update/update.go:210-240 @ v1.32.0).
-            Ok(Ok(UpdateResolution::ShardLeft { accepted: true })) => {
+            Ok(Ok(UpdateResolution::Cleared { accepted: true })) => {
                 self.snapshot_or_update_not_found(run_key, execution, &update_id)
                     .await
             }
-            Ok(Ok(UpdateResolution::ShardLeft { accepted: false })) => {
+            // The registry answers every caller that it lets go of. Should one
+            // go unanswered all the same, asking again is right for it too.
+            Ok(Ok(UpdateResolution::Cleared { accepted: false }) | Err(_)) => {
                 Err(crate::errors::UpdateAbortedByServer.into())
             }
-            Ok(Err(_)) => Err(anyhow!("update response channel closed")),
             Err(_) => {
-                self.update_registry.clear_waiter(run_key, &update_id);
                 self.snapshot_or_update_not_found(run_key, execution, &update_id)
                     .await
             }
@@ -930,12 +962,7 @@ where
     /// lane applies it. Only the runtime holds the volatile closing record
     /// (service/history/api/updateworkflow/api.go:118-155 @ v1.32.0).
     pub(super) fn refuse_update(&self, run_key: RunKey, state: &WorkflowState) -> Result<()> {
-        let close_attempted = self
-            .close_attempt_tracking
-            .lock()
-            .expect("close-attempt tracking lock")
-            .contains(&run_key);
-        let closing = close_attempted
+        let closing = self.close_attempt_tracking.contains(run_key)
             && state
                 .pending_workflow_task
                 .as_ref()
@@ -1139,37 +1166,6 @@ where
         }
 
         Ok(UpdateLookup::Unknown)
-    }
-
-    async fn wait_for_history_stage(
-        &self,
-        run_key: RunKey,
-        execution: ExecutionRef,
-        update_id: String,
-        requested: UpdateLifecycleStage,
-        timeout_after: Duration,
-        mut latest: UpdateLifecycleSnapshot,
-    ) -> Result<UpdateLifecycleSnapshot> {
-        let timeout_after: std::time::Duration = timeout_after
-            .try_into()
-            .map_err(|_| anyhow!("update timeout must be non-negative"))?;
-        let deadline = tokio::time::Instant::now() + timeout_after;
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(50));
-
-        while tokio::time::Instant::now() < deadline {
-            interval.tick().await;
-            if let Some(snapshot) = self
-                .update_lifecycle_snapshot(run_key, execution.clone(), &update_id)
-                .await?
-            {
-                if snapshot.stage >= requested {
-                    return Ok(snapshot);
-                }
-                latest = snapshot;
-            }
-        }
-
-        Ok(latest)
     }
 }
 

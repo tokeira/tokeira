@@ -1,0 +1,5 @@
+kind: fixed
+body: A workflow whose attempt to close failed takes signals and updates again once its shard has moved, also when the shard comes back to the same node.
+time: 2026-12-24T00:00:00+00:00
+custom:
+    Slice: 49a4130c-4f8e-4ee4-bfd1-48bf28b021da

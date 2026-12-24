@@ -139,11 +139,9 @@ proptest! {
                             .unwrap();
                         let applied = matches!(applied, CommitResult::Applied { .. });
                         prop_assert!(applied);
-                        runtime
-                            .close_attempt_tracking
-                            .lock()
-                            .unwrap()
-                            .insert(run_key);
+                        let home =
+                            runtime.home_for_identity(execution.namespace_id, &execution.workflow_id);
+                        runtime.close_attempt_tracking.record(run_key, home);
                         let request_id = match early {
                             EarlyReturn::Duplicate => "applied",
                             _ => "fresh",
@@ -165,11 +163,7 @@ proptest! {
                                 prop_assert!(error.is::<crate::WorkflowClosing>(), "{error:?}");
                             }
                         }
-                        runtime
-                            .close_attempt_tracking
-                            .lock()
-                            .unwrap()
-                            .remove(&run_key);
+                        runtime.close_attempt_tracking.remove(run_key);
                     }
                 }
                 prop_assert_eq!(lane.reserved_claims(), before);

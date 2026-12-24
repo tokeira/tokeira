@@ -51,6 +51,7 @@ use crate::{
     },
     broker::{InMemoryActivityBroker, InMemoryBroker, WorkflowPollResult},
     buffered_queries::{BufferedQuery, BufferedQueryRegistry},
+    close_attempts::CloseAttempts,
     deployment_registry::DeploymentRegistry,
     drain::RuntimeDrain,
     errors::{
@@ -85,7 +86,7 @@ use crate::{
     },
     update::{
         AdmittedUpdateRequest, UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome,
-        UpdateRegistry, UpdateResolution, UpdateTransportResolution, UpdateWaitPolicy,
+        UpdateRegistry, UpdateResolution, UpdateTransportResolution, UpdateWait, UpdateWaitPolicy,
     },
     wft_timeout::{WftTimeoutScannerConfig, WftTimeoutTrackingState, run_wft_timeout_scanner},
     worker_registry::WorkerRegistry,
@@ -326,15 +327,12 @@ pub struct TokeiraRuntime<R> {
     /// Runtime-local Nexus timeout tracking.
     nexus_timeout_tracking: NexusTimeoutTrackingState,
     /// Runs whose worker attempted to close past buffered events (an
-    /// `UnhandledCommand`-rejected close). While set AND a started WFT is in
-    /// flight, new signals are rejected with `WorkflowClosing` — the
-    /// in-memory mirror of v1.31.0's volatile
-    /// `MutableStateImpl.workflowCloseAttempted` (mutable_state_impl.go:191,
-    /// set at workflow_task_state_machine.go:924-928; checked by
-    /// signal_workflow_util.go:63-70). The lane clears it whenever a started
-    /// task closes and sets it again only for an UnhandledCommand failure
-    /// (workflow_task_state_machine.go:1094-1108 @ v1.31.0).
-    close_attempt_tracking: Arc<std::sync::Mutex<std::collections::HashSet<RunKey>>>,
+    /// `UnhandledCommand`-rejected close). The lane clears a run's mark
+    /// whenever a started task closes and sets it again only for an
+    /// UnhandledCommand failure
+    /// (service/history/workflow/workflow_task_state_machine.go:963, 1146
+    /// @ v1.32.0).
+    close_attempt_tracking: CloseAttempts,
     /// Runtime-local index of `BackingOff` completion callbacks to re-fire.
     completion_callback_tracking: CompletionCallbackTrackingState,
     /// In-memory Nexus worker-task broker.
@@ -1000,8 +998,7 @@ where
         let wft_timeout_tracking = WftTimeoutTrackingState::default();
         #[cfg(feature = "test-support")]
         let wft_timeout_tracking = wft_timeout_tracking.with_hint_gate(hint_gate.clone());
-        let close_attempt_tracking =
-            Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let close_attempt_tracking = CloseAttempts::default();
         let activity_tracking =
             ActivityTrackingState::default().with_metric_namespaces(namespace_resolver.clone());
         let nexus_timeout_tracking = NexusTimeoutTrackingState::default();

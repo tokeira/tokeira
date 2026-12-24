@@ -289,6 +289,12 @@ All code is Rust. The implementation spans `tokeira-types` (no changes needed â€
     - DONE. `a_caller_from_before_a_move_learns_the_outcome_stored_elsewhere` takes the home away and back while the caller waits. `an_update_caller_is_answered_when_the_home_leaves` and `a_buffered_query_is_answered_when_the_home_leaves` cover each way a home leaves. `callers_waiting_while_the_shard_leaves_are_told_to_ask_again` checks the status and text on the wire
     - _Requirements: 15.6, 15.7_
 
+  - [x] 13.6 Forget with a shard which of its runs tried to close
+    - `CloseAttempts` keeps each mark with its run's shard, and `clear_shard` runs where the updates are cleared
+    - The lane sets a mark only while the shard is active, under the owner lock
+    - DONE. `a_refused_close_is_forgotten_with_the_home` covers each way a home leaves, `a_close_refused_while_the_home_leaves_sets_no_mark` the commit that is followed by the departure
+    - _Requirements: 15.8_
+
 - [x] 14. Implement shard-scoped timer scanning
   - [x] 14.1 Update timer scanner to accept shard filter
     - Modify `run_timer_scanner` (or create a shard-scoped variant) to call `list_due_timers_for_shard` per owned shard instead of global `list_due_timers`

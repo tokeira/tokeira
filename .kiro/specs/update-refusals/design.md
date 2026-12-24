@@ -20,7 +20,8 @@ The fix gives update requests and update messages v1.31.0's answers:
   task completes.
 - **Closing**: the runtime has recorded that a close command of the run failed its workflow task with cause
   `UnhandledCommand`, and the run has a workflow task started. The record is the runtime's `close_attempt_tracking`,
-  which the signal refusal reads today (`crates/tokeira-runtime/src/runtime/lifecycle.rs`).
+  which the signal refusal reads too (`crates/tokeira-runtime/src/runtime/lifecycle.rs`). It goes with the run's shard
+  (`runtime-sweeper-recovery` Requirement 15).
 - **Lookup**: `look_up_update` in `crates/tokeira-runtime/src/runtime/query.rs`. It finds an update the run holds, in
   flight or completed, so that the request can attach to it.
 - **Completed update**: an update whose `WorkflowExecutionUpdateCompleted` event, in either form, is in the run's

@@ -11,6 +11,8 @@ use super::{
     completion_eager_tests::schedule,
     completion_inline_tests::{admit, completion},
     lease_fence_tests::{HOME, NODE_A, NODE_B, fenced_node, start_request},
+    repair_tests::{Point, Repo},
+    timer_deadline_tests::fixture_on,
     *,
 };
 
@@ -88,6 +90,13 @@ async fn hand_over(from: &Node, to: &Node) {
     assert!(after.0 > before.0, "{before:?} to {after:?}");
 }
 
+/// The outcome of `work`, which must come long before its callers' time is up.
+/// Boxed, because two calls side by side take up much of a test thread's stack.
+fn in_time<T>(case: &str, work: impl Future<Output = T>) -> impl Future<Output = T> {
+    let work = tokio::time::timeout(WAIT, Box::pin(work));
+    async move { work.await.unwrap_or_else(|_| panic!("{case}: no answer")) }
+}
+
 fn worker() -> WorkerIdentity {
     WorkerIdentity("worker".into())
 }
@@ -101,7 +110,7 @@ fn payloads(data: &str) -> Payloads {
 }
 
 /// Start a run on `node` and return its workflow-task queue.
-async fn start(node: &Node) -> QueueKey {
+async fn start<R: RunRepository + 'static>(node: &TokeiraRuntime<R>) -> QueueKey {
     let start = start_request();
     let queue = QueueKey {
         namespace_id: start.namespace_id,
@@ -114,7 +123,10 @@ async fn start(node: &Node) -> QueueKey {
     queue
 }
 
-async fn workflow_task(node: &Node, queue: &QueueKey) -> StartedWorkflowTask {
+async fn workflow_task<R: RunRepository + 'static>(
+    node: &TokeiraRuntime<R>,
+    queue: &QueueKey,
+) -> StartedWorkflowTask {
     node.poll_workflow_task(queue.clone(), worker(), WAIT)
         .await
         .unwrap()
@@ -155,15 +167,19 @@ async fn running_activity(node: &Node, retry: bool) -> (QueueKey, StartedActivit
     (queue, task)
 }
 
-fn signal() -> Command {
-    Command::Signal(SignalRequest {
+fn signal_request() -> SignalRequest {
+    SignalRequest {
         signal_name: "signal".into(),
         input: Payloads::default(),
         header: None,
         links: Vec::new(),
         request: request(),
         now: OffsetDateTime::now_utc(),
-    })
+    }
+}
+
+fn signal() -> Command {
+    Command::Signal(signal_request())
 }
 
 async fn request_cancel(node: &Node, queue: &QueueKey, token: &ActivityTaskToken) {
@@ -524,10 +540,18 @@ fn update() -> AdmittedUpdateRequest {
 }
 
 /// Send the update that [`admit`] sends, and wait until it has completed.
-async fn send_update(
-    node: &Node,
+async fn send_update<R: RunRepository + 'static>(
+    node: &TokeiraRuntime<R>,
     task: &StartedWorkflowTask,
-) -> Result<crate::UpdateLifecycleSnapshot> {
+) -> Result<UpdateLifecycleSnapshot> {
+    update_until(node, task, UpdateWaitPolicy::Completed).await
+}
+
+async fn update_until<R: RunRepository + 'static>(
+    node: &TokeiraRuntime<R>,
+    task: &StartedWorkflowTask,
+    stage: UpdateWaitPolicy,
+) -> Result<UpdateLifecycleSnapshot> {
     node.update_workflow(
         execution(task),
         update(),
@@ -536,7 +560,7 @@ async fn send_update(
             ..request()
         },
         Duration::seconds(30),
-        crate::UpdateWaitPolicy::Completed,
+        stage,
         0,
         false,
     )
@@ -624,18 +648,17 @@ async fn a_speculative_task_from_before_a_move_completes_its_update() {
             // update again first, also where it was admitted before: a node
             // forgets its updates with its home.
             while waiting
-                && (!owner
+                && (owner
                     .update_registry
-                    .has_waiting_caller(task.run_key, "update")
+                    .waiting_callers(task.run_key, "update")
+                    == 0
                     || nodes.state(task.run_key).await.transition_seq == before)
             {
                 tokio::task::yield_now().await;
             }
             owner.complete_workflow_task(reply.clone()).await.unwrap()
         };
-        let ((), accepted) = tokio::time::timeout(WAIT, async { tokio::join!(caller, worker) })
-            .await
-            .unwrap_or_else(|_| panic!("{case}: no answer"));
+        let ((), accepted) = in_time(&case, async { tokio::join!(caller, worker) }).await;
         assert!(
             matches!(accepted, CommitResult::Applied { .. }),
             "{case}: {accepted:?}"
@@ -698,9 +721,8 @@ async fn a_caller_from_before_a_move_learns_the_outcome_stored_elsewhere() {
         let next = workflow_task(&nodes.a, &queue).await;
         TaskReply::Completed.send(&nodes.a, &next).await.unwrap();
     };
-    let (answer, ()) = tokio::time::timeout(WAIT, async { tokio::join!(caller, steps) })
-        .await
-        .expect("an answer to the first caller");
+    let asked = async { tokio::join!(caller, steps) };
+    let (answer, ()) = in_time("the first caller", asked).await;
     let error = answer.expect_err("the first caller");
     assert!(error.is::<crate::UpdateAbortedByServer>(), "{error:?}");
     assert_update_completed(&ask_again(&nodes.a, &run).await, "asked again");
@@ -759,9 +781,7 @@ async fn an_update_caller_is_answered_when_the_home_leaves() {
                 }
                 departure.leave_a(&nodes).await;
             };
-            let (answer, ()) = tokio::time::timeout(WAIT, async { tokio::join!(caller, steps) })
-                .await
-                .unwrap_or_else(|_| panic!("{case}: no answer"));
+            let (answer, ()) = in_time(&case, async { tokio::join!(caller, steps) }).await;
             if accepted {
                 let answer = answer.unwrap_or_else(|error| panic!("{case}: {error:?}"));
                 assert_eq!(answer.stage, UpdateLifecycleStage::Accepted, "{case}");
@@ -781,6 +801,365 @@ async fn an_update_caller_is_answered_when_the_home_leaves() {
                 "{case}"
             );
         }
+    }
+}
+
+/// A run whose update was accepted before its home moved to `b`, and back to `a`
+/// when `back`. The owner, returned last, knows the update from the run's state
+/// alone.
+async fn accepted_before_a_move(
+    nodes: &Nodes,
+    back: bool,
+) -> (QueueKey, StartedWorkflowTask, &Node) {
+    let (queue, run) = idle_run(nodes).await;
+    accept_update(&nodes.a, &queue, &run).await;
+    let (owner, _) = nodes.moved(back).await;
+    assert!(!owner.update_registry.contains(run.run_key, "update"));
+    (queue, run, owner)
+}
+
+async fn accept_update<R: RunRepository + 'static>(
+    node: &TokeiraRuntime<R>,
+    queue: &QueueKey,
+    run: &StartedWorkflowTask,
+) {
+    update_until(node, run, UpdateWaitPolicy::Admitted)
+        .await
+        .unwrap();
+    reply_with(node, queue, update_accepted()).await;
+}
+
+/// Take the next workflow task and complete it with `command`.
+async fn reply_with<R: RunRepository + 'static>(
+    node: &TokeiraRuntime<R>,
+    queue: &QueueKey,
+    command: WorkflowCommand,
+) {
+    let task = workflow_task(node, queue).await;
+    let mut reply = completion(&task, false);
+    reply.commands = vec![command];
+    node.complete_workflow_task(reply).await.unwrap();
+}
+
+async fn poll_update<R: RunRepository + 'static>(
+    node: &TokeiraRuntime<R>,
+    run: &StartedWorkflowTask,
+    timeout: Duration,
+) -> Result<UpdateLifecycleSnapshot> {
+    let (id, stage) = ("update".to_string(), UpdateWaitPolicy::Completed);
+    node.poll_workflow_update(execution(run), id, stage, timeout)
+        .await
+}
+
+async fn until_callers_wait<R: RunRepository + 'static>(
+    node: &TokeiraRuntime<R>,
+    run: &StartedWorkflowTask,
+    callers: usize,
+) {
+    while node.update_registry.waiting_callers(run.run_key, "update") < callers {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// How a caller waits for an update that was accepted already.
+#[derive(Clone, Copy, Debug)]
+enum Ask {
+    Poll,
+    SendAgain,
+}
+
+impl Ask {
+    const ALL: [Self; 2] = [Self::Poll, Self::SendAgain];
+
+    async fn wait(self, node: &Node, run: &StartedWorkflowTask) -> Result<UpdateLifecycleSnapshot> {
+        match self {
+            Self::Poll => poll_update(node, run, Duration::seconds(30)).await,
+            Self::SendAgain => send_update(node, run).await,
+        }
+    }
+}
+
+/// Callers at a later owner wait for an update that was accepted before the move
+/// as they would have at the first owner. The commit of its outcome answers them,
+/// and their wait leaves nothing behind.
+#[tokio::test]
+async fn a_later_owner_tells_its_callers_the_outcome() {
+    for back in [false, true] {
+        let nodes = Nodes::new(false).await;
+        let (queue, run, owner) = accepted_before_a_move(&nodes, back).await;
+        let steps = async {
+            until_callers_wait(owner, &run, 2).await;
+            owner.submit(run.run_key, signal()).await.unwrap();
+            reply_with(owner, &queue, update_completed()).await;
+        };
+        let asked = async {
+            tokio::join!(
+                Ask::Poll.wait(owner, &run),
+                Ask::SendAgain.wait(owner, &run),
+                steps
+            )
+        };
+        let (polled, sent, ()) = in_time(&format!("back {back}"), asked).await;
+        for (ask, answer) in Ask::ALL.into_iter().zip([polled, sent]) {
+            let case = format!("{ask:?}, back {back}");
+            let answer = answer.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            assert_update_completed(&answer.outcome.expect(&case), &case);
+        }
+        assert!(!owner.update_registry.contains(run.run_key, "update"));
+    }
+}
+
+/// Such a wait ends with the node's hold of the home, not when its time is up.
+/// The caller gets the stage that history keeps, and the node leaves every later
+/// call to the owner.
+#[tokio::test]
+async fn a_later_owners_callers_are_answered_when_the_home_leaves_again() {
+    for departure in Departure::ALL {
+        for ask in Ask::ALL {
+            let case = format!("{departure:?}, {ask:?}");
+            let nodes = Nodes::new(false).await;
+            let (_, run, _) = accepted_before_a_move(&nodes, true).await;
+            let steps = async {
+                until_callers_wait(&nodes.a, &run, 1).await;
+                departure.leave_a(&nodes).await;
+            };
+            let asked = async { tokio::join!(ask.wait(&nodes.a, &run), steps) };
+            let (answer, ()) = in_time(&case, asked).await;
+            let answer = answer.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            assert_eq!(answer.stage, UpdateLifecycleStage::Accepted, "{case}");
+            assert_eq!(answer.outcome, None, "{case}");
+            if !matches!(departure, Departure::TakenAnew) {
+                let case = format!("{case}, asked again");
+                assert_not_owner(ask.wait(&nodes.a, &run).await.map(|_| ()), &case);
+            }
+            let registry = &nodes.a.update_registry;
+            assert!(!registry.contains(run.run_key, "update"), "{case}");
+        }
+    }
+}
+
+/// The run can move on between a caller's look at it and the entry that is made
+/// for the caller. The caller looks again, so it neither waits for what has
+/// happened already nor loses an acceptance.
+#[tokio::test]
+async fn a_change_before_the_entry_is_made_reaches_the_caller() {
+    let nodes = Nodes::new(false).await;
+    let (queue, run, _) = accepted_before_a_move(&nodes, true).await;
+    let node = &nodes.a;
+    // The caller's second half, after a look that found `accepted`.
+    let wait_from = async |id: &str, accepted: bool| {
+        let (tx, wait) = node.update_registry.open_wait(run.run_key, id);
+        let stage = UpdateWaitPolicy::Completed;
+        node.join_update(
+            run.run_key,
+            &execution(&run),
+            id,
+            accepted,
+            stage.clone(),
+            tx,
+        )?;
+        let (id, timeout) = (id.to_string(), Duration::seconds(30));
+        node.wait_for_update_stage_with_receiver(
+            run.run_key,
+            execution(&run),
+            id,
+            stage,
+            timeout,
+            wait,
+        )
+        .await
+    };
+
+    // Accepted since: the caller gets that stage when the home leaves.
+    let steps = async {
+        while !node.update_registry.is_accepted(run.run_key, "update") {
+            tokio::task::yield_now().await;
+        }
+        hand_over(&nodes.a, &nodes.b).await;
+    };
+    let asked = async { tokio::join!(wait_from("update", false), steps) };
+    let (answer, ()) = in_time("accepted since", asked).await;
+    assert_eq!(answer.unwrap().stage, UpdateLifecycleStage::Accepted);
+
+    // Gone since, as an admitted update is that its worker rejects.
+    hand_over(&nodes.b, &nodes.a).await;
+    let answer = in_time("gone since", wait_from("gone", false)).await;
+    let error = answer.unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<crate::errors::UpdateLifecycleError>(),
+            Some(crate::errors::UpdateLifecycleError::UpdateNotFound { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(!node.update_registry.contains(run.run_key, "gone"));
+
+    // Completed since.
+    node.submit(run.run_key, signal()).await.unwrap();
+    reply_with(node, &queue, update_completed()).await;
+    let answer = in_time("completed since", wait_from("update", true)).await;
+    assert_update_completed(&answer.unwrap().outcome.unwrap(), "completed since");
+    assert!(!node.update_registry.contains(run.run_key, "update"));
+}
+
+/// One node over a store that counts its calls and can fail them.
+async fn node_on_repo(repo: &Arc<Repo>) -> TokeiraRuntime<Repo> {
+    fixture_on(repo.clone(), tokeira_clock::system_clock()).await
+}
+
+/// A caller who waits for an accepted update at a node that didn't take it reads
+/// nothing from the store while nothing happens, however long that is.
+#[tokio::test(start_paused = true)]
+async fn waiting_for_an_update_accepted_earlier_reads_nothing() {
+    let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+    let earlier = node_on_repo(&repo).await;
+    let queue = start(&earlier).await;
+    let run = workflow_task(&earlier, &queue).await;
+    earlier
+        .complete_workflow_task(completion(&run, false))
+        .await
+        .unwrap();
+    accept_update(&earlier, &queue, &run).await;
+
+    let node = node_on_repo(&repo).await;
+    let mut reads = Vec::new();
+    for time in [Duration::milliseconds(10), Duration::hours(1)] {
+        let count = || {
+            let counters = [&repo.loads, &repo.history_reads];
+            counters.map(|counter| counter.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let (before, asked) = (count(), tokio::time::Instant::now());
+        let answer = poll_update(&node, &run, time).await.unwrap();
+        assert_eq!(answer.stage, UpdateLifecycleStage::Accepted);
+        assert!(asked.elapsed() >= time.unsigned_abs());
+        let after = count();
+        reads.push([after[0] - before[0], after[1] - before[1]]);
+    }
+    assert_eq!(reads[0], reads[1]);
+}
+
+/// A caller can attach to an update that another caller is still admitting. When
+/// that fails there is no update to wait for, and the caller is told to ask
+/// again. v1.32.0 lets no one attach before the update is admitted
+/// (service/history/api/updateworkflow/api.go:161-166 @ v1.32.0).
+#[tokio::test]
+async fn a_caller_of_a_failed_admission_is_told_to_ask_again() {
+    let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+    let node = node_on_repo(&repo).await;
+    let queue = start(&node).await;
+    let run = workflow_task(&node, &queue).await;
+    node.complete_workflow_task(completion(&run, false))
+        .await
+        .unwrap();
+
+    let (storing, stored) = repo.pause(Point::Commit);
+    let steps = async {
+        storing.await.unwrap();
+        let fail = async {
+            until_callers_wait(&node, &run, 2).await;
+            drop(stored);
+        };
+        tokio::join!(send_update(&node, &run), fail).0
+    };
+    let asked = async { tokio::join!(send_update(&node, &run), steps) };
+    let (first, second) = in_time("both callers", asked).await;
+    let error = first.expect_err("the admitting caller");
+    assert!(error.to_string().contains("injected"), "{error:?}");
+    let error = second.expect_err("the attached caller");
+    assert!(error.is::<crate::UpdateAbortedByServer>(), "{error:?}");
+    assert!(!node.update_registry.contains(run.run_key, "update"));
+
+    let again = update_until(&node, &run, UpdateWaitPolicy::Admitted).await;
+    assert_eq!(again.unwrap().stage, UpdateLifecycleStage::Admitted);
+}
+
+fn close() -> WorkflowCommand {
+    WorkflowCommand::CompleteWorkflow {
+        result: Payloads::default(),
+    }
+}
+
+/// A worker's attempt to close a run past a signal keeps new signals and updates
+/// out while the next task runs. The run's memory holds that mark in v1.32.0, so
+/// it goes with the home (service/history/workflow/mutable_state_impl.go:195 @
+/// v1.32.0). A node that gets the home back takes them again.
+#[tokio::test]
+async fn a_refused_close_is_forgotten_with_the_home() {
+    for departure in Departure::ALL {
+        let nodes = Nodes::new(false).await;
+        let node = &nodes.a;
+        let queue = start(node).await;
+        let task = workflow_task(node, &queue).await;
+        let run_key = task.run_key;
+        node.submit(run_key, signal()).await.unwrap();
+        let mut reply = completion(&task, false);
+        reply.commands = vec![close()];
+        node.complete_workflow_task(reply).await.unwrap_err();
+        workflow_task(node, &queue).await;
+
+        let ask = async || {
+            let mut signal = signal_request();
+            signal.request.request_id = RequestId(uuid::Uuid::new_v4().to_string());
+            let signal = node.signal_workflow(execution(&task), signal).await;
+            let signal = signal.map(|_| ());
+            let update = update_until(node, &task, UpdateWaitPolicy::Admitted).await;
+            [("signal", signal), ("update", update.map(|_| ()))]
+        };
+        for (what, answer) in ask().await {
+            let error = answer.expect_err(what);
+            assert!(error.is::<crate::WorkflowClosing>(), "{what}: {error:?}");
+        }
+
+        let marked = || node.close_attempt_tracking.contains(run_key);
+        assert!(marked());
+        let leaving = async {
+            departure.leave_a(&nodes).await;
+            while marked() {
+                tokio::task::yield_now().await;
+            }
+        };
+        in_time(&format!("{departure:?}, the mark"), leaving).await;
+        match departure {
+            Departure::GivenUp => {
+                node.acquire_shard(HOME).await.unwrap();
+            }
+            Departure::LeaseLost => hand_over(&nodes.b, node).await,
+            Departure::TakenAnew => {}
+        }
+        for (what, answer) in ask().await {
+            answer.unwrap_or_else(|error| panic!("{departure:?}, {what}: {error:?}"));
+        }
+    }
+}
+
+/// A close that is refused while the home leaves sets no mark: the node's marks
+/// have been cleared by then, and nothing would clear this one.
+#[tokio::test]
+async fn a_close_refused_while_the_home_leaves_sets_no_mark() {
+    for leaves in [false, true] {
+        let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+        let node = node_on_repo(&repo).await;
+        let queue = start(&node).await;
+        let task = workflow_task(&node, &queue).await;
+        node.submit(task.run_key, signal()).await.unwrap();
+        let home = node.home_for_identity(task.origin.namespace_id, &task.workflow_id);
+
+        let (committed, go_on) = repo.pause(Point::Committed);
+        let mut reply = completion(&task, false);
+        reply.commands = vec![close()];
+        let steps = async {
+            committed.await.unwrap();
+            if leaves {
+                node.shard_owner.write().unwrap().mark_draining(home);
+                node.close_attempt_tracking.clear_shard(home);
+            }
+            go_on.send(()).unwrap();
+        };
+        let replied = async { tokio::join!(node.complete_workflow_task(reply), steps) };
+        let (answer, ()) = in_time("the refused close", replied).await;
+        answer.unwrap_err();
+        let marked = node.close_attempt_tracking.contains(task.run_key);
+        assert_eq!(marked, !leaves);
     }
 }
 
@@ -815,9 +1194,7 @@ async fn a_buffered_query_is_answered_when_the_home_leaves() {
                 taken
             };
             let asked = async { tokio::join!(ask(&nodes.a, &run), steps) };
-            let (answer, _taken) = tokio::time::timeout(WAIT, asked)
-                .await
-                .unwrap_or_else(|_| panic!("{case}: no answer"));
+            let (answer, _taken) = in_time(&case, asked).await;
             let error = answer.expect_err(&case);
             assert!(
                 error.is::<crate::BufferedQueryCleared>(),

@@ -38,6 +38,20 @@ while the server holds the run's shard (`runtime-sweeper-recovery` Requirement 1
 update history events (`crates/tokeira-kernel/src/event.rs`), so the durable stages are derivable
 from the run snapshot without new kernel commands.
 
+A call waits at its update's registry entry. An update that the run took under an earlier owner has
+none, so the first call that waits for it makes one from the run's state (`UpdateRegistry::join`).
+The lane tells the outcome to that entry as to any other, and the entry goes with its last waiting
+call. It holds no request: an accepted update needs none, and history delivers an update admitted by
+its own event. v1.32.0 makes an entry for every such update when it loads a run
+(`service/history/workflow/update/registry.go:189-218 @ v1.32.0`). Tokeira makes one only for a call
+that waits, because nothing else has a use for it.
+
+Two races are closed there:
+- **The run changes before the entry is made.** The call reads the run again once it is attached.
+  What was committed before is in that read, and what is committed later finds the entry.
+- **The shard leaves before the entry is made.** Nothing would clear the entry then. So it is made
+  under the shard-owner lock, and only while the server holds the shard.
+
 ## Dependencies and Non-Goals
 
 - **Depends on** the existing update history events and update registry; no new kernel command and
@@ -147,10 +161,12 @@ stage of `ADMITTED` is rejected with `PERMISSION_DENIED`; no other stage value i
 
 *For any* supported requested stage, the call either returns with a reached `stage` greater than or
 equal to the requested stage (with `outcome` set iff `COMPLETED`), or, when the server maximum wait
-time expires first, returns without error reporting the actual reached stage. The call never
-returns a reached stage below the requested stage without having hit the server-max-wait timeout.
+time expires or the run's shard leaves the server first, returns without error reporting the actual
+reached stage. An update that isn't accepted when the shard leaves answers `UNAVAILABLE` instead.
+Nothing else ends a wait below the requested stage, and it doesn't matter whether the update was
+accepted under this owner of the shard or an earlier one.
 
-**Validates: Requirements 2.3, 2.4, 2.5, 3.5**
+**Validates: Requirements 2.3, 2.4, 2.5, 2.6, 2.7, 3.5**
 
 ### Property 4: Stage Monotonicity (stage axis only)
 

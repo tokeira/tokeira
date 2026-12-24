@@ -72,6 +72,7 @@ use run_queues::{LANE_BUDGET, RunQueues};
 use crate::{
     UpdateRegistry, UpdateResolution,
     broker::ReservedPoller,
+    close_attempts::CloseAttempts,
     metrics as runtime_metrics,
     runtime::SignalWithStartResult,
     shard::ShardOwner,
@@ -1210,7 +1211,7 @@ where
         wft_timeout_tracking,
         nexus_timeout_tracking,
         update_registry,
-        Arc::new(Mutex::new(HashSet::new())),
+        CloseAttempts::default(),
         config,
         system_clock(),
         Arc::new(Semaphore::new(slots)),
@@ -1252,7 +1253,7 @@ struct LaneContext<K, R, P> {
     wft_timeout_tracking: crate::wft_timeout::WftTimeoutTrackingState,
     nexus_timeout_tracking: crate::nexus::NexusTimeoutTrackingState,
     update_registry: UpdateRegistry,
-    close_attempt_tracking: Arc<Mutex<HashSet<RunKey>>>,
+    close_attempt_tracking: CloseAttempts,
     config: LaneConfig,
     clock: Arc<dyn Clock>,
     shared: Arc<LaneShared>,
@@ -1279,7 +1280,7 @@ pub(crate) fn spawn_lane_with_id<K, R, P>(
     wft_timeout_tracking: crate::wft_timeout::WftTimeoutTrackingState,
     nexus_timeout_tracking: crate::nexus::NexusTimeoutTrackingState,
     update_registry: UpdateRegistry,
-    close_attempt_tracking: Arc<Mutex<HashSet<RunKey>>>,
+    close_attempt_tracking: CloseAttempts,
     config: LaneConfig,
     clock: Arc<dyn Clock>,
     slots: Arc<Semaphore>,
@@ -1323,7 +1324,7 @@ pub(crate) fn spawn_lane_owned<K, R, P>(
     wft_timeout_tracking: crate::wft_timeout::WftTimeoutTrackingState,
     nexus_timeout_tracking: crate::nexus::NexusTimeoutTrackingState,
     update_registry: UpdateRegistry,
-    close_attempt_tracking: Arc<Mutex<HashSet<RunKey>>>,
+    close_attempt_tracking: CloseAttempts,
     config: LaneConfig,
     clock: Arc<dyn Clock>,
     slots: Arc<Semaphore>,
@@ -1694,7 +1695,7 @@ where
         wft_timeout_tracking,
         nexus_timeout_tracking,
         update_registry,
-        &Arc::new(Mutex::new(HashSet::new())),
+        &CloseAttempts::default(),
         &shared,
         run_key,
         config,
@@ -1732,7 +1733,7 @@ async fn run_activation_with_cache<K, R, P, C>(
     wft_timeout_tracking: &crate::wft_timeout::WftTimeoutTrackingState,
     nexus_timeout_tracking: &crate::nexus::NexusTimeoutTrackingState,
     update_registry: &UpdateRegistry,
-    close_attempt_tracking: &Arc<Mutex<HashSet<RunKey>>>,
+    close_attempt_tracking: &CloseAttempts,
     shared: &LaneShared,
     run_key: RunKey,
     config: &LaneConfig,
@@ -1918,7 +1919,22 @@ async fn run_activation_with_cache<K, R, P, C>(
                     activity_starts,
                     heartbeat_timed_out,
                 )) => {
+                    // Only an applied transition has post-commit effects. Derive
+                    // their home from that state, with no run-hash fallback for a
+                    // duplicate or conflict.
+                    let shard_id = match &commit_result {
+                        CommitResult::Applied { new_state } => Some(execution_home_bundle(
+                            new_state.namespace_id.0.as_bytes(),
+                            new_state.workflow_id.0.as_bytes(),
+                            shard_owner
+                                .read()
+                                .expect("shard_owner lock poisoned")
+                                .shard_count(),
+                        )),
+                        _ => None,
+                    };
                     if let CommitResult::Applied { new_state } = &commit_result {
+                        let shard_id = shard_id.expect("applied transition has an execution home");
                         // Both worker and HTTP replies can retry a stop write.
                         // Only the winning commit replaces the terminal queue
                         // disposition (service/history/queues/executable.go:614-620 @ v1.32.0).
@@ -1968,7 +1984,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                         // could otherwise race a newer close attempt. Only an
                         // UnhandledCommand failure sets it again
                         // (service/history/workflow/workflow_task_state_machine.go:
-                        // 923-925, 1094-1108 @ v1.31.0).
+                        // 963, 1146 @ v1.32.0).
                         let closes_started_task = match &committed_command {
                             Command::WorkflowTaskCompletionFailed(_) => !new_state
                                 .pending_workflow_task
@@ -1983,10 +1999,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                             _ => crate::run_growth::completes_workflow_task(&committed_command),
                         };
                         if closes_started_task || new_state.closed_at.is_some() {
-                            let mut tracking = close_attempt_tracking
-                                .lock()
-                                .expect("close-attempt tracking lock");
-                            tracking.remove(&message.run_key);
+                            close_attempt_tracking.remove(message.run_key);
                             if new_state.closed_at.is_none()
                                 && matches!(
                                     &committed_command,
@@ -1994,26 +2007,18 @@ async fn run_activation_with_cache<K, R, P, C>(
                                         if request.failure_cause == tokeira_kernel::WorkflowTaskFailedCause::UnhandledCommand
                                 )
                             {
-                                tracking.insert(message.run_key);
+                                // The home may have left since the commit, and its
+                                // marks with it. A new acquisition isn't active
+                                // before this activation has given back its write
+                                // permit, so a home that is active now is held as it
+                                // was at the commit, and this lock keeps it until the
+                                // mark is in.
+                                let owner = shard_owner.read().expect("shard_owner lock poisoned");
+                                if owner.is_active(shard_id) {
+                                    close_attempt_tracking.record(message.run_key, shard_id);
+                                }
                             }
                         }
-                    }
-                    // Only an applied transition has post-commit effects. Derive
-                    // their home from that state, with no run-hash fallback for a
-                    // duplicate or conflict.
-                    let shard_id = match &commit_result {
-                        CommitResult::Applied { new_state } => Some(execution_home_bundle(
-                            new_state.namespace_id.0.as_bytes(),
-                            new_state.workflow_id.0.as_bytes(),
-                            shard_owner
-                                .read()
-                                .expect("shard_owner lock poisoned")
-                                .shard_count(),
-                        )),
-                        _ => None,
-                    };
-                    if let CommitResult::Applied { new_state } = &commit_result {
-                        let shard_id = shard_id.expect("applied transition has an execution home");
                         // An option update can expose a deferred attempt to eligibility.
                         // Its old retry anchors must be reset before that wake escapes.
                         if let Command::UpdateActivityOptions(request) = &committed_command {
@@ -5284,7 +5289,7 @@ mod tests {
             crate::wft_timeout::WftTimeoutTrackingState::default(),
             crate::nexus::NexusTimeoutTrackingState::default(),
             crate::UpdateRegistry::new(),
-            Arc::new(Mutex::new(HashSet::new())),
+            CloseAttempts::default(),
             config,
             system_clock(),
             slots,

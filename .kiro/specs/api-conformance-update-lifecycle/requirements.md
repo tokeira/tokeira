@@ -149,6 +149,14 @@ Temporal.
    update was aborted`, and the client's retry SHALL reach the shard's owner
    (`WaitLifecycleStage`, `service/history/workflow/update/update.go:210-240 @ v1.32.0`;
    `runtime-sweeper-recovery` Requirement 15). A poll that waits SHALL answer in the same way.
+7. WHEN a call waits for an update that the run took under an earlier owner of its shard, THE call
+   SHALL end as criteria 4 to 6 say, and SHALL read nothing from the store while nothing happens
+   (`NewRegistry`, `service/history/workflow/update/registry.go:189-218 @ v1.32.0`). A server that
+   doesn't hold the shard SHALL refuse such a call as `NotShardOwner`.
+8. WHEN a call attaches to an update that another call is still admitting, and the admission fails,
+   THE attached call SHALL answer `UNAVAILABLE`, `workflow update was aborted`. Its retry admits the
+   update. v1.32.0 lets no call attach before then, because it creates and admits an update under one
+   hold of the workflow's lock (`service/history/api/updateworkflow/api.go:161-166 @ v1.32.0`).
 
 ### Requirement 3: Poll Update Consistency
 

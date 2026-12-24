@@ -164,6 +164,17 @@ impl BufferedQueryRegistry {
         removed
     }
 
+    /// Whether the query is still here and its caller still waits for it.
+    pub fn is_waiting(&self, run_key: RunKey, query_id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("buffered query registry poisoned")
+            .get(&run_key)
+            .into_iter()
+            .flatten()
+            .any(|query| query.query_id == query_id && !query.response_tx.is_closed())
+    }
+
     pub fn has_buffered(&self, run_key: RunKey) -> bool {
         self.inner
             .lock()

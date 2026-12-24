@@ -133,7 +133,7 @@ In other words: the query is released when `observable_last_event_id ≥ require
 | **Query caller timeout / cancellation** | The `query_workflow` future is cancelled or the deadline expires. The runtime removes the entry from the `BufferedQueryRegistry` via `remove(run_key, query_id)`. The oneshot `response_tx` is dropped, which causes the caller's `response_rx` to resolve with a channel-closed error (translated to a timeout error by the runtime). |
 | **Run close (completed / failed / terminated / cancelled / continued-as-new / timed out)** | When the run transitions to a closed status, the runtime calls `drain_all(run_key)` on the `BufferedQueryRegistry`. Each drained query's `response_tx` is sent a `QueryResult::Failed { message: "workflow execution completed" }` (matching Temporal's behavior for queries on closed workflows). The entry is then dropped. |
 | **Worker crash / WFT timeout** | The started WFT times out and the runtime schedules a new WFT (or the run becomes quiescent if no retry). Buffered queries are NOT affected — they remain in the registry. On the next successful poll or post-completion check, the normal barrier-release logic applies. No special cleanup is needed because queries are not tied to a specific WFT; they are tied to the run. |
-| **Abandoned poll (poller disconnects before completion)** | If a poll response was built and queries were moved from the `BufferedQueryRegistry` to the `PendingQueryStore`, but the worker never completes the WFT (abandoned poll / network failure), the WFT will eventually time out. The `PendingQueryStore` entries for that task token become orphaned. They are cleaned up when the task token's WFT times out and the runtime schedules a replacement WFT. The query callers' oneshot channels will be dropped, causing timeout errors. This is acceptable — the callers retry. |
+| **Abandoned poll (poller disconnects before completion)** | If a poll response was built and queries were moved from the `BufferedQueryRegistry` to the `PendingQueryStore`, but the worker never completes the WFT (abandoned poll / network failure), the WFT will eventually time out. Each caller waits until its own deadline, and its `PendingQueryStore` entry goes with it ([PendingQueryStore](#2-pendingquerystore)). |
 | **The run's shard leaves the server** | The caller's wait ends at once with `UNAVAILABLE`, `buffered query cleared, please retry`, and the entry is removed. A query already moved to the `PendingQueryStore` ends in the same way, and the worker's later answer to it is discarded (`runtime-sweeper-recovery` Requirement 15). |
 | **Server restart** | The `BufferedQueryRegistry` is in-memory and non-durable. On restart, all buffered queries are lost. Query callers experience timeouts and retry. This matches Temporal's behavior — the `QueryRegistry` is also in-memory on mutable state and lost on shard movement. |
 
@@ -206,15 +206,27 @@ impl BufferedQueryRegistry {
 
 The registry is held by the runtime (or the `WorkflowService`). It replaces the broker's query queue for consistent query buffering.
 
-### 2. PendingQueryStore (Existing, Unchanged)
+### 2. PendingQueryStore
 
 Retains query oneshot senders between poll response construction and completion response routing. Keyed by task token bytes, then by query ID. This store is populated when queries are attached to a poll response (from the `BufferedQueryRegistry`) and consumed when `query_results` arrive in the completion.
 
 ```rust
 pub struct PendingQueryStore {
-    inner: Arc<Mutex<HashMap<Vec<u8>, HashMap<String, oneshot::Sender<QueryResult>>>>>,
+    inner: Arc<Mutex<PendingQueries>>,
+}
+
+struct PendingQueries {
+    tasks: HashMap<Vec<u8>, HashMap<String, QueryWaiter>>,
+    bindings: HashMap<(RunKey, String), Vec<u8>>,
+    left: usize, // callers that have left since the last sweep
 }
 ```
+
+An entry must not outlive its caller, because many queries never get a reply. In v1.32.0 the caller removes its own entry on every way out. Here an entry's key is made when a worker takes the query, so the caller doesn't know it. `query_workflow` holds a `WaitingCaller` for as long as it waits instead. Its end, also when the client hangs up, counts one departure, and a sweep then removes every entry that no caller waits on.
+
+- **Cost.** A sweep looks at every entry, so it runs once the departures since the last one reach a sixteenth of the tasks in the store. Each departure pays for about sixteen looks, however many callers wait.
+- **Bound.** A caller leaves at most two entries behind, so those left over never pass an eighth of the store. When no caller waits, the store is empty.
+- **A caller that leaves first.** An entry isn't made for a caller that has left already, since its sweep may be over.
 
 ### 3. Edge DTO Extensions (Existing, Extended)
 
@@ -311,9 +323,9 @@ All other DTOs remain as currently implemented.
 
 ### Property 3: PendingQueryStore insert/take round-trip
 
-*For any* set of query IDs and oneshot senders inserted into the `PendingQueryStore`, taking each query ID back SHALL return the original sender, and the sender SHALL still be usable to deliver a `QueryResult`.
+*For any* set of query IDs and oneshot senders inserted into the `PendingQueryStore`, taking each query ID back SHALL return the original sender, and the sender SHALL still be usable to deliver a `QueryResult`, as long as its caller waits. *For any* order in which callers leave, no caller that still waits SHALL lose its entry, and the store SHALL be empty once none waits.
 
-**Validates: Requirements 2.6, 3.1**
+**Validates: Requirements 2.6, 2.8, 3.1**
 
 ### Property 4: Query result routing delivers correct results
 
@@ -357,7 +369,7 @@ All other DTOs remain as currently implemented.
 |---|---|
 | Query caller times out before worker responds | `BufferedQueryRegistry` entry removed; `PendingQueryStore` entry dropped; worker's `query_results` entry silently discarded |
 | Buffered query count exceeds per-run limit | Query rejected with error |
-| Update caller times out before worker responds | `UpdateRegistry` entry removed; worker's response message silently discarded |
+| Update caller times out before worker responds | The caller is taken off the `UpdateRegistry` entry; the update stays, and the worker's response is recorded |
 | The run's shard leaves the server while a caller waits | An accepted update answers with its stage; any other update, and a buffered query, answers `UNAVAILABLE` at once (`runtime-sweeper-recovery` Requirement 15) |
 | Worker returns `query_results` for unknown query ID | Silently discarded |
 | Worker returns update response for unknown update ID | Silently discarded |

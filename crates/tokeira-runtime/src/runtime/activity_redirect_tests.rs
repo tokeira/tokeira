@@ -23,11 +23,11 @@ use tokio::task::JoinHandle;
 const HELD: std::time::Duration = std::time::Duration::from_secs(10);
 const PARKED: std::time::Duration = std::time::Duration::from_secs(60);
 
-type Poll = JoinHandle<Option<StartedActivityTask>>;
+pub(super) type Poll = JoinHandle<Option<StartedActivityTask>>;
 
 impl<R: RunRepository + 'static> Fixture<R> {
     /// Where `build`'s activities wait.
-    fn activities_of(&self, build: Option<&str>) -> QueueKey {
+    pub(super) fn activities_of(&self, build: Option<&str>) -> QueueKey {
         QueueKey {
             task_kind: TaskKind::Activity,
             ..self.of(build)
@@ -35,7 +35,7 @@ impl<R: RunRepository + 'static> Fixture<R> {
     }
 
     /// How many activities wait for `build` now.
-    async fn waiting(&self, build: Option<&str>) -> usize {
+    pub(super) async fn waiting(&self, build: Option<&str>) -> usize {
         let queue = self.activities_of(build);
         let stats = self.runtime.activity_broker.backlog_stats(&queue).await;
         stats.count
@@ -51,7 +51,7 @@ async fn fixture() -> Fixture {
 }
 
 /// `build`'s activity poll, waiting for as long as a worker's would.
-fn park(f: &Fixture, build: Option<&str>) -> Poll {
+pub(super) fn park_activity(f: &Fixture, build: Option<&str>) -> Poll {
     let runtime = f.runtime.clone();
     let queue = f.activities_of(build);
     tokio::spawn(async move {
@@ -62,7 +62,7 @@ fn park(f: &Fixture, build: Option<&str>) -> Poll {
     })
 }
 
-fn schedule_activity<R>(f: &Fixture<R>) -> WorkflowCommand {
+pub(super) fn schedule_activity<R>(f: &Fixture<R>) -> WorkflowCommand {
     WorkflowCommand::ScheduleActivity {
         activity_id: "activity".into(),
         activity_type: "work".into(),
@@ -96,7 +96,7 @@ fn reads(probe: &ReadProbe) -> usize {
 }
 
 /// Let `wait` pass a second at a time, giving everything that is ready a turn.
-async fn pass(wait: std::time::Duration) {
+pub(super) async fn pass(wait: std::time::Duration) {
     settle().await;
     for _ in 0..wait.as_secs() {
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
@@ -117,7 +117,7 @@ async fn moving(f: &Fixture) -> (RunKey, Poll, ReadProbe) {
     completed.commands.push(schedule_activity(f));
     f.runtime.complete_workflow_task(completed).await.unwrap();
     let probe = ReadProbe::start(run_key, "moving");
-    let poll = park(f, Some("green"));
+    let poll = park_activity(f, Some("green"));
     settle().await;
     let info = f.state(run_key).await.versioning_info.unwrap();
     let target = info.version_transition.expect("the run is moving");
@@ -136,7 +136,7 @@ async fn complete(f: &Fixture, task: &StartedWorkflowTask, build: &str) {
 }
 
 /// The activity that `poll` receives, by the version it started on.
-async fn started_on(f: &Fixture, run_key: RunKey, poll: Poll) -> String {
+pub(super) async fn started_on(f: &Fixture, run_key: RunKey, poll: Poll) -> String {
     let task = poll.await.unwrap().expect("the waiting poll's activity");
     assert_eq!(task.run_key, run_key);
     let state = f.state(run_key).await;
@@ -215,7 +215,7 @@ async fn a_failed_or_timed_out_workflow_task_leaves_the_activity_held() {
 async fn an_activity_waits_for_the_last_of_several_moves() {
     let f = fixture().await;
     let (run_key, green, probe) = moving(&f).await;
-    let blue = park(&f, Some("blue"));
+    let blue = park_activity(&f, Some("blue"));
     for build in ["blue", "green"] {
         f.set_current(Some(build)).await;
         f.runtime
@@ -303,7 +303,7 @@ async fn a_new_owner_holds_the_activity_and_finds_it_after_a_lost_publication() 
         tokeira_clock::system_clock(),
     );
 
-    let poll = park(&f, Some("green"));
+    let poll = park_activity(&f, Some("green"));
     pass(HELD).await;
     assert_eq!(starts(&probe), 1, "only the old owner was asked");
 
@@ -353,7 +353,7 @@ async fn an_activity_that_a_rule_pauses_is_offered_once() {
         .await
         .unwrap();
     let probe = ReadProbe::start(run_key, "rule");
-    let poll = park(&f, None);
+    let poll = park_activity(&f, None);
     pass(HELD).await;
     assert_eq!(starts(&probe), 1);
     let state = f.state(run_key).await;
@@ -371,7 +371,7 @@ async fn an_activity_offered_before_it_is_due_is_not_offered_again_at_once() {
     let f = Fixture::over(store.clone(), store, Arc::new(TestClock::new()));
     let run_key = scheduled(&f, Duration::nanoseconds(500)).await;
     let probe = ReadProbe::start(run_key, "early");
-    let poll = park(&f, None);
+    let poll = park_activity(&f, None);
     settle().await;
     assert_eq!(starts(&probe), 1);
 
@@ -466,7 +466,7 @@ async fn a_routing_change_moves_only_the_independent_activities_of_pinned_runs()
         settle().await;
         let after = if dependent { "blue" } else { "green" };
         assert_eq!(f.waiting(Some(after)).await, 1, "dependent: {dependent}");
-        let poll = park(&f, Some(after));
+        let poll = park_activity(&f, Some(after));
         assert_eq!(started_on(&f, run_key, poll).await, after);
         assert!(changed.elapsed().is_zero());
         discovery_tests::stop(&f.runtime).await;

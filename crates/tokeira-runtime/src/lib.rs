@@ -79,6 +79,7 @@ pub mod construction;
 #[cfg(feature = "test-support")]
 pub use tokeira_storage::test_hooks;
 pub mod deadline;
+mod denied_workers;
 pub mod scanner;
 pub mod schedule;
 mod scheduled_select;
@@ -153,7 +154,7 @@ pub use worker_stamp::{scope_worker_stamp, worker_stamp};
 
 mod workflow_task_start;
 pub use workflow_task_start::{
-    RetryableWorkflowTaskStart, WorkflowOfferRejected, WorkflowTaskStarter,
+    RetryableWorkflowTaskStart, WorkflowOfferMoved, WorkflowOfferRejected, WorkflowTaskStarter,
 };
 
 mod activity_task_start;

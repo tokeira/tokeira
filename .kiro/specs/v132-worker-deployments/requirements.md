@@ -634,6 +634,17 @@ each version started serving traffic and why a requested update failed.
     SHALL count as one to the first. THE registry SHALL NOT ask a third time,
     and SHALL treat what is still open as a home that does not answer. One
     request therefore waits at most four seconds for the homes.
+17. WHEN a worker of a version polls a sticky queue for activities or Nexus
+    tasks, or polls its own queue for the server's commands, THE edge SHALL
+    have the poll wait for that queue's unversioned tasks, because only a normal
+    task queue keeps tasks for each version. THE runtime SHALL still start an
+    activity on the worker's version
+    (`service/matching/task_queue_partition_manager.go:747-763` and
+    `common/tqid/task_queue_id.go:314,365 @ v1.32.0`).
+    IF the worker's credentials limit it to one version, THEN THE edge SHALL have
+    the poll wait for that version's tasks only. The credentials are checked
+    against the normal queue that the poll names, so they don't cover what others
+    put on the queue that it polls. v1.32.0 has no such credentials.
 
 ### Requirement 11: Version compute status
 
@@ -933,11 +944,11 @@ so that traffic and pinned workflow notifications agree.
     ramp. The warning identifies the namespace, deployment and number of queues.
 14. WHEN workflow, activity or Nexus dispatch reads routing, THE registry SHALL
     share a complete namespace listing for one second from completion unless
-    a local write invalidates it. THE registry SHALL keep the latest complete
-    delivery in read start order for five minutes after use and while a reader
-    holds that delivery. A completed initializer alone cannot extend that
-    time. For example, two requests a minute apart can both reach C during
-    an outage.
+    a local write or a notice of another node's write invalidates it. THE
+    registry SHALL keep the latest complete delivery in read start order for
+    five minutes after use and while a reader holds that delivery. A
+    completed initializer alone cannot extend that time. For example, two
+    requests a minute apart can both reach C during an outage.
     WHEN a local write or deletion takes effect, THE registry SHALL clear
     the retry delay and detach the current read so the next lookup can start
     a shared read. Callers already waiting can finish with the old answer.
@@ -950,12 +961,14 @@ so that traffic and pinned workflow notifications agree.
     SHALL require a listing started after that write or return a retryable
     error. WHEN a non-root caller finds a delivery during a refresh or
     retry delay, THE registry SHALL return the latest delivery immediately,
-    even when that caller starts the refresh. WHEN a detached success supplies the
+    even when that caller starts the refresh. WHEN a workflow root caller goes
+    away while the read that it began still runs, THE registry SHALL finish the
+    read for the callers that wait for it. WHEN a detached success supplies the
     first delivery during a retry delay, THE registry SHALL wake the non-root
     initializer without waiting for the retry. For example, after promotion
     from C to R, an activity can start the read and dispatch to C while a
     workflow root waits for R
-    (`service/matching/user_data_manager.go:164-176,193-214,266-275,314-350,560-576,861-865`,
+    (`service/matching/user_data_manager.go:164-177,193-214,237-256,266-275,314-350,560-576,861-865`,
     `service/matching/task_queue_partition_manager.go:2144-2156,2451-2457`,
     `common/dynamicconfig/constants.go:1320-1324 @ v1.32.0`).
 15. WHEN the watcher observes changed routing for a live waiting Nexus task,
@@ -997,9 +1010,9 @@ so that traffic and pinned workflow notifications agree.
     `service/frontend/workflow_handler.go:3398-3404`,
     `common/nexus/failure.go:415-422` and
     `common/nexus/nexusrpc/server.go:158-159 @ v1.32.0`).
-18. WHEN a queue's routing changes, THE runtime SHALL give each workflow
-    task and each activity that waits there, under any version, to the version
-    that it now routes to: a pinned task to its pin, any other task to the
+18. WHEN a queue's routing changes, THE runtime SHALL at once give each workflow
+    task and each activity that waits there, on whichever node and under any
+    version, to the version that it now routes to: a pinned task to its pin, any other task to the
     version selected for its workflow ID, or to unversioned workers when the
     routing names no version. For example, when green ramps to 25% over 40
     waiting unversioned tasks, green receives those whose workflow IDs the ramp
@@ -1009,9 +1022,9 @@ so that traffic and pinned workflow notifications agree.
 19. WHEN a poll takes a workflow task that no longer routes to the poll's
     version, THE runtime SHALL keep the poll waiting. IF the poll's node owns
     the run, THEN THE runtime SHALL offer the task at once to the version that
-    it routes to. IF another node owns the run, THEN that node SHALL refuse the
-    start and the next discovery pass, about a second later, SHALL offer the
-    task to that version. A task offered to the worker that caches its
+    it routes to. IF another node owns the run, THEN that node SHALL read the
+    routing again before it refuses the start, and the poll's node SHALL then
+    offer the task at once to the version that it routes to. A task offered to the worker that caches its
     run SHALL move only to another named version and only while the run is not
     pinned. For example, a cached task on blue goes to green's workers once
     green is current, and stays with blue when current is unset
@@ -1035,6 +1048,23 @@ so that traffic and pinned workflow notifications agree.
     stay with green while their queue still names blue
     (`service/history/worker_versioning_util.go:213-225` and
     `service/matching/task_queue_partition_manager.go:2156-2240,2355-2374 @ v1.32.0`).
+22. WHEN a node stores a change of a namespace's routing, THE node SHALL tell
+    every other node of the placement, all at the same time, and SHALL answer the
+    caller without waiting for them. THE node SHALL tell one that doesn't answer,
+    or that can't read the routing, again after a second, three times in all. A
+    node that is told SHALL read the stored routing at once, also when no task
+    waits there, and SHALL route by it from then on. IF that read outlasts the
+    half second that the message may take, THEN THE node SHALL finish it without
+    being told again, and starts and polls that need the routing SHALL wait for
+    it instead of being refused. IF a node hears nothing, THEN it SHALL follow at
+    the next poll of a named version or at discovery, within about six seconds.
+    For example, node A stores that green is current while tasks for blue wait on
+    node B. Green's waiting poll on node B gets one at once
+    (`service/matching/matching_engine.go:2200-2350` and
+    `service/matching/user_data_manager.go:211-218,294-350,579-663 @ v1.32.0`).
+23. WHEN a task arrives on a queue within two seconds after the queue's routing
+    changed there, THE runtime SHALL check its route once, because the node that
+    offers it may have read the routing before the change.
 
 ### Requirement 17: Worker Deployment conflict tokens
 

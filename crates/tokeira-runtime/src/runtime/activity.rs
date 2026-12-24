@@ -34,11 +34,13 @@ use super::*;
 use crate::{
     ActivityStartOutcome, ActivityTaskStartRequest,
     activity_discovery::ActivityPollDemand,
-    activity_offers::incarnation,
     lane::{KernelRejected, LaneHandle},
-    runtime::workflow_task::{
-        ResolvedWorkflowTaskTarget, poller_deployment_version,
-        resolve_workflow_task_target_version, routed_activity_queue,
+    runtime::{
+        routing_change::settle_activities,
+        workflow_task::{
+            ResolvedWorkflowTaskTarget, poller_deployment_version,
+            resolve_workflow_task_target_version,
+        },
     },
 };
 use tokeira_kernel::{
@@ -388,41 +390,14 @@ where
         };
         self.activity_discovery
             .wake_family(queue, tokio::time::Instant::now());
-        if waiting.is_empty() {
-            return Ok(());
+        if !waiting.is_empty() {
+            self.until_shutdown(settle_activities(
+                self.repo.clone(),
+                self.activity_broker.clone(),
+                waiting,
+                listing,
+            ));
         }
-        let (repo, broker) = (self.repo.clone(), self.activity_broker.clone());
-        self.until_shutdown(async move {
-            for offer in waiting {
-                let task = &offer.task;
-                let route = match repo.load_run(task.run_key).await {
-                    // A replaced attempt is dispatched afresh, so its offer stays
-                    // where it is until a start refuses it or it expires.
-                    Ok(LoadedRun::Existing(state)) => state
-                        .activities
-                        .get(&task.activity_id)
-                        .map(|activity| activity_dispatch_task(task.run_key, &state, activity))
-                        .filter(|current| incarnation(current) == incarnation(task))
-                        .map(|current| routed_activity_queue(&listing, &state, current.queue)),
-                    Ok(LoadedRun::Absent) => None,
-                    Err(error) => {
-                        tracing::warn!(
-                            ?error,
-                            run_key = %task.run_key.0,
-                            "failed to reroute a waiting activity; discovery will"
-                        );
-                        None
-                    }
-                };
-                let route = route.unwrap_or_else(|| (task.queue.clone(), task.dispatch_revision));
-                if !broker
-                    .settle_waiting_task(&offer, route, listing.sequence())
-                    .await
-                {
-                    return;
-                }
-            }
-        });
         Ok(())
     }
 
@@ -439,6 +414,7 @@ where
     ) -> Result<Option<StartedActivityTask>> {
         self.poll_activity_task_within(
             queue,
+            false,
             worker_identity,
             timeout_after,
             None,
@@ -457,9 +433,16 @@ where
     /// caller computes afresh each time, as v1.32.0's matching computes each
     /// `pollTask`'s wait and jitter anew
     /// (`service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
+    ///
+    /// `queue` carries the worker's version, on which its tasks start. With
+    /// `waits_unversioned` the poll waits for the task queue's unversioned work all
+    /// the same, as it does on a sticky queue, which keeps no queue for a version
+    /// (`service/matching/task_queue_partition_manager.go:747-763` and
+    /// `common/tqid/task_queue_id.go:314 @ v1.32.0`).
     pub async fn poll_activity_task_within(
         &self,
         queue: QueueKey,
+        waits_unversioned: bool,
         worker_identity: WorkerIdentity,
         timeout_after: tokio::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
@@ -467,6 +450,7 @@ where
     ) -> Result<Option<StartedActivityTask>> {
         self.poll_activity_task_until_woken(
             queue,
+            waits_unversioned,
             worker_identity,
             timeout_after,
             caller_deadline,
@@ -483,6 +467,7 @@ where
     pub async fn poll_activity_task_until_woken(
         &self,
         queue: QueueKey,
+        waits_unversioned: bool,
         worker_identity: WorkerIdentity,
         timeout_after: tokio::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
@@ -490,6 +475,11 @@ where
         wake: impl std::future::Future<Output = ()> + Send,
     ) -> Result<Option<StartedActivityTask>> {
         tokio::pin!(wake);
+        let mut waits_on = queue.clone();
+        if waits_unversioned {
+            waits_on.deployment = None;
+            waits_on.build_id = None;
+        }
         let mut deadline = tokio::time::Instant::now() + timeout_after;
         // One demand lasts as long as the poll. A new demand has discovery look at
         // once, so a poll that gave its demand up after each refused start would
@@ -503,7 +493,7 @@ where
             let Some(offer) = self
                 .poll_activity_task_offer_until_woken(
                     &mut demand,
-                    queue.clone(),
+                    waits_on.clone(),
                     worker_identity.clone(),
                     deadline - now,
                     wake.as_mut(),
@@ -512,8 +502,13 @@ where
             else {
                 return Ok(None);
             };
+            let mut offered = offer.task.clone();
+            if waits_unversioned {
+                // The start takes the worker's version from here.
+                offered.queue = queue.clone();
+            }
             let request = ActivityTaskStartRequest {
-                offered: offer.task.clone(),
+                offered,
                 request_id: offer.request_id,
                 worker: worker_identity.clone(),
             };

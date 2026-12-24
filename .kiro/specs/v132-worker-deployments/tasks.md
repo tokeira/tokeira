@@ -337,7 +337,13 @@ built with `--features conformance`.
       workers and two versions that already wait. Runtime tests cover a task
       offered under the old routing, a cached task, a change that overtakes
       another, and dependent and independent activities of pinned runs.
-    - _Requirements: 16.18–16.21_
+      `routing_change_tests.rs` and `routing_notice_tests.rs` cover a change that
+      another node stores, a task that arrives just after it, a start on a node
+      that hasn't heard of it, a node without a queue, a slow read of the new
+      routing, a second change during such a read and a node that fails, hangs
+      or stops. A registry test drops the caller that began a read which others
+      wait for.
+    - _Requirements: 16.18–16.23_
   - [x] 4.7 Checkpoint: bar green; `TestDeploymentVersionSuite`,
     `TestVersioning3FunctionalSuite`, `TestVersioning3OneTimeOverrideFunctionalSuite`
     and `TestWorkerDeploymentSuite` clean or classified three times; Ledger rows

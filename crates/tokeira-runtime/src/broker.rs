@@ -79,6 +79,7 @@ use crate::{
     StartedWorkflowTask, TaskQueueConfigEntry, TaskQueueConfigKey, TaskQueueConfigKind,
     TaskQueueConfigStore, WorkerComputeQueueMetrics,
     activity_offers::{ActivityOfferReservation, ActivityOfferToken, ActivityOffers, incarnation},
+    denied_workers::DeniedWorkers,
     discovery::{QueueHome, QueueHomeProvider},
     effective_priority, metrics as runtime_metrics,
     poller_scaling::{self, MatchBacklog, PollMatch, QueueScaling, ScalingBook, TaskSource},
@@ -315,7 +316,7 @@ struct ActivityBrokerState {
     waiter_counts: HashMap<QueueKey, Arc<AtomicUsize>>,
     /// Per-queue wake handles (see the module's "Per-queue wake pattern").
     wakes: HashMap<QueueKey, Arc<Notify>>,
-    denied_workers: HashSet<(NamespaceId, TaskQueueName, WorkerIdentity)>,
+    denied_workers: DeniedWorkers,
     rate_origin: Instant,
     rate_limits: DispatchRateLimits,
     /// Each queue's poller-scaling limiter and add/dispatch rates.
@@ -353,7 +354,7 @@ impl Default for ActivityBrokerState {
             ordering: DeliveryOrdering::default(),
             waiter_counts: HashMap::new(),
             wakes: HashMap::new(),
-            denied_workers: HashSet::new(),
+            denied_workers: DeniedWorkers::default(),
             rate_origin: Instant::now(),
             rate_limits: DispatchRateLimits::default(),
             scaling: ScalingBook::default(),
@@ -388,7 +389,7 @@ struct BrokerState {
     next_workflow_waiter_id: u64,
     query_ready: HashMap<QueueKey, VecDeque<QueryTask>>,
     query_waiter_counts: HashMap<QueueKey, usize>,
-    denied_workers: HashSet<(NamespaceId, TaskQueueName, WorkerIdentity)>,
+    denied_workers: DeniedWorkers,
     poller_observations: HashMap<(QueueKey, WorkerIdentity), Instant>,
     /// Per-queue wake handles, created on first use and shared by workflow and
     /// query pollers on that queue (they share the poll path). Grows with
@@ -419,7 +420,15 @@ struct WaitingRoute<T> {
     since: u64,
     /// The latest listing that was looked at, which may have changed nothing.
     seen: u64,
+    /// When this routing replaced another. `None` for the first one.
+    changed: Option<Instant>,
 }
+
+/// How long after a change a task can still arrive on the queue that the old
+/// routing gave it: the node that offers it may read its listing just before the
+/// change, keep it until it expires and then take its whole time to deliver.
+const LATE_ARRIVALS: Duration = crate::deployment_registry::ROUTING_CACHE_TTL
+    .saturating_add(crate::workflow_delivery::sender::TOTAL);
 
 impl<T> Default for WaitingRoutes<T> {
     fn default() -> Self {
@@ -443,11 +452,13 @@ impl<T: PartialEq> WaitingRoutes<T> {
             }
             route.routing = routing;
             route.since = sequence;
+            route.changed = Some(Instant::now());
         } else {
             let route = WaitingRoute {
                 routing: routing(),
                 since: sequence,
                 seen: sequence,
+                changed: None,
             };
             self.0.insert(queue.clone(), route);
         }
@@ -459,6 +470,23 @@ impl<T: PartialEq> WaitingRoutes<T> {
         self.0
             .get(queue)
             .is_some_and(|route| route.since <= sequence)
+    }
+
+    /// Whether a task that arrives on `queue` now may have been routed there
+    /// before the queue's routing changed.
+    fn arrives_late(&self, queue: &QueueKey) -> bool {
+        self.0
+            .get(queue)
+            .and_then(|route| route.changed)
+            .is_some_and(|changed| changed.elapsed() < LATE_ARRIVALS)
+    }
+
+    /// The namespace's queues whose routing was looked at before.
+    fn names_in(&self, namespace_id: NamespaceId) -> impl Iterator<Item = &TaskQueueName> {
+        self.0
+            .keys()
+            .filter(move |queue| queue.namespace_id == namespace_id)
+            .map(|queue| &queue.task_queue)
     }
 }
 
@@ -1571,6 +1599,42 @@ impl InMemoryBroker {
             .collect()
     }
 
+    /// The task queues of a namespace that a change of its routing concerns here:
+    /// those where tasks wait, and those that versioned workers have polled.
+    pub(crate) async fn routed_task_queues(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> BTreeSet<TaskQueueName> {
+        let inner = self.inner.lock().await;
+        inner
+            .general_ready
+            .names_in(namespace_id)
+            .chain(inner.waiting_routes.names_in(namespace_id))
+            .cloned()
+            .collect()
+    }
+
+    /// The normal task `key` as it waits on `queue`, if its sender may have routed
+    /// it before the queue's routing changed. The change has already looked at the
+    /// tasks that waited then, so the caller settles this one with
+    /// [`Self::settle_waiting_task`].
+    pub(crate) async fn late_arrival(
+        &self,
+        queue: &QueueKey,
+        key: OfferKey,
+    ) -> Option<TimestampedWorkflowTask> {
+        let inner = self.inner.lock().await;
+        if !inner.waiting_routes.arrives_late(&default_queue(queue)) {
+            return None;
+        }
+        inner
+            .general_ready
+            .get(queue)?
+            .iter()
+            .find(|entry| (entry.task.run_key, entry.task.logical_seq) == key)
+            .cloned()
+    }
+
     /// Have one waiting task wait on `to`, the version of its task queue that the
     /// listing `sequence` gives it, and wake the polls that wait there. Its place
     /// in the delivery order, its age and its deduplication identity stay: this
@@ -1689,11 +1753,9 @@ impl InMemoryBroker {
             .as_ref()
             .is_none_or(|homes| homes.local_home(queue).is_some_and(|home| home.valid()));
         if let Some(worker) = worker
-            && inner.denied_workers.contains(&(
-                queue.namespace_id,
-                queue.task_queue.clone(),
-                worker.clone(),
-            ))
+            && inner
+                .denied_workers
+                .contains(queue.namespace_id, &queue.task_queue, worker)
         {
             return None;
         }
@@ -2380,11 +2442,10 @@ impl InMemoryBroker {
         queue: &QueueKey,
         worker: &WorkerIdentity,
     ) -> bool {
-        if inner.denied_workers.contains(&(
-            queue.namespace_id,
-            queue.task_queue.clone(),
-            worker.clone(),
-        )) {
+        if inner
+            .denied_workers
+            .contains(queue.namespace_id, &queue.task_queue, worker)
+        {
             return false;
         }
         // Compare the physical sticky queue as in `sticky_key`. The
@@ -2412,11 +2473,10 @@ impl InMemoryBroker {
 
     async fn record_workflow_poller(&self, queue: &QueueKey, worker: &WorkerIdentity) -> bool {
         let mut inner = self.inner.lock().await;
-        if inner.denied_workers.contains(&(
-            queue.namespace_id,
-            queue.task_queue.clone(),
-            worker.clone(),
-        )) {
+        if inner
+            .denied_workers
+            .contains(queue.namespace_id, &queue.task_queue, worker)
+        {
             return false;
         }
         let now = Instant::now();
@@ -2443,7 +2503,7 @@ impl InMemoryBroker {
         let mut inner = self.inner.lock().await;
         inner
             .denied_workers
-            .insert((namespace_id, task_queue.clone(), worker.clone()));
+            .insert(namespace_id, task_queue.clone(), worker.clone());
         inner.poller_observations.retain(|(queue, identity), _| {
             queue.namespace_id != namespace_id
                 || queue.task_queue != task_queue
@@ -2844,11 +2904,10 @@ impl InMemoryBroker {
         if self.queue_homes.is_some() {
             self.expire_locked(&mut inner, Instant::now());
         }
-        if inner.denied_workers.contains(&(
-            queue.namespace_id,
-            queue.task_queue.clone(),
-            worker.clone(),
-        )) {
+        if inner
+            .denied_workers
+            .contains(queue.namespace_id, &queue.task_queue, worker)
+        {
             return Ok(None);
         }
         let owns_poll = self
@@ -2975,11 +3034,11 @@ impl InMemoryBroker {
     }
 
     async fn is_denied(&self, queue: &QueueKey, worker: &WorkerIdentity) -> bool {
-        self.inner.lock().await.denied_workers.contains(&(
+        self.inner.lock().await.denied_workers.contains(
             queue.namespace_id,
-            queue.task_queue.clone(),
-            worker.clone(),
-        ))
+            &queue.task_queue,
+            worker,
+        )
     }
 
     /// Whether worker shutdown currently fences this identity from the queue.
@@ -3635,6 +3694,38 @@ impl InMemoryActivityBroker {
             .then(|| inner.ready.of_every_version(queue).cloned().collect())
     }
 
+    /// [`InMemoryBroker::routed_task_queues`] for activities.
+    pub(crate) async fn routed_task_queues(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> BTreeSet<TaskQueueName> {
+        let inner = self.inner.lock().await;
+        inner
+            .ready
+            .names_in(namespace_id)
+            .chain(inner.waiting_routes.names_in(namespace_id))
+            .cloned()
+            .collect()
+    }
+
+    /// [`InMemoryBroker::late_arrival`] for an activity.
+    pub(crate) async fn late_arrival(
+        &self,
+        queue: &QueueKey,
+        key: &tokeira_storage::ActivityIncarnation,
+    ) -> Option<TimestampedActivityTask> {
+        let inner = self.inner.lock().await;
+        if !inner.waiting_routes.arrives_late(&default_queue(queue)) {
+            return None;
+        }
+        inner
+            .ready
+            .get(queue)?
+            .iter()
+            .find(|entry| incarnation(&entry.task) == *key)
+            .cloned()
+    }
+
     /// [`InMemoryBroker::settle_waiting_task`] for an activity, which also takes
     /// the `revision` of the listing's decision: the start compares it with the
     /// run's own.
@@ -4123,7 +4214,7 @@ impl InMemoryActivityBroker {
         let mut inner = self.inner.lock().await;
         inner
             .denied_workers
-            .insert((namespace_id, task_queue, worker));
+            .insert(namespace_id, task_queue, worker);
         let wakes = inner.wakes.iter();
         #[cfg(feature = "test-support")]
         let wakes = {
@@ -4144,11 +4235,11 @@ impl InMemoryActivityBroker {
 
     async fn is_denied(&self, queue: &QueueKey, worker: &WorkerIdentity) -> bool {
         !worker.0.is_empty()
-            && self.inner.lock().await.denied_workers.contains(&(
+            && self.inner.lock().await.denied_workers.contains(
                 queue.namespace_id,
-                queue.task_queue.clone(),
-                worker.clone(),
-            ))
+                &queue.task_queue,
+                worker,
+            )
     }
 
     /// Per-queue wake handle, created on first use.
@@ -5305,11 +5396,11 @@ mod tests {
                     });
             }
             if denied {
-                state.denied_workers.insert((
+                state.denied_workers.insert(
                     queue.namespace_id,
                     queue.task_queue.clone(),
                     worker.clone(),
-                ));
+                );
             }
 
             let expected = !denied

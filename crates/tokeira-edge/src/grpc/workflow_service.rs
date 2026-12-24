@@ -5440,7 +5440,7 @@ mod tests {
     };
     use tokeira_proto::public::temporal::api::{
         deployment::v1::{WorkerDeploymentOptions, WorkerDeploymentVersion},
-        enums::v1::WorkerVersioningMode,
+        enums::v1::{TaskQueueKind, WorkerVersioningMode},
         namespace::v1::{NamespaceInfo, UpdateNamespaceInfo},
         nexus::v1 as nexus_v1,
         operatorservice::v1::{
@@ -7346,6 +7346,18 @@ mod tests {
         ScopedWorkerSessionRegistry,
         WorkerScope,
     ) {
+        scoped_worker_test_service_over(tokeira_runtime::NexusTaskBroker::default()).await
+    }
+
+    async fn scoped_worker_test_service_over(
+        nexus_broker: tokeira_runtime::NexusTaskBroker,
+    ) -> (
+        WorkflowServiceGrpc,
+        tokeira_runtime::InMemoryBroker,
+        Arc<tokeira_runtime::InMemoryHeartbeatStore>,
+        ScopedWorkerSessionRegistry,
+        WorkerScope,
+    ) {
         let cache = Arc::new(InMemoryNamespaceCache::new());
         cache
             .insert(ResolvedNamespace::default())
@@ -7384,7 +7396,7 @@ mod tests {
                 crate::PendingQueryStore::default(),
                 tokeira_runtime::BufferedQueryRegistry::default(),
                 broker.clone(),
-                tokeira_runtime::NexusTaskBroker::default(),
+                nexus_broker,
                 LongPollGate::new(None),
                 Arc::new(LocalOnlyRouter),
                 HistoryWaitRegistry::default(),
@@ -10837,6 +10849,70 @@ mod tests {
         for pair in second_history.events.windows(2) {
             assert!(pair[0].event_id > pair[1].event_id);
         }
+    }
+
+    /// Put unversioned Nexus work on a queue and poll it for a versioned worker.
+    async fn versioned_nexus_poll(
+        grpc: &WorkflowServiceGrpc,
+        broker: &NexusTaskBroker,
+        kind: TaskQueueKind,
+        normal_name: &str,
+    ) -> Option<tokeira_proto::public::temporal::api::nexus::v1::Request> {
+        let queue = TaskQueueName("own".into());
+        let work = tokeira_runtime::NexusTaskRequest::CancelOperation {
+            service: "service".into(),
+            operation: "cancel".into(),
+            operation_id: "operation".into(),
+            operation_token: "token".into(),
+        };
+        let _waiting = broker
+            .publish_http(
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                queue.clone(),
+                "waiter".into(),
+                work,
+            )
+            .await
+            .unwrap();
+        let mut request = nexus_poll_request("5S");
+        let message = request.get_mut();
+        message.task_queue = Some(
+            tokeira_proto::public::temporal::api::taskqueue::v1::TaskQueue {
+                name: queue.0,
+                kind: kind as i32,
+                normal_name: normal_name.into(),
+            },
+        );
+        message.worker_instance_key = "instance".into();
+        message.deployment_options = Some(scoped_deployment_options());
+        let answer = grpc.poll_nexus_task_queue(request).await.unwrap();
+        answer.into_inner().request
+    }
+
+    // Only a normal task queue keeps a queue for each version
+    // (service/matching/task_queue_partition_manager.go:747-763 @ v1.32.0).
+    #[tokio::test(start_paused = true)]
+    async fn a_versioned_nexus_poll_on_a_workers_own_queue_takes_unversioned_work() {
+        for (kind, normal_name, takes) in [
+            (TaskQueueKind::Sticky, "queue", true),
+            (TaskQueueKind::WorkerCommands, "", true),
+            (TaskQueueKind::Normal, "", false),
+        ] {
+            let (grpc, broker) = nexus_test_service(Arc::new(PollNoneRuntime));
+            let task = versioned_nexus_poll(&grpc, &broker, kind, normal_name).await;
+            assert_eq!(task.is_some(), takes, "{kind:?}");
+        }
+    }
+
+    // The worker's credentials name the normal task queue. They don't cover what
+    // others put on a queue that the worker calls its sticky one.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_limited_to_a_version_takes_no_unversioned_work_from_a_sticky_queue() {
+        let broker = NexusTaskBroker::default();
+        let (grpc, ..) = scoped_worker_test_service_over(broker.clone()).await;
+        let sticky = TaskQueueKind::Sticky;
+        let task = versioned_nexus_poll(&grpc, &broker, sticky, "queue").await;
+        assert_eq!(task, None);
     }
 
     #[tokio::test(start_paused = true)]

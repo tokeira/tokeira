@@ -320,6 +320,7 @@ impl WorkflowRuntimeApi for SharedPollRuntime {
     async fn poll_activity_task_until_woken<'a>(
         &'a self,
         _queue: tokeira_types::QueueKey,
+        _waits_unversioned: bool,
         _worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
         _caller_deadline: Option<tokio::time::Instant>,

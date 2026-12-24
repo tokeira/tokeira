@@ -670,10 +670,11 @@ The broker resolves the destination before exposing a task to a poller so
 a failed read cannot leave a task without its response route.
 
 **Routing reads.** All three queue types share a namespace listing for
-one second after the read completes unless a local write invalidates it.
-For example, a two-second read of an empty namespace serves workflow,
-activity and Nexus dispatch for the next second. The interval is fixed
-so the history membership cache setting cannot change routing propagation.
+one second after the read completes unless a local write or a notice of
+another node's write invalidates it. For example, a two-second read of an
+empty namespace serves workflow, activity and Nexus dispatch for the next
+second. The interval is fixed so the history membership cache setting
+cannot change routing propagation.
 Concurrent requests share one current read per namespace. An applied
 local write or deletion invalidates the listing and signals the Nexus
 watcher. A failed conditional write does neither.
@@ -684,8 +685,12 @@ root caller and a Nexus watcher refreshing invalidated data wait for that
 read. A non-root caller with a delivery takes a new result if it is ready
 immediately. Otherwise it uses its last delivery, even if it started the
 read. The pending read continues under its own one-minute matching
-deadline. A registry with a shutdown handle cancels it on runtime shutdown.
-The production runtime supplies that handle.
+deadline. So does the read that a workflow root caller began, also when that
+caller goes away: its worker can disconnect while others wait for the same
+read. In Temporal the root loads its data itself and its callers only wait
+(`service/matching/user_data_manager.go:171-177,237-256 @ v1.32.0`).
+A registry with a shutdown handle cancels both on runtime shutdown. The
+production runtime supplies that handle.
 
 The workflow root is the workflow partition named for the queue family.
 For example, workflow partition `/_sys/q/1` and the activity and Nexus
@@ -729,9 +734,10 @@ and `service/matching/task_queue_partition_manager.go:2144-2156,2451-2457 @ v1.3
 
 **Decision for writes on other nodes.** Tokeira keeps the namespace scan
 outside the lock so a slow refresh cannot stall every queue sharing the
-listing. A write on another node does not invalidate this node's listing.
-After a remote promotion to R, a workflow root caller here can still
-use C during another caller's refresh or the one-second retry delay.
+listing. A write on another node invalidates this node's listing when its
+notice arrives (see **Other nodes**). Until then, or if no notice arrives,
+a workflow root caller here can still use C during another caller's
+refresh or the one-second retry delay.
 A root caller that starts a refresh waits for it and can time out.
 Temporal's single workflow root sees its own writes and holds its lock
 during a database refresh
@@ -742,9 +748,10 @@ failure or cancellation of the current read starts a one-second delay.
 For example, a read detached by promotion cannot delay the next read
 or change its retry time. A zero budget passed to `wait_for_routing`
 expires before any cache lookup or read. An outer timeout can still poll
-the lookup once and cancel a read owned by the caller. The reader
-publishes the retry time before waking its callers so short deadlines
-cannot bypass the delay. Matching shares partition initialization
+the lookup once and cancel a read owned by the caller. Only a non-root
+caller without a delivery owns its read. The reader publishes the retry
+time before waking its callers so short deadlines cannot bypass the
+delay. Matching shares partition initialization
 (`service/matching/matching_engine.go:462-483,526-541` and
 `service/matching/task_queue_partition_manager.go:236-247,487-493 @ v1.32.0`).
 Between local writes Tokeira uses the same one-second interval after
@@ -846,7 +853,7 @@ the task queue's one default backlog and selects its version when it
 dispatches it, and again on every routing change
 (`service/matching/task_queue_partition_manager.go:889-950,2236-2239,2460-2487 @ v1.32.0`).
 Tokeira's broker parks a task under the version it routes to when it is
-offered, so a routing change has to move the offers that already wait. Three
+offered, so a routing change has to move the offers that already wait. Four
 steps do that, and all of them use the function that routes a new task, so no
 step can select differently: `routed_queue` for a workflow task and
 `routed_activity_queue` for an activity.
@@ -864,16 +871,50 @@ step can select differently: `routed_queue` for a workflow task and
   change takes its own list. The broker moves tasks only for the latest
   listing of the registry, so the earlier work stops at its next task and
   can't take one away from the later list.
+- **When a task arrives soon after a change.** A node can read the routing
+  just before a change, keep it for a second and offer a task by it. So a
+  queue's home checks the route of each task that arrives in the first two
+  seconds after the change. The caller doesn't wait for that check.
 - **When a poll takes a workflow task.** The start reads the run and the
   routing anyway. If the task now routes elsewhere, the poll waits on. The
   node that owns the run offers the task there at once. When the owner is
-  another node, it only answers that the offer no longer holds, as it does for
-  a task that has started, so the poll's node learns no destination and
-  discovery offers the task there about a second later. This step catches a
-  task offered by a node that still held the old routing.
+  another node, that node first reads the stored routing again, because it may be
+  the one that hasn't heard of the change. If the task has still moved, its
+  refusal says so, and the poll's node offers the task by the new routing at once.
 - **Discovery.** An offer lasts five seconds and discovery then routes the
   task again from its dispatch row, so a node that saw no poll and no change
   still corrects itself.
+
+**Other nodes.** A task waits on the home of its queue, and any node can store
+the change. In Temporal the deployment's workflow hands the change to each task
+queue's root partition and repeats that until it succeeds, and the other
+partitions wait for it there
+(`service/matching/matching_engine.go:2200-2350` and
+`service/matching/user_data_manager.go:294-350,579-663 @ v1.32.0`). Tokeira
+stores the change first. The node then sends one small message, `FollowRouting`,
+to every other node of the placement at the same time. The message names only the
+namespace. A node that gets it drops the routing it had read, reads it again and
+takes the first step above for every queue of the namespace that has waiting
+tasks. A node without any reads it too, because it can own runs and offer their
+tasks.
+
+The message goes through the gate, credentials and limits of a workflow task
+offer, so a node has half a second to answer. A slow read outlasts that: the
+node's runtime owns it, and starts and polls that need the routing wait for it
+instead of being refused. It ends when the database answers, after 60 seconds at
+most, or when the node stops. A node whose half second ran out counts as told,
+because it goes on by itself and another message would only start another read.
+If its read then fails, it follows like a node that never heard of the change.
+The message writes nothing, and one that comes twice or late does no harm.
+
+The sender waits at most two seconds for a node that says nothing at all. It
+tells such a node, or one that can't read the routing, again a second later,
+three times in all. A node that never hears of the change reads the routing again
+at its next poll of a named version, and discovery brings the tasks that wait
+there to their version within about six seconds. A node of an earlier release
+doesn't know the message and follows in the same way. Setting the current or
+ramping version, deleting a version and the first poll of a version on a queue
+send it. There is no timer and no extra commit.
 
 A worker that caches a run is offered its tasks on its own queue. Matching
 sends such a task back to the normal queue when the workflow's version differs

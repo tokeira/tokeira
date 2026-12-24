@@ -11,16 +11,17 @@ use std::{
 
 use tokeira_auth::peer::{PeerMaterial, PeerVerifier};
 use tokeira_proto::internal::runtime::{
-    OfferWorkflowTaskRequest, OfferWorkflowTaskResponse, PriorityBand, ReadVersionQueuesResponse,
-    ReleaseStickyQueueRequest, ReleaseStickyQueueResponse, StartWorkflowTaskRequest,
-    StartWorkflowTaskResponse, TaskQueueMemory, VersionQueueMemory,
+    FollowRoutingRequest, FollowRoutingResponse, OfferWorkflowTaskRequest,
+    OfferWorkflowTaskResponse, PriorityBand, ReadVersionQueuesResponse, ReleaseStickyQueueRequest,
+    ReleaseStickyQueueResponse, StartWorkflowTaskRequest, StartWorkflowTaskResponse,
+    TaskQueueMemory, VersionQueueMemory,
     workflow_task_dispatch_server::{WorkflowTaskDispatch, WorkflowTaskDispatchServer},
 };
 use tokeira_runtime::{
     DeleteVersion, DeploymentRegistry, LaneConfig, RegisterPolledDeployment, RegistryError,
     TimerScannerConfig, WorkerRegistry, WorkerVersionQueue, WorkflowTimeoutScannerConfig,
 };
-use tokeira_storage::InMemoryStore;
+use tokeira_storage::{InMemoryStore, WorkerDeploymentRepository};
 use tokeira_types::{
     BundleOwner, DeploymentId, NodeEndpoint, PlacementConfig, RoutingSnapshot, ShardEpoch, ShardId,
     TaskQueueName, WorkerIdentity, WorkerTaskClass,
@@ -121,6 +122,8 @@ fn workflow_queue(name: &str) -> VersionTaskQueue {
 pub(in crate::grpc) struct Home {
     together: Arc<Barrier>,
     refusal: Option<Code>,
+    /// How many notices of new routing it fails to take in first.
+    failures: usize,
     queues: Arc<Mutex<Vec<String>>>,
     pub(in crate::grpc) calls: Arc<AtomicUsize>,
 }
@@ -130,6 +133,7 @@ impl Home {
         Self {
             together: Arc::new(Barrier::new(homes)),
             refusal: None,
+            failures: 0,
             queues: Arc::default(),
             calls: Arc::default(),
         }
@@ -138,6 +142,13 @@ impl Home {
     pub(in crate::grpc) fn refusing(code: Code) -> Self {
         Self {
             refusal: Some(code),
+            ..Self::new(1)
+        }
+    }
+
+    pub(in crate::grpc) fn failing_first(failures: usize) -> Self {
+        Self {
+            failures,
             ..Self::new(1)
         }
     }
@@ -237,6 +248,21 @@ impl WorkflowTaskDispatch for Home {
         }
         self.together.wait().await;
         Ok(Response::new(ReleaseStickyQueueResponse {}))
+    }
+
+    async fn follow_routing(
+        &self,
+        _: Request<FollowRoutingRequest>,
+    ) -> Result<Response<FollowRoutingResponse>, Status> {
+        let earlier = self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(code) = self.refusal {
+            return Err(Status::new(code, "refused"));
+        }
+        if earlier < self.failures {
+            return Err(Status::unavailable("the new routing can't be read"));
+        }
+        self.together.wait().await;
+        Ok(Response::new(FollowRoutingResponse {}))
     }
 
     async fn start_workflow_task(
@@ -372,6 +398,15 @@ pub(in crate::grpc) fn runtime(
     store: &Arc<InMemoryStore>,
     placement: u32,
 ) -> Arc<TokeiraRuntime<InMemoryStore>> {
+    runtime_with(store, placement, store.clone())
+}
+
+/// [`runtime`] for a node that reaches the worker deployments through `deployments`.
+pub(in crate::grpc) fn runtime_with(
+    store: &Arc<InMemoryStore>,
+    placement: u32,
+    deployments: Arc<dyn WorkerDeploymentRepository>,
+) -> Arc<TokeiraRuntime<InMemoryStore>> {
     Arc::new(
         TokeiraRuntime::new(
             store.clone(),
@@ -381,7 +416,7 @@ pub(in crate::grpc) fn runtime(
             WorkflowTimeoutScannerConfig::default(),
         )
         .with_queue_placement(placement, placement)
-        .with_worker_deployment_repository(store.clone()),
+        .with_worker_deployment_repository(deployments),
     )
 }
 

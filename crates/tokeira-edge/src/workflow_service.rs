@@ -30,6 +30,7 @@ use async_trait::async_trait;
 use http::HeaderMap;
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
+use tokeira_build_info::TEMPORAL_SERVER_COMPAT;
 use tokeira_clock::Clock;
 use tokeira_kernel::{
     ActivityRetryPolicyPatch, CancelRequest, FieldChange, HistoryEvent, HistoryEventKind,
@@ -844,16 +845,18 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
 
     /// Poll as [`Self::poll_activity_task`] for a caller whose deadline bounds a
     /// matched task's start; `timeout` still bounds the wait. Runtimes without a
-    /// separate start budget ignore the deadline.
+    /// separate start budget ignore the deadline. `queue` carries the worker's
+    /// version, also for a poll that `waits_unversioned`.
     async fn poll_activity_task_within(
         &self,
         queue: tokeira_types::QueueKey,
+        waits_unversioned: bool,
         worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
         rewait: &(dyn Fn() -> std::time::Duration + Send + Sync),
     ) -> Result<Option<StartedActivityTask>> {
-        let _ = (caller_deadline, rewait);
+        let _ = (waits_unversioned, caller_deadline, rewait);
         self.poll_activity_task(queue, worker_identity, timeout)
             .await
     }
@@ -864,6 +867,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     async fn poll_activity_task_until_woken<'a>(
         &'a self,
         queue: tokeira_types::QueueKey,
+        waits_unversioned: bool,
         worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
@@ -871,8 +875,15 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         wake: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
     ) -> Result<Option<StartedActivityTask>> {
         drop(wake);
-        self.poll_activity_task_within(queue, worker_identity, timeout, caller_deadline, rewait)
-            .await
+        self.poll_activity_task_within(
+            queue,
+            waits_unversioned,
+            worker_identity,
+            timeout,
+            caller_deadline,
+            rewait,
+        )
+        .await
     }
 
     /// Poll an activity offer without starting it so workflow rules can run at
@@ -3227,8 +3238,13 @@ impl WorkflowService {
 
                 let (_, task_queue) =
                     crate::translate::nexus::broker_queue(context.namespace_id()?, &req.task_queue);
-                let queue_key =
-                    NexusQueueKey::from_version(namespace_id, task_queue, req.deployment.as_ref());
+                let waits_unversioned =
+                    waits_unversioned(req.is_sticky || req.is_worker_commands, scoped_worker);
+                let queue_key = NexusQueueKey::from_version(
+                    namespace_id,
+                    task_queue,
+                    req.deployment.as_ref().filter(|_| !waits_unversioned),
+                );
                 let identity = WorkerIdentity(req.worker_identity.clone());
                 // The worker counts as polling even when its version is then
                 // refused (service/matching/task_queue_partition_manager.go:832-835
@@ -7232,14 +7248,11 @@ impl WorkflowService {
                 .begin(headers, None, Action::GetSystemInfo, false)
                 .await?;
 
-            let cluster = self
-                .operator_api
-                .cluster_info()
-                .await
-                .map_err(EdgeError::from)?;
-
             Ok(SystemInfo {
-                server_version: cluster.version,
+                // SDKs choose what they send by this, so it is the server release that
+                // Tokeira matches, not the version of Tokeira
+                // (service/frontend/workflow_handler.go:3482 @ v1.32.0).
+                server_version: TEMPORAL_SERVER_COMPAT.to_owned(),
                 // A flag says that the server knows the feature: an older server
                 // leaves the field out, which reads as false. v1.32.0 returns
                 // literals, except that `nexus` needs its HTTP port, and never
@@ -9048,15 +9061,16 @@ impl WorkflowService {
                 }) else {
                     return Ok(ActivityPollResult::Workflow(None));
                 };
+                let waits_unversioned = waits_unversioned(req.is_sticky, is_scoped_worker(&ctx));
                 let poller_queue = queue_key_for_poll(
                     namespace_id,
                     &req.task_queue,
                     TaskKind::Activity,
-                    req.deployment.clone(),
-                    req.build_id.clone(),
+                    req.deployment.clone().filter(|_| !waits_unversioned),
+                    req.build_id.clone().filter(|_| !waits_unversioned),
                 );
                 let poller = self.poller_registry.register_task(
-                    poller_queue,
+                    poller_queue.clone(),
                     WorkerIdentity(req.worker_identity.clone()),
                     self.clock().now(),
                     false,
@@ -9068,8 +9082,8 @@ impl WorkflowService {
                     &req.task_queue,
                     WorkerTaskClass::Activity,
                     &req.worker_identity,
-                    req.deployment.as_ref(),
-                    req.build_id.as_ref(),
+                    poller_queue.deployment.as_ref(),
+                    poller_queue.build_id.as_ref(),
                 );
                 if let (Some(worker_deployments), Some(deployment), Some(build_id)) = (
                     self.worker_deployments.as_ref(),
@@ -9117,12 +9131,11 @@ impl WorkflowService {
                     wait
                 };
                 let internal = to_internal::poll_activity_request(req, &ctx)?;
-                let scaling_queue = internal.queue.clone();
                 // A worker rate limit delays the match and counts toward the
                 // poll wait (service/matching/task_queue_partition_manager.go:846-851 @ v1.32.0).
                 let poll_started = tokio::time::Instant::now();
-                if internal.queue.deployment.is_some() {
-                    self.runtime.reroute_waiting_tasks(&internal.queue).await;
+                if poller_queue.deployment.is_some() {
+                    self.runtime.reroute_waiting_tasks(&poller_queue).await;
                 }
                 if let Some(rate) = internal.worker_rate_limit {
                     let config_key = TaskQueueConfigKey {
@@ -9177,6 +9190,7 @@ impl WorkflowService {
                             self.runtime
                                 .poll_activity_task_until_woken(
                                     internal.queue.clone(),
+                                    waits_unversioned,
                                     internal.worker_identity.clone(),
                                     wait_end()
                                         .saturating_duration_since(tokio::time::Instant::now()),
@@ -9198,6 +9212,7 @@ impl WorkflowService {
                             self.runtime
                                 .poll_activity_task_within(
                                     internal.queue.clone(),
+                                    waits_unversioned,
                                     internal.worker_identity.clone(),
                                     wait_end()
                                         .saturating_duration_since(tokio::time::Instant::now()),
@@ -9251,7 +9266,7 @@ impl WorkflowService {
                     let recent_pollers = poller.recent_count(self.clock().now());
                     self.runtime
                         .activity_poller_scaling_decision(
-                            &scaling_queue,
+                            &poller_queue,
                             &matched,
                             poll_started,
                             recent_pollers,
@@ -12171,6 +12186,19 @@ fn update_admitted_wait_not_supported() -> EdgeError {
 struct PinnedReactivation {
     version: tokeira_kernel::WorkerDeploymentVersionRef,
     reactivation: VersionReactivation,
+}
+
+/// Whether an activity or Nexus poll waits for unversioned work, whatever version its
+/// worker has. Only a normal task queue keeps a queue for each version. The worker's
+/// version is registered, and its tasks start on it, all the same
+/// (`service/matching/task_queue_partition_manager.go:747-763` and
+/// `common/tqid/task_queue_id.go:314,365 @ v1.32.0`).
+///
+/// A worker whose credentials limit it to one version stays with that version's work.
+/// They are checked against the normal task queue that the poll names, so they don't
+/// show that it may take what others put on this queue.
+fn waits_unversioned(special_queue: bool, scoped_worker: bool) -> bool {
+    special_queue && !scoped_worker
 }
 
 /// The task queue that a poll registers for its version. A sticky queue belongs

@@ -1,0 +1,5 @@
+kind: fixed
+body: A worker that has shut down is remembered for thirty seconds. Before, each one stayed in memory until the server restarted.
+time: 2026-12-22T14:00:00+00:00
+custom:
+    Slice: 8d27e5b1-46fc-4b90-a7d3-0c95e1a8f42b

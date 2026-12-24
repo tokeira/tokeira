@@ -69,6 +69,7 @@ async fn activity_matched_as_the_wait_ends_still_starts() {
     let polled = runtime
         .poll_activity_task_within(
             queue,
+            false,
             WorkerIdentity("worker".into()),
             WAIT,
             None,
@@ -89,6 +90,7 @@ async fn activity_start_never_runs_past_the_caller_deadline() {
     let polled = runtime
         .poll_activity_task_within(
             queue,
+            false,
             WorkerIdentity("worker".into()),
             WAIT,
             Some(caller_deadline),
@@ -157,6 +159,7 @@ async fn activity_empty_offer_wait_can_be_woken_without_a_claim() {
     let rewait = super::fixed_poll_wait(WAIT);
     let poll = runtime.poll_activity_task_until_woken(
         queue.clone(),
+        false,
         WorkerIdentity("worker".into()),
         WAIT,
         None,
@@ -192,6 +195,7 @@ async fn activity_wake_during_start_keeps_the_acquired_offer() {
     let rewait = super::fixed_poll_wait(WAIT);
     let poll = runtime.poll_activity_task_until_woken(
         queue.clone(),
+        false,
         WorkerIdentity("worker".into()),
         WAIT,
         None,

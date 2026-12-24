@@ -278,15 +278,25 @@ proptest! {
     }
 }
 
-struct GatedDeployments {
+pub(in crate::runtime) struct GatedDeployments {
     repo: Arc<InMemoryStore>,
-    closed: AtomicBool,
+    pub(in crate::runtime) closed: AtomicBool,
     blocked_reads: AtomicUsize,
     entered: Notify,
     release: Notify,
 }
 
 impl GatedDeployments {
+    pub(in crate::runtime) fn open(repo: Arc<InMemoryStore>) -> Arc<Self> {
+        Arc::new(Self {
+            repo,
+            closed: AtomicBool::new(false),
+            blocked_reads: AtomicUsize::new(0),
+            entered: Notify::new(),
+            release: Notify::new(),
+        })
+    }
+
     async fn read_gate(&self) {
         if self.closed.load(Ordering::SeqCst) {
             self.blocked_reads.fetch_add(1, Ordering::SeqCst);
@@ -346,13 +356,7 @@ impl WorkerDeploymentRepository for GatedDeployments {
 #[tokio::test]
 async fn completion_version_refusal_precedes_continue_as_new_registry_read() {
     let repo = Arc::new(InMemoryStore::with_shard_count(8));
-    let gated = Arc::new(GatedDeployments {
-        repo: repo.clone(),
-        closed: AtomicBool::new(false),
-        blocked_reads: AtomicUsize::new(0),
-        entered: Notify::new(),
-        release: Notify::new(),
-    });
+    let gated = GatedDeployments::open(repo.clone());
     let f = fixture(0, false, repo, gated.clone()).await;
     let (target, check) = prepare(&f).await;
     let started = start(&f, target, check).await.unwrap();
@@ -377,13 +381,7 @@ async fn completion_version_refusal_precedes_continue_as_new_registry_read() {
 #[tokio::test]
 async fn implied_pin_membership_wait_leaves_the_lane_available() {
     let repo = Arc::new(InMemoryStore::with_shard_count(8));
-    let gated = Arc::new(GatedDeployments {
-        repo: repo.clone(),
-        closed: AtomicBool::new(false),
-        blocked_reads: AtomicUsize::new(0),
-        entered: Notify::new(),
-        release: Notify::new(),
-    });
+    let gated = GatedDeployments::open(repo.clone());
     let f = fixture(0, false, repo, gated.clone()).await;
     let queue = QueueKey {
         deployment: None,
@@ -438,13 +436,7 @@ async fn implied_pin_membership_wait_leaves_the_lane_available() {
 async fn prepared_start_does_not_read_deployments_in_lane() {
     for sticky in [false, true] {
         let repo = Arc::new(InMemoryStore::with_shard_count(8));
-        let gated = Arc::new(GatedDeployments {
-            repo: repo.clone(),
-            closed: AtomicBool::new(false),
-            blocked_reads: AtomicUsize::new(0),
-            entered: Notify::new(),
-            release: Notify::new(),
-        });
+        let gated = GatedDeployments::open(repo.clone());
         let f = fixture(0, sticky, repo, gated.clone()).await;
         let (target, check) = prepare(&f).await;
         let other = crate::discovery::tests::transition(

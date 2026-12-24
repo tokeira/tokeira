@@ -15,6 +15,9 @@
 //!
 //! The statistics of a version only inform its reader, so there a queue whose home
 //! gives no answer shows its stored backlog without rates.
+//!
+//! The way to the homes also carries the news that routing changed, for the tasks
+//! that wait there.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,7 +43,7 @@ use crate::HeldQueueStats;
 /// that keep adding queues hold up the caller for as long as they do.
 const MAX_ROUNDS: usize = 2;
 
-/// Reads the memory of the nodes that are home to a version's task queues.
+/// Reaches the nodes that are home to a version's task queues.
 #[async_trait]
 pub trait PeerPollRecords: fmt::Debug + Send + Sync {
     /// Find which of `builds` had a worker poll any of `queues` recently, for the
@@ -68,6 +71,11 @@ pub trait PeerPollRecords: fmt::Debug + Send + Sync {
         version: &WorkerDeploymentVersionKey,
         queues: &BTreeSet<VersionTaskQueue>,
     ) -> BTreeMap<VersionTaskQueue, [HeldQueueStats; 2]>;
+
+    /// Tell every other node that a change of the namespace's routing is stored,
+    /// and try again for a short, fixed time where that fails. A node that never
+    /// hears of it follows by the reads that it makes anyway.
+    async fn routing_changed(&self, namespace_id: NamespaceId);
 }
 
 /// What the other nodes answered.
@@ -197,6 +205,13 @@ impl DeploymentRegistry {
         match self.peer_poll_records.get() {
             Some(records) => records.held_stats(namespace_id, version, queues).await,
             None => BTreeMap::new(),
+        }
+    }
+
+    /// [`PeerPollRecords::routing_changed`]. A single node has nobody to tell.
+    pub async fn announce_routing(&self, namespace_id: NamespaceId) {
+        if let Some(records) = self.peer_poll_records.get() {
+            records.routing_changed(namespace_id).await;
         }
     }
 

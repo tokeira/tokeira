@@ -32,6 +32,13 @@ pub trait WorkflowTaskStarter: Debug + Send + Sync {
 #[error("remote workflow offer is no longer startable")]
 pub struct WorkflowOfferRejected;
 
+/// The execution owner refused an offer because the queue's routing has since given
+/// the task to another version. The run still wants the task started, so the queue's
+/// home offers it to that version.
+#[derive(Debug, thiserror::Error)]
+#[error("the task queue's routing has moved the workflow task to another version")]
+pub struct WorkflowOfferMoved;
+
 /// An owner or transport is temporarily unavailable. Matching retains the
 /// durable intent and continues the caller's existing long-poll deadline.
 #[derive(Debug, thiserror::Error)]

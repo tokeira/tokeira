@@ -16,6 +16,7 @@ use tokeira_kernel::deadline_after;
 use super::*;
 use crate::{
     deployment_registry::RoutingSnapshot,
+    runtime::routing_change::settle_workflow_tasks,
     successor::{
         LegacyInheritance, SuccessorCause, SuccessorPlan, SuccessorStartedEvent, SuccessorTiming,
         load_started_event_inputs,
@@ -113,7 +114,7 @@ pub(crate) fn reserved_start_target(
 /// Matching picks a waiting task's version again whenever the queue's routing
 /// changes, so no poll of the old version receives it
 /// (service/matching/task_queue_partition_manager.go:889-950,2460-2487 @ v1.32.0).
-fn moved_queue(
+pub(super) fn moved_queue(
     state: &WorkflowState,
     offered: &DispatchableWorkflowTask,
     routing: &StoredRoutingConfig,
@@ -1264,7 +1265,7 @@ where
         Ok(prepared)
     }
 
-    async fn prepare_workflow_start_scoped(
+    pub(super) async fn prepare_workflow_start_scoped(
         &self,
         run_key: RunKey,
         purpose: &'static str,
@@ -1292,15 +1293,19 @@ where
         // from the same listing before entering the lane so offer validation,
         // transition and notification agree across retries.
         // service/matching/task_queue_partition_manager.go:2156-2172,2198-2209 @ v1.32.0
+        //
+        // A forwarded offer was routed by the queue's home, and v1.32.0's history
+        // takes matching's word for that. If the two nodes disagree, one of them
+        // hasn't heard of a change yet. This one reads the routing again before it
+        // refuses, so a refusal means that the task has moved on since.
         let state = &prepared.state;
-        let routing = match self.deployment_registry() {
-            Some(registry) => Some(
-                registry
-                    .workflow_task_routing_config(state.namespace_id, &state.task_queue.0)
-                    .await?,
-            ),
-            None => None,
+        let moved = |routing: &StoredRoutingConfig| {
+            forwarded && moved_queue(state, offered, routing).is_some()
         };
+        let routing = self.workflow_routing_unless(state, moved).await?;
+        if routing.as_ref().is_some_and(moved) {
+            return Err(crate::WorkflowOfferMoved.into());
+        }
         let target = resolve_start_target(
             &prepared.state,
             prepared.history_size_bytes,
@@ -2300,7 +2305,7 @@ where
                     .expect("workflow starter lock poisoned")
                     .clone();
                 if let Some(starter) = starter {
-                    return starter.start(home, offered, worker).await;
+                    return self.start_on_owner(&*starter, home, offered, worker).await;
                 }
             }
         }
@@ -2340,7 +2345,9 @@ where
                 .expect("workflow starter lock poisoned")
                 .clone();
             if let Some(starter) = starter {
-                return starter.start(target.home, offered, worker).await;
+                return self
+                    .start_on_owner(&*starter, target.home, offered, worker)
+                    .await;
             }
         }
         self.start_polled_workflow_task_inner(offered, entered_at, worker, target, None)
@@ -2355,7 +2362,7 @@ where
     /// then refuses the offer, and the run's owner delivers it: its sweep of
     /// cached tasks makes the same decision every second. Discovery likewise
     /// repeats an offer that is refused because the queue is full.
-    async fn offer_on_moved_queue(
+    pub(super) async fn offer_on_moved_queue(
         &self,
         state: &WorkflowState,
         offered: DispatchableWorkflowTask,
@@ -2419,9 +2426,10 @@ where
     /// per poll. The reads run in the background, without the broker's lock, and
     /// each move wakes the polls it concerns. A later change lists the tasks
     /// afresh and ends this work after at most one more read, so no task is left
-    /// where an overtaken routing sent it. A task that is missed, such as one
-    /// published by a node that still held the old routing, is caught when a poll
-    /// takes it, and discovery offers it again from its dispatch row.
+    /// where an overtaken routing sent it. A task that arrives from a node that
+    /// still held the old routing is looked at when it arrives. One that is missed
+    /// is caught when a poll takes it, and discovery offers it again from its
+    /// dispatch row.
     pub async fn reroute_waiting_workflow_tasks(&self, queue: &QueueKey) -> Result<()> {
         let Some(registry) = self.deployment_registry() else {
             return Ok(());
@@ -2434,36 +2442,15 @@ where
             .broker
             .waiting_under_old_routing(queue, listing.sequence(), routing)
             .await;
-        if waiting.is_empty() {
-            return Ok(());
+        if !waiting.is_empty() {
+            self.until_shutdown(settle_workflow_tasks(
+                self.repo.clone(),
+                self.broker.clone(),
+                waiting,
+                routing(),
+                listing.sequence(),
+            ));
         }
-        let (routing, sequence) = (routing(), listing.sequence());
-        let (repo, broker) = (self.repo.clone(), self.broker.clone());
-        self.until_shutdown(async move {
-            for offer in waiting {
-                let (queue, source) = match repo.load_run(offer.task.run_key).await {
-                    Ok(LoadedRun::Existing(state)) => {
-                        let queue = routed_queue(Some(&routing), &state, normal_queue(&state));
-                        (queue, workflow_task_source(&state))
-                    }
-                    Ok(LoadedRun::Absent) => (offer.task.queue.clone(), offer.source),
-                    Err(error) => {
-                        tracing::warn!(
-                            ?error,
-                            run_key = %offer.task.run_key.0,
-                            "failed to reroute a waiting workflow task; its next poll or discovery will"
-                        );
-                        (offer.task.queue.clone(), offer.source)
-                    }
-                };
-                if !broker
-                    .settle_waiting_task(&offer, queue, source, sequence)
-                    .await
-                {
-                    return;
-                }
-            }
-        });
         Ok(())
     }
 
@@ -2720,7 +2707,16 @@ fn resolve_start_target(
         {
             return Err(crate::WorkflowOfferRejected.into());
         }
-        let routed = routed_queue(routing, state, normal_queue(state));
+        let mut routed = routed_queue(routing, state, normal_queue(state));
+        // The worker that caches the run keeps its task when the queue's routing
+        // names no version. Its poll carries the version that the run is on.
+        if state.task_queue != offered.queue.task_queue
+            && routed.deployment.is_none()
+            && let Some(version) = state.effective_deployment()
+        {
+            routed.deployment = Some(DeploymentId(version.deployment_name.clone()));
+            routed.build_id = Some(BuildId(version.build_id.clone()));
+        }
         if offered.queue.deployment != routed.deployment
             || offered.queue.build_id != routed.build_id
         {
@@ -2944,6 +2940,7 @@ fn server_failure_payload(message: &str) -> Payload {
 /// `ObsoleteMatchingTask` handling in `service/matching/matching_engine.go`.
 fn is_stale_workflow_task_start(error: &anyhow::Error) -> bool {
     error.is::<crate::WorkflowOfferRejected>()
+        || error.is::<crate::WorkflowOfferMoved>()
         || error
             .downcast_ref::<crate::lane::KernelRejected>()
             .is_some_and(|rejected| {
@@ -5738,4 +5735,4 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 #[path = "workflow_start_prepared_tests.rs"]
-mod prepared_tests;
+pub(super) mod prepared_tests;

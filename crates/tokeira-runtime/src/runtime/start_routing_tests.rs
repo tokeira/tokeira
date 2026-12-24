@@ -29,7 +29,7 @@ const PARKED: std::time::Duration = std::time::Duration::from_secs(60);
 const HANDED_OVER: u64 = 1;
 const PUBLISHED: u64 = 2;
 
-type Poll = JoinHandle<Result<Option<StartedWorkflowTask>>>;
+pub(super) type Poll = JoinHandle<Result<Option<StartedWorkflowTask>>>;
 
 pub(super) struct Fixture<R = InMemoryStore> {
     pub(super) store: Arc<InMemoryStore>,
@@ -54,9 +54,21 @@ impl<R: RunRepository + 'static> Fixture<R> {
         repo: Arc<R>,
         clock: Arc<dyn tokeira_clock::Clock>,
     ) -> Self {
+        let deployments = store.clone();
+        Self::with_deployments(store, repo, clock, deployments)
+    }
+
+    /// [`Self::over`] for a node that reaches the worker deployments through
+    /// `deployments`.
+    pub(super) fn with_deployments(
+        store: Arc<InMemoryStore>,
+        repo: Arc<R>,
+        clock: Arc<dyn tokeira_clock::Clock>,
+        deployments: Arc<dyn WorkerDeploymentRepository>,
+    ) -> Self {
         let runtime = Arc::new(
             discovery_tests::runtime_over(repo, clock)
-                .with_worker_deployment_repository(store.clone()),
+                .with_worker_deployment_repository(deployments),
         );
         Self {
             registry: runtime.deployment_registry().unwrap(),
@@ -145,7 +157,7 @@ impl<R: RunRepository + 'static> Fixture<R> {
     }
 
     /// A poll already waiting for `build`'s work, or for unversioned work.
-    async fn park(&self, build: Option<&str>) -> Poll {
+    pub(super) async fn park(&self, build: Option<&str>) -> Poll {
         let (runtime, queue) = (self.runtime.clone(), self.of(build));
         let poll = tokio::spawn(async move {
             runtime
@@ -226,7 +238,7 @@ impl<R: RunRepository + 'static> Fixture<R> {
         kind
     }
 
-    fn cache(&self) -> QueueKey {
+    pub(super) fn cache(&self) -> QueueKey {
         QueueKey {
             task_queue: TaskQueueName("cache".into()),
             ..self.of(Some("blue"))
@@ -252,7 +264,7 @@ impl<R: RunRepository + 'static> Fixture<R> {
 
     /// Start a run whose first task blue's worker completes and then keeps in its
     /// cache, with or without a next task.
-    async fn cache_on_blue(&self, next_task: bool) -> StartedWorkflowTask {
+    pub(super) async fn cache_on_blue(&self, next_task: bool) -> StartedWorkflowTask {
         self.set_current(Some("blue")).await;
         self.start(self.request("cached")).await;
         let task = self.poll_now(Some("blue")).await.expect("first task");
@@ -285,7 +297,7 @@ impl<R: RunRepository + 'static> Fixture<R> {
     }
 }
 
-async fn delivered(poll: Poll) -> StartedWorkflowTask {
+pub(super) async fn delivered(poll: Poll) -> StartedWorkflowTask {
     poll.await
         .unwrap()
         .unwrap()
@@ -310,7 +322,7 @@ pub(super) async fn settle() {
     }
 }
 
-fn build_of(task: &StartedWorkflowTask) -> Option<&str> {
+pub(super) fn build_of(task: &StartedWorkflowTask) -> Option<&str> {
     Some(task.origin.build_id.0.as_str()).filter(|build| !build.is_empty())
 }
 

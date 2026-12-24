@@ -156,6 +156,7 @@ mod ramp_tests;
 #[cfg(test)]
 pub(crate) mod repair_tests;
 mod reset;
+mod routing_change;
 #[cfg(test)]
 mod signal_admission_tests;
 #[cfg(test)]
@@ -1777,8 +1778,8 @@ where
         stats
     }
 
-    /// Cancel outstanding workflow polls and reject subsequent polls for a
-    /// shutting-down worker when the v1.31.0 feature flag is enabled.
+    /// Cancel outstanding polls and refuse new ones for thirty seconds, for a
+    /// shutting-down worker, when the v1.31.0 feature flag is enabled.
     ///
     /// The broker wake makes parked long polls return normally with an empty
     /// response; correctness state is untouched because polls are disposable
@@ -2470,19 +2471,26 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         self.activity_delivery.install_sender(sink);
     }
 
-    /// Admit an authenticated hint without reading a run or acquiring an execution lane.
+    /// Admit an authenticated hint without acquiring an execution lane. The run is
+    /// read, afterwards, only if the queue's routing has just changed.
     pub async fn receive_activity_offer(
         &self,
         offer: crate::ActivityQueueOffer,
         destination: ShardId,
     ) -> crate::ActivityOfferOutcome {
-        self.activity_delivery
+        let task = offer.task.clone();
+        let outcome = self
+            .activity_delivery
             .receive(
                 offer,
                 destination,
                 crate::workflow_offers::OfferSource::Pushed,
             )
-            .await
+            .await;
+        if outcome == crate::ActivityOfferOutcome::Admitted {
+            self.settle_late_activity(&task).await;
+        }
+        outcome
     }
 
     /// Current configured home count, used to validate internal coordinates.
@@ -2514,6 +2522,9 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             )
             .await;
         crate::workflow_delivery::record_received(&result);
+        if result == Ok(crate::WorkflowOfferOutcome::Admitted) {
+            self.settle_late_workflow_task(&offer.hint.task).await;
+        }
         result
     }
 }

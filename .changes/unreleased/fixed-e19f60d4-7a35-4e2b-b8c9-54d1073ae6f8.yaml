@@ -1,0 +1,5 @@
+kind: fixed
+body: GetSystemInfo reports the Temporal server version that Tokeira matches instead of Tokeira's own version. GetClusterInfo still reports Tokeira's.
+time: 2026-12-22T14:00:00+00:00
+custom:
+    Slice: e19f60d4-7a35-4e2b-b8c9-54d1073ae6f8

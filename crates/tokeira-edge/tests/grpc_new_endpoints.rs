@@ -1994,7 +1994,10 @@ async fn discovery_and_namespace_reads_via_grpc() {
         .await
         .expect("get system info should succeed")
         .into_inner();
-    assert_eq!(system.server_version, "0.1.0+test0001");
+    assert_eq!(
+        system.server_version,
+        tokeira_build_info::TEMPORAL_SERVER_COMPAT
+    );
     // Every field is written out, so a new one needs a decision here
     // (service/frontend/workflow_handler.go:3486-3499 @ v1.32.0).
     assert_eq!(

@@ -249,12 +249,14 @@ where
         let offer = request.uri().path() == OFFER_PATH;
         let outbound = request.uri().path() == OUTBOUND_PATH;
         let activity_start = request.uri().path() == super::activity_dispatch::START_PATH;
-        // Another node's question about a version's queues, or its news that a poller
-        // has stopped, has an offer's credentials, deadline and share of the handlers.
+        // Another node's question about a version's queues, or its news of a poller that
+        // has stopped or of new routing, has an offer's credentials, deadline and share
+        // of the handlers.
         let queues = [
             super::version_pollers::FIND_PATH,
             super::version_stats::READ_PATH,
             super::sticky_release::RELEASE_PATH,
+            super::routing_notice::FOLLOW_PATH,
         ]
         .contains(&request.uri().path());
         if !offer && !activity_offer && !outbound && !activity_start && !queues {
@@ -391,7 +393,8 @@ where
             | OUTBOUND_PATH
             | super::activity_dispatch::offer::OFFER_PATH
             | super::version_pollers::FIND_PATH
-            | super::sticky_release::RELEASE_PATH => Some(MAX_OFFER_RESPONSE_BYTES),
+            | super::sticky_release::RELEASE_PATH
+            | super::routing_notice::FOLLOW_PATH => Some(MAX_OFFER_RESPONSE_BYTES),
             super::version_stats::READ_PATH => Some(super::version_stats::MAX_RESPONSE_BYTES),
             super::activity_dispatch::START_PATH => Some(super::activity_dispatch::MAX_RESPONSE),
             _ => None,
@@ -547,9 +550,10 @@ mod tests {
     use proptest::prelude::*;
     use tokeira_auth::peer::PeerMaterial;
     use tokeira_proto::internal::runtime::{
-        FindPolledBuildsRequest, FindPolledBuildsResponse, OfferRouting, OfferVersionDirective,
-        ReadVersionQueuesRequest, ReadVersionQueuesResponse, ReleaseStickyQueueRequest,
-        ReleaseStickyQueueResponse, StartWorkflowTaskRequest, StartWorkflowTaskResponse,
+        FindPolledBuildsRequest, FindPolledBuildsResponse, FollowRoutingRequest,
+        FollowRoutingResponse, OfferRouting, OfferVersionDirective, ReadVersionQueuesRequest,
+        ReadVersionQueuesResponse, ReleaseStickyQueueRequest, ReleaseStickyQueueResponse,
+        StartWorkflowTaskRequest, StartWorkflowTaskResponse,
         workflow_task_dispatch_server::{WorkflowTaskDispatch, WorkflowTaskDispatchServer},
     };
 
@@ -642,6 +646,13 @@ mod tests {
             _: tonic::Request<ReleaseStickyQueueRequest>,
         ) -> Result<tonic::Response<ReleaseStickyQueueResponse>, Status> {
             Ok(tonic::Response::new(ReleaseStickyQueueResponse {}))
+        }
+
+        async fn follow_routing(
+            &self,
+            _: tonic::Request<FollowRoutingRequest>,
+        ) -> Result<tonic::Response<FollowRoutingResponse>, Status> {
+            Ok(tonic::Response::new(FollowRoutingResponse {}))
         }
 
         async fn start_workflow_task(

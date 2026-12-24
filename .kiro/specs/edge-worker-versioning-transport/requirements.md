@@ -55,7 +55,9 @@ an unavailable operation consistently.
 without relying on a versioning rule.
 
 1. WHEN a worker shuts down with a sticky queue, THE edge SHALL stop
-   workflow delivery to that identity on the named sticky queue.
+   workflow delivery to that identity on the named sticky queue for thirty
+   seconds. A worker that has stopped polls no more by then
+   (`shutdownWorkersCacheTTL`, `service/matching/matching_engine.go:84-90 @ v1.32.0`).
 2. WHEN the shutdown request omits task queue types, THE edge SHALL
    select workflow and activity polls for cancellation. WHEN the worker
    selects Nexus, THE edge SHALL include Nexus polls

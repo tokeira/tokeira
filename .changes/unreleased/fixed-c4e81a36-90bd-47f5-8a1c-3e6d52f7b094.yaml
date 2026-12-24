@@ -1,0 +1,5 @@
+kind: fixed
+body: A versioned worker that polls a sticky queue for activities or Nexus tasks, or its own command queue, receives that queue's unversioned tasks.
+time: 2026-12-22T14:00:00+00:00
+custom:
+    Slice: c4e81a36-90bd-47f5-8a1c-3e6d52f7b094

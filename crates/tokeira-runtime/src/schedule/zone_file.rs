@@ -124,6 +124,14 @@ impl ZoneFile {
             self.changes.retain(|(at, _)| *at <= max);
             self.rule = None;
         }
+        // One that leaves the offset as it was changes no time, and a search has to look past
+        // each. Only the last one says something: from when on the rule counts.
+        let ruled = self.rule.as_ref().and(self.changes.last()).copied();
+        let mut offset = self.first;
+        self.changes.retain(|change| {
+            let same = std::mem::replace(&mut offset, change.1) == change.1;
+            !same || Some(*change) == ruled
+        });
 
         // Schedules never show an abbreviation, so all types share an empty one. Only the
         // last change must have the one of the rule, which jiff compares with it.

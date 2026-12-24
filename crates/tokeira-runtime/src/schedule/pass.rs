@@ -483,7 +483,8 @@ impl ScheduleStore {
         if draft.zone_is_unknown() {
             // During an upgrade a node of the newer release can do everything that is due. It
             // claims the schedule at its next look, and until then nothing here changes.
-            if !self.nobody_took(held.key) {
+            if !self.nobody_took(held.key, draft.due_since) {
+                self.offer(held.key, draft.instant_of(now), now);
                 let release = ScheduleHandover::Release { wake_at: Some(now) };
                 let released = self.commit(held, &mut draft, release).await?;
                 return Ok(if released { Rest::Done } else { Rest::Again });
@@ -613,7 +614,10 @@ impl ScheduleStore {
         let entry = &draft.entry;
         let known = entry.held_list_future_action_times(SCHEDULE_LIST_ACTION_COUNT);
         let unknown = entry.next_wake() == NextWake::Unknown;
-        if unknown || worked && known.is_none() {
+        // A node without the zone leaves an empty list, and this look may be the last one for
+        // a long time.
+        let unlisted = worked || draft.listed_times.is_empty();
+        if unknown || unlisted && known.is_none() {
             // The search has a copy, so that the schedule can go on while it waits its turn.
             let mut entry = entry.clone();
             draft.permit = None;

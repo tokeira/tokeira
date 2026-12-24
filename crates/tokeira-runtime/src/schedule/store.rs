@@ -4,7 +4,8 @@
 //! may write what. A request never waits for the node that drives the schedule. It reads
 //! the row, puts what it asks for into the inbox, and is answered. The driving node takes
 //! the inbox in its next pass ([`super::driver`]). If nobody drives the schedule, the same
-//! write takes the lease and this node starts a pass at once.
+//! write takes the lease and this node starts a pass at once, unless it has just left the
+//! schedule to the others because it doesn't know the zone.
 //!
 //! What a client has been told must hold for the next request, wherever that goes. So an
 //! accepted pause or update shows at once: it is applied to a private copy for a describe
@@ -18,12 +19,14 @@ use std::{
     time::Duration as StdDuration,
 };
 
+use time::OffsetDateTime;
 use tokeira_projection::filter::{ScheduleFilter, ScheduleFilterTarget};
 use tokeira_storage::{
     LeaseClaim, RecordWrite, RunRepository,
     schedule::{
-        AcceptedChange, FoundSchedule, NewSchedule, SCHEDULE_LIST_LIMIT, ScheduleCreate,
-        ScheduleInbox, ScheduleLoad, ScheduleName, ScheduleRepository, StoredSchedule,
+        AcceptedChange, FoundSchedule, NewSchedule, SCHEDULE_DUE_PER_BUCKET, SCHEDULE_LIST_LIMIT,
+        ScheduleCreate, ScheduleInbox, ScheduleLoad, ScheduleName, ScheduleRepository,
+        StoredSchedule,
     },
 };
 use tokeira_types::NamespaceId;
@@ -59,9 +62,30 @@ const DELETED_AT_ONCE: usize = 50;
 /// For how many schedules this node remembers what it found out about their definition.
 const KNOWN_SCHEDULES: usize = 4096;
 
-/// How long a node leaves a due schedule to the others if it doesn't know the zone. Each of
-/// them looks for due schedules once a second.
+/// How long a schedule must lie due before a node that doesn't know the zone takes it for
+/// one that nobody knows. Each node looks for due schedules once a second.
+///
+/// A look reads the first [`SCHEDULE_DUE_PER_BUCKET`] of each bucket. That many or more which
+/// lie there for other nodes hide what comes due behind them for up to this long, and each of
+/// them does so about once a minute.
 const OFFER_TIME: StdDuration = StdDuration::from_secs(5);
+
+/// A schedule that this node left to the others: when, by both clocks.
+#[derive(Clone, Copy, Debug)]
+struct Offer {
+    at: Instant,
+    store_time: OffsetDateTime,
+}
+
+impl Offer {
+    /// Whether a schedule that is due since `due_since` has lain there for [`OFFER_TIME`], so
+    /// that no other node can work it. A node that took it has moved the time, and so has one
+    /// that offered it again. The others then have just as long from that time on.
+    fn nobody_took(&self, due_since: OffsetDateTime) -> bool {
+        let later = StdDuration::try_from(due_since - self.store_time).unwrap_or_default();
+        self.at.elapsed() >= OFFER_TIME + later
+    }
+}
 
 /// The schedules, as one node serves and drives them.
 ///
@@ -87,9 +111,9 @@ pub struct ScheduleStore {
     /// What this node found out about the definition of a schedule, with the number of the
     /// update that made it.
     known: Mutex<HashMap<Uuid, (u64, Known)>>,
-    /// The due schedules whose zone this node doesn't know, and since when it leaves each to
-    /// the others.
-    offers: Mutex<HashMap<Uuid, Instant>>,
+    /// The schedules whose zone this node doesn't know, and that it left to the others. One
+    /// that has been taken stays here until a look can tell.
+    offers: Mutex<HashMap<Uuid, Offer>>,
     /// How many of the held schedules are being worked and don't merely wait.
     pub(super) at_work: watch::Sender<usize>,
     /// Bounds the schedules that are read, decided or written at once.
@@ -260,29 +284,53 @@ impl ScheduleStore {
     }
 
     /// Whether the other nodes have had their chance to take a schedule that this one can't
-    /// work alone, because it doesn't know the zone. If not, this gives them that chance.
+    /// work alone, because it doesn't know the zone. `due_since` is what the look said that
+    /// found it, if one did. If they haven't, [`Self::offer`] it and give it up.
     ///
     /// It is so every time the schedule is due. A node of a newer release can have come since
     /// the last time.
-    pub(super) fn nobody_took(&self, key: Uuid) -> bool {
+    pub(super) fn nobody_took(&self, key: Uuid, due_since: Option<OffsetDateTime>) -> bool {
         let mut offers = self.offers.lock().expect("offered schedules");
-        let since = *offers.entry(key).or_insert_with(Instant::now);
-        let nobody = since.elapsed() >= OFFER_TIME;
+        let offer = offers.get(&key).zip(due_since);
+        let nobody = offer.is_some_and(|(offer, since)| offer.nobody_took(since));
         if nobody {
             offers.remove(&key);
         }
         nobody
     }
 
-    /// Leave out of `due` what this node offers to the others at the moment. An offer that is
-    /// no longer due was taken.
+    /// Leave a schedule to the others. The caller gives it up with a wake time of
+    /// `store_time`, which the store's clock showed at `at`. That also puts it behind all that
+    /// is due already, so that this node gets to those.
+    pub(super) fn offer(&self, key: Uuid, at: Instant, store_time: OffsetDateTime) {
+        let mut offers = self.offers.lock().expect("offered schedules");
+        offers.insert(key, Offer { at, store_time });
+    }
+
+    /// Leave out of `due`, which a look has found, what still lies there for the others. To
+    /// claim it would take it from them, and begin their time again.
     pub(super) fn leave_offered(&self, due: &mut Vec<FoundSchedule>) {
         let mut offers = self.offers.lock().expect("offered schedules");
-        offers.retain(|key, _| due.iter().any(|found| found.key == *key));
+        // With fewer than this, no bucket is full, so one that is missing isn't due: a node has
+        // taken it. In the first moments that can be a node which only offers it too. It can
+        // also be this node, whose pass has yet to ask whether nobody else did.
+        if due.len() < SCHEDULE_DUE_PER_BUCKET {
+            offers.retain(|key, offer| {
+                offer.at.elapsed() < OFFER_TIME
+                    || due.iter().any(|found| found.key == *key)
+                    || self.held(*key).is_some()
+            });
+        }
         due.retain(|found| {
-            let since = offers.get(&found.key);
-            since.is_none_or(|since| since.elapsed() >= OFFER_TIME)
+            let offer = offers.get(&found.key).zip(found.due_since);
+            offer.is_none_or(|(offer, since)| offer.nobody_took(since))
         });
+    }
+
+    /// Whether this node has left the schedule to the others.
+    fn has_offered(&self, key: Uuid) -> bool {
+        let offers = self.offers.lock().expect("offered schedules");
+        offers.contains_key(&key)
     }
 
     /// Keep `known` for later copies of the same definition.
@@ -504,7 +552,10 @@ impl ScheduleStore {
             }
             let paused = paused_after(&schedule.inbox);
             schedule.listing.paused = paused.unwrap_or(schedule.listing.paused);
-            let (key, claimant) = (schedule.head.key, self.claimant());
+            let key = schedule.head.key;
+            // One that lies there for the others isn't taken from them, or many requests could
+            // keep it there forever. The look that ends the offer finds the request.
+            let claimant = self.claimant().filter(|_| !self.has_offered(key));
             let sent = Instant::now();
             let accepted = self.repository.accept_schedule_change(&schedule, claimant);
             match accepted.await {

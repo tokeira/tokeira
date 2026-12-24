@@ -237,8 +237,9 @@ async fn request_contract(backend: &dyn Backend) {
     let accepted = repository.accept_schedule_change(&change, None).await;
     let accepted = accepted.unwrap().applied().unwrap();
     assert_eq!((accepted.head.version, accepted.claim), (2, None));
-    let now = Some(accepted.head.store_time);
-    assert_eq!((accepted.head.wake_at, accepted.head.asked_at), (now, None));
+    // It has been due since its creation, and a request doesn't put it behind others.
+    let due = first.head.wake_at;
+    assert_eq!((accepted.head.wake_at, accepted.head.asked_at), (due, None));
     let stored = load(backend, &name).await;
     assert_eq!(stored.head.conflict_token, 2);
     assert_eq!(stored.inbox, change.inbox);
@@ -439,13 +440,18 @@ async fn commit_contract(backend: &dyn Backend) {
     let late = commit(backend, &stored, &first, KEEP).await;
     assert_eq!(late, RecordWrite::Conflict);
 
-    // Released at a time, it comes due then. With a change left behind, it is due at once.
+    // Released at a time, it comes due then, or when a request does. With a change left
+    // behind, it is due at once.
     let mut schedule = claim(backend, &name, "b").await;
     let second = claim_of(&schedule);
     let wake_at = Some(datetime!(2100-01-01 00:00 UTC));
     let later = ScheduleHandover::Release { wake_at };
     let head = commit(backend, &schedule, &second, later).await;
     assert_eq!(head.applied().unwrap().wake_at, wake_at);
+    let stored = load(backend, &name).await;
+    let accepted = backend.repository().accept_schedule_change(&stored, None);
+    let head = accepted.await.unwrap().applied().expect("the request").head;
+    assert_eq!(head.wake_at, Some(head.store_time));
     schedule = claim(backend, &name, "b").await;
     schedule.inbox.accept_trigger(trigger());
     let third = claim_of(&schedule);
@@ -769,10 +775,13 @@ async fn due_contract(backend: &dyn Backend) {
     assert!(accepted.unwrap().applied().is_some());
     for (owner, finds_own) in [("a", true), ("b", false)] {
         let due = repository.due_schedules(owner).await.unwrap();
-        let due: Vec<_> = due.into_iter().map(|due| due.name).collect();
-        assert!(due.contains(behind), "{owner}");
+        let due: BTreeMap<_, _> = (due.into_iter())
+            .map(|due| (due.name, due.due_since))
+            .collect();
+        assert_eq!(due.get(behind), Some(&last.head.wake_at), "{owner}");
         for name in own {
-            assert_eq!(due.contains(name), finds_own, "{owner}, {name:?}");
+            let found = finds_own.then_some(&None);
+            assert_eq!(due.get(name), found, "{owner}, {name:?}");
         }
     }
     let held = load(backend, &own[0]).await;

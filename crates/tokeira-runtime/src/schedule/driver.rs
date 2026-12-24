@@ -173,6 +173,9 @@ pub(super) struct Draft {
     /// The five times that a list shows.
     pub(super) listed_times: Vec<OffsetDateTime>,
     pub(super) stored: StoredSchedule,
+    /// Since when the schedule had been due, if a look of this node found it so and this is
+    /// what its claim read.
+    pub(super) due_since: Option<OffsetDateTime>,
     /// When `stored.head.store_time` was asked for.
     read_at: Instant,
     /// One of the [`WORK_AT_ONCE`] permits, from the read until the pass first waits for
@@ -192,6 +195,7 @@ impl Draft {
             listed_times: stored.listing.future_action_times.clone(),
             entry,
             stored,
+            due_since: None,
             read_at,
             permit: Some(permit),
         }
@@ -366,8 +370,11 @@ impl ScheduleStore {
                 let (store, runtime) = (Arc::clone(self), Arc::clone(runtime));
                 // Not part of this look, so that a stop can't leave a claim that nobody
                 // knows of.
-                let name = found.name;
-                claims.push(self.spawn(async move { store.claim(&runtime, name, permit).await }));
+                let (name, due_since) = (found.name, found.due_since);
+                claims.push(self.spawn(async move {
+                    let claim = store.claim(&runtime, name, due_since, permit);
+                    claim.await
+                }));
             }
             // A full bucket may have more. The next read finds it, now that these are out of
             // its way.
@@ -382,11 +389,13 @@ impl ScheduleStore {
         }
     }
 
-    /// Claim a schedule. Tells whether this has taken it out of the way of the ones behind it.
+    /// Claim a schedule, which a look may have found due since `due_since`. Tells whether this
+    /// has taken it out of the way of the ones behind it.
     async fn claim<R: RunRepository + 'static>(
         self: &Arc<Self>,
         runtime: &Arc<TokeiraRuntime<R>>,
         name: ScheduleName,
+        due_since: Option<OffsetDateTime>,
         permit: OwnedSemaphorePermit,
     ) -> bool {
         let claim = async || {
@@ -408,7 +417,8 @@ impl ScheduleStore {
                     epoch: schedule.head.lease.epoch,
                 };
                 let key = schedule.head.key;
-                let draft = Draft::new(schedule, sent, self, permit);
+                let mut draft = Draft::new(schedule, sent, self, permit);
+                draft.due_since = due_since;
                 self.drive(runtime, name, key, claim, sent, Some(draft));
                 true
             }
@@ -464,7 +474,7 @@ impl ScheduleStore {
         let (store, runtime) = (Arc::clone(self), Arc::clone(runtime));
         let _claim = self.spawn(async move {
             let _at_work = AtWork(&store);
-            store.claim(&runtime, name, permit).await;
+            store.claim(&runtime, name, None, permit).await;
         });
     }
 

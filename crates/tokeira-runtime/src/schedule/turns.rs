@@ -37,8 +37,8 @@ pub(super) const LONGEST_SHIFT: Duration = Duration::days(2);
 /// oldest is left out, as if its instant had had an action.
 const MOST_IDLE: usize = 32;
 
-/// How often a node looks at a schedule whose zone no node knows. A newer release may have
-/// come meanwhile.
+/// How often a node looks at a schedule whose zone no node knows, beside the look when its
+/// stored next time comes. A newer release may have come meanwhile.
 const UNKNOWN_ZONE_LOOK: Duration = Duration::MINUTE;
 
 /// How one version of a zone's data reads the clock in the [`LONGEST_SHIFT`] that ends at
@@ -376,7 +376,12 @@ impl ScheduleEntry {
     /// that a next time which newer data moves forward isn't late by more than a day.
     pub(super) fn next_look(&self, next: NextWake, now: OffsetDateTime) -> Option<OffsetDateTime> {
         if self.zone_is_unknown() {
-            return Some(now.saturating_add(UNKNOWN_ZONE_LOOK));
+            let look = now.saturating_add(UNKNOWN_ZONE_LOOK);
+            // By the next time that is stored, a node that knows the zone may be back.
+            return Some(match self.info.search.wakeup {
+                Wakeup::At(time) if time.scheduled > now => look.min(time.scheduled),
+                _ => look,
+            });
         }
         if self.skips_actions() || !matches!(next, NextWake::At(_)) {
             return None;

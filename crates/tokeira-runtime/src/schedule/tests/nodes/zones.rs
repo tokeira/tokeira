@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
+use tokeira_storage::schedule::FoundSchedule;
+use tokio::time::Instant;
 
 use super::*;
 use crate::schedule::{
@@ -775,6 +777,214 @@ async fn a_schedule_whose_zone_nobody_knows_takes_only_requests() {
         expected.push(named[1]);
         expected.sort();
         assert_eq!(zone.named().await, expected);
+        zone.cluster.stop().await;
+    })
+    .await;
+}
+
+/// The next time is days ahead, so only the look itself can fill the list again.
+#[tokio::test(start_paused = true)]
+async fn a_list_shows_the_next_times_again_once_a_node_knows_the_zone() {
+    hooked(async {
+        let friday = StructuredCalendarSpec {
+            day_of_week: vec![only(5)],
+            ..nine()
+        };
+        let zone = Zone::new("Test/Listed", vec![friday], |_| ()).await;
+        let listed = async || zone.cluster.stored().await.listing.future_action_times;
+        zone.drive(FIRST, on(0, 7, 0)).await;
+        let times = listed().await;
+        assert_eq!(times[0], on(4, 9, 0));
+        // The daily look comes to a node that can't tell them.
+        zone.drive_without_zone(on(1, 8, 0)).await;
+        assert!(listed().await.is_empty());
+        zone.drive(FIRST, on(1, 8, 5)).await;
+        assert_eq!(listed().await, times);
+        zone.cluster.stop().await;
+    })
+    .await;
+}
+
+/// The node that knows the zone is away for a moment, and is back before the next time.
+#[tokio::test(start_paused = true)]
+async fn a_time_soon_after_a_node_without_the_zone_is_on_time() {
+    hooked(async {
+        let zone = Zone::new("Test/Restarted", vec![nine()], |_| ()).await;
+        zone.drive(FIRST, on(0, 8, 59) + Duration::seconds(20))
+            .await;
+        zone.cluster.trigger("t").await;
+        zone.drive_without_zone(on(0, 8, 59) + Duration::seconds(45))
+            .await;
+        assert_eq!(zone.named().await.len(), 1);
+        zone.drive(FIRST, on(0, 9, 10)).await;
+        let entry = zone.cluster.describe().await;
+        let mut actions = entry.info.recent_actions.iter();
+        let scheduled = actions.find(|action| action.schedule_time == on(0, 9, 0));
+        let late = scheduled.expect("the start at nine").actual_time - on(0, 9, 0);
+        assert!(late < Duration::seconds(3), "{late} late");
+        zone.cluster.stop().await;
+    })
+    .await;
+}
+
+/// About forty schedules are due in each bucket, and one read returns sixteen of them. So a
+/// node that leaves them to the others never sees them all at once.
+#[tokio::test(start_paused = true)]
+async fn many_schedules_in_an_unknown_zone_take_their_requests() {
+    for nodes in [1, 2] {
+        hooked(async {
+            let zone = Zone::new("Test/Many", vec![nine()], |_| ()).await;
+            let mut entry = zone.cluster.describe().await;
+            let front = &zone.cluster.front;
+            let mut names = vec![name_of(entry.namespace_id, &entry.schedule_id)];
+            for number in 1..SCHEDULE_DUE_PER_BUCKET * 40 {
+                entry.schedule_id = ScheduleId(format!("many-{number}"));
+                front.create(entry.clone()).await.expect("create");
+                names.push(name_of(entry.namespace_id, &entry.schedule_id));
+            }
+            for name in &names {
+                let id = ScheduleId(name.schedule_id.clone());
+                let paused = front.submit_change(
+                    &zone.cluster.runtime,
+                    name.namespace_id,
+                    &id,
+                    pause("p"),
+                    "p",
+                );
+                paused.await.expect("the pause");
+            }
+            forget_zone(zone.name);
+            // So that one which a node leaves to the others is due after all that wait for it.
+            zone.cluster.pass(1, &[]).await;
+
+            // One claim leaves a schedule to the others, and one takes it. Two nodes that want the
+            // same one at once can need another.
+            let most = names.len() * (1 + nodes);
+            let driving: Vec<_> = (0..nodes)
+                .map(|number| {
+                    let mut node = zone.cluster.idle_node(&format!("node-{number}"));
+                    node.hook.hold("claim_schedule", most + 1);
+                    node.drive(&zone.cluster);
+                    node
+                })
+                .collect();
+            let all: Vec<_> = driving.iter().collect();
+            // Those that aren't paused yet, or that don't rest.
+            let left = async || {
+                let now = zone.cluster.clock.now();
+                let mut left = 0;
+                for name in &names {
+                    let load = zone.cluster.repository.load_schedule(name).await;
+                    let ScheduleLoad::Found(stored) = load.unwrap() else {
+                        panic!("{name:?} is gone");
+                    };
+                    let rests = stored.head.wake_at.is_some_and(|at| at > now);
+                    let paused = stored.record.definition.state.paused;
+                    left += usize::from(!paused || !rests || stored.head.lease.is_held(now));
+                }
+                left
+            };
+            // Five seconds for each node that leaves them to the others, and time to get to
+            // them. With two nodes, those left at the same moment hide each other.
+            let limit = [10, 30][nodes - 1];
+            let mut seconds = 0;
+            while left().await > 0 && seconds < limit {
+                zone.cluster.pass(1, &all).await;
+                seconds += 1;
+            }
+            let claims: Vec<_> = (driving.iter())
+                .map(|node| node.hook.count("claim_schedule"))
+                .collect();
+            let left = left().await;
+            assert!(
+                left == 0 && claims.iter().all(|claims| *claims <= most),
+                "{left} left after {seconds} s, {claims:?} claims"
+            );
+            for node in driving {
+                node.stop().await;
+            }
+            zone.cluster.stop().await;
+        })
+        .await;
+    }
+}
+
+/// A look says since when a schedule is due, and that tells whether another node has had it.
+#[tokio::test(start_paused = true)]
+async fn an_offer_lasts_until_nobody_has_touched_the_schedule_for_five_seconds() {
+    hooked(async {
+        let cluster = Cluster::new(MONDAY, |_| ()).await;
+        let node = cluster.idle_node("node");
+        let store = &node.schedules;
+        let found = |number: u128, second| FoundSchedule {
+            name: name_of(cluster.key.0, &cluster.key.1),
+            key: Uuid::from_u128(number),
+            due_since: Some(MONDAY + Duration::seconds(second)),
+        };
+        // Which of `due` the node claims.
+        let claims = |mut due: Vec<FoundSchedule>| {
+            store.leave_offered(&mut due);
+            due.iter().map(|due| due.key.as_u128()).collect::<Vec<_>>()
+        };
+        for number in 1..4 {
+            store.offer(Uuid::from_u128(number), Instant::now(), MONDAY);
+        }
+        // Another node offers the second one too, and one that knows the zone has the third.
+        let due = || vec![found(1, 0), found(2, 1)];
+        assert!(claims(due()).is_empty());
+        advance(StdDuration::from_millis(4_999)).await;
+        assert!(claims(due()).is_empty());
+        advance(StdDuration::from_millis(1)).await;
+        // So many that others can stand behind them. That the third is missing says nothing.
+        let mut many: Vec<_> = (4..20).map(|number| found(number, 0)).collect();
+        many.extend(due());
+        let first = (4..20).chain([1]).collect::<Vec<_>>();
+        assert_eq!(claims(many), first);
+        let nobody_took = |number, second| {
+            let due_since = Some(MONDAY + Duration::seconds(second));
+            store.nobody_took(Uuid::from_u128(number), due_since)
+        };
+        assert!(nobody_took(1, 0));
+        // The next time, the others get their chance again.
+        assert!(!nobody_took(1, 0));
+        assert!(!nobody_took(2, 1));
+        advance(StdDuration::from_secs(1)).await;
+        assert_eq!(claims(vec![found(2, 1), found(3, 6)]), [2]);
+        // It came due again just now.
+        assert!(!nobody_took(3, 6));
+        assert!(nobody_took(3, 0));
+        // This look sees everything that is due, so the second one has been taken.
+        assert!(claims(Vec::new()).is_empty());
+        assert!(!nobody_took(2, 1));
+        // A request or a create brought this node to it, and no look.
+        store.offer(Uuid::from_u128(1), Instant::now(), MONDAY);
+        advance(StdDuration::from_secs(5)).await;
+        assert!(!store.nobody_took(Uuid::from_u128(1), None));
+        node.crash().await;
+        cluster.stop().await;
+    })
+    .await;
+}
+
+/// Clients never leave the schedule alone for as long as it waits for another node.
+#[tokio::test(start_paused = true)]
+async fn requests_dont_keep_a_schedule_in_an_unknown_zone_waiting() {
+    hooked(async {
+        let zone = Zone::new("Test/Asked", vec![nine()], |_| ()).await;
+        zone.drive(FIRST, on(0, 7, 0)).await;
+        forget_zone(zone.name);
+        let node = zone.cluster.node("no zone");
+        // Half of them reach the node itself.
+        for number in 0..10 {
+            let on = [&zone.cluster.front, &node.schedules][number % 2];
+            let id = format!("p{number}");
+            let paused = zone.cluster.change(on, pause(&id), &id).await;
+            paused.expect("the pause");
+            zone.cluster.pass(1, &[&node]).await;
+        }
+        let stored = zone.cluster.stored().await;
+        assert!(stored.record.definition.state.paused);
+        node.stop().await;
         zone.cluster.stop().await;
     })
     .await;

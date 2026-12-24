@@ -222,20 +222,20 @@ impl ScheduleRepository for InMemoryStore {
         let (mut asked, mut due) = (Vec::new(), Vec::new());
         for (name, row) in &store.schedules {
             let columns = &row.columns;
-            let found = || FoundSchedule {
+            let found = |due_since| FoundSchedule {
                 name: name.clone(),
                 key: columns.schedule_key,
+                due_since,
             };
             if columns.asked_node == node {
                 let own = columns.lease_owner.as_deref() == Some(owner);
-                asked.push((columns.asked_at, own, found()));
+                asked.push((columns.asked_at, own, found(None)));
             }
             // The wake time is the only condition, as it is on DSQL.
-            if let Some(wake_at) = columns.wake_at.filter(|wake_at| *wake_at <= now) {
+            if columns.wake_at.is_some_and(|wake_at| wake_at <= now) {
                 due.push(DueSchedule {
                     bucket: wake_bucket(name),
-                    wake_at,
-                    found: found(),
+                    found: found(columns.wake_at),
                 });
             }
         }
@@ -243,7 +243,7 @@ impl ScheduleRepository for InMemoryStore {
         asked.truncate(SCHEDULE_ASKED_LIMIT);
         let asked = asked.into_iter().filter(|(_, own, _)| *own);
         let asked = asked.map(|(_, _, found)| found).collect();
-        due.sort_by_key(|due| due.wake_at);
+        due.sort_by_key(|due| due.found.due_since);
         let mut room = [SCHEDULE_DUE_PER_BUCKET; SCHEDULE_WAKE_BUCKETS as usize];
         due.retain(|due| {
             let room = &mut room[due.bucket as usize];

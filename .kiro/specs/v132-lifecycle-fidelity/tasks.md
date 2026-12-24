@@ -1300,7 +1300,12 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - DONE. `a_node_leaves_a_zone_it_doesnt_know_to_the_others`,
       `a_node_leaves_an_update_with_an_unknown_zone_to_the_others`,
       `a_schedule_whose_zone_nobody_knows_takes_only_requests` and
-      `a_definition_changes_while_nobody_knows_the_zone`. At the edge,
+      `a_definition_changes_while_nobody_knows_the_zone`. When it is left and taken:
+      `an_offer_lasts_until_nobody_has_touched_the_schedule_for_five_seconds`,
+      `many_schedules_in_an_unknown_zone_take_their_requests` and
+      `requests_dont_keep_a_schedule_in_an_unknown_zone_waiting`. Once a node knows the zone:
+      `a_list_shows_the_next_times_again_once_a_node_knows_the_zone` and
+      `a_time_soon_after_a_node_without_the_zone_is_on_time`. At the edge,
       `describe_says_why_a_schedule_takes_no_actions`.
     - _Requirements: 30.33_
   - [x] 29.4 Take the times from the zone data that a spec carries
@@ -1309,8 +1314,11 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `a_real_file_reads_like_the_zone_it_is_from`,
       `an_odd_file_is_read_as_v1_32_0_reads_it`,
       `a_file_that_leaves_the_times_open_is_refused`,
-      `prop_a_file_says_what_the_clock_shows` and `prop_a_search_moves_on_in_any_file`
-      check the reader.
+      `a_change_that_leaves_the_offset_moves_no_time`,
+      `a_file_of_changes_that_change_nothing_is_searched_quickly`,
+      `prop_a_file_says_what_the_clock_shows`,
+      `prop_a_change_to_the_same_offset_moves_no_time` and
+      `prop_a_search_moves_on_in_any_file` check the reader.
     - _Requirements: 30.34_
 
 ## Task Dependency Graph

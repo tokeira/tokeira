@@ -99,6 +99,9 @@ pub struct FoundSchedule {
     pub name: ScheduleName,
     /// Drawn when it was created.
     pub key: Uuid,
+    /// Since when any node may take it. Every claim moves this, so nobody has had the
+    /// schedule since then. `None` if the node that looks holds it and a request waits.
+    pub due_since: Option<OffsetDateTime>,
 }
 
 /// What a schedule's row holds beside its documents.
@@ -275,7 +278,9 @@ pub trait ScheduleRepository: std::fmt::Debug + Send + Sync + 'static {
     /// that holds the lease finds it, or if nobody does, the next look of any node. The
     /// record is not written: it is the leaseholder's. The large values that neither it nor
     /// the new documents name are removed. If `owner` is named and nobody holds the lease,
-    /// not even `owner`, take it in the same write.
+    /// not even `owner`, take it in the same write. A schedule that is due already and that
+    /// this doesn't take stays due since then, so that no number of requests can keep it
+    /// behind the others.
     async fn accept_schedule_change(
         &self,
         schedule: &StoredSchedule,
@@ -384,7 +389,6 @@ pub(crate) fn node_number(owner: &str) -> i16 {
 /// A due schedule as a backend finds it.
 pub(crate) struct DueSchedule {
     pub(crate) bucket: i16,
-    pub(crate) wake_at: OffsetDateTime,
     pub(crate) found: FoundSchedule,
 }
 
@@ -400,7 +404,7 @@ pub(crate) fn order_due(
     let first = bucket(&[owner.as_bytes()]);
     due.sort_by_key(|due| {
         let turn = (due.bucket - first).rem_euclid(SCHEDULE_WAKE_BUCKETS);
-        (turn, due.wake_at)
+        (turn, due.found.due_since)
     });
     let due = due.into_iter().map(|due| due.found);
     asked.into_iter().chain(due).collect()
@@ -727,7 +731,7 @@ pub(crate) fn decide_accept<'a>(
         // Made due, it would stand in front of the schedules that other nodes may take.
         head.asked_at.get_or_insert(now);
     } else {
-        head.wake_at = Some(now);
+        head.wake_at = Some(head.wake_at.map_or(now, |wake_at| wake_at.min(now)));
         head.asked_at = None;
     }
     let write = RowWrite {

@@ -239,6 +239,72 @@ fn an_odd_file_is_read_as_v1_32_0_reads_it() {
     }
 }
 
+/// Ten minutes after the clock was set, only the name of its time changes. That is no reason
+/// to leave out a time that was skipped, or to run one that repeats a second time.
+#[test]
+fn a_change_that_leaves_the_offset_moves_no_time() {
+    let hour = |hour: i64| on_monday() + hour * 3_600;
+    let forward = [(hour(2), 1), (hour(2) + 600, 2)];
+    let back = [(hour(9), 0), (hour(9) + 600, 3)];
+    let cases = [
+        ("no rule", [forward, back].concat(), String::new()),
+        // The rule counts from the last change on, whatever that changes.
+        ("a rule", forward.to_vec(), rest("AAA-1BBB0,J5/10,J300")),
+    ];
+    for (case, changes, rest) in cases {
+        let file = File {
+            version: b'2',
+            changes,
+            types: vec![(0, false), (3_600, true), (3_600, false), (0, true)],
+            leaps: 0,
+            rest,
+        };
+        let range = |value| Range {
+            start: value,
+            end: value,
+            step: 1,
+        };
+        let spec = ScheduleSpec {
+            structured_calendars: vec![StructuredCalendarSpec {
+                second: vec![range(0)],
+                minute: vec![range(30)],
+                hour: vec![range(2), range(9)],
+                day_of_month: vec![range(5)],
+                month: vec![range(1)],
+                day_of_week: vec![range(1)],
+                year: vec![range(2026)],
+                comment: String::new(),
+            }],
+            timezone_data: file.bytes().into(),
+            ..ScheduleSpec::default()
+        };
+        let now = OffsetDateTime::from_unix_timestamp(on_monday()).unwrap();
+        let times = compute_next_times(&spec, now, 5, &ScheduleId("named".into()));
+        let times: Vec<_> = times.iter().map(|time| time.unix_timestamp()).collect();
+        assert_eq!(times, [hour(2) + 1_800, hour(8) + 1_800], "{case}");
+    }
+}
+
+/// A file that names its offset anew each second would have a search look past all of them
+/// again and again, for minutes.
+#[test]
+fn a_file_of_changes_that_change_nothing_is_searched_quickly() {
+    let file = File {
+        version: b'3',
+        changes: (0..150_000)
+            .map(|second| (on_monday() + second, 0))
+            .collect(),
+        types: vec![(3_600, false)],
+        leaps: 0,
+        rest: String::new(),
+    };
+    let plain = File {
+        changes: Vec::new(),
+        ..file.clone()
+    };
+    assert_eq!(times(&file, 9, 1), times(&plain, 9, 1));
+}
+
 #[test]
 fn a_file_that_leaves_the_times_open_is_refused() {
     let refused = [
@@ -311,6 +377,28 @@ fn on_monday() -> i64 {
     time::macros::datetime!(2026-01-05 00:00 UTC).unix_timestamp()
 }
 
+/// The next 200 times by the clock of `file`, from its `hour` on every five hours, and
+/// `every` so many minutes.
+fn times(file: &File, hour: i32, every: i32) -> Vec<OffsetDateTime> {
+    let range = |start, end, step| vec![Range { start, end, step }];
+    let spec = ScheduleSpec {
+        structured_calendars: vec![StructuredCalendarSpec {
+            second: range(0, 0, 1),
+            minute: range(0, 59, every),
+            hour: range(hour, 23, 5),
+            day_of_month: range(1, 31, 1),
+            month: range(1, 12, 1),
+            day_of_week: range(0, 6, 1),
+            year: Vec::new(),
+            comment: String::new(),
+        }],
+        timezone_data: file.bytes().into(),
+        ..ScheduleSpec::default()
+    };
+    let now = OffsetDateTime::from_unix_timestamp(on_monday()).unwrap();
+    compute_next_times(&spec, now, 200, &ScheduleId("any".into()))
+}
+
 proptest! {
     // Feature: v132-lifecycle-fidelity, Property 38
     // A file gives each instant the offset of its last change, or of its rule from then on.
@@ -337,11 +425,31 @@ proptest! {
     }
 
     // Feature: v132-lifecycle-fidelity, Property 38
+    // A change that leaves the offset as it was moves no time.
+    #[test]
+    fn prop_a_change_to_the_same_offset_moves_no_time(
+        file in files(),
+        waits in prop::collection::vec(1..8_000i64, 20),
+        hour in 0..24i32,
+        every in 1..60i32,
+    ) {
+        let mut renamed = file.clone();
+        // The rule begins with the last change, so nothing may come between them.
+        let last = if file.rest.is_empty() { i64::MAX } else { i64::MIN };
+        let next = file.changes.iter().skip(1).map(|(at, _)| *at).chain([last]);
+        let between = file.changes.iter().zip(next).zip(waits);
+        renamed.changes.extend(between.filter_map(|(((at, index), next), wait)| {
+            (at + wait < next).then_some((at + wait, *index))
+        }));
+        renamed.changes.sort_unstable();
+        prop_assert_eq!(times(&renamed, hour, every), times(&file, hour, every));
+    }
+
+    // Feature: v132-lifecycle-fidelity, Property 38
     // No file makes a search stand still or go back.
     #[test]
     fn prop_a_search_moves_on_in_any_file(file in files(), hour in 0..24i32, every in 1..60i32) {
-        let data = file.bytes();
-        let zone = read(&data);
+        let zone = read(&file.bytes());
         let start = Timestamp::from_second(on_monday() - 1).unwrap();
         let mut last = start;
         for change in zone.following(start).take(60) {
@@ -352,23 +460,7 @@ proptest! {
             prop_assert!(change.timestamp() < last, "{} before {last}", change.timestamp());
             last = change.timestamp();
         }
-        let range = |start, end, step| vec![Range { start, end, step }];
-        let spec = ScheduleSpec {
-            structured_calendars: vec![StructuredCalendarSpec {
-                second: range(0, 0, 1),
-                minute: range(0, 59, every),
-                hour: range(hour, 23, 5),
-                day_of_month: range(1, 31, 1),
-                month: range(1, 12, 1),
-                day_of_week: range(0, 6, 1),
-                year: Vec::new(),
-                comment: String::new(),
-            }],
-            timezone_data: data.into(),
-            ..ScheduleSpec::default()
-        };
-        let now = OffsetDateTime::from_unix_timestamp(on_monday()).unwrap();
-        let times = compute_next_times(&spec, now, 200, &ScheduleId("any".into()));
+        let times = times(&file, hour, every);
         prop_assert_eq!(times.len(), 200);
         prop_assert!(times.is_sorted_by(|a, b| a < b));
     }

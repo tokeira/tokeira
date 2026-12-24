@@ -319,13 +319,14 @@ impl DsqlScheduleRepository {
         bail!("schedule {:?} kept changing", name.schedule_id)
     }
 
-    fn found(row: &PgRow) -> Result<FoundSchedule> {
+    fn found(row: &PgRow, due_since: Option<OffsetDateTime>) -> Result<FoundSchedule> {
         Ok(FoundSchedule {
             name: ScheduleName {
                 namespace_id: NamespaceId(row.try_get("namespace_id")?),
                 schedule_id: row.try_get("schedule_id")?,
             },
             key: row.try_get("schedule_key")?,
+            due_since,
         })
     }
 
@@ -416,7 +417,7 @@ impl ScheduleRepository for DsqlScheduleRepository {
                     .await?
                 {
                     if row.try_get::<Option<&str>, _>("lease_owner")? == Some(owner) {
-                        asked.push(Self::found(&row)?);
+                        asked.push(Self::found(&row, None)?);
                     }
                 }
                 let due = sqlx::query(SELECT_DUE.as_str())
@@ -426,8 +427,7 @@ impl ScheduleRepository for DsqlScheduleRepository {
                     .map(|row| {
                         Ok(DueSchedule {
                             bucket: row.try_get("wake_bucket")?,
-                            wake_at: row.try_get("wake_at")?,
-                            found: Self::found(row)?,
+                            found: Self::found(row, row.try_get("wake_at")?)?,
                         })
                     })
                     .collect::<Result<_>>()?;

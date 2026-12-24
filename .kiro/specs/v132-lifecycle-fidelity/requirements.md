@@ -2314,7 +2314,9 @@ driver was stopped from midnight until noon.
     knows the zone takes the schedule, THEN it SHALL go on from the last instant walked
     to, or from a later update, pause or unpause. For example, during an upgrade a client
     makes a schedule in a zone that only the new release has. A node of the older release
-    starts nothing, and the next one of the new release starts the job on time
+    starts nothing, and the next one of the new release starts the job on time. A node
+    answers describe from its own data, so until the upgrade ends, one of the older
+    release gives the reason and no future times although the job runs
     (`service/worker/scheduler/workflow.go:426-441,689-691,1131-1133,1165-1171`;
     `service/history/api/queryworkflow/api.go:229 @ v1.32.0`).
 34. WHERE a spec carries its own zone data, that data SHALL give every time of the

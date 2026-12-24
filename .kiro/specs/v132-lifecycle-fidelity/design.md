@@ -1713,20 +1713,30 @@ Four cases are accepted:
 *A zone that a node doesn't know.* A zone's name can be newer than a node's data, or no longer
 be in it. Such a node must not touch what is stored about the times, because it can't tell
 them. When the schedule is due, the node gives its lease back at once and leaves the schedule
-to the others for five seconds (`ScheduleStore::nobody_took` in
+to the others until it has lain due for five seconds (`ScheduleStore::nobody_took` in
 `crates/tokeira-runtime/src/schedule/store.rs`). A node that knows the zone finds it at its
 next look, within a second. If the schedule is still due after that, no other node can work it.
 The node then does what needs no times: it applies the requests and starts triggers and the
 actions that already wait. A backfill finds no time. An update, a pause and an unpause pass
 over the time so far, as v1.32.0 does without a compiled spec. Otherwise the place and the
 readings stay as they are, so the times since then still run once a node knows the zone.
-Such a schedule is looked at each minute, and the log warns of it once for each definition.
+Such a schedule is looked at each minute, and also when its stored next time comes, because a
+node that knows the zone may be back by then. The log warns of it once for each definition.
 v1.32.0 removes it after seven days, because it has no next time. Here a later release can
 know the zone, so it stays (`ScheduleEntry::next_wake`).
 
+The stored wake time tells how long a schedule has lain due. Each claim moves it, and a request
+leaves it alone if the schedule is due already. That a look doesn't return a schedule tells
+less: it returns the first sixteen of a bucket, and others can stand in front. Only if no
+bucket is full has a node taken the schedule, and that can be the looking node itself. Sixteen
+or more schedules of one bucket that wait for other nodes hide those behind them in the same
+way, so the starts of other schedules there can be up to five seconds late meanwhile.
+
 *A spec's own zone data.* `crates/tokeira-runtime/src/schedule/zone_file.rs` reads the data as
 Go does and writes it again as a plain file for jiff, which refuses some files that Go
-accepts, such as one without a rule for the time after its last change. The data never
+accepts, such as one without a rule for the time after its last change. A change that leaves
+the offset as it was moves no time, however soon it comes after another one: it is left out,
+or if a rule begins with it, `local_time::next` looks past it. The data never
 changes, so such a schedule stores no readings and needs no daily look. Three kinds of file
 fail as malformed although Go takes them, because their times would be a guess: one whose
 changes are out of order, one with an offset of 26 hours or more, and one whose rule for the
@@ -2690,7 +2700,8 @@ the two days that it covers.
 
 *For any* zone file that Go accepts, except the three kinds that *A spec's own zone data*
 names, each instant from the first change on has the offset that the file gives it, and a
-search in the zone always moves forward.
+search in the zone always moves forward. More changes in it that leave the offset as it was
+don't alter what the search finds.
 
 **Validates: Requirements 27.12, 30.30, 30.31, 30.34**
 

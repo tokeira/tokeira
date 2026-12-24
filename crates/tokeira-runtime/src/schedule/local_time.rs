@@ -9,6 +9,9 @@ use jiff::{
     tz::{Offset, TimeZone, TimeZoneDatabase},
 };
 
+/// No change sets the clock by this many seconds, because an offset is less than 26 hours.
+const WIDEST_CHANGE: i64 = 2 * 26 * 3_600;
+
 /// Go loads names case-sensitively from its embedded database. Jiff also
 /// accepts different case and a synthetic unknown zone. Require the exact
 /// IANA spelling, including backward links (service/worker/scheduler/spec.go:272-285
@@ -74,14 +77,18 @@ pub(super) fn next(
         // half-hour changes and even a skipped date. In a fold every time
         // in the second occurrence already had its chance to run. In a gap
         // the old offset reads the missing fields alongside the real clock.
-        if let Some(change) = zone
+        // A change that only names the same offset anew doesn't end that.
+        let change = zone
             .preceding(at.saturating_add(SignedDuration::from_secs(1)).ok()?)
-            .next()
-        {
-            let boundary = change.timestamp();
-            let before = zone.to_offset(boundary.checked_sub(SignedDuration::from_secs(1)).ok()?);
+            .map(|change| change.timestamp().as_second())
+            .take_while(|boundary| start - boundary < WIDEST_CHANGE)
+            .find_map(|boundary| {
+                let before = zone.to_offset(Timestamp::from_second(boundary - 1).ok()?);
+                (before != offset).then_some((boundary, before))
+            });
+        if let Some((boundary, before)) = change {
             let width = i64::from(offset.seconds().abs_diff(before.seconds()));
-            let resume = boundary.as_second() + width;
+            let resume = boundary + width;
             if start < resume {
                 end = end.min(resume - 1);
                 if offset < before {

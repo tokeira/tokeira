@@ -468,13 +468,13 @@ fn the_wake_buckets_keep_their_schedules() {
 fn due_schedules_begin_at_the_owners_bucket() {
     let due = |bucket, second| DueSchedule {
         bucket,
-        wake_at: CREATED + Duration::seconds(second),
         found: FoundSchedule {
             name: ScheduleName {
                 namespace_id: NamespaceId(Uuid::nil()),
                 schedule_id: format!("{bucket}-{second}"),
             },
             key: Uuid::from_u64_pair(u64::from(bucket as u16), second as u64),
+            due_since: Some(CREATED + Duration::seconds(second)),
         },
     };
     // The bucket of "node-a" is 6.

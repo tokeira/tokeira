@@ -26,7 +26,7 @@ use super::{
     item::{Effect, Update},
     policy::{
         count::{CountField, EntryUpdate, NodeEntry, Sweep, shard_of},
-        rate::{RateField, RateItem},
+        rate::{NodeId, RateField, RateItem},
     },
     store::{InProcessLedgerStore, LedgerStore, LedgerStoreError, Snapshot, Swept, Written},
 };
@@ -598,6 +598,78 @@ async fn assert_everything_returned(store: &dyn LedgerStore) {
         after.count.get(CountField::Unallocated),
         after.count.get(CountField::Ceiling)
     );
+}
+
+/// Asserts that the count item and the entries account for every connection of
+/// the ceiling, each once.
+async fn assert_every_connection_counts_once(store: &dyn LedgerStore) {
+    let snapshot = store.read().await.unwrap();
+    let allocated: i64 = snapshot
+        .entries()
+        .map(|entry| i64::from(entry.allocation))
+        .sum();
+    assert_eq!(
+        snapshot.count.get(CountField::Unallocated) + allocated,
+        snapshot.count.get(CountField::Ceiling),
+        "{snapshot:?}"
+    );
+}
+
+/// Give a store without a count item the lapsed entry of a node that has 40
+/// connections allocated.
+async fn with_a_lapsed_entry(store: &dyn LedgerStore) -> NodeEntry {
+    let lapsed = NodeEntry {
+        node: NodeId::from_raw(7).unwrap(),
+        allocation: 40,
+        usage: usage(40, 0),
+        expires_us: T0 - 1,
+    };
+    let register = EntryUpdate::Register(lapsed);
+    assert!(store.update_entry(register).await.unwrap());
+    lapsed
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_count_item_counts_a_lapsed_entry_that_is_swept_once() {
+    let store = Arc::new(InProcessLedgerStore::default());
+    with_a_lapsed_entry(&*store).await;
+    let _ledger = start(store.clone(), clock()).await;
+    assert_eq!(store.read().await.unwrap().entries().count(), 1);
+    assert_every_connection_counts_once(&*store).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_count_item_counts_a_lapsed_entry_that_its_node_renews() {
+    let store = Racing::new(&clock(), 0);
+    let mut entry = with_a_lapsed_entry(&*store).await;
+    // The sweep meets another write, so the entry is there when its node wakes.
+    store.sweeping.store(true, Ordering::Release);
+    let _ledger = start(store.clone(), clock()).await;
+    assert_every_connection_counts_once(&*store).await;
+
+    entry.expires_us = T0 + 3_600_000_000;
+    let renewal = EntryUpdate::Renew(entry);
+    assert!(store.update_entry(renewal).await.unwrap());
+    store.sweeping.store(false, Ordering::Release);
+    after_refreshes(3).await;
+    assert_eq!(store.read().await.unwrap().entries().count(), 2);
+    assert_every_connection_counts_once(&*store).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_counts_its_own_lapsed_entry_when_it_recreates_the_count_item() {
+    let store = Arc::new(InProcessLedgerStore::default());
+    let ledger = start(store.clone(), clock()).await;
+    let mut entry = only_entry(&*store).await;
+    entry.expires_us = T0 - 1;
+    let lapse = EntryUpdate::Renew(entry);
+    assert!(store.update_entry(lapse).await.unwrap());
+    store.delete_count();
+
+    after_refreshes(1).await;
+    assert_eq!(only_entry(&*store).await.allocation, entry.allocation);
+    assert_eq!(ledger.view().borrow().allocation, entry.allocation);
+    assert_every_connection_counts_once(&*store).await;
 }
 
 /// The entry of the only node.

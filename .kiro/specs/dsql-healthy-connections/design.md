@@ -522,8 +522,23 @@ the same connections would be released twice. `spec/tla/51_connection_allocation
 the counterexample.
 
 A node allocates before it writes its entry, when it registers and when it grows. A node that stops ends both
-writes first. A process that is killed in between leaves connections allocated but unused until the ceiling's
-recovery covers them, never counted twice (Decision 6).
+writes first. Two rare faults still leave `unallocated` wrong (Decision 6):
+
+- **A process is killed between the two writes.** What it had just allocated is in no entry, so no node can use
+  it and no sweep returns it. For a running node that is what it was adding. For a starting node it is its
+  whole fair share, and in a fleet of one that is the whole ceiling: the next node then finds nothing
+  unallocated and opens no connection. A node whose entry lapsed and was swept while it was stalled loses in
+  the same way what it allocates before it finds the entry gone.
+- **An answer is lost.** The SDK then sends the update again. If the first one had applied, an addition
+  applies twice, or its condition now fails and the node takes it as refused. Connections allocated this way
+  are lost in the same way. A release that applies twice makes `unallocated` too high, and the fleet may go
+  above its ceiling by as much.
+
+Nothing in the engine corrects this. The ceiling's recovery doesn't, because every change of the ceiling moves
+`ceiling` and `unallocated` by the same amount. The fault shows when `unallocated` and the allocations of all
+entries don't come to the ceiling. An operator corrects it by deleting the count item: the next refresh creates
+it again from the entries (see *Data Models*), with the ceiling at its target. No connection in use is closed.
+It is best done while no node starts or stops, because an allocation under way at that moment is missed.
 
 The table refuses an update that meets a sweep's transaction on the same item, and the SDK doesn't send it
 again. The store does: it sends the update up to five times in all, with growing random pauses that come to
@@ -1044,6 +1059,7 @@ arrival time during a rolling upgrade.
 
 **Count item**, `dsql_connect_count#{endpoint}`. It has no TTL: losing it would forget the allocations. A
 node that finds it missing creates it with `unallocated = ceiling − Σ allocations`, from the entries it read.
+A lapsed entry counts like any other: the sweep that removes it returns its allocation.
 
 | Attribute | Type | Meaning |
 | --- | --- | --- |
@@ -1203,8 +1219,8 @@ differ by however many the first received alone.
 
 *For any* sequence of growths, releases, lapses and ceiling changes:
 
-- `unallocated` SHALL equal the ceiling less the sum of the live allocations, less any allocation lost to a
-  process that stopped between allocating and recording its allocation;
+- `unallocated` SHALL equal the ceiling less the sum of the entries' allocations, less any allocation lost to
+  a process that ended between allocating and recording its allocation;
 - no node SHALL hold more than its allocation;
 - while `unallocated ≥ 0`, the sum of held connections SHALL NOT exceed the ceiling.
 
@@ -1518,10 +1534,12 @@ are open: ready, in use, being pinged or being settled.
    or another dependency. The proposal is to amend 4.5 to "where the engine can read it".
 5. **One reservoir replaces two.** This is a larger change than the requirements force. It is proposed
    because every new behaviour (rotation, liveness, settling, demand) is needed on both paths.
-6. **Allocations count what was allocated, not the connections held.** They are exact while `unallocated` is
-   not negative. A process that dies between allocating and recording its allocation loses that allocation
-   until the ceiling's own recovery covers it. The loss is at most one growth step per such crash, and it errs
-   safe.
+6. **Allocations count what was allocated, not the connections held.** The count is exact as long as every
+   allocation reaches its node's entry and every answer arrives. A process killed between allocating and
+   recording loses what it was allocating, up to a starting node's whole fair share. That errs safe for the
+   cluster's limit, but the fleet can't use those connections. A lost answer can lose connections too, or give
+   the fleet too many. The ceiling's recovery returns nothing, because it moves the ceiling and `unallocated`
+   alike. An operator corrects the count by deleting the count item (see *Allocations*).
 7. **sqlx's statement cache stays at its default of 100 per connection.** The engine has about 320 distinct
    statements, so even a busy connection prepares some again. A cache that holds all of them costs memory
    on every connection, which the process limits then trade against the connection count. The live tests

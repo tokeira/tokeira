@@ -152,6 +152,14 @@ The ledger starts at nine tenths of DSQL's published rate and burst: 90 connecti
 
 **Out of reach.** A node that cannot reach the table, after the SDK's own retries, admits through a process-local limiter at its share of the fleet's pace, within its last allocation, and charges the rate item for what it opened once the table answers. `tokeira_dsql_connection_ledger_unreachable` reads one meanwhile. A write that the table refuses because another node is being taken out of the same item is sent again, up to five times in all, with short random pauses, before it counts as a failure. A node that has never read the table starts and opens no connection until the table answers, and warns once, naming the table.
 
+**A wrong count.** Two rare faults leave connections allocated to no node. A process can be killed between allocating connections and recording them in its entry: a running node then loses what it was adding, and a starting node its whole fair share, which for a sole node is the whole ceiling. Or the answer to an update is lost, and the SDK sends the update again though it had applied. A release sent twice errs the other way, and the fleet may go above its ceiling. The engine doesn't correct the count itself. The fault shows when `tokeira_dsql_node_connection_allocation` stays below `tokeira_dsql_node_connection_fair_share` on a node, though the allocations of all nodes come to less than `tokeira_dsql_fleet_connection_ceiling`. Deleting the count item corrects it, best while no node starts or stops:
+
+```bash
+aws dynamodb delete-item --table-name <table> --key '{"pk": {"S": "dsql_connect_count#<endpoint>"}}'
+```
+
+The next refresh creates the item again from the nodes' entries, with the ceiling at nine tenths of the limit. No connection in use is closed.
+
 The acquisition order is:
 
 1. acquire the local in-flight creation semaphore,

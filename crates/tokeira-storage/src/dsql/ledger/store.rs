@@ -211,6 +211,13 @@ impl InProcessLedgerStore {
         self.failing.store(failing, Ordering::Release);
     }
 
+    /// Delete the count item, as an operator may.
+    #[cfg(test)]
+    pub(crate) fn delete_count(&self) {
+        self.with("a deletion", |state| state.count = CountItem::default())
+            .expect("the store isn't failing");
+    }
+
     /// Run `operation` on the items, unless the store is failing.
     fn with<T>(
         &self,
@@ -543,9 +550,12 @@ fn expiry_in(shard: &ShardItem, sweep: &Sweep) -> Option<i64> {
         .map(|entry| entry.expires_us)
 }
 
-/// Send an update, and again while a transaction on its item refuses it. Such a
-/// refusal means that the update changed nothing, so sending it again can't
-/// apply it twice.
+/// Send an update, and again while a transaction on its item refuses it. The
+/// refused try changed nothing, so the next one here can't apply the update a
+/// second time.
+///
+/// That says nothing about a try whose answer is lost. The SDK sends such a try
+/// again itself, and an addition that had already applied then applies twice.
 async fn send_past_transactions(
     request: UpdateItemFluentBuilder,
 ) -> Result<UpdateItemOutput, Box<SdkError<UpdateItemError>>> {

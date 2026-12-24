@@ -1146,11 +1146,12 @@ impl Shared {
                 let state = self.lock();
                 (state.limit.limit(), state.limit.source())
             };
-            // Every live entry's allocation is already allocated, so a
-            // recreated item starts with only the rest unallocated.
+            // Every entry's allocation is already allocated, so a recreated item
+            // starts with only the rest unallocated. A lapsed entry counts too:
+            // the sweep that removes it returns its allocation, and its own node
+            // may renew it before that.
             let allocated = snapshot
                 .entries()
-                .filter(|entry| !entry.lapsed(now))
                 .map(|entry| i64::from(entry.allocation))
                 .sum();
             let written = self

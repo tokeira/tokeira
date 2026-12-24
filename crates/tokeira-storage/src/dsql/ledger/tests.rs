@@ -10,7 +10,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::time::{Instant, sleep};
+use tokio::{
+    sync::watch,
+    time::{Instant, sleep},
+};
 use tracing::{
     Event, Level, Subscriber,
     field::{Field, Visit},
@@ -22,10 +25,10 @@ use super::{
     clock::{VirtualWallClock, WallClock},
     item::{Effect, Update},
     policy::{
-        count::{CountField, EntryUpdate, Sweep},
+        count::{CountField, EntryUpdate, NodeEntry, Sweep, shard_of},
         rate::{RateField, RateItem},
     },
-    store::{InProcessLedgerStore, LedgerStore, LedgerStoreError, Snapshot, Written},
+    store::{InProcessLedgerStore, LedgerStore, LedgerStoreError, Snapshot, Swept, Written},
 };
 use crate::dsql::quota::{QuotaReadError, QuotaReader};
 
@@ -153,15 +156,113 @@ impl LedgerStore for Racing {
         self.inner.update_entry(change).await
     }
 
-    async fn sweep(&self, sweep: &Sweep) -> Result<bool, LedgerStoreError> {
+    async fn sweep(&self, sweep: &Sweep) -> Result<Swept, LedgerStoreError> {
         if self.sweeping.swap(true, Ordering::AcqRel) {
             self.refused_sweeps.fetch_add(1, Ordering::AcqRel);
-            return Ok(false);
+            return Ok(Swept::Refused);
         }
         sleep(SWEEP_LATENCY).await;
         let swept = self.inner.sweep(sweep).await;
         self.sweeping.store(false, Ordering::Release);
         swept
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Write {
+    Count,
+    Entry,
+}
+
+/// The in-process store, which can apply one kind of write and hold its answer
+/// back.
+#[derive(Debug)]
+struct Unanswered {
+    inner: InProcessLedgerStore,
+    held_back: watch::Sender<Option<Write>>,
+    /// Whether a write has applied and waits for its answer.
+    applied: watch::Sender<bool>,
+}
+
+impl Unanswered {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: InProcessLedgerStore::default(),
+            held_back: watch::Sender::new(None),
+            applied: watch::Sender::new(false),
+        })
+    }
+
+    fn hold_back(&self, write: Write) {
+        self.held_back.send_replace(Some(write));
+    }
+
+    async fn until_applied(&self) {
+        let mut applied = self.applied.subscribe();
+        let applied = applied.wait_for(|applied| *applied);
+        tokio::time::timeout(Duration::from_millis(1), applied)
+            .await
+            .expect("the node writes at once")
+            .map(drop)
+            .unwrap();
+    }
+
+    fn answer(&self) {
+        self.held_back.send_replace(None);
+    }
+
+    async fn until_answered(&self, write: Write) {
+        let mut held_back = self.held_back.subscribe();
+        if *held_back.borrow() != Some(write) {
+            return;
+        }
+        self.applied.send_replace(true);
+        held_back
+            .wait_for(|held_back| *held_back != Some(write))
+            .await
+            .map(drop)
+            .unwrap();
+    }
+}
+
+#[async_trait]
+impl LedgerStore for Unanswered {
+    fn location(&self) -> &str {
+        self.inner.location()
+    }
+
+    async fn read(&self) -> Result<Snapshot, LedgerStoreError> {
+        self.inner.read().await
+    }
+
+    async fn read_rate(&self) -> Result<RateItem, LedgerStoreError> {
+        self.inner.read_rate().await
+    }
+
+    async fn update_rate(
+        &self,
+        update: &Update<RateField>,
+    ) -> Result<Written<RateField>, LedgerStoreError> {
+        self.inner.update_rate(update).await
+    }
+
+    async fn update_count(
+        &self,
+        update: &Update<CountField>,
+    ) -> Result<Written<CountField>, LedgerStoreError> {
+        let written = self.inner.update_count(update).await;
+        self.until_answered(Write::Count).await;
+        written
+    }
+
+    async fn update_entry(&self, change: EntryUpdate) -> Result<bool, LedgerStoreError> {
+        let applied = self.inner.update_entry(change).await;
+        self.until_answered(Write::Entry).await;
+        applied
+    }
+
+    async fn sweep(&self, sweep: &Sweep) -> Result<Swept, LedgerStoreError> {
+        self.inner.sweep(sweep).await
     }
 }
 
@@ -485,10 +586,110 @@ async fn two_nodes_that_leave_at_once_both_leave() {
         store.refused_sweeps.load(Ordering::Acquire) > 0,
         "the departures never met"
     );
+    assert_everything_returned(&*store).await;
+}
+
+/// Asserts that no node is left in the ledger, and that no connection counts as
+/// allocated.
+async fn assert_everything_returned(store: &dyn LedgerStore) {
     let after = store.read().await.unwrap();
     assert_eq!(after.entries().count(), 0);
     assert_eq!(
         after.count.get(CountField::Unallocated),
         after.count.get(CountField::Ceiling)
     );
+}
+
+/// The entry of the only node.
+async fn only_entry(store: &dyn LedgerStore) -> NodeEntry {
+    let snapshot = store.read().await.unwrap();
+    assert_eq!(snapshot.entries().count(), 1);
+    *snapshot.entries().next().unwrap()
+}
+
+/// A node with ten connections allocated, which may now allocate many more: its
+/// process has allowed it only ten until now.
+async fn node_with_room_to_grow(store: Arc<dyn LedgerStore>) -> Ledger {
+    let ledger = start(store, clock()).await;
+    ledger.report_use(NodeUse {
+        most: 10,
+        ..usage(0, 0)
+    });
+    after_refreshes(4).await;
+    assert_eq!(ledger.view().borrow().allocation, 10);
+    ledger.report_use(usage(0, 0));
+    ledger
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_stops_while_it_grows_returns_everything() {
+    for write in [Write::Count, Write::Entry] {
+        let store = Unanswered::new();
+        let ledger = node_with_room_to_grow(store.clone()).await;
+        store.hold_back(write);
+        let growing = tokio::spawn({
+            let ledger = ledger.clone();
+            async move { ledger.grow(5, false).await }
+        });
+        store.until_applied().await;
+        // As a stop cuts the reservoir's tasks.
+        growing.abort();
+        assert!(growing.await.unwrap_err().is_cancelled());
+
+        let mut leaving = Box::pin(ledger.leave());
+        let early = tokio::time::timeout(Duration::from_millis(1), &mut leaving).await;
+        assert!(early.is_err(), "{write:?}: it didn't wait for the answer");
+        store.answer();
+        assert!(leaving.await.unwrap());
+        assert_everything_returned(&*store).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_left_allocates_nothing() {
+    let store = Racing::new(&clock(), 0);
+    let ledger = node_with_room_to_grow(store.clone()).await;
+    // Every departure meets another node's, so this node's entry stays behind.
+    store.sweeping.store(true, Ordering::Release);
+    assert!(!ledger.leave().await.unwrap());
+    let left = store.read().await.unwrap();
+    assert_eq!(left.entries().count(), 1);
+    assert_eq!(ledger.grow(5, false).await, 0);
+    assert_eq!(store.read().await.unwrap(), left);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_another_node_swept_leaves_at_once() {
+    let store = Arc::new(InProcessLedgerStore::default());
+    let ledger = start(store.clone(), clock()).await;
+    let entry = only_entry(&*store).await;
+    let sweep = Sweep {
+        shard: shard_of(entry.node),
+        remove: EntryUpdate::Remove {
+            node: entry.node,
+            expires_us: entry.expires_us,
+        },
+        release: entry.allocation,
+    };
+    assert_eq!(store.sweep(&sweep).await.unwrap(), Swept::Applied);
+
+    let started = Instant::now();
+    assert!(ledger.leave().await.unwrap());
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_everything_returned(&*store).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_leaves_at_once_though_the_answer_to_its_last_renewal_was_lost() {
+    let store = Arc::new(InProcessLedgerStore::default());
+    let ledger = start(store.clone(), clock()).await;
+    let mut renewed = only_entry(&*store).await;
+    renewed.expires_us += 1_000_000;
+    let renewal = EntryUpdate::Renew(renewed);
+    assert!(store.update_entry(renewal).await.unwrap());
+
+    let started = Instant::now();
+    assert!(ledger.leave().await.unwrap());
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_everything_returned(&*store).await;
 }

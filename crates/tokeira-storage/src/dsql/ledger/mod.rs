@@ -37,6 +37,8 @@ pub(crate) mod policy;
 pub(crate) mod store;
 
 #[cfg(test)]
+mod dynamodb_tests;
+#[cfg(test)]
 mod policy_tests;
 #[cfg(test)]
 mod store_tests;
@@ -49,7 +51,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use rand::Rng;
 use tokio::{
     runtime::Handle,
     sync::{Mutex as AsyncMutex, watch},
@@ -79,7 +80,10 @@ use self::{
             plan_probe_result, plan_refusal,
         },
     },
-    store::{DynamoDbLedgerStore, InProcessLedgerStore, LedgerStore, LedgerStoreError, Snapshot},
+    store::{
+        DynamoDbLedgerStore, InProcessLedgerStore, LedgerStore, LedgerStoreError, Snapshot, Swept,
+        back_off,
+    },
 };
 #[cfg(any(test, feature = "dsql-integration"))]
 use super::quota::TestQuota;
@@ -465,9 +469,18 @@ impl Ledger {
 
     /// Allocate `wanted` more connections, up to what the policy allows now;
     /// `waiting` says callers wait with every connection in use. Returns the
-    /// number allocated.
+    /// number allocated. Once asked, it runs to its end, even if the caller is
+    /// cut.
     pub(crate) async fn grow(&self, wanted: u32, waiting: bool) -> u32 {
-        self.shared.grow(wanted, waiting).await
+        let shared = Arc::clone(&self.shared);
+        // In a task of its own: a stop cuts the reservoir's tasks, and a cut
+        // between the allocation and its answer would leave connections
+        // allocated that this node doesn't know of, so that `leave` could not
+        // return them. `leave` waits for the lock that the task holds. The task
+        // gives no answer only when the process ends.
+        tokio::spawn(async move { shared.grow(wanted, waiting).await })
+            .await
+            .unwrap_or(0)
     }
 
     /// Report this node's use, for its entry.
@@ -479,10 +492,11 @@ impl Ledger {
     /// when it stops, so the fleet need not wait for the entry to lapse. The
     /// node stays away for good.
     ///
-    /// Returns whether the entry is gone. The store refuses a departure that
-    /// meets another write, so this asks a few times, pausing in between;
-    /// `false` means that it refused every time. A store that fails is not
-    /// asked again: its client has already retried what can be retried.
+    /// Returns whether the entry is gone, which it also is if another node swept
+    /// it before. The store refuses a departure that meets another write, so
+    /// this asks a few times, pausing in between; `false` means that it refused
+    /// every time. A store that fails is not asked again: its client has
+    /// already retried what can be retried.
     pub(crate) async fn leave(&self) -> Result<bool, LedgerStoreError> {
         self.shared.leave().await
     }
@@ -1146,7 +1160,9 @@ impl Shared {
             self.lock().count = written.item;
         }
         for sweep in plan_sweeps(snapshot.entries(), self.node, now) {
-            if self.store.sweep(&sweep).await? {
+            // Any other answer leaves the entry to the next refresh, which
+            // reads it as it is then.
+            if self.store.sweep(&sweep).await? == Swept::Applied {
                 let mut state = self.lock();
                 let unallocated =
                     state.count.get(CountField::Unallocated) + i64::from(sweep.release);
@@ -1458,7 +1474,15 @@ impl Shared {
         let now = self.clock.now_us();
         let (want, count, mark) = {
             let state = self.lock();
-            if !state.read_once || state.local.is_some() || !state.registered || wanted == 0 {
+            // This can get the lock after `leave`, which leaves `registered` set
+            // when the entry stays behind. To renew that entry would only make
+            // the fleet wait longer for it to lapse.
+            if state.left
+                || !state.read_once
+                || state.local.is_some()
+                || !state.registered
+                || wanted == 0
+            {
                 return 0;
             }
             if now.saturating_sub(state.changed_at_us) < refresh_interval_us(state.nodes()) {
@@ -1498,37 +1522,44 @@ impl Shared {
     }
 
     async fn leave(&self) -> Result<bool, LedgerStoreError> {
-        // Held through the pauses too: nothing renews the entry or moves the
-        // allocation meanwhile, so every try asks for what the store holds.
+        // Taken once this node's writes under way have their answers, and held
+        // through the pauses too: nothing renews the entry or moves the
+        // allocation meanwhile.
         let _allocating = self.allocating.lock().await;
-        let sweep = {
+        let (mut expires_us, release) = {
             let mut state = self.lock();
             state.left = true;
             if !state.registered {
                 return Ok(true);
             }
-            Sweep {
-                shard: shard_of(self.node),
-                remove: EntryUpdate::Remove {
-                    node: self.node,
-                    expires_us: state.expires_us,
-                },
-                release: state.allocation,
-            }
+            (state.expires_us, state.allocation)
         };
         let mut longest = LEAVE_PAUSE;
         for attempt in 1..=LEAVE_ATTEMPTS {
-            if self.store.sweep(&sweep).await? {
-                let mut state = self.lock();
-                state.registered = false;
-                state.allocation = 0;
-                state.release = 0;
-                return Ok(true);
-            }
-            if attempt < LEAVE_ATTEMPTS {
-                let pause = rand::thread_rng().gen_range(Duration::ZERO..=longest);
-                tokio::time::sleep(pause).await;
-                longest *= 2;
+            let sweep = Sweep {
+                shard: shard_of(self.node),
+                remove: EntryUpdate::Remove {
+                    node: self.node,
+                    expires_us,
+                },
+                release,
+            };
+            match self.store.sweep(&sweep).await? {
+                // Gone already: another node found the entry lapsed and
+                // returned its allocation, so there is nothing left to do.
+                Swept::Applied | Swept::Changed(None) => {
+                    let mut state = self.lock();
+                    state.registered = false;
+                    state.allocation = 0;
+                    state.release = 0;
+                    return Ok(true);
+                }
+                // Only this node renews its entry, so this expiry comes from a
+                // renewal of its own whose answer was lost. That moved no
+                // allocation: what this node returns stays the same.
+                Swept::Changed(Some(stored)) => expires_us = stored,
+                Swept::Refused if attempt < LEAVE_ATTEMPTS => back_off(&mut longest).await,
+                Swept::Refused => {}
             }
         }
         Ok(false)

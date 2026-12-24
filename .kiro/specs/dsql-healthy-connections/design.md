@@ -203,12 +203,14 @@ impl Ledger {
     pub(crate) fn view(&self) -> watch::Receiver<LedgerView>;
     /// Book one new connection, waiting at most the priority's lead (1 s for `Needed`, 100 ms otherwise).
     pub(crate) async fn admit(&self, priority: Priority) -> Result<Admission, NotAdmitted>;
-    /// Allocate `wanted` more connections, up to what the policy allows now.
+    /// Allocate `wanted` more connections, up to what the policy allows now. Runs to its end once asked,
+    /// even if the caller is cut.
     pub(crate) async fn grow(&self, wanted: u32, waiting: bool) -> u32;
     /// Report this node's use, for its entry: held, in use, callers waiting, recent peak.
     pub(crate) fn report_use(&self, use_: NodeUse);
-    /// Remove this node's entry and release its allocation, when the process stops.
-    pub(crate) async fn leave(&self);
+    /// Remove this node's entry and release its allocation, when the process stops. Returns whether the
+    /// entry is gone.
+    pub(crate) async fn leave(&self) -> Result<bool, LedgerStoreError>;
 }
 
 impl Admission {
@@ -246,11 +248,20 @@ A release on each retirement would undo what the refresh decides: a node below i
 to it at the next refresh.
 
 When the process stops, `leave()` removes the node's entry and releases its allocation in one transaction,
-as a lapse sweep does, so the fleet need not wait for the entry to lapse. A node that left never registers
-again, whatever its refresh loop still does. The table refuses a departure that meets another write to the
-count item, as those of nodes that stop together do, so `leave()` asks up to six times, with growing random
-pauses. A fleet node gives it 5 s in all, since an entry that stays behind lapses by itself, and logs one warning
-if the entry stays.
+as a lapse sweep does, so the fleet need not wait for the entry to lapse. It first waits for the answers to
+the node's own writes under way, so that it returns all that the node allocated. A node that left never
+registers again and allocates nothing more, whatever its refresh loop still does.
+
+The table's answer to a departure decides what follows:
+
+| Answer | What `leave()` does |
+| --- | --- |
+| Applied, or the entry is gone because another node swept it | It is done. |
+| The entry has another expiry, from a renewal whose answer was lost | Asks again at once, with that expiry. |
+| Another write to either item got in the way, as those of nodes that stop together do | Asks again after a random pause, up to six times in all. The longest pause doubles each time. |
+
+A fleet node gives it 5 s in all, since an entry that stays behind lapses by itself, and logs one warning if
+the entry stays.
 
 **Which store an engine uses** (Requirements 5.2, 5.3):
 
@@ -510,9 +521,13 @@ just lapsed. Should that write keep the expiry, a sweep planned from an earlier 
 the same connections would be released twice. `spec/tla/51_connection_allocation.tla` checks this and keeps
 the counterexample.
 
-A node allocates before it writes its entry, when it registers and when it grows. A process that stops in
-between leaves connections allocated but unused until the ceiling's recovery covers them, never counted twice
-(Decision 6).
+A node allocates before it writes its entry, when it registers and when it grows. A node that stops ends both
+writes first. A process that is killed in between leaves connections allocated but unused until the ceiling's
+recovery covers them, never counted twice (Decision 6).
+
+The table refuses an update that meets a sweep's transaction on the same item, and the SDK doesn't send it
+again. The store does: it sends the update up to five times in all, with growing random pauses that come to
+300 ms at most. The table has answered, so this is not a store failure.
 
 **When the store is out of reach** (Requirement 6). After a store failure, past the SDK's retries:
 
@@ -1393,6 +1408,8 @@ are open: ready, in use, being pinged or being settled.
 | Store never read at startup | The node starts, opens nothing and keeps trying | One warning naming the table; the warmup warning gives the connections held |
 | Failed condition on a ledger item | The returned item corrects the node's view; retried up to 4 times | Nothing, unless contention persists (debug log) |
 | `TransactionCanceledException` while sweeping a lapse | Left to the next refresh | Nothing |
+| `TransactionCanceledException` while a node leaves | As the reason for the entry says (see *The ledger*): done, or asked again up to six times | One warning if the entry stays |
+| `TransactionConflictException` on an update | Sent again, up to five times in all; then a store failure | Nothing, unless every try is refused |
 | DSQL `53400` | Fleet pause, unless one is under way; the level may rise, at most once a second | Refusal counter; pause counter; one log line on a level change |
 | DSQL `53300` | Fleet pause, unless one is under way; the ceiling may fall | Refusal counter; one log line on a ceiling change |
 | Connect timeout, DNS lookup failure or other error before DSQL answers | The attempt fails; its place in the live count is freed. Never reported as a refusal | Existing refill error metrics |

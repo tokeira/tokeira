@@ -21,7 +21,7 @@ use super::{
             AdmissionPlan, FIRST_STEP, NodeId, Priority, RateField, Request, level_of, paused_until,
         },
     },
-    store::LedgerStore,
+    store::{LedgerStore, Swept},
 };
 
 const NOW: i64 = 1_800_000_000_000_000;
@@ -191,20 +191,19 @@ async fn a_lapse_sweep_releases_the_allocation_once_and_only_for_the_expiry_it_r
         release: lapsed.allocation,
     };
 
-    assert!(store.sweep(&sweep).await.expect("the store answers"));
+    let swept = store.sweep(&sweep).await.expect("the store answers");
+    assert_eq!(swept, Swept::Applied);
     let snapshot = store.read().await.expect("the store answers");
     assert!(snapshot.entries().next().is_none());
     assert_eq!(snapshot.count.get(CountField::Unallocated), unallocated);
 
-    assert!(
-        !store.sweep(&sweep).await.expect("the store answers"),
-        "a lapse is swept once"
-    );
+    let swept = store.sweep(&sweep).await.expect("the store answers");
+    assert_eq!(swept, Swept::Changed(None), "a lapse is swept once");
     let snapshot = store.read().await.expect("the store answers");
     assert_eq!(snapshot.count.get(CountField::Unallocated), unallocated);
 
-    // Renewed after the sweeping node read it: the sweep is refused, and
-    // neither half applies.
+    // Renewed after the sweeping node read it: neither half applies, and the
+    // answer gives the expiry it has now.
     let stalled = entry(10, 4, NOW - 1);
     store
         .update_entry(EntryUpdate::Register(stalled))
@@ -223,7 +222,8 @@ async fn a_lapse_sweep_releases_the_allocation_once_and_only_for_the_expiry_it_r
         },
         release: stalled.allocation,
     };
-    assert!(!store.sweep(&stale).await.expect("the store answers"));
+    let swept = store.sweep(&stale).await.expect("the store answers");
+    assert_eq!(swept, Swept::Changed(Some(renewed.expires_us)));
     let snapshot = store.read().await.expect("the store answers");
     assert_eq!(
         snapshot.shards[stale.shard as usize]
@@ -248,7 +248,8 @@ async fn a_sweep_without_a_count_item_removes_nothing(store: &dyn LedgerStore) {
         },
         release: lapsed.allocation,
     };
-    assert!(!store.sweep(&sweep).await.expect("the store answers"));
+    let swept = store.sweep(&sweep).await.expect("the store answers");
+    assert_eq!(swept, Swept::Refused);
     let snapshot = store.read().await.expect("the store answers");
     assert_eq!(
         snapshot.shards[sweep.shard as usize]

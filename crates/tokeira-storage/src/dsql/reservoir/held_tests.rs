@@ -35,7 +35,9 @@ use crate::{
                 count::{CountField, EntryUpdate, Sweep},
                 rate::{RateField, RateItem},
             },
-            store::{InProcessLedgerStore, LedgerStore, LedgerStoreError, Snapshot, Written},
+            store::{
+                InProcessLedgerStore, LedgerStore, LedgerStoreError, Snapshot, Swept, Written,
+            },
             tests::Warnings,
         },
         quota::TestQuota,
@@ -168,12 +170,12 @@ impl LedgerStore for SlowStore {
         self.store.update_entry(change).await
     }
 
-    async fn sweep(&self, sweep: &Sweep) -> Result<bool, LedgerStoreError> {
+    async fn sweep(&self, sweep: &Sweep) -> Result<Swept, LedgerStoreError> {
         self.until_it_answers().await;
         let left = self.refusals.load(Ordering::SeqCst);
         if left > 0 {
             self.refusals.store(left - 1, Ordering::SeqCst);
-            return Ok(false);
+            return Ok(Swept::Refused);
         }
         self.store.sweep(sweep).await
     }

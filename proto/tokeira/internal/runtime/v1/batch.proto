@@ -1,0 +1,48 @@
+syntax = "proto3";
+package tokeira.internal.runtime.v1;
+
+// Sends one attempt at one target of a batch operation to the node that owns the
+// target's workflow. The call names the batch and carries none of its content: the
+// receiver reads from the store what the batch does and for whom, and refuses a
+// batch that the caller no longer works.
+service BatchDelivery {
+  rpc ApplyBatchTarget(ApplyBatchTargetRequest) returns (ApplyBatchTargetResponse);
+}
+
+message ApplyBatchTargetRequest {
+  bytes namespace_id = 1;
+  string job_id = 2;
+  // A deleted job that was created again has another incarnation.
+  bytes incarnation = 3;
+  // The epoch of the lease that the caller works the batch under.
+  uint64 lease_epoch = 4;
+  string workflow_id = 5;
+  // Absent for the workflow's current run.
+  optional string run_id = 6;
+}
+
+enum BatchTargetOutcome {
+  BATCH_TARGET_OUTCOME_UNSPECIFIED = 0;
+  // Done, or there was nothing left to do it to.
+  BATCH_TARGET_OUTCOME_APPLIED = 1;
+  BATCH_TARGET_OUTCOME_REFUSED = 2;
+  // The receiver doesn't own the workflow. It never passes the call on.
+  BATCH_TARGET_OUTCOME_NOT_OWNER = 3;
+  // The caller no longer works the batch, or the batch is over.
+  BATCH_TARGET_OUTCOME_NOT_WORKED = 4;
+}
+
+// What the operation answered on the owner.
+message BatchTargetRefusal {
+  // A gRPC status code.
+  int32 code = 1;
+  string message = 2;
+  // The node refused for its own load, and not for the workflow's.
+  bool node_overloaded = 3;
+}
+
+message ApplyBatchTargetResponse {
+  BatchTargetOutcome outcome = 1;
+  // Present exactly when the outcome is REFUSED.
+  BatchTargetRefusal refusal = 2;
+}

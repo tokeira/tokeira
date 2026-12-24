@@ -1734,7 +1734,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::ExecutionNotFound)?;
         self.submit(run_key, Command::Terminate(request)).await
     }
 
@@ -2068,7 +2068,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::ExecutionNotFound)?;
         self.submit(run_key, Command::Cancel(request)).await
     }
 
@@ -2860,7 +2860,10 @@ fn apply_client_cron_start_backoff(request: &mut StartRequest) -> Result<()> {
             "CronSchedule and WorkflowStartDelay may not be used together."
         ));
     }
-    request.workflow_start_delay = Some(cron_initial_backoff(cron_schedule, request.now)?);
+    // Admission already checked the expression. The last reachable match
+    // can pass before history starts the run. In that case history uses
+    // zero backoff (common/util.go:576, common/backoff/cron.go:56-72 @ v1.32.0).
+    request.workflow_start_delay = cron_initial_backoff(cron_schedule, request.now).ok();
     Ok(())
 }
 

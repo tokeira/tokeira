@@ -179,6 +179,8 @@ fn every_example_preserves_responses_and_records_repeatable_store_keys() {
                             | "WorkerTaskProvenanceStore"
                             | "ChasmNodeRepository"
                             | "WorkerComputeRepository"
+                            | "BatchOperationRepository"
+                            | "ScheduleRepository"
                             | "VisibilityStore"
                             | "ProjectionSink"
                             | "NamespaceRepository"

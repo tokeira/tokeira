@@ -26,6 +26,7 @@ mod activity_dispatch_tests;
 pub mod api;
 #[cfg(test)]
 mod atomic_successors_test_support;
+pub mod batch_operation;
 #[cfg(test)]
 mod bug_condition_exploration_tests;
 #[cfg(test)]
@@ -57,14 +58,18 @@ mod preservation_property_tests;
 #[cfg(test)]
 mod projection_accumulator_oracle;
 pub mod read_probe;
+pub mod record_lease;
 pub mod recovery_index;
 pub mod reported_problems;
+pub mod schedule;
 pub mod schema_contract;
 pub mod signals;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_hooks;
 
 mod hint;
+#[cfg(test)]
+mod key_size_tests;
 #[cfg(test)]
 mod update_refusals_tests;
 pub mod value_parts;
@@ -76,12 +81,14 @@ pub mod write_budget;
 
 pub use activity_dispatch::*;
 pub use api::*;
+pub use batch_operation::*;
 pub use chasm::*;
 pub use memory::*;
 pub use metrics::*;
 pub use namespace::*;
 pub use outbound::*;
 pub use placement_upgrade::*;
+pub use record_lease::*;
 pub use recovery_index::*;
 pub use signals::StorageSignals;
 pub use worker_compute::*;

@@ -40,6 +40,12 @@ pub(crate) const START_LOST: &str =
 #[error("unable to locate current workflow execution")]
 pub struct CurrentRunChanged;
 
+/// No run matches the workflow and run IDs that a cancel or terminate named.
+/// Trying again cannot succeed until somebody starts the workflow.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[error("execution not found")]
+pub struct ExecutionNotFound;
+
 /// Atomic reset publication lost its captured base/current snapshot. No partial
 /// reset was exposed; retrying must load the current execution again.
 #[derive(Clone, Debug, Error)]

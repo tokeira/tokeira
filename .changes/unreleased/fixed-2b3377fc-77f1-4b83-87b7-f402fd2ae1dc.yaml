@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule updates check the conflict token at once. An accepted pause or update moves it at once too, so a describe always returns the token that the next update needs.
+time: 2026-12-19T16:58:41+00:00
+custom:
+    Slice: 2b3377fc-77f1-4b83-87b7-f402fd2ae1dc

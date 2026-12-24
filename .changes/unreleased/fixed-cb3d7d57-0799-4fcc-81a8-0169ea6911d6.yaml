@@ -1,0 +1,5 @@
+kind: fixed
+body: A structured schedule calendar field other than the year with no ranges now matches nothing, and an empty year matches every year.
+time: 2026-12-17T20:34:28+00:00
+custom:
+    Slice: cb3d7d57-0799-4fcc-81a8-0169ea6911d6

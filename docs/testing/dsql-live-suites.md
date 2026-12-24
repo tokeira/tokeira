@@ -707,3 +707,60 @@ and V136 (the asynchronous unique name index).
 
 The namespace contract also checks deletion-delay/deadline persistence and verifies
 that deleting a renamed record by ID preserves a new registration of its old name.
+
+## Batch operations
+
+The batch contract creates a job, claims, renews, commits and releases its lease,
+stops it, deletes it and creates it again under the same ID, and checks that a write
+naming the earlier job, claim or version is refused each time. It stores requests at the
+part size, one byte over it and well above it, with a stop reason that needs parts of its
+own, reads each back, and checks that a deletion leaves no part. It stores two job IDs of
+1,000 bytes, the longest there are, that differ only in the last one. It pages through one
+namespace, through the whole table, and through the running jobs that nobody holds. Two
+callers then create, claim and stop one job at the same moment, and exactly one of each
+pair must succeed without an error to the other. Last, among 4,000 finished jobs and 1,000
+that nodes hold, the look for the 1,000 others must read one page of
+`idx_batch_operation_running` and nothing else.
+
+```bash
+cargo nextest run -p tokeira-storage --features dsql --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(dsql_batch_operation_contract)'
+```
+
+Select an ephemeral cluster with `TOKEIRA_DSQL_TEST_DATABASE_URL`. The entry applies the
+embedded migrations before testing, including V137 (batch operations), V138 (their parts)
+and V139 (the index of running ones). Missing configuration fails an explicitly selected run.
+
+## Schedules
+
+The schedule contract creates, loads, claims, renews, commits and deletes schedules, and
+checks that a write naming an earlier life, version or claim is refused each time. It
+accepts requests while another node holds the lease, loses a commit's answer before and
+after the write, and repeats requests after a deletion. It stores a definition of 2 MiB
+and counts the parts that each write leaves. A schedule ID of 977 bytes, the longest there
+is, must fit the table's key and both indexes. Pairs of callers then create and claim one
+schedule at the same moment, and a request meets a commit. Exactly one of each pair must
+succeed, without an error to the other. A lease is left to end by itself, which takes 30
+seconds, and the schedule must then come due without another write. Last, among 11,000
+schedules, the look for due ones must read one range of `idx_schedule_wake` for each of
+the 16 buckets, and the look for a node's own requests one range of `idx_schedule_asked`.
+No step of either plan may filter, or return more rows than its limit: 16 for each bucket
+and 64 for the node. DSQL's lowest step, the B-tree scan, reads an index in pages of 100
+entries. It may read one page of each range, although one bucket has more than 1,000
+schedules that are due.
+
+Both contracts check these plans twice, with the planner's statistics as they are after
+the rows were written, and again after `ANALYZE`. Set `TOKEIRA_LOOK_PLAN_OUTPUT` to a file
+to keep every plan, with the number of rows that the planner expects and the plans of some
+statements that no node sends. A failure prints the same. The batch contract also adds what
+DSQL charges for the renewal of a batch, once with a small request and once with one that
+fills its row.
+
+```bash
+cargo nextest run -p tokeira-storage --features dsql --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(dsql_schedule_contract)'
+```
+
+Select an ephemeral cluster with `TOKEIRA_DSQL_TEST_DATABASE_URL`, and one that no server
+uses: the contract takes every due schedule it finds. The entry applies the embedded
+migrations before testing, including V140 (schedules), V141 (their wake times), V142
+(their large values) and V143 (the requests that wait for a node). Missing configuration
+fails an explicitly selected run.

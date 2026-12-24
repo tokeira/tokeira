@@ -218,7 +218,7 @@ Describe, List and Count share the TemporalReportedProblems KeywordList. Five co
 
 ### Schedules (`schedules`)
 
-The public v1.31.0 schedule behavior is conformance-tested; the native schedule store remains process-local, so restart durability is still open.
+The public v1.31.0 schedule behavior is conformance-tested. Schedules are stored durably, and any node serves and drives them, through restarts too.
 
 - Guidance: Enabled with an empty production configuration.
 - Prerequisites: none

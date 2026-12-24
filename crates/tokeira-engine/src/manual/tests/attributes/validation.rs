@@ -192,6 +192,9 @@ async fn schedule_attributes_use_the_registered_type_and_preserve_update_presenc
             .update_schedule(Request::new(update.clone()))
             .await
             .unwrap();
+        // Describe shows an accepted update and its token before a pass has applied it, so
+        // the next one follows it at once. v1.32.0's scheduler shows it once it has handled
+        // the signal (service/worker/scheduler/workflow.go:779-782,841-844,1012-1028 @ v1.32.0).
     }
     assert_text(
         stack

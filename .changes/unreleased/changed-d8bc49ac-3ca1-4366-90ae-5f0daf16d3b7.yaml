@@ -1,0 +1,5 @@
+kind: changed
+body: Batch operations have no limit on their number. While a node is overloaded, those it works together start at most 50 attempts a second and take turns.
+time: 2026-12-22T01:00:00+00:00
+custom:
+    Slice: d8bc49ac-3ca1-4366-90ae-5f0daf16d3b7

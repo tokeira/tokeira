@@ -11,7 +11,7 @@ use std::{
     },
 };
 use time::OffsetDateTime;
-use tokeira_kernel::{HistoryEvent, LoadedRun, Transition};
+use tokeira_kernel::{HistoryEvent, HistoryEventKind, LoadedRun, Transition};
 use tokeira_storage::{
     ActivityDispatchIdentity, BacklogEntry, BacklogPersistError, CommitResult, DeleteRunRequest,
     DeleteRunResult, DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch,
@@ -23,7 +23,18 @@ use tokeira_types::{
     ExecutionRef, NamespaceId, QueueKey, RequestId, RunId, RunKey, ShardId, WorkflowId,
 };
 
-pub(super) type Repository = TestRepository<InMemoryStore>;
+/// What becomes of one commit that carries a request ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestFault {
+    /// The store fails before it writes anything.
+    Refuse,
+    /// The store commits, and the caller sees an error.
+    LoseReply,
+    /// The home's lease was lost before the write.
+    NotOwner,
+}
+
+pub(crate) type Repository = TestRepository<InMemoryStore>;
 
 #[derive(Debug, Default)]
 pub(crate) struct TestRepository<R> {
@@ -55,6 +66,48 @@ pub(crate) struct TestRepository<R> {
     pub(super) metadata_before_commit: Mutex<VecDeque<Transition>>,
     pub(super) metadata_commit_calls: AtomicUsize,
     pub(super) transition_before_destination: Mutex<Option<Transition>>,
+    /// Applied in order to the next commits that carry a request ID.
+    /// `None` lets one through.
+    pub(crate) request_faults: Mutex<VecDeque<Option<RequestFault>>>,
+    /// Every request ID that reached a commit, and when it did.
+    pub(crate) requests: Mutex<Vec<(RequestId, tokio::time::Instant)>>,
+    /// How many of the next lookups of a run get no answer.
+    pub(crate) silent_lookups: AtomicUsize,
+}
+
+impl Repository {
+    pub(crate) fn over(inner: InMemoryStore) -> Self {
+        Self {
+            inner,
+            ..Self::default()
+        }
+    }
+}
+
+impl<R> TestRepository<R> {
+    fn take_request_fault(&self, transition: &Transition) -> Option<RequestFault> {
+        let recorded = transition.request_dedupe_ops.first();
+        // A cancel keeps no request record: the ID is only in the event that it writes.
+        let cancelled = || {
+            transition
+                .history_events
+                .iter()
+                .find_map(|event| match &event.kind {
+                    HistoryEventKind::WorkflowExecutionCancelRequested { request_id, .. } => {
+                        Some(RequestId(request_id.clone()))
+                    }
+                    _ => None,
+                })
+        };
+        let request = recorded
+            .map(|op| op.request_id.clone())
+            .or_else(cancelled)?;
+        self.requests
+            .lock()
+            .unwrap()
+            .push((request, tokio::time::Instant::now()));
+        self.request_faults.lock().unwrap().pop_front().flatten()
+    }
 }
 
 #[cfg(feature = "dsql-integration")]
@@ -94,6 +147,9 @@ impl<R> TestRepository<R> {
             metadata_before_commit: Default::default(),
             metadata_commit_calls: Default::default(),
             transition_before_destination: Default::default(),
+            request_faults: Default::default(),
+            requests: Default::default(),
+            silent_lookups: Default::default(),
         }
     }
 }
@@ -428,9 +484,24 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
         transition: Transition,
         fence: WriteFence,
     ) -> Result<CommitResult> {
-        self.inner
+        let fault = self.take_request_fault(&transition);
+        match fault {
+            Some(RequestFault::Refuse) => bail!("injected storage failure"),
+            Some(RequestFault::NotOwner) => {
+                return Err(
+                    crate::NotShardOwner::local(home, tokeira_types::ShardEpoch::ZERO).into(),
+                );
+            }
+            Some(RequestFault::LoseReply) | None => {}
+        }
+        let result = self
+            .inner
             .commit_transition_for_bundle(run_key, home, transition, fence)
-            .await
+            .await?;
+        if fault == Some(RequestFault::LoseReply) {
+            bail!("injected lost commit reply");
+        }
+        Ok(result)
     }
 
     fn outbound_ready(&self) -> bool {
@@ -491,6 +562,11 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
         workflow_id: &WorkflowId,
         run_id: Option<RunId>,
     ) -> Result<Option<tokeira_storage::RunLookup>> {
+        let left = |left: usize| left.checked_sub(1);
+        let silent = &self.silent_lookups;
+        if (silent.try_update(Ordering::SeqCst, Ordering::SeqCst, left)).is_ok() {
+            std::future::pending::<()>().await;
+        }
         self.inner
             .lookup_run(namespace_id, workflow_id, run_id)
             .await

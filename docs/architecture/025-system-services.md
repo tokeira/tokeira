@@ -16,10 +16,8 @@ Tokeira runs no system workflows. This page says where each kind of background w
 Background state lives in one of three places, chosen by what the work belongs to.
 
 1. **A run's committed state.** Some work follows from a run's transition: a timer firing, a timeout, a child start, a signal to another workflow, a closing parent's policy. Its state is derived from the run's committed state, or kept as an intent row committed with the run's close. After a crash, the next owner finds the work again in storage. History stays the authority.
-2. **One durable record, changed by compare-and-set.** Other work belongs to no single run: a worker deployment, a namespace being deleted, the routing map. Its state is one record in storage. Every change loads the record with its revision or conflict token, decides with a pure function, and commits only if the revision hasn't moved. A change that loses the race reloads and decides again. Work that touches many runs goes through them a page at a time from such a record. `crates/tokeira-runtime/src/deployment_registry.rs` is the pattern.
+2. **One durable record, changed by compare-and-set.** Other work belongs to no single run: a schedule, a batch operation, a worker deployment, a namespace being deleted, the routing map. Its state is one record in storage. Every change loads the record with its revision or conflict token, decides with a pure function, and commits only if the revision hasn't moved. A change that loses the race reloads and decides again. Work that touches many runs goes through them a page at a time from such a record. `crates/tokeira-runtime/src/deployment_registry.rs` is the pattern.
 3. **Process memory**, only for state that can be rebuilt or carries no correctness weight: brokers, deadline trackers, drain flags, membership views.
-
-Schedules and batch operations don't meet the rule. Their state is held in process memory and isn't durable; their sections below say what that means.
 
 ## Why not system workflows
 
@@ -92,15 +90,23 @@ In Tokeira, `AddSearchAttributes` registers the attribute with the visibility st
 
 ### Schedules
 
-Tokeira's schedule engine is native (`crates/tokeira-runtime/src/schedule.rs`). There is no `temporal-sys-scheduler` workflow to signal or inspect.
+Tokeira's schedule engine is native (`crates/tokeira-runtime/src/schedule.rs`). There is no `temporal-sys-scheduler` workflow to signal or inspect. In v1.32.0 each schedule is a workflow of its own in the user's namespace.
 
-Schedules are held in a process-memory store; concurrent edits are settled by an optimistic conflict token. Each node that runs background work evaluates its own store once a second. So a schedule exists only on the node that created it: another node neither sees it nor fires it, and the schedule is lost when that node stops. The compatibility matrix records restart durability as open.
+A schedule is one record: a row in `tokeira_schedule` with its definition, its counts, the starts in flight, the requests not yet applied and what a list shows (`crates/tokeira-storage/src/schedule.rs`).
+
+Any node answers any request. It writes a change into the row and returns, without waiting for the node that drives the schedule, and every later describe shows an accepted pause or update. The row also says when any node may take the schedule next. Each node looks for due schedules, and for requests on those it drives, once a second through two indexes, so a schedule that waits for its next time costs nothing, however many there are (`crates/tokeira-runtime/src/schedule/driver.rs`). One exception is a schedule with calendar times in a named zone, whose next time is more than a day away. A node looks at it once a day, because newer time zone data can move that time forward, and each look costs a claim and a release of the row.
+
+The node that finds a due schedule takes a lease of 30 seconds and renews it every 10 while there is something to do. It stores each decision before it sends a start, with the start's request ID. If it dies, another node goes on within about 31 seconds, finds what was sent by those IDs and sends the rest. Only the node that owns a workflow can write it, so the driving node asks that one for each start, cancel and terminate. The call only names what the row has in flight, and the owner reads the rest from the row (`crates/tokeira-runtime/src/schedule/forward.rs`).
+
+The row also says how the time zone data in use reads the clock, so a release with newer data searches again and knows which local times are over (`crates/tokeira-runtime/src/schedule/turns.rs`). So each scheduled local time runs exactly once, through clock changes, new time zone data, restarts and any gap that is shorter than the schedule's catchup window, which is a year unless the schedule sets another. The [lifecycle specification](../../.kiro/specs/v132-lifecycle-fidelity/requirements.md) has the details in Requirement 31.
 
 ### Batch operations
 
-The node that accepts `StartBatchOperation` runs the batch as a task. It lists the matching runs through visibility, then applies the operation to each run at the requested rate, or 50 a second when none is given (`crates/tokeira-edge/src/batch_engine.rs`).
+A batch operation is one record: a row in DSQL with the request that started it, its counts and the place where its next page of targets begins (`crates/tokeira-storage/src/batch_operation.rs`). Every node can start, stop, describe and list batches, because each of these reads or writes that row.
 
-The batch's state and counters are held in that node's memory (`crates/tokeira-runtime/src/batch.rs`). `DescribeBatchOperation`, `ListBatchOperations` and `StopBatchOperation` therefore answer only on that node, and the batch and its record are lost if the node stops. The compatibility matrix records batch operations as experimental.
+One node at a time works a batch, under a lease of 30 seconds that it renews every 10 (`crates/tokeira-edge/src/batch_engine/`). It lists up to 1,000 matching runs, applies the operation to each as an ordinary fenced transition, on the node that owns the run, and then records the page in one write. If the node dies, another one finds the lapsed lease within a second and lists that page again. Every target keeps its request ID, so nothing is applied twice.
+
+A batch starts at most 50 attempts a second. While a node is overloaded, all the batches it works share that one pace. A finished batch is deleted after its namespace's retention. The [batch specification](../../.kiro/specs/v132-batch-operations-and-workers/design.md#durable-batches-requirement-17) has the details. The compatibility matrix records batch operations as experimental.
 
 ## Not provided
 
@@ -114,7 +120,7 @@ The batch's state and counters are held in that node's memory (`crates/tokeira-r
 What stops answering, and for how long:
 
 - **Namespace deletion** holds no request. `DeleteNamespace` answers once the record is marked. Reclaiming the runs afterwards takes time that grows with the namespace's runs, in a background task, and a node resumes unfinished deletions in the background after it starts.
-- **Schedules and batch operations** are lost when their node stops.
+- **Schedules and batch operations** hold no request, because any node answers for them. When a node is stopped, it gives up those it works, and another node goes on within about a second. When a node dies, its leases of 30 seconds lapse first, so it takes about 31 seconds. These waits don't grow with the schedules stored or with the size of a batch. When very many schedules come due together, the other nodes claim at most 256 in one look, and look again as soon as they have claimed those.
 - **Shard takeover** holds serving. A shard refuses work until its recovery sweep has re-read the runs that might hold a timeout and rewritten their derived rows. That wait grows with the data the shard holds. The [durable deadlines and immediate serving](../../.kiro/specs/durable-deadlines-immediate-serving/requirements.md) specification covers this wait.
 
 ## References

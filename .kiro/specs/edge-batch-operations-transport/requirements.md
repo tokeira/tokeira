@@ -6,31 +6,28 @@ This spec implements the Batch Operations Transport layer — the 4 gRPC handler
 
 > **Scoped out for MVP:** `BatchOperationUpdateWorkflowExecutionOptions` is defined in the upstream proto but is not implemented. The `start_batch_operation` handler SHALL return `INVALID_ARGUMENT` if this operation variant is requested.
 
-This is Feature 7 from the umbrella spec `edge-complete-implementation`. It has no dependencies on other features in the umbrella spec. The work covers 4 gRPC handlers across two categories:
+This is Feature 7 from the umbrella spec `edge-complete-implementation`. It has no dependencies on other features in the umbrella spec. The work covers 4 gRPC handlers across three phases:
 
-1. **Store + Start** (Phase 1): `BatchOperationStore` in-memory store keyed by (namespace_id, job_id), and the `start_batch_operation` handler that validates the request, creates the store entry, and spawns the background execution engine.
-2. **Execution Engine** (Phase 2): A background task per batch operation that queries visibility (or iterates an explicit execution list), applies the requested operation to each matching workflow, and tracks progress counts. The engine lives in `tokeira-edge` (not runtime) because it depends on `VisibilityApi` and `WorkflowService` for operation dispatch.
-3. **Lifecycle Handlers** (Phase 3): `stop_batch_operation` (cooperative stop via cancellation flag), `describe_batch_operation` (query state and progress), `list_batch_operations` (paginated listing).
+1. **Store + Start** (Phase 1): the stored batch, keyed by (namespace_id, job_id), and the `start_batch_operation` handler that validates the request, stores the batch, and begins to work it.
+2. **Execution Engine** (Phase 2): a task on one node that queries visibility (or iterates an explicit execution list), applies the requested operation to each matching workflow, and records progress. The engine lives in `tokeira-edge` (not runtime) because it depends on `VisibilityApi` and `WorkflowService` for operation dispatch.
+3. **Lifecycle Handlers** (Phase 3): `stop_batch_operation`, `describe_batch_operation` (query state and progress), `list_batch_operations` (paginated listing).
 
-The batch operation store is in-memory for MVP — a `DashMap<(NamespaceId, JobId), BatchOperationEntry>` (same pattern as `VersioningRuleStore` and `ScheduleStore`). Durable persistence is deferred to the DSQL storage spec.
+How a batch is stored, which node works it, how it continues after a restart, how fast it goes and what happens to it in the end is specified in `.kiro/specs/v132-batch-operations-and-workers/` (Requirements 5 and 17). Where this spec speaks of the store or the engine, that spec has the detail.
 
-The execution engine applies operations using internal `WorkflowService` batch-dispatch methods: `terminate_workflow_batch_internal`, `cancel_workflow_batch_internal`, `signal_workflow_batch_internal`, `delete_workflow_batch_internal`, and `reset_workflow_batch_internal`. These methods accept the pre-validated batch dispatch context plus the exact `WorkflowExecutionRef`, including `run_id` when present, so background execution does not re-authenticate from headers and does not accidentally target the current run. Proto translation stays in `tokeira-edge`. The store lives in `tokeira-runtime`.
-
-Currently all 4 handler stubs exist in `tokeira-edge/src/grpc/workflow_service.rs` returning `Status::unimplemented`.
+The execution engine applies operations using internal `WorkflowService` batch-dispatch methods: `terminate_workflow_batch_internal`, `cancel_workflow_batch_internal`, `signal_workflow_batch_internal`, `delete_workflow_batch_internal`, and `reset_workflow_batch_internal`. These methods accept the pre-validated batch dispatch context plus the exact `WorkflowExecutionRef`, including `run_id` when present, so background execution does not re-authenticate from headers and does not accidentally target the current run. Proto translation stays in `tokeira-edge`. The store lives in `tokeira-storage`.
 
 ## Glossary
 
 - **Edge_Layer**: The `tokeira-edge` crate providing gRPC transport between SDK clients and the Tokeira runtime.
 - **Runtime**: The `tokeira-runtime` crate that orchestrates kernel transitions, storage, and task dispatch.
-- **BatchOperationStore**: The in-memory store (in `tokeira-runtime`) that persists batch operation entries per (namespace_id, job_id).
+- **BatchOperationStore**: The store of batch operations per (namespace_id, job_id): `BatchOperationRepository` in `tokeira-storage`, in DSQL or in memory.
 - **JobId**: A string identifier for a batch operation, unique within a namespace.
-- **BatchOperationEntry**: The full stored state of a batch operation: job_id, namespace_id, operation type, operation parameters, state, progress counts, start/close times, identity, reason, and a cancellation flag.
+- **BatchOperationEntry**: A batch operation as it is stored: its start request with the caller's identity, and its state, progress counts, and start and close times.
 - **BatchOperationType**: The enum `temporal.api.enums.v1.BatchOperationType` identifying the bulk action: Terminate, Cancel, Signal, Delete, or Reset. `UpdateExecutionOptions` is defined in the proto but scoped out for MVP.
 - **BatchOperationState**: The enum `temporal.api.enums.v1.BatchOperationState` tracking lifecycle: Running, Completed, or Failed.
-- **BatchExecutionEngine**: The background task (in `tokeira-edge`) that iterates matching workflows and applies the batch operation to each one, tracking progress. Lives in edge because it depends on `VisibilityApi` and `WorkflowService`.
+- **BatchExecutionEngine**: The background task (in `tokeira-edge`, on the one node that works the batch) that iterates matching workflows and applies the batch operation to each one, tracking progress. Lives in edge because it depends on `VisibilityApi` and `WorkflowService`.
 - **VisibilityQuery**: A string query used by `list_workflow_executions` to find matching workflow executions.
 - **Upstream_Proto**: The Temporal API protobuf definitions at version 1.43.0.
-- **CancellationFlag**: A `CancellationToken` (from `tokio_util`) checked between iterations by the BatchExecutionEngine to support cooperative stop.
 
 ## Requirements
 
@@ -38,7 +35,7 @@ Currently all 4 handler stubs exist in `tokeira-edge/src/grpc/workflow_service.r
 
 ## Phase 1: Batch Operation Store and Start Handler
 
-### Requirement 1: BatchOperationStore — In-Memory Batch Operation Storage
+### Requirement 1: BatchOperationStore — Batch Operation Storage
 
 **User Story:** As a Tokeira developer, I want to store batch operation entries per (namespace_id, job_id), so that batch operation handlers have a backing store for state and progress tracking.
 
@@ -48,7 +45,7 @@ Currently all 4 handler stubs exist in `tokeira-edge/src/grpc/workflow_service.r
 2. THE BatchOperationStore SHALL be safe for concurrent access from multiple gRPC handler threads and background engine tasks.
 3. WHEN a batch operation entry does not exist for a (namespace_id, job_id) pair, THE BatchOperationStore SHALL return a `NOT_FOUND` error for describe, stop, and list-by-id operations.
 4. WHEN a `start` call is made with a job_id that already exists in the namespace, THE BatchOperationStore SHALL return an `ALREADY_EXISTS` error.
-5. THE BatchOperationStore SHALL support atomic updates to progress counters (total_operation_count, complete_operation_count, failure_operation_count) from the background engine task.
+5. THE BatchOperationStore SHALL apply the progress of a page (the complete and failure counts, and where the next page begins) in one write, and only for the node that works the batch.
 
 ### Requirement 2: start_batch_operation Handler
 
@@ -62,7 +59,7 @@ Currently all 4 handler stubs exist in `tokeira-edge/src/grpc/workflow_service.r
 4. WHEN no operation variant is set in the request, THE handler SHALL return `INVALID_ARGUMENT`.
 5. WHEN a batch operation with the same job_id already exists in the namespace, THE handler SHALL return `ALREADY_EXISTS`.
 6. WHEN the request is valid, THE handler SHALL spawn a BatchExecutionEngine background task for the new batch operation.
-7. THE handler SHALL store the `reason`, `identity` (from the request metadata), and `max_operations_per_second` alongside the batch operation entry.
+7. THE handler SHALL store the `reason` and `identity` (from the request) alongside the batch operation entry.
 8. WHEN the operation variant is `signal_operation`, THE handler SHALL store the signal name and input payloads from the `BatchOperationSignal` message. The `header` field is dropped at translation time — it is not stored or delivered. The kernel `SignalRequest` has no header field. This is documented in UNSUPPORTED_FIELDS.md.
 9. WHEN the operation variant is `termination_operation`, THE handler SHALL store the termination details from the `BatchOperationTermination` message.
 10. WHEN the operation variant is `reset_operation`, THE handler SHALL translate the `BatchOperationReset` message into a `BatchResetTarget` enum preserving the supported target variants: `WorkflowTaskId(i64)`, `FirstWorkflowTask`, `LastWorkflowTask`, `BuildId(String)`. The `reset_reapply_type`, `current_run_only`, and `reset_reapply_exclude_types` fields are not supported and are documented in UNSUPPORTED_FIELDS.md. The engine resolves the concrete `fork_event_id` per-workflow at dispatch time.
@@ -99,7 +96,7 @@ Currently all 4 handler stubs exist in `tokeira-edge/src/grpc/workflow_service.r
 7. WHEN the operation type is `Reset`, THE BatchExecutionEngine SHALL resolve the concrete `fork_event_id` for each matching workflow by reading that exact workflow execution's history (including `run_id` when present), then call `WorkflowService::reset_workflow_batch_internal` with the exact `WorkflowExecutionRef`, resolved `fork_event_id`, and `reason`.
 8. WHEN an individual operation succeeds, THE BatchExecutionEngine SHALL increment `complete_operation_count` in the store entry.
 9. WHEN an individual operation fails, THE BatchExecutionEngine SHALL increment `failure_operation_count` in the store entry and continue processing remaining workflows. Which failures are retried first, and which answers count as success, is specified in `.kiro/specs/v132-batch-operations-and-workers/` (Requirement 5).
-10. THE BatchExecutionEngine SHALL update `total_operation_count` in the store entry to reflect the total number of workflows discovered (from visibility query pagination or explicit list length).
+10. THE BatchExecutionEngine SHALL set `total_operation_count` in the store entry to the number of workflows that match when the batch begins (from a visibility count or the explicit list's length). A completed batch reports the number it processed instead.
 
 ### Requirement 5: Batch Execution Engine — Completion and Rate Limiting
 
@@ -109,8 +106,7 @@ Currently all 4 handler stubs exist in `tokeira-edge/src/grpc/workflow_service.r
 
 1. WHEN all matching workflows have been processed, THE BatchExecutionEngine SHALL set the batch operation state to `Completed` and record `close_time` as the current timestamp.
 2. WHEN the BatchExecutionEngine encounters an unrecoverable error during visibility query iteration (not an individual operation failure), THE BatchExecutionEngine SHALL set the batch operation state to `Failed` and record `close_time`.
-3. WHEN `max_operations_per_second` is set to a positive value, THE BatchExecutionEngine SHALL limit the rate of individual operation invocations to that value.
-4. WHEN `max_operations_per_second` is zero or unset, THE BatchExecutionEngine SHALL apply a default rate limit to prevent system overload.
+3. THE BatchExecutionEngine SHALL begin at most 50 operations a second, whatever `max_operations_per_second` says, as `.kiro/specs/v132-batch-operations-and-workers/` (criteria 5.5 and 17.14–17.17) specifies.
 
 ### Requirement 6: Batch Execution Engine — Cooperative Stop
 
@@ -118,9 +114,9 @@ Currently all 4 handler stubs exist in `tokeira-edge/src/grpc/workflow_service.r
 
 #### Acceptance Criteria
 
-1. THE BatchExecutionEngine SHALL check the CancellationFlag between processing individual workflows.
-2. WHEN the CancellationFlag is set, THE BatchExecutionEngine SHALL stop processing further workflows, set the batch operation state to `Completed`, and record `close_time`.
-3. WHEN the CancellationFlag is set, THE BatchExecutionEngine SHALL NOT roll back operations that have already been applied to individual workflows.
+1. WHEN a batch operation is stopped, THE BatchExecutionEngine SHALL begin no further operation later than about one second after that, whichever node took the stop.
+2. WHEN a batch operation is stopped, its state SHALL be `Failed` and its `close_time` recorded, from the stop itself on.
+3. WHEN a batch operation is stopped, THE BatchExecutionEngine SHALL NOT roll back operations that have already been applied to individual workflows.
 
 ---
 
@@ -132,9 +128,9 @@ Currently all 4 handler stubs exist in `tokeira-edge/src/grpc/workflow_service.r
 
 #### Acceptance Criteria
 
-1. WHEN the `stop_batch_operation` endpoint is called with a valid namespace and job_id for a batch operation in `Running` state, THE handler SHALL set the CancellationFlag for that operation and return a successful response.
+1. WHEN the `stop_batch_operation` endpoint is called with a valid namespace and job_id for a batch operation in `Running` state, THE handler SHALL record it as stopped and return a successful response.
 2. WHEN the batch operation does not exist, THE handler SHALL return `NOT_FOUND`.
-3. WHEN the batch operation is already in a terminal state (`Completed` or `Failed`), THE handler SHALL return a successful response (idempotent stop).
+3. WHEN the batch operation is already in a terminal state (`Completed` or `Failed`), THE handler SHALL return `NOT_FOUND` "workflow execution already completed" (`service/history/consts/const.go:50-51 @ v1.32.0`).
 4. THE handler SHALL store the `reason` and `identity` from the stop request in the batch operation entry.
 
 ### Requirement 8: describe_batch_operation Handler
@@ -145,7 +141,7 @@ Currently all 4 handler stubs exist in `tokeira-edge/src/grpc/workflow_service.r
 
 1. WHEN the `describe_batch_operation` endpoint is called with a valid namespace and job_id, THE handler SHALL return the operation type, job_id, state, start_time, close_time, total_operation_count, complete_operation_count, failure_operation_count, identity, and reason.
 2. WHEN the batch operation does not exist, THE handler SHALL return `NOT_FOUND`.
-3. WHILE the batch operation is in `Running` state, THE handler SHALL return the current progress counts reflecting operations processed so far.
+3. WHILE the batch operation is in `Running` state, THE handler SHALL return the progress counts of the pages finished so far.
 4. WHEN the batch operation is in a terminal state, THE handler SHALL return the final progress counts and `close_time`.
 
 ### Requirement 9: list_batch_operations Handler

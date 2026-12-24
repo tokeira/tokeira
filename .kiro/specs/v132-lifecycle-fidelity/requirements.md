@@ -59,8 +59,8 @@ not the kernel), the design says so explicitly.
 - D5 (`v132-nexus`) owns the `__temporal_system` Nexus endpoint, signal-with-start
   from a workflow, and update completion callbacks. D4 (`v132-worker-deployments`)
   owns versioning-override semantics; D6 consumes one deprecated-field rule from it.
-  D3 (`v132-visibility-query-converter`) owns the visibility converter; D6 owns the
-  schedule list filter, which is a separate parser.
+  The schedule list filter shares the parser and literal checks from
+  `v132-visibility-query-converter` and evaluates the result on schedules.
 
 ## Glossary
 
@@ -92,10 +92,15 @@ not the kernel), the design says so explicitly.
 - **Manual_Action**: a schedule action produced by a backfill or an immediate trigger,
   as opposed to a spec-driven action (`service/worker/scheduler/workflow.go:750-753,
   727 @ v1.32.0`).
-- **Catchup_Window**: the resolved value Temporal describes: default 365 days when
-  unset or non-positive, at least 10 seconds otherwise
-  (`chasm/lib/scheduler/spec_processor.go:243-249`, `config.go:87-95 @ v1.32.0`;
-  V1 `workflow.go:1333-1342`).
+- **Catchup_Window**: the resolved value Temporal's default, workflow-backed
+  scheduler stores and describes: 365 days when unset, and otherwise the window set
+  but at least 10 seconds, so a zero or negative window becomes 10 seconds
+  (`getCatchupWindow`, `service/worker/scheduler/workflow.go:201-202, 1333-1342`;
+  resolved on start and update by `ensureFields`, `:260, 411-413, 1009 @ v1.32.0`).
+  The CHASM scheduler gives a zero or negative window 365 days instead
+  (`chasm/lib/scheduler/spec_processor.go:242-249 @ v1.32.0`); it is not the default
+  (`history.enableCHASMSchedulerCreation` is off,
+  `common/dynamicconfig/constants.go:3159-3164 @ v1.32.0`).
 - **Override_Bridge**: the conformance dynamic-config bridge
   (`crates/tokeira-conformance`, `.kiro/specs/conformance-config-override/`); a key is
   `Wired` when the bridge delivers it to a typed consult site.
@@ -127,8 +132,9 @@ not the kernel), the design says so explicitly.
 - Schedules: Manual_Actions bypass pause, remaining-actions, and catchup; paused
   schedules keep reconciling; list entries are capped; `ScheduleId` supports the
   full operator set; the resolved Catchup_Window is described; pause-on-failure keys
-  on failure and timeout only; `state_size_bytes` is positive; the three schedule
-  search attributes are queryable; interval and phase durations are validated.
+  on failure and timeout only. `state_size_bytes` is `0`. Registered attributes
+  take precedence over the four CHASM schedule fields, which otherwise read as
+  NULL. Interval and phase durations, time zones and request sizes are validated.
 - Reset surfaces `reset_run_id`, reapplies along the surviving chain, tolerates a
   deleted current run, and batch reset carries post-reset options.
 - Service error messages truncate at 4000 bytes.
@@ -204,8 +210,7 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
   starts (`:1107-1114`) and decrements `remaining_actions` for every start
   (`:1447-1449`); pause-on-failure fires on any completion (`:1252-1255`); the list
   memo copies `recent_actions` uncapped (`translate/schedule.rs:188-193`); the
-  catchup window is echoed raw (`:455-472`); `state_size_bytes` is `0`
-  (`:181, 499`); the schedule filter supports `=`, `IN`, `AND`, `OR` only
+  catchup window is echoed raw (`:455-472`); the schedule filter supports `=`, `IN`, `AND`, `OR` only
   (`crates/tokeira-projection/src/filter.rs:60-71, 183-226`); durations are not
   validated (`translate/schedule.rs:808-812`); memo updates are rejected before size
   validation (`workflow_service.rs:2103-2110`); no request-id length check.
@@ -250,8 +255,8 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
 | `WorkflowExecutionStartedEventAttributes.memo` / `.search_attributes`, and the same fields on the continue-as-new and child-start events | absent when every value is nil (`historybuilder/event_factory.go:73-74, 498-499, 872-873`; `common/payload/payload.go:97-131`) | omit |
 | `DescribeWorkflowExecutionResponse.workflow_execution_info.memo` / `.search_attributes` | always present, possibly empty (`describeworkflow/api.go:254-259`) | keep present; drop nil entries |
 | `ScheduleListEntry.info.recent_actions`, `.future_action_times` | last 5 / first 5 (`scheduler/workflow.go:207-209, 1218`) | cap |
-| `DescribeScheduleResponse.schedule.policies.catchup_window` | resolved Catchup_Window (`scheduler.go:718-720`) | resolve |
-| `DescribeScheduleResponse.info.state_size_bytes` | positive approximate size (`scheduler.go:745`) | populate |
+| `DescribeScheduleResponse.schedule.policies.catchup_window` | resolved Catchup_Window (`service/worker/scheduler/workflow.go:411-413, 1333-1342`) | resolve |
+| `DescribeScheduleResponse.info.state_size_bytes` | `0` from the default, workflow-backed scheduler; only the CHASM scheduler fills it (`chasm/lib/scheduler/scheduler.go:745`; `service/frontend/workflow_handler.go:4405-4426, 4564-4566`) | keep `0` |
 | `DescribeWorkflowExecutionResponse.workflow_execution_info.search_attributes["TemporalPauseInfo"]` | `Workflow:<id>` and `Reason:<reason>` while the workflow is paused, `property:activityType=<type>` per paused activity (`mutable_state_impl.go:6955-6979`; built the same way at `:6431-6455 @ v1.31.0`) | no D6 change (Requirement 11): the workflow entries need a paused workflow, which production never has, and the paused path is fixed outside this campaign |
 
 ### Dynamic-config keys owned or consulted by D6
@@ -700,11 +705,35 @@ like `1.32.0`.
    `tests/schedule_test.go:4449-4507, 5070-5122`).
 2. WHEN a Manual_Action starts a workflow, THE `remaining_actions` counter SHALL NOT
    be decremented.
-3. WHEN a scheduled workflow completes, THE schedule SHALL update `recent_actions`
-   and clear `running_workflows` whether or not the schedule is paused
-   (`workflow.go:900-921`; `tests/schedule_test.go:4510-4512`).
-4. WHEN a backfill range is given, THE first matching time SHALL be inclusive of the
-   range start (`workflow.go:481-484`).
+3. WHEN a watcher or refresh observes a completed workflow, THE schedule SHALL
+   update its recent action and remove it from the running set even while paused.
+   WHEN a start enters the buffer or a refresh signal arrives, THE scheduler SHALL
+   refresh tracked workflows before deciding overlap. WHILE a start waits, THE
+   scheduler SHALL watch the first tracked workflow. WHEN a local lane commits
+   the end of that chain, THE scheduler SHALL wake at once, including when
+   its executor is busy. IF a notification finds the chain open or the read
+   fails, THEN THE executor SHALL register again before rechecking the chain.
+   A notification SHALL apply only to the subscription that requested it.
+   For example, if a start stops waiting and another start waits on the
+   same chain, a delayed notification leaves the new watch in place.
+   WHEN another node commits the close, THE scheduler SHALL observe it on the
+   next driver tick, within one tick interval (1 s by default). This is a
+   deliberate choice: the node that drives the schedule reads the chain from the
+   store, and holds no call open on the run's owner for as long as the run lasts.
+   Temporal polls the run's shard owner
+   (`service/worker/scheduler/activities.go:123-132,216-228`,
+   `service/worker/scheduler/workflow.go:1619-1639` and
+   `client/history/client_gen.go:662-679 @ v1.32.0`).
+   A closure during a search permit wait SHALL
+   be visible to the overlap decision for a newly admitted start. An idle tick
+   or an empty patch alone SHALL NOT refresh the running set. For example, Skip
+   starts the next action if the prior workflow has finished
+   (`service/worker/scheduler/workflow.go:836-844,879-921,1031-1037,1354-1399,1447-1458 @ v1.32.0`).
+4. WHEN a backfill range is given, THE scheduler SHALL search strictly after
+   the requested start minus one millisecond, through the end inclusive.
+   For example, on a schedule that runs every minute, a start half a
+   millisecond after noon includes noon. A start one millisecond after noon
+   excludes it (`service/worker/scheduler/workflow.go:479-495,578-589,708-711 @ v1.32.0`).
 5. WHEN buffered Manual_Actions are released, THE same bypass rules SHALL apply. A
    buffered action that is not a Manual_Action and is released while the schedule is
    paused or out of actions SHALL be dropped, not started
@@ -724,8 +753,13 @@ shaped as `1.32.0` does.
 #### Acceptance Criteria
 
 1. WHEN `ListSchedules` returns an entry, THE `info.recent_actions` SHALL be the last
-   5 actions and `info.future_action_times` the first 5 (`workflow.go:207-209, 1218`;
-   `tests/schedule_test.go:1810-1812`).
+   5 actions and `info.future_action_times` the first 5, and the search for them SHALL
+   ask for no more than 5 (`workflow.go:207-209, 1218-1219`;
+   `tests/schedule_test.go:1810-1812`). WHEN its `maximum_page_size` is unset, below 1
+   or over 1,000, THE page SHALL hold up to 1,000 schedules, with no error
+   (`workflow_handler.go:5101-5104`; `frontend.visibilityMaxPageSize`,
+   `common/dynamicconfig/constants.go:709-713 @ v1.32.0`). For example, a page size
+   of 0 or 5,000 lists up to 1,000 schedules.
 2. WHEN `UpdateSchedule` or `PatchSchedule` carries a `request_id` longer than 1000
    bytes, THE request SHALL fail `INVALID_ARGUMENT` `"RequestId length exceeds limit."`
    before any other check of the request; `PatchSchedule` first refuses a request
@@ -751,6 +785,42 @@ shaped as `1.32.0` does.
    separates them with one space. For example, an interval of 1 s and -1 ns fails
    `"Invalid schedule spec: interval is not a valid duration: proto: duration
    (seconds:1 nanos:-1) has seconds and nanos with different signs"`.
+   WHEN the wire durations pass, THE frontend SHALL parse calendars, excluded
+   calendars and cron strings in that order before checking structured ranges.
+   Create does this before checking the start action and update after it.
+   IF a string fails, THEN THE request SHALL fail `INVALID_ARGUMENT` with
+   `Invalid schedule spec: ` and the first failing entry's errors. A calendar
+   reports one fault per bad field in second, minute, hour, weekday, day of
+   month, month and year order, joined by a comma and space. For example,
+   `0 24 * * 8` gives `Invalid schedule spec: Hour is not in range [0-23], DayOfWeek is not in range [0-7]`
+   (`service/frontend/workflow_handler.go:3851-3861,4649-4662,6924-6942`,
+   `service/worker/scheduler/spec.go:143-214`,
+   `service/worker/scheduler/calendar.go:216-239,410-475 @ v1.32.0`).
+   WHEN parsing succeeds but a structured calendar has a range whose start is outside
+   its field, whose end is set and before the start or past the field, or whose step
+   is negative, or a comment over 200 bytes, THE request SHALL fail `INVALID_ARGUMENT`
+   `"Invalid schedule spec: invalid calendar spec: <faults>"`, listing every fault of
+   the first faulty calendar in field order, joined with `", "`; the fields run
+   second 0–59, minute 0–59, hour 0–23, day of month 1–31, month 1–12, year
+   2000–2100 and day of week 0–6, and a calendar parsed from a `calendar` or
+   `cron_string` entry is checked after the supplied structured calendars,
+   including its comment and its step as a signed 32-bit value. WHEN no calendar
+   fails, an interval under a second SHALL fail `"Invalid schedule spec: interval is
+   too small"`, a negative phase `"… phase is negative"` and a phase not under its
+   interval `"… phase cannot be greater than Interval"`. Structured exclusions skip
+   these range and comment checks (`canonicalizeSpec`, `validateStructuredCalendar`, `validateInterval`,
+   `service/worker/scheduler/spec.go:199-270`; `workflow_handler.go:6935-6938
+   @ v1.32.0`). For example, an hour range from 25 to 26 with a step of -1 fails
+   `"Invalid schedule spec: invalid calendar spec: Hour Start is not in range [0-23],
+   Hour End is before Start or not in range [0-23], Hour has invalid Step"`. WHEN the
+   calendars and intervals pass and the spec carries no zone data, a time zone name
+   Go's `time.LoadLocation` cannot load SHALL fail `INVALID_ARGUMENT`
+   `"Invalid schedule spec: time: invalid location name"` when it holds `..` or
+   starts with `/` or `\`, and `"Invalid schedule spec: unknown time zone <name>"`
+   when no zone database holds it; an empty name, `UTC` and `Local` load
+   (`NewCompiledSpec`, `loadTimezone`, `service/worker/scheduler/spec.go:77-87,
+   272-286`; `cmd/server/main.go:10 @ v1.32.0`). For example, `Mars/Olympus` fails
+   `"Invalid schedule spec: unknown time zone Mars/Olympus"`.
 6. WHEN `CreateSchedule`'s scheduler workflow ID, `temporal-sys-scheduler:` followed by
    the `schedule_id`, is longer than 1000 bytes, THE request SHALL fail
    `INVALID_ARGUMENT` `"WorkflowId exceeds maximum allowed length (<length>/1000)"`,
@@ -777,18 +847,71 @@ shaped as `1.32.0` does.
    workflow type is reported.
 8. THE schedule requests SHALL make their checks in `1.32.0`'s order, after the
    namespace resolves. `CreateSchedule`: the scheduler workflow ID, the `request_id`,
-   the spec's durations, then the start action (`workflow_handler.go:3812-3863`).
-   `UpdateSchedule`: the `request_id`, the start action, the spec's durations, the size
-   of the memo and the action's input together against `limit.blobSize.error`, then the
-   memo rejection; an update without a start action fails the size check with
-   `INVALID_ARGUMENT` `"Only StartWorkflow action is supported for schedules"`
-   (`:4629-4697, 6880-6892`). `PatchSchedule`: the patch, the `request_id`, the pause
+   the spec's durations, ranges and time zone, the start action including its search
+   attributes (`service/frontend/workflow_handler.go:3827-3861, 3971-3978 @ v1.32.0`),
+   the schedule's search attributes (`:3641-3655`), the remaining action count, then
+   the size of the scheduler workflow's input against `limit.blobSize.error`, which
+   history checks as it starts that workflow: one `binary/protobuf` payload holding
+   the schedule with its spec in canonical form, the initial patch, and a state
+   naming the namespace, its ID, the schedule ID and the first conflict token
+   (`:3666-3680`; `service/history/api/create_workflow_util.go:233-245, 310-318`),
+   and last the scheduler workflow's memo, the request's memo with the schedule's
+   list view under `ScheduleInfo`, against `limit.memoSize.error`, failing
+   `INVALID_ARGUMENT` `"Memo size exceeds limit."` (`:3681-3682, 6997-7016`;
+   `create_workflow_util.go:247-260`). The time zone's data, when set, SHALL load as
+   Go's `LoadLocationFromTZData` loads it, or the request fails `INVALID_ARGUMENT`
+   `"Invalid schedule spec: malformed time zone information"`
+   (`service/worker/scheduler/spec.go:272-275`). Each size SHALL be measured as Go
+   writes the message: a calendar parsed from text in the form `makeRange` gives it
+   (`service/worker/scheduler/calendar.go:409-500`), and each map entry with its key
+   and value, even when empty. For example, a create with 1,000 `0 0 * * *` cron
+   strings is accepted at the limit, as `1.32.0` accepts it.
+   `UpdateSchedule`: the `request_id`, the start action including its search
+   attributes, the spec's durations, ranges and time zone, the schedule's search
+   attributes (`service/frontend/workflow_handler.go:4643-4669 @ v1.32.0`), the size
+   of the memo and the action's input together against
+   `limit.blobSize.error`, the memo rejection, then the size of the update the
+   scheduler workflow is signalled with against `limit.blobSize.error`: one
+   `binary/protobuf` payload holding the schedule with its spec in canonical form,
+   the conflict token read as a number, and the search attributes (`:4643-4698,
+   4732-4758, 6880-6892`). An update without a start action fails the first size
+   check with `INVALID_ARGUMENT` `"Only StartWorkflow action is supported for
+   schedules"`, and each size check fails `INVALID_ARGUMENT`
+   `"Blob data size exceeds limit."` (`common/util.go:120, 604-633`). No limit
+   applies to the number of calendars beyond these sizes. For example, a create
+   whose action input brings the scheduler's input one byte over 2 MiB is refused,
+   and one at 2 MiB is accepted. `PatchSchedule`: the patch, the `request_id`, the pause
    and unpause notes at most 1000 bytes each (`"Schedule notes exceeds limit."`), then
    the patch's size, encoded as one `binary/protobuf` payload and measured with a
    trigger's missing scheduled time set to now, against `limit.blobSize.error`
    (`:4779-4834`; `common/constants.go:50`; `common/sdk/converter.go:11-17`). For
    example, an update carrying a 1001-byte `request_id` and an over-limit memo fails
    `"RequestId length exceeds limit."`.
+9. WHEN a create or update sets search attributes, THE frontend SHALL check the
+   start action and schedule independently. For each map it SHALL resolve aliases,
+   enforce at most 100 keys, check names and registered types, then allow at most
+   2,048 data bytes per value and 40 KiB for the Go protobuf encoding of the
+   map with the client's custom keys. SQL visibility in v1.32.0 measures the
+   mapped field names such as `Keyword01` instead
+   (`common/searchattribute/mapper.go:200-216`, `common/namespace/namespace.go:365-371
+   @ v1.32.0`).
+   A create SHALL first set `TemporalNamespaceDivision` to `TemporalScheduler` on
+   the schedule alone. An update SHALL check exactly the supplied maps
+   (`service/frontend/workflow_handler.go:3641-3655, 3971-3978, 4664-4681`,
+   `chasm/lib/workflow/validator.go:126-146`, `common/searchattribute/validator.go:79-232`
+   and `common/dynamicconfig/constants.go:889-902 @ v1.32.0`). For example, a
+   schedule with 100 custom keys fails creation with `INVALID_ARGUMENT`
+   `"number of search attributes 101 exceeds limit 100"` but fits on update.
+10. IF actions are limited and the remaining count is negative, THEN a create
+    SHALL fail after attribute admission and before payload sizes with
+    `INVALID_ARGUMENT` `"Remaining actions cannot be negative when actions are limited."`
+    and create nothing. An otherwise valid update SHALL accept that count and
+    allow no scheduled start until corrected. Describe, triggers and backfills
+    SHALL remain available. Unless paused, the schedule SHALL expire seven days
+    after its last event if the count stays negative. For example, an update with
+    `remaining_actions = -1` yields no future actions, and setting it to 1 allows
+    the next start.
+
 ### Requirement 14: Schedule-id filter and schedule search attributes
 
 **User Story:** As an operator, I want `ListSchedules` and `CountSchedules` to accept
@@ -796,16 +919,71 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
 
 #### Acceptance Criteria
 
-1. WHEN a schedule query compares `ScheduleId` with `=`, `!=`, `IN`, `NOT IN`,
+1. WHEN the namespace registers `ScheduleId` or `SchedulePaused`, THE filter
+   SHALL use that attribute's registered type and its value on each schedule.
+   A missing value is NULL. For example, with an integer `ScheduleId` and a
+   keyword `SchedulePaused`, `ScheduleId = 5 AND SchedulePaused = 'hold'`
+   matches a schedule that sets both values, regardless of its ID and pause
+   flag. WHEN either name is unregistered, THE filter SHALL use the schedule's
+   ID as a keyword or its pause flag as a Boolean, respectively.
+   `TemporalSchedulePaused` always reads the pause flag
+   (`common/persistence/visibility/store/query/resolve.go:52-78`,
+   `common/searchattribute/mapper.go:235-242` and
+   `service/worker/scheduler/schedule_id_query_rewriter.go:98-108,132-140,155-160 @ v1.32.0`).
+   WHEN a schedule query compares the schedule's ID with `=`, `!=`, `IN`, `NOT IN`,
    `STARTS_WITH`, `NOT STARTS_WITH`, `IS NULL`, or `IS NOT NULL`, THE filter SHALL
    evaluate it exactly (`service/worker/scheduler/schedule_id_query_rewriter.go:29-74,
-   98-135, 146-150 @ v1.32.0`; `tests/schedule_test.go:2235-2364`).
+   98-140, 155-160 @ v1.32.0`).
 2. WHEN a schedule query references `ScheduleNextActionTime`,
-   `ScheduleRunningWorkflowCount`, or `ScheduleBufferedStartsCount`, THE filter SHALL
-   evaluate it against the schedule's live values (`chasm/lib/scheduler/scheduler.go:75-86,
-   1012`; `tests/schedule_test.go:5157-5236, 5460-5525`).
-3. IF a query uses an unsupported field or operator, THEN THE request SHALL fail
-   `INVALID_ARGUMENT` as today.
+   `ScheduleIdleCloseTime`, `ScheduleRunningWorkflowCount`, or
+   `ScheduleBufferedStartsCount`, THE filter SHALL use the registered custom
+   type and value if the namespace registers that name. For example, a
+   keyword `ScheduleRunningWorkflowCount = 'busy'` matches a schedule that
+   sets that value. An absent value is NULL
+   (`common/searchattribute/sadefs/constants.go:299-322` and
+   `common/persistence/visibility/store/query/resolve.go:52-58 @ v1.32.0`).
+   WHEN the name is unregistered, THE filter SHALL validate the built-in
+   type and read NULL without searching any spec.
+   `1.32.0` routes list and count through the CHASM scheduler's query path by
+   default, which maps the four names to generic columns, and its default,
+   workflow-backed scheduler never writes those columns
+   (`service/frontend/workflow_handler.go:3895-3902, 5137-5246`;
+   `common/dynamicconfig/constants.go:3174-3179`;
+   `chasm/lib/scheduler/scheduler.go:75-86`, `library.go:65-71`;
+   `service/worker/scheduler/workflow.go:1223-1268, 1296-1308`;
+   `schema/postgresql/v12/visibility/schema.sql:95-100 @ v1.32.0`). THE filter SHALL
+   judge a query as SQL visibility does, with three-valued logic: a comparison,
+   `IN`, `BETWEEN` or `STARTS_WITH` on NULL is unknown, `NOT` of unknown is unknown,
+   `AND` and `OR` combine unknown as SQL does, `IS NULL` is true and `IS NOT NULL`
+   false, and a schedule matches only when the whole query is true
+   (`common/persistence/visibility/store/sql/query_converter.go:86-160, 252-263`).
+   `NOT` SHALL negate any condition. WHEN a schedule query is admitted, THE
+   list and count operations SHALL evaluate the validated expression with
+   the same operators and decoded literals. For example, for an integer
+   attribute `Rank`, `Rank NOT BETWEEN 1 AND 7` matches 8 and excludes both
+   7 and a missing value
+   (`common/persistence/visibility/store/query/converter.go:326-347,438-464`
+   and `common/persistence/visibility/store/sql/query_converter.go:228-249 @ v1.32.0`).
+   With no custom registrations, `ScheduleRunningWorkflowCount = 0`, `NOT ScheduleRunningWorkflowCount = 0` and
+   `ScheduleNextActionTime > '2026-01-01T00:00:00Z'` match no schedule,
+   `ScheduleNextActionTime IS NULL` matches every schedule, and
+   `ScheduleBufferedStartsCount > 0 OR TemporalSchedulePaused = true` matches the
+   paused ones. The CHASM leaves `TestScheduleNextActionTimeVisibility` and
+   `TestScheduleCountsVisibility` (`tests/schedule_test.go:5154-5234, 5453-5536`),
+   which create their schedules on the CHASM scheduler and expect live values, are
+   Registry_Skips: `1.32.0`'s default scheduler publishes none of the four.
+3. IF a query uses a literal or operator incompatible with the resolved type
+   of any field, THEN list and count SHALL return `INVALID_ARGUMENT` with the
+   converter's message. WHEN a `KeywordList` comparison uses an operator other
+   than `=`, `!=`, `IN` or `NOT IN`, THE converter SHALL refuse it with the
+   operator and attribute name. `IS NULL` and `IS NOT NULL` are valid null tests.
+   For example, `Tags > 'a'` fails with `invalid query: operation is not supported: operator '>' not supported for KeywordList type search attribute 'Tags'`.
+   IF a `KeywordList` comparison includes a non-text literal, THEN THE converter SHALL
+   report the first invalid value before checking the operator. For example,
+   `Tags > 3` fails with `invalid query: invalid expression: invalid value type for search attribute Tags of type KeywordList: 3 (type: int64)`.
+   A range such as `Tags BETWEEN 1 AND 2` fails on the field type first
+   (`common/persistence/visibility/store/query/converter.go:117-122,401-451,531-543,655-662,696-701`
+   and `common/persistence/visibility/store/query/errors.go:34-50 @ v1.32.0`).
 4. IF a schedule query names a reserved field, THEN `ListSchedules` and
    `CountSchedules` SHALL fail `INVALID_ARGUMENT`
    `invalid query filter for schedules: cannot filter on "<name>"`. A reserved field is
@@ -814,13 +992,13 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    `common/searchattribute/sadefs/constants.go:186-193, 299-311 @ v1.32.0`). For
    example, `ExecutionDuration > '1s'` and `TemporalScheduleId = 'nightly'` are both
    refused, and `TemporalSchedulePaused = true` is accepted
-   (`tests/schedule_test.go:1135-1140`). A malformed predicate anywhere in the query is
-   refused as unsupported first, as v1.32.0 resolves every name before it checks any.
+   (`tests/schedule_test.go:1135-1140`). Syntax and conversion errors take
+   precedence over reservation.
 5. IF a schedule query names a field that resolves to no search attribute, THEN
    `ListSchedules` and `CountSchedules` SHALL fail `INVALID_ARGUMENT`
    `invalid query: invalid search attribute: <name>`, before any name is checked for
    reservation. A name resolves when it is a system or predefined search attribute, a
-   custom search attribute the namespace registers, `ScheduleId` or
+   custom search attribute the namespace registers, a CHASM scheduler field, `ScheduleId` or
    `TemporalScheduleId`, or one of these once the `Temporal` prefix is added or removed
    (`common/persistence/visibility/store/query/resolve.go:13-85`,
    `common/persistence/visibility/store/query/errors.go:22, 34-36 @ v1.32.0`). For
@@ -829,7 +1007,36 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    `ExecutionDuration > '1s' AND Foo = 'x'` is refused for `Foo`; and
    `CustomKeywordField = 'x'` is accepted once the namespace registers
    `CustomKeywordField`. A deployment without a search-attribute registry refuses no
-   name as unknown.
+   name as unknown. WHERE there is no registry, THE filter SHALL use the
+   stored custom value of `ScheduleId` or `SchedulePaused` when present and
+   the schedule's own ID or pause flag otherwise. For example, an integer
+   value of 5 matches `ScheduleId = 5`.
+6. WHEN list or count compares a custom `KeywordList`, THE filter SHALL match
+   `=` on exact membership and `IN` on any common element. THE filter SHALL
+   negate those results for `!=` and `NOT IN`. A present empty list matches both
+   negative tests. A missing value makes all four tests unknown. For example,
+   `Tags NOT IN ('red', 'blue')` includes an empty list and excludes both a
+   missing field and a list containing `blue`
+   (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-81,212-246 @ v1.32.0`).
+   WHEN create or update supplies a keyword list on the schedule or its start
+   action, THE stored attributes SHALL keep `[ ]` as a present empty list and
+   omit the key for exact `[]` and `null`. Describe retains authored clears
+   on the action (`common/payload/payload.go:90-95` and
+   `common/searchattribute/sadefs/encode_value.go:65-66,110-123 @ v1.32.0`).
+7. IF a schedule query is malformed, THEN list and count SHALL return
+   `INVALID_ARGUMENT` with the parser's diagnostic. For example, `ScheduleId =`
+   gives `invalid query: malformed SQL query: syntax error at position 40`.
+   WHEN a query includes `GROUP BY` or `ORDER BY`, THE converter SHALL
+   validate the clause before the scheduler wraps the condition. For example,
+   `GROUP BY ScheduleId` fails with
+   `invalid query: operation is not supported: 'GROUP BY' clause is not supported for search attribute ScheduleId`.
+   A clause that reaches the parenthesized condition fails at its keyword.
+   For example, `ORDER BY ScheduleId` gives
+   `invalid query: malformed SQL query: syntax error at position 213 near 'order'`
+   (`common/persistence/visibility/store/query/converter.go:238-254,286-321`,
+   `common/persistence/visibility/store/query/errors.go:18-23,34-36`,
+   `service/worker/scheduler/schedule_id_query_rewriter.go:53-70` and
+   `service/frontend/workflow_handler.go:5169-5192 @ v1.32.0`).
 
 ### Requirement 15: Schedule describe fidelity
 
@@ -851,11 +1058,22 @@ state size described as `1.32.0` describes them.
    Tokeira writes the workflow-backed scheduler's note. For example, run `wf-1` failing
    with the message `boom` pauses the schedule with the note
    `"paused due to workflow failure: wf-1: boom"`.
-3. WHEN a schedule is described, THE `policies.catchup_window` SHALL be the resolved
-   Catchup_Window (`spec_processor.go:243-249`; `tests/schedule_test.go:454-503`).
-4. WHEN a schedule is described, THE `info.state_size_bytes` SHALL be a positive
-   deterministic approximation of the stored state (`scheduler.go:745`;
-   `tests/schedule_test.go:2861-2903`).
+3. WHEN a schedule is created or updated, THE scheduler SHALL store the resolved
+   Catchup_Window, measure spec actions against it, and describe it; a patch SHALL
+   leave it unchanged. An unset window SHALL resolve to 365 days and any set window
+   under 10 seconds, zero and negative included, to 10 seconds
+   (`service/worker/scheduler/workflow.go:260, 411-413, 465-518, 1009, 1333-1342
+   @ v1.32.0`). For example, windows of 0, −1 s and 5 s each describe as 10 s, and
+   1 hour as 1 hour. The CHASM leaves that expect 365 days for zero and negative
+   windows (`tests/schedule_test.go:404-427, 454-503 @ v1.32.0`) are Registry_Skips:
+   v1.32.0's default scheduler raises the window to 10 s.
+4. WHEN a schedule is described, THE `info.state_size_bytes` SHALL be `0`, as the
+   default, workflow-backed scheduler describes it: only the CHASM scheduler fills
+   the field (`chasm/lib/scheduler/scheduler.go:745`;
+   `service/frontend/workflow_handler.go:4405-4426, 4564-4566 @ v1.32.0`). The CHASM
+   leaf `TestScheduleCHASM/TestStateSizeBytesReported`
+   (`tests/schedule_test.go:423, 2861-2903`), which expects a positive size, is a
+   Registry_Skip.
 5. WHEN a scheduled run continues-as-new or is reset, THE schedule SHALL track the
    successor run for overlap and completion. The V1 scheduler watches a started
    workflow by its id and first execution run id, so it follows the latest run of the
@@ -865,22 +1083,64 @@ state size described as `1.32.0` describes them.
    schedule drains as continued-as-new runs complete, and that completing a reset run
    completes the original action (`tests/schedule_test.go:443, 1549-1672, 2536, 2566,
    2605-2612, 2733, 2778-2785`).
+   WHEN CancelOther or TerminateOther targets a tracked workflow, THE scheduler
+   SHALL send the workflow ID and the first execution run ID of the chain it
+   started. For example, if A continues as B, cancellation targets B. IF the
+   workflow ID belongs to a new chain, THEN THE scheduler SHALL leave it alone.
+   THE buffered start SHALL wait for observed closure even if the request fails
+   (`service/worker/scheduler/activities.go:233-275` and
+   `service/worker/scheduler/workflow.go:1436-1458,1643-1677 @ v1.32.0`).
 6. WHEN a schedule is described, THE `info.running_workflows` SHALL list only the
    tracked workflows whose latest run is still running and belongs to the chain the
    schedule started; a workflow that is not found is left out and one that cannot be
    read is kept (`service/frontend/workflow_handler.go:4516-4533 @ v1.32.0`). For
    example, describing a schedule right after its last backfilled run completes lists
-   no running workflow, though the scheduler records the completion on its next tick
-   (`tests/schedule_test.go:4508-4514`).
+   no running workflow. WHEN describe filters out a run, THE frontend SHALL
+   wake the scheduler immediately and return the snapshot without waiting for
+   refresh (`service/frontend/workflow_handler.go:4535-4550` and
+   `service/worker/scheduler/workflow.go:789-790,1031-1037 @ v1.32.0`).
 7. WHEN a calendar's `second`, `minute` or `hour` is `*` or a stepped range such as
    `*/6`, THE calendar SHALL span the field's whole range (0–59, 0–59, 0–23); an empty
    field means 0 (`service/worker/scheduler/calendar.go:226-228 @ v1.32.0`). For
    example, `{second: "7", minute: "*", hour: "*"}` fires at second 7 of every minute.
+   A structured calendar's field other than the year that lists no range SHALL match
+   no value, so the calendar never fires, and an empty year SHALL match every year
+   (`makeBitMatcher`, `makeYearMatcher`, `calendar.go:82-93, 344-368 @ v1.32.0`). For
+   example, a structured calendar for noon on 1 January with no day of week never
+   fires.
+   WHEN a client supplies calendar or cron strings, THE scheduler SHALL return
+   their compiled calendars and intervals on describe and list, with no source
+   strings. Five fields start at minute and end at weekday, six add a year,
+   and seven also prepend seconds. An empty or wildcard year matches every
+   year and returns no ranges. Explicit years run from 2000 through 2100.
+   Month names accept at least three letters and weekday names at least two,
+   ignoring case. For example, `5 3 1 Sep 7 2100 # check` selects second zero,
+   minute five, hour three, September first and Sunday in 2100, with comment
+   `check`. A single value returns equal start and end, with a default step of
+   one (`service/worker/scheduler/calendar.go:216-302,410-542`,
+   `service/worker/scheduler/spec.go:113-140`,
+   `service/frontend/workflow_handler.go:4562,6957 @ v1.32.0`).
+   WHEN a cron string uses a descriptor, THE scheduler SHALL expand
+   `@annually`, `@yearly`, `@monthly`, `@weekly`, `@daily`, `@midnight` or
+   `@hourly` to a calendar. `@every` SHALL append an interval with its optional
+   phase and discard its zone and comment. For example, `@every 1.5d/2h`
+   describes 36 hours with a two-hour phase (`service/worker/scheduler/calendar.go:262-342`,
+   `common/primitives/timestamp/parse_duration.go:12-33 @ v1.32.0`).
+   WHEN calendar cron strings specify `TZ=` or `CRON_TZ=`, THE scheduler SHALL
+   copy the agreed nonempty zone to the spec. IF the cron zones differ,
+   including an absent zone, or a nonempty cron zone conflicts with a named
+   zone or supplied zone data, THEN THE request SHALL fail `INVALID_ARGUMENT`
+   with `Invalid schedule spec: conflicting timezone names`. For example,
+   `TZ=UTC @hourly` and `@daily` conflict
+   (`service/worker/scheduler/spec.go:167-197 @ v1.32.0`).
 8. WHEN a schedule has been idle for 7 days since its last event, THE schedule SHALL be
-   removed: describe answers `NOT_FOUND` `schedule not found`, list and count leave it
+   removed unless the first pending backfill resolves to AllowAll
+   (`service/worker/scheduler/workflow.go:874-877,1679-1691 @ v1.32.0`). Describe answers
+   `NOT_FOUND` `schedule not found`, list and count leave it
    out, and its ID is free for a new schedule. A schedule is idle unless it is paused,
    or it may still take a scheduled action (it is not out of remaining actions) and its
-   spec has a time still to come. Its last event is the latest of its newest recent
+   spec has a time still to come before the end of 2100 (Requirement 27.7). Its last
+   event is the latest of its newest recent
    action's actual time, its create time and its update time; an update moves it, a
    trigger or a backfill moves it through the action it takes, and a pause or unpause
    on its own does not. A buffered action or a running workflow does not keep it, and
@@ -1562,11 +1822,24 @@ Temporal keeps, so I can diagnose a failed attempt from its recorded cause.
    twenty causes below the original failure. Four bytes leave no cause.
    Five bytes keep the cause with one byte for its text, even if it keeps
    no fields (`common/failure/failure.go:48-55,86-90 @ v1.32.0`).
+5. WHEN a limit measures a protobuf payload, memo or failure, THE server
+   SHALL count both fields of every map entry, including empty keys and
+   values, and the length prefixes of all enclosing messages. This applies
+   to requests, worker replies, commands, updates and activity retries.
+   For example, an empty metadata value contributes a tag and a zero
+   length. If those bytes take a failure from 4,095 to 4,097 bytes, a
+   retry stores the server failure
+   (`service/history/api/create_workflow_util.go:232-260,310-319`,
+   `service/history/workflow/update/registry.go:418-430` and
+   `service/history/workflow/mutable_state_impl.go:7111-7131 @ v1.32.0`,
+   `google.golang.org/protobuf/internal/impl/codec_map.go:92-112` at v1.36.11).
 
-### Requirement 27: Bound the search for a schedule's next time
+### Requirement 27: Bound the next-time search for schedules and workflow cron
 
 **User Story:** As a schedule owner, I want a clear error when exclusions
 prevent the scheduler from finding a next time, so I can fix the spec.
+As a workflow author, I want a workflow's own cron to reach a leap day
+several years away and to end the chain when there is no next time.
 
 For example, a calendar that includes and excludes every second can be
 created or supplied in an update. Asking for matching times in the next
@@ -1603,10 +1876,14 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    succeeds, THE scheduler SHALL search again on the next tick even if the
    spec is unchanged. A pause or unpause through `PatchSchedule` preserves
    the stop (`service/worker/scheduler/workflow.go:426-430,508-517,593-596,611-628,995-1011,1679-1691 @ v1.32.0`).
-5. WHEN describe searches for future actions, THE response SHALL include only
-   times found before the limit, empty if the first search fails, with no
-   invalid-schedule error (`chasm/lib/scheduler/generator.go:98-114` and
-   `chasm/lib/scheduler/scheduler.go:723-739 @ v1.32.0`).
+5. WHEN automatic search reaches the exclusion limit or the end of the
+   calendar, THE scheduler SHALL answer describe and list from the held
+   times after the last processed time, without another search or an
+   invalid-schedule error. Missed and unprocessed times before the stop
+   remain visible whether active or paused. For example, if the last
+   twelve times all missed the catchup window, describe shows the first
+   ten and list the first five. A stop before any time gives an empty list
+   (`service/worker/scheduler/workflow.go:206-209,578-596,1107-1155,1219 @ v1.32.0`).
 6. WHEN a search for the next scheduled or backfill action reaches a
    threshold, THE scheduler SHALL report one outcome for that search.
    A hard stop increments `schedule_compute_limit_exceeded` only. A search
@@ -1623,6 +1900,306 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    third hits the limit produce two warnings and one exceeded count
    (`service/worker/scheduler/workflow.go:246-250,578-596,611-628,1107-1125,1152-1155,1173-1189`
    and `common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0`).
+7. WHEN describe (ten times), a list entry (five), or the idle check (one,
+   Requirement 15.8) asks for
+   a schedule's next times, THE search SHALL run, whether or not the spec has
+   exclusions, until it has them or reaches the spec's end or the end of 2100. A
+   calendar time SHALL lie in 2100 or before both in the calendar's zone and in UTC,
+   and any next time's UTC year SHALL be 2100 or before; both bounds SHALL be tested
+   on the nominal time, before jitter, so jitter may carry the last time into 2101.
+   THE scheduler SHALL add a deterministic whole number of milliseconds below
+   the smaller of the requested jitter, the time to the next nominal match and
+   4,294,967,295 milliseconds. A bound below one millisecond adds nothing
+   (`service/worker/scheduler/spec.go:333-340, 388-407 @ v1.32.0`).
+   WHEN a tick reaches a jittered time, THE scheduler SHALL consider it due
+   exactly once, even if a previous tick passed its nominal time, with or
+   without exclusions. For example, a start at second 10 with 9.389 seconds
+   of jitter falls due on the tick at second 20, even after a notes update
+   at second 15.5.
+   WHEN a schedule wakes, THE scheduler SHALL admit elapsed times under
+   the published definition, apply every ready patch and the last accepted
+   full update in receipt order, recalculate the next wake after that
+   update, process backfills and decide the buffer in that order.
+   For example, a pause at 19.5 prevents a start due at 19.389. An
+   unpaused replacement that arrives after the pause and is ready in the
+   same wake lets it start with the replacement action. If the pause
+   arrives after the replacement, the schedule has the new definition and
+   stays paused with the note of the pause
+   (`service/worker/scheduler/workflow.go:305-335,363-368,841-844,1088-1099 @ v1.32.0`).
+   WHEN an update leaves out the search attributes while an earlier one that
+   set them is still waiting, THE scheduler SHALL keep the attributes of the
+   earlier one, because a describe has already shown them
+   (`updateCustomSearchAttributes`,
+   `service/worker/scheduler/workflow.go:1012,1223-1229 @ v1.32.0`).
+   WHEN an update arrives with a nonzero token, THE frontend SHALL
+   compare it once with the schedule's token and refuse it at once with
+   `FAILED_PRECONDITION` on mismatch. A zero token skips this check.
+   An accepted update, pause or unpause SHALL move the token when it is
+   accepted, even while starts are being sent. An accepted update SHALL
+   survive a later move. For example, of two updates that carry the same
+   token during a held start the second is refused. It is accepted with
+   the token that a describe shows after the first, and then supplies the
+   entire replacement.
+   WHEN multiple patches are ready together, THE scheduler SHALL keep
+   the effects of each. For example, a trigger followed by a pause
+   still starts the manual action and leaves the schedule paused.
+   WHEN a timer or signal admits an automatic time, THE scheduler SHALL
+   check the catchup window once, including a time exactly one window
+   old. A delay or a shorter window after admission SHALL NOT turn that
+   time into a miss. For example, a signal admits second 40 with a
+   ten-second window. At 51 the time can still enter the overlap buffer
+   and run when the preceding workflow closes
+   (`service/worker/scheduler/workflow.go:727-740,1396-1419,1485-1496 @ v1.32.0`).
+   WHEN starting a workflow, THE scheduler SHALL append a dash and the
+   nominal UTC second in RFC 3339 form to the action's workflow ID for
+   either value of `keep_original_workflow_id`. THE scheduler SHALL set
+   `TemporalScheduledStartTime` to that same second. Automatic starts
+   and backfills use the match before jitter. For example, a nominal
+   second ten delayed to second nineteen still gives
+   `sync-1970-01-01T00:00:10Z`
+   (`service/worker/scheduler/workflow.go:205,739,857-863,1475-1480,1527,1586-1597 @ v1.32.0`).
+   WHEN a trigger specifies a time, THE scheduler SHALL use that time
+   without jitter. An omitted patch time uses receipt time. An omitted
+   initial trigger time or Go zero time uses the wake time
+   (`service/frontend/workflow_handler.go:3669,4806-4808` and
+   `service/worker/scheduler/workflow.go:285-286,468-477 @ v1.32.0`).
+   WHEN each selected start obtains its permit, THE scheduler SHALL
+   stamp that start request with the current clock. For example, two
+   actions selected at second twenty can begin at seconds twenty-two
+   and twenty-five
+   (`service/worker/scheduler/workflow.go:1413-1419,1535-1556 @ v1.32.0`).
+   WHEN a workflow start succeeds, THE scheduler SHALL record the time
+   it receives that success in `actual_time` and keep the admitted time
+   in `schedule_time`. For example, a trigger at second 20.5 that starts
+   successfully at 31.5 reports 20.5 and 31.5 for its scheduled and
+   actual times respectively
+   (`service/worker/scheduler/activities.go:67-86` and
+   `service/worker/scheduler/workflow.go:1535-1565 @ v1.32.0`).
+   WHEN a patch requests backfills, THE frontend SHALL acknowledge receipt
+   without waiting for a search or a start. For example, a ten-year range
+   on a minutely schedule returns while every search permit is busy
+   (`service/frontend/workflow_handler.go:4863-4878 @ v1.32.0`).
+   WHEN a wake applies patches, THE scheduler SHALL keep the first 1,000
+   pending backfill ranges in receipt order. WHEN it admits starts, THE
+   scheduler SHALL keep at most 1,000 buffered starts across all policies.
+   IF either limit is exceeded, THEN Describe SHALL include each excess
+   range or start in `buffer_dropped`. For example, the 1,001st range and
+   the 1,001st start together add two
+   (`service/worker/scheduler/workflow.go:212-213,479-495,1354-1367 @ v1.32.0`).
+   WHEN a schedule wakes, THE executor SHALL admit up to ten manual
+   backfill starts across all ranges using the calendar after any replacement.
+   WHILE fewer than 500 starts are buffered and budget remains, THE executor
+   SHALL search the first range, resuming strictly after its last admitted
+   time. For example, one range can take the buffer from 499 to 509. A
+   range that spends the tenth start stays first until a later wake
+   checks for more matches, even if that start fell exactly at the end
+   (`service/worker/scheduler/workflow.go:305-335,363-368,739-748,847-872 @ v1.32.0`).
+   WHILE the first pending backfill resolves to AllowAll, THE scheduler
+   SHALL prevent expiry and set its next timer for one second after
+   finishing the wake. Signals and watched completions can wake it sooner.
+   For example, an explicit Skip followed by AllowAll gives no hold, even
+   if the schedule defaults to AllowAll
+   (`service/worker/scheduler/workflow.go:371-387,798-809,836-844,874-877,1344-1351,1679-1691 @ v1.32.0`).
+   WHEN deciding overlap, THE scheduler SHALL resolve unspecified
+   policies from the current definition and select the entire buffer
+   before any start. THE executor SHALL start the AllowAll selections
+   in order and then at most one non-overlapping selection. Only the
+   latter occupies the running slot. For example, Skip gives a due
+   time priority over an unspecified trigger. An explicit AllowAll
+   trigger starts before a due Skip selection
+   (`service/worker/scheduler/buffer.go:47-112` and
+   `service/worker/scheduler/workflow.go:1344-1352,1390-1468 @ v1.32.0`).
+   WHEN an automatic selection starts, THE scheduler SHALL request
+   duplicate rejection. A trigger or backfill SHALL allow reuse of a
+   closed workflow ID. No start may reuse a running ID. IF a start is
+   refused, THEN THE scheduler SHALL leave the action count and recent
+   actions unchanged by the attempt. An explicit AllowAll override SHALL omit
+   the previous completion result and continued failure
+   (`service/worker/scheduler/workflow.go:1413-1433,1462-1469,1499-1511,1524-1530 @ v1.32.0`).
+   WHILE the executor waits for a permit or runs the selected starts,
+   THE schedule SHALL retain new changes for the next wake. THE driver
+   and change RPCs SHALL proceed without waiting for the executor.
+   For example, a pause during the first of a hundred selected starts
+   takes effect after all one hundred attempts. A start refusal SHALL
+   leave skipped times skipped. A retry of the remaining buffer SHALL
+   precede the next wake
+   (`service/frontend/workflow_handler.go:4760-4775,4863-4878` and
+   `service/worker/scheduler/workflow.go:363-388,1413-1459 @ v1.32.0`).
+   WHILE an executor is busy, THE driver SHALL go on with other
+   schedules. THE next wake SHALL resume at the schedule's cursor and
+   apply its own catchup cutoff.
+   IF a wake admits new starts and the next timer falls due during
+   that wake, THEN THE executor SHALL process the elapsed time immediately.
+   A pass admitting nothing SHALL NOT repeat on its own. For example,
+   a wake ending at second fifteen admits second five at the ten-second
+   catchup boundary
+   (`service/worker/scheduler/workflow.go:214,383-388,727-739,798-844 @ v1.32.0`).
+   WHEN a request arrives while an executor searches for the next time,
+   THE next wake SHALL begin without waiting for that search.
+   WHEN the engine stops, THE scheduler SHALL cancel and join its
+   executors. Every schedule and every accepted change is in the store
+   (Requirement 31.19).
+   WHEN a schedule is created, THE scheduler SHALL set the last processed
+   time to creation. WHEN it processes an active range, THE scheduler SHALL
+   advance that time to the last automatic action admitted to the buffer,
+   even if overlap prevents its start. An empty range, a missed catchup,
+   a trigger and a backfill SHALL leave that time alone
+   (`service/worker/scheduler/workflow.go:270-278,305-325,708-748 @ v1.32.0`).
+   WHEN the next scheduled time or a signal wakes an active schedule, THE
+   scheduler SHALL count every missed time after the last processed time
+   again. A patch, including a trigger or backfill, an update, a watched
+   workflow completing while a start waits and a refresh signal each wake
+   the schedule. WHEN describe removes a workflow from its answer, THE
+   frontend SHALL request a refresh without waiting for it. For example,
+   describe returns one miss and no running workflows. The refresh counts
+   the same miss again, so the next describe after the wake reports two.
+   Signals and completions handled together SHALL count as one wake
+   (`service/frontend/workflow_handler.go:4516-4550` and
+   `service/worker/scheduler/workflow.go:383-388,789-790,836-844,1031-1037,1447-1458 @ v1.32.0`).
+   WHEN the change itself finds a miss, THE scheduler SHALL
+   count it once for the whole wake. An idle maintenance tick
+   SHALL leave the count unchanged. For example, a patch that first finds
+   19.389 missed at 31 brings the count to one. A separate patch before
+   the next start raises it to two
+   (`service/worker/scheduler/workflow.go:305-325,708-740,779-787,811-844,1088-1099 @ v1.32.0`).
+   WHEN describe or list requests future times, THE scheduler SHALL search
+   from the last processed time. WHILE paused between wakes, THE scheduler
+   SHALL keep that time fixed. For example, a start for second 10 due at
+   19.389 appears at 15.5 and stays in a paused preview even at 25.
+   An unpause at 25 skips the paused range. A list SHALL include a cached
+   wakeup still ahead after unpause even if its nominal time has passed.
+   Describe SHALL search the spec afresh from the same boundary
+   (`service/worker/scheduler/workflow.go:578-591,801-804,1107-1155,1219,1270-1272 @ v1.32.0`).
+   WHEN judging idle retention, THE scheduler SHALL use the next wakeup
+   beyond the elapsed range and keep a paused schedule
+   (`service/worker/scheduler/workflow.go:312-335,369-373,1679-1691 @ v1.32.0`).
+   WHEN the scheduler wakes while paused or out of actions, including on
+   a patch or update, THE scheduler SHALL advance the last processed time to
+   the wake time. A patch SHALL keep cached times still ahead, even when
+   their nominal times have passed. For example, an unpause patch at 41.5
+   lets a cached start for second 40 fire at 42.530
+   (`service/worker/scheduler/workflow.go:305-325,508-517,578-591,698-711,751-773,779-787 @ v1.32.0`).
+   WHEN an update replaces the spec, THE scheduler SHALL clear the cache
+   and reconsider nominal times after the last processed time under the
+   replacement spec, ignoring starts whose jittered time is strictly before
+   the update. For example, after a pause at 40.2, an update that unpauses
+   at 40.7 skips the start for second 40 even though it would fire at 42.530
+   (`service/worker/scheduler/workflow.go:305-335,426-430,702-719,995-1028 @ v1.32.0`).
+   A schedule with limited actions SHALL show no more times than it has actions left.
+   A calendar that fires less than once a year SHALL show its times, and a spec with
+   no time before the end SHALL have no next time, so the schedule is idle and is
+   removed 7 days after its last event
+   (`maxCalendarYear`, `service/worker/scheduler/calendar.go:30-35, 115-161`;
+   `spec.go:295-303, 328, 333-338`; `workflow.go:1107-1150, 1127-1129, 1679-1705
+   @ v1.32.0`; the same at `calendar.go:30-35, 159 @ v1.31.0`). For example, a
+   calendar for noon UTC on 29 February when it is a Monday describes 2044-02-29 and
+   2072-02-29; a daily 03:00 in Asia/Tokyo last fires at 2100-12-30 18:00 UTC, local
+   31 December; and a calendar for 30 February created at 09:00 on 17 December 2026
+   is removed at 09:00 on 24 December.
+8. WHEN a search for a schedule's next times returns, THE node SHALL hold its
+   times with the schedule's conflict token and the instant searched from, and a
+   later search on that node at that token starting from that instant up to but
+   excluding the first nominal time found SHALL take the held times without searching
+   when they number at least the count asked for or are all there are.
+   A search that hits the hard limit before finding a time SHALL NOT be held.
+   A calendar that never matches costs a node one such search per change to the
+   schedule. A rare calendar costs it at most three per time it fires, one
+   for each count requested. THE scheduler SHALL consider each outstanding time once
+   and SHALL walk only the part of the past that it hasn't walked. It SHALL run
+   the search past it on the blocking pool, with its
+   excluded candidates counted as one search. THE conflict token SHALL move
+   on an update, a pause, an unpause (once each, so a patch with both moves
+   it twice), a pause after a failed or timed-out run and a charge against
+   the current action limit, and on nothing else the scheduler records
+   (`service/worker/scheduler/workflow.go:508-517, 765-769, 925-938, 1028 @
+   v1.32.0`), so an update with the token a describe returned succeeds while the
+   schedule's workflows start and run. A scheduled start SHALL use one of a limited
+   schedule's remaining actions, and so move the token, before it starts the
+   workflow, and a start that fails SHALL record nothing else: no recent action, no
+   action count and no running workflow (`canTakeScheduledAction`, `processBuffer`,
+   `workflow.go:751-773, 1413-1430`). An update's token SHALL be read as the
+   big-endian number in its first 8 bytes, a shorter token as 0, and a token that
+   reads as 0 SHALL pass without a check
+   (`service/frontend/workflow_handler.go:4736-4738`; `checkConflict`,
+   `workflow.go:1312-1316`). For example, an update carrying eight zero bytes or an
+   empty token succeeds whatever the schedule's token. THE search SHALL leave out
+   any calendar with a field that matches no value in its range, with days of the
+   month in none of its months, or with no year from the search's start to 2100. It
+   SHALL take at most one step for each local month a calendar rules out or finds
+   no day in, one to reach a matching day, one each for the hour, minute and second
+   it matches there, and a step at each end of a clock change with at most
+   one extra reading of the skipped fields per step. Each step reads
+   every live calendar and a search costs O(steps × the ranges of its live
+   calendars). For example, a calendar for 30 February is never walked, and a
+   calendar for 29 February on a Monday is searched once between 2026 and
+   2044-02-29 12:00, however often it is described, listed or checked for idleness.
+9. WHEN `StartWorkflowExecution` or `SignalWithStartWorkflowExecution` carries a
+   nonempty `cron_schedule`, THE frontend SHALL validate it with robfig/cron
+   v3.0.1 standard semantics. A malformed expression SHALL give
+   `INVALID_ARGUMENT` with `"invalid CronSchedule."`. A valid expression with
+   no next time SHALL give `INVALID_ARGUMENT` with
+   `"invalid CronSchedule, no time can be found to satisfy the schedule"`.
+   A time zone prefix with no separating space SHALL give `INTERNAL` with
+   `"runtime error: slice bounds out of range [:-1]"`
+   (`service/frontend/workflow_handler.go:544, 633, 2339, 2345`,
+   `common/log/panic.go:15-27`, `common/backoff/cron.go:14-28 @ v1.32.0`,
+   robfig/cron v3.0.1 `parser.go:95-102, 217-230`). For example, six fields
+   are malformed and `0 0 31 FEB *` has no next time.
+10. WHEN a workflow cron asks for its next time, THE runtime SHALL interpret
+    five fields or a descriptor, with an optional `CRON_TZ=` or `TZ=` prefix.
+    The calendar search SHALL advance by fields from the next whole second
+    through the end of its fifth following local year. Either restricted day
+    field SHALL suffice when both are restricted. Otherwise both SHALL match
+    (robfig/cron v3.0.1 `parser.go:236-317, 365-433`, `spec.go:58-188`).
+    For example, `0 0 13 * FRI` fires every Friday and on the thirteenth.
+    THE runtime SHALL match month and weekday names using Go's Unicode
+    lowercase mapping. For example, `FRİ` names Friday
+    (robfig/cron v3.0.1 `parser.go:320-327`, Go 1.26.8
+    `src/strings/strings.go:727-763`).
+    WHEN the clock changes, THE runtime SHALL apply the same local time
+    rule as schedule calendars (Requirement 27.12).
+    A start on 1 March 2026 with `0 0 29 FEB *` SHALL delay its first workflow
+    task until 29 February 2028, rounding the delay up to whole seconds
+    (`common/util.go:576`, `common/backoff/cron.go:43-72 @ v1.32.0`).
+    IF history finds no next time after admission, THEN THE runtime SHALL
+    start with zero delay, including when it delivers a child start.
+    For example, a leap day expression can pass validation just before the
+    last leap day within reach and start on it
+    (`service/history/transfer_queue_active_task_executor.go:1722`,
+    `common/util.go:576`, `common/backoff/cron.go:56-72 @ v1.32.0`).
+11. WHEN a cron run completes, fails or reaches its run timeout without a
+    retry, THE runtime SHALL keep the closing event and use the run's execution
+    time to find the next occurrence at or after the close. It SHALL link a
+    successor only when there is one. For example, a leap day run closing in
+    March 2030 links to February 2032. The leap day run in 2096 closes without
+    a successor because 2100 has no leap day
+    (`service/history/workflow/mutable_state_impl.go:1786-1794`,
+    `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:832-849, 887-919`,
+    `service/history/timer_queue_active_task_executor.go:690-719 @ v1.32.0`).
+
+12. WHEN a schedule calendar, schedule cron string or workflow cron selects a
+    local date and time, THE runtime SHALL treat it as one event, so it runs
+    once unless excluded or merged with another match. The date and weekday
+    belong to the selected zone, including a zone from `TZ=` or `CRON_TZ=`.
+    Named zones use the bundled IANA database. An empty name, `UTC` and
+    `Local` use UTC.
+    WHEN the clock repeats a time, THE runtime SHALL use its first occurrence.
+    For example, London quarter hours run at 01:00, 01:15, 01:30 and 01:45
+    BST, then at 02:00 GMT. WHEN the clock skips a time, THE runtime SHALL
+    use the offset in force before the change (RFC 5545 §3.3.5). In London
+    a daily 01:30 then runs at 02:30 BST.
+    A schedule SHALL keep this rule when a release of the server brings other
+    data for its zone (Requirement 31.30).
+    WHEN several matches resolve to one instant, THE scheduler SHALL count
+    it once. THE scheduler SHALL check exclusions against the time the clock
+    shows at that instant before applying jitter. A Sunday exclusion from
+    01:00 through 01:59 allows the run moved to 02:30 BST.
+    THE scheduler SHALL use the same rule for firing, describe, list, held
+    times, matching times, catch-up, backfill and search limits. Interval
+    specs SHALL count elapsed time for users who need a fixed real-time rhythm.
+    Temporal v1.32.0 omits a skipped time and runs a repeated time at both
+    occurrences, as in US/Pacific (`service/worker/scheduler/calendar.go:115-209`
+    and `service/worker/scheduler/calendar_test.go:205-247 @ v1.32.0`).
 
 ### Requirement 28: Workflow timeouts in history, Describe and across runs
 
@@ -1884,6 +2461,259 @@ Nexus calls are waiting.
    local breaker, Describe SHALL show `BLOCKED` and
    `The circuit breaker is open.` Otherwise the stored state SHALL apply.
    A scheduled callback SHALL remain `SCHEDULED` with no reason.
+
+### Requirement 31: Schedules through failures, restarts and repeated requests
+
+**User Story:** As a schedule owner, I want each scheduled local time to run
+exactly once so that a storage failure, a restart, a clock change or a client's
+retry neither loses a run nor adds one. For example, a daily 01:30 in London
+starts one run on 27 October, when the clock shows 01:30 twice, even if the
+driver was stopped from midnight until noon.
+
+#### Acceptance Criteria
+
+1. WHEN a wake selects starts, or a cancel or terminate of the running
+   workflows, THE scheduler SHALL record them with their request IDs in the
+   step that publishes the decision, before it sends any of them. Each start
+   SHALL leave the record in the step that stores its result or its refusal.
+   Charging a limited action and moving the conflict token belong to the
+   decision alone. For example, a start that is sent three times costs one
+   action.
+2. WHEN a driver finds a recorded start, cancel or terminate that an earlier
+   one left, THE scheduler SHALL finish it first with the recorded request ID.
+   WHILE any is unfinished, THE scheduler SHALL apply no change, refresh no
+   tracked workflow and make no other decision. For example, a pause and an
+   update received during a retry take effect after it, and the retried start
+   keeps the definition it was decided with.
+3. WHEN a start, a cancel or a terminate fails, THE scheduler SHALL send it
+   again with the same request ID. Each attempt has 5 seconds. The wait between
+   attempts is 1 second at first and doubles up to 60 seconds. THE scheduler
+   SHALL give up instead of beginning a wait that would pass the deadline. The
+   deadline is 60 seconds for a Manual_Action, one hour for a cancel or a
+   terminate, and the end of the catchup window for any other start, but at
+   least 5 seconds and at most one hour. It counts from the moment the start's
+   turn begins, after its namespace permit, which it takes once. For example, a
+   trigger during a storage outage is sent at 0, 1, 3, 7, 15 and 31 seconds
+   (`service/worker/scheduler/workflow.go:182-194,1483-1496,1535-1545,1643-1677 @ v1.32.0`).
+4. IF a request is refused because its argument is invalid, the execution is
+   not found or the workflow ID is in use, THEN THE scheduler SHALL not send it
+   again, whichever node refused it (`service/worker/scheduler/activities.go:278-290`
+   and `common/util.go:302-321 @ v1.32.0`).
+5. WHEN a start is sent again, THE scheduler SHALL first look for a run that
+   its request ID made. That run is the result, whether it is open, has closed
+   or has continued as new. For example, a trigger whose answer was lost makes
+   one run, not two. IF the last attempt fails without a refusal, THEN THE
+   scheduler SHALL look once more before it gives the start up. This differs
+   from v1.32.0 on purpose: v1.32.0 counts no action for such a start and does
+   not track its run, so a later wake can start a second workflow beside it
+   (`service/worker/scheduler/workflow.go:1419-1428,1536-1546 @ v1.32.0`).
+6. WHEN a schedule is deleted or its driver stops, THE scheduler SHALL end
+   every wait for it at once: for a retry, a start permit or a search. A search
+   that has begun runs to its end, and its result is discarded. A terminate
+   that is refused after an attempt without an answer has done its work, and
+   THE scheduler SHALL not log it as a failure.
+7. WHEN a schedule starts a workflow, THE started event SHALL carry the
+   identity `temporal-scheduler-<namespace>-<schedule ID>` and the action's
+   `priority`. Create and update SHALL accept any priority and describe SHALL
+   return it. An invalid one makes each start fail without a retry
+   (`service/worker/scheduler/workflow.go:1522,1532,1575-1577` and
+   `service/frontend/workflow_handler.go:678,3929-3979 @ v1.32.0`).
+8. WHEN `CreateSchedule` carries an initial patch, THE scheduler SHALL add the
+   schedule and accept the patch in one step. For example, a schedule created
+   with a pause never starts an action before the pause applies
+   (`service/worker/scheduler/workflow.go:283-286 @ v1.32.0`).
+9. WHEN a create repeats the request ID of the create that made the schedule,
+   THE frontend SHALL answer with the initial conflict token and change
+   nothing. WHEN a patch or an update repeats one of the last 64 request IDs
+   the schedule accepted, THE frontend SHALL answer with success and change
+   nothing. It SHALL compare the ID before the conflict token. An empty ID
+   repeats nothing. For example, an update that is sent twice with the token it
+   was read with succeeds twice and applies once. A repeat of an update that was
+   refused for its token SHALL be refused again. The same answers SHALL hold for
+   ten minutes after the schedule is deleted, unless a new schedule has taken its
+   ID. For example, a create that is sent again after its schedule was deleted
+   succeeds, and the schedule stays deleted. Any other patch or update of a
+   schedule that does not exist SHALL be refused with `NOT_FOUND`. It does not
+   matter which nodes receive the copies
+   (`service/frontend/workflow_handler.go:3730`,
+   `service/history/api/startworkflow/api.go:338-359` and
+   `service/history/api/signalworkflow/api.go:45-56,88 @ v1.32.0`).
+10. WHEN a driver starts or resumes, THE scheduler SHALL continue each schedule
+    from the last instant that schedule was walked to, however long ago that
+    was. It SHALL count every time that missed the catchup window, admit the
+    others in order while the buffer has room and count the rest as dropped.
+    The last time inside the window becomes the last processed time even if it
+    was dropped. The times that start, the times that are dropped, the buffer,
+    the last processed time and the next wake SHALL not depend on how many
+    nodes or wakes covered the gap. The missed count does depend on it, as in
+    v1.32.0: until a time is admitted, each later wake for a due time or a
+    signal counts the earlier misses again. For example, an hourly schedule with a 10-minute
+    window misses 11:00 and 12:00. A driver that resumes at 12:30 counts two. A
+    driver that ran at 11:30 counted one, and the next at 12:30 adds two more
+    (`service/worker/scheduler/workflow.go:319-320,708-748,1354-1367 @ v1.32.0`).
+11. WHEN a gap spans more than 60 seconds of schedule time, THE scheduler SHALL
+    walk it once, on the blocking pool and under a search permit. A walk SHALL
+    hold no more times than the buffer has room for. For example, a year of an
+    every-second schedule is counted in full and yields at most 1,000 starts,
+    while the driver keeps serving other schedules.
+12. THE schedule store SHALL keep everything that the next start of a schedule
+    depends on: its definition, its counts, its recent, running and waiting
+    actions, the starts and the stop in flight with their request IDs, its
+    backfills, the last time it was walked to and its search state. It SHALL
+    store the search state whole or not at all. What it reads back SHALL equal
+    what was written.
+13. THE schedule store SHALL let at most one node at a time write a schedule's
+    record. A lease lasts 30 seconds by the store's clock. WHEN the lease has
+    lapsed, or another node has claimed the schedule, or the schedule was
+    deleted, or its row has changed since it was read, THEN a write that depends
+    on the earlier state SHALL change nothing and SHALL say so. The same SHALL
+    hold after a new schedule has taken the ID. For example, a node that was
+    paused for a minute can't overwrite what another node did meanwhile.
+14. WHILE a node holds a schedule's lease, any node SHALL be able to store an
+    accepted request, without waiting for that node. The holder's next look
+    SHALL find the request, and no other node SHALL find the schedule because of
+    it. Each accepted trigger and
+    backfill SHALL be applied once and each pause counted once, and of several
+    waiting updates the last SHALL be applied, even if the answer to the write
+    that applied them was lost.
+15. WHEN a node looks for schedules, THE schedule store SHALL return at most 256
+    that are due and 64 that the node holds and that have a request it hasn't
+    read. It SHALL read no more rows than that, however many are due or stored. A
+    schedule that a node holds SHALL not be due before its lease ends, so it
+    comes due by itself if that node stops. IF a schedule can't be read, THEN the
+    claim of it SHALL fail and leave the lease free, and the schedule SHALL be
+    due again a minute later. Neither such schedules nor those that a node
+    drives SHALL hide another one that is due, however many there are.
+16. THE schedule store SHALL store every schedule that the request limits allow,
+    in one transaction. For example, a schedule with 2 MiB of input and a memo
+    of 2 MiB is created, updated and committed whole. A commit SHALL write a
+    value of more than 64 KiB only if it changed. It writes a smaller one every
+    time, so a firing SHALL write at most 64 KiB for each value that it leaves
+    as it was. For example, a schedule with 2 MiB of input fires without writing
+    that input again, and one with 50 KiB of input writes 50 KiB each time. A
+    write SHALL remove every large value that the schedule no longer names, so
+    that the schedule can be deleted in one transaction however many updates it
+    has accepted.
+17. WHEN a schedule is deleted, THE schedule store SHALL keep the request IDs it
+    accepted for ten minutes and nothing else of it. Every node and every
+    restart SHALL then see the same answers as criterion 9 gives. A list, a
+    claim and an accepted request SHALL treat the schedule as not found. IF the
+    schedule or its request IDs can't be read, THEN the delete SHALL succeed all
+    the same. A repeat of one of those requests is then a new request.
+18. WHEN a create is sent again because its answer was lost, THE schedule store
+    SHALL say whether the caller holds the schedule's lease. For example, a node
+    creates a schedule, hears nothing for a minute and sends the create again.
+    If another node drives the schedule by then, the answer says that the
+    schedule exists and that the caller doesn't have its lease.
+19. THE scheduler SHALL drive each schedule from its stored record, on any node.
+    WHEN a schedule comes due, THE first node that finds it SHALL claim it. A node
+    SHALL look once a second. Wherever nodes stop, stall or take over from one
+    another, each due time SHALL start once, each accepted request SHALL apply
+    once, and the counts SHALL be those of one node without a fault. For example,
+    a node dies after it sent a start and before it stored the result. The next
+    one finds the run by its request ID and counts it once.
+20. THE scheduler SHALL send a start, a cancel or a terminate only while the
+    lease holds by the node's own monotonic clock, counted from before it was
+    asked for. It SHALL compare a schedule's times only with the store's clock.
+    For example, a node whose clock is 30 seconds ahead starts nothing early, and
+    one whose process stood still for a minute sends nothing when it goes on.
+21. WHILE a node drives a schedule, it SHALL renew the lease every 10 seconds, and
+    no search, start or write of that schedule SHALL delay a renewal. IF the node
+    dies, THEN another SHALL continue the schedule within 30 seconds and one look.
+    WHEN a node is told to stop, it SHALL give up each schedule, due at once, so
+    that another continues it at its next look.
+22. Every node SHALL answer every request for a schedule, and none SHALL wait for
+    the node that drives it. A node that doesn't drive schedules SHALL accept
+    requests too and leave their effect to the others. IF the store can't be
+    reached, THEN the request SHALL fail with `UNAVAILABLE`.
+23. WHEN a node has accepted a pause, an unpause or an update, THEN every later
+    describe on any node SHALL show it, with the token that the next update needs,
+    and every later list SHALL show whether the schedule is paused. An accepted
+    trigger or backfill SHALL show once an executor has taken it. For example, a
+    pause that is accepted while a start is held back for a minute shows at once.
+24. A list SHALL return a namespace's schedules in the order of their IDs, and list
+    and count SHALL agree. Neither SHALL search a calendar. A page SHALL end early
+    before it passes 4 MiB, unless its first schedule alone does. A page with a filter SHALL
+    not be empty while a later schedule matches, because an SDK stops at an empty
+    page (`HasNext`, `internal/internal_schedule_client.go` in go.temporal.io/sdk
+    v1.44.0). For example, a filter that matches only the last of 10,000 schedules
+    returns it on the first page.
+25. IF a node can't read a schedule's record, THEN it SHALL log a warning, give up
+    the lease if it has it, and go on with every other schedule. After a minute any
+    node SHALL try again.
+26. WHEN a namespace is deleted, THE scheduler SHALL delete its schedules, then its
+    runs, and SHALL repeat both until neither is left, so that a schedule can't
+    leave a run behind. IF a run can't be deleted, THEN the log SHALL say which.
+27. WHEN a workflow that a schedule starts, cancels or terminates has its home on
+    another node, THE scheduler SHALL have the owner of that home do it. The call
+    SHALL name the schedule, its key, the home, the request ID and, for a stop,
+    the run, and nothing else. The owner SHALL read the schedule from the store and
+    build the request as it does for a schedule that it drives, so that the run's
+    history is the same. It SHALL write nothing to the schedule and pass the call on
+    to no other node. IF the schedule no longer has the request in flight, THEN the
+    owner SHALL do nothing. For example, a call that arrives after its schedule was
+    deleted, or after another node has stored the start's outcome, starts nothing
+    (`service/worker/scheduler/activities.go:67-86,233-275 @ v1.32.0`).
+28. WHILE that home has no owner, or its owner can't be reached, no longer has the
+    home or doesn't know such calls, THE scheduler SHALL count each attempt as
+    failed and look the owner up again before the next one, as criterion 3 says.
+    THE log SHALL say why, once for each request. For example, a home has no owner
+    for ten seconds. The start is sent again with the same request ID, and one run
+    is made once the home has an owner.
+29. A node SHALL accept such a call only from a node of its cluster, with a
+    credential for this purpose, and SHALL check that before it reads the call. It
+    SHALL serve at most 64 at once. A further call SHALL wait for a place until the
+    caller's attempt ends. For example, a burst of 1,000 starts from other nodes
+    keeps no request of a client from being served.
+30. WHEN a node reads a schedule in a named zone, and its time zone data gives the
+    clock another reading, at the schedule's place or at its next time, than the data
+    the schedule was last worked with, THEN the node SHALL search for the next time
+    again. It SHALL leave out each local time that had its turn under other data, and
+    SHALL run each one that didn't, even if it now lies in the past. For example, a
+    daily job runs at 09:00, and a new release reads 08:00 for that moment. The job
+    doesn't run again an hour later. If a node first works the schedule at 08:30 with
+    data that reads 09:30 for that moment, the job hasn't run and starts at once. The
+    rule SHALL also hold while nodes of two releases take turns with a schedule. A time
+    that is late only because the data changed SHALL not count as missed: its catchup
+    window begins at the instant that the earlier data gave it. v1.32.0 stores up to 14
+    next times and still uses them after an upgrade, so it starts such a time at that
+    instant (`service/worker/scheduler/workflow.go:216,547-662 @ v1.32.0`).
+31. An interval SHALL keep its rhythm whatever the data says, and one instant SHALL
+    have one action, also when two local times come at it under different data. An
+    exclusion SHALL apply by the clock of the data in use when a time comes. Whether a
+    local time was over when the schedule was made, when its spec changed and when a
+    pause ended SHALL be told by the clock of the data in use at that moment. If it was
+    over, it SHALL not run later. If it was still to come, it SHALL run, even if newer
+    data then puts it before that moment. For example, a client ends a pause at 09:10,
+    and newer data then reads 10:10 for that moment. The job for 09:30 starts at once. A
+    pause SHALL also cover the times that newer data puts into it while it lasts. An
+    update that leaves the spec as it is SHALL change nothing about any time.
+32. WHILE the next time of a schedule that criterion 30 covers is more than a day
+    ahead, a node SHALL look at the schedule at least once a day, so that a time which
+    newer data moves forward runs at most a day late. That look SHALL change nothing
+    that a client sees. A paused schedule, one in UTC, one with its own zone data and
+    one that has only intervals need no such look.
+33. IF a node doesn't know the zone that a schedule names, THEN it SHALL never read the
+    schedule's times in another zone. It SHALL leave the schedule to the nodes that
+    know the zone, with what is stored about its times. WHILE no node that knows it takes
+    the schedule, THE scheduler SHALL do what v1.32.0 does with a spec that it can't
+    compile: it takes no scheduled action and shows no future times, still applies
+    requests, and still starts a trigger. Describe SHALL give the reason in
+    `invalid_schedule_error`, and `ListScheduleMatchingTimes` SHALL fail
+    `INVALID_ARGUMENT` `"invalid schedule: unknown time zone <name>"`. WHEN a node that
+    knows the zone takes the schedule, THEN it SHALL go on from the last instant walked
+    to, or from a later update, pause or unpause. For example, during an upgrade a client
+    makes a schedule in a zone that only the new release has. A node of the older release
+    starts nothing, and the next one of the new release starts the job on time. A node
+    answers describe from its own data, so until the upgrade ends, one of the older
+    release gives the reason and no future times although the job runs
+    (`service/worker/scheduler/workflow.go:426-441,689-691,1131-1133,1165-1171`;
+    `service/history/api/queryworkflow/api.go:229 @ v1.32.0`).
+34. WHERE a spec carries its own zone data, that data SHALL give every time of the
+    schedule, whatever zone the spec names, and the data of a node SHALL change nothing
+    about them. For example, a spec names `Europe/London` and carries the data of
+    `America/New_York`. Its 09:00 is nine o'clock in New York
+    (`service/worker/scheduler/spec.go:272-275 @ v1.32.0`).
 
 ## Iteration and Feedback Notes
 

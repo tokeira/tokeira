@@ -1,0 +1,5 @@
+kind: fixed
+body: A buffered schedule start wakes immediately when the blocking chain closes locally and on the next driver tick for a remote close, within one interval (1 s by default).
+time: 2026-12-21T15:54:45+00:00
+custom:
+    Slice: 997dee82-20ba-44ef-ba2c-b05a61b6b265

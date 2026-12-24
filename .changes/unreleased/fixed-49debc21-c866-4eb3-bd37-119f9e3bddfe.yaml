@@ -1,0 +1,5 @@
+kind: fixed
+body: CreateSchedule and UpdateSchedule check search attributes before the schedule's size, and refuse time zone data that does not load, as the default scheduler does.
+time: 2026-12-17T23:33:06+00:00
+custom:
+    Slice: 49debc21-c866-4eb3-bd37-119f9e3bddfe

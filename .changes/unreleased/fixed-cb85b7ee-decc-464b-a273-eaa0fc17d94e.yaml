@@ -1,0 +1,5 @@
+kind: fixed
+body: CreateSchedule and UpdateSchedule refuse out-of-range calendar fields, negative steps, over-long comments and sub-second intervals with the spec compiler's messages.
+time: 2026-12-17T20:34:29+00:00
+custom:
+    Slice: cb85b7ee-decc-464b-a273-eaa0fc17d94e

@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule previews keep pending jittered times visible and stay fixed while paused. Each timer or signal wake counts a missed catch-up once.
+time: 2026-12-18T12:39:37+00:00
+custom:
+    Slice: 01094b22-5e0d-4437-ba3d-99fe97e993a7

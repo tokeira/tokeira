@@ -14,7 +14,7 @@ use tokeira_projection::{
     ImageRetries, ProjectionSink, Projector, ProjectorHome, ProjectorSupervisor,
 };
 use tokeira_runtime::{
-    RuntimeShutdownHandle,
+    RuntimeShutdownHandle, ScheduleEngineConfig, ScheduleStore, TokeiraRuntime,
     manual::{RuntimePass, RuntimePasses},
     task_queue_config::RepositoryBackedTaskQueueConfigStore,
 };
@@ -228,6 +228,9 @@ pub struct ManualPasses {
     pub projection: ManualPass,
     /// Task-queue policy refresh: fixed 1 s cadence after startup hydration.
     pub policy_refresh: ManualPass,
+    /// Schedules: a look for due ones every second, cut short by requests. A pass returns
+    /// once every schedule it found only waits.
+    pub schedules: ManualPass,
     /// Reconstruct outboxes from authoritative nodes; 30 s fallback.
     pub chasm_rebuild: Option<ManualPass>,
     /// Repair visibility from authoritative nodes; 30 s fallback.
@@ -257,6 +260,7 @@ impl ManualPasses {
         passes: RuntimePasses<R>,
         supervisor: ProjectorSupervisor<L, F, H>,
         policy: Arc<RepositoryBackedTaskQueueConfigStore>,
+        schedules: SchedulePass<R>,
         cancel: CancellationToken,
     ) -> Self
     where
@@ -280,6 +284,7 @@ impl ManualPasses {
                 cancel,
             })),
             policy_refresh: ManualPass(Box::new(PolicyPass(policy))),
+            schedules: ManualPass(Box::new(schedules)),
             chasm_rebuild: None,
             chasm_repair: None,
             chasm_sweep: None,
@@ -334,6 +339,28 @@ impl Driver for ChasmSweep {
     async fn run_once(&mut self) {
         self.pass.plan(&self.sweeper);
         self.pass.run_once(&self.sweeper).await;
+    }
+}
+
+/// The schedules that a node without a driver of its own can be told to work.
+pub(super) struct SchedulePass<R> {
+    pub(super) store: Arc<ScheduleStore>,
+    pub(super) runtime: Arc<TokeiraRuntime<R>>,
+}
+
+#[async_trait]
+impl<R: RunRepository + 'static> Driver for SchedulePass<R> {
+    fn bounds(&self) -> tokeira_runtime::manual::PassBounds {
+        tokeira_runtime::manual::PassBounds {
+            fallback: ScheduleEngineConfig::default().tick_interval,
+            wakeups: &["accepted request", "full read of due schedules"],
+            failure_backoff: None,
+        }
+    }
+    async fn run_once(&mut self) {
+        if let Err(error) = self.store.run_due(&self.runtime).await {
+            tracing::warn!(%error, "the look for due schedules failed");
+        }
     }
 }
 

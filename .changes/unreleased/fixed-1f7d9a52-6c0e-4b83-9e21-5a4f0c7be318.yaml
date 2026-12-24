@@ -1,0 +1,5 @@
+kind: fixed
+body: During a rolling upgrade a batch operation waits for workflows on nodes that can't apply its targets yet, and counts none of them as failures.
+time: 2026-12-22T03:00:00+00:00
+custom:
+    Slice: 1f7d9a52-6c0e-4b83-9e21-5a4f0c7be318

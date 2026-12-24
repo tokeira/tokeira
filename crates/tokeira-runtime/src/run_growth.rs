@@ -16,6 +16,7 @@ use tokeira_kernel::{
 use tokeira_proto::{
     conversions::common::{failure_to_payload, payload_to_failure},
     failure_limits::oversized_failure,
+    payload_size::GoSize,
 };
 use tokeira_types::{Payload, Payloads, RequestContext, RequestId, RunKey};
 
@@ -83,20 +84,18 @@ pub fn retained_activity_failure(failure: Payload) -> Payload {
     stored_activity_failure(failure, stored_activity_failure_limit())
 }
 
-/// The payload data holds the encoded `Failure`, so its length decides whether
-/// to replace it. On retry the cause gets all of `limit`, even when the
+/// Stored prost bytes can omit empty fields in a payload's metadata.
+/// Measure the decoded failure as Go does before deciding to replace it.
+/// On retry the cause gets all of `limit`, even when the
 /// resulting server failure is larger. The caller has already decided to
 /// retry, so the server failure sets `non_retryable` to false
 /// (`service/history/workflow/mutable_state_impl.go:7111-7131 @ v1.32.0`).
 pub(crate) fn stored_activity_failure(failure: Payload, limit: usize) -> Payload {
-    if failure.data.len() <= limit {
+    let decoded = payload_to_failure(&failure);
+    if decoded.go_size() <= limit {
         return failure;
     }
-    failure_to_payload(&oversized_failure(
-        &payload_to_failure(&failure),
-        limit,
-        false,
-    ))
+    failure_to_payload(&oversized_failure(&decoded, limit, false))
 }
 
 /// Whether `command` completes a workflow task, whose refused history batch
@@ -210,6 +209,33 @@ mod tests {
                 },
             )
         })
+    }
+
+    #[test]
+    fn retry_counts_empty_metadata_inside_failure_details() {
+        for size in [4095, 4096, 4097] {
+            let mut failure = failure_proto::Failure {
+                message: "x".repeat(size),
+                failure_info: Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
+                    failure_proto::ApplicationFailureInfo {
+                        details: Some(tokeira_proto::common::Payloads {
+                            payloads: vec![tokeira_proto::common::Payload {
+                                metadata: [("encoding".into(), Vec::new())].into(),
+                                ..Default::default()
+                            }],
+                        }),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            };
+            let overhead = failure.encoded_len() - size + 2;
+            failure.message.truncate(size - overhead);
+            let sent = failure_to_payload(&failure);
+            assert_eq!(sent.data.len(), size - 2);
+            let stored = retained_activity_failure(sent.clone());
+            assert_eq!(stored != sent, size > 4096);
+        }
     }
 
     #[test]

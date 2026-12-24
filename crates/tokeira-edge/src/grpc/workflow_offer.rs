@@ -49,6 +49,25 @@ pub const OUTBOUND_PATH: &str = "/tokeira.internal.runtime.v1.OutboundDelivery/D
 /// its own gRPC deadline, bounded by the history request timeout.
 pub const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Batch targets applied at one time. Unlike the other purposes, a call over this
+/// number waits.
+const BATCH_HANDLERS: usize = 64;
+
+/// Starts, cancels and terminates of schedules on other nodes that are made at one time. A
+/// call over this number waits too, so many schedules that fire together can't fill the
+/// node that owns the workflows.
+const SCHEDULE_HANDLERS: usize = 64;
+
+/// What a peer credential is good for. Each purpose has an audience and handler
+/// slots of its own.
+#[derive(Clone, Copy, Debug)]
+enum PeerPurpose {
+    Offer,
+    Outbound,
+    Batch,
+    Schedule,
+}
+
 /// Validated bootstrap capability. Construction is restricted to peer startup.
 pub struct PeerOfferEndpoint {
     verifier: PeerVerifier,
@@ -58,6 +77,8 @@ pub struct PeerOfferEndpoint {
     handlers: Arc<Semaphore>,
     outbound_handlers: Arc<Semaphore>,
     activity_start_handlers: Arc<Semaphore>,
+    batch_handlers: Arc<Semaphore>,
+    schedule_handlers: Arc<Semaphore>,
 }
 
 impl fmt::Debug for PeerOfferEndpoint {
@@ -76,6 +97,8 @@ impl PeerOfferEndpoint {
             handlers: Arc::new(Semaphore::new(MAX_OFFER_HANDLERS)),
             outbound_handlers: Arc::new(Semaphore::new(32)),
             activity_start_handlers: Arc::new(Semaphore::new(32)),
+            batch_handlers: Arc::new(Semaphore::new(BATCH_HANDLERS)),
+            schedule_handlers: Arc::new(Semaphore::new(SCHEDULE_HANDLERS)),
         }
     }
 
@@ -98,20 +121,30 @@ impl PeerOfferEndpoint {
     }
 
     fn enter(&self, headers: &HeaderMap, now: u64) -> Result<OwnedSemaphorePermit, Status> {
-        self.enter_purpose(headers, now, false)
+        self.enter_purpose(headers, now, PeerPurpose::Offer)
     }
 
     fn enter_purpose(
         &self,
         headers: &HeaderMap,
         now: u64,
-        outbound: bool,
+        purpose: PeerPurpose,
     ) -> Result<OwnedSemaphorePermit, Status> {
         let permit = self
-            .handlers_for(outbound)
+            .handlers_for(purpose)
             .clone()
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("offer handler limit exceeded"))?;
+        self.authenticate(headers, now, purpose)?;
+        Ok(permit)
+    }
+
+    fn authenticate(
+        &self,
+        headers: &HeaderMap,
+        now: u64,
+        purpose: PeerPurpose,
+    ) -> Result<(), Status> {
         // Count every header value, not only the first authorization value. This
         // bounds attacker-supplied metadata before JWT parsing/allocation.
         let bytes = headers.iter().try_fold(0usize, |total, (name, value)| {
@@ -130,13 +163,13 @@ impl PeerOfferEndpoint {
         if values.next().is_some() {
             return Err(Status::unauthenticated("ambiguous peer authentication"));
         }
-        if outbound {
-            self.verifier.verify_outbound_at(value, now)
-        } else {
-            self.verifier.verify_at(value, now)
+        match purpose {
+            PeerPurpose::Offer => self.verifier.verify_at(value, now),
+            PeerPurpose::Outbound => self.verifier.verify_outbound_at(value, now),
+            PeerPurpose::Batch => self.verifier.verify_batch_at(value, now),
+            PeerPurpose::Schedule => self.verifier.verify_schedule_at(value, now),
         }
-        .map_err(peer_status)?;
-        Ok(permit)
+        .map_err(peer_status)
     }
 
     fn enter_activity_start(
@@ -177,11 +210,12 @@ impl PeerOfferEndpoint {
         Ok(permit)
     }
 
-    fn handlers_for(&self, outbound: bool) -> &Arc<Semaphore> {
-        if outbound {
-            &self.outbound_handlers
-        } else {
-            &self.handlers
+    fn handlers_for(&self, purpose: PeerPurpose) -> &Arc<Semaphore> {
+        match purpose {
+            PeerPurpose::Offer => &self.handlers,
+            PeerPurpose::Outbound => &self.outbound_handlers,
+            PeerPurpose::Batch => &self.batch_handlers,
+            PeerPurpose::Schedule => &self.schedule_handlers,
         }
     }
 }
@@ -210,6 +244,13 @@ impl OutboundBudget {
             budget.0.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// A caller's right to be handled.
+enum Slot {
+    Taken(OwnedSemaphorePermit),
+    /// The caller waits for one, within its deadline. It is authenticated already.
+    Awaited(Arc<Semaphore>),
 }
 
 /// A service wrapper that removes the new route in no-peer modes and bounds
@@ -259,7 +300,20 @@ where
             super::routing_notice::FOLLOW_PATH,
         ]
         .contains(&request.uri().path());
-        if !offer && !activity_offer && !outbound && !activity_start && !queues {
+        // A caller of these waits for a slot. A refusal would use up one of its attempts, and
+        // it has nothing better to do.
+        let patient = match request.uri().path() {
+            super::batch_delivery::BATCH_PATH => {
+                Some((PeerPurpose::Batch, super::batch_delivery::BATCH_TIMEOUT))
+            }
+            super::schedule_delivery::SCHEDULE_PATH => {
+                let longest = super::schedule_delivery::SCHEDULE_TIMEOUT;
+                Some((PeerPurpose::Schedule, longest))
+            }
+            _ => None,
+        };
+        if !offer && !activity_offer && !outbound && !activity_start && !queues && patient.is_none()
+        {
             return Box::pin(self.inner.call(request));
         }
         let start = tokio::time::Instant::now();
@@ -280,24 +334,32 @@ where
                     extension = Some((budget, start + requested.min(cap)));
                 }
                 requested.min(OUTBOUND_TIMEOUT)
+            } else if let Some((_, longest)) = patient {
+                super::deadline::grpc_timeout(request.headers())
+                    .map_or(longest, |requested| requested.min(longest))
             } else {
                 OFFER_TIMEOUT
             };
         let entered = match self.peer.as_ref().map(|peer| (peer, peer.unix_seconds())) {
             None => Err(Status::unimplemented("unknown method")),
             Some((peer, Ok(now))) => {
+                let headers = request.headers();
                 if activity_start {
-                    peer.enter_activity_start(request.headers(), now)
+                    peer.enter_activity_start(headers, now).map(Slot::Taken)
                 } else if outbound {
-                    peer.enter_purpose(request.headers(), now, true)
+                    peer.enter_purpose(headers, now, PeerPurpose::Outbound)
+                        .map(Slot::Taken)
+                } else if let Some((purpose, _)) = patient {
+                    peer.authenticate(headers, now, purpose)
+                        .map(|()| Slot::Awaited(peer.handlers_for(purpose).clone()))
                 } else {
-                    peer.enter(request.headers(), now)
+                    peer.enter(headers, now).map(Slot::Taken)
                 }
             }
             _ => Err(Status::unavailable("peer clock unavailable")),
         };
-        let permit = match entered {
-            Ok(permit) => permit,
+        let slot = match entered {
+            Ok(slot) => slot,
             Err(status) => {
                 if offer {
                     record_failure(&status);
@@ -307,9 +369,22 @@ where
                 return Box::pin(async move { Ok(status.into_http()) });
             }
         };
+        // The generated server reads and decodes the request when this is first polled,
+        // so a caller that waits for a slot costs no more than its headers.
         let response = self.inner.call(request);
         Box::pin(async move {
-            let _permit = permit;
+            let _permit = match slot {
+                Slot::Taken(permit) => permit,
+                Slot::Awaited(handlers) => {
+                    match tokio::time::timeout_at(deadline, handlers.acquire_owned()).await {
+                        Ok(permit) => permit.expect("the handler slots are never closed"),
+                        Err(_) => {
+                            let status = Status::deadline_exceeded("no handler slot became free");
+                            return Ok(status.into_http());
+                        }
+                    }
+                }
+            };
             tokio::pin!(response);
             let mut result = tokio::time::timeout_at(deadline, &mut response).await;
             if result.is_err()
@@ -394,7 +469,9 @@ where
             | super::activity_dispatch::offer::OFFER_PATH
             | super::version_pollers::FIND_PATH
             | super::sticky_release::RELEASE_PATH
-            | super::routing_notice::FOLLOW_PATH => Some(MAX_OFFER_RESPONSE_BYTES),
+            | super::routing_notice::FOLLOW_PATH
+            | super::batch_delivery::BATCH_PATH
+            | super::schedule_delivery::SCHEDULE_PATH => Some(MAX_OFFER_RESPONSE_BYTES),
             super::version_stats::READ_PATH => Some(super::version_stats::MAX_RESPONSE_BYTES),
             super::activity_dispatch::START_PATH => Some(super::activity_dispatch::MAX_RESPONSE),
             _ => None,
@@ -958,7 +1035,7 @@ mod tests {
             offer.insert("authorization", endpoint.signer().token_at(10_000).unwrap().authorization().parse().unwrap());
             prop_assert!(endpoint.enter(&offer, 10_000).is_ok());
             offer.insert("authorization", endpoint.signer().outbound_token_at(10_000).unwrap().authorization().parse().unwrap());
-            prop_assert!(endpoint.enter_purpose(&offer, 10_000, true).is_ok());
+            prop_assert!(endpoint.enter_purpose(&offer, 10_000, PeerPurpose::Outbound).is_ok());
             permits.truncate(32 - release);
             for _ in 0..release { permits.push(endpoint.enter_activity_start(&headers, 10_000).unwrap()); }
             drop(permits);
@@ -976,19 +1053,19 @@ mod tests {
             let mut outbound = HeaderMap::new();
             outbound.insert(http::header::AUTHORIZATION, endpoint.signer().outbound_token_at(10_000).unwrap().authorization().parse().unwrap());
             prop_assert!(endpoint.enter(&outbound, 10_000).is_err());
-            let mut permits = (0..32).map(|_| endpoint.enter_purpose(&outbound, 10_000, true).unwrap()).collect::<Vec<_>>();
-            prop_assert_eq!(endpoint.enter_purpose(&outbound, 10_000, true).unwrap_err().code(), tonic::Code::ResourceExhausted);
+            let mut permits = (0..32).map(|_| endpoint.enter_purpose(&outbound, 10_000, PeerPurpose::Outbound).unwrap()).collect::<Vec<_>>();
+            prop_assert_eq!(endpoint.enter_purpose(&outbound, 10_000, PeerPurpose::Outbound).unwrap_err().code(), tonic::Code::ResourceExhausted);
             let mut offer = HeaderMap::new();
             offer.insert(http::header::AUTHORIZATION, endpoint.signer().token_at(10_000).unwrap().authorization().parse().unwrap());
             prop_assert!(endpoint.enter(&offer, 10_000).is_ok());
             permits.truncate(32 - release);
-            for _ in 0..release { permits.push(endpoint.enter_purpose(&outbound, 10_000, true).unwrap()); }
+            for _ in 0..release { permits.push(endpoint.enter_purpose(&outbound, 10_000, PeerPurpose::Outbound).unwrap()); }
             drop(permits);
             let used: usize = outbound.iter().map(|(name, value)| name.as_str().len() + value.len()).sum();
             outbound.insert("padding", "x".repeat(MAX_AUTHORIZATION_BYTES - used - 7).parse().unwrap());
-            prop_assert!(endpoint.enter_purpose(&outbound, 10_000, true).is_ok());
+            prop_assert!(endpoint.enter_purpose(&outbound, 10_000, PeerPurpose::Outbound).is_ok());
             outbound.insert("padding", "x".repeat(MAX_AUTHORIZATION_BYTES - used - 6).parse().unwrap());
-            prop_assert_eq!(endpoint.enter_purpose(&outbound, 10_000, true).unwrap_err().code(), tonic::Code::ResourceExhausted);
+            prop_assert_eq!(endpoint.enter_purpose(&outbound, 10_000, PeerPurpose::Outbound).unwrap_err().code(), tonic::Code::ResourceExhausted);
         }
         #[test]
         fn generated_wire_shapes(unknown in 4i32..i32::MAX, mutation in 0u8..9) {

@@ -3,15 +3,13 @@
 //!
 //! A client call over a limit fails with `InvalidArgument`; a worker response
 //! over a limit is recorded as a non-retryable server failure instead. Sizes
-//! are protobuf-encoded sizes, `prost::Message::encoded_len`, which is what Go's
-//! `Size()` returns (`common/util.go:604-633 @ v1.32.0`).
+//! include empty map keys and values at every nesting level, as Go's Size does.
 //!
 //! The limits are v1.31.0's values and Tokeira offers no setting to change
 //! them. Only the Temporal functional harness's build can override the
 //! accessors below, so that its tests that shrink a limit can run
 //! (`conformance-config-override`).
 
-use prost::Message as _;
 // v1.31.0's values, defined once in the kernel crate, which the runtime also
 // hands to the kernel for a workflow task's commands.
 use tokeira_kernel::limits::{
@@ -22,6 +20,7 @@ use tokeira_kernel::limits::{
 use tokeira_proto::{
     conversions::ProtoConversionError,
     failure_limits,
+    payload_size::{GoSize, go_payload_map_size},
     public::temporal::api::{common::v1 as proto_common, failure::v1 as failure_proto},
 };
 use tracing::warn;
@@ -159,8 +158,8 @@ pub(crate) fn note_memo_size(size: usize, operation: &str) {
 
 /// The encoded size of an optional message; an absent field has size 0, as
 /// Go's `Size()` on a nil message does.
-pub(crate) fn encoded_size<M: prost::Message>(message: Option<&M>) -> usize {
-    message.map_or(0, prost::Message::encoded_len)
+pub(crate) fn encoded_size<M: GoSize>(message: Option<&M>) -> usize {
+    message.map_or(0, GoSize::go_size)
 }
 
 /// The key count limit (`validator.Validate`,
@@ -179,8 +178,8 @@ pub(crate) fn check_search_attribute_count(
 }
 
 /// Each value's data length, then the map's encoded size
-/// (`validator.ValidateSize`, `common/searchattribute/validator.go:145-175 @
-/// v1.31.0`). The map iterates in key order, so the error names the same
+/// (`validator.ValidateSize`, `common/searchattribute/validator.go:203-232 @
+/// v1.32.0`). The map iterates in key order, so the error names the same
 /// attribute on every call.
 pub(crate) fn check_search_attribute_sizes(
     search_attributes: Option<&proto_common::SearchAttributes>,
@@ -197,7 +196,7 @@ pub(crate) fn check_search_attribute_sizes(
             ));
         }
     }
-    let total = attributes.encoded_len();
+    let total = go_payload_map_size(&attributes.indexed_fields);
     let total_limit = search_attributes_total_size_limit();
     if total > total_limit {
         return Err(format!(
@@ -207,9 +206,8 @@ pub(crate) fn check_search_attribute_sizes(
     Ok(())
 }
 
-/// A start's input and memo against history's limits, which v1.31.0 checks
-/// after the frontend's request checks
-/// (`service/history/api/create_workflow_util.go:230-256 @ v1.31.0`). The
+/// History checks the whole input and memo independently after frontend
+/// validation (`service/history/api/create_workflow_util.go:232-260,310-319 @ v1.32.0`). The
 /// search attributes' count and sizes are judged with their keys and types,
 /// against the namespace's registry (`crate::search_attribute_admission`).
 pub(crate) fn check_start_input_and_memo(
@@ -265,7 +263,7 @@ pub(crate) fn oversized_replacement(
     operation: &str,
 ) -> Option<failure_proto::Failure> {
     failure
-        .filter(|failure| blob_exceeds_limit(failure.encoded_len(), operation))
+        .filter(|failure| blob_exceeds_limit(failure.go_size(), operation))
         .map(oversized_failure)
 }
 
@@ -285,13 +283,14 @@ pub(crate) fn oversized_failure(original: &failure_proto::Failure) -> failure_pr
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
+    use prost::Message as _;
     use std::collections::BTreeMap;
 
     use super::*;
     use crate::grpc::translate;
     use tokeira_proto::{
         failure_limits::{FAILURE_EXCEEDS_LIMIT, truncate_failure},
-        public::temporal::api::failure::v1::failure::FailureInfo as Info,
+        public::temporal::api::{failure::v1::failure::FailureInfo as Info, update::v1 as update},
         workflowservice,
     };
 
@@ -343,6 +342,156 @@ mod tests {
         of_size(size, |data_len| proto_common::Memo {
             fields: BTreeMap::from([("m".to_owned(), payload(data_len))]),
         })
+    }
+
+    fn empty_metadata(len: usize) -> proto_common::Payload {
+        proto_common::Payload {
+            metadata: BTreeMap::from([("codec".to_string(), Vec::new())]),
+            data: vec![0; len],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn empty_map_fields_count_at_the_blob_and_memo_limits() {
+        for delta in [-1, 0, 1] {
+            for limit in [
+                400usize,
+                20_000,
+                blob_size_limit_warn(),
+                blob_size_limit_error(),
+            ] {
+                let size = limit.checked_add_signed(delta).unwrap();
+                let single = of_size(size - 2, empty_metadata);
+                assert_eq!(encoded_size(Some(&single)), size);
+                let input = of_size(size - 2, |n| proto_common::Payloads {
+                    payloads: vec![empty_metadata(n)],
+                });
+                assert_eq!(encoded_size(Some(&input)), size);
+                assert_eq!(
+                    check_start_input_and_memo(Some(&input), None, "start").is_err(),
+                    size > blob_size_limit_error()
+                );
+                let failure = of_size(size - 2, |n| failure_proto::Failure {
+                    cause: Some(Box::new(failure_proto::Failure {
+                        encoded_attributes: Some(empty_metadata(n)),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                });
+                assert_eq!(encoded_size(Some(&failure)), size);
+                assert_eq!(
+                    oversized_replacement(Some(&failure), "failed").is_some(),
+                    size > blob_size_limit_error()
+                );
+            }
+            for limit in [memo_size_limit_warn(), memo_size_limit_error()] {
+                let size = limit.checked_add_signed(delta).unwrap();
+                let memo = of_size(size - 4, |n| proto_common::Memo {
+                    fields: BTreeMap::from([
+                        (String::new(), proto_common::Payload::default()),
+                        ("m".into(), payload(n)),
+                    ]),
+                });
+                assert_eq!(encoded_size(Some(&memo)), size);
+                assert_eq!(
+                    check_start_input_and_memo(None, Some(&memo), "start").is_err(),
+                    size > memo_size_limit_error()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn command_and_update_limits_count_empty_map_fields() {
+        for delta in [-1, 0, 1] {
+            let total = search_attributes_total_size_limit()
+                .checked_add_signed(delta)
+                .unwrap();
+            let attributes = of_size(total - 2, |n| proto_common::SearchAttributes {
+                indexed_fields: [("name".into(), empty_metadata(n))].into(),
+            });
+            let sizes = translate::command_payload_sizes(&sent_command(
+                command::command::Attributes::StartChildWorkflowExecutionCommandAttributes(
+                    command::StartChildWorkflowExecutionCommandAttributes {
+                        search_attributes: Some(attributes),
+                        ..Default::default()
+                    },
+                ),
+            ));
+            assert_eq!(sizes.search_attributes.unwrap().total, total);
+
+            let size = tokeira_kernel::limits::MAX_IN_FLIGHT_UPDATE_PAYLOADS
+                .checked_add_signed(delta)
+                .unwrap();
+            let mut request = update::Request {
+                input: Some(update::Input {
+                    header: Some(proto_common::Header {
+                        fields: [("h".into(), proto_common::Payload::default())].into(),
+                    }),
+                    args: Some(proto_common::Payloads {
+                        payloads: vec![empty_metadata(10)],
+                    }),
+                    name: "change".into(),
+                }),
+                meta: Some(update::Meta::default()),
+                request_id: "x".repeat(size),
+                completion_callbacks: vec![proto_common::Callback {
+                    variant: Some(proto_common::callback::Variant::Nexus(
+                        proto_common::callback::Nexus {
+                            header: [("key".into(), String::new())].into(),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let overhead = request.encoded_len() - size + 6;
+            request.request_id.truncate(size - overhead);
+            let admitted = translate::update_request_to_edge(
+                workflowservice::UpdateWorkflowExecutionRequest {
+                    workflow_execution: Some(proto_common::WorkflowExecution {
+                        workflow_id: "wf".into(),
+                        ..Default::default()
+                    }),
+                    request: Some(request),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(admitted.request_bytes, size as u64);
+        }
+    }
+
+    #[test]
+    fn a_nested_failure_recomputes_length_prefixes_at_varint_boundaries() {
+        let payload = of_size(127, empty_metadata);
+        let details = proto_common::Payloads {
+            payloads: vec![payload],
+        };
+        for info in [
+            Info::CanceledFailureInfo(failure_proto::CanceledFailureInfo {
+                details: Some(details.clone()),
+                ..Default::default()
+            }),
+            Info::TimeoutFailureInfo(failure_proto::TimeoutFailureInfo {
+                last_heartbeat_details: Some(details.clone()),
+                ..Default::default()
+            }),
+            Info::ResetWorkflowFailureInfo(failure_proto::ResetWorkflowFailureInfo {
+                last_heartbeat_details: Some(details.clone()),
+            }),
+        ] {
+            let failure = failure_proto::Failure {
+                cause: Some(Box::new(failure_proto::Failure {
+                    failure_info: Some(info),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            assert_eq!(encoded_size(Some(&failure)), failure.encoded_len() + 3);
+        }
     }
 
     fn search_attributes(values: &[(String, usize)]) -> proto_common::SearchAttributes {
@@ -864,6 +1013,35 @@ mod tests {
         }
     }
 
+    // Encode both map fields explicitly so the oracle is independent of
+    // the size calculation, including when an enclosing varint grows.
+    fn explicit_map<V>(map: &BTreeMap<String, V>, encode: impl Fn(&V) -> Vec<u8>) -> Vec<u8> {
+        let mut result = Vec::new();
+        for (key, value) in map {
+            let mut pair = Vec::new();
+            prost::encoding::string::encode(1, key, &mut pair);
+            prost::encoding::bytes::encode(2, &encode(value), &mut pair);
+            prost::encoding::bytes::encode(1, &pair, &mut result);
+        }
+        result
+    }
+
+    fn explicit_payload(payload: &proto_common::Payload) -> Vec<u8> {
+        let mut result = explicit_map(&payload.metadata, Clone::clone);
+        if !payload.data.is_empty() {
+            prost::encoding::bytes::encode(2, &payload.data, &mut result);
+        }
+        result
+    }
+
+    fn explicit_payloads(input: &proto_common::Payloads) -> Vec<u8> {
+        let mut result = Vec::new();
+        for payload in &input.payloads {
+            prost::encoding::bytes::encode(1, &explicit_payload(payload), &mut result);
+        }
+        result
+    }
+
     // Feature: workflow-task-command-limits, Property 3: Sizes match v1.31.0's measurements
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
@@ -887,7 +1065,7 @@ mod tests {
                     .iter()
                     .map(|(key, payload)| (key.clone(), payload.data.len()))
                     .collect(),
-                total: search_attributes.encoded_len(),
+                total: explicit_map(&search_attributes.indexed_fields, explicit_payload).len(),
             };
 
             let schedule = translate::command_payload_sizes(&sent_command(
@@ -896,7 +1074,7 @@ mod tests {
                     ..Default::default()
                 }),
             ));
-            prop_assert_eq!(schedule.payload, Some(input.encoded_len()));
+            prop_assert_eq!(schedule.payload, Some(explicit_payloads(&input).len()));
 
             let marker = translate::command_payload_sizes(&sent_command(
                 Attributes::RecordMarkerCommandAttributes(command::RecordMarkerCommandAttributes {
@@ -904,7 +1082,7 @@ mod tests {
                     ..Default::default()
                 }),
             ));
-            let marker_size: usize = details.iter().map(|(key, payloads)| key.len() + payloads.encoded_len()).sum();
+            let marker_size: usize = details.iter().map(|(key, payloads)| key.len() + explicit_payloads(payloads).len()).sum();
             prop_assert_eq!(marker.payload, Some(marker_size));
 
             let child = translate::command_payload_sizes(&sent_command(
@@ -917,8 +1095,8 @@ mod tests {
                     },
                 ),
             ));
-            prop_assert_eq!(child.payload, Some(input.encoded_len()));
-            prop_assert_eq!(child.memo, Some(memo.encoded_len()));
+            prop_assert_eq!(child.payload, Some(explicit_payloads(&input).len()));
+            prop_assert_eq!(child.memo, Some(explicit_map(&memo.fields, explicit_payload).len()));
             prop_assert_eq!(child.search_attributes.as_ref(), Some(&expected_attributes));
 
             let continued = translate::command_payload_sizes(&sent_command(
@@ -952,7 +1130,7 @@ mod tests {
                 .filter(|(_, payload)| !matches!(payload.data.as_slice(), b"" | b"null" | b"[]"))
                 .map(|(key, payload)| (key.clone(), tokeira_kernel::PayloadSize {
                     data: payload.data.len(),
-                    encoded: payload.encoded_len(),
+                    encoded: explicit_payload(payload).len(),
                 }))
                 .collect();
             prop_assert_eq!(fields.set_fields, set);
@@ -966,7 +1144,7 @@ mod tests {
                     },
                 ),
             ));
-            prop_assert_eq!(nexus("endpoint").payload, Some(single.encoded_len()));
+            prop_assert_eq!(nexus("endpoint").payload, Some(explicit_payload(&single).len()));
             prop_assert_eq!(nexus("__temporal_system").payload, None);
         }
     }

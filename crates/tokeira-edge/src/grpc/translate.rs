@@ -56,6 +56,7 @@ use tokeira_proto::{
     },
     enums,
     enums::WorkflowTaskFailedCause as ProtoTaskCause,
+    payload_size::{GoSize, go_payload_map_size},
     public::temporal::api::{
         activity::v1 as activity_proto,
         command::v1 as command,
@@ -516,12 +517,19 @@ pub(crate) fn refuse_time_skipping(
 
 fn validate_client_cron_schedule(cron_schedule: Option<&str>) -> Result<(), ProtoConversionError> {
     if let Some(cron_schedule) = cron_schedule {
-        // Mirror `backoff.ValidateSchedule @ v1.31.0`: an unparseable or
-        // unsatisfiable cron is rejected with `InvalidArgument` and the verbatim
-        // message "invalid CronSchedule." (or "…, no time can be found to satisfy
-        // the schedule"). `cron_initial_backoff` already produces that exact text,
-        // so surface it rather than masking a valid-but-rejected cron as a missing
-        // field (`common/backoff/cron.go:14 @ v1.31.0`).
+        // With no space after a zone prefix robfig/cron v3.0.1 parser.go:95-102
+        // indexes at -1 before it can return a parse error. Preserve the caught
+        // panic's status without panicking (service/frontend/workflow_handler.go:
+        // 544, 633, 2339, 2345 and common/log/panic.go:15-27 @ v1.32.0).
+        if (cron_schedule.starts_with("TZ=") || cron_schedule.starts_with("CRON_TZ="))
+            && !cron_schedule.contains(' ')
+        {
+            return Err(ProtoConversionError::Internal(
+                "runtime error: slice bounds out of range [:-1]".into(),
+            ));
+        }
+        // Clients can distinguish malformed input from an impossible date
+        // by the validation text (common/backoff/cron.go:14-28 @ v1.32.0).
         cron_initial_backoff(cron_schedule, OffsetDateTime::now_utc()).map_err(
             |err| match err {
                 ScheduleError::InvalidArgument(message) => {
@@ -1028,7 +1036,7 @@ pub(crate) fn priority_to_edge(
 // Command priorities have different validation points. In particular a
 // child must reach the kernel's search-value check before its priority
 // can fail the task (service/history/api/command_attr_validator.go:529-545 @ v1.32.0).
-fn priority_to_kernel(priority: &proto_common::Priority) -> KernelPriority {
+pub(crate) fn priority_to_kernel(priority: &proto_common::Priority) -> KernelPriority {
     KernelPriority {
         priority_key: priority.priority_key,
         fairness_key: priority.fairness_key.clone(),
@@ -1036,7 +1044,7 @@ fn priority_to_kernel(priority: &proto_common::Priority) -> KernelPriority {
     }
 }
 
-fn priority_from_kernel(priority: &KernelPriority) -> proto_common::Priority {
+pub(crate) fn priority_from_kernel(priority: &KernelPriority) -> proto_common::Priority {
     proto_common::Priority {
         priority_key: priority.priority_key,
         fairness_key: priority.fairness_key.clone(),
@@ -7249,12 +7257,13 @@ pub fn command_payload_sizes(cmd: &command::Command) -> CommandPayloadSizes {
             sizes.payload = Some(payload_limits::encoded_size(attrs.failure.as_ref()));
         }
         Some(Attributes::RecordMarkerCommandAttributes(attrs)) => {
-            // `GetPayloadsMapSize` (`common/util.go:653-661 @ v1.31.0`).
+            // Marker details charge bare keys plus each Payloads message,
+            // excluding the outer map framing (common/util.go:679-686 @ v1.32.0).
             sizes.payload = Some(
                 attrs
                     .details
                     .iter()
-                    .map(|(key, payloads)| key.len() + payloads.encoded_len())
+                    .map(|(key, payloads)| key.len() + payloads.go_size())
                     .sum(),
             );
         }
@@ -7303,7 +7312,7 @@ pub fn command_payload_sizes(cmd: &command::Command) -> CommandPayloadSizes {
 
 /// Search attributes as `ValidateSize` measures them: the key count, each
 /// value's data length and the map's encoded size
-/// (`common/searchattribute/validator.go:60-75, 148-177 @ v1.31.0`).
+/// (`common/searchattribute/validator.go:203-232 @ v1.32.0`).
 fn search_attribute_sizes(attributes: &proto_common::SearchAttributes) -> SearchAttributeSizes {
     SearchAttributeSizes {
         keys: attributes.indexed_fields.len(),
@@ -7312,7 +7321,7 @@ fn search_attribute_sizes(attributes: &proto_common::SearchAttributes) -> Search
             .iter()
             .map(|(key, payload)| (key.clone(), payload.data.len()))
             .collect(),
-        total: attributes.encoded_len(),
+        total: go_payload_map_size(&attributes.indexed_fields),
     }
 }
 
@@ -7338,7 +7347,7 @@ fn upserted_field_sizes(
                     key.clone(),
                     PayloadSize {
                         data: payload.data.len(),
-                        encoded: payload.encoded_len(),
+                        encoded: payload.go_size(),
                     },
                 )
             })
@@ -10003,7 +10012,7 @@ pub fn update_request_to_edge(
     }
     let input_msg = Some(input_msg);
     let request_bytes = request.map_or(0, |request| {
-        u64::try_from(prost::Message::encoded_len(request)).unwrap_or(u64::MAX)
+        u64::try_from(request.go_size()).unwrap_or(u64::MAX)
     });
     // Callbacks are not registered, but a request carrying them without a
     // request id is still refused. The refusal is the last of the update's

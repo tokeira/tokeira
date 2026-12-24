@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 use anyhow::Result;
 use time::{Duration, OffsetDateTime};
@@ -14,10 +14,16 @@ use tokeira_types::{
     ExecutionRef, Memo, NamespaceId, Payloads, QueueKey, RequestContext, RequestId,
     SearchAttributes, TaskKind, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowType,
 };
+use tokio::sync::Notify;
+use tracing_subscriber::{
+    Layer, Registry,
+    layer::{Context, SubscriberExt},
+};
 
 #[tokio::test]
 async fn child_workflow_happy_path_delivers_start_and_completion_back_to_parent() -> Result<()> {
-    let store = Arc::new(InMemoryStore::default());
+    let history = History::new();
+    let store = &history.store;
     let runtime = TokeiraRuntime::new(
         store.clone(),
         2,
@@ -36,6 +42,7 @@ async fn child_workflow_happy_path_delivers_start_and_completion_back_to_parent(
                 parent_workflow_id.clone(),
                 "req-parent-start",
                 "parent-q",
+                runtime.clock().now(),
             ))
             .await?,
     )
@@ -81,14 +88,13 @@ async fn child_workflow_happy_path_delivers_start_and_completion_back_to_parent(
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
-            now: OffsetDateTime::now_utc(),
+            now: runtime.clock().now(),
             command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
-    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
 
-    wait_for_history(&store, parent_run_key, |history| {
+    wait_for_history(&history, parent_run_key, |history| {
         history.iter().any(|event| {
             matches!(
                 event.kind,
@@ -130,14 +136,13 @@ async fn child_workflow_happy_path_delivers_start_and_completion_back_to_parent(
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
-            now: OffsetDateTime::now_utc(),
+            now: runtime.clock().now(),
             command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
-    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
 
-    wait_for_history(&store, parent_run_key, |history| {
+    wait_for_history(&history, parent_run_key, |history| {
         history.iter().any(|event| {
             matches!(
                 &event.kind,
@@ -163,7 +168,8 @@ async fn child_workflow_happy_path_delivers_start_and_completion_back_to_parent(
 
 #[tokio::test]
 async fn parent_close_policy_terminate_closes_started_child() -> Result<()> {
-    let store = Arc::new(InMemoryStore::default());
+    let history = History::new();
+    let store = &history.store;
     let runtime = TokeiraRuntime::new(
         store.clone(),
         2,
@@ -177,11 +183,12 @@ async fn parent_close_policy_terminate_closes_started_child() -> Result<()> {
 
     let _parent_run_key = start_parent_with_child(
         &runtime,
-        &store,
+        &history,
         namespace_id,
         &parent_workflow_id,
         &child_workflow_id,
         ParentClosePolicy::Terminate,
+        None,
     )
     .await?;
 
@@ -217,14 +224,13 @@ async fn parent_close_policy_terminate_closes_started_child() -> Result<()> {
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
-            now: OffsetDateTime::now_utc(),
+            now: runtime.clock().now(),
             command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
-    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
 
-    wait_for_history(&store, child_run_key, |history| {
+    wait_for_history(&history, child_run_key, |history| {
         history.iter().any(|event| {
             matches!(
                 event.kind,
@@ -238,7 +244,8 @@ async fn parent_close_policy_terminate_closes_started_child() -> Result<()> {
 
 #[tokio::test]
 async fn parent_close_policy_request_cancel_requests_cancel_on_child() -> Result<()> {
-    let store = Arc::new(InMemoryStore::default());
+    let history = History::new();
+    let store = &history.store;
     let runtime = TokeiraRuntime::new(
         store.clone(),
         2,
@@ -252,11 +259,12 @@ async fn parent_close_policy_request_cancel_requests_cancel_on_child() -> Result
 
     start_parent_with_child(
         &runtime,
-        &store,
+        &history,
         namespace_id,
         &parent_workflow_id,
         &child_workflow_id,
         ParentClosePolicy::RequestCancel,
+        None,
     )
     .await?;
 
@@ -292,14 +300,13 @@ async fn parent_close_policy_request_cancel_requests_cancel_on_child() -> Result
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
-            now: OffsetDateTime::now_utc(),
+            now: runtime.clock().now(),
             command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
-    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
 
-    wait_for_history(&store, child_run_key, |history| {
+    wait_for_history(&history, child_run_key, |history| {
         history.iter().any(|event| {
             matches!(
                 event.kind,
@@ -314,7 +321,8 @@ async fn parent_close_policy_request_cancel_requests_cancel_on_child() -> Result
 
 #[tokio::test]
 async fn duplicate_child_start_delivers_failed_confirmation_to_parent() -> Result<()> {
-    let store = Arc::new(InMemoryStore::default());
+    let history = History::new();
+    let store = &history.store;
     let runtime = TokeiraRuntime::new(
         store.clone(),
         2,
@@ -332,6 +340,7 @@ async fn duplicate_child_start_delivers_failed_confirmation_to_parent() -> Resul
             child_workflow_id.clone(),
             "req-existing-child",
             "child-q",
+            runtime.clock().now(),
         ))
         .await?;
 
@@ -342,6 +351,7 @@ async fn duplicate_child_start_delivers_failed_confirmation_to_parent() -> Resul
                 parent_workflow_id.clone(),
                 "req-parent-start",
                 "parent-q",
+                runtime.clock().now(),
             ))
             .await?,
     )
@@ -388,14 +398,13 @@ async fn duplicate_child_start_delivers_failed_confirmation_to_parent() -> Resul
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
-            now: OffsetDateTime::now_utc(),
+            now: runtime.clock().now(),
             command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
-    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
 
-    wait_for_history(&store, parent_run_key, |history| {
+    wait_for_history(&history, parent_run_key, |history| {
         history.iter().any(|event| {
             matches!(
                 &event.kind,
@@ -411,13 +420,76 @@ async fn duplicate_child_start_delivers_failed_confirmation_to_parent() -> Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn a_child_with_no_next_cron_time_dispatches_immediately() -> Result<()> {
+    let history = History::new();
+    let store = &history.store;
+    let runtime = TokeiraRuntime::new(
+        store.clone(),
+        2,
+        LaneConfig::default(),
+        TimerScannerConfig::default(),
+        WorkflowTimeoutScannerConfig::default(),
+    );
+    let namespace = NamespaceId::new();
+    // Exercise delivery only. Command admission rejects a cron with no
+    // next time (service/history/api/command_attr_validator.go:525-527
+    // and common/backoff/cron.go:15-29 @ v1.32.0).
+    start_parent_with_child(
+        &runtime,
+        &history,
+        namespace,
+        &WorkflowId("parent".into()),
+        &WorkflowId("child".into()),
+        ParentClosePolicy::Terminate,
+        Some("0 0 31 FEB *".into()),
+    )
+    .await?;
+    poll_wft(&runtime, workflow_queue(namespace, "child-q")).await?;
+    Ok(())
+}
+
 async fn start_parent_with_child(
     runtime: &TokeiraRuntime<InMemoryStore>,
-    store: &InMemoryStore,
+    history: &History,
     namespace_id: NamespaceId,
     parent_workflow_id: &WorkflowId,
     child_workflow_id: &WorkflowId,
     parent_close_policy: ParentClosePolicy,
+    cron_schedule: Option<String>,
+) -> Result<tokeira_types::RunKey> {
+    let parent_run_key = initiate_child(
+        runtime,
+        namespace_id,
+        parent_workflow_id,
+        child_workflow_id,
+        parent_close_policy,
+        cron_schedule,
+    )
+    .await?;
+    wait_for_history(history, parent_run_key, |history| {
+        history.iter().any(|event| {
+            matches!(
+                &event.kind,
+                HistoryEventKind::ChildWorkflowExecutionStarted {
+                    child_workflow_id: id,
+                    ..
+                } if id == child_workflow_id
+            )
+        })
+    })
+    .await?;
+
+    Ok(parent_run_key)
+}
+
+async fn initiate_child(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    namespace_id: NamespaceId,
+    parent_workflow_id: &WorkflowId,
+    child_workflow_id: &WorkflowId,
+    parent_close_policy: ParentClosePolicy,
+    cron_schedule: Option<String>,
 ) -> Result<tokeira_types::RunKey> {
     let parent_run_key = applied_state(
         &runtime
@@ -426,6 +498,7 @@ async fn start_parent_with_child(
                 parent_workflow_id.clone(),
                 "req-parent-start",
                 "parent-q",
+                runtime.clock().now(),
             ))
             .await?,
     )
@@ -460,7 +533,7 @@ async fn start_parent_with_child(
                 workflow_run_timeout: None,
                 workflow_task_timeout: Duration::seconds(10),
                 retry_policy: None,
-                cron_schedule: None,
+                cron_schedule,
                 parent_close_policy,
                 reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
                 priority: None,
@@ -472,24 +545,11 @@ async fn start_parent_with_child(
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
-            now: OffsetDateTime::now_utc(),
+            now: runtime.clock().now(),
             command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
-
-    wait_for_history(store, parent_run_key, |history| {
-        history.iter().any(|event| {
-            matches!(
-                &event.kind,
-                HistoryEventKind::ChildWorkflowExecutionStarted {
-                    child_workflow_id: id,
-                    ..
-                } if id == child_workflow_id
-            )
-        })
-    })
-    .await?;
 
     Ok(parent_run_key)
 }
@@ -508,25 +568,61 @@ async fn poll_wft(
         .ok_or_else(|| anyhow::anyhow!("expected workflow task"))
 }
 
+// Notification depends on the `lane.process` span name and a current-thread runtime.
+// A lane finishes after its commit. Subscribe before starting any work so even
+// a command already in flight when we read history can wake the waiter.
+struct LaneCompletions(Arc<Notify>);
+
+impl Layer<Registry> for LaneCompletions {
+    fn on_close(&self, id: tracing::span::Id, context: Context<'_, Registry>) {
+        if context
+            .metadata(&id)
+            .is_some_and(|span| span.name() == "lane.process")
+        {
+            self.0.notify_one();
+        }
+    }
+}
+
+struct History {
+    store: Arc<InMemoryStore>,
+    changed: Arc<Notify>,
+    _subscriber: tracing::subscriber::DefaultGuard,
+}
+
+impl History {
+    fn new() -> Self {
+        let changed = Arc::new(Notify::new());
+        let subscriber = Registry::default().with(LaneCompletions(changed.clone()));
+        Self {
+            store: Arc::new(InMemoryStore::default()),
+            changed,
+            _subscriber: tracing::subscriber::set_default(subscriber),
+        }
+    }
+}
+
 async fn wait_for_history<F>(
-    store: &InMemoryStore,
+    history: &History,
     run_key: tokeira_types::RunKey,
     predicate: F,
 ) -> Result<()>
 where
     F: Fn(&[tokeira_kernel::HistoryEvent]) -> bool,
 {
-    let deadline = Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        let history = store.read_history(run_key, 0, 256).await?;
-        if predicate(&history) {
-            return Ok(());
+    // A notification may concern another run. Only the history proves
+    // delivery, and notify_one retains a permit across the read-to-wait gap.
+    tokio::time::timeout(tokio::time::Duration::from_secs(2), async {
+        loop {
+            let events = history.store.read_history(run_key, 0, 256).await?;
+            if predicate(&events) {
+                return Ok(());
+            }
+            history.changed.notified().await;
         }
-        if Instant::now() >= deadline {
-            anyhow::bail!("timed out waiting for child-workflow history condition");
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
-    }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for child-workflow history condition"))?
 }
 
 fn applied_state(result: &CommitResult) -> tokeira_kernel::WorkflowState {
@@ -541,6 +637,7 @@ fn start_request(
     workflow_id: WorkflowId,
     request_id: &str,
     task_queue: &str,
+    now: OffsetDateTime,
 ) -> StartRequest {
     let run_id = tokeira_types::RunId::new();
     StartRequest {
@@ -591,9 +688,9 @@ fn start_request(
             request_id: RequestId(request_id.to_string()),
             caller_identity: None,
             principal: None,
-            received_at: OffsetDateTime::now_utc(),
+            received_at: now,
         },
-        now: OffsetDateTime::now_utc(),
+        now,
         cron_schedule: None,
         eager_execution_accepted: false,
         reserved_poller_identity: None,

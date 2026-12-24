@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule queries accept ScheduleIdleCloseTime and read it as NULL, as for the default scheduler's schedules.
+time: 2026-12-17T23:33:07+00:00
+custom:
+    Slice: e22b0efc-1918-46ea-8ec8-e40921ce7c69

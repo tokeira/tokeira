@@ -1,0 +1,5 @@
+kind: fixed
+body: CreateSchedule and UpdateSchedule refuse a schedule over the 2 MiB blob limit, and a time zone the server cannot load, with the default scheduler's messages.
+time: 2026-12-17T21:54:02+00:00
+custom:
+    Slice: 4a9bafd5-0367-4530-9a3f-d06551df7d56

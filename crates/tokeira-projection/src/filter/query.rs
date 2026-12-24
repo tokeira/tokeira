@@ -154,7 +154,9 @@ enum Reader {
     Archetype,
 }
 
-fn collect_query_columns<'a>(query: &'a ParsedQuery, out: &mut Vec<&'a str>) {
+/// Keep converter order, including trailing clauses, so callers can resolve
+/// each distinct alias once before compiling the predicates.
+pub(super) fn collect_query_columns<'a>(query: &'a ParsedQuery, out: &mut Vec<&'a str>) {
     if let Some(expr) = &query.filter {
         collect_expr_columns(expr, out);
     }
@@ -394,7 +396,7 @@ fn operator_allowed(attr_type: SearchAttrType, op: ComparisonOp) -> bool {
 }
 
 /// The `GROUP BY` allowlist (`converter.go:84-91,723-733 @ v1.32.0`).
-fn group_by_allowed(field_name: &str) -> bool {
+pub(super) fn group_by_allowed(field_name: &str) -> bool {
     matches!(field_name, "ExecutionStatus" | NAMESPACE_DIVISION)
         || field_name.starts_with("TemporalLowCardinalityKeyword")
 }
@@ -538,6 +540,19 @@ impl Read {
 }
 
 type Refused<T> = std::result::Result<T, QueryRefusal>;
+
+/// A lone column is incomplete even if its name would not resolve
+/// (common/persistence/visibility/store/query/converter.go:348-354 @ v1.32.0).
+pub(super) fn bare_value_error(value: &Value) -> String {
+    match value {
+        Value::Func => "operation is not supported: function expression".to_owned(),
+        Value::Column(_) => "invalid expression: incomplete expression".to_owned(),
+        _ => format!(
+            "operation is not supported: expression of type {}",
+            value.go_type()
+        ),
+    }
+}
 
 fn refuse<T>(message: String) -> Refused<T> {
     Err(QueryRefusal(message))
@@ -699,16 +714,7 @@ impl<'a> Compiler<'a> {
             Expr::And(..) | Expr::Or(..) | Expr::Paren(_) | Expr::Not(_) => {
                 unreachable!("handled by the Boolean walk")
             }
-            Expr::Value(value) if matches!(**value, Value::Func) => {
-                refuse("operation is not supported: function expression".to_owned())
-            }
-            Expr::Value(value) if matches!(**value, Value::Column(_)) => {
-                refuse("invalid expression: incomplete expression".to_owned())
-            }
-            Expr::Value(value) => refuse(format!(
-                "operation is not supported: expression of type {}",
-                value.go_type()
-            )),
+            Expr::Value(value) => refuse(bare_value_error(value)),
             Expr::Is { left, suffix } => {
                 let (_, column) = self.column(left)?;
                 let is_null = FilterExpr::IsNull {
@@ -743,18 +749,7 @@ impl<'a> Compiler<'a> {
         to: &Value,
     ) -> Refused<Option<FilterExpr>> {
         let (alias, column) = self.column(left)?;
-        if !matches!(
-            column.attr_type,
-            SearchAttrType::Datetime
-                | SearchAttrType::Double
-                | SearchAttrType::Int
-                | SearchAttrType::Keyword
-        ) {
-            return refuse(format!(
-                "invalid expression: cannot do range condition on search attribute '{alias}' of type {}",
-                type_name(column.attr_type)
-            ));
-        }
+        check_range_type(alias, column.attr_type)?;
         let mut low = read_value(alias, column, from)?;
         let mut high = read_value(alias, column, to)?;
         // PostgreSQL expands BETWEEN into inclusive bounds, and NOT
@@ -806,13 +801,7 @@ impl<'a> Compiler<'a> {
     ) -> Refused<Option<FilterExpr>> {
         let (alias, column) = self.column(left)?;
         let mut read = read_value(alias, column, right)?;
-        if !operator_allowed(column.attr_type, op) {
-            return refuse(format!(
-                "operation is not supported: operator '{}' not supported for {} type search attribute '{alias}'",
-                op.as_sql().to_uppercase(),
-                type_name(column.attr_type)
-            ));
-        }
+        check_operator(alias, column.attr_type, op)?;
         let field = column.field.clone();
         let op = if read.truncate_at_keyword_nul(column) {
             match op {
@@ -930,26 +919,98 @@ fn int_as_double(value: i64) -> f64 {
     value as f64
 }
 
-/// `parseValueExpr` (`converter.go:518-601 @ v1.32.0`).
+pub(super) fn check_range_type(alias: &str, attr_type: SearchAttrType) -> Refused<()> {
+    if !matches!(
+        attr_type,
+        SearchAttrType::Datetime
+            | SearchAttrType::Double
+            | SearchAttrType::Int
+            | SearchAttrType::Keyword
+    ) {
+        return refuse(format!(
+            "invalid expression: cannot do range condition on search attribute '{alias}' of type {}",
+            type_name(attr_type)
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_operator(
+    alias: &str,
+    attr_type: SearchAttrType,
+    op: ComparisonOp,
+) -> Refused<()> {
+    if !operator_allowed(attr_type, op) {
+        return refuse(format!(
+            "operation is not supported: operator '{}' not supported for {} type search attribute '{alias}'",
+            op.as_sql().to_uppercase(),
+            type_name(attr_type)
+        ));
+    }
+    Ok(())
+}
+
+/// Use the visibility converter's literal decoding for schedule filters
+/// too. An embedder without a registry can only preserve a custom
+/// literal's own type until the stored value is available.
+pub(super) fn schedule_value(
+    alias: &str,
+    kind: Option<SearchAttrType>,
+    value: &Value,
+) -> Refused<super::ScheduleFilterValue> {
+    let kind = kind.unwrap_or(match value {
+        Value::Str(_) => SearchAttrType::Keyword,
+        Value::Bool(_) => SearchAttrType::Bool,
+        _ => SearchAttrType::Double,
+    });
+    let reader = match alias {
+        "ExecutionStatus" => Reader::ExecutionStatus,
+        "ExecutionDuration" => Reader::ExecutionDuration,
+        _ => Reader::Plain,
+    };
+    Ok(match read_typed_value(alias, kind, reader, value)? {
+        Read::Go(GoValue::Str(text)) | Read::Status(text) => {
+            super::ScheduleFilterValue::String(text)
+        }
+        Read::Go(GoValue::Bool(flag)) => super::ScheduleFilterValue::Bool(flag),
+        Read::Go(GoValue::Int(n)) | Read::Duration(n) => super::ScheduleFilterValue::Int(n),
+        Read::Go(GoValue::Float(number)) => super::ScheduleFilterValue::Double(number),
+        Read::Datetime(time) => super::ScheduleFilterValue::Datetime(time),
+        Read::Tuple(_) | Read::Archetype(_) => {
+            return refuse("invalid expression: expected scalar".to_owned());
+        }
+    })
+}
+
 fn read_value(alias: &str, column: &Resolved, value: &Value) -> Refused<Read> {
+    read_typed_value(alias, column.attr_type, column.reader, value)
+}
+
+/// `parseValueExpr` (`converter.go:518-601 @ v1.32.0`).
+fn read_typed_value(
+    alias: &str,
+    attr_type: SearchAttrType,
+    reader: Reader,
+    value: &Value,
+) -> Refused<Read> {
     match value {
         Value::Str(_) | Value::Int(_) | Value::Float(_) | Value::Literal { .. } => {
             let parsed = parse_literal(value)?;
-            match column.reader {
+            match reader {
                 Reader::ExecutionStatus => read_status(parsed),
                 Reader::ExecutionDuration => read_duration(parsed),
                 Reader::Archetype => read_archetype(alias, parsed),
-                Reader::Plain => validate_value_type(alias, column.attr_type, parsed),
+                Reader::Plain => validate_value_type(alias, attr_type, parsed),
             }
         }
         // A boolean skips the field-specific readers (`converter.go:531-532`).
-        Value::Bool(flag) => match column.reader {
+        Value::Bool(flag) => match reader {
             Reader::Archetype => read_archetype(alias, GoValue::Bool(*flag)),
-            _ => validate_value_type(alias, column.attr_type, GoValue::Bool(*flag)),
+            _ => validate_value_type(alias, attr_type, GoValue::Bool(*flag)),
         },
         Value::Tuple(items) => items
             .iter()
-            .map(|item| read_value(alias, column, item))
+            .map(|item| read_typed_value(alias, attr_type, reader, item))
             .collect::<Refused<Vec<_>>>()
             .map(Read::Tuple),
         Value::InvalidSign(sql) => refuse(format!(
@@ -963,7 +1024,7 @@ fn read_value(alias: &str, column: &Resolved, value: &Value) -> Refused<Read> {
                     go_quote(op)
                 ));
             }
-            let read = read_value(alias, column, operand)?;
+            let read = read_typed_value(alias, attr_type, reader, operand)?;
             if *op == "+"
                 && matches!(
                     read,

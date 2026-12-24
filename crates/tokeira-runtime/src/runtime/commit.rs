@@ -480,7 +480,26 @@ where
         self.home_for_identity(state.namespace_id, &state.workflow_id)
     }
 
-    fn home_for_identity(&self, namespace_id: NamespaceId, workflow_id: &WorkflowId) -> ShardId {
+    /// Whether this node serves `home` now.
+    pub(crate) fn owns_home(&self, home: ShardId) -> bool {
+        let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
+        owner.is_active(home)
+    }
+
+    /// Serve `home` from now on, as after a move from another node.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn take_home(&self, home: ShardId) {
+        let mut owner = self.shard_owner.write().expect("shard_owner lock poisoned");
+        let _ = owner.record_acquired(home, ShardEpoch::ZERO);
+        owner.mark_active(home);
+    }
+
+    /// The home of a workflow, whichever node has it.
+    pub(crate) fn home_for_identity(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+    ) -> ShardId {
         tokeira_types::execution_home_bundle(
             namespace_id.0.as_bytes(),
             workflow_id.0.as_bytes(),

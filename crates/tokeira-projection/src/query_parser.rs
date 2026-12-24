@@ -181,6 +181,10 @@ pub(crate) struct ParsedQuery {
     pub(crate) filter: Option<Box<Expr>>,
     pub(crate) group_by: Vec<Value>,
     pub(crate) order_by: Vec<Value>,
+    // Schedule visibility embeds the original input in parentheses.
+    // Retain the first clause keyword's byte end so the caller can
+    // report the wrapped position without tokenizing the input again.
+    pub(crate) clause_end: Option<usize>,
     pub(crate) has_limit: bool,
 }
 
@@ -426,7 +430,12 @@ pub(crate) fn parse_query(input: &str) -> Result<ParsedQuery, ParseError> {
     // and common/log/panic.go:15-27 @ v1.32.0).
     parse_statement(query, offset, has_where)
         .and_then(|statement| match statement {
-            Statement::Select(query) => Ok(query),
+            Statement::Select(mut parsed) => {
+                if let Some(end) = &mut parsed.clause_end {
+                    *end += input.len() - input.trim_start().len();
+                }
+                Ok(parsed)
+            }
             Statement::Union { first_union_end } => {
                 Err(syntax_error_at(offset, first_union_end, Some("union")))
             }
@@ -653,6 +662,7 @@ impl Parser {
             self.heights.merge();
         }
         if self.eat_keyword(Keyword::Group) {
+            query.clause_end = Some(self.tokens[self.pos - 1].end);
             self.expect_keyword(Keyword::By)?;
             query.group_by = self.parse_value_list()?;
             self.heights.wrap(2);
@@ -670,6 +680,9 @@ impl Parser {
 
     fn parse_tail(&mut self, query: &mut ParsedQuery) -> Parsed<()> {
         if self.eat_keyword(Keyword::Order) {
+            query
+                .clause_end
+                .get_or_insert(self.tokens[self.pos - 1].end);
             self.expect_keyword(Keyword::By)?;
             self.parse_order(Some(&mut query.order_by))?;
             self.heights.wrap(1);
@@ -798,9 +811,9 @@ struct Spanned {
     end: usize,
 }
 
-fn syntax_error_at(offset: usize, end: usize, near: Option<&str>) -> ParseError {
-    // `sqlparser` reports the tokenizer's position, one past the last character it
-    // read (the token plus its one-character lookahead).
+/// Count from the start of the prefixed statement, including the tokenizer's
+/// lookahead (sqlparser v0.1.0, token.go:434-441,868-872).
+pub(crate) fn syntax_error_at(offset: usize, end: usize, near: Option<&str>) -> ParseError {
     let position = offset + end + 1;
     match near {
         Some(near) => ParseError(format!("syntax error at position {position} near '{near}'")),

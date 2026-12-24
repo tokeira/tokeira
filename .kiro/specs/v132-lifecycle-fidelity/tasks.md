@@ -202,9 +202,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   - [x] 3.1 Manual actions and paused reconciliation
     - `manual` flag through due and buffered actions; gates and decrement bypassed;
       reconcile every schedule; inclusive backfill start.
-    - DONE 2026-12-12. `BufferedAction::manual`, an `ActionOrigin` argument to
-      `handle_due_action` and a `manual` argument to `trigger_schedule_action`; the edge buffers triggers
-      and backfills as manual. `a_paused_schedule_releases_only_manual_buffered_actions`,
+    - DONE. The runtime marks triggers and backfills as manual and retains
+      `BufferedAction::manual` across overlap waits.
+      `a_paused_schedule_releases_only_manual_buffered_actions`,
       `a_buffered_manual_action_keeps_its_flag` and
       `a_backfill_range_includes_its_start` pin the release and the inclusive start.
     - _Requirements: 12.1, 12.2, 12.3, 12.4, 12.5_
@@ -254,8 +254,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       successor tracking for continue-as-new and reset runs.
     - DONE 2026-12-12. `pause_on_failure_note`, `load_chain_latest_run` and
       `resolve_catchup_window` in `crates/tokeira-runtime/src/schedule.rs`;
-      `schedule_state_size_bytes` in `crates/tokeira-edge/src/translate/schedule.rs`.
-      The CHASM leaves assert only the pause, so the V1 note stands. A released
+      `schedule_state_size_bytes` in `crates/tokeira-edge/src/translate/schedule.rs`,
+      since replaced by a size of 0 (28.1). The CHASM leaves assert only the pause, so the V1 note stands. A released
       buffered action is no longer measured against the catchup window
       (Requirement 12.6).
       `a_continued_as_new_chain_is_tracked_to_its_last_run`,
@@ -311,15 +311,13 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `a_schedule_that_can_still_fire_or_is_paused_never_expires`,
       `an_update_before_the_expiration_moves_it`,
       `a_backfilled_action_is_a_fresh_last_event`,
-      `a_passed_calendar_date_expires_seven_days_later`,
-      `a_calendar_without_a_year_bound_is_not_proven_exhausted` and
+      `a_passed_calendar_date_expires_seven_days_later` and
       `the_engine_removes_a_loaded_schedule_on_its_first_tick_past_the_expiration` pin
-      the rule.
+      the rule. Task 26.2 pins a spec with no time before 2100.
     - _Requirements: 15.8_
   - [x] 3.13 Set a schedule's update time only on an update
-    - DONE 2026-12-12. `ScheduleInfo::update_time` is `Option<OffsetDateTime>`, `None`
-      at creation; `trigger_schedule_action` and the edge's `trigger_scheduled_workflow`
-      no longer write it, and describe emits it only when set.
+    - DONE. Only a full update sets `ScheduleInfo::update_time`.
+      Describe omits the field until that update applies.
       `an_action_leaves_the_update_time_alone`, `update_sets_update_time`,
       `create_initializes_info`, `describe_reports_an_update_time_only_after_an_update`
       and the scheduled retry-defaults tests pin it.
@@ -593,8 +591,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   - [x] 10.1 Distinguish a missing duration from a present zero.
     - DONE. The serializer preserves both fields and uses the command
       origin for an implicit zero. Admission caps run timeouts at the execution limit before
-      recording fresh starts and child commands. Both schedule drivers
-      resolve zero and finite limits when the action fires.
+      recording fresh starts and child commands. The runtime resolves zero
+      and finite limits when a manual or automatic action fires.
     - _Requirements: 28.6–28.10_
   - [x] 10.2 Check presence and values in protobuf and JSON.
     - DONE. History tests cover fresh, continued, retry, cron and child
@@ -616,7 +614,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 28.8, 28.9, 28.11, 28.15_
   - [x] 11.3 Check history, replay and deadline tracking together.
     - DONE. Protobuf, JSON and frozen bytes cover zero and omission.
-      Runtime tests cover child transfer, both schedule drivers, retry,
+      Runtime tests cover child transfer, schedule starts, retry,
       cron, and continue-as-new with inherited and explicit limits.
     - _Requirements: 28.6–28.15_
   - [x] 11.4 Check for deferred timeout handling.
@@ -771,6 +769,747 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       first, under a reuse policy that allows another run and under one that doesn't.
     - _Requirements: 21.9_
 
+- [x] 26. Resolve the catchup window and search schedule times to 2100 as the
+  default scheduler does
+  - [x] 26.1 Raise a set catchup window under 10 s to 10 s
+    - DONE 2026-12-17. `resolve_catchup_window` in
+      `crates/tokeira-runtime/src/schedule.rs` gives `None` 365 days and `Some(w)`
+      `max(w, 10 s)`; create and update resolve it through
+      `schedule_policies_to_domain` in `crates/tokeira-edge/src/translate/schedule.rs`,
+      and a patch leaves the policies alone.
+      `a_set_catchup_window_under_ten_seconds_rises_to_ten_seconds` (unset, zero,
+      negative, 5 s, 10 s and 1 hour), `describe_reports_the_resolved_catchup_window`
+      (create and update) and `prop_schedule_describe_resolution` pin the rule.
+      `TestScheduleCHASM/TestDescribeCatchupWindowAfterCreateAndUpdate/zero` and
+      `TestScheduleCHASM/TestDescribeCatchupWindowAfterCreateAndUpdate/negative`
+      are Registry_Skips with the reason "v1.32.0's default scheduler raises the
+      window to 10 s".
+    - _Requirements: 15.3_
+  - [x] 26.2 Search a schedule's next times to the end of 2100
+    - DONE 2026-12-17. `compute_next_times` and `ScheduleEntry::future_action_times`
+      search to `CALENDAR_END` with or without exclusions, for describe, list, the
+      `ScheduleNextActionTime` query and the idle check; `ScheduleStore::may_fire_after`
+      treats no time before then as exhausted. (28.1 takes out the query's search, and
+      `ScheduleEntry::next_wake` later replaces `may_fire_after`.)
+      `a_calendar_that_never_matches_expires_seven_days_after_its_last_event` and
+      `a_leap_day_monday_calendar_shows_its_next_times_and_stays` pin it.
+    - _Requirements: 15.8, 27.7_
+  - [x] 26.3 Hold the never-fires answer and bound the walk
+    - DONE 2026-12-17. `SearchState` in `crates/tokeira-runtime/src/schedule/search.rs`
+      holds a search's answer per conflict token (widened to every answer in 27.2);
+      `live_calendars` leaves out calendars that cannot match; `calendar_wait` skips a
+      ruled-out month whole; `next_nominal` lands on each change of UTC offset;
+      `ScheduleStore::list` and `count_schedules` copy the namespace out of the map
+      before a query that reads the next action time (no query searches since 28.1).
+      `a_held_answer_speaks_for_its_version_only`,
+      `a_held_answer_speaks_only_for_later_instants`,
+      `a_calendar_that_can_match_nothing_is_never_walked` and
+      `a_month_skip_finds_only_the_first_copy_of_a_fixed_hour` pin the answers and the
+      walk.
+    - _Requirements: 27.8_
+  - [x] 26.4 Property test: Property 29 — the calendar walk finds every matching time
+    - Tag: `… Property 29`
+    - DONE 2026-12-17. `prop_the_calendar_walk_finds_every_matching_time` in
+      `crates/tokeira-runtime/src/schedule/tests/rare_calendars.rs`, 32 cases of one or
+      two calendars in UTC, New York, London and Lord Howe over 400 days, against a
+      check of every half hour.
+    - _Requirements: 27.8_
+  - [x] 26.5 Record the answer for the state size and the three query fields
+    - DONE 2026-12-17. Architecture departures in `design.md` record it; 28.1 brings
+      it to the default scheduler's answer. No code change.
+    - _Requirements: 14.2, 15.4_
+  - [x] 26.6 Checkpoint
+    - DONE 2026-12-17. Scoped to `tokeira-runtime` and `tokeira-edge`: rustfmt,
+      `cargo check` and `cargo clippy -D warnings` with all targets, both whole
+      nextest suites, doctests and rustdoc with `-D warnings`, then
+      `cargo check --workspace --all-targets`.
+    - _Requirements: 15.3, 15.8, 27.7, 27.8_
+
+- [x] 27. Hold every next-time answer, move the conflict token only where the
+  default scheduler does, and validate and match calendars as it does
+  - [x] 27.1 Move the conflict token only on an update, a pause, an unpause, a pause
+    on failure and a used action
+    - DONE. The executor publishes the token with each decision.
+      Bookkeeping leaves it alone unless the pause flag or the
+      remaining action count changes. Expiry also checks the last event.
+      `a_running_workflow_leaves_the_token_and_the_held_times_alone`,
+      `bookkeeping_moves_the_token_only_for_a_pause_or_a_used_action` and
+      `only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token` pin it.
+    - _Requirements: 27.8_
+  - [x] 27.2 Hold the times every next-time search finds
+    - DONE 2026-12-17. `SearchState::held_times` and `hold_times` in
+      `crates/tokeira-runtime/src/schedule/search.rs` hold the times found with the
+      token, the instant searched from and the first nominal time, replacing the
+      never-fires answer and the store's `next_time_holds`;
+      `ScheduleEntry::future_action_times` reads them first.
+      `describe_list_and_the_idle_check_search_once_per_next_time` counts the searches.
+    - _Requirements: 27.8_
+  - [x] 27.3 End calendar times at the local year 2100 and test the end before jitter
+    - DONE 2026-12-17. `calendar_wait` gives up past the local year 2100; a next-time
+      search's window has no end of its own (`NO_WINDOW_END`), so only the nominal
+      time meets `CALENDAR_END`.
+      `the_last_calendar_times_are_those_of_local_and_utc_year_2100` and
+      `jitter_may_carry_the_last_time_past_2100` pin it.
+    - _Requirements: 27.7_
+  - [x] 27.4 Show no more future times than remaining actions, and five on a list
+    entry
+    - DONE 2026-12-17. `future_action_times` caps its count by the remaining actions
+      of a limited schedule. A pass finds five for a list entry, and
+      `schedule_list_page_size` caps a page at 1,000.
+      `a_limited_schedule_shows_no_more_times_than_actions_left`,
+      `a_list_entry_shows_five_future_times` and
+      `a_list_page_size_outside_one_to_a_thousand_is_a_thousand` pin them.
+    - _Requirements: 13.1, 27.7_
+  - [x] 27.5 Match nothing on an empty calendar field and rule calendars out cheaply
+    - DONE 2026-12-17. `field_matches` and `year_matches` in
+      `crates/tokeira-runtime/src/schedule.rs` replace `ranges_match`;
+      `live_calendars` tests each field's ranges by their bounds and steps, the days of
+      the month against the months, and the years against the search's start and
+      2100; `calendar_wait` goes straight to the next matching day of the month, hour
+      and minute; a search reads its zone once.
+      `an_empty_calendar_field_matches_nothing_but_an_empty_year_matches_all` and
+      `a_calendar_that_can_match_nothing_is_never_walked` pin them, and
+      `a_month_skip_finds_only_the_first_copy_of_a_fixed_hour` bounds the walk's steps.
+    - _Requirements: 15.7, 27.8_
+  - [x] 27.6 Refuse calendar ranges and intervals as the spec compiler does
+    - DONE 2026-12-17. `validate_schedule_spec_ranges` in
+      `crates/tokeira-edge/src/translate/schedule.rs` runs after the duration check on
+      create and update. `a_spec_out_of_range_is_refused_as_v1_32_0_refuses_it`,
+      `a_spec_at_the_edges_of_its_ranges_passes` and
+      `the_range_checks_follow_the_duration_checks` pin the texts and the order.
+    - _Requirements: 13.5, 13.8_
+  - [x] 27.7 Record the search's cost and how repeated and skipped local times are
+    matched
+    - DONE. `design.md` states the cost of a search, the searches each call
+      can make, the token rule and the local time rule.
+    - _Requirements: 27.8_
+  - [x] 27.8 Checkpoint
+    - DONE 2026-12-17. Scoped to `tokeira-runtime` and `tokeira-edge`: rustfmt,
+      `cargo check` and `cargo clippy -D warnings` with all targets, both whole
+      nextest suites, doctests and rustdoc with `-D warnings`, then
+      `cargo check --workspace --all-targets`.
+    - _Requirements: 13.1, 13.5, 13.8, 15.7, 27.7, 27.8_
+
+- [x] 28. Give the default scheduler's answers for size, queries, limits, zones and
+  tokens, and search for describe, list and the idle check off the async workers and
+  the tick
+  - [x] 28.1 Report a state size of 0 and read the three query fields as NULL
+    - DONE 2026-12-17. `describe_schedule_response_to_proto` in
+      `crates/tokeira-edge/src/translate/schedule.rs` leaves `state_size_bytes` at 0.
+      `ScheduleFilter` in `crates/tokeira-projection/src/filter.rs` reads
+      `ScheduleNextActionTime`, `ScheduleRunningWorkflowCount` and
+      `ScheduleBufferedStartsCount` as NULL, judges a query with three-valued logic
+      and accepts `NOT`; `ScheduleStore::list` and `count_schedules` take no instant
+      and search no spec. `describe_reports_a_state_size_of_zero`,
+      `schedule_attributes_are_null_and_read_with_sql_logic`,
+      `schedule_attributes_are_null_for_every_schedule` and
+      `prop_schedule_id_filter_algebra`, now with `NOT`, pin it.
+      `TestScheduleCHASM/TestStateSizeBytesReported`,
+      `TestScheduleNextActionTimeVisibility` and `TestScheduleCountsVisibility` are
+      Registry_Skips with the reason "v1.32.0's default scheduler does not publish
+      it".
+    - _Requirements: 14.2, 15.4_
+  - [x] 28.2 Refuse a create or update whose scheduler input is over the blob limit
+    - DONE 2026-12-17. `start_schedule_args_size` and `full_update_request_size` in
+      `crates/tokeira-edge/src/translate/schedule.rs` measure what v1.32.0 hands its
+      scheduler workflow, checked last on create and after the memo refusal on
+      update. `create_refuses_a_scheduler_input_over_the_blob_limit` and
+      `update_refuses_a_scheduler_signal_over_the_blob_limit` check the measure
+      against the message encoded whole, at the limit and one byte over.
+    - _Requirements: 13.8_
+  - [x] 28.3 Refuse a time zone v1.32.0 cannot load
+    - DONE 2026-12-17. `check_schedule_time_zone` in
+      `crates/tokeira-runtime/src/schedule.rs` gives Go's `time.LoadLocation` texts;
+      `validate_schedule_time_zone` in `crates/tokeira-edge/src/translate/schedule.rs`
+      runs it after the range checks unless the spec carries zone data.
+      `a_time_zone_is_checked_as_v1_32_0_loads_it` and
+      `a_zone_v1_32_0_cannot_load_is_refused_after_the_ranges` pin the texts and the
+      order.
+    - _Requirements: 13.5, 13.8_
+  - [x] 28.4 Search for describe, list and the idle check on the blocking pool
+    - DONE 2026-12-17. `describe_future_action_times` searches on the blocking pool when
+      no answer is held, and a list shows what the last pass found. A pass finds the end
+      of retention with the next time, there too, and removes only the version it judged.
+      `a_slow_idle_check_holds_up_no_other_schedule` holds one schedule's search
+      while the next tick fires another's action, and
+      `a_removal_judged_before_a_change_leaves_the_schedule` pins each guard.
+    - _Requirements: 15.8, 27.8_
+  - [x] 28.5 Read tokens, use actions and move the token as the default scheduler
+    does
+    - DONE. `ScheduleStore::submit_change` reads the first eight bytes
+      and accepts zero unconditionally. Each pause and unpause moves
+      the token once. A failed start spends a limited action and
+      contributes no result.
+      `a_token_that_reads_as_zero_is_not_checked`,
+      `only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token`,
+      `a_failed_scheduled_start_uses_an_action_and_records_nothing`,
+      `reconciling_running_workflows_changes_nothing_while_they_run` and, in the
+      conformance build, `a_hard_stop_before_any_time_is_not_held` pin them.
+    - _Requirements: 27.8_
+  - [x] 28.6 Correct the design's cost, search counts and repeated-time account
+    - DONE 2026-12-17. `design.md` states the cost as O(steps × ranges), the 2 MiB
+      limit on a schedule, the searches each call makes, and where v1.32.0's walk
+      gives other times around a change of offset. No code change.
+    - _Requirements: 27.7, 27.8_
+  - [x] 28.7 Checkpoint
+    - DONE 2026-12-17. Scoped to `tokeira-projection`, `tokeira-runtime` and
+      `tokeira-edge`: rustfmt, `cargo clippy -D warnings` with all targets, the
+      three whole nextest suites, the runtime's schedule tests with the
+      `conformance` feature, doctests and rustdoc with `-D warnings`, then
+      `cargo check --workspace --all-targets`.
+    - _Requirements: 13.5, 13.8, 14.2, 15.4, 15.8, 27.7, 27.8_
+
+- [x] 29. Take every long search off the tick and the async workers, and measure,
+  check and query as the default scheduler does
+  - [x] 29.1 Walk only the tick's window and find the next wakeup off the tick
+    - DONE 2026-12-17. `search_window` and `look_ahead` in
+      `crates/tokeira-runtime/src/schedule/search.rs` split one run's walk at the
+      tick's `now` and carry its excluded count across the parts. `due_times` in
+      `crates/tokeira-runtime/src/schedule.rs` fires the window's times, records
+      `Wakeup::Ahead`, and `ScheduleStore::spawn_look_ahead` finds the next wakeup on
+      the blocking pool, published only while the schedule is still in that run.
+      `windows_and_the_look_ahead_answer_as_one_search`,
+      `a_look_ahead_to_2100_holds_up_no_due_action`,
+      `a_due_time_fires_on_its_tick_before_the_look_ahead_answers`,
+      `a_tick_fires_the_time_a_look_ahead_answered_meanwhile` and
+      `the_hard_stop_counts_across_tick_windows` pin it.
+    - _Requirements: 27.4, 27.6, 27.8_
+  - [x] 29.2 Search matching times, backfills and a create's memo off the async
+    worker, under a bound
+    - DONE 2026-12-17. `search_off_worker` in
+      `crates/tokeira-edge/src/translate/schedule.rs` runs `ListScheduleMatchingTimes`,
+      each backfill's times, a create's memo times, describe and list on the blocking
+      pool under `ScheduleStore::search_permit`, one permit for each CPU; a
+      pass's look-ahead waits for one like the others.
+      `matching_times_and_backfills_search_under_a_permit` and
+      `searches_past_the_bound_wait_for_their_turn` pin them.
+    - _Requirements: 15.8, 27.8_
+  - [x] 29.3 Measure parsed calendars and map entries as Go writes them
+    - DONE. `canonical_schedule_size` in
+      `crates/tokeira-edge/src/translate/schedule.rs` measures the compact spec
+      from admission, and `go_map_entry_size` writes every map entry's key and
+      value. `calendar_fields_are_measured_as_v1_32_0_parses_them`, whose cases are
+      `makeRange`'s own answers, `a_cron_string_is_measured_as_v1_32_0_parses_it`,
+      `a_thousand_cron_strings_at_the_limit_are_admitted` and
+      `map_entries_are_measured_as_go_writes_them` pin it.
+    - _Requirements: 13.8_
+  - [x] 29.4 Check the create's memo, the search attributes before the sizes, and
+    the zone data
+    - DONE 2026-12-17. `validate_create_schedule_memo` checks the memo with its list
+      view against the memo limit last on create; both validators check the search
+      attributes before the sizes; `check_schedule_time_zone_data` in
+      `crates/tokeira-runtime/src/schedule.rs` reads zone data as Go 1.26.8 does.
+      `create_refuses_a_memo_over_the_limit_with_its_list_view`,
+      `search_attributes_are_checked_before_the_sizes`,
+      `zone_data_is_checked_as_v1_32_0_reads_it` and
+      `a_zone_v1_32_0_cannot_load_is_refused_after_the_ranges` pin them.
+    - _Requirements: 13.8_
+  - [x] 29.5 Read `ScheduleIdleCloseTime` as NULL
+    - DONE 2026-12-17. `ScheduleField::IdleCloseTime` in
+      `crates/tokeira-projection/src/filter.rs` takes a datetime literal and reads
+      NULL; `schedule_attributes_are_null_and_read_with_sql_logic` and
+      `schedule_query_names_resolve_before_reservation_as_v1_32_0_does` pin it.
+    - _Requirements: 14.2_
+  - [x] 29.6 Restate the repeated-time account, the searches each call makes and the
+    bound on them
+    - DONE 2026-12-17. `design.md` states where v1.32.0's walk gives other times
+      around a change of offset, every search a call or tick makes, and the search
+      permits with their reason. No code change.
+    - _Requirements: 27.8_
+  - [x] 29.7 Checkpoint
+    - DONE 2026-12-17. Scoped to `tokeira-projection`, `tokeira-runtime` and
+      `tokeira-edge`: rustfmt, `cargo clippy -D warnings` with all targets, the
+      three whole nextest suites, the runtime's schedule tests with the
+      `conformance` feature, doctests and rustdoc with `-D warnings`, then
+      `cargo check --workspace --all-targets`.
+    - _Requirements: 13.8, 14.2, 15.8, 27.4, 27.6, 27.8_
+  - [x] 29.8 Admit schedule and start action attributes and handle negative limits
+    - DONE. Both requests use the namespace registry and Go map sizes. Tests
+      cover the division, key and byte limits, refusal order and an update that
+      corrects a negative count.
+    - _Requirements: 13.8, 13.9, 13.10_
+  - [x] 29.9 Match schedule jitter and document search waits
+    - DONE. All schedule searches use the namespace and schedule IDs and the
+      whole-millisecond bound. Go reference values pin the offsets. The design
+      explains memo sizes, queued calls and exclusion counts across a pause.
+    - _Requirements: 13.8, 27.7, 27.8_
+
+- [x] 30. Find a workflow's next cron time and keep pending schedule starts
+  - [x] 30.1 Keep jittered starts beyond a skipped range
+    - DONE. A delayed tick and Go jitter values cover unpause and the end of
+      2100. The design explains custom key sizes and recovery after an update
+      with a negative action count.
+    - _Requirements: 13.9, 13.10, 27.7, 27.8_
+  - [x] 30.2 Parse and search workflow cron on both start paths
+    - DONE. Tests cover leap day, both zone prefixes, daylight saving,
+      restricted days, descriptors, steps and refusal status and text.
+    - _Requirements: 27.9, 27.10_
+  - [x] 30.3 Close a cron run with or without a successor
+    - DONE. History tests cover a successor two years away and a gap past
+      the search horizon on completion, failure and run timeout.
+    - _Requirements: 27.10, 27.11_
+  - [x] 30.4 Follow the workflow cron walk across clock changes
+    - DONE. Tests cover missing midnights, half-hour changes, catch-up
+      and Unicode names. History tests cover immediate dispatch when the
+      next leap day is beyond reach.
+    - _Requirements: 27.9, 27.10, 27.11_
+  - [x] 30.5 Keep jittered starts until the tick that reaches them
+    - DONE. One-second ticks cover schedules with and without exclusions.
+      Tests cover a cached time passed while paused, the previous tick's
+      boundary and retention before the final start.
+    - _Requirements: 27.7_
+
+- [x] 31. Compile schedule strings and keep pending starts across updates
+  - [x] 31.1 Compile calendars, exclusions, descriptors and intervals in admission order
+    - DONE. Create and update tests check error codes, text, zone conflicts,
+      duration boundaries and precedence over structured validation.
+    - _Requirements: 13.5, 13.8, 15.7_
+  - [x] 31.2 Measure the compact spec and return its expanded ranges
+    - DONE. Round trips cover names, Sunday, all field counts, comments,
+      zones, descriptors and phase presence. The size tests use the same parser.
+    - _Requirements: 13.8, 15.7_
+  - [x] 31.3 Keep a pending jittered start across updates and racing patches
+    - DONE. One-second ticks cover notes, pauses and unpauses. Replacement
+      tests check equality, changed timing and an already processed start.
+    - _Requirements: 27.7, 27.8_
+  - [x] 31.4 Bound the seconds walk and deliver a child without a next cron time
+    - DONE. Lord Howe covers a match at the instant of close.
+      The delivery test waits for the child start event before polling its first task.
+    - _Requirements: 27.10, 27.11_
+  - [x] 31.5 Process elapsed starts once across patches and updates
+    - DONE. One-second ticks cover separate patches between ticks, skipped
+      wakes, starts due during dispatch, and changes during tick
+      evaluation. Only replacements with positive jitter wait for a search
+      permit. A delayed tick preserves the exclusions a patch counted.
+    - _Requirements: 27.7, 27.8_
+
+- [x] 32. Show future times from the last processed time
+  - [x] 32.1 Admit due times before applying patches and replacements
+    - DONE. One-second ticks cover pause and Skip. A held start checks
+      that its own decision spends the action before the permit wait.
+    - _Requirements: 27.7, 27.8_
+  - [x] 32.2 Anchor describe, list and held previews to schedule progress
+    - DONE. RPC tests cover jitter, pause, unpause and replacement. Runtime
+      tests cover a cached wakeup, equality at update and a missed catchup.
+      The child delivery tests wait for lane completion before rereading history.
+    - _Requirements: 27.7, 27.8, 27.11_
+  - [x] 32.3 Keep accepted changes independent of the caller
+    - DONE. A replacement stays on the schedule through a search permit
+      wait even after the caller returns.
+    - _Requirements: 27.7, 27.8_
+  - [x] 32.4 Serialize automatic starts and refresh tracked runs before overlap
+    - DONE. A completed run frees its place under Skip. A tick releasing
+      a buffered action keeps that place until the start is recorded.
+    - _Requirements: 27.7_
+  - [x] 32.5 Preserve the exclusion limit on paused previews
+    - DONE. Repeated describe and list reads after an exclusion stop
+      use no further search. Finite calendars keep their paused previews.
+    - _Requirements: 27.4, 27.5, 27.7, 27.8_
+  - [x] 32.6 Count missed catchups at workflow wakes
+    - DONE. Tests cover a patch, an update and the next timer after a miss,
+      idle ticks between wakes and the cursor advancing past a miss.
+    - _Requirements: 27.7, 27.8_
+  - [x] 32.7 Keep admitted starts through a signal that counts a miss
+    - DONE. A delayed tick dispatches seconds 5–13 once. The next tick
+      takes second 14 and leaves the four misses unchanged.
+    - _Requirements: 27.7, 27.8_
+  - [x] 32.8 Let a tick pass a busy schedule
+    - DONE. A busy executor lets another schedule start. Tests cover both a
+      retry at the original time and recovery of the window on the next pass.
+    - _Requirements: 27.7, 27.8_
+  - [x] 32.9 Acknowledge changes while starts wait
+    - DONE. A blocked start lets a pause and an update return. Tests
+      cover the replacement action and limit and a buffered release.
+    - _Requirements: 27.7, 27.8_
+  - [x] 32.10 Decide all starts before executing them in order
+    - DONE. A tick selects a hundred starts without delaying a pause.
+      The executor preserves their order and records successful starts.
+    - _Requirements: 27.7, 27.8_
+  - [x] 32.11 Count a missed time once per change
+    - DONE. A patch at 31 counts 19.389 once. The following update
+      counts it once more while the preview stays at the same time.
+    - _Requirements: 27.7, 27.8_
+  - [x] 32.12 Keep busy ticks at the schedule's cursor
+    - DONE. Fourteen ticks during a held start add no batches. The next
+      available tick counts four misses and includes the window boundary.
+    - _Requirements: 27.7, 27.8_
+  - [x] 32.13 Charge eligible selections to the current definition
+    - DONE. A missed or skipped time costs no action. An admitted time
+      stays eligible while it waits. A refused start spends an action.
+    - _Requirements: 27.7, 27.8_
+  - [x] 32.14 Stop schedule executors with the engine
+    - DONE. Shutdown abandons a held start and wakes observers.
+    - _Requirements: 27.7_
+  - [x] 32.15 Handle schedule waiters at engine shutdown
+    - DONE. Tests check debug logging on shutdown and error logging on
+      unexpected cancellation. A waiting trigger cannot start on shutdown.
+    - _Requirements: 27.7_
+
+- [x] 33. Schedule wakes, previews and protobuf size checks
+  - [x] 33.1 Recount missed times on completion and refresh
+    - DONE. A watched completion and a refresh from describe reuse
+      the missed count once per wake. Clock tests cover both paths.
+    - _Requirements: 27.7_
+  - [x] 33.2 Keep visible times at a search stop
+    - DONE. Describe and list use the held times before either stop.
+      Tests check both caps without another search.
+    - _Requirements: 27.5, 27.7, 27.8_
+  - [x] 33.3 Count default map fields in payloads, memos and failures
+    - DONE. Command size tests encode both map fields explicitly.
+      Boundary tests cover nested failures and enclosing lengths.
+    - _Requirements: 13.8, 26.1, 26.2, 26.5_
+
+- [x] 34. Resolve schedule and workflow cron times on clock-change days
+  - [x] 34.1 Use the bundled time zone database for named zones
+    - DONE. The runtime uses Jiff and exact IANA names. Create and update
+      tests cover both prefixes, links, case, conflicts and unknown names.
+    - _Requirements: 13.5, 27.9, 27.12_
+  - [x] 34.2 Resolve local times before jitter across all search paths
+    - DONE. A common walk resolves each local event once. Tests cover
+      first occurrences, gaps, collisions, exclusions by displayed time,
+      interval spacing, search limits and the workflow cron horizon.
+    - _Requirements: 27.7, 27.8, 27.10, 27.11, 27.12_
+  - [x] 34.3 Check civil matches and firing across clock changes
+    - DONE. Property 29 compares the walk with independent civil matches.
+      Property 43 checks calendars and cron strings for unique instants,
+      one run per local event, exclusions that only remove runs and
+      agreement between previews and the tick.
+    - _Requirements: 27.7, 27.8, 27.10, 27.12_
+
+- [x] 35. Keep schedule admission and successful start times distinct
+  - [x] 35.1 Check catchup once for each automatic time
+    - DONE. `a_signal_time_survives_the_window_while_another_action_runs`
+      checks the wait through a tick and an overlap.
+      `a_shorter_window_does_not_expire_a_time_admitted_at_the_boundary`
+      checks admission at the cutoff and a shorter replacement window.
+    - _Requirements: 12.6, 27.7_
+  - [x] 35.2 Record the time the workflow start succeeds
+    - DONE. `a_held_start_and_waiting_trigger_record_their_success_time`
+      checks both scheduled times and both actual times.
+      `a_backfilled_action_is_a_fresh_last_event` checks idle retention.
+    - _Requirements: 15.8, 27.7_
+
+- [x] 36. Run a complete schedule wake before accepting another decision
+  - [x] 36.1 Check published tokens and retain ready changes
+    - DONE. `a_second_replacement_needs_the_token_of_the_first_and_only_it_applies`
+      covers acceptance and conflict. `the_last_of_a_pause_and_a_replacement_decides`
+      checks both orders with a zero token, the published one and the one a describe
+      shows. `a_pause_or_an_unpause_after_a_waiting_update_holds` does so on two nodes, and
+      `an_update_without_attributes_keeps_those_of_one_that_waits` checks what a second
+      update leaves of the first. `a_pause_then_unpause_share_one_elapsed_range`
+      and `a_trigger_survives_a_later_pause_in_the_same_wake` check patch order.
+    - _Requirements: 27.7, 27.8_
+  - [x] 36.2 Resolve overlap and backfills at the wake
+    - DONE. `a_held_start_leaves_elapsed_times_for_the_new_overlap_policy`
+      and `a_buffer_one_trigger_follows_the_due_times_in_the_same_buffer`
+      cover the shared decision. `a_backfill_uses_the_replacement_in_bounded_passes`
+      and `elapsed_times_and_triggers_share_the_buffer_limit` check both bounds.
+    - _Requirements: 12.1, 12.4, 12.5, 27.7_
+  - [x] 36.3 Keep start order across waits
+    - DONE. `a_trigger_during_a_jitter_permit_wait_uses_the_new_action`,
+      `a_pause_during_the_first_catchup_start_waits_for_the_whole_pass`
+      and `a_hundred_due_starts_let_a_pause_through`
+      check the next wake and the selected order.
+    - _Requirements: 27.7, 27.8_
+
+- [x] 37. Keep schedule identities, wake timing and keyword filters consistent
+  - [x] 37.1 Carry each match through dispatch with its nominal and scheduled times
+    - DONE. `prop_schedule_workflow_id_is_deterministic` covers the UTC suffix.
+      `each_jittered_start_fires_once_on_the_first_tick_that_reaches_it` checks
+      linkage. Trigger and backfill tests check reuse and refused starts.
+    - _Requirements: 12.1, 12.2, 27.7_
+  - [x] 37.2 Stamp each start after its permit and resume overdue schedules
+    - DONE. `each_selected_start_reads_the_clock_after_its_own_permit` and
+      `busy_ticks_keep_one_batch_and_trim_the_overdue_range_on_resumption`
+      check the request times and the inclusive catchup boundary.
+    - _Requirements: 27.7_
+  - [x] 37.3 Refresh tracked workflows on demand and retain completed searches
+    - DONE. `an_idle_wake_skips_refresh_and_the_next_start_sees_a_finished_run`
+      checks the reads before Skip.
+      `a_request_that_comes_during_a_look_ahead_is_taken_at_once` checks that
+      no request waits for a search. The next pass searches again.
+    - _Requirements: 12.3, 27.7_
+  - [x] 37.4 Filter custom keyword lists by membership
+    - DONE. `schedule_list_and_count_distinguish_empty_keywords_from_null`
+      checks the four operators. `keyword_list_membership_agrees_for_workflows_and_schedules`
+      checks the workflow answer and the schedule answer together.
+    - _Requirements: 14.2, 14.6_
+
+- [x] 38. Follow scheduled workflow chains and wake waiting starts
+  - [x] 38.1 Restrict overlap requests to the chain the schedule started
+    - DONE. `overlap_follows_a_continuation_and_leaves_a_reused_id_alone`
+      checks cancellation and termination through continue-as-new and ID
+      reuse. The workflow ID and trigger helpers take only the inputs they use.
+    - _Requirements: 12.1, 15.5_
+  - [x] 38.2 Wake a buffered start when its first blocking chain finishes
+    - DONE. `a_waiting_start_wakes_on_the_last_run_without_a_tick` and
+      `terminate_other_observes_a_close_before_the_watch_is_armed` cover
+      both sides of registration. `skip_observes_a_close_during_the_search_permit_wait`
+      checks the overlap decision after a permit wait.
+    - DONE. A local close wakes the executor immediately. Remote closes
+      are observed by a poll once a second. `a_notification_that_finds_the_chain_open_renews_the_watch` and
+      `a_failed_chain_read_on_wake_is_repeated_within_a_second` cover
+      renewal. `a_pass_picks_up_a_close_that_came_during_it`
+      isolates delivery during a backfill that admits no start.
+    - DONE. `an_earlier_watch_cannot_end_a_new_one_on_the_same_chain`
+      checks that each subscription hears only of its own.
+    - _Requirements: 12.3, 15.5, 27.7_
+  - [x] 38.3 Deliver a describe refresh as soon as the reply omits a run
+    - DONE. `describe_refresh_recounts_a_miss_after_returning_the_snapshot`
+      checks the reply and the next wake without advancing the clock.
+    - _Requirements: 12.3, 15.6, 27.7_
+  - [x] 38.4 Validate schedule query fields, literals, operators and clauses
+    - DONE. `schedule_keyword_list_refusals_precede_scanning_and_reservation`
+      checks refusal text and precedence. `schedule_keyword_lists_distinguish_a_present_array_from_a_deletion_marker`
+      covers update and create. The filter design names all four schedule fields.
+    - DONE. `schedule_validation_and_evaluation_share_visibility_syntax`
+      checks negated ranges, inequality and quoted literals. List and count
+      evaluate the compiled filter returned by validation.
+    - DONE. `schedule_aliases_follow_the_registered_type_and_value` and
+      `schedule_list_and_count_resolve_custom_scheduler_fields` cover registered
+      aliases, missing values and built-in fields. Filter tests also cover
+      queries without a registry and ordering on a keyword list.
+    - DONE. `schedule_query_errors_preserve_parser_positions_and_clause_validation`
+      checks both RPCs. Filter tests cover grouping, ordering and the ID rewrite.
+    - _Requirements: 14.1–14.7_
+
+- [x] 39. Bound backfill work and resolve registered schedule fields
+  - [x] 39.1 Keep the range cursor and both queue limits across wakes
+    - DONE. `a_ten_year_backfill_answers_before_search_and_reports_excess_ranges`
+      checks immediate receipt, the first minute and the drop count in Describe.
+      `backfills_check_half_capacity_between_ranges_and_skip_blocked_searches`
+      checks the half-full cutoff, both limits and every overlap policy.
+    - _Requirements: 12.1, 12.2, 12.4, 27.7_
+  - [x] 39.2 Wake for the first AllowAll backfill and hold retention
+    - DONE. `only_the_first_backfill_holds_retention_until_its_one_second_wake`
+      covers the exact end of a range, an early tick and release of the hold.
+      `allow_all_backfills_wake_between_driver_ticks` checks the independent timer.
+    - _Requirements: 15.8, 27.7_
+  - [x] 39.3 Look up custom fields before the CHASM mapper
+    - DONE. `registered_schedule_fields_take_precedence_over_chasm` and
+      `schedule_list_and_count_resolve_custom_scheduler_fields` cover the four
+      names, their types, missing values and unregistered defaults.
+    - _Requirements: 14.2, 14.3, 14.5_
+
+- [x] 40. Record a schedule's starts before sending them, and retry them
+  - [x] 40.1 Split a wake into deciding, sending and recording
+    - DONE. `each_start_is_recorded_while_a_later_one_waits` checks that results
+      arrive one at a time. `a_restarted_driver_finishes_the_start_its_predecessor_sent`
+      checks the recorded request ID, the single run and the single charge.
+    - _Requirements: 31.1, 31.2_
+  - [x] 40.2 Retry starts, cancels and terminates with one request ID
+    - DONE. `a_start_outlives_two_storage_failures_with_one_request_id` and
+      `a_start_gives_up_at_its_deadline` check the waits and both deadlines.
+      `a_start_whose_reply_is_lost_is_found_again_and_makes_one_run` and
+      `a_manual_start_whose_run_already_continued_and_closed_is_not_repeated`
+      check the lookup. `a_failed_stop_is_sent_again_and_the_waiting_start_follows_the_close`
+      covers cancel and terminate.
+    - DONE. `a_request_that_reaches_the_wrong_node_fails_at_once` and
+      `an_invalid_priority_refuses_each_start_and_is_never_retried` check
+      refusals that are final. `changes_received_during_a_retry_leave_the_start_as_it_was_decided`
+      and `deleting_a_schedule_ends_its_retries_at_once` check what a wait
+      gives way to. `deleting_a_schedule_ends_its_wait_for_a_search_permit`
+      checks the other wait. `a_terminate_whose_reply_is_lost_is_not_reported_as_a_failure`
+      checks the log.
+    - _Requirements: 31.2, 31.3, 31.4, 31.5, 31.6_
+  - [x] 40.3 Send the scheduler's identity and the action's priority
+    - DONE. `a_started_run_carries_the_schedulers_identity_and_priority` checks
+      history. `a_schedules_priority_is_described_and_reaches_its_runs` checks
+      create, update, describe and an invalid priority over gRPC.
+    - _Requirements: 31.7_
+  - [x] 40.4 Accept the initial patch with the create, and recognize repeats
+    - DONE. `no_observer_sees_a_new_schedule_without_its_initial_patch` checks
+      the single step. `repeated_schedule_requests_succeed_and_change_nothing`
+      repeats a create, a patch and an update over gRPC, with an empty ID and
+      with a token that the first copy moved.
+      `a_schedule_remembers_its_last_64_requests` checks the limit.
+    - DONE. `a_deleted_schedule_still_answers_the_requests_it_accepted` repeats
+      each request after a delete, after a new create under the ID and after ten
+      minutes. The gRPC test above repeats them after a delete, and checks that a
+      new patch or update answers `NOT_FOUND`.
+    - _Requirements: 31.8, 31.9_
+  - [x] 40.5 Continue every schedule across a gap of any length
+    - DONE. Property 44 is `prop_a_gap_is_walked_the_same_whole_or_in_pieces`
+      and `prop_restarts_start_each_local_time_once`, 128 cases each.
+      `an_outage_across_a_clock_change_starts_each_local_time_once` runs the
+      driver over both London changes.
+      `a_restarted_driver_runs_what_it_missed_and_counts_the_rest` stops a
+      driver for an hour. `a_missed_time_is_counted_at_each_wake_until_one_is_admitted`
+      pins the missed count when one driver or two cover the same gap.
+    - DONE. `an_outage_is_walked_once_and_never_by_the_driver` and
+      `a_year_of_seconds_returns_no_more_times_than_the_buffer_holds` check
+      where a long walk runs and how much it keeps.
+    - _Requirements: 31.10, 31.11_
+- [x] 41. Give schedules a durable form
+  - [x] 41.1 Add the tables and the stored documents
+    - DONE. V140 to V143. `the_documents_keep_their_bytes` compares a full record,
+      inbox and listing with literal bytes. `a_document_of_a_newer_release_is_told_from_a_damaged_one`,
+      `the_variants_keep_their_places`, `the_wake_buckets_keep_their_schedules` and
+      `a_node_keeps_its_number` pin the rest of the format.
+      `the_longest_ids_fit_every_key` computes the size of every key and index entry. Property 45 is `a_stored_schedule_reads_back_as_written`.
+    - _Requirements: 31.12_
+  - [x] 41.2 Store large values once, beside the row
+    - DONE. `a_write_adds_what_is_new_and_removes_what_is_left` checks which values
+      a write touches, and the contract counts the parts that each write leaves,
+      after 20 updates that nobody applies too.
+      Property 47 is `the_largest_schedule_fits_its_row_and_each_write_a_transaction`.
+    - _Requirements: 31.16_
+  - [x] 41.3 Fence every write, and accept requests beside the holder
+    - DONE. One contract runs on both stores, as `memory_schedule_contract` and
+      `dsql_schedule_contract`. The second needs a DSQL cluster. It covers leases that
+      are free, lapsed, held here and held elsewhere, two claims at once, and writes
+      from before a claim, a request, a delete and a new schedule under the same ID.
+      It sends a create again after another node's claim, and lets two writers of one
+      row meet in each way there is.
+      Property 46 is `each_accepted_change_is_applied_once`.
+    - _Requirements: 31.13, 31.14, 31.18_
+  - [x] 41.4 Find due schedules in bounded time
+    - DONE. `a_look_among_many_due_schedules_is_bounded` looks among 10,000 due
+      schedules. The contract finds a schedule behind 16 that can't be read, once each
+      has been tried, and behind 16 that a node drives and has requests for. Of 65
+      requests it finds the 64 that wait the longest. On DSQL it checks the plans of both
+      looks: one range of `idx_schedule_wake` for each bucket and one of
+      `idx_schedule_asked`, read from the index alone, with no filter. No step returns more
+      rows than its limit, and none reads more than one page of the index. It does so before
+      the planner's statistics are renewed and after.
+      `a_schedule_that_can_not_be_read_is_put_off_and_not_claimed` checks the minute, and
+      `a_schedule_comes_due_by_itself_when_its_node_dies` the end of a lease that nobody
+      gave up. The live run does the same against the clock of a cluster.
+    - _Requirements: 31.15_
+  - [x] 41.5 Keep the requests of a deleted schedule
+    - DONE. The contract repeats each request after a delete and after a new create,
+      and checks that the marker is removed when its time has come. It deletes a
+      schedule that can't be read.
+    - _Requirements: 31.17_
+- [x] 42. Drive schedules from their durable form
+  - [x] 42.1 Look, claim, renew and give up
+    - DONE. `crates/tokeira-runtime/src/schedule/driver.rs`. One node loses its lease in a
+      crash, another gives it up, and in both cases the next one goes on in time:
+      `another_node_follows_a_crash_when_the_lease_has_lapsed_and_a_stop_at_once`.
+      `an_owner_that_can_not_renew_stops_sending_before_another_begins` and
+      `an_owner_that_comes_back_too_late_stores_nothing` check the end of a lease.
+      `a_store_call_without_an_answer_holds_a_schedule_up_for_seconds`,
+      `a_removal_without_an_answer_is_made_again` and
+      `a_look_at_a_run_without_an_answer_is_made_again` let one call after the other hang.
+      `a_claim_whose_answer_is_lost_is_made_again_at_once` loses the answer to a claim, a
+      request and a create, and `failing_requests_wait_for_no_claim` checks what many failed
+      requests cost.
+      `ten_thousand_waiting_schedules_cost_one_read_a_second`,
+      `one_look_takes_all_that_is_due`, `many_deleted_schedules_hold_no_other_up` and
+      `a_schedule_held_in_a_start_holds_up_no_other` check what a look costs and what can
+      hold it up. `a_node_claims_no_more_schedules_than_it_works_at_once` and
+      `starts_taken_over_keep_no_other_schedule_from_being_worked` check the bound on a
+      node's work, and `an_owner_goes_on_as_soon_as_the_store_answers_again` an outage.
+    - _Requirements: 31.20, 31.21, 31.25_
+  - [x] 42.2 Store each decision before sending, and each outcome after
+    - DONE. `crates/tokeira-runtime/src/schedule/pass.rs`. Property 48 is
+      `a_node_that_stops_anywhere_changes_no_outcome`, which stops a node at each of its
+      store calls, and `two_nodes_that_stop_one_after_the_other_change_no_outcome`. Each
+      overlap policy runs with both.
+      `london_quarters_run_once_each_through_restarts_on_the_nights_the_clocks_change`
+      changes the node on both nights of the year.
+      `a_node_whose_clock_is_wrong_starts_everything_on_time` sets a node's clock wrong,
+      and `a_store_clock_that_is_set_back_repeats_no_time` the store's.
+      `a_new_owner_goes_on_with_a_range_that_was_being_sent`,
+      `a_new_owner_finds_the_run_of_a_start_although_it_has_closed` and
+      `a_refused_start_leaves_its_place_to_the_one_behind_it` check what a pass finds of
+      the one before.
+    - _Requirements: 31.9, 31.10, 31.19, 31.20_
+  - [x] 42.3 Serve every request on every node
+    - DONE. `crates/tokeira-runtime/src/schedule/store.rs`.
+      `every_node_shows_what_was_accepted_while_the_owner_is_in_a_start`,
+      `a_request_repeated_on_another_node_is_done_once`,
+      `an_update_that_comes_between_a_decision_and_its_commit_follows_it`,
+      `a_pause_beside_a_decision_leaves_both_steps_in_the_token`,
+      `a_trigger_that_comes_during_a_commit_repeats_none_before_it`,
+      `a_schedule_created_again_during_a_start_knows_nothing_of_it` and
+      `a_node_without_background_work_accepts_everything_and_drives_nothing`. The owner
+      learns of a request in two ways:
+      `an_owner_hears_of_a_request_by_its_look_and_by_its_renewal`, and
+      `an_owner_that_is_asked_during_its_commit_looks_again_at_once`.
+    - _Requirements: 27.8, 31.22, 31.23, 31.24_
+  - [x] 42.4 Remove schedules at the end of their retention and with their namespace
+    - DONE. `a_trigger_that_comes_before_the_removal_saves_the_schedule` and
+      `a_deleted_namespace_leaves_no_schedule_and_no_driver`.
+    - _Requirements: 15.8, 31.26_
+- [x] 43. Start and stop workflows whose home is on another node
+  - [x] 43.1 Have the owner of the home do what a schedule has in flight
+    - DONE. `crates/tokeira-runtime/src/schedule/forward.rs`. Property 49 is
+      `a_home_on_another_node_changes_no_outcome`, which runs every overlap policy with
+      each fault at each of the first three calls, and compares the histories.
+      `a_call_that_arrives_after_the_lease_has_moved_makes_no_second_run`,
+      `a_call_for_a_deleted_schedule_starts_nothing` and
+      `an_owner_does_only_what_the_schedule_has_in_flight` send calls that come late or
+      name something else, and `an_owner_that_finds_nothing_decides_nothing` checks what
+      follows from such an answer. `a_start_follows_its_home` lets the home have no owner, an old
+      one or one that doesn't know the call, and then moves it.
+      `a_start_that_the_owner_refuses_is_not_sent_again` and
+      `a_node_without_others_waits_for_the_home_and_says_why` check the rest.
+    - _Requirements: 31.4, 31.27, 31.28_
+  - [x] 43.2 Carry the call between nodes
+    - DONE. `proto/tokeira/internal/runtime/v1/schedule.proto` and
+      `crates/tokeira-edge/src/grpc/schedule_delivery.rs`.
+      `a_schedule_starts_and_stops_workflows_whose_home_is_on_another_node` runs a schedule
+      through the real service and client.
+      `credentials_and_size_are_checked_before_an_action_is_read` and
+      `schedule_credentials_are_purpose_and_cluster_scoped` check who may call,
+      `a_busy_owner_lets_calls_wait` the bound, and `a_call_that_fails_is_no_verdict` and
+      `an_answer_that_does_not_fit_is_no_verdict` what is tried again.
+    - _Requirements: 31.27, 31.28, 31.29_
+- [x] 44. Follow new time zone data
+  - [x] 44.1 Keep apart which local times are over under each version of the data
+    - DONE. `crates/tokeira-runtime/src/schedule/turns.rs`, and `ScheduleClock` in the
+      stored record. Property 50 is `prop_each_local_time_runs_once_across_releases` and
+      `prop_a_reading_stands_for_its_zone`. The tests run nodes whose data has another rule
+      for the same zone: `a_time_that_newer_data_moves_runs_when_the_clock_shows_it`,
+      `a_time_that_has_run_doesnt_run_again`,
+      `a_time_that_newer_data_puts_into_the_past_still_runs`,
+      `a_node_that_stops_before_its_walk_decides_nothing`,
+      `a_time_whose_instant_was_left_out_still_runs`,
+      `a_time_that_waits_for_its_jitter_moves_too`,
+      `hourly_times_run_once_when_the_clock_moves`, `an_interval_keeps_its_rhythm`,
+      `newer_data_makes_up_for_nothing_in_a_pause` and
+      `an_update_repeats_a_time_only_with_another_spec`.
+      `newer_data_takes_no_time_from_a_change` and
+      `a_pause_covers_no_time_that_was_still_to_come_at_its_end` move a time to before a
+      create, an update and the end of a pause.
+      `a_time_that_newer_data_moved_isnt_missed`,
+      `a_time_that_nobody_started_in_its_window_is_missed_under_newer_data_too`,
+      `a_moved_time_keeps_its_old_instant_until_a_walk`,
+      `a_time_that_newer_data_moves_into_a_wait_runs_too`,
+      `an_update_leaves_a_time_that_waits_for_its_jitter` and
+      `an_exclusion_follows_the_clock_of_the_data` check the rest.
+    - _Requirements: 27.12, 31.30, 31.31_
+  - [x] 44.2 Look at each schedule that follows a zone once a day
+    - DONE. `the_daily_look_changes_nothing_that_a_client_sees`,
+      `next_times_follow_the_data_of_the_node_that_shows_them` and
+      `a_node_doesnt_show_a_time_that_ran_under_other_data`.
+    - _Requirements: 31.30, 31.32_
+  - [x] 44.3 Leave a zone that a node doesn't know to the others
+    - DONE. `a_node_leaves_a_zone_it_doesnt_know_to_the_others`,
+      `a_node_leaves_an_update_with_an_unknown_zone_to_the_others`,
+      `a_schedule_whose_zone_nobody_knows_takes_only_requests` and
+      `a_definition_changes_while_nobody_knows_the_zone`. When it is left and taken:
+      `an_offer_lasts_until_nobody_has_touched_the_schedule_for_five_seconds`,
+      `many_schedules_in_an_unknown_zone_take_their_requests` and
+      `requests_dont_keep_a_schedule_in_an_unknown_zone_waiting`. Once a node knows the zone:
+      `a_list_shows_the_next_times_again_once_a_node_knows_the_zone` and
+      `a_time_soon_after_a_node_without_the_zone_is_on_time`. At the edge,
+      `describe_says_why_a_schedule_takes_no_actions`.
+    - _Requirements: 31.33_
+  - [x] 44.4 Take the times from the zone data that a spec carries
+    - DONE. `crates/tokeira-runtime/src/schedule/zone_file.rs`.
+      `supplied_zone_data_gives_the_times` runs such a schedule. In `tests/zone_files.rs`,
+      `a_real_file_reads_like_the_zone_it_is_from`,
+      `an_odd_file_is_read_as_v1_32_0_reads_it`,
+      `a_file_that_leaves_the_times_open_is_refused`,
+      `a_change_that_leaves_the_offset_moves_no_time`,
+      `a_file_of_changes_that_change_nothing_is_searched_quickly`,
+      `prop_a_file_says_what_the_clock_shows`,
+      `prop_a_change_to_the_same_offset_moves_no_time` and
+      `prop_a_search_moves_on_in_any_file` check the reader.
+    - _Requirements: 31.34_
+
 ## Task Dependency Graph
 
 ```json
@@ -801,7 +1540,43 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "13.1": [], "13.2": ["13.1"], "13.3": ["13.2"],
   "25.1": ["1.30"], "25.2": ["1.29"], "25.3": ["25.1"],
   "25.4": ["25.1"], "25.5": ["25.1"], "25.6": ["25.5"],
-  "25.7": [], "25.8": ["25.4"]
+  "25.7": [], "25.8": ["25.4"],
+  "26.1": [], "26.2": [], "26.3": ["26.2"], "26.4": ["26.3"], "26.5": [],
+  "26.6": ["26.1", "26.2", "26.3", "26.4", "26.5"],
+  "27.1": ["26.6"], "27.2": ["27.1"], "27.3": ["26.6"], "27.4": ["27.2"], "27.5": ["26.6"],
+  "27.6": [], "27.7": ["27.2", "27.5"],
+  "27.8": ["27.1", "27.2", "27.3", "27.4", "27.5", "27.6", "27.7"],
+  "28.1": ["27.8"], "28.2": ["27.6"], "28.3": ["27.6"], "28.4": ["27.2"],
+  "28.5": ["27.1"], "28.6": ["27.7", "28.1", "28.4"],
+  "28.7": ["28.1", "28.2", "28.3", "28.4", "28.5", "28.6"],
+  "29.1": ["28.4"], "29.2": ["28.4"], "29.3": ["28.2"], "29.4": ["28.2", "28.3"],
+  "29.5": ["28.1"], "29.6": ["28.6", "29.1", "29.2"],
+  "29.7": ["29.1", "29.2", "29.3", "29.4", "29.5", "29.6"],
+  "29.8": ["29.4"], "29.9": ["29.1", "29.4", "29.6"],
+  "30.1": ["29.8", "29.9"], "30.2": [], "30.3": ["30.2"],
+  "30.4": ["30.3"], "30.5": ["30.1"],
+  "31.1": ["29.7"], "31.2": ["31.1"], "31.3": ["30.5"], "31.4": ["30.4"],
+  "31.5": ["31.3"],
+  "32.1": ["31.5"], "32.2": ["32.1", "31.4"],
+  "32.3": ["32.1"], "32.4": ["32.3"], "32.5": ["32.2"], "32.6": ["32.2", "32.4"],
+  "32.7": ["32.6"], "32.8": ["32.4", "32.7"], "32.9": ["32.3", "32.8"],
+  "32.10": ["32.9"], "32.11": ["32.6", "32.10"],
+  "32.12": ["32.10", "32.11"], "32.13": ["32.10", "32.11"], "32.14": ["32.10"],
+  "32.15": ["32.14"],
+  "33.1": ["32.11"], "33.2": ["32.4"], "33.3": ["29.3"],
+  "34.1": ["31.1"], "34.2": ["34.1", "31.4", "33.2"], "34.3": ["34.2"],
+  "35.1": ["32.13", "33.1"], "35.2": ["35.1"],
+  "36.1": ["35.2"], "36.2": ["36.1"], "36.3": ["36.2"],
+  "37.1": ["36.3"], "37.2": ["37.1"], "37.3": ["37.2"], "37.4": ["28.1"],
+  "38.1": ["37.3"], "38.2": ["38.1"], "38.3": ["38.2"], "38.4": ["37.4"],
+  "39.1": ["36.2"], "39.2": ["39.1", "38.2"], "39.3": ["38.4"],
+  "40.1": ["39.1"], "40.2": ["40.1"], "40.3": ["40.2"], "40.4": ["40.1"],
+  "40.5": ["40.1"],
+  "41.1": ["40.5"], "41.2": ["41.1"], "41.3": ["41.2"], "41.4": ["41.3"],
+  "41.5": ["41.3", "40.4"],
+  "42.1": ["41.4"], "42.2": ["42.1"], "42.3": ["42.1", "41.5"], "42.4": ["42.2", "42.3"],
+  "43.1": ["42.2"], "43.2": ["43.1"],
+  "44.1": ["41.2"], "44.2": ["44.1", "41.4"], "44.3": ["44.1"], "44.4": ["44.2"]
 }
 ```
 

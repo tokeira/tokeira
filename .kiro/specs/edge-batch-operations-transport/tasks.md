@@ -4,6 +4,8 @@
 
 Implement the Batch Operations Transport layer in three phases: (1) domain types, in-memory store, proto translation, and the `start_batch_operation` handler; (2) the `BatchExecutionEngine` background task with visibility iteration, operation dispatch, progress tracking, and rate limiting; (3) lifecycle handlers (`stop`, `describe`, `list`). All new runtime types go in `crates/tokeira-runtime/src/batch.rs`, proto translation in `crates/tokeira-edge/src/translate/batch.rs`, and handler wiring in the existing `workflow_service.rs` files.
 
+Batches are stored, and one node at a time works each, as task group 6 of `.kiro/specs/v132-batch-operations-and-workers/tasks.md` records. That group replaces the process-local store and the engine loop of tasks 1 and 5 below.
+
 ## Tasks
 
 - [x] 1. Define domain types and BatchOperationStore in tokeira-runtime

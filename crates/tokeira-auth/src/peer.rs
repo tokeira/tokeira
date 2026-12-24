@@ -195,6 +195,8 @@ impl PeerMaterial {
             cached: Mutex::new(None),
             cached_outbound: Mutex::new(None),
             cached_activity_start: Mutex::new(None),
+            cached_batch: Mutex::new(None),
+            cached_schedule: Mutex::new(None),
         })
     }
 }
@@ -228,6 +230,8 @@ pub struct PeerSigner {
     cached: Mutex<Option<PeerToken>>,
     cached_outbound: Mutex<Option<PeerToken>>,
     cached_activity_start: Mutex<Option<PeerToken>>,
+    cached_batch: Mutex<Option<PeerToken>>,
+    cached_schedule: Mutex<Option<PeerToken>>,
 }
 
 impl fmt::Debug for PeerSigner {
@@ -281,6 +285,24 @@ impl PeerSigner {
             now,
             &activity_start_audience(self.profile.cluster_id),
             &self.cached_activity_start,
+        )
+    }
+
+    /// Sign for the targets of batch operations only.
+    pub fn batch_token_at(&self, now: u64) -> Result<PeerToken, PeerError> {
+        self.sign_at(
+            now,
+            &batch_audience(self.profile.cluster_id),
+            &self.cached_batch,
+        )
+    }
+
+    /// Sign for the starts, cancels and terminates of schedules only.
+    pub fn schedule_token_at(&self, now: u64) -> Result<PeerToken, PeerError> {
+        self.sign_at(
+            now,
+            &schedule_audience(self.profile.cluster_id),
+            &self.cached_schedule,
         )
     }
 
@@ -404,6 +426,26 @@ impl PeerVerifier {
         )
     }
 
+    /// Require this cluster's purpose for the targets of batch operations.
+    pub fn verify_batch_at(&self, authorization: &str, now: u64) -> Result<(), PeerError> {
+        self.verify_for(
+            authorization,
+            now,
+            &batch_audience(self.profile.cluster_id),
+            false,
+        )
+    }
+
+    /// Require this cluster's purpose for the starts, cancels and terminates of schedules.
+    pub fn verify_schedule_at(&self, authorization: &str, now: u64) -> Result<(), PeerError> {
+        self.verify_for(
+            authorization,
+            now,
+            &schedule_audience(self.profile.cluster_id),
+            false,
+        )
+    }
+
     fn verify_for(
         &self,
         authorization: &str,
@@ -457,6 +499,14 @@ impl PeerVerifier {
 
 fn activity_start_audience(cluster: Uuid) -> String {
     format!("urn:tokeira:activity-start:{cluster}")
+}
+
+fn batch_audience(cluster: Uuid) -> String {
+    format!("urn:tokeira:batch-target:{cluster}")
+}
+
+fn schedule_audience(cluster: Uuid) -> String {
+    format!("urn:tokeira:schedule-action:{cluster}")
 }
 
 fn outbound_audience(cluster: Uuid) -> String {
@@ -527,6 +577,62 @@ mod tests {
             prop_assert!(verifier.verify_activity_start_at(renewed.authorization(), now + renew + 3600).is_err());
             let diagnostic = format!("{signer:?} {activity:?}");
             prop_assert!(!diagnostic.contains(activity.authorization()));
+        }
+
+        // Feature: v132-batch-operations-and-workers: a peer purpose never grants another route.
+        #[test]
+        fn batch_credentials_are_purpose_and_cluster_scoped(now in 10_000u64..1_000_000_000, renew in 0u64..900) {
+            let material = fixture_material();
+            let signer = material.signer(material.profile()).unwrap();
+            let verifier = PeerVerifier::new(material.profile().clone()).unwrap();
+            let batch = signer.batch_token_at(now).unwrap();
+            prop_assert!(verifier.verify_batch_at(batch.authorization(), now).is_ok());
+            prop_assert!(verifier.verify_at(batch.authorization(), now).is_err());
+            prop_assert!(verifier.verify_outbound_at(batch.authorization(), now).is_err());
+            prop_assert!(verifier.verify_activity_start_at(batch.authorization(), now).is_err());
+            for other in [
+                signer.token_at(now).unwrap(),
+                signer.outbound_token_at(now).unwrap(),
+                signer.activity_start_token_at(now).unwrap(),
+            ] {
+                prop_assert!(verifier.verify_batch_at(other.authorization(), now).is_err());
+            }
+            let other = fixture_material();
+            prop_assert!(PeerVerifier::new(other.profile().clone()).unwrap().verify_batch_at(batch.authorization(), now).is_err());
+            let renewed = signer.batch_token_at(now + renew).unwrap();
+            prop_assert!(verifier.verify_batch_at(renewed.authorization(), now + renew).is_ok());
+            prop_assert!(verifier.verify_batch_at(renewed.authorization(), now + renew + 3600).is_err());
+            let diagnostic = format!("{signer:?} {batch:?}");
+            prop_assert!(!diagnostic.contains(batch.authorization()));
+        }
+
+        // Feature: v132-lifecycle-fidelity: a peer purpose never grants another route.
+        #[test]
+        fn schedule_credentials_are_purpose_and_cluster_scoped(now in 10_000u64..1_000_000_000, renew in 0u64..900) {
+            let material = fixture_material();
+            let signer = material.signer(material.profile()).unwrap();
+            let verifier = PeerVerifier::new(material.profile().clone()).unwrap();
+            let schedule = signer.schedule_token_at(now).unwrap();
+            prop_assert!(verifier.verify_schedule_at(schedule.authorization(), now).is_ok());
+            prop_assert!(verifier.verify_at(schedule.authorization(), now).is_err());
+            prop_assert!(verifier.verify_outbound_at(schedule.authorization(), now).is_err());
+            prop_assert!(verifier.verify_activity_start_at(schedule.authorization(), now).is_err());
+            prop_assert!(verifier.verify_batch_at(schedule.authorization(), now).is_err());
+            for other in [
+                signer.token_at(now).unwrap(),
+                signer.outbound_token_at(now).unwrap(),
+                signer.activity_start_token_at(now).unwrap(),
+                signer.batch_token_at(now).unwrap(),
+            ] {
+                prop_assert!(verifier.verify_schedule_at(other.authorization(), now).is_err());
+            }
+            let other = fixture_material();
+            prop_assert!(PeerVerifier::new(other.profile().clone()).unwrap().verify_schedule_at(schedule.authorization(), now).is_err());
+            let renewed = signer.schedule_token_at(now + renew).unwrap();
+            prop_assert!(verifier.verify_schedule_at(renewed.authorization(), now + renew).is_ok());
+            prop_assert!(verifier.verify_schedule_at(renewed.authorization(), now + renew + 3600).is_err());
+            let diagnostic = format!("{signer:?} {schedule:?}");
+            prop_assert!(!diagnostic.contains(schedule.authorization()));
         }
 
         #[test]

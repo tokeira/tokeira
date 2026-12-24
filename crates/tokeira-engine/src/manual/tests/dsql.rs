@@ -97,6 +97,8 @@ async fn check_dsql(check: impl AsyncFnOnce(&mut ManualStack) + 'static) -> Resu
         None,
         repository.clone(),
         repository.clone(),
+        repository.clone(),
+        repository.clone(),
         repository,
         store,
         visibility.clone(),

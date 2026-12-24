@@ -19,6 +19,7 @@ use time::OffsetDateTime;
 use tokeira_projection::{STANDARD_SEARCH_ATTRIBUTES, SearchAttrType};
 use tokeira_proto::{
     enums::{IndexedValueType, TaskQueueType},
+    payload_size::GoSize,
     workflowservice::{
         self,
         workflow_service_client::WorkflowServiceClient,
@@ -594,6 +595,7 @@ fn schedule_error_status(error: ScheduleError) -> Status {
         ScheduleError::NotFound => Status::not_found(error.to_string()),
         ScheduleError::StaleConflictToken => Status::failed_precondition(error.to_string()),
         ScheduleError::InvalidArgument(message) => Status::invalid_argument(message),
+        ScheduleError::Unavailable(message) => Status::unavailable(message),
     }
 }
 
@@ -1780,7 +1782,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let checkpoint = req
             .last_heartbeat_details
             .as_ref()
-            .map(|details| (req.namespace.clone(), details.encoded_len()));
+            .map(|details| (req.namespace.clone(), details.go_size()));
         self.fail_activity_task(reply, &headers, req, non_application_failure)
             .await?;
         if let Some((namespace, size)) = checkpoint {
@@ -2443,7 +2445,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                     let checkpoint = req
                         .last_heartbeat_details
                         .as_ref()
-                        .map(|details| (req.namespace.clone(), details.encoded_len()));
+                        .map(|details| (req.namespace.clone(), details.go_size()));
                     self.fail_activity_task_by_id(context, req).await?;
                     if let Some((namespace, size)) = checkpoint {
                         tokeira_runtime::record_activity_heartbeat(&namespace, size);
@@ -3071,38 +3073,28 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = self
             .admit_namespace_call(&headers, &request.namespace, Action::CreateSchedule)
             .await?;
-        schedule::validate_create_schedule_request(&request)?;
-        let attributes = self
-            .inner
-            .admit_start_search_attributes(
-                namespace_id,
-                &request.namespace,
-                schedule::take_action_attributes(request.schedule.as_mut()),
-            )
-            .await?;
-        let schedule_attributes = self
-            .inner
-            .admit_start_search_attributes(
-                namespace_id,
-                &request.namespace,
-                Some(schedule::create_attributes(
-                    request.search_attributes.take(),
-                )),
-            )
-            .await?
-            .expect("creation always includes the scheduler division");
+        let attributes = schedule::admit_create_schedule_request(
+            self.inner.visibility(),
+            namespace_id,
+            &mut request,
+        )
+        .await?;
         let store = self.inner.schedule_store();
-        let (namespace_id, schedule_id, mut entry, initial_patch) =
-            schedule::create_schedule_request_to_edge(
-                request,
-                namespace_id,
-                self.inner.clock().now(),
-            )?;
-        if let Some(attributes) = attributes {
-            entry.action.start_workflow.search_attributes = attributes;
-        }
-        entry.search_attributes = schedule::public_attributes(schedule_attributes);
-        let conflict_token = match store.create(entry) {
+        let now = self.inner.clock().now();
+        let memo = schedule::InitialMemoSize::of(&request);
+        let request_id = request.request_id.clone();
+        let (_, schedule_id, entry, initial_patch) = schedule::create_schedule_with_attributes(
+            request,
+            namespace_id,
+            now,
+            Some(attributes),
+        )?;
+        schedule::validate_create_schedule_memo(&store, &memo, &entry).await?;
+        let created = self
+            .inner
+            .create_schedule(entry, initial_patch, &request_id)
+            .await;
+        let conflict_token = match created {
             Ok(token) => token,
             Err(ScheduleError::AlreadyExists) => {
                 // V1 schedules are backed by a scheduler workflow in Temporal,
@@ -3119,11 +3111,6 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             }
             Err(error) => return Err(schedule_error_status(error)),
         };
-        if let Some(patch) = initial_patch {
-            self.inner
-                .apply_schedule_patch(namespace_id, &schedule_id, patch)
-                .await?;
-        }
         Ok(Response::new(workflowservice::CreateScheduleResponse {
             conflict_token,
         }))
@@ -3143,12 +3130,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let store = self.inner.schedule_store();
         let mut entry = store
             .describe(namespace_id, &schedule_id)
+            .await
             .map_err(schedule_error_status)?;
-        entry.info.future_action_times = entry.future_action_times(self.inner.clock().now(), 10);
-        entry.info.running_workflows = self
+        entry.info.future_action_times =
+            schedule::describe_future_action_times(&store, &entry).await?;
+        let running = self
             .inner
             .schedule_running_workflows(&req.namespace, &entry.info.running_workflows)
             .await;
+        let needs_refresh = running.len() < entry.info.running_workflows.len();
+        entry.info.running_workflows = running;
         let mut response = schedule::describe_schedule_response_to_proto(&entry);
         if let Some(attributes) = schedule::start_workflow_action_mut(response.schedule.as_mut())
             .and_then(|start| start.search_attributes.as_mut())
@@ -3156,6 +3147,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             self.inner
                 .annotate_schedule_action_attributes(namespace_id, attributes)
                 .await?;
+        }
+        // A failed annotation must not wake the schedule. A successful query
+        // returns its snapshot without waiting for the refresh
+        // (service/frontend/workflow_handler.go:4510-4551 @ v1.32.0).
+        if needs_refresh {
+            self.inner.request_schedule_refresh(&entry);
         }
         Ok(Response::new(response))
     }
@@ -3169,54 +3166,34 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = self
             .admit_namespace_call(&headers, &request.namespace, Action::UpdateSchedule)
             .await?;
-        schedule::validate_update_action(&request)?;
-        let attributes = self
-            .inner
-            .admit_start_search_attributes(
+        let attributes = schedule::admit_update_schedule_request(
+            self.inner.visibility(),
+            namespace_id,
+            &mut request,
+        )
+        .await?;
+        // Omission preserves the old values, while an explicit empty map clears
+        // them (service/worker/scheduler/workflow.go:1223-1255 @ v1.32.0).
+        let replace_search_attributes = request.search_attributes.is_some();
+        let request_id = request.request_id.clone();
+        let (_, _, _, replacement) = schedule::update_schedule_with_attributes(
+            request,
+            namespace_id,
+            self.inner.clock().now(),
+            Some(attributes),
+        )?;
+        let id = replacement.schedule_id.clone();
+        self.inner
+            .submit_schedule_change(
                 namespace_id,
-                &request.namespace,
-                schedule::take_action_attributes(request.schedule.as_mut()),
+                &id,
+                tokeira_runtime::ScheduleChange::Update {
+                    replacement: Box::new(replacement),
+                    replace_attributes: replace_search_attributes,
+                },
+                &request_id,
             )
-            .await?;
-        schedule::validate_update_after_action(&request)?;
-        // Unlike creation, update validates only the supplied map. Absence
-        // must survive admission so it cannot clear an existing schedule
-        // (service/frontend/workflow_handler.go:4664-4669,4734 @ v1.32.0).
-        let schedule_attributes = self
-            .inner
-            .admit_start_search_attributes(
-                namespace_id,
-                &request.namespace,
-                request.search_attributes.take().map(|sent| {
-                    crate::translate::SearchAttributeAdmission {
-                        sent,
-                        later_refusal: None,
-                    }
-                }),
-            )
-            .await?;
-        schedule::validate_update_payload(&request)?;
-        let (namespace_id, schedule_id, token, mut replacement) =
-            schedule::update_schedule_request_to_edge(
-                request,
-                namespace_id,
-                self.inner.clock().now(),
-            )?;
-        if let Some(attributes) = attributes {
-            replacement.action.start_workflow.search_attributes = attributes;
-        }
-        let store = self.inner.schedule_store();
-        store
-            .update(namespace_id, &schedule_id, &token, |entry| {
-                entry.spec = replacement.spec;
-                entry.action = replacement.action;
-                entry.policies = replacement.policies;
-                entry.state = replacement.state;
-                if let Some(attributes) = schedule_attributes {
-                    entry.search_attributes = schedule::public_attributes(attributes);
-                }
-                entry.info.update_time = Some(self.inner.clock().now());
-            })
+            .await
             .map_err(schedule_error_status)?;
         Ok(Response::new(workflowservice::UpdateScheduleResponse {}))
     }
@@ -3230,12 +3207,22 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = self
             .admit_namespace_call(&headers, &request.namespace, Action::PatchSchedule)
             .await?;
-        schedule::validate_patch_schedule_request(&request, self.inner.clock().now())?;
-        let (namespace_id, schedule_id, patch) =
+        let now = self.inner.clock().now();
+        schedule::validate_patch_schedule_request(&request, now)?;
+        let request_id = request.request_id.clone();
+        let (namespace_id, schedule_id, mut patch) =
             schedule::patch_schedule_request_to_edge(request, namespace_id)?;
+        // PatchSchedule stamps an omitted trigger at receipt. CreateSchedule
+        // forwards its initial patch unchanged, so an omitted timestamp
+        // there belongs to the first wake
+        // (service/frontend/workflow_handler.go:3669,4806-4808 @ v1.32.0).
+        if let Some(trigger) = &mut patch.trigger_immediately {
+            trigger.scheduled_time.get_or_insert(now);
+        }
         self.inner
-            .apply_schedule_patch(namespace_id, &schedule_id, patch)
-            .await?;
+            .apply_schedule_patch(namespace_id, &schedule_id, patch, &request_id)
+            .await
+            .map_err(schedule_error_status)?;
         Ok(Response::new(workflowservice::PatchScheduleResponse {}))
     }
 
@@ -3253,6 +3240,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let store = self.inner.schedule_store();
         let entry = store
             .describe(namespace_id, &schedule_id)
+            .await
             .map_err(schedule_error_status)?;
         let start = req
             .start_time
@@ -3264,8 +3252,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .as_ref()
             .and_then(proto_timestamp_to_time)
             .unwrap_or(start);
-        let times =
-            list_schedule_matching_times(&entry, start, end).map_err(schedule_error_status)?;
+        // The search may walk toward 2100 when the spec has exclusions.
+        let times = schedule::search_off_worker(&store, move || {
+            list_schedule_matching_times(&entry, start, end)
+        })
+        .await?
+        .map_err(schedule_error_status)?;
         Ok(Response::new(schedule::matching_times_response_to_proto(
             times,
         )))
@@ -3285,6 +3277,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         self.inner
             .schedule_store()
             .delete(namespace_id, &schedule_id)
+            .await
             .map_err(schedule_error_status)?;
         Ok(Response::new(workflowservice::DeleteScheduleResponse {}))
     }
@@ -3298,34 +3291,24 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = self
             .admit_namespace_call(&headers, &req.namespace, Action::ListSchedules)
             .await?;
-        let page_size = if req.maximum_page_size <= 0 {
-            100
-        } else {
-            req.maximum_page_size as usize
-        };
-        let query = req.query.trim();
-        if !query.is_empty() {
-            self.inner.check_schedule_query(namespace_id, query).await?;
-        }
-        let now = self.inner.clock().now();
-        let (mut entries, next_page_token) = self
+        let page_size = schedule::schedule_list_page_size(req.maximum_page_size);
+        let filter = self
+            .inner
+            .check_schedule_query(namespace_id, &req.query)
+            .await?;
+        let (page, next_page_token) = self
             .inner
             .schedule_store()
-            .list(
+            .list_page(
                 namespace_id,
                 page_size,
                 &req.next_page_token,
-                (!query.is_empty()).then_some(query),
-                now,
+                filter.as_ref(),
             )
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        for entry in &mut entries {
-            entry.info.future_action_times = entry.future_action_times(now, 10);
-        }
-        // The list entry keeps the first five of these
-        // (`schedule::SCHEDULE_LIST_ACTION_COUNT`).
+            .await
+            .map_err(schedule_error_status)?;
         Ok(Response::new(schedule::list_schedules_response_to_proto(
-            entries,
+            page,
             next_page_token,
         )))
     }
@@ -3587,10 +3570,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let context = self
             .admit_namespace_request(&headers, &req.namespace, Action::StartBatchOperation, false)
             .await?;
+        // Kept as it arrived, for whichever node has to read it again.
+        let start_request = req.encode_to_vec();
         let edge_req =
             batch::start_batch_request_to_edge(req).map_err(batch_translate_error_status)?;
         self.inner
-            .start_batch_operation_admitted(&headers, edge_req, context)
+            .start_batch_operation_admitted(&headers, start_request, edge_req, context)
             .await?;
         Ok(Response::new(
             workflowservice::StartBatchOperationResponse::default(),
@@ -3714,19 +3699,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = self
             .admit_namespace_call(&headers, &req.namespace, Action::CountSchedules)
             .await?;
-        let query = req.query.trim();
-        if !query.is_empty() {
-            self.inner.check_schedule_query(namespace_id, query).await?;
-        }
+        let filter = self
+            .inner
+            .check_schedule_query(namespace_id, &req.query)
+            .await?;
         let count = self
             .inner
             .schedule_store()
-            .count_schedules(
-                &namespace_id,
-                (!query.is_empty()).then_some(query),
-                self.inner.clock().now(),
-            )
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            .count(namespace_id, filter.as_ref())
+            .await
+            .map_err(schedule_error_status)?;
         Ok(Response::new(workflowservice::CountSchedulesResponse {
             count: count as i64,
             groups: Vec::new(),
@@ -7404,7 +7386,7 @@ mod tests {
                 heartbeat_store.clone(),
                 Arc::new(tokeira_runtime::ScheduleStore::default()),
                 Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
-                Arc::new(tokeira_runtime::BatchOperationStore::default()),
+                Arc::new(crate::batch_engine::BatchHost::default()),
             )
             .with_scoped_worker_sessions(sessions.clone());
         (
@@ -7449,7 +7431,7 @@ mod tests {
                 Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
                 Arc::new(tokeira_runtime::ScheduleStore::default()),
                 Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
-                Arc::new(tokeira_runtime::BatchOperationStore::default()),
+                Arc::new(crate::batch_engine::BatchHost::default()),
             );
         WorkflowServiceGrpc::new(service)
     }
@@ -7496,7 +7478,7 @@ mod tests {
                 Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
                 Arc::new(tokeira_runtime::ScheduleStore::default()),
                 store,
-                Arc::new(tokeira_runtime::BatchOperationStore::default()),
+                Arc::new(crate::batch_engine::BatchHost::default()),
             );
         WorkflowServiceGrpc::new(service)
     }
@@ -7930,7 +7912,7 @@ mod tests {
                 Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
                 Arc::new(tokeira_runtime::ScheduleStore::default()),
                 Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
-                Arc::new(tokeira_runtime::BatchOperationStore::default()),
+                Arc::new(crate::batch_engine::BatchHost::default()),
             )
             .with_nexus_http_waiters(nexus_http_waiters);
         (WorkflowServiceGrpc::new(service), nexus_broker)

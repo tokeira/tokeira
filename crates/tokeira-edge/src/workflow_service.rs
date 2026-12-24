@@ -47,41 +47,42 @@ use tokeira_proto::{
     },
 };
 use tokeira_runtime::{
-    ActivityTokenResolutionError, AdmittedUpdateRequest, BatchActivityOptionsPatch, BatchError,
-    BatchOperationEntry, BatchOperationStore, BatchProgressCounters, BatchResetTarget,
-    BufferedQueryRegistry, CreateDeployment, CreateVersion, DeleteDeployment, DeleteVersion,
-    DeleteWorkflowRequest, DeploymentPage, DeploymentView, DescribeVersion, InMemoryBroker,
-    ListDeployments, MultiOperationError, MultiOperationResult, NexusQueueKey, NexusTask,
-    NexusTaskBroker, NexusTaskCorrelation, NexusTaskToken, NexusWorkflowTaskKind, OverlapDecision,
-    OverlapPolicy, QueryResult, RegisterPolledDeployment, ResetWorkflowResult,
-    ScheduleActionResult, SchedulePatch, ScheduleStore, SetCurrent, SetCurrentOutcome, SetManager,
-    SetManagerOutcome, SetRamping, SetRampingOutcome, SignalWithStartResult, StartWorkflowResult,
-    StartedActivityTask, StartedWorkflowTask, TaskQueueConfigEntry, TaskQueueConfigKey,
-    TaskQueueConfigKind, TaskQueueConfigStore, TaskQueueConfigStoreError, TaskQueueVersioningView,
-    UpdateActivitiesOptionsRequest, UpdateComputeConfig, UpdateLifecycleError,
-    UpdateLifecycleSnapshot, UpdateMetadata, UpdateTransportResolution, UpdateWaitPolicy,
-    ValidateComputeConfig, VersionMetadataView, VersionReactivation, VersionView, WorkerRegistry,
-    WorkerVersionQueue, WorkflowActivation, WorkflowDeletion, WorkflowDeletionNotFound,
-    WorkflowExecution, WorkflowExecutionStatus, decide_overlap, schedule_backfill_times,
-    schedule_workflow_id, scheduled_workflow_search_attributes,
+    ActivityTokenResolutionError, AdmittedUpdateRequest, BatchActivityOptionsPatch,
+    BatchResetTarget, BufferedQueryRegistry, CreateDeployment, CreateVersion, DeleteDeployment,
+    DeleteVersion, DeleteWorkflowRequest, DeploymentPage, DeploymentView, DescribeVersion,
+    InMemoryBroker, ListDeployments, MultiOperationError, MultiOperationResult, NexusQueueKey,
+    NexusTask, NexusTaskBroker, NexusTaskCorrelation, NexusTaskToken, NexusWorkflowTaskKind,
+    QueryResult, RegisterPolledDeployment, ResetWorkflowResult, SchedulePatch, ScheduleStore,
+    SetCurrent, SetCurrentOutcome, SetManager, SetManagerOutcome, SetRamping, SetRampingOutcome,
+    SignalWithStartResult, StartWorkflowResult, StartedActivityTask, StartedWorkflowTask,
+    TaskQueueConfigEntry, TaskQueueConfigKey, TaskQueueConfigKind, TaskQueueConfigStore,
+    TaskQueueConfigStoreError, TaskQueueVersioningView, UpdateActivitiesOptionsRequest,
+    UpdateComputeConfig, UpdateLifecycleError, UpdateLifecycleSnapshot, UpdateMetadata,
+    UpdateTransportResolution, UpdateWaitPolicy, ValidateComputeConfig, VersionMetadataView,
+    VersionReactivation, VersionView, WorkerRegistry, WorkerVersionQueue, WorkflowActivation,
+    WorkflowDeletion, WorkflowDeletionNotFound, WorkflowExecution,
 };
 use tokeira_storage::{
-    AttributedHistoryEvent, ConflictToken, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
-    RunRepository, WorkerTaskProvenance, WorkerTaskProvenanceError, WorkerTaskProvenanceStore,
+    AttributedHistoryEvent, BatchCursor, BatchOperationKey, BatchOperationRecord,
+    BatchOperationState, BatchStop, ConflictToken, DeploymentKey, DeploymentName,
+    DeploymentTaskQueueType, NewBatchOperation, RunRepository, StoredBatchRequest,
+    WorkerTaskProvenance, WorkerTaskProvenanceError, WorkerTaskProvenanceStore,
     worker_task_token_digest,
 };
 use tokeira_types::{
-    ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, ExecutionStatus, HeartbeatStore,
-    Payload, Payloads, QueueKey, RequestContext, RequestId, RunId, RunKey, TaskKind, TaskQueueName,
-    WorkerIdentity, WorkerInstanceKey, WorkerTaskClass, WorkflowId,
+    ActivityTaskToken, BuildId, DeploymentId, EventPrincipal, ExecutionRef, ExecutionStatus,
+    HeartbeatStore, Payload, Payloads, QueueKey, RequestContext, RequestId, RunId, RunKey,
+    TaskKind, TaskQueueName, WorkerIdentity, WorkerInstanceKey, WorkerTaskClass, WorkflowId,
 };
 use uuid::Uuid;
 
 use crate::{
-    batch_engine::{resolve_reset_target_from_history, run_batch_operation},
+    batch_engine::{
+        BatchHost, BatchStopOutcome, LoadedBatch, resolve_reset_target_from_history, store_error,
+    },
     chasm_activity::{ActivityBridge, ActivityTaskToken as StandaloneToken, PolledActivityTask},
     errors::{EdgeError, EdgeResult, NAMESPACE_STATES_DEFAULT},
-    grpc::tracing_interceptor,
+    grpc::{tracing_interceptor, translate::MAX_ID_LENGTH_LIMIT},
     history_wait::HistoryWaitRegistry,
     interceptors::{Action, EdgeContext, EdgeInterceptors, cross_namespace_commands_enabled},
     long_poll::{LongPollGate, LongPollPermit, activity_poll_cap, task_poll_cap},
@@ -94,7 +95,7 @@ use crate::{
     operator_service::{ClusterInfo, OperatorApi, SearchAttributeDefinition},
     pending_queries::{LEGACY_QUERY_ID, PendingQueryStore},
     poller_registry::{ActivePoller, PollerRegistry},
-    routing::{EdgeRouter, ensure_local},
+    routing::{EdgeRouter, RouteTarget, ensure_local},
     scoped_worker_session::{
         ScopedWorkerPollSession, ScopedWorkerSessionKey, ScopedWorkerSessionRegistry,
     },
@@ -172,24 +173,41 @@ fn activity_offer_requires_rule_evaluation(_crud_gate_at_poll_admission: bool) -
     true
 }
 
+/// Whose call an attempt at one target of a batch is.
 #[derive(Clone, Debug)]
 pub struct BatchDispatchContext {
+    /// The namespace the batch runs in.
     pub namespace_id: tokeira_types::NamespaceId,
+    /// Its name, for messages.
     pub namespace_name: String,
+    /// Recorded as the caller of each change.
     pub identity: String,
-    pub edge_context: EdgeContext,
+    /// The principal its events carry, if they carry one.
+    pub principal: Option<EventPrincipal>,
+    /// Shared by every attempt at the target, so that its run applies one of them.
+    pub request_id: RequestId,
+}
+
+impl BatchDispatchContext {
+    /// The context of a call made at `now`.
+    pub(crate) fn request(&self, now: OffsetDateTime) -> RequestContext {
+        RequestContext {
+            request_id: self.request_id.clone(),
+            caller_identity: Some(self.identity.clone()),
+            principal: self.principal.clone(),
+            received_at: now,
+        }
+    }
 }
 
 /// One workflow's reset in a batch reset: what the batch carries for every
-/// workflow, with the fork event and request id resolved for this one.
+/// workflow, with the fork event resolved for this one.
 #[derive(Debug)]
 pub(crate) struct BatchResetItem<'a> {
     /// The workflow-task event the reset forks after.
     pub(crate) fork_event_id: i64,
     /// The batch's reason, recorded on the reset.
     pub(crate) reason: String,
-    /// The id the runtime deduplicates this reset by.
-    pub(crate) request_id: String,
     /// What the reset leaves out of its reapply.
     pub(crate) reapply_exclusions: tokeira_runtime::ResetReapplyExclusions,
     /// The batch's post-reset overrides, in request order.
@@ -233,18 +251,6 @@ pub struct WorkflowCompletionDetails {
 pub struct DeploymentMutationOutcome<T> {
     pub conflict_token: ConflictToken,
     pub view: T,
-}
-
-fn schedule_request_context(
-    now: OffsetDateTime,
-    identities: &dyn tokeira_types::IdentitySource,
-) -> RequestContext {
-    RequestContext {
-        request_id: RequestId(identities.next_uuid().to_string()),
-        caller_identity: Some("schedule-engine".to_string()),
-        principal: None,
-        received_at: now,
-    }
 }
 
 fn worker_identity_from_request(identity: String) -> Option<WorkerIdentity> {
@@ -596,6 +602,50 @@ pub(crate) enum ActivityPollResult {
 
 #[async_trait]
 pub trait WorkflowRuntimeApi: Send + Sync + 'static {
+    /// Hand off a successful describe's refresh. A runtime without a
+    /// scheduler has nothing to refresh.
+    fn request_schedule_refresh(
+        &self,
+        _store: &Arc<ScheduleStore>,
+        _snapshot: &tokeira_runtime::ScheduleEntry,
+    ) {
+    }
+
+    /// Create a schedule with its initial patch already accepted, and
+    /// return its first token. A repeat of the request that created it
+    /// returns the same token. A runtime without a scheduler can store a
+    /// definition but must refuse a patch it will never process.
+    async fn create_schedule(
+        &self,
+        store: &Arc<ScheduleStore>,
+        entry: tokeira_runtime::ScheduleEntry,
+        patch: Option<SchedulePatch>,
+        _request_id: &str,
+    ) -> Result<Vec<u8>, tokeira_runtime::ScheduleError> {
+        if patch.is_some() {
+            return Err(tokeira_runtime::ScheduleError::InvalidArgument(
+                "schedule runtime unavailable".into(),
+            ));
+        }
+        store.create(entry).await
+    }
+
+    /// Store the change in the schedule's inbox. A request ID it accepted
+    /// before succeeds and changes nothing. A runtime without a scheduler
+    /// cannot acknowledge changes it will never process.
+    async fn submit_schedule_change(
+        &self,
+        _store: &Arc<ScheduleStore>,
+        _namespace_id: tokeira_types::NamespaceId,
+        _schedule_id: &tokeira_runtime::ScheduleId,
+        _change: tokeira_runtime::ScheduleChange,
+        _request_id: &str,
+    ) -> Result<(), tokeira_runtime::ScheduleError> {
+        Err(tokeira_runtime::ScheduleError::InvalidArgument(
+            "schedule runtime unavailable".into(),
+        ))
+    }
+
     /// Start a workflow and return mutation metadata for callers that only
     /// care about the committed transition, not conflict-policy nuance.
     async fn start_workflow(&self, req: StartRequest) -> Result<WorkflowMutationOutcome>;
@@ -1660,7 +1710,7 @@ pub struct WorkflowService {
     schedule_store: Arc<ScheduleStore>,
     task_queue_config_store: Arc<dyn TaskQueueConfigStore>,
     worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore>,
-    batch_store: Arc<BatchOperationStore>,
+    batches: Arc<BatchHost>,
     workflow_rules: WorkflowRuleStore,
     task_queue_rate_limiter: TaskQueueRateLimiter,
     /// Read only by `describe_task_queue`, after the caller is authorized.
@@ -2144,7 +2194,7 @@ impl WorkflowService {
             Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
             Arc::new(ScheduleStore::default()),
             Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
-            Arc::new(BatchOperationStore::default()),
+            Arc::new(BatchHost::default()),
         )
     }
 
@@ -2183,7 +2233,7 @@ impl WorkflowService {
             Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
             Arc::new(ScheduleStore::default()),
             Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
-            Arc::new(BatchOperationStore::default()),
+            Arc::new(BatchHost::default()),
         )
     }
 
@@ -2222,7 +2272,7 @@ impl WorkflowService {
             Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
             Arc::new(ScheduleStore::default()),
             Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
-            Arc::new(BatchOperationStore::default()),
+            Arc::new(BatchHost::default()),
         )
     }
 
@@ -2246,7 +2296,7 @@ impl WorkflowService {
         heartbeat_store: Arc<dyn HeartbeatStore>,
         schedule_store: Arc<ScheduleStore>,
         task_queue_config_store: Arc<dyn TaskQueueConfigStore>,
-        batch_store: Arc<BatchOperationStore>,
+        batches: Arc<BatchHost>,
     ) -> Self {
         let workflow_rules = WorkflowRuleStore::new(repo.clone());
         Self {
@@ -2275,7 +2325,7 @@ impl WorkflowService {
             schedule_store,
             task_queue_config_store,
             worker_task_provenance: Arc::new(tokeira_storage::InMemoryStore::default()),
-            batch_store,
+            batches,
             workflow_rules,
             task_queue_rate_limiter: TaskQueueRateLimiter::default(),
             task_reachability: Arc::default(),
@@ -2766,8 +2816,9 @@ impl WorkflowService {
         self.task_queue_config_store.clone()
     }
 
-    pub fn batch_store(&self) -> Arc<BatchOperationStore> {
-        self.batch_store.clone()
+    /// This node's part in batch operations.
+    pub fn batches(&self) -> &Arc<BatchHost> {
+        &self.batches
     }
 
     /// Return the shared namespace workflow-rule registry.
@@ -2827,6 +2878,12 @@ impl WorkflowService {
         )
     }
 
+    /// Schedule validation reads the namespace's attribute types before
+    /// checking payload sizes, once for each independently authored map.
+    pub(crate) fn visibility(&self) -> &dyn VisibilityApi {
+        self.visibility.as_ref()
+    }
+
     /// Check the search attributes a start sets against the namespace's
     /// registered attributes, in v1.31.0's order, as the crate's
     /// `search_attribute_admission` module checks them. An absent map passes.
@@ -2867,17 +2924,35 @@ impl WorkflowService {
         else {
             return Ok(None);
         };
+        self.admit_search_attributes(namespace_id, namespace, Some(&sent), later_refusal)
+            .await
+    }
+
+    /// Schedules need the original map for the scheduler's payload limit
+    /// after admission. Borrowing it preserves both the encoding and the
+    /// distinction between an omitted map and an explicit empty update
+    /// (service/frontend/workflow_handler.go:4664-4669,4732-4747 @ v1.32.0).
+    pub(crate) async fn admit_search_attributes(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        namespace: &str,
+        sent: Option<&tokeira_proto::common::SearchAttributes>,
+        later_refusal: Option<ProtoConversionError>,
+    ) -> EdgeResult<Option<tokeira_types::SearchAttributes>> {
+        let Some(sent) = sent else {
+            return Ok(None);
+        };
         let lookup = crate::search_attribute_admission::admit(
             self.visibility.as_ref(),
             namespace_id,
             namespace,
-            Some(&sent),
+            Some(sent),
         )
         .await?;
         if let Some(error) = later_refusal {
             return Err(proto_conversion_error(error));
         }
-        crate::search_attribute_admission::to_stored(&sent, &lookup)
+        crate::search_attribute_admission::to_stored(sent, &lookup)
             .map(Some)
             .map_err(EdgeError::BadRequest)
     }
@@ -4068,40 +4143,35 @@ impl WorkflowService {
             .map_err(workflow_rule_error_to_edge)
     }
 
-    /// Admit an already translated batch under the same policy as a wire request.
-    pub async fn start_batch_operation(
-        &self,
-        headers: &HeaderMap,
-        req: crate::translate::batch::StartBatchOperationRequest,
-    ) -> EdgeResult<()> {
-        let ctx = self
-            .admit_request(
-                headers,
-                Some(&req.namespace),
-                Action::StartBatchOperation,
-                false,
-            )
-            .await?;
-        self.start_batch_operation_admitted(headers, req, ctx).await
-    }
-
-    /// Use the caller admitted before batch translation for attribution and
-    /// dispatch, so policy cannot change between validation and the write.
+    /// Start the batch that `start_request`, the call as it arrived, translates to.
+    /// `ctx` is the admission from before the translation, so policy can't change
+    /// between the checks and the write.
     pub(crate) async fn start_batch_operation_admitted(
         &self,
         headers: &HeaderMap,
-        req: crate::translate::batch::StartBatchOperationRequest,
+        start_request: Vec<u8>,
+        request: crate::translate::batch::StartBatchOperationRequest,
         ctx: EdgeContext,
     ) -> EdgeResult<()> {
-        let namespace_label = req.namespace.clone();
+        let namespace_label = request.namespace.clone();
+        let namespace = request.namespace.clone();
         self.observe_edge_call(
             headers,
             "start_batch_operation",
             Some(namespace_label.as_str()),
             None,
             async move {
-                let namespace_id = ctx.namespace_id()?;
-                let identity = if req.operation_params.identity().trim().is_empty() {
+                // The job ID is a workflow ID in v1.32.0, and history refuses a longer
+                // one (service/history/api/create_workflow_util.go,
+                // common/dynamicconfig/constants.go:494-496 @ v1.32.0).
+                if request.job_id.0.len() > MAX_ID_LENGTH_LIMIT {
+                    return Err(EdgeError::BadRequest(
+                        "WorkflowId exceeds length limit.".to_owned(),
+                    ));
+                }
+                crate::text_admission::check_text("JobId", &request.job_id.0)
+                    .map_err(EdgeError::BadRequest)?;
+                let identity = if request.operation_params.identity().trim().is_empty() {
                     ctx.claims
                         .as_ref()
                         .map(|claims| claims.subject.clone())
@@ -4112,51 +4182,58 @@ impl WorkflowService {
                         // durable attribution principal.
                         .unwrap_or_else(|| "root".to_owned())
                 } else {
-                    req.operation_params.identity().to_string()
+                    request.operation_params.identity().to_owned()
                 };
-                let cancellation_token = tokio_util::sync::CancellationToken::new();
-                let entry = BatchOperationEntry {
-                    job_id: req.job_id.clone(),
-                    namespace_id,
-                    operation_type: req.operation_type,
-                    operation_params: req.operation_params,
-                    state: tokeira_runtime::BatchOperationState::Running,
-                    start_time: self.clock().now(),
-                    close_time: None,
-                    counters: Arc::new(BatchProgressCounters::default()),
-                    visibility_query: req.visibility_query,
-                    executions: req.executions,
-                    reason: req.reason,
-                    identity: identity.clone(),
-                    max_operations_per_second: req.max_operations_per_second,
-                    cancellation_token: cancellation_token.clone(),
-                    stop_reason: None,
-                    stop_identity: None,
+                let principal = ctx.event_principal();
+                let batch = LoadedBatch::new(request, identity.clone(), principal.as_ref());
+                let new = NewBatchOperation {
+                    key: BatchOperationKey {
+                        namespace_id: ctx.namespace_id()?,
+                        job_id: batch.request.job_id.0.clone(),
+                    },
+                    owner: self.batches.node().to_owned(),
+                    request: StoredBatchRequest {
+                        start_request,
+                        identity,
+                        principal,
+                    },
+                    record: BatchOperationRecord {
+                        incarnation: self.identities().next_uuid(),
+                        operation_type: batch.request.operation_type,
+                        state: BatchOperationState::Running,
+                        start_time: self.clock().now(),
+                        close_time: None,
+                        // A query's targets are counted once the batch runs.
+                        total: batch
+                            .request
+                            .executions
+                            .as_ref()
+                            .map(|targets| targets.len() as u64),
+                        completed: 0,
+                        failed: 0,
+                        cursor: BatchCursor::default(),
+                        stop: None,
+                    },
                 };
-                self.batch_store
-                    .create(entry)
-                    .map_err(|err| batch_error_to_edge(err, &req.namespace, &req.job_id))?;
-
-                let dispatch_ctx = BatchDispatchContext {
-                    namespace_id,
-                    namespace_name: req.namespace,
-                    identity,
-                    edge_context: ctx,
-                };
-                self.interceptors.spawn_request(run_batch_operation(
-                    self.batch_store.clone(),
-                    self.clone(),
-                    dispatch_ctx,
-                    namespace_id,
-                    req.job_id,
-                    cancellation_token,
-                ));
-                Ok(())
+                let started = self
+                    .batches
+                    .start(self, &new, batch)
+                    .await
+                    .map_err(store_error)?;
+                if started {
+                    Ok(())
+                } else {
+                    Err(EdgeError::BatchOperationAlreadyExists {
+                        namespace,
+                        job_id: new.key.job_id,
+                    })
+                }
             },
         )
         .await
     }
 
+    /// Stop a running batch, whichever node works it.
     pub async fn stop_batch_operation(
         &self,
         headers: &HeaderMap,
@@ -4178,14 +4255,34 @@ impl WorkflowService {
                         false,
                     )
                     .await?;
-                self.batch_store
-                    .stop(ctx.namespace_id()?, &req.job_id, req.reason, req.identity)
-                    .map_err(|err| batch_error_to_edge(err, &req.namespace, &req.job_id))
+                let key = BatchOperationKey {
+                    namespace_id: ctx.namespace_id()?,
+                    job_id: req.job_id.0,
+                };
+                let stop = BatchStop {
+                    reason: req.reason,
+                    identity: req.identity,
+                };
+                let stopped = self.batches.stop(&key, &stop, self.clock().now()).await?;
+                match stopped {
+                    BatchStopOutcome::Stopped => Ok(()),
+                    // v1.32.0 stops a batch by terminating its workflow
+                    // (service/frontend/workflow_handler.go:6061-6076;
+                    // service/history/consts/const.go:50-51 @ v1.32.0).
+                    BatchStopOutcome::Finished => Err(EdgeError::NotFound(
+                        "workflow execution already completed".to_owned(),
+                    )),
+                    BatchStopOutcome::NotFound => Err(EdgeError::BatchOperationNotFound {
+                        namespace: req.namespace,
+                        job_id: key.job_id,
+                    }),
+                }
             },
         )
         .await
     }
 
+    /// Describe a batch, whichever node works it.
     pub async fn describe_batch_operation(
         &self,
         headers: &HeaderMap,
@@ -4207,14 +4304,23 @@ impl WorkflowService {
                         false,
                     )
                     .await?;
-                self.batch_store
-                    .describe(ctx.namespace_id()?, &req.job_id)
-                    .map_err(|err| batch_error_to_edge(err, &req.namespace, &req.job_id))
+                let key = BatchOperationKey {
+                    namespace_id: ctx.namespace_id()?,
+                    job_id: req.job_id.0,
+                };
+                self.batches
+                    .describe(&key)
+                    .await?
+                    .ok_or(EdgeError::BatchOperationNotFound {
+                        namespace: req.namespace,
+                        job_id: key.job_id,
+                    })
             },
         )
         .await
     }
 
+    /// List a namespace's batches, whichever nodes work them.
     pub async fn list_batch_operations(
         &self,
         headers: &HeaderMap,
@@ -4236,29 +4342,85 @@ impl WorkflowService {
                         false,
                     )
                     .await?;
-                Ok(self
-                    .batch_store
-                    .list(ctx.namespace_id()?, req.page_size, &req.next_page_token))
+                self.batches
+                    .list(ctx.namespace_id()?, req.page_size, &req.next_page_token)
+                    .await
             },
         )
         .await
     }
 
-    pub(crate) async fn list_workflows_batch_internal(
+    /// How long the namespace keeps what has closed. `None` once the namespace itself
+    /// is gone.
+    pub(crate) async fn batch_retention(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+    ) -> Result<Option<time::Duration>> {
+        let namespace = self
+            .namespaces
+            .load_by_id(&namespace_id.0.to_string())
+            .await?;
+        Ok(namespace.map(|namespace| namespace.retention))
+    }
+
+    /// Which node owns the workflow of a batch's target now.
+    pub(crate) async fn route_batch_target(
         &self,
         ctx: &BatchDispatchContext,
+        target: &tokeira_runtime::WorkflowExecutionRef,
+    ) -> EdgeResult<RouteTarget> {
+        self.router
+            .route_workflow(ctx.namespace_id, &target.workflow_id)
+            .await
+    }
+
+    /// Count the targets a batch's query finds.
+    pub(crate) async fn count_workflows_batch_internal(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
         query: Option<String>,
-        next_page_token: Option<String>,
-    ) -> EdgeResult<ListWorkflowExecutionsResponse> {
-        self.visibility
-            .list_workflows(ListWorkflowExecutionsRequest {
-                namespace: ctx.namespace_id.0.to_string(),
+    ) -> EdgeResult<u64> {
+        let counted = self
+            .visibility
+            .count_workflows(CountWorkflowExecutionsRequest {
+                namespace: namespace_id.0.to_string(),
                 query,
-                page_size: 100,
-                next_page_token,
             })
             .await
-            .map_err(EdgeError::from)
+            .map_err(EdgeError::from)?;
+        Ok(u64::try_from(counted.total_count).unwrap_or_default())
+    }
+
+    /// Read one page of the targets a batch's query finds, and the token of the next.
+    pub(crate) async fn list_workflows_batch_internal(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        query: Option<String>,
+        page_token: &[u8],
+        page_size: usize,
+    ) -> EdgeResult<(Vec<tokeira_runtime::WorkflowExecutionRef>, Option<Vec<u8>>)> {
+        let next_page_token = String::from_utf8(page_token.to_vec())
+            .map_err(|_| EdgeError::BadRequest("a batch's page token is not text".to_owned()))?;
+        let page = self
+            .visibility
+            .list_workflows(ListWorkflowExecutionsRequest {
+                namespace: namespace_id.0.to_string(),
+                query,
+                page_size,
+                next_page_token: Some(next_page_token).filter(|token| !token.is_empty()),
+            })
+            .await
+            .map_err(EdgeError::from)?;
+        let targets = page
+            .executions
+            .into_iter()
+            .map(|execution| tokeira_runtime::WorkflowExecutionRef {
+                workflow_id: execution.workflow_id,
+                run_id: Some(execution.run_id.0.to_string()),
+            })
+            .collect();
+        let next = page.next_page_token.filter(|token| !token.is_empty());
+        Ok((targets, next.map(String::into_bytes)))
     }
 
     pub(crate) async fn terminate_workflow_batch_internal(
@@ -4275,6 +4437,7 @@ impl WorkflowService {
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
+        let now = self.clock().now();
         let outcome = self
             .runtime
             .terminate_workflow(
@@ -4288,8 +4451,8 @@ impl WorkflowService {
                     details,
                     identity,
                     links: Vec::new(),
-                    request: batch_request_context(ctx),
-                    now: self.clock().now(),
+                    request: ctx.request(now),
+                    now,
                 },
             )
             .await
@@ -4310,6 +4473,7 @@ impl WorkflowService {
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
+        let now = self.clock().now();
         let outcome = self
             .runtime
             .cancel_workflow(
@@ -4325,8 +4489,8 @@ impl WorkflowService {
                     external_initiator: None,
                     external_initiated_event_id: 0,
                     links: Vec::new(),
-                    request: batch_request_context(ctx),
-                    now: self.clock().now(),
+                    request: ctx.request(now),
+                    now,
                 },
             )
             .await
@@ -4349,6 +4513,7 @@ impl WorkflowService {
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
+        let now = self.clock().now();
         let outcome = self
             .runtime
             .signal_workflow(
@@ -4358,8 +4523,8 @@ impl WorkflowService {
                     input,
                     header: None,
                     links: Vec::new(),
-                    request: batch_request_context(ctx),
-                    now: self.clock().now(),
+                    request: ctx.request(now),
+                    now,
                 },
             )
             .await
@@ -4381,13 +4546,14 @@ impl WorkflowService {
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
+        let now = self.clock().now();
         let deletion = self
             .runtime
             .delete_workflow(
                 run_key,
                 DeleteWorkflowRequest {
-                    request: batch_request_context(ctx),
-                    now: self.clock().now(),
+                    request: ctx.request(now),
+                    now,
                     // A batch purges each run before it deletes the next, so
                     // the work it leaves queued stays bounded.
                     purge_inline: true,
@@ -4467,7 +4633,6 @@ impl WorkflowService {
         let BatchResetItem {
             fork_event_id,
             reason,
-            request_id,
             reapply_exclusions,
             post_reset_overrides,
         } = item;
@@ -4503,6 +4668,7 @@ impl WorkflowService {
             )
             .await?;
         let new_run_id = RunId(self.identities().next_uuid());
+        let now = self.clock().now();
         let result = self
             .runtime
             .reset_workflow(
@@ -4518,13 +4684,8 @@ impl WorkflowService {
                     // The runtime reads the current pointer when it admits the reset.
                     expected_current_run_key: None,
                     reason,
-                    // The item's own id, not the batch request's: the runtime
-                    // deduplicates a reset by it.
-                    request: RequestContext {
-                        request_id: RequestId(request_id),
-                        ..batch_request_context(ctx)
-                    },
-                    now: self.clock().now(),
+                    request: ctx.request(now),
+                    now,
                 },
             )
             .await
@@ -4587,7 +4748,7 @@ impl WorkflowService {
                     reset_attempts,
                     reset_heartbeat,
                     jitter,
-                    request: batch_request_context(ctx),
+                    request: ctx.request(now),
                     now,
                 },
             )
@@ -4659,7 +4820,7 @@ impl WorkflowService {
                 run_key,
                 versioning_override,
                 priority,
-                batch_request_context(ctx),
+                ctx.request(self.clock().now()),
                 implied_pin,
                 reactivation,
             )
@@ -4697,7 +4858,7 @@ impl WorkflowService {
                     retry_policy: patch.retry_policy,
                     priority: patch.priority,
                     restore_original_options: patch.restore_original_options,
-                    request: batch_request_context(ctx),
+                    request: ctx.request(now),
                     now,
                 },
             )
@@ -4737,85 +4898,86 @@ impl WorkflowService {
         resolve_reset_target_from_history(&history, target)
     }
 
+    pub(crate) fn request_schedule_refresh(&self, snapshot: &tokeira_runtime::ScheduleEntry) {
+        self.runtime
+            .request_schedule_refresh(&self.schedule_store, snapshot);
+    }
+
+    pub(crate) async fn create_schedule(
+        &self,
+        entry: tokeira_runtime::ScheduleEntry,
+        patch: Option<SchedulePatch>,
+        request_id: &str,
+    ) -> Result<Vec<u8>, tokeira_runtime::ScheduleError> {
+        self.runtime
+            .create_schedule(&self.schedule_store, entry, patch, request_id)
+            .await
+    }
+
+    pub(crate) async fn submit_schedule_change(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        schedule_id: &tokeira_runtime::ScheduleId,
+        change: tokeira_runtime::ScheduleChange,
+        request_id: &str,
+    ) -> Result<(), tokeira_runtime::ScheduleError> {
+        self.runtime
+            .submit_schedule_change(
+                &self.schedule_store,
+                namespace_id,
+                schedule_id,
+                change,
+                request_id,
+            )
+            .await
+    }
+
+    /// Acknowledge the accepted patch independently of any workflow starts
+    /// (service/frontend/workflow_handler.go:4863-4878 @ v1.32.0).
     pub async fn apply_schedule_patch(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         schedule_id: &tokeira_runtime::ScheduleId,
         patch: SchedulePatch,
-    ) -> EdgeResult<()> {
-        let now = self.clock().now();
-        self.schedule_store
-            .describe(namespace_id, schedule_id)
-            .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-
-        self.schedule_store
-            .update(namespace_id, schedule_id, &[], |entry| {
-                if let Some(note) = patch.pause.clone() {
-                    entry.state.paused = true;
-                    entry.state.notes = note;
-                }
-                if let Some(note) = patch.unpause.clone() {
-                    entry.state.paused = false;
-                    entry.state.notes = note;
-                }
-            })
-            .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-
-        if let Some(trigger) = patch.trigger_immediately {
-            self.handle_schedule_due_action(
-                namespace_id,
-                schedule_id,
-                now,
-                Some(trigger.overlap_policy),
-                now,
-            )
-            .await?;
-        }
-        for backfill in patch.backfill_request {
-            let entry = self
-                .schedule_store
-                .describe(namespace_id, schedule_id)
-                .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-            let times = schedule_backfill_times(&entry, backfill.start_time, backfill.end_time);
-            for nominal_time in times {
-                self.handle_schedule_due_action(
-                    namespace_id,
-                    schedule_id,
-                    nominal_time,
-                    Some(backfill.overlap_policy),
-                    now,
-                )
-                .await?;
-            }
-        }
-        Ok(())
+        request_id: &str,
+    ) -> Result<(), tokeira_runtime::ScheduleError> {
+        self.submit_schedule_change(
+            namespace_id,
+            schedule_id,
+            tokeira_runtime::ScheduleChange::Patch(patch),
+            request_id,
+        )
+        .await
     }
 
-    /// Refuse a non-empty schedule query as v1.32.0 does before it lists or
-    /// counts anything.
+    /// Return the validated predicate for list and count. An empty query
+    /// includes every schedule in the namespace.
     ///
     /// v1.32.0 validates a schedule query against the namespace's registered
     /// search attributes (`service/frontend/workflow_handler.go:5138-5190`,
-    /// `service/worker/scheduler/query.go:70-110 @ v1.32.0`), so a name the
-    /// namespace has not registered is refused rather than matching nothing.
+    /// `service/worker/scheduler/query.go:70-110 @ v1.32.0`). A custom
+    /// attribute takes precedence over both the CHASM scheduler fields and
+    /// the ID and pause aliases (common/persistence/visibility/store/query/resolve.go:52-78 @ v1.32.0).
     /// The registry is read through the same
     /// [`VisibilityApi::search_attribute_types`] seam that admits search
-    /// attributes on writes, one read per name the query reads; a query can
-    /// name only as many attributes as its text holds, so the reads are
-    /// bounded by the query itself. A deployment without a registry refuses
-    /// no name as unknown, as it does on writes; the schedule store's own
-    /// compile still refuses reserved names.
+    /// attributes on writes, one async read per distinct candidate, including
+    /// at most six for those schedule fields before the store scan. A deployment
+    /// without a registry still checks syntax and reserved names.
     pub async fn check_schedule_query(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         query: &str,
-    ) -> Result<(), EdgeError> {
-        let names = tokeira_projection::filter::schedule_query_attribute_names(query)
+    ) -> Result<Option<tokeira_projection::ScheduleFilter>, EdgeError> {
+        if query.trim().is_empty() {
+            return Ok(None);
+        }
+        let query = tokeira_projection::filter::ScheduleQuery::parse(query)
             .map_err(|error| EdgeError::BadRequest(error.to_string()))?;
-        let mut custom = HashSet::new();
-        for candidate in names.iter().filter_map(|name| {
-            tokeira_projection::filter::schedule_attribute_custom_candidate(name)
-        }) {
+        let mut custom = HashMap::new();
+        for candidate in query.custom_candidates() {
+            if custom.contains_key(candidate) {
+                continue;
+            }
             if candidate.contains('\0') {
                 // No registered alias can contain NUL. Let the schedule
                 // converter render its usual unknown-field error.
@@ -4827,14 +4989,23 @@ impl WorkflowService {
                 .await
                 .map_err(EdgeError::from)?
             {
-                tokeira_projection::SearchAttributeLookup::Registered(_) => {
-                    custom.insert(candidate);
+                tokeira_projection::SearchAttributeLookup::Registered(types) => {
+                    custom.insert(candidate, types.first().copied());
                 }
-                tokeira_projection::SearchAttributeLookup::Unknown(_) => {}
-                tokeira_projection::SearchAttributeLookup::Unavailable => return Ok(()),
+                tokeira_projection::SearchAttributeLookup::Unknown(_) => {
+                    custom.insert(candidate, None);
+                }
+                tokeira_projection::SearchAttributeLookup::Unavailable => {
+                    return query
+                        .without_registry()
+                        .map(Some)
+                        .map_err(|error| EdgeError::BadRequest(error.to_string()));
+                }
             }
         }
-        tokeira_projection::filter::check_schedule_query_names(&names, |name| custom.contains(name))
+        query
+            .check(|name| custom.get(name).copied().flatten())
+            .map(Some)
             .map_err(|error| EdgeError::BadRequest(error.to_string()))
     }
 
@@ -4876,13 +5047,11 @@ impl WorkflowService {
     /// The schedule's tracked workflows that are still running, as describe
     /// reports them.
     ///
-    /// The scheduler learns of a completion only on its next tick, so describe
-    /// checks each tracked workflow live, as v1.32.0 does: it keeps one only
-    /// while the workflow ID's latest run is running and belongs to the chain
-    /// the schedule started, drops one that is not found, and keeps one it
-    /// cannot read (`service/frontend/workflow_handler.go:4516-4533 @ v1.32.0`).
-    /// The stored set is left alone; the next tick records the completion, as
-    /// v1.32.0's refresh signal does (`:4535-4550`).
+    /// Without a waiting start the scheduler can retain a closed chain.
+    /// Describe checks the current run and its first run ID, omitting
+    /// missing chains and retaining unreadable ones. The handler requests
+    /// a refresh only after preparing the response successfully
+    /// (service/frontend/workflow_handler.go:4516-4550 @ v1.32.0).
     pub async fn schedule_running_workflows(
         &self,
         namespace: &str,
@@ -4902,286 +5071,6 @@ impl WorkflowService {
             }
         }
         running
-    }
-
-    /// One manual action, from a trigger or a backfill. It runs whether or not
-    /// the schedule is paused or has actions left, is never measured against
-    /// the catchup window, and leaves `remaining_actions` alone
-    /// (`service/worker/scheduler/workflow.go:727, 750-753 @ v1.32.0`); only
-    /// the overlap policy applies.
-    async fn handle_schedule_due_action(
-        &self,
-        namespace_id: tokeira_types::NamespaceId,
-        schedule_id: &tokeira_runtime::ScheduleId,
-        nominal_time: OffsetDateTime,
-        overlap_override: Option<OverlapPolicy>,
-        actual_time: OffsetDateTime,
-    ) -> EdgeResult<()> {
-        let entry = self
-            .schedule_store
-            .describe(namespace_id, schedule_id)
-            .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-        let policy = overlap_override.unwrap_or(entry.policies.overlap_policy);
-        match decide_overlap(
-            policy,
-            &entry.info.running_workflows,
-            entry.info.buffered_actions.len(),
-        ) {
-            OverlapDecision::Allow => {
-                self.trigger_scheduled_workflow(
-                    namespace_id,
-                    schedule_id,
-                    nominal_time,
-                    actual_time,
-                )
-                .await
-            }
-            OverlapDecision::Skip => {
-                self.schedule_store
-                    .update(namespace_id, schedule_id, &[], |entry| {
-                        entry.info.overlap_skipped += 1;
-                    })
-                    .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-                Ok(())
-            }
-            OverlapDecision::Buffer => {
-                self.schedule_store
-                    .update(namespace_id, schedule_id, &[], |entry| {
-                        if policy == OverlapPolicy::BufferOne
-                            && !entry.info.buffered_actions.is_empty()
-                        {
-                            entry.info.buffered_actions.pop_front();
-                            entry.info.buffer_dropped += 1;
-                        }
-                        entry
-                            .info
-                            .buffered_actions
-                            .push_back(tokeira_runtime::BufferedAction {
-                                nominal_time,
-                                overlap_policy_override: overlap_override,
-                                // Only triggers and backfills reach this
-                                // path; the buffer keeps their bypass.
-                                manual: true,
-                            });
-                    })
-                    .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-                Ok(())
-            }
-            OverlapDecision::CancelOther(workflows) => {
-                for workflow in workflows {
-                    self.runtime
-                        .cancel_workflow(
-                            workflow.run_key,
-                            CancelRequest {
-                                first_execution_run_id: None,
-                                reason: "schedule overlap policy".to_string(),
-                                external_initiator: None,
-                                external_initiated_event_id: 0,
-                                links: Vec::new(),
-                                request: schedule_request_context(
-                                    actual_time,
-                                    self.identities().as_ref(),
-                                ),
-                                now: actual_time,
-                            },
-                        )
-                        .await
-                        .map_err(EdgeError::from)?;
-                }
-                Ok(())
-            }
-            OverlapDecision::TerminateOther(workflows) => {
-                for workflow in workflows {
-                    self.runtime
-                        .terminate_workflow(
-                            workflow.run_key,
-                            TerminateRequest {
-                                first_execution_run_id: None,
-                                reason: "schedule overlap policy".to_string(),
-                                details: Some(Payloads::default()),
-                                identity: "schedule-engine".to_string(),
-                                links: Vec::new(),
-                                request: schedule_request_context(
-                                    actual_time,
-                                    self.identities().as_ref(),
-                                ),
-                                now: actual_time,
-                            },
-                        )
-                        .await
-                        .map_err(EdgeError::from)?;
-                }
-                self.schedule_store
-                    .update(namespace_id, schedule_id, &[], |entry| {
-                        entry.info.running_workflows.clear();
-                    })
-                    .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-                self.trigger_scheduled_workflow(
-                    namespace_id,
-                    schedule_id,
-                    nominal_time,
-                    actual_time,
-                )
-                .await
-            }
-        }
-    }
-
-    async fn trigger_scheduled_workflow(
-        &self,
-        namespace_id: tokeira_types::NamespaceId,
-        schedule_id: &tokeira_runtime::ScheduleId,
-        nominal_time: OffsetDateTime,
-        actual_time: OffsetDateTime,
-    ) -> EdgeResult<()> {
-        let entry = self
-            .schedule_store
-            .describe(namespace_id, schedule_id)
-            .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-        let workflow_id = schedule_workflow_id(
-            &entry.action.start_workflow.workflow_id,
-            nominal_time,
-            entry.policies.keep_original_workflow_id,
-        );
-        let run_id = RunId(self.identities().next_uuid());
-        let run_key = RunKey::derive(namespace_id, &workflow_id, run_id);
-        let (workflow_execution_timeout, workflow_run_timeout) =
-            tokeira_runtime::resolve_workflow_start_timeouts(
-                entry.action.start_workflow.workflow_execution_timeout,
-                entry.action.start_workflow.workflow_run_timeout,
-            );
-        let request = StartRequest {
-            run_key,
-            advice_policy: tokeira_runtime::continue_as_new_advice_policy(),
-            namespace_id,
-            workflow_id: workflow_id.clone(),
-            run_id,
-            workflow_type: entry.action.start_workflow.workflow_type.clone(),
-            task_queue: entry.action.start_workflow.task_queue.clone(),
-            input: entry.action.start_workflow.input.clone(),
-            header: entry.action.start_workflow.header.clone(),
-            memo: entry.action.start_workflow.memo.clone(),
-            search_attributes: scheduled_workflow_search_attributes(
-                &entry.action.start_workflow.search_attributes,
-                schedule_id,
-                nominal_time,
-            ),
-            workflow_execution_timeout,
-            workflow_run_timeout,
-            workflow_task_timeout: entry
-                .action
-                .start_workflow
-                .workflow_task_timeout
-                .unwrap_or(time::Duration::seconds(10)),
-            retry_policy: entry
-                .action
-                .start_workflow
-                .retry_policy
-                .clone()
-                .map(tokeira_runtime::workflow_retry_policy_with_defaults),
-            conflict_policy: tokeira_kernel::WorkflowIdConflictPolicy::Fail,
-            reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
-            // A Schedule action starts a fresh execution (Initiator UNSPECIFIED).
-            initiator: None,
-            deployment: None,
-            build_id: None,
-            versioning_override: None,
-            workflow_start_delay: None,
-            completion_callbacks: Vec::new(),
-            user_metadata: entry.action.start_workflow.user_metadata.clone(),
-            links: Vec::new(),
-            on_conflict_options: None,
-            priority: None,
-            attempt: 1,
-            continued_execution_run_id: None,
-            first_execution_run_id: Some(run_id),
-            parent_run_key: None,
-            parent_workflow_id: None,
-            parent_run_id: None,
-            parent_namespace_id: None,
-            parent_namespace_name: None,
-            parent_initiated_event_id: 0,
-            root_workflow_id: None,
-            root_run_id: None,
-            original_execution_run_id: Some(run_id),
-            continued_failure: entry.continued_failure.clone(),
-            last_completion_result: entry.last_completion_result.clone(),
-            first_run_started_at: None,
-            request: schedule_request_context(actual_time, self.identities().as_ref()),
-            now: actual_time,
-            client_cron_schedule: None,
-            // Schedule actions are ordinary starts, not Workflow Cron starts
-            // (`service/worker/scheduler/workflow.go @ v1.31.0`).
-            cron_schedule: None,
-            reserved_poller_identity: None,
-            eager_execution_accepted: false,
-            inherited_versioning_info: None,
-        };
-        self.schedule_store.acquire_start_permit(namespace_id).await;
-        let outcome = self
-            .runtime
-            .start_workflow_with_policy(request)
-            .await
-            .map_err(EdgeError::from)?;
-        let result = match outcome {
-            StartWorkflowResult::Started {
-                run_key, run_id, ..
-            } => ScheduleActionResult {
-                schedule_time: nominal_time,
-                actual_time,
-                start_workflow_result: Some(WorkflowExecution {
-                    namespace_id,
-                    workflow_id,
-                    run_id,
-                    run_key,
-                }),
-                start_workflow_status: WorkflowExecutionStatus::Running,
-            },
-            StartWorkflowResult::Deduped {
-                run_key, run_id, ..
-            } => ScheduleActionResult {
-                schedule_time: nominal_time,
-                actual_time,
-                start_workflow_result: Some(WorkflowExecution {
-                    namespace_id,
-                    workflow_id,
-                    run_id,
-                    run_key,
-                }),
-                start_workflow_status: WorkflowExecutionStatus::Running,
-            },
-            StartWorkflowResult::UsedExisting {
-                run_key, run_id, ..
-            }
-            | StartWorkflowResult::Rejected {
-                run_key, run_id, ..
-            } => ScheduleActionResult {
-                schedule_time: nominal_time,
-                actual_time,
-                start_workflow_result: Some(WorkflowExecution {
-                    namespace_id,
-                    workflow_id,
-                    run_id,
-                    run_key,
-                }),
-                start_workflow_status: WorkflowExecutionStatus::StartFailed,
-            },
-        };
-        self.schedule_store
-            .update(namespace_id, schedule_id, &[], |entry| {
-                if let Some(workflow) = result.start_workflow_result.clone()
-                    && result.start_workflow_status == WorkflowExecutionStatus::Running
-                {
-                    entry.info.running_workflows.push(workflow);
-                }
-                entry.info.action_count += 1;
-                entry.info.recent_actions.push(result);
-                if entry.info.recent_actions.len() > 10 {
-                    entry.info.recent_actions.remove(0);
-                }
-            })
-            .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-        Ok(())
     }
 
     pub fn broker(&self) -> InMemoryBroker {
@@ -5257,7 +5146,7 @@ impl WorkflowService {
             Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
             Arc::new(ScheduleStore::default()),
             Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
-            Arc::new(BatchOperationStore::default()),
+            Arc::new(BatchHost::default()),
         )
     }
 
@@ -11353,9 +11242,15 @@ impl WorkflowService {
 #[async_trait]
 impl crate::operator_service::NamespaceDeletionApi for WorkflowService {
     async fn reclaim_namespace_runs(&self, namespace_id: tokeira_types::NamespaceId) -> Result<()> {
+        // First, so that no batch goes on working on runs that are being deleted.
+        self.batches.delete_namespace(namespace_id).await?;
         loop {
+            // Before the runs, because a schedule starts new ones. The last start of a
+            // node that hasn't noticed, and a schedule that was being created, are found
+            // when nothing else is left.
+            let schedules = self.schedule_store.delete_namespace(namespace_id).await?;
             let run_keys = self.repo.list_runs_for_namespace(namespace_id).await?;
-            if run_keys.is_empty() {
+            if run_keys.is_empty() && schedules == 0 {
                 return Ok(());
             }
 
@@ -11389,7 +11284,17 @@ impl crate::operator_service::NamespaceDeletionApi for WorkflowService {
                         // namespace is empty before final removal.
                         continue;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        // The caller only knows the namespace. A run that can't be read
+                        // keeps it from going away, so say which one.
+                        tracing::warn!(
+                            error = format!("{error:#}"),
+                            namespace_id = %namespace_id.0,
+                            run_key = %run_key.0,
+                            "a run could not be deleted, and its namespace stays until it is"
+                        );
+                        return Err(error);
+                    }
                 };
                 self.visibility.apply_deletion(deletion.tombstone).await?;
             }
@@ -12028,16 +11933,6 @@ fn validate_reset_target(history: &[HistoryEvent], fork_event_id: i64) -> EdgeRe
     )))
 }
 
-/// Attribute a batch item to its admitted caller, including the event principal.
-pub(crate) fn batch_request_context(ctx: &BatchDispatchContext) -> RequestContext {
-    RequestContext {
-        request_id: RequestId(ctx.edge_context.request_id.as_str().to_string()),
-        caller_identity: Some(ctx.identity.clone()),
-        principal: ctx.edge_context.event_principal(),
-        received_at: ctx.edge_context.received_at,
-    }
-}
-
 // Even a priority-only mask must resolve an implied version and check
 // membership before reporting a merge error (service/history/api/updateworkflowoptions/api.go:55-91 @ v1.32.0).
 fn options_pin_check(
@@ -12266,24 +12161,6 @@ fn map_workflow_deletion_error(
         };
     }
     EdgeError::from(error)
-}
-
-fn batch_error_to_edge(
-    error: BatchError,
-    namespace: &str,
-    job_id: &tokeira_runtime::JobId,
-) -> EdgeError {
-    match error {
-        BatchError::AlreadyExists => EdgeError::BatchOperationAlreadyExists {
-            namespace: namespace.to_string(),
-            job_id: job_id.0.clone(),
-        },
-        BatchError::NotFound => EdgeError::BatchOperationNotFound {
-            namespace: namespace.to_string(),
-            job_id: job_id.0.clone(),
-        },
-        BatchError::InvalidArgument(message) => EdgeError::BadRequest(message),
-    }
 }
 
 fn workflow_rule_error_to_edge(error: WorkflowRuleError) -> EdgeError {
@@ -12810,7 +12687,9 @@ pub fn not_wired_runtime() -> anyhow::Error {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{started_heartbeat_activity, started_workflow_activities};
+pub(crate) use tests::{
+    schedule_test_service, started_heartbeat_activity, started_workflow_activities,
+};
 
 #[cfg(test)]
 mod tests {
@@ -12938,6 +12817,15 @@ mod tests {
     }
 
     mod retry_defaults_tests;
+    mod schedule_wakes;
+
+    pub(crate) async fn schedule_test_service() -> (
+        super::WorkflowService,
+        Arc<tokeira_runtime::TokeiraRuntime<tokeira_storage::InMemoryStore>>,
+    ) {
+        let (service, runtime, _) = retry_defaults_tests::fixture().await;
+        (service, runtime)
+    }
     use std::{collections::BTreeMap, sync::Arc};
 
     use super::{
@@ -13727,7 +13615,8 @@ mod tests {
             namespace_id,
             namespace_name: "default".into(),
             identity: "batch".into(),
-            edge_context: test_edge_context(),
+            principal: None,
+            request_id: tokeira_types::RequestId("item".into()),
         };
         let upper_urn = format!("URN:UUID:{}", run_id.0.to_string().to_uppercase());
         let listed = crate::translate::batch::start_batch_request_to_edge(
@@ -13782,7 +13671,8 @@ mod tests {
             namespace_id,
             namespace_name: "default".into(),
             identity: "batch".into(),
-            edge_context: test_edge_context(),
+            principal: None,
+            request_id: tokeira_types::RequestId("item".into()),
         };
         let item = tokeira_runtime::WorkflowExecutionRef {
             workflow_id: workflow_id.0.clone(),

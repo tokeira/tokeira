@@ -1,0 +1,5 @@
+kind: fixed
+body: CreateSchedule applies its initial patch with the create, so a schedule created with a pause cannot start an action first.
+time: 2026-12-21T23:21:30+00:00
+custom:
+    Slice: 15c324ce-2677-4fe2-97e8-c4bc37b9db65

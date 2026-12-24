@@ -2092,6 +2092,31 @@
         ]
       },
       {
+        "enum": "tokeira.internal.runtime.v1.BatchTargetOutcome",
+        "values": [
+          {
+            "name": "BATCH_TARGET_OUTCOME_UNSPECIFIED",
+            "number": 0
+          },
+          {
+            "name": "BATCH_TARGET_OUTCOME_APPLIED",
+            "number": 1
+          },
+          {
+            "name": "BATCH_TARGET_OUTCOME_REFUSED",
+            "number": 2
+          },
+          {
+            "name": "BATCH_TARGET_OUTCOME_NOT_OWNER",
+            "number": 3
+          },
+          {
+            "name": "BATCH_TARGET_OUTCOME_NOT_WORKED",
+            "number": 4
+          }
+        ]
+      },
+      {
         "enum": "tokeira.internal.runtime.v1.OfferOutcome",
         "values": [
           {
@@ -2292,6 +2317,31 @@
           {
             "name": "OUTBOUND_TERMINAL_CAUSE_SIGNAL_LIMIT",
             "number": 3
+          }
+        ]
+      },
+      {
+        "enum": "tokeira.internal.runtime.v1.ScheduleActionOutcome",
+        "values": [
+          {
+            "name": "SCHEDULE_ACTION_OUTCOME_UNSPECIFIED",
+            "number": 0
+          },
+          {
+            "name": "SCHEDULE_ACTION_OUTCOME_DONE",
+            "number": 1
+          },
+          {
+            "name": "SCHEDULE_ACTION_OUTCOME_REFUSED",
+            "number": 2
+          },
+          {
+            "name": "SCHEDULE_ACTION_OUTCOME_RETRY",
+            "number": 3
+          },
+          {
+            "name": "SCHEDULE_ACTION_OUTCOME_GONE",
+            "number": 4
           }
         ]
       }
@@ -5036,6 +5086,16 @@
         "proto3_optional": false,
         "type": "TYPE_MESSAGE",
         "type_name": ".temporal.api.replication.v1.ClusterReplicationConfig"
+      },
+      {
+        "field": "code",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.BatchTargetRefusal",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_INT32",
+        "type_name": ""
       },
       {
         "field": "code",
@@ -10038,6 +10098,16 @@
         "type_name": ""
       },
       {
+        "field": "home",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.SendScheduleActionRequest",
+        "number": 5,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT32",
+        "type_name": ""
+      },
+      {
         "field": "host",
         "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.controller.v1.NodeEndpointMessage",
@@ -11368,6 +11438,16 @@
         "type_name": ""
       },
       {
+        "field": "incarnation",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ApplyBatchTargetRequest",
+        "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
         "field": "include_deleted",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.namespace.v1.NamespaceFilter",
@@ -12391,6 +12471,16 @@
         "field": "job_id",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.workflowservice.v1.StopBatchOperationRequest",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "job_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ApplyBatchTargetRequest",
         "number": 2,
         "oneof": null,
         "proto3_optional": false,
@@ -13588,6 +13678,16 @@
         "type_name": ".temporal.api.deployment.v1.WorkerDeploymentInfo.WorkerDeploymentVersionSummary"
       },
       {
+        "field": "lease_epoch",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ApplyBatchTargetRequest",
+        "number": 4,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT64",
+        "type_name": ""
+      },
+      {
         "field": "libc",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.worker.v1.EnvironmentInfo.LinuxPlatform",
@@ -14392,6 +14492,16 @@
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.version.v1.Alert",
         "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "message",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.BatchTargetRefusal",
+        "number": 2,
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_STRING",
@@ -16430,6 +16540,16 @@
       {
         "field": "namespace_id",
         "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ApplyBatchTargetRequest",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
+        "field": "namespace_id",
+        "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
         "number": 1,
         "oneof": null,
@@ -16481,6 +16601,16 @@
         "field": "namespace_id",
         "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.ReleaseStickyQueueRequest",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
+        "field": "namespace_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.SendScheduleActionRequest",
         "number": 1,
         "oneof": null,
         "proto3_optional": false,
@@ -17358,6 +17488,16 @@
         "type_name": ""
       },
       {
+        "field": "node_overloaded",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.BatchTargetRefusal",
+        "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BOOL",
+        "type_name": ""
+      },
+      {
         "field": "node_updates",
         "label": "LABEL_REPEATED",
         "message": "tokeira.internal.controller.v1.RoutingDeltaMessage",
@@ -18070,6 +18210,16 @@
       {
         "field": "outcome",
         "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ApplyBatchTargetResponse",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_ENUM",
+        "type_name": ".tokeira.internal.runtime.v1.BatchTargetOutcome"
+      },
+      {
+        "field": "outcome",
+        "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.OfferActivityTaskResponse",
         "number": 1,
         "oneof": null,
@@ -18096,6 +18246,16 @@
         "proto3_optional": false,
         "type": "TYPE_ENUM",
         "type_name": ".tokeira.internal.runtime.v1.OutboundDeliveryOutcome"
+      },
+      {
+        "field": "outcome",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.SendScheduleActionResponse",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_ENUM",
+        "type_name": ".tokeira.internal.runtime.v1.ScheduleActionOutcome"
       },
       {
         "field": "overlap_policy",
@@ -20428,6 +20588,16 @@
         "type_name": ""
       },
       {
+        "field": "reason",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.SendScheduleActionResponse",
+        "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
         "field": "recent_actions",
         "label": "LABEL_REPEATED",
         "message": "temporal.api.schedule.v1.ScheduleInfo",
@@ -20476,6 +20646,16 @@
         "proto3_optional": false,
         "type": "TYPE_STRING",
         "type_name": ""
+      },
+      {
+        "field": "refusal",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ApplyBatchTargetResponse",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".tokeira.internal.runtime.v1.BatchTargetRefusal"
       },
       {
         "field": "registration",
@@ -21261,6 +21441,16 @@
         "field": "request_id",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.workflowservice.v1.UpdateWorkerDeploymentVersionComputeConfigRequest",
+        "number": 4,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "request_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.SendScheduleActionRequest",
         "number": 4,
         "oneof": null,
         "proto3_optional": false,
@@ -22928,6 +23118,26 @@
         "type_name": ""
       },
       {
+        "field": "run_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ApplyBatchTargetRequest",
+        "number": 6,
+        "oneof": 0,
+        "proto3_optional": true,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "run_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.SendScheduleActionResponse",
+        "number": 2,
+        "oneof": 0,
+        "proto3_optional": true,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
         "field": "run_key",
         "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.OfferActivityTaskRequest",
@@ -23205,6 +23415,26 @@
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "schedule_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.SendScheduleActionRequest",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "schedule_key",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.SendScheduleActionRequest",
+        "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
         "type_name": ""
       },
       {
@@ -26442,6 +26672,16 @@
         "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.OutboundDeliveryResponse",
         "number": 2,
+        "oneof": 0,
+        "proto3_optional": true,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
+        "field": "target_run_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.SendScheduleActionRequest",
+        "number": 6,
         "oneof": 0,
         "proto3_optional": true,
         "type": "TYPE_BYTES",
@@ -31070,6 +31310,16 @@
       {
         "field": "workflow_id",
         "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.ApplyBatchTargetRequest",
+        "number": 5,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "workflow_id",
+        "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.OfferWorkflowTaskRequest",
         "number": 13,
         "oneof": null,
@@ -32055,9 +32305,11 @@
       "tokeira/internal/admin/v1/service.proto",
       "tokeira/internal/controller/v1/controller.proto",
       "tokeira/internal/runtime/v1/activity_dispatch.proto",
+      "tokeira/internal/runtime/v1/batch.proto",
       "tokeira/internal/runtime/v1/command.proto",
       "tokeira/internal/runtime/v1/dispatch.proto",
-      "tokeira/internal/runtime/v1/projection.proto"
+      "tokeira/internal/runtime/v1/projection.proto",
+      "tokeira/internal/runtime/v1/schedule.proto"
     ],
     "messages": [
       "google.protobuf.Any",
@@ -32762,6 +33014,9 @@
       "tokeira.internal.controller.v1.ScaleInCandidate",
       "tokeira.internal.controller.v1.SubscribeRoutingRequest",
       "tokeira.internal.runtime.v1.ActivityStartOrigin",
+      "tokeira.internal.runtime.v1.ApplyBatchTargetRequest",
+      "tokeira.internal.runtime.v1.ApplyBatchTargetResponse",
+      "tokeira.internal.runtime.v1.BatchTargetRefusal",
       "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
       "tokeira.internal.runtime.v1.FindPolledBuildsResponse",
       "tokeira.internal.runtime.v1.FollowRoutingRequest",
@@ -32784,6 +33039,8 @@
       "tokeira.internal.runtime.v1.ReadVersionQueuesResponse",
       "tokeira.internal.runtime.v1.ReleaseStickyQueueRequest",
       "tokeira.internal.runtime.v1.ReleaseStickyQueueResponse",
+      "tokeira.internal.runtime.v1.SendScheduleActionRequest",
+      "tokeira.internal.runtime.v1.SendScheduleActionResponse",
       "tokeira.internal.runtime.v1.StartActivityTaskRequest",
       "tokeira.internal.runtime.v1.StartActivityTaskResponse",
       "tokeira.internal.runtime.v1.StartWorkflowTaskRequest",
@@ -32891,6 +33148,14 @@
       },
       {
         "client_streaming": false,
+        "input": ".tokeira.internal.runtime.v1.ApplyBatchTargetRequest",
+        "method": "ApplyBatchTarget",
+        "output": ".tokeira.internal.runtime.v1.ApplyBatchTargetResponse",
+        "server_streaming": false,
+        "service": "tokeira.internal.runtime.v1.BatchDelivery"
+      },
+      {
+        "client_streaming": false,
         "input": ".tokeira.internal.runtime.v1.FindPolledBuildsRequest",
         "method": "FindPolledBuilds",
         "output": ".tokeira.internal.runtime.v1.FindPolledBuildsResponse",
@@ -32944,6 +33209,14 @@
         "output": ".tokeira.internal.runtime.v1.ReleaseStickyQueueResponse",
         "server_streaming": false,
         "service": "tokeira.internal.runtime.v1.WorkflowTaskDispatch"
+      },
+      {
+        "client_streaming": false,
+        "input": ".tokeira.internal.runtime.v1.SendScheduleActionRequest",
+        "method": "SendScheduleAction",
+        "output": ".tokeira.internal.runtime.v1.SendScheduleActionResponse",
+        "server_streaming": false,
+        "service": "tokeira.internal.runtime.v1.ScheduleDelivery"
       },
       {
         "client_streaming": false,

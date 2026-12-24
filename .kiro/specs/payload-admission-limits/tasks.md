@@ -49,4 +49,4 @@ Check every payload a request carries against v1.31.0's limits at the edge, on t
 ## Notes
 
 - Property tests use `proptest`, tagged `// Feature: payload-admission-limits, Property N: <title>`.
-- Sizes come from `prost::Message::encoded_len` on the proto request's fields, before they are converted.
+- Measure the proto request before conversion. The shared search attribute check uses the data length of each value and Go's total map size, including empty map fields. Payloads, memos and failures use `prost::Message::encoded_len`.

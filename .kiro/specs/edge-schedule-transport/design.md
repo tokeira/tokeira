@@ -4,7 +4,7 @@
 
 This design implements the Schedule Transport layer for Tokeira — 7 gRPC handlers for Temporal's Schedule feature, plus the backing `ScheduleStore` and `ScheduleExecutionEngine`. Schedules provide cron-like recurring workflow execution with rich calendar/interval specs, overlap policies, catchup windows, and operational controls.
 
-The architecture follows the same principles as the versioning transport: the kernel stays pure, the schedule store lives in `tokeira-runtime` (using `DashMap` with conflict tokens), proto translation stays in `tokeira-edge`, and the execution engine is a background task in `tokeira-runtime` using the `CancellationToken` + `tokio::select!` loop pattern.
+The architecture follows the same principles as the versioning transport: the kernel stays pure, the schedule store lives in `tokeira-runtime` (over a durable row per schedule, with conflict tokens), proto translation stays in `tokeira-edge`, and the execution engine is a background task in `tokeira-runtime` using the `CancellationToken` + `tokio::select!` loop pattern.
 
 ### Phased Delivery
 
@@ -20,7 +20,7 @@ The architecture follows the same principles as the versioning transport: the ke
 ```mermaid
 graph TD
     SDK["SDK Client"] -->|gRPC| GH["gRPC Handlers<br/>(workflow_service.rs)"]
-    GH -->|CRUD| SS["ScheduleStore<br/>(DashMap)"]
+    GH -->|CRUD| SS["ScheduleStore<br/>(one row per schedule)"]
     GH -->|matching times| MTC["MatchingTimesComputation<br/>(pure function)"]
 
     subgraph "tokeira-runtime"
@@ -42,13 +42,13 @@ graph TD
 
 ### Key Design Decisions
 
-1. **In-memory schedule store with `DashMap`** — `DashMap<(NamespaceId, ScheduleId), ScheduleEntry>` provides lock-free concurrent reads and fine-grained write locking. Same pattern as `VersioningRuleStore`. Durable persistence deferred to DSQL storage spec.
+1. **One durable row per schedule** — `ScheduleStore` serves requests from the row and drives due schedules under a lease, on any node. It keeps no copy of a schedule that has nothing to do. See `v132-lifecycle-fidelity`, "The stored schedule" and "Driving from the store".
 
 2. **Conflict token as monotonic counter** — Each schedule entry gets a `u64` counter encoded as big-endian bytes. Empty token on update means unconditional write (no OCC check). Matches the versioning store pattern.
 
 3. **Matching times as a pure function** — `compute_matching_times(spec, range, schedule_id) -> Vec<OffsetDateTime>` is a pure function with no side effects. Both the execution engine and `list_schedule_matching_times` handler call it. Jitter uses `schedule_id + nominal_time` as seed for determinism.
 
-4. **Execution engine as background ticker** — Uses `CancellationToken` + `tokio::select!` loop (same as `run_timer_scanner`). Ticks every 1 second, iterates all non-paused schedules, computes due actions, and triggers them. Simple polling approach for MVP.
+4. **Execution engine as background driver** — Looks for due schedules once a second through an index on their next time, claims them, and works each in a task of its own. The cost of a look doesn't depend on how many schedules are stored.
 
 5. **Overlap policy as a decision function** — `decide_overlap(policy, running_workflows, buffer) -> OverlapDecision` is a pure function that returns `Allow`, `Skip`, `Buffer`, `CancelOther`, or `TerminateOther`. The engine acts on the decision.
 
@@ -60,16 +60,15 @@ graph TD
 
 9. **Engine calls `TokeiraRuntime::start_workflow_with_policy()` directly (not edge handler)** — The execution engine lives in `tokeira-runtime` and cannot call through the edge gRPC handler (that would create a crate cycle). Instead, it calls `TokeiraRuntime::start_workflow_with_policy()` directly — the same runtime entry point the edge handler calls after translation. This ensures ID-conflict/reuse policy handling matches SDK-initiated starts. For versioning, the engine calls `VersioningRuleStore::evaluate_assignment()` before constructing the `StartRequest`, replicating the same logic the edge layer performs. This avoids the crate cycle while preserving versioning and conflict-policy behavior.
 
-10. **Workflow completion observation via reconciliation** — The engine periodically reconciles `running_workflows` by querying `TokeiraRuntime` for workflow execution status. Completed/failed/terminated/cancelled/timed-out workflows are removed from `running_workflows`, buffered actions are drained, and `pause_on_failure` is evaluated. This is a polling approach (same tick interval) — event-driven completion callbacks are deferred to a future optimization.
+10. **Workflow completion observation** — A schedule looks at its `running_workflows` when it decides, when a describe asked for it, and once a second while a start waits for the first of them. A run that has ended leaves `running_workflows`, buffered actions are drained, and `pause_on_failure` is evaluated. A close on the same node ends the wait at once.
 
 ## Components and Interfaces
 
 ### ScheduleStore
 
-New file: `crates/tokeira-runtime/src/schedule.rs`
+Files: `crates/tokeira-runtime/src/schedule.rs` and the modules beside it
 
 ```rust
-use dashmap::DashMap;
 use time::OffsetDateTime;
 use tokeira_types::{NamespaceId, Payloads, SearchAttributes, Memo};
 
@@ -92,9 +91,10 @@ pub struct ScheduleEntry {
     pub conflict_token: Vec<u8>,
 }
 
-#[derive(Default)]
+/// Serves and drives the schedules in `repository` as one node.
 pub struct ScheduleStore {
-    entries: DashMap<(NamespaceId, ScheduleId), ScheduleEntry>,
+    repository: Arc<dyn ScheduleRepository>,
+    // The schedules this node drives now, and the permits that bound its work.
 }
 ```
 
@@ -102,12 +102,12 @@ pub struct ScheduleStore {
 
 | Method | Description |
 |--------|-------------|
-| `create(&self, entry: ScheduleEntry) -> Result<Vec<u8>, ScheduleError>` | Inserts new entry, returns conflict token. Errors if already exists. |
-| `describe(&self, ns, id) -> Result<ScheduleEntry, ScheduleError>` | Returns full entry. Errors if not found. |
-| `update(&self, ns, id, token, updater) -> Result<ScheduleEntry, ScheduleError>` | Validates token (empty = unconditional), applies updater closure, increments token. |
-| `delete(&self, ns, id) -> Result<(), ScheduleError>` | Removes entry. Errors if not found. |
-| `list(&self, ns, page_size, page_token) -> (Vec<ScheduleEntry>, Option<PageToken>)` | Paginated listing for a namespace. |
-| `all_active_schedules(&self) -> Vec<ScheduleEntry>` | Returns all non-paused schedules (for engine tick). |
+| `submit_create(runtime, entry, patch, request_id) -> Result<Vec<u8>, ScheduleError>` | Stores a new schedule with its initial patch, returns the conflict token. Errors if it already exists. |
+| `submit_change(runtime, ns, id, change, request_id) -> Result<(), ScheduleError>` | Accepts a patch or an update, after a check of the token (empty = unconditional). |
+| `describe(ns, id) -> Result<ScheduleEntry, ScheduleError>` | Returns the schedule with every accepted pause and update. Errors if not found. |
+| `delete(ns, id) -> Result<(), ScheduleError>` | Removes the schedule. Errors if not found. |
+| `list_page(ns, page_size, token, filter) -> Result<(Vec<ListedSchedule>, Option<Vec<u8>>), ScheduleError>` | One page of a namespace's schedules, in the order of their IDs. |
+| `count(ns, filter) -> Result<u64, ScheduleError>` | How many schedules a list with that filter returns. |
 
 ### Domain Types
 
@@ -329,39 +329,18 @@ impl Default for ScheduleEngineConfig {
     }
 }
 
-/// Background loop that evaluates schedules and triggers actions.
-/// Calls `TokeiraRuntime::start_workflow_with_policy()` directly (not the edge handler)
-/// to avoid a crate cycle. Performs versioning rule evaluation inline.
-pub async fn run_schedule_engine<R>(
+/// Looks for due schedules every `tick_interval`, claims them and drives each in a task of
+/// its own until `cancel`. Then it gives every lease up, and the handle ends after that.
+/// Starts go through `TokeiraRuntime::start_workflow_with_policy()`, not the edge handler,
+/// to avoid a crate cycle.
+pub fn run_schedule_engine<R>(
     store: Arc<ScheduleStore>,
     runtime: Arc<TokeiraRuntime<R>>,
     config: ScheduleEngineConfig,
     cancel: CancellationToken,
-) where
-    R: RunRepository + 'static,
-{
-    let mut last_tick = OffsetDateTime::now_utc();
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(config.tick_interval) => {}
-        }
-        let now = OffsetDateTime::now_utc();
-        // 1. Reconcile running workflows — remove completed, drain buffers
-        reconcile_running_workflows(&store, &runtime).await;
-        // 2. Evaluate due actions for all active schedules
-        evaluate_all_schedules(&store, &runtime, last_tick, now).await;
-        last_tick = now;
-    }
-}
-
-/// Reconcile running_workflows by querying runtime for terminal status.
-/// Drains buffered_actions when running workflows complete.
-/// Evaluates pause_on_failure when a workflow fails.
-async fn reconcile_running_workflows<R>(
-    store: &ScheduleStore,
-    runtime: &TokeiraRuntime<R>,
-) where R: RunRepository + 'static { ... }
+) -> JoinHandle<()>
+where
+    R: RunRepository + 'static;
 ```
 
 ### Proto Translation

@@ -120,6 +120,39 @@ impl<R> WorkflowRuntimeApi for RuntimeAdapter<R>
 where
     R: RunRepository + 'static,
 {
+    fn request_schedule_refresh(
+        &self,
+        store: &Arc<tokeira_runtime::ScheduleStore>,
+        snapshot: &tokeira_runtime::ScheduleEntry,
+    ) {
+        store.request_refresh(&self.runtime, snapshot);
+    }
+
+    async fn create_schedule(
+        &self,
+        store: &Arc<tokeira_runtime::ScheduleStore>,
+        entry: tokeira_runtime::ScheduleEntry,
+        patch: Option<tokeira_runtime::SchedulePatch>,
+        request_id: &str,
+    ) -> Result<Vec<u8>, tokeira_runtime::ScheduleError> {
+        store
+            .submit_create(&self.runtime, entry, patch, request_id)
+            .await
+    }
+
+    async fn submit_schedule_change(
+        &self,
+        store: &Arc<tokeira_runtime::ScheduleStore>,
+        namespace_id: NamespaceId,
+        schedule_id: &tokeira_runtime::ScheduleId,
+        change: tokeira_runtime::ScheduleChange,
+        request_id: &str,
+    ) -> Result<(), tokeira_runtime::ScheduleError> {
+        store
+            .submit_change(&self.runtime, namespace_id, schedule_id, change, request_id)
+            .await
+    }
+
     async fn start_workflow(&self, req: StartRequest) -> Result<WorkflowMutationOutcome> {
         let result = self.runtime.start_workflow(req).await?;
         commit_result_to_outcome(result)

@@ -20,6 +20,7 @@ use super::{
     StoreHook, StoreOutcome, current_task,
 };
 
+mod batch_operation;
 mod chasm;
 mod control_plane;
 mod faults;
@@ -27,6 +28,7 @@ mod lease;
 mod outcomes;
 mod resources;
 mod run;
+mod schedule;
 #[cfg(test)]
 mod tests;
 mod worker_compute;

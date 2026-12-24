@@ -339,6 +339,7 @@ pub struct TokeiraRuntime<R> {
     nexus_task_broker: NexusTaskBroker,
     /// Current endpoint routing table used by Nexus delivery and backlog recovery.
     nexus_registry: NexusEndpointRegistry,
+    pub(crate) schedule_watchers: crate::schedule::ScheduleWatchers,
     /// In-memory update caller registry.
     update_registry: UpdateRegistry,
     /// Run-local buffered consistent queries.
@@ -1039,6 +1040,7 @@ where
             scanner: completion_callback_scanner_config,
         } = nexus_completion;
         let update_registry = UpdateRegistry::new();
+        let schedule_watchers = crate::schedule::ScheduleWatchers::default();
         let buffered_queries = BufferedQueryRegistry::default();
         let worker_registry = WorkerRegistry::default();
         let worker_deployment_registry = Arc::new(RwLock::new(None));
@@ -1166,6 +1168,7 @@ where
                     wft_timeout_tracking.clone(),
                     nexus_timeout_tracking.clone(),
                     update_registry.clone(),
+                    schedule_watchers.clone(),
                     close_attempt_tracking.clone(),
                     config.clone(),
                     clock.clone(),
@@ -1437,6 +1440,7 @@ where
             nexus_task_broker,
             nexus_registry,
             update_registry,
+            schedule_watchers,
             buffered_queries,
             worker_registry,
             heartbeat_store,

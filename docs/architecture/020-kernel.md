@@ -339,6 +339,7 @@ The full command set is:
 | `WorkflowTaskCompleted` | Worker via runtime | Yes | No |
 | `WorkflowTaskFailed` | Runtime (non-determinism, bad commands) | Yes | No |
 | `WorkflowTaskTimedOut` | Runtime (start-to-close timeout) | Yes | No |
+| `ForgetLostWorkflowTask` | Runtime (speculative task that an earlier owner of the run handed out) | Yes | No |
 | `ActivityResolved` | Worker via runtime | Yes | No |
 | `TimerDue` | Timer scanner | Yes | No |
 | `ChildStartConfirmed` | Runtime (child run created) | Yes | No |
@@ -420,6 +421,7 @@ An update admitted with no pending WFT gets a **speculative** task (spec `specul
 
 - **Reserved ids:** a speculative task holds the next two ids — `last_event_id + 1` for its `WorkflowTaskScheduled` and `+ 2` for its `WorkflowTaskStarted` — from the moment it is scheduled; a transient task holds its ids once started. The worker receives them in the poll response, and the update request it carries points at the reserved Scheduled id. No other event may take them while the task claims them; the transition check refuses a transition that would.
 - **Drop or materialize:** a completion carrying only update rejections drops the task — no events, `ResetHistoryEventId` rewinds the SDK (`skipWorkflowTaskCompletedEvent`, `workflow_task_state_machine.go:676-748`) — unless events are buffered or events landed since the last completed task beyond the client's discard window. Any other completion writes Scheduled and Started at the reserved ids, then `WorkflowTaskCompleted` (`:750-819`). Failure, both timeouts, force-close and the buffered-event limit write them first too.
+- **After a restart:** the run's state keeps the task, where v1.32.0 keeps it only in memory and answers not found to its completion (`respondworkflowtaskcompleted/api.go:201-212 @ v1.32.0`). A completion that the kernel can take is taken. When it refuses one, and this node didn't hand the task out, the runtime sends `ForgetLostWorkflowTask`: the task goes, no event is written, and the worker gets not found instead of a failed task. If the run holds an update that no worker has had, a new speculative task follows.
 - **Conversion:** an externally-originated event recorded while the task is *scheduled* converts it first — its Scheduled event takes the reserved id, with the task's own schedule time, then the event follows (`convertSpeculativeWorkflowTaskToNormal`, `workflow_task_state_machine.go:1466-1537 @ v1.31.0`). One recorded while the task is *started* buffers, and the task is written when it closes.
 
 Tokeira keeps v1.31.0's history here, not its mechanism. v1.31.0 converts a speculative task at every transaction close, before the request's buffered events are flushed (`closeTransactionHandleSpeculativeWorkflowTask`, `mutable_state_impl.go:7238-7251`). Tokeira numbers events as they are appended, so a scheduled task converts at append time instead. A started task stays speculative until it closes, because the runtime picks a task's timeout tracking when it starts it — a precise in-memory timer for a speculative task, the durable sweep for a normal one — and converting mid-flight would leave a started task nothing times out. The final history is the same.
@@ -586,7 +588,7 @@ This command is issued by the runtime when a started workflow task exceeds its s
 | `CancelNexusOperation` | See dedicated section. | No |
 | `ProtocolMessage` | See dedicated section. | No |
 | `UpdateCompleted` | Emit `WorkflowExecutionUpdateCompleted`, remove from pending updates. | No |
-| `UpdateRejected` | Emit `WorkflowExecutionUpdateRejected`, remove from pending updates. | No |
+| `UpdateRejected` | Remove the update. No event is written. | No |
 
 **Rationale:** `WorkflowTaskCompleted` is the most complex command because it is the only path through which workflow code can express intent. The sequential application with early termination on close ensures the kernel never processes commands against a run already closed within the same transition.
 
@@ -902,13 +904,16 @@ event is buffered in this task: then only the event is recorded.
 
 ### `ProtocolMessage` (workflow command)
 
-ProtocolMessage is the carrier mechanism for update events within a WFT completion. It controls where update acceptance, completion, and rejection events appear in history relative to other workflow commands in the same transition.[^update]
+ProtocolMessage is the carrier mechanism for update messages within a WFT completion. It controls where update acceptance and completion events appear in history relative to other workflow commands in the same transition.[^update] A rejection writes no event.
 
-The worker sends `ProtocolMessage` commands interleaved with other workflow commands (ScheduleActivity, StartTimer, etc.). Each ProtocolMessage carries an `UpdateProtocolBody` that determines what event to emit:
+The worker sends `ProtocolMessage` commands interleaved with other workflow commands (ScheduleActivity, StartTimer, etc.). Each ProtocolMessage carries an `UpdateProtocolBody` that determines what happens:
 
-- `UpdateProtocolBody::Accepted { update_id, accepted_request, sequencing_event_id }` — emit `WorkflowExecutionUpdateAccepted` carrying the admitted request (none when a `WorkflowExecutionUpdateAdmitted` event of the run carries the update), add `PendingUpdate` to state. Reject with `DuplicateUpdateId` if the update_id is already pending.
-- `UpdateProtocolBody::Completed { update_id, result, failure, identity, meta_update_id }` — emit `WorkflowExecutionUpdateCompleted` carrying the worker's identity, remove from pending. Reject with `BadUpdateMessage` when the response has no meta or `meta_update_id` is not the update's id. Reject with `UnknownUpdate` if not found.
-- `UpdateProtocolBody::Rejected { update_id, failure }` — emit `WorkflowExecutionUpdateRejected`, remove from pending. Reject with `UnknownUpdate` if not found.
+- `UpdateProtocolBody::Accepted { update_id, accepted_request, sequencing_event_id }` — emit `WorkflowExecutionUpdateAccepted` carrying the admitted request (none when a `WorkflowExecutionUpdateAdmitted` event of the run carries the update), add `PendingUpdate` to state.
+- `UpdateProtocolBody::AcceptedWithoutMessageId { update_id, has_request, sequencing_event_id }` — an acceptance that doesn't name the message it answers. Always reject, once the update's state would have allowed an acceptance.
+- `UpdateProtocolBody::Completed { update_id, result, failure, identity, meta_update_id }` — emit `WorkflowExecutionUpdateCompleted` carrying the worker's identity, remove from pending. Reject also when the response has no meta or `meta_update_id` is not the update's id.
+- `UpdateProtocolBody::Rejected { update_id, failure, has_request }` — remove from the admitted updates, and emit nothing.
+
+A message for an update that the run doesn't know, or in a state that doesn't allow it, is rejected with `BadUpdateMessage`, which names the update and its state. An update that an earlier message of the same completion rejected counts as completed for the messages after it.
 
 Since the kernel processes workflow commands sequentially, the position of the ProtocolMessage in the command list directly determines where the update event lands in the event sequence. No buffering or reordering is needed.
 

@@ -16,8 +16,9 @@ use tokeira_edge::{
     },
 };
 use tokeira_kernel::{
-    CancelRequest, NexusResolution, ResetRequest, SignalRequest, StartRequest, TerminateRequest,
-    WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowTaskCompletedRequest,
+    ActivityControlTarget, CancelRequest, NexusResolution, ResetRequest, SignalRequest,
+    StartRequest, TerminateRequest, VersioningOverrideChange, WorkflowIdConflictPolicy,
+    WorkflowIdReusePolicy, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
     AdmittedUpdateRequest, BatchOperationEntry, BatchOperationParams, BatchOperationState,
@@ -69,6 +70,8 @@ struct RecordingRuntime {
     block_mutations: bool,
     /// Signals refused as busy before one is accepted.
     busy_signals: std::sync::atomic::AtomicUsize,
+    /// Every run is deleted once the service has found it.
+    deletes_runs: bool,
     started: Notify,
     release: Notify,
 }
@@ -99,6 +102,18 @@ impl RecordingRuntime {
         if self.block_mutations {
             self.release.notified().await;
         }
+    }
+
+    fn answer(&self) -> Result<WorkflowMutationOutcome> {
+        self.check_run()?;
+        Ok(outcome())
+    }
+
+    fn check_run(&self) -> Result<()> {
+        if self.deletes_runs {
+            return Err(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::MissingRun).into());
+        }
+        Ok(())
     }
 }
 
@@ -149,7 +164,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
         if refuse {
             return Err(anyhow::Error::new(tokeira_runtime::WorkflowBusy));
         }
-        Ok(outcome())
+        self.answer()
     }
 
     async fn poll_workflow_task(
@@ -219,7 +234,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
             reason: req.reason,
         })
         .await;
-        Ok(outcome())
+        self.answer()
     }
 
     async fn delete_workflow(
@@ -283,7 +298,46 @@ impl WorkflowRuntimeApi for RecordingRuntime {
             reason: req.reason,
         })
         .await;
-        Ok(outcome())
+        self.answer()
+    }
+
+    async fn update_workflow_execution_options(
+        &self,
+        _run_key: RunKey,
+        _versioning_override: VersioningOverrideChange,
+        _priority: tokeira_kernel::FieldChange<tokeira_kernel::Priority>,
+        _request: RequestContext,
+        _implied_pin: Option<tokeira_runtime::ImpliedPin>,
+        _reactivation: tokeira_runtime::VersionReactivation,
+    ) -> Result<WorkflowMutationOutcome> {
+        self.answer()
+    }
+
+    async fn update_activity_options(
+        &self,
+        _run_key: RunKey,
+        _req: tokeira_runtime::UpdateActivitiesOptionsRequest,
+    ) -> Result<(
+        WorkflowMutationOutcome,
+        Option<tokeira_kernel::ActivityOriginalOptions>,
+    )> {
+        Ok((self.answer()?, None))
+    }
+
+    async fn unpause_activities(
+        &self,
+        _run_key: RunKey,
+        _req: tokeira_runtime::UnpauseActivitiesRequest,
+    ) -> Result<WorkflowMutationOutcome> {
+        self.answer()
+    }
+
+    async fn reset_activities(
+        &self,
+        _run_key: RunKey,
+        _req: tokeira_runtime::ResetActivitiesRequest,
+    ) -> Result<WorkflowMutationOutcome> {
+        self.answer()
     }
 
     async fn pause_workflow(
@@ -321,6 +375,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
             },
         })
         .await;
+        self.check_run()?;
         Ok(ResetWorkflowResult {
             successor_run_key: RunKey::new(),
             successor_run_id: RunId::new(),
@@ -1448,6 +1503,133 @@ async fn a_cancel_batch_sends_no_reason() {
         calls.as_slice(),
         [RecordedCall::Cancel { reason, .. }] if reason.is_empty()
     ));
+}
+
+/// An item whose run is deleted after the batch has found it is complete, like one
+/// whose run was never there, and isn't tried again
+/// (service/worker/batcher/activities.go:962-984 @ v1.32.0).
+#[tokio::test]
+async fn an_item_whose_run_was_deleted_is_complete() {
+    let identity = || "starter".to_string();
+    let target = ActivityControlTarget::All;
+    let cases = [
+        (
+            BatchOperationType::Terminate,
+            BatchOperationParams::Terminate {
+                details: None,
+                identity: identity(),
+            },
+        ),
+        (
+            BatchOperationType::Cancel,
+            BatchOperationParams::Cancel {
+                identity: identity(),
+            },
+        ),
+        (
+            BatchOperationType::Signal,
+            BatchOperationParams::Signal {
+                signal_name: "poke".to_string(),
+                input: None,
+                identity: identity(),
+            },
+        ),
+        (
+            BatchOperationType::Reset,
+            BatchOperationParams::Reset {
+                identity: identity(),
+                target: BatchResetTarget::FirstWorkflowTask,
+                reason: "reset".to_string(),
+                post_reset_overrides: Ok(Vec::new()),
+                reapply_exclusions: Ok(Default::default()),
+            },
+        ),
+        (
+            BatchOperationType::UpdateWorkflowExecutionOptions,
+            BatchOperationParams::UpdateWorkflowExecutionOptions {
+                identity: identity(),
+                versioning_override: VersioningOverrideChange::Clear,
+                priority: tokeira_runtime::BatchPriorityChange::Unchanged,
+                faults: Default::default(),
+            },
+        ),
+        (
+            BatchOperationType::UnpauseActivity,
+            BatchOperationParams::UnpauseActivity {
+                identity: identity(),
+                target: target.clone(),
+                reset_attempts: false,
+                reset_heartbeat: false,
+                jitter: None,
+            },
+        ),
+        (
+            BatchOperationType::ResetActivity,
+            BatchOperationParams::ResetActivity {
+                identity: identity(),
+                target: target.clone(),
+                reset_heartbeat: false,
+                keep_paused: false,
+                jitter: None,
+                restore_original_options: true,
+            },
+        ),
+        (
+            BatchOperationType::UpdateActivityOptions,
+            BatchOperationParams::UpdateActivityOptions {
+                identity: identity(),
+                patch: tokeira_runtime::BatchActivityOptionsPatch {
+                    target,
+                    task_queue: tokeira_kernel::FieldChange::Unchanged,
+                    schedule_to_close_timeout: tokeira_kernel::FieldChange::Unchanged,
+                    schedule_to_start_timeout: tokeira_kernel::FieldChange::Unchanged,
+                    start_to_close_timeout: tokeira_kernel::FieldChange::Unchanged,
+                    heartbeat_timeout: tokeira_kernel::FieldChange::Unchanged,
+                    retry_policy: Default::default(),
+                    priority: tokeira_kernel::ActivityPriorityPatch::Unchanged,
+                    restore_original_options: true,
+                },
+            },
+        ),
+    ];
+    for (operation_type, operation_params) in cases {
+        let repo = Arc::new(InMemoryStore::default());
+        let workflow = seed_workflow(repo.clone(), "wf-deleted", None, true).await;
+        let runtime = Arc::new(RecordingRuntime {
+            deletes_runs: true,
+            ..Default::default()
+        });
+        let service = build_service(runtime.clone(), Arc::new(EmptyVisibilityApi), repo).await;
+        let store = service.batch_store();
+        let job_id = JobId("job-deleted".to_string());
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        store
+            .create(explicit_batch(
+                &job_id,
+                operation_type,
+                operation_params,
+                vec![workflow],
+                cancellation.clone(),
+            ))
+            .expect("create batch");
+
+        batch_engine::run_batch_operation(
+            store.clone(),
+            service,
+            dispatch_context(),
+            tokeira_types::DEFAULT_NAMESPACE_ID,
+            job_id.clone(),
+            cancellation,
+        )
+        .await;
+
+        let snapshot = store
+            .describe(tokeira_types::DEFAULT_NAMESPACE_ID, &job_id)
+            .expect("snapshot");
+        assert_eq!(snapshot.complete_operation_count, 1, "{operation_type:?}");
+        assert_eq!(snapshot.failure_operation_count, 0, "{operation_type:?}");
+        assert!(runtime.calls().await.len() <= 1, "{operation_type:?}");
+    }
 }
 
 /// A signal refused as busy is retried in place, every attempt with the job's

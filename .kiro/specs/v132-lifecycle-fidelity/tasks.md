@@ -792,6 +792,16 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - DONE. Property 9's model also starts from an entry of each kind. A check retries the
       attached start against its run and against a reset of it.
     - _Requirements: 5.5, 5.6, 21.1_
+  - [x] 25.13 Answer that the run is missing whichever read of a call it is deleted before,
+    and count an item of a batch that meets such a run as complete.
+    - DONE. Property 42 deletes the run before each read of 17 calls, with and without its
+      history. Edge checks cover the calls that a batch makes, the text with and without
+      a run id, and eight kinds of batch.
+    - _Requirements: 21.7_
+  - [x] 25.14 Fail a workflow task whose acceptance doesn't name the message it answers.
+    - DONE. Property 41's sequences now hold such acceptances. A check on the wire format
+      covers an empty message id with and without the update's request.
+    - _Requirements: 20.16_
 
 ## Task Dependency Graph
 
@@ -824,7 +834,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "25.1": ["1.30"], "25.2": ["1.29"], "25.3": ["25.1"],
   "25.4": ["25.1"], "25.5": ["25.1"], "25.6": ["25.5"],
   "25.7": [], "25.8": ["25.4"], "25.9": ["25.7"], "25.10": ["25.6"],
-  "25.11": ["25.5"], "25.12": ["25.5"]
+  "25.11": ["25.5"], "25.12": ["25.5"], "25.13": ["25.11"], "25.14": ["25.9"]
 }
 ```
 

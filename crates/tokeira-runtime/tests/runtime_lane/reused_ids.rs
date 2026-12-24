@@ -258,6 +258,37 @@ async fn one_id_pauses_and_unpauses_a_run_again_and_again() -> Result<()> {
     Ok(())
 }
 
+/// Let a worker schedule the activity `activity` in the run.
+pub(super) async fn schedule_activity(
+    store: &InMemoryStore,
+    key: RunKey,
+    now: OffsetDateTime,
+) -> Result<()> {
+    let run = store.load_run(key).await?;
+    let task = start_task(&run, now);
+    let run = commit(store, run, task).await?;
+    let schedule = WorkflowCommand::ScheduleActivity {
+        activity_id: "activity".into(),
+        activity_type: "activity-type".into(),
+        task_queue: TaskQueueName("activities".into()),
+        input: Payloads::default(),
+        header: None,
+        request_eager_execution: false,
+        use_workflow_build_id: false,
+        retry_policy: None,
+        deployment: None,
+        build_id: None,
+        schedule_to_close_timeout: Some(Duration::minutes(5)),
+        schedule_to_start_timeout: None,
+        start_to_close_timeout: None,
+        heartbeat_timeout: None,
+        priority: None,
+    };
+    let done = complete_task(&run, vec![schedule], now);
+    commit(store, run, done).await?;
+    Ok(())
+}
+
 /// Every options update, unpause and reset of an activity is carried out, also with an
 /// ID that the run or an earlier call used, and a signal can still take that ID
 /// (`updateactivityoptions/api.go:56-90`, `unpauseactivity/api.go:26-46`,
@@ -266,29 +297,7 @@ async fn one_id_pauses_and_unpauses_a_run_again_and_again() -> Result<()> {
 async fn one_id_controls_an_activity_again_and_again() -> Result<()> {
     for held in [Held::Start, Held::Nothing] {
         let (repo, store, call, key) = setup(held).await?;
-        let run = store.load_run(key).await?;
-        let task = start_task(&run, call.now);
-        let run = commit(&store, run, task).await?;
-        let schedule = WorkflowCommand::ScheduleActivity {
-            activity_id: "activity".into(),
-            activity_type: "activity-type".into(),
-            task_queue: TaskQueueName("activities".into()),
-            input: Payloads::default(),
-            header: None,
-            request_eager_execution: false,
-            use_workflow_build_id: false,
-            retry_policy: None,
-            deployment: None,
-            build_id: None,
-            schedule_to_close_timeout: Some(Duration::minutes(5)),
-            schedule_to_start_timeout: None,
-            start_to_close_timeout: None,
-            heartbeat_timeout: None,
-            priority: None,
-        };
-        let done = complete_task(&run, vec![schedule], call.now);
-        commit(&store, run, done).await?;
-
+        schedule_activity(&store, key, call.now).await?;
         let caller = runtime(repo);
         let (request, now) = (context(ID, call.now), call.now);
         let target = ActivityControlTarget::Id("activity".into());

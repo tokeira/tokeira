@@ -19,7 +19,7 @@ use time::{Duration, OffsetDateTime};
 use tokeira_types::{
     BuildId, DeploymentId, EventPrincipal, ExecutionStatus, LogicalTaskSeq, Memo, NamespaceId,
     Payloads, QueueKey, RunId, RunKey, SearchAttrValue, SearchAttributes, StickyAffinity,
-    TransitionSeq, WorkerIdentity, WorkflowId,
+    TransitionSeq, WorkerIdentity, WorkflowId, WorkflowTaskToken,
 };
 
 use crate::{
@@ -561,6 +561,9 @@ impl BasicKernel {
                 incarnation,
                 now,
             } => self.apply_nexus_delivery_stopped(loaded, operation_id, incarnation, now),
+            Command::ForgetLostWorkflowTask { token, now } => {
+                self.apply_forget_lost_workflow_task(loaded, &token, now)
+            }
             Command::NexusOperationRetry(req) => self.apply_nexus_operation_retry(loaded, req),
             Command::NexusCancellationAttempted(req) => {
                 self.apply_nexus_cancellation_attempted(loaded, req)
@@ -4653,6 +4656,50 @@ impl BasicKernel {
         builder.finish()
     }
 
+    /// Apply [`Command::ForgetLostWorkflowTask`]: the task leaves the state as an
+    /// unstarted one does in [`forget_lost_updates`].
+    ///
+    /// A task with buffered events is refused. v1.32.0 makes a speculative task a
+    /// normal one in the write that buffers them, and stores it, so its next owner
+    /// still knows the task
+    /// (`service/history/workflow/mutable_state_impl.go:7832-7844 @ v1.32.0`).
+    fn apply_forget_lost_workflow_task(
+        &self,
+        loaded: LoadedRun,
+        token: &WorkflowTaskToken,
+        now: OffsetDateTime,
+    ) -> Result<Transition, Reject> {
+        let state = expect_open(loaded)?;
+        let pending = state
+            .pending_workflow_task
+            .as_ref()
+            .ok_or(Reject::NoPendingWorkflowTask)?;
+        if pending.logical_seq != token.logical_seq
+            || pending.attempt != token.attempt
+            || pending.started_event_id != Some(token.started_event_id)
+            || pending.task_type != WorkflowTaskType::Speculative
+            || !state.buffered_events.is_empty()
+        {
+            return Err(Reject::WorkflowTaskTokenMismatch);
+        }
+        let mut builder = TransitionBuilder::new(state, now, None);
+        builder.state.pending_workflow_task = None;
+        // What waited for this task to end needs a task of its own now: a version
+        // transition, and an update that this owner admitted while the task was
+        // still in the state.
+        if builder
+            .state
+            .versioning_info
+            .as_ref()
+            .is_some_and(|info| info.version_transition.is_some())
+        {
+            builder.schedule_workflow_task();
+        } else if builder.state.has_admitted_update_to_send() {
+            builder.schedule_speculative_workflow_task();
+        }
+        builder.finish()
+    }
+
     fn apply_workflow_task_timed_out(
         &self,
         loaded: LoadedRun,
@@ -8513,85 +8560,13 @@ fn apply_workflow_command(
                         .as_ref()
                         .map(|request| request.update_name.clone())
                         .unwrap_or_default();
-                    // Check order mirrors v1.32.0's `handleMessage` →
-                    // `onAcceptanceMsg`: (1) unknown-id resolution, where
-                    // `TryResurrect` checks the total limit, then needs the
-                    // echoed request, else the message fails not-found
-                    // (workflow_task_completed_handler.go:410-422;
-                    // update/registry.go:243-247, 263-264); then (2) the
-                    // state-machine check (`checkStateSet`,
-                    // update/update.go:617-619); then (3) message validation
-                    // (`validateAcceptanceMsg`, update/update.go:620-622,
-                    // update/validation.go:72-78 @ v1.32.0). A requestless
-                    // acceptance for an update the run admitted durably and
-                    // holds no request for, below, is the same unknown-id
-                    // case: v1.32.0's registry does not hold that update, so
-                    // it too gets the total-limit check before not-found.
-                    // Spec speculative-wft K5/K6 + owner amendment F5.
-                    builder.check_unsettled(&update_id, "Acceptance")?;
-                    if !builder.state.pending_updates.contains_key(&update_id)
-                        && !builder.state.admitted_updates.contains(&update_id)
-                    {
-                        if builder.state.completed_updates.contains(&update_id) {
-                            return Err(completed_update_message(
-                                builder,
-                                &update_id,
-                                "Acceptance",
-                            ));
-                        }
-                        // Unknown update. When the worker echoed the original
-                        // request, RESURRECT it and proceed as if admitted:
-                        // `TryResurrect` rebuilds the update whenever
-                        // `Acceptance.accepted_request` is present, whatever it
-                        // holds (update/registry.go:238-281 @ v1.32.0), once
-                        // the total limit allows it, which it checks first.
-                        // Without the request the update is unrecoverable and
-                        // the check below refuses it.
-                        builder.resurrect_update(limits.total_updates)?;
-                        if accepted_request.is_none() {
-                            return Err(update_not_found(&update_id));
-                        }
-                    }
-                    if builder.state.pending_updates.contains_key(&update_id) {
-                        // The corpus asserts the "invalid state transition
-                        // attempted" prefix (TestValidateWorkerMessages
-                        // "accept-twice").
-                        return Err(accepted_update_message(builder, &update_id, "Acceptance"));
-                    }
-                    // An acceptance without a request is recordable only for
-                    // an update that an admitted event of this run carries,
-                    // whose request an SDK replays from that event. For any
-                    // other update the owner supplies the request it holds, so
-                    // none here means the owner lost it and the worker did not
-                    // echo it. v1.32.0 holds no such update (`TryResurrect`
-                    // returns nil without the echoed request,
-                    // update/registry.go:255-264 @ v1.32.0) and fails the
-                    // message not-found. An update the run admitted durably
-                    // is refused the same way: its accepted event would name
-                    // no handler and carry no request, with no admitted event
-                    // for an SDK to replay or a reset to reapply.
-                    if accepted_request.is_none()
-                        && !builder.state.history_admitted_updates.contains(&update_id)
-                    {
-                        // `TryResurrect` checks the total limit before it looks
-                        // for the echoed request, so a run at the limit answers
-                        // the limit's error here, not not-found
-                        // (update/registry.go:238-247, 438-453 @ v1.32.0).
-                        builder.check_resurrection_of_admitted(limits.total_updates)?;
-                        return Err(update_not_found(&update_id));
-                    }
-                    if sequencing_event_id == 0 {
-                        // Exact `validateAcceptanceMsg` rendering: `%T` of
-                        // `*updatepb.Acceptance` prints the proto package
-                        // name `update` (update/validation.go:9-16,62-68
-                        // @ v1.31.0).
-                        return Err(Reject::BadUpdateMessage {
-                            message: "invalid *update.Acceptance: \
-                                      accepted_request_sequencing_event_id is not set"
-                                .to_string(),
-                            not_found: false,
-                        });
-                    }
+                    check_update_acceptance(
+                        builder,
+                        &update_id,
+                        accepted_request.is_some(),
+                        sequencing_event_id,
+                        limits.total_updates,
+                    )?;
                     if sequencing_event_id >= workflow_task_completed_event_id {
                         // Owner amendment F5 (spec speculative-wft K6), narrowed:
                         // the value is worker-controlled and lands in a persisted
@@ -8673,6 +8648,22 @@ fn apply_workflow_command(
                             name: update_name,
                         },
                     );
+                }
+                UpdateProtocolBody::AcceptedWithoutMessageId {
+                    update_id,
+                    has_request,
+                    sequencing_event_id,
+                } => {
+                    // `validateAcceptanceMsg` checks the message ID last
+                    // (update/validation.go:73-79 @ v1.32.0).
+                    check_update_acceptance(
+                        builder,
+                        &update_id,
+                        has_request,
+                        sequencing_event_id,
+                        limits.total_updates,
+                    )?;
+                    return Err(acceptance_field_not_set("accepted_request_message_id"));
                 }
                 UpdateProtocolBody::ResponseWithoutOutcome {
                     update_id,
@@ -8842,20 +8833,29 @@ fn apply_message_after_close(
     body: UpdateProtocolBody,
     total_updates: usize,
 ) -> Result<(), Reject> {
+    // An acceptance's fields aren't read any more, so one without a message ID aborts
+    // its update like any other.
+    let mut accept = |update_id: String, has_request: bool| {
+        if !builder.knows_update(&update_id) {
+            builder.resurrect_update(total_updates)?;
+            if !has_request {
+                return Err(update_not_found(&update_id));
+            }
+        }
+        builder.abort_update(update_id);
+        Ok(())
+    };
     match body {
         UpdateProtocolBody::Accepted {
             update_id,
             accepted_request,
             ..
-        } => {
-            if !builder.knows_update(&update_id) {
-                builder.resurrect_update(total_updates)?;
-                if accepted_request.is_none() {
-                    return Err(update_not_found(&update_id));
-                }
-            }
-            builder.abort_update(update_id);
-        }
+        } => accept(update_id, accepted_request.is_some())?,
+        UpdateProtocolBody::AcceptedWithoutMessageId {
+            update_id,
+            has_request,
+            ..
+        } => accept(update_id, has_request)?,
         UpdateProtocolBody::Completed { update_id, .. }
         | UpdateProtocolBody::CompletedWithEmptyOutcome { update_id, .. }
         | UpdateProtocolBody::ResponseWithoutOutcome { update_id, .. }
@@ -8991,6 +8991,80 @@ fn complete_update(
     builder.state.completed_update_count = builder.state.completed_update_count.saturating_add(1);
     builder.state.completed_updates.insert(update_id);
     Ok(())
+}
+
+/// The checks that v1.32.0 makes on a worker's acceptance up to its sequencing event
+/// ID, in v1.32.0's order (`handleMessage`, then `onAcceptanceMsg`):
+///
+/// 1. An update that the run doesn't know is brought back from the request that the
+///    acceptance echoes, if the run's total limit allows it. Without a request the
+///    answer is not found (workflow_task_completed_handler.go:410-422;
+///    update/registry.go:243-247, 263-264 @ v1.32.0).
+/// 2. The update's state must allow an acceptance (`checkStateSet`,
+///    update/update.go:617-619 @ v1.32.0).
+/// 3. The message must have a sequencing event ID (`validateAcceptanceMsg`,
+///    update/update.go:620-622, update/validation.go:73-79 @ v1.32.0).
+///
+/// Each failure but the limit's fails the workflow task.
+fn check_update_acceptance(
+    builder: &mut TransitionBuilder,
+    update_id: &str,
+    has_request: bool,
+    sequencing_event_id: i64,
+    total_updates: usize,
+) -> Result<(), Reject> {
+    builder.check_unsettled(update_id, "Acceptance")?;
+    if !builder.state.pending_updates.contains_key(update_id)
+        && !builder.state.admitted_updates.contains(update_id)
+    {
+        if builder.state.completed_updates.contains(update_id) {
+            return Err(completed_update_message(builder, update_id, "Acceptance"));
+        }
+        // `TryResurrect` rebuilds the update from an echoed request, whatever
+        // the request holds, once the total limit allows it
+        // (update/registry.go:238-281 @ v1.32.0).
+        builder.resurrect_update(total_updates)?;
+        if !has_request {
+            return Err(update_not_found(update_id));
+        }
+    }
+    if builder.state.pending_updates.contains_key(update_id) {
+        // The corpus asserts the "invalid state transition attempted" prefix
+        // (TestValidateWorkerMessages "accept-twice").
+        return Err(accepted_update_message(builder, update_id, "Acceptance"));
+    }
+    // An acceptance without a request is recordable only for an update that an
+    // admitted event of this run carries, whose request an SDK replays from that
+    // event. For any other update the owner supplies the request it holds, so none
+    // here means the owner lost it and the worker did not echo it. v1.32.0 holds no
+    // such update (`TryResurrect` returns nil without the echoed request,
+    // update/registry.go:255-264 @ v1.32.0) and fails the message not-found. An
+    // update the run admitted durably is refused the same way: its accepted event
+    // would name no handler and carry no request, with no admitted event for an SDK
+    // to replay or a reset to reapply.
+    if !has_request && !builder.state.history_admitted_updates.contains(update_id) {
+        // `TryResurrect` checks the total limit before it looks for the echoed
+        // request, so a run at the limit answers the limit's error here, not
+        // not-found (update/registry.go:238-247, 438-453 @ v1.32.0).
+        builder.check_resurrection_of_admitted(total_updates)?;
+        return Err(update_not_found(update_id));
+    }
+    if sequencing_event_id == 0 {
+        return Err(acceptance_field_not_set(
+            "accepted_request_sequencing_event_id",
+        ));
+    }
+    Ok(())
+}
+
+/// v1.32.0's refusal of an acceptance that lacks a field. Go's `%T` prints
+/// `*updatepb.Acceptance` with the proto package's name `update`
+/// (`notZero`, update/validation.go:9-16 @ v1.32.0).
+fn acceptance_field_not_set(field: &str) -> Reject {
+    Reject::BadUpdateMessage {
+        message: format!("invalid *update.Acceptance: {field} is not set"),
+        not_found: false,
+    }
 }
 
 /// The checks `1.32.0` makes on a worker's update response before it reads the
@@ -9592,7 +9666,8 @@ impl OffersInMatching {
 /// A speculative workflow task that no worker has started and that has no
 /// update left to carry goes too: v1.31.0 keeps speculative tasks only in
 /// memory, so a reload drops it (`updateworkflow/api.go:216-251 @ v1.31.0`).
-/// A started one stays for its worker's completion.
+/// A started one stays, so that its worker's completion can still be taken. If it
+/// can't, [`Command::ForgetLostWorkflowTask`] drops the task.
 pub fn forget_lost_updates(state: &mut WorkflowState, held: impl Fn(&str) -> bool) {
     let history_admitted = &state.history_admitted_updates;
     state

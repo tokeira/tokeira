@@ -232,7 +232,7 @@ campaigns remain unmeasured here. There is no combined coverage percentage.
 | Area | Model provenance | Awaiting calibration | Source-only rows | Transitions reached / never reached | Sometimes counts / budgets | Feature pairs reached / never reached | Mutation results | DSQL evidence | Fault evidence |
 |---|---|---|---|---|---|---|---|---|---|
 | public-atomicity | [rule catalog](../../crates/tokeira-behaviour-model/rules.json); 4 decision rows | 0 | 4 | not yet measured | not yet measured | not yet measured | 0 mutants; 0 caught; 0 survived; 0 timed out; 0 unviable; 0 stale; 0 functions not yet run; 8 unmutated items | not yet measured | not yet measured |
-| workflow-activities | [rule catalog](../../crates/tokeira-behaviour-model/rules.json); 17 decision rows | 15 | 2 | not yet measured | not yet measured | not yet measured | 231 mutants; 97 caught; 31 survived; 1 timed out; 20 unviable; 82 stale; 0 functions not yet run; 1 unmutated items | not yet measured | not yet measured |
+| workflow-activities | [rule catalog](../../crates/tokeira-behaviour-model/rules.json); 17 decision rows | 15 | 2 | not yet measured | not yet measured | not yet measured | 231 mutants; 97 caught; 31 survived; 1 timed out; 17 unviable; 85 stale; 0 functions not yet run; 1 unmutated items | not yet measured | not yet measured |
 <!-- END GENERATED areas -->
 
 ## Mutation sensitivity

@@ -660,10 +660,13 @@ always the reset's.
 A run can be deleted while it is asked. A deletion removes the state first and the history
 after it, so `run_applied_signal` looks at the state again when an event is missing or a
 whole history held no signal. If the state is gone it fails with `Reject::MissingRun`, the
-refusal that the lane gives for a run that is gone. `with_run`
-(`crates/tokeira-edge/src/workflow_service/current_run.rs`) turns that refusal into
-`NOT_FOUND` for every call that goes through it, and a signal-with-start goes back to its
-policies.
+refusal that the lane gives for a run that is gone. Every other call that reads a run
+outside its lane answers a missing run the same way: an activity call that restores the
+options its activity was scheduled with, a pin that a call implies, and an update and its
+poll. `with_run` (`crates/tokeira-edge/src/workflow_service/current_run.rs`) turns that
+refusal into `NOT_FOUND` for every call that goes through it, a batch takes it as the end
+of its item, and a signal-with-start goes back to its policies. The answer names the run
+id if the caller did, as `1.32.0`'s does.
 
 Transitions and event ids rise together, so a binary search over the event ids finds the
 batch. Each step is one `history_event_sequence`, a lookup by the primary key. **The answer
@@ -1740,10 +1743,21 @@ update, unpause and reset of an activity.
 *For any* update that the run doesn't know, has admitted, has accepted or has completed,
 *for any* sequence of acceptances, rejections and responses in one completion, and
 wherever the command that closes the workflow stands among them, the first message that
-the update's state doesn't allow fails the workflow task and names that state. A
-completion without such a message is taken.
+the update's state doesn't allow fails the workflow task and names that state. An
+acceptance in a state that allows it fails the task if it doesn't name the message it
+answers. A completion without such a message is taken.
 
-**Validates: Requirements 20.14, 20.15**
+**Validates: Requirements 20.14, 20.15, 20.16**
+
+### Property 42: A call on a run that is deleted while it is handled finds no run
+
+*For any* call that takes the key of a run, and *for any* of the reads that it makes, if the
+run is deleted before that read, with or without its history, the call fails with
+`Reject::MissingRun`, or for an update that the run knew with not found. It succeeds only
+if it had committed before the deletion, or, for a call that only reads, if it had read the
+run's state for the last time.
+
+**Validates: Requirements 21.7**
 
 ## Outbound delivery and Describe
 

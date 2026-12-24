@@ -4334,7 +4334,7 @@ impl WorkflowService {
                 },
             )
             .await
-            .map_err(EdgeError::from)?;
+            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
@@ -4371,7 +4371,7 @@ impl WorkflowService {
                 },
             )
             .await
-            .map_err(EdgeError::from)?;
+            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
@@ -4404,7 +4404,7 @@ impl WorkflowService {
                 },
             )
             .await
-            .map_err(EdgeError::from)?;
+            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
@@ -4569,7 +4569,7 @@ impl WorkflowService {
                 },
             )
             .await
-            .map_err(EdgeError::from)?;
+            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
         for pinned in pinned_versions {
             self.reactivate_pinned_override(base_state.namespace_id, Some(pinned));
         }
@@ -4596,7 +4596,7 @@ impl WorkflowService {
             .runtime
             .reset_activities(run_key, request)
             .await
-            .map_err(EdgeError::from)?;
+            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
@@ -4633,7 +4633,7 @@ impl WorkflowService {
                 },
             )
             .await
-            .map_err(EdgeError::from)?;
+            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
@@ -4705,7 +4705,7 @@ impl WorkflowService {
                 reactivation,
             )
             .await
-            .map_err(EdgeError::from)?;
+            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
@@ -4743,7 +4743,7 @@ impl WorkflowService {
                 },
             )
             .await
-            .map_err(EdgeError::from)?;
+            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
@@ -6734,26 +6734,37 @@ impl WorkflowService {
                 // the lane's correct post-commit notify a no-op, stranding the
                 // COMPLETED caller at the Accepted stage.
                 for cmd in &mut req.commands {
-                    if let tokeira_kernel::WorkflowCommand::ProtocolMessage {
-                        body:
-                            tokeira_kernel::UpdateProtocolBody::Accepted {
-                                update_id,
-                                accepted_request,
-                                ..
-                            },
+                    let tokeira_kernel::WorkflowCommand::ProtocolMessage { body, .. } = cmd else {
+                        continue;
+                    };
+                    let (tokeira_kernel::UpdateProtocolBody::Accepted { update_id, .. }
+                    | tokeira_kernel::UpdateProtocolBody::AcceptedWithoutMessageId {
+                        update_id,
                         ..
-                    } = cmd
-                        && let Ok(Some(admitted)) = self
-                            .runtime
-                            .peek_update_info(req.token.run_key, update_id.clone())
-                            .await
-                    {
-                        // The request this node admitted is the one the
-                        // accepted event records. The worker's echo stands in
-                        // only for an update the registry does not hold
-                        // (`update/update.go:625-647`,
-                        // `update/registry.go:238-281 @ v1.32.0`).
-                        *accepted_request = Some(admitted);
+                    }) = &*body
+                    else {
+                        continue;
+                    };
+                    let Ok(Some(admitted)) = self
+                        .runtime
+                        .peek_update_info(req.token.run_key, update_id.clone())
+                        .await
+                    else {
+                        continue;
+                    };
+                    // The request this node admitted is the one the accepted
+                    // event records. The worker's echo stands in only for an
+                    // update the registry does not hold (`update/update.go:625-647`,
+                    // `update/registry.go:238-281 @ v1.32.0`).
+                    match body {
+                        tokeira_kernel::UpdateProtocolBody::Accepted {
+                            accepted_request, ..
+                        } => *accepted_request = Some(admitted),
+                        tokeira_kernel::UpdateProtocolBody::AcceptedWithoutMessageId {
+                            has_request,
+                            ..
+                        } => *has_request = true,
+                        _ => {}
                     }
                 }
 
@@ -8128,11 +8139,11 @@ impl WorkflowService {
         let state = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
             LoadedRun::Existing(state) => state,
             LoadedRun::Absent => {
-                return Err(EdgeError::WorkflowNotFound {
-                    namespace: req.namespace.clone(),
-                    workflow_id: req.workflow_id.clone(),
-                }
-                .into());
+                return Err(AttemptError::Missing(missing_execution(
+                    &req.namespace,
+                    &req.workflow_id,
+                    None,
+                )));
             }
         };
 
@@ -8205,11 +8216,11 @@ impl WorkflowService {
         let post_state = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
             LoadedRun::Existing(post_state) => post_state,
             LoadedRun::Absent => {
-                return Err(EdgeError::WorkflowNotFound {
-                    namespace: req.namespace.clone(),
-                    workflow_id: req.workflow_id.clone(),
-                }
-                .into());
+                return Err(AttemptError::Missing(missing_execution(
+                    &req.namespace,
+                    &req.workflow_id,
+                    None,
+                )));
             }
         };
         Ok(UpdateWorkflowExecutionOptionsResponse {
@@ -8371,11 +8382,11 @@ impl WorkflowService {
         let base_state = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
             tokeira_kernel::LoadedRun::Existing(state) => state,
             tokeira_kernel::LoadedRun::Absent => {
-                return Err(EdgeError::WorkflowNotFound {
-                    namespace: req.namespace.clone(),
-                    workflow_id: req.workflow_id.clone(),
-                }
-                .into());
+                return Err(AttemptError::Missing(missing_execution(
+                    &req.namespace,
+                    &req.workflow_id,
+                    None,
+                )));
             }
         };
         if !base_state.is_open() {
@@ -8892,6 +8903,7 @@ impl WorkflowService {
                                     source,
                                     &req.namespace,
                                     &workflow_id,
+                                    None,
                                 )),
                             }),
                         ),
@@ -10631,11 +10643,11 @@ impl WorkflowService {
         let state = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
             LoadedRun::Existing(state) => state,
             LoadedRun::Absent => {
-                return Err(EdgeError::WorkflowNotFound {
-                    namespace: req.namespace.clone(),
-                    workflow_id: req.workflow_id.clone(),
-                }
-                .into());
+                return Err(AttemptError::Missing(missing_execution(
+                    &req.namespace,
+                    &req.workflow_id,
+                    None,
+                )));
             }
         };
         // A closed run can still answer a known update. Verify the
@@ -10719,16 +10731,14 @@ impl WorkflowService {
             )
             .await
             .map_err(|error| {
+                let named = (!target.current).then_some(state.run_id);
+                let map = |error| {
+                    map_update_lifecycle_error(error, &req.namespace, &req.workflow_id, named)
+                };
                 if state.is_open() {
-                    AttemptError::runtime(error, |error| {
-                        map_update_lifecycle_error(error, &req.namespace, &req.workflow_id)
-                    })
+                    AttemptError::runtime(error, map)
                 } else {
-                    AttemptError::Failed(map_update_lifecycle_error(
-                        error,
-                        &req.namespace,
-                        &req.workflow_id,
-                    ))
+                    AttemptError::Failed(map(error))
                 }
             })?;
         let last_event_id = read_last_event_id(self.repo.as_ref(), run_key).await?;
@@ -10779,18 +10789,16 @@ impl WorkflowService {
                 .await?,
         )?;
 
+        let named = Some(run_id_str.as_str()).filter(|value| !value.is_empty());
         let state = self
-            .read_selected_run(
-                namespace,
-                &workflow_id,
-                Some(run_id_str.as_str()).filter(|value| !value.is_empty()),
-            )
+            .read_selected_run(namespace, &workflow_id, named)
             .await?;
         let execution = ExecutionRef {
             namespace_id: ctx.namespace_id()?,
             workflow_id: tokeira_types::WorkflowId(workflow_id.clone()),
             run_id: Some(state.run_id),
         };
+        let named = named.map(|_| state.run_id);
 
         self.runtime
             .poll_workflow_update(
@@ -10800,7 +10808,7 @@ impl WorkflowService {
                 std::time::Duration::from_secs(60),
             )
             .await
-            .map_err(|error| map_update_lifecycle_error(error, namespace, &workflow_id))
+            .map_err(|error| map_update_lifecycle_error(error, namespace, &workflow_id, named))
     }
 
     // ── History ──
@@ -12315,6 +12323,33 @@ fn map_workflow_deletion_error(
     EdgeError::from(error)
 }
 
+/// Whether the runtime found that the call's run is gone.
+fn is_missing_run(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<tokeira_runtime::KernelRejected>(),
+        Some(tokeira_runtime::KernelRejected(
+            tokeira_kernel::Reject::MissingRun
+        ))
+    )
+}
+
+/// The error of a batch item's call to the runtime.
+///
+/// v1.32.0 completes an item on any not-found answer
+/// (`service/worker/batcher/activities.go:962-984 @ v1.32.0`), so a run that was
+/// deleted after the item found it needs that answer. As an internal error it
+/// would be tried again first.
+fn batch_item_error(
+    error: anyhow::Error,
+    ctx: &BatchDispatchContext,
+    workflow_ref: &tokeira_runtime::WorkflowExecutionRef,
+) -> EdgeError {
+    if is_missing_run(&error) {
+        return missing_execution(&ctx.namespace_name, &workflow_ref.workflow_id, None);
+    }
+    EdgeError::from(error)
+}
+
 fn batch_error_to_edge(
     error: BatchError,
     namespace: &str,
@@ -12351,30 +12386,19 @@ fn workflow_rule_error_to_edge(error: WorkflowRuleError) -> EdgeError {
     }
 }
 
+/// The answer to a failed update or poll. `run_id` is the run that the caller
+/// named, which the answer for a missing run repeats.
 fn map_update_lifecycle_error(
     error: anyhow::Error,
     namespace: &str,
     workflow_id: &str,
+    run_id: Option<RunId>,
 ) -> EdgeError {
     match error.downcast::<UpdateLifecycleError>() {
         Ok(UpdateLifecycleError::UpdateNotFound { update_id, .. }) => {
             EdgeError::NotFound(format!("update {update_id} not found"))
         }
-        // The lane refuses a run that is gone with the type, and the update's own
-        // lookups with the words.
-        Err(error)
-            if matches!(
-                error.downcast_ref::<tokeira_runtime::KernelRejected>(),
-                Some(tokeira_runtime::KernelRejected(
-                    tokeira_kernel::Reject::MissingRun
-                ))
-            ) || error.to_string().contains("execution not found") =>
-        {
-            EdgeError::WorkflowNotFound {
-                namespace: namespace.to_string(),
-                workflow_id: workflow_id.to_string(),
-            }
-        }
+        Err(error) if is_missing_run(&error) => missing_execution(namespace, workflow_id, run_id),
         Err(error) => EdgeError::from(error),
     }
 }
@@ -13829,6 +13853,110 @@ mod tests {
             "{blank:?}"
         );
         Ok(())
+    }
+
+    // Every call that takes the key of a run says that the run is missing if it was
+    // deleted after the key was found.
+    #[tokio::test]
+    async fn a_call_with_the_key_of_a_deleted_run_finds_no_run() -> Result<()> {
+        let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
+        let execution = ExecutionRef {
+            namespace_id,
+            workflow_id,
+            run_id: Some(run_id),
+        };
+        let found = service.repo.resolve_execution(&execution).await?;
+        let key = found.expect("the service has started the run");
+        let now = OffsetDateTime::now_utc();
+        let request = || RequestContext::unattributed(now);
+        let delete = tokeira_runtime::DeleteWorkflowRequest {
+            request: request(),
+            now,
+            purge_inline: true,
+        };
+        Box::pin(runtime.delete_workflow(key, delete)).await?;
+
+        let api = &service.runtime;
+        let signal = tokeira_kernel::SignalRequest {
+            signal_name: "signal".into(),
+            input: Default::default(),
+            header: None,
+            links: Vec::new(),
+            request: request(),
+            now,
+        };
+        let terminate = tokeira_kernel::TerminateRequest {
+            first_execution_run_id: None,
+            reason: String::new(),
+            details: None,
+            identity: String::new(),
+            links: Vec::new(),
+            request: request(),
+            now,
+        };
+        let cancel = tokeira_kernel::CancelRequest {
+            first_execution_run_id: None,
+            reason: String::new(),
+            external_initiator: None,
+            external_initiated_event_id: 0,
+            links: Vec::new(),
+            request: request(),
+            now,
+        };
+        let pause = tokeira_kernel::PauseWorkflowRequest {
+            identity: String::new(),
+            reason: String::new(),
+            request: request(),
+            now,
+        };
+        let unpause = tokeira_kernel::UnpauseWorkflowRequest {
+            identity: String::new(),
+            reason: String::new(),
+            request: request(),
+            now,
+        };
+        let options = api.update_workflow_execution_options(
+            key,
+            tokeira_kernel::VersioningOverrideChange::Clear,
+            tokeira_kernel::FieldChange::Unchanged,
+            request(),
+            None,
+            tokeira_runtime::VersionReactivation::Skip,
+        );
+        for (call, answer) in [
+            ("signal", api.signal_workflow(key, signal).await),
+            ("terminate", api.terminate_workflow(key, terminate).await),
+            ("cancel", api.cancel_workflow(key, cancel).await),
+            ("pause", api.pause_workflow(key, pause).await),
+            ("unpause", api.unpause_workflow(key, unpause).await),
+            ("options", options.await),
+        ] {
+            let error = answer
+                .err()
+                .unwrap_or_else(|| panic!("{call} found the run"));
+            assert!(super::is_missing_run(&error), "{call}: {error:#}");
+        }
+        Ok(())
+    }
+
+    // The answer names the run ID if the caller did
+    // (common/persistence/execution_manager.go:474-481 @ v1.32.0).
+    #[test]
+    fn an_update_of_a_deleted_run_is_not_found() {
+        let missing = || tokeira_runtime::KernelRejected(tokeira_kernel::Reject::MissingRun).into();
+        let unnamed = super::map_update_lifecycle_error(missing(), "default", "wf", None);
+        assert!(
+            matches!(&unnamed, EdgeError::WorkflowNotFound { workflow_id, .. } if workflow_id == "wf"),
+            "{unnamed:?}"
+        );
+        let run_id = RunId::new();
+        let named = super::map_update_lifecycle_error(missing(), "default", "wf", Some(run_id));
+        assert!(
+            matches!(&named, EdgeError::NotFound(message) if *message == format!(
+                "workflow execution not found for workflow ID \"wf\" and run ID \"{}\"", run_id.0
+            )),
+            "{named:?}"
+        );
     }
 
     #[tokio::test]

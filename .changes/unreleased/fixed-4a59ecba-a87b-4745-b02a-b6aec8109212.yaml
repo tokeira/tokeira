@@ -1,0 +1,5 @@
+kind: fixed
+body: A worker that accepts an update without an accepted_request_message_id fails its workflow task, as in v1.32.0. The acceptance used to be recorded.
+time: 2026-12-24T11:45:00+00:00
+custom:
+    Slice: 4a59ecba-a87b-4745-b02a-b6aec8109212

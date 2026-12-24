@@ -428,6 +428,20 @@ fn committed_task_failure(
     }
 }
 
+/// Whether the kernel found the completion's task and refused what the completion
+/// asks for.
+fn refuses_the_commands(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::KernelRejected>(),
+        Some(crate::KernelRejected(
+            tokeira_kernel::Reject::InvalidCommandAttributes { .. }
+                | tokeira_kernel::Reject::CommandExceedsLimit { .. }
+                | tokeira_kernel::Reject::BadUpdateMessage { .. }
+                | tokeira_kernel::Reject::UpdateLimitExceeded(_)
+        ))
+    )
+}
+
 /// The `outcome` label of one completion call, decided here for every path
 /// (see [`runtime_metrics::WORKFLOW_TASK_COMPLETED_TOTAL`]).
 ///
@@ -1523,6 +1537,22 @@ where
         }
     }
 
+    /// Drop the started task that `token` names, without a record, if it is a
+    /// speculative one ([`Command::ForgetLostWorkflowTask`]). `false` means that the
+    /// run keeps the task, because it is a normal one or buffers events, or that the
+    /// task is over.
+    async fn forget_lost_workflow_task(&self, token: &WorkflowTaskToken) -> Result<bool> {
+        let command = Command::ForgetLostWorkflowTask {
+            token: token.clone(),
+            now: self.clock.now(),
+        };
+        match self.submit_for_owned_shard(token.run_key, command).await {
+            Ok(result) => Ok(matches!(result, CommitResult::Applied { .. })),
+            Err(error) if error.is::<crate::KernelRejected>() => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Validate a completion page against the stored started task. A valid page
     /// always returns [`crate::WorkflowTaskPageError::Disabled`], leaving the
     /// token usable for a complete, unpaginated reply.
@@ -1753,6 +1783,7 @@ where
             inline.history_size_bytes = stats.history_size_bytes;
         }
         req.delivered_update_ids = self.update_registry.sent_update_ids(run_key);
+        let sent_none = req.delivered_update_ids.is_empty();
         // A server-decided failure of this completion is authored on behalf of
         // the same authenticated worker call. Preserve its edge-derived
         // principal before moving the request into the first kernel attempt.
@@ -1796,6 +1827,20 @@ where
             }
             result => result,
         };
+        // The refusals below fail the task, and so record it, or leave it to time
+        // out. v1.32.0 looks for the task before it reads any command, and finds no
+        // speculative task that another owner of the run handed out
+        // (service/history/api/respondworkflowtaskcompleted/api.go:201-212 @ v1.32.0).
+        // A speculative task always carries an update, so this owner didn't hand
+        // the task out if it has sent none.
+        if sent_none
+            && result.as_ref().is_err_and(refuses_the_commands)
+            && self.forget_lost_workflow_task(&completion_token).await?
+        {
+            return Err(
+                crate::KernelRejected(tokeira_kernel::Reject::NoPendingWorkflowTask).into(),
+            );
+        }
         // v1.31.0's invalid-command contract: the completion is discarded, the
         // WORKFLOW TASK is failed with the command's cause (persisted — unless
         // a transient attempt keeps failing on a non-UnhandledCommand cause,

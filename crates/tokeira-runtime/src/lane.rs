@@ -3511,6 +3511,7 @@ fn command_type_name(command: &Command) -> &'static str {
         }
         Command::NexusOperationResolved(_) => "NexusOperationResolved",
         Command::NexusDeliveryStopped { .. } => "NexusDeliveryStopped",
+        Command::ForgetLostWorkflowTask { .. } => "ForgetLostWorkflowTask",
         Command::NexusOperationRetry(_) => "NexusOperationRetry",
         Command::NexusCancellationAttempted(_) => "NexusCancellationAttempted",
         Command::NexusCancellationRetry(_) => "NexusCancellationRetry",

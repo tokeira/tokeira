@@ -1236,6 +1236,17 @@ that replay, reset and history readers see the update that ran.
     `service/history/workflow/update/abort_reason.go:52-68 @ v1.32.0`). For example, a
     completion that closes the workflow and then holds an acceptance and a rejection of
     `u1` fails, and the workflow stays open.
+16. WHEN a worker accepts an update without naming the message it answers (an empty
+    `accepted_request_message_id`), THE workflow task SHALL fail with
+    `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE` and the message `invalid *update.Acceptance:
+    accepted_request_message_id is not set`, and the update SHALL stay as it was. THE
+    update's state and the sequencing event id SHALL be checked first, so an acceptance
+    that the state doesn't allow is refused for that state. AFTER the command that closes the
+    workflow, such an acceptance aborts its update like any other
+    (`service/history/workflow/update/update.go:522-546, 617-622`;
+    `service/history/workflow/update/validation.go:73-79 @ v1.32.0`). For example, a
+    worker accepts `u1` with an empty message id: its task fails, history records no
+    acceptance, and the next task delivers `u1` again.
 
 ### Requirement 21: Start deduplication against the run's request ids
 
@@ -1360,8 +1371,10 @@ reused id never starts a second run.
    found, THEN the call SHALL answer as for a run that isn't there: `NOT_FOUND` for a
    signal, and the policies again for a signal-with-start
    (`common/persistence/execution_manager.go:474-481 @ v1.32.0`). The same SHALL hold for
-   a cancellation, a termination, a pause, an unpause, an update and the calls on an
-   activity, when the run is deleted after the call has found it.
+   a cancellation, a termination, a pause, an unpause, an options update, an update and
+   its poll, a sticky reset and the calls on an activity, whichever of its reads the run is
+   deleted before. An item of a batch that meets such a run SHALL count as complete, after
+   one attempt (`service/worker/batcher/activities.go:962-984 @ v1.32.0`).
 8. WHEN a cancellation, a pause, an unpause or a start that attaches to a running
    workflow carries a request id that the run holds for a request of another kind, such
    as a signal, THE run SHALL carry it out. The run's own state alone SHALL decide what

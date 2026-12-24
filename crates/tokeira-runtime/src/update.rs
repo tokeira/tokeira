@@ -732,6 +732,7 @@ impl UpdateRegistry {
         let WorkflowCommand::ProtocolMessage {
             body:
                 UpdateProtocolBody::Accepted { update_id, .. }
+                | UpdateProtocolBody::AcceptedWithoutMessageId { update_id, .. }
                 | UpdateProtocolBody::Completed { update_id, .. }
                 | UpdateProtocolBody::CompletedWithEmptyOutcome { update_id, .. }
                 | UpdateProtocolBody::ResponseWithoutOutcome { update_id, .. }

@@ -2282,11 +2282,16 @@ where
             // Read the schedule event by its id, with the one lookup that
             // returns only the batch holding it (`history-pagination` criterion
             // 2.8; `activity-inputs-from-history` criterion 2.3).
-            let scheduled = self
-                .repo
-                .read_history_event(run_key, activity.schedule_event_id)
-                .await?
-                .ok_or_else(|| anyhow!("activity schedule event not found"))?;
+            let event_id = activity.schedule_event_id;
+            let Some(scheduled) = self.repo.read_history_event(run_key, event_id).await? else {
+                // The run may have been deleted since `state` was read.
+                return Err(crate::signal_limits::missing_event(
+                    self.repo.as_ref(),
+                    run_key,
+                    event_id,
+                )
+                .await);
+            };
             let HistoryEventKind::ActivityTaskScheduled {
                 task_queue,
                 retry_policy,

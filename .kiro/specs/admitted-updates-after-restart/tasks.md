@@ -61,6 +61,14 @@ Show the four defects first with tests that fail on the current code. Then:
 - [x] 6. Checkpoint: the exploration tests pass, and the full bar of root `AGENTS.md` §10.4
   - DONE 2026-10-08 at `fbc4c0e8`. The exploration tests and Properties 1 to 6 pass, and the bar passed (3,743 tests passed, 2 skipped). Each negative control failed its test except a retry the runtime sends without `readmit`, which no runtime test can tell apart: the run then answers a duplicate, and the task already pending delivers the retry's own request. The kernel half of that control fails `a_readmitted_update_is_admitted_anew`.
 
+- [x] 7. Refused completions of a lost task
+  - [x] 7.1 Add `Command::ForgetLostWorkflowTask` to the kernel, and submit it when the run refuses the completion of a task that this node didn't hand out
+    - _Requirements: 2.7, 2.8_
+  - [x] 7.2 Write tests for Property 7 in the kernel and through the runtime
+    - **Property 7: A refused completion of a lost task records nothing**
+    - **Validates: Requirements 2.7, 2.8**
+    - DONE. The runtime's table holds a rejection, a response, a reply that names an unknown update beside a good acceptance, and a refused command. Controls check that an acceptance which echoes its request is still taken, and that a task this node handed out still fails.
+
 ## Notes
 
 - Property tests use `proptest`, tagged `// Feature: admitted-updates-after-restart, Property N: <title>`.

@@ -191,7 +191,7 @@ This feature depends on Features 1–10 (all complete). The authoritative specif
 5. WHEN an UnpauseActivity command is received for a paused activity and the workflow status is Running, THE Kernel SHALL emit a DispatchOp::EnqueueActivityTask to regenerate the activity task. WHEN the workflow status is Paused, THE Kernel SHALL NOT emit the DispatchOp (the dispatch is deferred until UnpauseWorkflow re-dispatches all activities).
 6. WHEN an UnpauseActivity command is received, THE Kernel SHALL NOT emit history events.
 7. WHEN an UnpauseActivity command is received, THE Kernel SHALL NOT schedule a workflow task.
-8. WHEN an UnpauseActivity command is received for an activity that is not paused, THE Kernel SHALL reject with ActivityNotPaused.
+8. WHEN an UnpauseActivity command is received for an activity that is not paused, THE Kernel SHALL accept the command and leave that activity as it is: no ActivityOp, no DispatchOp and the same stamp (`service/history/api/unpauseactivity/api.go:103-124 @ v1.32.0`).
 9. WHEN an UnpauseActivity command is received for an unknown activity_id, THE Kernel SHALL reject with UnknownActivity.
 10. WHEN an UnpauseActivity command is received for a missing run, THE Kernel SHALL reject with MissingRun.
 11. WHEN an UnpauseActivity command is received for a closed run, THE Kernel SHALL reject with RunClosed.
@@ -227,7 +227,7 @@ This feature depends on Features 1–10 (all complete). The authoritative specif
 1. THE Kernel SHALL define a `WorkflowPaused` Reject variant for Update commands received while the workflow is paused.
 2. THE Kernel SHALL define an `AlreadyPaused` Reject variant for PauseWorkflow commands received when the workflow is already paused with a different request_id.
 3. THE Kernel SHALL define a `NotPaused` Reject variant for UnpauseWorkflow commands received when the workflow is not paused.
-4. THE Kernel SHALL define an `ActivityNotPaused` Reject variant (carrying activity_id) for UnpauseActivity commands received when the activity is not paused.
+4. THE Kernel SHALL define no Reject variant for UnpauseActivity commands received when the activity is not paused, because such a command succeeds (11.10.8).
 
 ### Requirement 11.13: Command Taxonomy — Feature 11 Additions
 

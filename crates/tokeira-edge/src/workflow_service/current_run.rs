@@ -22,7 +22,8 @@ use super::{EdgeError, EdgeResult, WorkflowService, missing_execution, parse_req
 pub(super) enum AttemptError {
     Failed(EdgeError),
     Closed(EdgeError),
-    /// The run was deleted after the call had found it.
+    /// The run was deleted after the call had found it. [`WorkflowService::with_run`]
+    /// writes the answer, because only it knows whether the caller named the run.
     Missing(EdgeError),
     Moved,
 }
@@ -180,11 +181,8 @@ impl WorkflowService {
         let (_, state) = self
             .with_run(namespace, workflow_id, run_id, |target| async move {
                 let LoadedRun::Existing(state) = self.repo.load_run(target.key).await? else {
-                    return Err(EdgeError::WorkflowNotFound {
-                        namespace: namespace.to_owned(),
-                        workflow_id: workflow_id.to_owned(),
-                    }
-                    .into());
+                    let missing = missing_execution(namespace, workflow_id, None);
+                    return Err(AttemptError::Missing(missing));
                 };
                 if !state.is_open() {
                     target.confirm_closed().await?;

@@ -406,7 +406,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
 
         // A running workflow refuses the request first, when it is paused,
         // failing or closing (`refuse_update`). Only then is the id looked up,
@@ -679,7 +679,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
 
         self.wait_for_update_stage(run_key, execution, update_id, wait_policy, timeout_after)
             .await

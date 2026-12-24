@@ -330,18 +330,44 @@ fn refusal(update_id: &str, message_type: &str, state: &str) -> Reject {
     }
 }
 
+/// An acceptance that echoes its update's request and names no request message.
+fn accepted_without_message_id(update_id: &str, sequencing_event_id: i64) -> UpdateProtocolBody {
+    UpdateProtocolBody::AcceptedWithoutMessageId {
+        update_id: update_id.into(),
+        has_request: true,
+        sequencing_event_id,
+    }
+}
+
+/// v1.32.0's answer to an acceptance without `field`.
+fn acceptance_without(field: &str) -> Reject {
+    Reject::BadUpdateMessage {
+        message: format!("invalid *update.Acceptance: {field} is not set"),
+        not_found: false,
+    }
+}
+
+/// Why v1.32.0 refuses a message.
+#[derive(Clone, Copy, Debug)]
+enum Refused {
+    NotFound,
+    In(&'static str),
+    NoMessageId,
+}
+
 /// The state that v1.32.0 leaves an update in when it takes a message of `kind`
 /// (`service/history/workflow/update/update.go:510-546, 607-824`,
-/// `service/history/workflow/update/abort_reason.go:52-68 @ v1.32.0`), or its refusal.
+/// `service/history/workflow/update/abort_reason.go:52-68`,
+/// `service/history/workflow/update/validation.go:73-79 @ v1.32.0`), or its refusal.
 /// The run doesn't know an update in no state, and each acceptance and rejection here
 /// echoes the update's request.
 fn model_message(
     state: Option<&'static str>,
     kind: u8,
     closed: bool,
-) -> Result<&'static str, Option<&'static str>> {
+) -> Result<&'static str, Refused> {
     let state = match (state, kind) {
-        (None, 2) => return Err(None),
+        (None, 2) => return Err(Refused::NotFound),
         (None, _) => "Sent",
         (Some(state), _) => state,
     };
@@ -355,7 +381,47 @@ fn model_message(
     match (kind, state) {
         (0, "Sent") => Ok("ProvisionallyAccepted"),
         (1, "Sent") | (2, "Accepted" | "ProvisionallyAccepted") => Ok("ProvisionallyCompleted"),
-        _ => Err(Some(state)),
+        (3, "Sent") => Err(Refused::NoMessageId),
+        _ => Err(Refused::In(state)),
+    }
+}
+
+/// v1.32.0 looks for the message ID last: after the update, its state and the event ID
+/// (`service/history/workflow/update/update.go:607-622`,
+/// `service/history/workflow/update/validation.go:73-79 @ v1.32.0`).
+#[test]
+fn an_acceptance_needs_its_message_id_after_everything_else() {
+    let refused = |known: bool, has_request: bool, sequencing_event_id: i64| {
+        let mut run = Run::start();
+        if known {
+            run.admit("update-0").unwrap();
+        }
+        run.started_task();
+        let before = run.state.clone();
+        let result = run.complete(vec![UpdateProtocolBody::AcceptedWithoutMessageId {
+            update_id: "update-0".into(),
+            has_request,
+            sequencing_event_id,
+        }]);
+        assert_eq!(run.state, before);
+        result.unwrap_err()
+    };
+    for known in [false, true] {
+        assert!(matches!(
+            refused(known, false, 0),
+            Reject::BadUpdateMessage {
+                not_found: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            refused(known, true, 0),
+            acceptance_without("accepted_request_sequencing_event_id")
+        );
+        assert_eq!(
+            refused(known, true, 1),
+            acceptance_without("accepted_request_message_id")
+        );
     }
 }
 
@@ -714,7 +780,7 @@ proptest! {
     #[test]
     fn a_message_is_taken_only_in_a_state_that_allows_it(
         before in 0u8..4,
-        kinds in prop::collection::vec(0u8..3, 1..5),
+        kinds in prop::collection::vec(0u8..4, 1..5),
         close_at in 0usize..6,
     ) {
         let id = "update-0";
@@ -739,21 +805,28 @@ proptest! {
             let (body, name) = match kind {
                 0 => (accepted(id), "Acceptance"),
                 1 => (rejected(id), "Rejection"),
-                _ => (responded(id), "Response"),
+                2 => (responded(id), "Response"),
+                _ => (accepted_without_message_id(id, 1), "Acceptance"),
             };
             commands.push(message(body));
             if expected.is_ok() {
                 match model_message(state, kind, index >= close_at) {
                     Ok(next) => state = Some(next),
-                    Err(refused_in) => expected = Err((name, refused_in)),
+                    Err(refused) => expected = Err((name, refused)),
                 }
             }
         }
         let result = run.complete_with(commands);
         match expected {
             Ok(()) => prop_assert_eq!(result, Ok(())),
-            Err((name, Some(state))) => prop_assert_eq!(result, Err(refusal(id, name, state))),
-            Err((_, None)) => prop_assert!(
+            Err((name, Refused::In(state))) => {
+                prop_assert_eq!(result, Err(refusal(id, name, state)));
+            }
+            Err((_, Refused::NoMessageId)) => prop_assert_eq!(
+                result,
+                Err(acceptance_without("accepted_request_message_id"))
+            ),
+            Err((_, Refused::NotFound)) => prop_assert!(
                 matches!(result, Err(Reject::BadUpdateMessage { not_found: true, .. })),
                 "{:?}", result
             ),

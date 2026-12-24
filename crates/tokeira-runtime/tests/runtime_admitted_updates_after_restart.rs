@@ -667,6 +667,170 @@ async fn a_resets_reapplied_updates_survive_a_restart() -> Result<()> {
     Ok(())
 }
 
+/// A rejection that doesn't repeat the update's request.
+fn reject(update_id: &str) -> WorkflowCommand {
+    WorkflowCommand::ProtocolMessage {
+        message_id: format!("{update_id}/reject"),
+        body: UpdateProtocolBody::Rejected {
+            update_id: update_id.to_string(),
+            failure: Payload::new(b"rejected".to_vec()),
+            has_request: false,
+        },
+    }
+}
+
+/// A run, and the speculative task that carries the update "lost" to a worker.
+async fn sent_update(
+    owner: &TokeiraRuntime<InMemoryStore>,
+    namespace_id: NamespaceId,
+) -> Result<(RunKey, StartedWorkflowTask)> {
+    let run_key = start(owner, namespace_id).await?;
+    let first = poll(owner, namespace_id, 200)
+        .await?
+        .expect("the first workflow task");
+    owner
+        .complete_workflow_task(completion(first, Vec::new()))
+        .await?;
+    admit(owner, namespace_id, "lost").await?;
+    let task = poll(owner, namespace_id, 200)
+        .await?
+        .expect("the task that carries the update");
+    Ok((run_key, task))
+}
+
+fn is_missing_task(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<KernelRejected>(),
+        Some(KernelRejected(Reject::NoPendingWorkflowTask))
+    )
+}
+
+/// A worker answers a speculative task that the node before the restart gave it. If
+/// the run can't take the answer, the task isn't found, and nothing is recorded
+/// (`respondworkflowtaskcompleted/api.go:201-212 @ v1.32.0`). An update that the new
+/// node admitted meanwhile gets a task of its own.
+#[tokio::test]
+async fn a_refused_answer_to_a_task_from_before_the_restart_finds_no_task() -> Result<()> {
+    let unknown_timer = WorkflowCommand::CancelTimer {
+        timer_id: "unknown".to_string(),
+    };
+    for commands in [
+        vec![reject("lost")],
+        vec![complete("lost")],
+        vec![accept("lost"), reject("unknown")],
+        vec![unknown_timer],
+    ] {
+        for admitted_since in [false, true] {
+            let case = format!("{commands:?} admitted_since={admitted_since}");
+            let store = Arc::new(InMemoryStore::default());
+            let namespace_id = NamespaceId::new();
+            let before = restarted(store.clone()).await?;
+            let (run_key, task) = sent_update(&before, namespace_id).await?;
+            stop(before).await;
+
+            let after = restarted(store.clone()).await?;
+            if admitted_since {
+                admit(&after, namespace_id, "new").await?;
+            }
+            let history = store.read_history(run_key, 0, 100).await?;
+            for answer in ["the first", "its repeat"] {
+                let error = after
+                    .complete_workflow_task(completion(task.clone(), commands.clone()))
+                    .await
+                    .expect_err(&case);
+                assert!(is_missing_task(&error), "{case}, {answer}: {error:#}");
+                assert_eq!(
+                    store.read_history(run_key, 0, 100).await?,
+                    history,
+                    "{case}"
+                );
+                let run = stored(&store, run_key).await?;
+                assert_eq!(
+                    run.pending_workflow_task.is_some(),
+                    admitted_since,
+                    "{case}"
+                );
+                if admitted_since {
+                    // The next task is another one, so the repeat finds nothing either.
+                    break;
+                }
+            }
+            let next = poll(&after, namespace_id, 200).await?;
+            assert_eq!(next.is_some(), admitted_since, "{case}");
+            if next.is_some() {
+                let updates = after.pending_update_transports(run_key, false);
+                assert_eq!(updates.len(), 1, "{case}");
+                assert_eq!(updates[0].update_id, "new", "{case}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The run still takes an answer that brings the update back from its request.
+#[tokio::test]
+async fn an_acceptance_from_before_the_restart_is_taken() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let namespace_id = NamespaceId::new();
+    let before = restarted(store.clone()).await?;
+    let (run_key, task) = sent_update(&before, namespace_id).await?;
+    stop(before).await;
+
+    let after = restarted(store.clone()).await?;
+    after
+        .complete_workflow_task(completion(task, vec![accept("lost"), complete("lost")]))
+        .await?;
+    let run = stored(&store, run_key).await?;
+    assert!(run.completed_updates.contains("lost"));
+    Ok(())
+}
+
+/// A refused answer fails the task, and the history says so, if the node gave the task
+/// out itself, or if the run had to store the task with events that wait for it
+/// (`mutable_state_impl.go:7832-7844 @ v1.32.0`).
+#[tokio::test]
+async fn a_refused_answer_to_a_known_task_fails_it() -> Result<()> {
+    for restarts in [false, true] {
+        let store = Arc::new(InMemoryStore::default());
+        let namespace_id = NamespaceId::new();
+        let mut owner = restarted(store.clone()).await?;
+        let (run_key, task) = sent_update(&owner, namespace_id).await?;
+        if restarts {
+            let signal = tokeira_kernel::SignalRequest {
+                signal_name: "wait".to_string(),
+                input: Payloads::default(),
+                header: None,
+                links: Vec::new(),
+                request: context("signal"),
+                now: OffsetDateTime::now_utc(),
+            };
+            owner
+                .signal_workflow(execution(namespace_id), signal)
+                .await?;
+            stop(owner).await;
+            owner = restarted(store.clone()).await?;
+        }
+        let error = owner
+            .complete_workflow_task(completion(task, vec![reject("unknown")]))
+            .await
+            .expect_err("the run doesn't know the update");
+        assert!(!is_missing_task(&error), "restarts={restarts}: {error:#}");
+        let failed = store
+            .read_history(run_key, 0, 100)
+            .await?
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    tokeira_kernel::HistoryEventKind::WorkflowTaskFailed { .. }
+                )
+            })
+            .count();
+        assert_eq!(failed, 1, "restarts={restarts}");
+    }
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 12, ..ProptestConfig::default() })]
 

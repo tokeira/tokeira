@@ -297,8 +297,8 @@ async fn event_sequence<R: RunRepository + ?Sized>(
 
 /// Why the run's history lacks an event that its state said it has. A deletion
 /// removes the state before the history, so a run that still has its state is
-/// damaged.
-async fn missing_event<R: RunRepository + ?Sized>(
+/// damaged, and one without it gets the lane's answer for a missing run.
+pub(crate) async fn missing_event<R: RunRepository + ?Sized>(
     repo: &R,
     run_key: RunKey,
     event_id: i64,

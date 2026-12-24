@@ -325,7 +325,7 @@ fn calls(repo: &ExplorationRepo) -> Vec<&'static str> {
 /// commit that the store answered as a duplicate. The lane reads no history and no
 /// request record, before or after them.
 fn check(calls: &[&'static str]) -> Vec<&'static str> {
-    let is_ours = |call: &&str| !matches!(*call, "commit" | "load_run");
+    let is_ours = |call: &&str| !matches!(*call, "commit" | "load_run" | "resolve_execution");
     let from = 1 + calls
         .iter()
         .position(|call| *call == "commit")

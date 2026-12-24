@@ -92,6 +92,12 @@ _For any_ reset and the commands after it, a run's history-admitted updates SHAL
 
 **Validates: Requirement 2.6**
 
+Property 7: A refused completion of a lost task records nothing
+
+_For any_ completion that the run refuses, of a speculative task that an earlier owner of the run handed out, the worker SHALL be told that the task isn't there, the run's history SHALL be unchanged, and the run SHALL hold no started task. A speculative task SHALL follow exactly when the run holds an update that a message must carry. A task that this owner handed out, a normal task, and one with buffered events SHALL fail as before.
+
+**Validates: Requirements 2.7, 2.8**
+
 ## Fix Implementation
 
 ### State (`crates/tokeira-kernel/src/state.rs`, `crates/tokeira-storage/src/codec.rs`)
@@ -118,6 +124,13 @@ _For any_ reset and the commands after it, a run's history-admitted updates SHAL
 
 - Both follow-up sites schedule a speculative task only when an admitted id outside `history_admitted_updates` remains. After the forget, every such id is held, so the task carries something (2.4).
 - Once the forget has run, `admitted_updates.len() + pending_updates.len()` is the in-flight count of 2.5. The update limits' admission check and a completion's re-admission slots use it, and the continue-as-new advice already does. `UpdateRequest::held_updates` and the completion request's `held_updates` go.
+
+### A refused completion of a lost task (`crates/tokeira-runtime/src/runtime/workflow_task.rs`, `crates/tokeira-kernel`)
+
+- A speculative task always carries an update, and the lane notes in the registry which updates a task takes when it starts. So a node that has sent the run no update didn't hand the run's speculative task out. `commit_workflow_task_completion` reads that before it submits the completion.
+- When the kernel refuses the commands or messages of such a completion, the runtime submits `Command::ForgetLostWorkflowTask` with the completion's token, before it would fail the task. The kernel takes it only for the started speculative task that the token names, and only while no events are buffered. The task leaves the state, nothing is recorded, and a task follows if the run needs one: a normal one for a pending version transition, a speculative one for an update that a message must carry.
+- The worker then gets `Reject::NoPendingWorkflowTask`, which the edge answers as NOT_FOUND with `Workflow task not found.`. If the kernel refuses the command, the task fails as before.
+- The registry is asked, and not the stored state, because the state is the same for both owners. No stored form changes.
 
 ### Out of scope
 
@@ -150,6 +163,7 @@ _For any_ reset and the commands after it, a run's history-admitted updates SHAL
 - Properties 1, 3, 4 and 6 run in the kernel over generated states and command sequences (`crates/tokeira-kernel/tests/admitted_updates_after_restart.rs`). Each state mixes held, lost and history-admitted updates, with any pending task.
 - Property 2 runs through the runtime on the in-memory store, over generated mixes of lost and held updates and retries (`crates/tokeira-runtime/tests/runtime_admitted_updates_after_restart.rs`).
 - Property 5 runs in the codec's tests, with the other sections alongside.
+- Property 7 runs in both files: in the kernel over the kinds of task and what the run holds, and through the runtime over a table of refused completions, with and without an update admitted since the restart.
 
 ### Unit Tests
 

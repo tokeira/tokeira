@@ -118,7 +118,7 @@ All schema designs SHALL be validated using the Kiro DSQL Power for compatibilit
 - **RunRepository**: The primary storage trait in `tokeira-storage/src/api.rs` defining 20+ methods for durable run persistence. All methods must be implemented against DSQL.
 - **LeaseRepository**: The storage trait for shard lease management with epoch-fenced acquire and renew operations.
 - **ProjectionLog**: The read-only trait for projection workers to consume partitioned projection log substreams.
-- **ConnectionDirector**: The trait for class-based connection budget control, enforcing per-class connection limits and open-rate budgets.
+- **ConnectionDirector**: The trait for admission to the node's connections by class, with no limit for a class.
 - **InMemoryStore**: The current development/test storage backend in `tokeira-storage/src/memory.rs` that implements all storage traits using in-memory data structures.
 - **DsqlStore**: The production DSQL storage backend to be implemented, replacing `InMemoryStore` for production deployments.
 - **Transition**: The bounded, explicit description of what must be committed as a result of one kernel `apply` call. Contains next_state, history events, dispatch ops, projection ops, activity/timer ops, and request dedupe ops.
@@ -139,7 +139,7 @@ All schema designs SHALL be validated using the Kiro DSQL Power for compatibilit
 - **Timer_Bucket**: Bucketed wakeup record table for due-time scanning, keyed by shard and fire-at time.
 - **Activity_State**: Normalized current state table for open activities, keyed by run_key and schedule_event_id.
 - **Request_Dedupe**: Idempotency record table for external command deduplication.
-- **DbClass**: Enumerated workload class (Control, Commit, Read, Projection, Maintenance) used for connection budget prioritization.
+- **DbClass**: Enumerated workload class (Control, Commit, Read, Projection, Maintenance), by which the connection director admits operations. Any class takes any free connection, and while every connection is in use the classes take turns ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
 - **Fanout_Key**: Hash-based partition dimension prepended to append-like tables (dispatch_backlog, projection_log) to avoid hot write partitions.
 
 ## Requirements
@@ -185,7 +185,7 @@ All schema designs SHALL be validated using the Kiro DSQL Power for compatibilit
 2. THE ConnectionDirector SHALL implement the Reservoir Pattern: a channel-based connection buffer with a continuous refiller goroutine, proactive expiry scanner, guard window before hard lifetime cutoff, and in-flight semaphore to limit concurrent connection creation.
 3. THE ConnectionDirector SHALL rate-limit new connection creation using a token-bucket algorithm respecting DSQL's 100 connections/second sustained rate and 1,000 burst capacity.
 4. THE ConnectionDirector SHALL recycle connections before DSQL's 60-minute hard lifetime cutoff, using a configurable base lifetime (default 50–55 minutes) with jitter to prevent mass recycling.
-5. WHEN the connection budget is exhausted, THE ConnectionDirector SHALL degrade workload classes in priority order: stop Maintenance first, then Projection, then throttle Read, while protecting Control and Commit traffic.
+5. WHILE every connection the node holds is in use, THE ConnectionDirector SHALL let the waiting classes take turns, Control first in each round and Projection in every second round, and SHALL stop no class ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.4, 12.7, 12.9).
 6. THE ConnectionDirector SHALL expose metrics for pool utilization, checkout latency, empty-reservoir events, connection recycling, and refill rate.
 7. THE Reservoir SHALL maintain a configurable target number of ready connections (default 50) and proactively refill when the ready count drops below the target.
 8. THE Reservoir SHALL use the official AWS DSQL Rust connector (`aurora-dsql-connectors/rust/sqlx`) for connection creation, IAM token authentication, and connection lifecycle management.

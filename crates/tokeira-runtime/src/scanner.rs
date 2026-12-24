@@ -214,11 +214,11 @@ struct DuePage {
 /// distinct runs' timers would rarely reach.
 ///
 /// `admit` runs just before each submission; once it answers `false` (the
-/// shard's acquisition was lost) every group stops, so nothing more is
-/// submitted. Each row belongs to exactly one group and each group visits a
-/// row once, so a timer is submitted at most once however the replies
-/// interleave. A failed submission is settled in its group before that lane's
-/// next submission and is reported in `failed`.
+/// shard's acquisition was lost, or the scanner is stopping) every group stops,
+/// so nothing more is submitted. Each row belongs to exactly one group and each
+/// group visits a row once, so a timer is submitted at most once however the
+/// replies interleave. A failed submission is settled in its group before that
+/// lane's next submission and is reported in `failed`.
 async fn submit_due_page<R, A, F, Fut>(
     repo: &R,
     shard_id: Option<ShardId>,
@@ -481,7 +481,10 @@ pub(crate) async fn run_timer_scanner_with_submit<R, F, Fut>(
         .timer_wake
         .clone();
     let mut pass = TimerPass::new(config.scan_interval, clock.now());
-    loop {
+    // Checked before each wait as well as during it: a pass that gave up its read
+    // leaves that shard due at once, and the select below, which has no fixed
+    // order, could choose the elapsed wait over the cancellation.
+    while !cancel.is_cancelled() {
         let delay = pass.plan(&owner, clock.as_ref());
         tokio::select! {
             _ = cancel.cancelled() => break,
@@ -493,6 +496,7 @@ pub(crate) async fn run_timer_scanner_with_submit<R, F, Fut>(
             &owner,
             &config,
             clock.as_ref(),
+            &cancel,
             lane_count,
             &submit,
         )
@@ -578,12 +582,25 @@ impl TimerPass {
     }
 
     /// Consume the planned page work, retaining failed rows and unvisited continuation.
+    ///
+    /// Once `cancel` fires, nothing new begins: a storage read in progress is given
+    /// up, and the rest of a page already read is not submitted. Either could
+    /// wait on the store for as long as it is slow, and neither loses a timer,
+    /// because the shard stays due from a place at or before the rows it still
+    /// has. A submitted timer is waited for instead. Its lane owns the command
+    /// from the moment it accepts it and commits it whether or not anyone is
+    /// waiting, so leaving early would only hide the outcome and lose the
+    /// settlement of a refused row. If the process exits before the reply, the
+    /// commit either landed, which removed the timer's row in the same
+    /// transaction, or did not, and the row is still due for the shard's next
+    /// owner.
     pub(crate) async fn run_once<R, F, Fut>(
         &mut self,
         repo: &R,
         owner: &Arc<RwLock<ShardOwner>>,
         config: &TimerScannerConfig,
         clock: &dyn Clock,
+        cancel: &CancellationToken,
         lane_count: usize,
         submit: &F,
     ) where
@@ -627,15 +644,23 @@ impl TimerPass {
                 now,
                 time::Duration::try_from(config.scan_interval).unwrap_or(time::Duration::MAX),
             );
-            let rows = match repo
-                .list_due_timers_for_shard(
+            let read = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    // The deadline or rewind that made this shard due was
+                    // consumed above. Put it back, or its rows would wait for
+                    // the next full pass; the shards after it are still due.
+                    scan.next = Some(now);
+                    return;
+                }
+                read = repo.list_due_timers_for_shard(
                     *shard,
                     horizon,
                     scan.after.as_ref(),
                     config.max_timers_per_scan,
-                )
-                .await
-            {
+                ) => read,
+            };
+            let rows = match read {
                 Ok(rows) => rows,
                 Err(error) => {
                     tracing::warn!(?error, "timer look-ahead failed");
@@ -670,10 +695,11 @@ impl TimerPass {
                 lane_count,
                 now,
                 || {
-                    let active = owner
-                        .read()
-                        .expect("shard owner lock poisoned")
-                        .acquisition_active(acquisition);
+                    let active = !cancel.is_cancelled()
+                        && owner
+                            .read()
+                            .expect("shard owner lock poisoned")
+                            .acquisition_active(acquisition);
                     if active {
                         runtime_metrics::record_scanner_dispatched("timer", shard.0);
                     }
@@ -688,6 +714,14 @@ impl TimerPass {
             }
             if page.deleted > 0 {
                 runtime_metrics::record_scanner_stale_deleted("timer", shard.0, page.deleted);
+            }
+            if cancel.is_cancelled() {
+                // The cursor passed the whole page before its first submission,
+                // so it may be beyond rows that no lane was given. Start the
+                // shard again: a timer that fired has no row left to find.
+                scan.after = None;
+                scan.next = Some(now);
+                return;
             }
         }
     }

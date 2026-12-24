@@ -79,7 +79,8 @@ impl<R: RunRepository + 'static> RuntimePass<R> {
     /// Run one iteration; any admitted discovery or delivery remains owned.
     pub async fn run_once(&mut self) {
         let r = &self.runtime;
-        if r.runtime_shutdown.cancellation_token().is_cancelled() {
+        let cancel = r.runtime_shutdown.cancellation_token();
+        if cancel.is_cancelled() {
             return;
         }
         let (timer, workflow, activity) = &r.pass_configs;
@@ -91,6 +92,7 @@ impl<R: RunRepository + 'static> RuntimePass<R> {
                     &r.shard_owner,
                     timer,
                     r.clock.as_ref(),
+                    &cancel,
                     r.lanes.len(),
                     &|due, now| {
                         let lane =

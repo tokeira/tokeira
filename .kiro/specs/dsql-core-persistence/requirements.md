@@ -76,7 +76,7 @@ The `RunRepository` trait methods assigned to Feature 2 in the umbrella spec aud
 - **Shard_Lease**: Table tracking shard ownership with epoch fencing for single-writer guarantees. Read (not written) by this spec during commit fencing.
 - **CurrentExecutionConflictPolicy**: Enum controlling behavior when a Start command collides with an existing execution — `Reject` or `AllowAfterClose`.
 - **Codec**: The `tokeira-storage/src/dsql/codec.rs` module providing postcard-based `encode`/`decode` helpers for all BYTEA column types.
-- **DbClass**: Enumerated workload class (Control, Commit, Read, Projection, Maintenance) used for connection budget prioritization.
+- **DbClass**: Enumerated workload class (Control, Commit, Read, Projection, Maintenance), by which the connection director admits operations. Any class takes any free connection, and while every connection is in use the classes take turns ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
 
 ## Requirements
 

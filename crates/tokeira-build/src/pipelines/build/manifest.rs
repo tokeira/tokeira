@@ -310,7 +310,7 @@ mod tests {
             source_revision: "0123abcd0123abcd0123abcd0123abcd0123abcd".to_owned(),
             temporal_proto_version: "v1.62.11".to_owned(),
             temporal_server_compat: "1.31.0".to_owned(),
-            rust_toolchain: "1.99.1".to_owned(),
+            rust_toolchain: "1.100.1".to_owned(),
             source_tree_hash: "ab".repeat(32),
             feature_matrix_digest: "0123456789abcdef".to_owned(),
             sdk_matrix_digest: "fedcba9876543210".to_owned(),
@@ -329,7 +329,7 @@ mod tests {
                  TOKEIRA_SOURCE_REVISION=0123abcd0123abcd0123abcd0123abcd0123abcd\n\
                  TEMPORAL_PROTO_VERSION=v1.62.11\n\
                  TEMPORAL_SERVER_COMPAT=1.31.0\n\
-                 RUST_TOOLCHAIN=1.99.1\n\
+                 RUST_TOOLCHAIN=1.100.1\n\
                  SOURCE_TREE_HASH={}\n\
                  FEATURE_MATRIX_DIGEST=0123456789abcdef\n\
                  SDK_MATRIX_DIGEST=fedcba9876543210\n\

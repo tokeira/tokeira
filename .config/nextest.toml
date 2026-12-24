@@ -95,11 +95,15 @@ filter = 'test(=tests::discovered_selection_creates_and_checks_with_the_generate
 slow-timeout = { period = "120s", terminate-after = 10 }
 
 # The live DSQL suites (docs/testing/dsql-live-suites.md). On a new cluster the
-# first test that migrates applies the whole corpus and waits for every ASYNC
-# index build, about ten minutes, and the generated suites run hundreds of
-# transactions. The work is real, not a hang, so each test gets twenty minutes.
-# Live tests share one database, so they run one at a time and never retry.
+# first test that migrates applies the whole corpus one migration at a time,
+# waiting for each ASYNC index build to finish before the next starts. With the
+# current corpus that took 1,209 s, and it grows with every migration added; the
+# first test then does its own work, and the generated suites run hundreds of
+# transactions. The work is real, not a hang, so each test gets forty minutes:
+# about twice the measured migration, enough for run-to-run variation and more
+# migrations. A hang still shows as SLOW every two minutes. Live tests share one
+# database, so they run one at a time and never retry.
 [profile.dsql-live]
 retries = 0
 test-threads = 1
-slow-timeout = { period = "120s", terminate-after = 10 }
+slow-timeout = { period = "120s", terminate-after = 20 }

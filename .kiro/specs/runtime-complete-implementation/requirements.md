@@ -788,6 +788,6 @@ These criteria apply only to the separate start after an explicit storage size r
 #### Acceptance Criteria
 
 1. WHEN storage operations fail transiently, THE Runtime SHALL retry with bounded backoff before surfacing errors to callers.
-2. THE Runtime SHALL use classified DB permits (Control, Commit, Read, Projection, Maintenance) to prioritize critical operations under connection pressure.
-3. THE Runtime SHALL protect control traffic (lease renewal, fencing) above all other storage operations.
-4. THE Runtime SHALL allow projections and maintenance to fall behind under pressure without affecting workflow correctness.
+2. THE Runtime SHALL take every DB permit for a class (Control, Commit, Read, Projection, Maintenance), so that the classes take turns while every connection is in use ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
+3. THE Runtime SHALL give control traffic, such as lease renewals, the first turn of each round, and SHALL let a lease renewal wait for a connection until its lease ends ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.4, 12.5, 14.1).
+4. THE Runtime SHALL allow projections to fall behind under pressure without affecting workflow correctness, and SHALL keep a full turn for maintenance, which includes shard recovery ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 12.7, 12.9).

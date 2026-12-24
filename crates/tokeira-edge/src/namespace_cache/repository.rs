@@ -135,7 +135,11 @@ impl RepositoryBackedNamespaceCache {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = interval.tick() => {
-                        if let Err(error) = self.refresh_once().await {
+                        // A listing given up leaves the view as it was, so a
+                        // slow store never holds a stopping server here.
+                        if let Some(Err(error)) =
+                            cancel.run_until_cancelled(self.refresh_once()).await
+                        {
                             tracing::warn!(%error, "namespace registry refresh failed");
                         }
                     }

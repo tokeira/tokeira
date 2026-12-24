@@ -16,12 +16,12 @@ Target: move compose+DSQL from 5 wf/s to 50–100 wf/s at c=20 by eliminating ar
 - **vis_rollup**: The projection rollup table that maintains aggregate counters per (namespace_id, dimension, value).
 - **ProjectionWorker**: A background task that reads from the projection log and applies records to a `ProjectionSink`.
 - **ShardOwner**: The runtime component that tracks which shards the current node owns, with their epochs and lifecycle state.
-- **ConnectionDirector**: The DSQL connection pool manager that enforces class-based budgets (commit, read, projection, control, maintenance).
+- **ConnectionDirector**: The DSQL connection pool manager that admits each operation by its class (commit, read, projection, control, maintenance).
 - **partition_count**: The number of projection workers spawned at startup, each consuming one partition of the projection log.
 - **shard_count**: The number of logical shards used by the runtime lane to derive `execution_home_bundle()` and epoch-fenced commit routing.
 - **bundle_count**: Placement-controller routing metadata. It does not drive the current single-node lane commit routing path.
 - **Generic_Storage_Metrics**: The `tokeira_storage_repository_operation_total`, `tokeira_storage_commit_transition_duration_seconds`, `tokeira_storage_load_run_duration_seconds`, and `tokeira_storage_read_history_duration_seconds` metric families.
-- **Class_Permit**: A semaphore-based admission token from the ConnectionDirector that gates access to a pooled connection for a specific DbClass.
+- **Class_Permit**: An admission from the ConnectionDirector that lets an operation of a DbClass take a pooled connection.
 - **shard_lease**: The DSQL table that records bundle ownership with columns (shard_id, owner, epoch, expires_at). Used for fencing authority during takeover.
 
 ## Requirements
@@ -116,8 +116,8 @@ Target: move compose+DSQL from 5 wf/s to 50–100 wf/s at c=20 by eliminating ar
 1. WHEN an operation waits for a class permit from the ConnectionDirector, THE ConnectionDirector SHALL record `tokeira_dsql_class_permit_wait_duration_seconds` with a `class` label.
 2. THE ConnectionDirector SHALL maintain a `tokeira_dsql_pool_waiting` gauge that tracks the number of operations currently waiting for a class permit, labeled by `class`.
 3. THE ConnectionDirector SHALL be the sole path for acquiring DSQL connections on all DSQL code paths.
-4. THE ConnectionDirector SHALL NOT allow any projection path to bypass class budgets and acquire connections from the raw pool.
-5. THE ConnectionDirector SHALL guarantee that commit class budget is reserved exclusively for commit operations and cannot be consumed by projection operations.
+4. THE ConnectionDirector SHALL NOT allow any projection path to bypass class admission and acquire connections from the raw pool.
+5. WHEN a commit is the earliest waiter of its class, THE ConnectionDirector SHALL admit it before it admits a second projection operation, whatever number of projection operations wait ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.7).
 
 ### Requirement 8: Emit Generic Storage Metrics from DSQL Path
 

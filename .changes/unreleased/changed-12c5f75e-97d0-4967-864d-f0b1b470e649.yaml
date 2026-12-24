@@ -1,0 +1,5 @@
+kind: changed
+body: Tokeira's crates now require Rust 1.100 or newer.
+time: 2026-12-18T19:58:48+00:00
+custom:
+    Slice: 12c5f75e-97d0-4967-864d-f0b1b470e649

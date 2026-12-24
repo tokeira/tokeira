@@ -43,8 +43,17 @@ none, so the first call that waits for it makes one from the run's state (`Updat
 The lane tells the outcome to that entry as to any other, and the entry goes with its last waiting
 call. It holds no request: an accepted update needs none, and history delivers an update admitted by
 its own event. v1.32.0 makes an entry for every such update when it loads a run
-(`service/history/workflow/update/registry.go:189-218 @ v1.32.0`). Tokeira makes one only for a call
-that waits, because nothing else has a use for it.
+(`service/history/workflow/update/registry.go:189-218 @ v1.32.0`). Tokeira makes one only when it has
+a use: for a call that waits, and at the start of a workflow task whose history delivers the update.
+That second entry stays without a call until the update is decided. It marks the update as sent, so
+that a completion that ignores it rejects it (`speculative-wft` Requirement 9).
+
+An update of an existing run has its entry before the commit that admits it, so that the task which
+the commit schedules finds the request. The entry's hold (`Admission`) goes with the command into the
+lane, not with the call. The lane keeps the entry if the run has the update by then, from this
+command or an earlier one. Whatever else ends the command, also before it reaches the lane, gives the
+entry up and answers the calls attached to it. An entry that has gone in the meantime, and that a
+retry has made anew, isn't the command's to give up.
 
 Two races are closed there:
 - **The run changes before the entry is made.** The call reads the run again once it is attached.

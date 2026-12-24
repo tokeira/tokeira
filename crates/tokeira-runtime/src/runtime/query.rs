@@ -465,7 +465,7 @@ where
         let (wait_tx, wait) = self.update_registry.open_wait(run_key, &update_id);
         let update_name = update.update_name.clone();
         let input = update.input.clone().unwrap_or_default();
-        let created = self.update_registry.register(
+        let admission = self.update_registry.register_admission(
             self.home_for_identity(execution.namespace_id, &execution.workflow_id),
             run_key,
             update,
@@ -473,7 +473,7 @@ where
             wait_policy.clone(),
             wait_tx,
         );
-        if !created {
+        let Some(admission) = admission else {
             // Raced another caller registering the same id: our waiter is
             // attached to the shared entry; the other caller admits. The id is
             // known, so callbacks without a request id are refused as for any
@@ -493,11 +493,11 @@ where
                     wait,
                 )
                 .await;
-        }
+        };
 
         // The lane sets the held requests' sizes from the state it loads, just
         // before the kernel checks the update limits.
-        let command = Command::Update(UpdateRequest {
+        let command = UpdateRequest {
             update_id: update_id.clone(),
             update_name,
             input,
@@ -508,12 +508,14 @@ where
             in_flight_request_bytes: 0,
             readmit,
             callbacks_without_request_id,
-        });
+        };
 
-        let submit_result = self.submit(run_key, command).await;
+        // The registry entry follows the command, not this call: the lane keeps
+        // it only if the run has the update.
+        let submit_result = self.submit_update(run_key, command, admission).await;
         let commit_result = match submit_result {
             Ok(result) => result,
-            Err(error) if is_duplicate_update_reject(&error) => {
+            Err(error) if crate::update::is_duplicate_update(&error) => {
                 // Admission raced an earlier request for the same id that the
                 // snapshot pre-check missed. Our waiter is already attached;
                 // the earlier admission delivers the update. The id is known,
@@ -534,10 +536,7 @@ where
                     )
                     .await;
             }
-            Err(error) => {
-                self.update_registry.abandon(run_key, &update_id);
-                return Err(update_refusal(error));
-            }
+            Err(error) => return Err(update_refusal(error)),
         };
 
         // The update has been admitted (tracked in admitted_updates).
@@ -547,7 +546,6 @@ where
         match commit_result {
             CommitResult::Applied { .. } => {}
             CommitResult::Duplicate => {
-                self.update_registry.abandon(run_key, &update_id);
                 return self
                     .wait_for_update_stage(
                         run_key,
@@ -559,12 +557,10 @@ where
                     .await;
             }
             CommitResult::Conflict { reason } => {
-                self.update_registry.abandon(run_key, &update_id);
                 return Err(anyhow!("update commit conflicted: {reason}"));
             }
             CommitResult::CurrentExecutionConflict { .. } => {
                 // Unreachable for an update (not a zero-seq start).
-                self.update_registry.abandon(run_key, &update_id);
                 return Err(anyhow!(
                     "unexpected current-execution conflict on update commit"
                 ));
@@ -1254,15 +1250,6 @@ fn update_refusal(error: anyhow::Error) -> anyhow::Error {
         }
         _ => error,
     }
-}
-
-/// A kernel `DuplicateUpdateId` reject surfaced through the lane — the update
-/// id is already admitted or accepted on the run; the caller ATTACHES instead
-/// of erroring (`FindOrCreate` dedupe, registry.go:398-452 @ v1.31.0).
-fn is_duplicate_update_reject(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<crate::KernelRejected>()
-        .is_some_and(|rejected| matches!(rejected.0, tokeira_kernel::Reject::DuplicateUpdateId(_)))
 }
 
 #[cfg(test)]

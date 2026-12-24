@@ -338,6 +338,11 @@ event takes them.
    `errors_failures.go:18-25 @ v1.31.0`.)
 2. THE rejected update SHALL NOT be redelivered; invariant: no update remains Sent after a
    completed WFT.
+3. AN update that a `WorkflowExecutionUpdateAdmitted` event delivers, as after a reset, SHALL be Sent
+   from the start of the next WFT on, although no message carries it, so criteria 1 and 2 SHALL
+   apply to it (`update/registry.go:189-204`, `update/update.go:563-591 @ v1.32.0`). After its
+   rejection, the next request with its ID SHALL be admitted as a new update. Callbacks that come for
+   it while it is Sent SHALL be attached with its acceptance (`update/update.go:384-447 @ v1.32.0`).
 
 ### Requirement 10: Metrics (rider)
 

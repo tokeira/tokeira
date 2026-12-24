@@ -113,6 +113,27 @@ where
         .await
     }
 
+    /// Submit an update as [`submit`](Self::submit) does, with the hold on its
+    /// registry entry. Whatever ends this call, the entry stays only if the run
+    /// has the update.
+    pub(super) async fn submit_update(
+        &self,
+        run_key: RunKey,
+        update: tokeira_kernel::UpdateRequest,
+        admission: crate::update::Admission,
+    ) -> Result<CommitResult> {
+        self.submit_admitted(
+            run_key,
+            Command::Update(update),
+            false,
+            None,
+            Some(crate::lane::WorkflowCheck::Admission(admission)),
+            None,
+            None,
+        )
+        .await
+    }
+
     /// Preserve admission/cache lookup and carry owner validation into every lane attempt.
     pub(super) async fn submit_workflow_task_start(
         &self,

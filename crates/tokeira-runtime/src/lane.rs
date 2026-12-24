@@ -786,6 +786,10 @@ pub(crate) enum WorkflowCheck {
     /// The ID to record a signal under, once its own request ID has proved to be
     /// another request's in this run (`crate::signal_limits::signal_record_id`).
     SignalRecord(tokeira_types::RequestId),
+    /// The hold on the registry entry of the update to admit. The lane keeps the
+    /// entry if the run has the update by the end, and gives it up otherwise,
+    /// also when the caller has gone.
+    Admission(crate::update::Admission),
     /// Only inferred pins depend on a particular pre-merge run image.
     /// An eligible request can reactivate the committed target even if the
     /// mask selects only priority.
@@ -858,6 +862,7 @@ impl WorkflowCheck {
             // No loaded image answers this: the current run is another run's.
             Self::Create(_)
             | Self::SignalRecord(_)
+            | Self::Admission(_)
             | Self::Options {
                 inferred_at: None, ..
             } => Ok(()),
@@ -2176,7 +2181,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                         // Resolve the previous task before selecting an inline
                         // successor. Otherwise its freshly sent updates would
                         // be rejected as ignored by the previous worker.
-                        update_registry.commit_workflow_task(
+                        let started_task = update_registry.commit_workflow_task(
                             new_state,
                             &committed_command,
                             match &message.workflow_check {
@@ -2185,6 +2190,20 @@ async fn run_activation_with_cache<K, R, P, C>(
                             },
                             heartbeat_timed_out,
                         );
+                        if started_task && !new_state.history_admitted_updates.is_empty() {
+                            // These entries can stay without a caller, so none may be
+                            // made once the home's departure has cleared the others.
+                            // An active home is held as it was at the commit, as for
+                            // the close mark above.
+                            let owner = shard_owner.read().expect("shard_owner lock poisoned");
+                            if owner.is_active(shard_id) {
+                                update_registry.send_by_event(
+                                    shard_id,
+                                    message.run_key,
+                                    &new_state.history_admitted_updates,
+                                );
+                            }
+                        }
                         if new_state.closed_at.is_some() {
                             // The run is durably closed; tear down its in-memory
                             // timeout/update tracking so background scanners can't
@@ -2368,6 +2387,19 @@ async fn run_activation_with_cache<K, R, P, C>(
             );
             if let Some(sender) = message.replacement_reply {
                 let _ = sender.send(replacement_state);
+            }
+            if let Some(WorkflowCheck::Admission(admission)) = message.workflow_check {
+                let run_has_update = match &reply {
+                    Ok(result) => matches!(result, CommitResult::Applied { .. }),
+                    Err(error) => crate::update::is_duplicate_update(error),
+                };
+                if run_has_update {
+                    admission.keep();
+                } else {
+                    // Before the reply, so that the caller's next try finds no
+                    // entry and admits the update.
+                    drop(admission);
+                }
             }
             let _ = message.reply_tx.send(reply);
 

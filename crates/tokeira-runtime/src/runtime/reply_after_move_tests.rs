@@ -111,7 +111,9 @@ fn payloads(data: &str) -> Payloads {
 
 /// Start a run on `node` and return its workflow-task queue.
 async fn start<R: RunRepository + 'static>(node: &TokeiraRuntime<R>) -> QueueKey {
-    let start = start_request();
+    let mut start = start_request();
+    // A reset refuses a run whose key isn't its IDs'.
+    start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
     let queue = QueueKey {
         namespace_id: start.namespace_id,
         task_queue: start.task_queue.clone(),
@@ -1071,6 +1073,405 @@ async fn a_caller_of_a_failed_admission_is_told_to_ask_again() {
 
     let again = update_until(&node, &run, UpdateWaitPolicy::Admitted).await;
     assert_eq!(again.unwrap().stage, UpdateLifecycleStage::Admitted);
+}
+
+/// A run past its first workflow task on a node over `repo`.
+async fn idle_run_on(repo: &Arc<Repo>) -> (TokeiraRuntime<Repo>, QueueKey, StartedWorkflowTask) {
+    let node = node_on_repo(repo).await;
+    let queue = start(&node).await;
+    let run = workflow_task(&node, &queue).await;
+    node.complete_workflow_task(completion(&run, false))
+        .await
+        .unwrap();
+    (node, queue, run)
+}
+
+/// Let `calls` run until `steps` are done. None of them may end before.
+async fn meanwhile<T: std::fmt::Debug>(
+    calls: &mut [std::pin::Pin<Box<dyn Future<Output = T> + '_>>],
+    steps: impl Future<Output = ()>,
+) {
+    let mut steps = std::pin::pin!(steps);
+    let work = std::future::poll_fn(|context| {
+        for call in calls.iter_mut() {
+            if let std::task::Poll::Ready(answer) = call.as_mut().poll(context) {
+                panic!("a call has ended: {answer:?}");
+            }
+        }
+        steps.as_mut().poll(context)
+    });
+    in_time("the steps", work).await;
+}
+
+/// The worker's next task carries the update's request.
+async fn assert_worker_gets_the_update(
+    node: &TokeiraRuntime<Repo>,
+    queue: &QueueKey,
+    case: &str,
+) -> StartedWorkflowTask {
+    let task = workflow_task(node, queue).await;
+    let requests = node.pending_update_transports(task.run_key, false);
+    assert_eq!(requests, [update()], "{case}");
+    task
+}
+
+/// How an update isn't admitted.
+#[derive(Clone, Copy, Debug)]
+enum NotAdmitted {
+    /// The call ends before its command is in the lane.
+    LeftEarly,
+    /// The lane refuses the command.
+    Refused,
+    /// The store fails the commit.
+    CommitFailed,
+}
+
+/// The call that is to admit an update can end at any time, while others already
+/// wait for the update. If no one admits it, they are told to ask again, and the
+/// first who does so gets it admitted and delivered.
+#[tokio::test]
+async fn callers_learn_of_a_failed_admission_whose_caller_has_gone() {
+    for how in [
+        NotAdmitted::LeftEarly,
+        NotAdmitted::Refused,
+        NotAdmitted::CommitFailed,
+    ] {
+        let case = format!("{how:?}");
+        let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+        let (earlier, queue, run) = idle_run_on(&repo).await;
+        // A lane that hasn't seen the run reads it before it takes the command.
+        let node = match how {
+            NotAdmitted::LeftEarly => node_on_repo(&repo).await,
+            NotAdmitted::Refused | NotAdmitted::CommitFailed => earlier,
+        };
+        let lane = node.pick_lane(run.run_key);
+        // The kernel refuses callbacks without a request ID last of all.
+        let refused = matches!(how, NotAdmitted::Refused);
+        let first = node.update_workflow(
+            execution(&run),
+            update(),
+            request(),
+            Duration::seconds(30),
+            UpdateWaitPolicy::Completed,
+            0,
+            refused,
+        );
+        let mut calls: Vec<std::pin::Pin<Box<dyn Future<Output = _> + '_>>> = Vec::new();
+        let go_on = match how {
+            NotAdmitted::LeftEarly => {
+                let (looking, look) = repo.pause(Point::Load);
+                calls.push(Box::pin(first));
+                meanwhile(&mut calls, async { looking.await.unwrap() }).await;
+                let (submitting, submit) = repo.pause(Point::Load);
+                look.send(()).unwrap();
+                meanwhile(&mut calls, async { submitting.await.unwrap() }).await;
+                assert_eq!(lane.queued_depth() + lane.active_activations(), 0);
+                submit
+            }
+            NotAdmitted::Refused => {
+                let (storing, store) = repo.pause(Point::Commit);
+                let earlier = node.submit(run.run_key, signal());
+                tokio::select! {
+                    answer = earlier => panic!("{case}: {answer:?}"),
+                    paused = storing => paused.unwrap(),
+                }
+                calls.push(Box::pin(first));
+                let queued = async {
+                    while lane.queued_depth() == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                };
+                meanwhile(&mut calls, queued).await;
+                store
+            }
+            NotAdmitted::CommitFailed => {
+                let (storing, store) = repo.pause(Point::Commit);
+                calls.push(Box::pin(first));
+                meanwhile(&mut calls, async { storing.await.unwrap() }).await;
+                store
+            }
+        };
+        calls.push(Box::pin(send_update(&node, &run)));
+        meanwhile(&mut calls, until_callers_wait(&node, &run, 2)).await;
+
+        let second = calls.pop().unwrap();
+        drop(calls);
+        match how {
+            NotAdmitted::LeftEarly | NotAdmitted::CommitFailed => drop(go_on),
+            NotAdmitted::Refused => go_on.send(()).unwrap(),
+        }
+        let error = in_time(&case, second).await.expect_err(&case);
+        assert!(
+            error.is::<crate::UpdateAbortedByServer>(),
+            "{case}: {error:?}"
+        );
+        assert!(
+            !node.update_registry.contains(run.run_key, "update"),
+            "{case}"
+        );
+
+        let again = update_until(&node, &run, UpdateWaitPolicy::Admitted).await;
+        assert_eq!(again.unwrap().stage, UpdateLifecycleStage::Admitted);
+        assert_worker_gets_the_update(&node, &queue, &case).await;
+    }
+}
+
+/// An update that is admitted after its caller has gone reaches the worker all
+/// the same, and whoever else waits for it gets the outcome.
+#[tokio::test]
+async fn an_admitted_update_outlives_its_caller() {
+    for attached in [false, true] {
+        let case = format!("attached {attached}");
+        let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+        let (node, queue, run) = idle_run_on(&repo).await;
+        let (storing, store) = repo.pause(Point::Commit);
+        let mut calls: Vec<std::pin::Pin<Box<dyn Future<Output = _> + '_>>> =
+            vec![Box::pin(send_update(&node, &run))];
+        meanwhile(&mut calls, async { storing.await.unwrap() }).await;
+        if attached {
+            calls.push(Box::pin(send_update(&node, &run)));
+            meanwhile(&mut calls, until_callers_wait(&node, &run, 2)).await;
+        }
+        drop(calls.remove(0));
+        store.send(()).unwrap();
+
+        let steps = async {
+            let task = assert_worker_gets_the_update(&node, &queue, &case).await;
+            let mut reply = completion(&task, false);
+            reply.commands = vec![update_accepted(), update_completed()];
+            node.complete_workflow_task(reply).await.unwrap();
+        };
+        let answer = match calls.pop() {
+            Some(second) => {
+                let both = async { tokio::join!(second, steps) };
+                in_time(&case, both).await.0
+            }
+            None => {
+                steps.await;
+                in_time(&case, send_update(&node, &run)).await
+            }
+        };
+        assert_update_completed(&answer.unwrap().outcome.expect(&case), &case);
+        assert!(
+            !node.update_registry.contains(run.run_key, "update"),
+            "{case}"
+        );
+    }
+}
+
+/// The run can get an update between a caller's look at it and the caller's own
+/// command, which the lane then refuses as a duplicate. The entry stays: when
+/// the home has left and come back since, the request in it is the only one.
+#[tokio::test]
+async fn a_duplicate_admission_leaves_the_callers_entry() {
+    let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+    let (node, queue, run) = idle_run_on(&repo).await;
+    let home = node.home_for_identity(run.origin.namespace_id, &run.workflow_id);
+    let (looked, go_on) = repo.pause(Point::Loaded);
+    let steps = async {
+        looked.await.unwrap();
+        update_until(&node, &run, UpdateWaitPolicy::Admitted)
+            .await
+            .unwrap();
+        node.update_registry.clear_shard(home);
+        go_on.send(()).unwrap();
+        until_callers_wait(&node, &run, 1).await;
+        let task = assert_worker_gets_the_update(&node, &queue, "a duplicate").await;
+        let mut reply = completion(&task, false);
+        reply.commands = vec![update_accepted(), update_completed()];
+        node.complete_workflow_task(reply).await.unwrap();
+    };
+    let asked = async { tokio::join!(send_update(&node, &run), steps) };
+    let (answer, ()) = in_time("a duplicate", asked).await;
+    assert_update_completed(&answer.unwrap().outcome.unwrap(), "a duplicate");
+}
+
+/// Reset a run to a point before its update. The new run holds the update as
+/// admitted, and an event of its history delivers it.
+async fn reset_run_with_an_update<R: RunRepository + 'static>(
+    node: &TokeiraRuntime<R>,
+) -> (QueueKey, StartedWorkflowTask) {
+    let queue = start(node).await;
+    let mut run = workflow_task(node, &queue).await;
+    node.complete_workflow_task(completion(&run, false))
+        .await
+        .unwrap();
+    accept_update(node, &queue, &run).await;
+    let run_id = RunId::new();
+    let reset = tokeira_kernel::ResetRequest {
+        // The first task's completion, before the update's acceptance.
+        fork_event_id: 4,
+        new_run_id: run_id,
+        reapply_exclude_signal: false,
+        reapply_exclude_update: false,
+        reapply_exclude_nexus: false,
+        reapply_exclude_all: false,
+        post_reset_versioning_overrides: Vec::new(),
+        expected_current_run_key: None,
+        reason: "reset".into(),
+        request: RequestContext {
+            request_id: RequestId("reset".into()),
+            ..request()
+        },
+        now: OffsetDateTime::now_utc(),
+    };
+    Box::pin(node.reset_workflow(execution(&run), reset))
+        .await
+        .unwrap();
+    run.run_id = run_id;
+    run.run_key = RunKey::derive(run.origin.namespace_id, &run.workflow_id, run_id);
+    (queue, run)
+}
+
+/// A worker that completes a task without a word about an update that the task's
+/// history delivered has ignored it. The update is rejected and its callers are
+/// told, as for an update that a message carried. A heartbeat rejects nothing
+/// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:222-262,
+/// service/history/workflow/update/update.go:563-591 @ v1.32.0).
+#[tokio::test]
+async fn an_ignored_update_from_the_history_is_rejected() {
+    /// When a caller asks for the update.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Asks {
+        BeforeTheTask,
+        DuringTheTask,
+        /// During the task, and the caller leaves before the task is done.
+        AndLeaves,
+    }
+    for asks in [Asks::BeforeTheTask, Asks::DuringTheTask, Asks::AndLeaves] {
+        let case = format!("{asks:?}");
+        let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+        let node = node_on_repo(&repo).await;
+        let (queue, run) = reset_run_with_an_update(&node).await;
+        let held = async || match repo.load_run(run.run_key).await.unwrap() {
+            LoadedRun::Existing(state) => state.admitted_updates.contains("update"),
+            other => panic!("the run: {other:?}"),
+        };
+        let mut calls: Vec<std::pin::Pin<Box<dyn Future<Output = _> + '_>>> =
+            vec![Box::pin(send_update(&node, &run))];
+        if asks == Asks::BeforeTheTask {
+            meanwhile(&mut calls, until_callers_wait(&node, &run, 1)).await;
+        }
+        let task = workflow_task(&node, &queue).await;
+        assert_eq!(task.run_key, run.run_key, "{case}");
+        assert!(
+            node.pending_update_transports(run.run_key, false)
+                .is_empty()
+        );
+        meanwhile(&mut calls, until_callers_wait(&node, &run, 1)).await;
+
+        let mut heartbeat = completion(&task, false);
+        heartbeat.force_new_workflow_task = true;
+        node.complete_workflow_task(heartbeat).await.unwrap();
+        assert!(held().await, "{case}");
+        let task = workflow_task(&node, &queue).await;
+        if asks == Asks::AndLeaves {
+            calls.clear();
+        }
+        node.complete_workflow_task(completion(&task, false))
+            .await
+            .unwrap();
+        assert!(!held().await, "{case}");
+        assert!(
+            !node.update_registry.contains(run.run_key, "update"),
+            "{case}"
+        );
+        if let Some(call) = calls.pop() {
+            let answer = in_time(&case, call).await.expect(&case);
+            assert_eq!(answer.stage, UpdateLifecycleStage::Completed, "{case}");
+            let outcome = answer.outcome.expect(&case);
+            assert_eq!(outcome, crate::UpdateOutcome::RejectedUnprocessed, "{case}");
+        }
+
+        // The next request is a new update, which a message carries.
+        update_until(&node, &run, UpdateWaitPolicy::Admitted)
+            .await
+            .unwrap();
+        assert_worker_gets_the_update(&node, &queue, &case).await;
+    }
+}
+
+/// An update from the history that the worker does process leaves no entry behind.
+#[tokio::test]
+async fn a_processed_update_from_the_history_leaves_no_entry() {
+    let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+    let node = node_on_repo(&repo).await;
+    let (queue, run) = reset_run_with_an_update(&node).await;
+    let steps = async {
+        reply_with(&node, &queue, update_accepted()).await;
+        assert!(node.update_registry.contains(run.run_key, "update"));
+        node.submit(run.run_key, signal()).await.unwrap();
+        reply_with(&node, &queue, update_completed()).await;
+    };
+    let asked = async { tokio::join!(send_update(&node, &run), steps) };
+    let (answer, ()) = in_time("the update", asked).await;
+    assert_update_completed(&answer.unwrap().outcome.unwrap(), "the update");
+    assert!(!node.update_registry.contains(run.run_key, "update"));
+}
+
+/// Callbacks that come for an update after a task's history has delivered it wait
+/// for its acceptance, as they do when a message has delivered it
+/// (`AttachCallbacks`, service/history/workflow/update/update.go:384-433 @ v1.32.0).
+#[tokio::test]
+async fn callbacks_for_an_update_from_the_history_are_attached_with_its_acceptance() {
+    let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+    let node = node_on_repo(&repo).await;
+    let (queue, run) = reset_run_with_an_update(&node).await;
+    let task = workflow_task(&node, &queue).await;
+    let mut attaching = update();
+    attaching.request_id = "attached".into();
+    attaching.completion_callbacks = vec![b"callback".to_vec()];
+    let again = RequestContext {
+        request_id: RequestId("attached".into()),
+        ..request()
+    };
+    let (timeout, stage) = (Duration::seconds(30), UpdateWaitPolicy::Admitted);
+    node.update_workflow(execution(&run), attaching, again, timeout, stage, 0, false)
+        .await
+        .unwrap();
+    let attached = async || {
+        let history = repo.read_history_to_end(run.run_key, 0).await.unwrap();
+        count(&history, |kind| {
+            matches!(
+                kind,
+                HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
+            )
+        })
+    };
+    assert_eq!(attached().await, 0);
+    let mut reply = completion(&task, false);
+    reply.commands = vec![update_accepted()];
+    node.complete_workflow_task(reply).await.unwrap();
+    assert_eq!(attached().await, 1);
+}
+
+/// A task that starts while the home leaves makes no entry for the updates in its
+/// history: the node's entries have been cleared by then, and nothing would clear
+/// this one.
+#[tokio::test]
+async fn a_task_started_while_the_home_leaves_makes_no_entry() {
+    for leaves in [false, true] {
+        let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+        let node = node_on_repo(&repo).await;
+        let (queue, run) = reset_run_with_an_update(&node).await;
+        let home = node.home_for_identity(run.origin.namespace_id, &run.workflow_id);
+
+        let (committed, go_on) = repo.pause(Point::Committed);
+        let steps = async {
+            committed.await.unwrap();
+            if leaves {
+                node.shard_owner.write().unwrap().mark_draining(home);
+                node.update_registry.clear_shard(home);
+            }
+            go_on.send(()).unwrap();
+        };
+        let polled = node.poll_workflow_task(queue.clone(), worker(), WAIT);
+        let _ = tokio::join!(polled, steps);
+        assert_eq!(
+            node.update_registry.contains(run.run_key, "update"),
+            !leaves
+        );
+    }
 }
 
 fn close() -> WorkflowCommand {

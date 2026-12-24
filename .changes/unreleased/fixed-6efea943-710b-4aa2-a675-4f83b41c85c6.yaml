@@ -1,0 +1,5 @@
+kind: fixed
+body: An update whose first caller leaves before it is admitted no longer keeps every later call with its ID waiting in vain.
+time: 2026-12-24T00:00:00+00:00
+custom:
+    Slice: 6efea943-710b-4aa2-a675-4f83b41c85c6

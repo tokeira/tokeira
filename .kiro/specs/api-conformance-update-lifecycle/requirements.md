@@ -154,9 +154,13 @@ Temporal.
    (`NewRegistry`, `service/history/workflow/update/registry.go:189-218 @ v1.32.0`). A server that
    doesn't hold the shard SHALL refuse such a call as `NotShardOwner`.
 8. WHEN a call attaches to an update that another call is still admitting, and the admission fails,
-   THE attached call SHALL answer `UNAVAILABLE`, `workflow update was aborted`. Its retry admits the
-   update. v1.32.0 lets no call attach before then, because it creates and admits an update under one
-   hold of the workflow's lock (`service/history/api/updateworkflow/api.go:161-166 @ v1.32.0`).
+   THE attached call SHALL answer `UNAVAILABLE`, `workflow update was aborted`, and its retry SHALL
+   admit the update. This SHALL hold also when the admitting call has ended before, for example at
+   its client's deadline. v1.32.0 lets no call attach before then, because it creates and admits an
+   update under one hold of the workflow's lock
+   (`service/history/api/updateworkflow/api.go:161-166 @ v1.32.0`).
+9. WHEN an update is admitted after the call that sent it has ended, THE update SHALL still reach the
+   worker, and every call that waits for it SHALL get its outcome.
 
 ### Requirement 3: Poll Update Consistency
 

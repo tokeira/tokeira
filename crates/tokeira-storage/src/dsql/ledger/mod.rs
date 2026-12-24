@@ -41,7 +41,7 @@ mod policy_tests;
 #[cfg(test)]
 mod store_tests;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::{
     fmt,
@@ -49,6 +49,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use rand::Rng;
 use tokio::{
     runtime::Handle,
     sync::{Mutex as AsyncMutex, watch},
@@ -89,6 +90,14 @@ use crate::metrics;
 /// normally answers in a few hundred milliseconds; this bounds what a Service
 /// Quotas endpoint out of reach adds to a node's start.
 const QUOTA_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often a node that leaves asks the store to take it out, and the longest
+/// pause after the first refusal; the longest doubles with each refusal. Every
+/// departure writes the one count item, so nodes that stop together refuse each
+/// other, and a pause of random length parts them. The pauses come to 3.1 s at
+/// most, inside the five seconds that a stopping node gives its departure.
+const LEAVE_ATTEMPTS: u32 = 6;
+const LEAVE_PAUSE: Duration = Duration::from_millis(100);
 
 /// A probe's connect must end within this, or it counts as unanswered.
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_micros(PROBE_TIMEOUT_US as u64);
@@ -469,8 +478,13 @@ impl Ledger {
     /// Remove this node's entry and release its allocation, as a process does
     /// when it stops, so the fleet need not wait for the entry to lapse. The
     /// node stays away for good.
-    pub(crate) async fn leave(&self) {
-        self.shared.leave().await;
+    ///
+    /// Returns whether the entry is gone. The store refuses a departure that
+    /// meets another write, so this asks a few times, pausing in between;
+    /// `false` means that it refused every time. A store that fails is not
+    /// asked again: its client has already retried what can be retried.
+    pub(crate) async fn leave(&self) -> Result<bool, LedgerStoreError> {
+        self.shared.leave().await
     }
 }
 
@@ -1483,13 +1497,15 @@ impl Shared {
         allocated
     }
 
-    async fn leave(&self) {
+    async fn leave(&self) -> Result<bool, LedgerStoreError> {
+        // Held through the pauses too: nothing renews the entry or moves the
+        // allocation meanwhile, so every try asks for what the store holds.
         let _allocating = self.allocating.lock().await;
         let sweep = {
             let mut state = self.lock();
             state.left = true;
             if !state.registered {
-                return;
+                return Ok(true);
             }
             Sweep {
                 shard: shard_of(self.node),
@@ -1500,12 +1516,22 @@ impl Shared {
                 release: state.allocation,
             }
         };
-        if let Ok(true) = self.store.sweep(&sweep).await {
-            let mut state = self.lock();
-            state.registered = false;
-            state.allocation = 0;
-            state.release = 0;
+        let mut longest = LEAVE_PAUSE;
+        for attempt in 1..=LEAVE_ATTEMPTS {
+            if self.store.sweep(&sweep).await? {
+                let mut state = self.lock();
+                state.registered = false;
+                state.allocation = 0;
+                state.release = 0;
+                return Ok(true);
+            }
+            if attempt < LEAVE_ATTEMPTS {
+                let pause = rand::thread_rng().gen_range(Duration::ZERO..=longest);
+                tokio::time::sleep(pause).await;
+                longest *= 2;
+            }
         }
+        Ok(false)
     }
 }
 

@@ -20,6 +20,7 @@ use async_trait::async_trait;
 use proptest::prelude::*;
 use sqlx::PgConnection;
 use tokio::sync::watch;
+use tracing_subscriber::layer::SubscriberExt;
 
 use super::{fake_server::FakeServer, *};
 use crate::{
@@ -35,6 +36,7 @@ use crate::{
                 rate::{RateField, RateItem},
             },
             store::{InProcessLedgerStore, LedgerStore, LedgerStoreError, Snapshot, Written},
+            tests::Warnings,
         },
         quota::TestQuota,
     },
@@ -77,11 +79,14 @@ impl Watch {
 }
 
 /// The in-process ledger store, whose answers to bookings and to a node that
-/// leaves can be held back.
+/// leaves can be held back, and which can refuse a node that leaves.
 #[derive(Debug)]
 struct SlowStore {
     store: InProcessLedgerStore,
     held_back: watch::Sender<bool>,
+    /// How many more times to refuse a node that leaves, as DynamoDB does while
+    /// another node writes the same item.
+    refusals: AtomicUsize,
     /// Bookings that wait for their answer.
     asking: watch::Sender<usize>,
     watch: Arc<Watch>,
@@ -92,6 +97,7 @@ impl SlowStore {
         Arc::new(Self {
             store: InProcessLedgerStore::default(),
             held_back: watch::Sender::new(false),
+            refusals: AtomicUsize::new(0),
             asking: watch::Sender::new(0),
             watch: Arc::clone(watch),
         })
@@ -164,6 +170,11 @@ impl LedgerStore for SlowStore {
 
     async fn sweep(&self, sweep: &Sweep) -> Result<bool, LedgerStoreError> {
         self.until_it_answers().await;
+        let left = self.refusals.load(Ordering::SeqCst);
+        if left > 0 {
+            self.refusals.store(left - 1, Ordering::SeqCst);
+            return Ok(false);
+        }
         self.store.sweep(sweep).await
     }
 }
@@ -347,18 +358,80 @@ async fn a_node_that_stops_leaves_the_ledger() {
     );
 }
 
+/// Stop `node`, which must succeed; return how long that took and the warnings
+/// it logged.
+async fn stopped(node: Node) -> (Duration, Vec<String>) {
+    let director = DsqlConnectionDirector::start(node.reservoir).unwrap();
+    let warnings = Warnings::default();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+    let started = tokio::time::Instant::now();
+    let stopped = tokio::time::timeout(Duration::from_secs(60), director.shutdown()).await;
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+    (started.elapsed(), warnings.messages())
+}
+
+#[tokio::test]
+async fn a_node_whose_departure_is_refused_once_still_leaves() {
+    let node = filled_node(MOST, time::Duration::minutes(50)).await;
+    let store = Arc::clone(&node.store);
+    store.refusals.store(1, Ordering::SeqCst);
+    let (_, warnings) = stopped(node).await;
+    assert_eq!(warnings, Vec::<String>::new());
+    let left = store.read().await.unwrap();
+    assert_eq!(left.entries().count(), 0);
+    assert_eq!(
+        left.count.get(CountField::Unallocated),
+        left.count.get(CountField::Ceiling)
+    );
+}
+
+/// The one warning of a node that stops and stays in the ledger.
+fn assert_says_it_stayed(warnings: &[String]) {
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("stopped without leaving the DSQL connection ledger"),
+        "{warnings:?}"
+    );
+}
+
 /// A ledger's table that doesn't answer holds a stop up for five seconds, not
 /// for as long as it is silent.
 #[tokio::test]
 async fn a_node_stops_though_the_ledger_does_not_answer() {
     let node = filled_node(MOST, time::Duration::minutes(50)).await;
-    node.store.hold_answers_back();
-    let director = DsqlConnectionDirector::start(node.reservoir).unwrap();
-    let started = tokio::time::Instant::now();
-    let stopped = tokio::time::timeout(Duration::from_secs(60), director.shutdown()).await;
-    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
-    assert_eq!(started.elapsed().as_secs(), 5);
-    assert_eq!(node.store.read().await.unwrap().entries().count(), 1);
+    let store = Arc::clone(&node.store);
+    store.hold_answers_back();
+    let (took, warnings) = stopped(node).await;
+    assert_eq!(took.as_secs(), 5);
+    assert_says_it_stayed(&warnings);
+    assert_eq!(store.read().await.unwrap().entries().count(), 1);
+}
+
+#[tokio::test]
+async fn a_node_stops_though_the_ledger_always_refuses() {
+    let node = filled_node(MOST, time::Duration::minutes(50)).await;
+    let store = Arc::clone(&node.store);
+    store.refusals.store(usize::MAX, Ordering::SeqCst);
+    let (took, warnings) = stopped(node).await;
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_says_it_stayed(&warnings);
+    assert!(
+        store.refusals.load(Ordering::SeqCst) < usize::MAX - 1,
+        "asked only once"
+    );
+    assert_eq!(store.read().await.unwrap().entries().count(), 1);
+}
+
+#[tokio::test]
+async fn a_node_stops_though_the_ledger_fails() {
+    let node = filled_node(MOST, time::Duration::minutes(50)).await;
+    let store = Arc::clone(&node.store);
+    store.store.set_failing(true);
+    let (_, warnings) = stopped(node).await;
+    assert_says_it_stayed(&warnings);
+    store.store.set_failing(false);
+    assert_eq!(store.read().await.unwrap().entries().count(), 1);
 }
 
 /// One thread takes places and gives them up unopened while another reads the

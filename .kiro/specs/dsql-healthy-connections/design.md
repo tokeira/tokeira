@@ -247,8 +247,10 @@ to it at the next refresh.
 
 When the process stops, `leave()` removes the node's entry and releases its allocation in one transaction,
 as a lapse sweep does, so the fleet need not wait for the entry to lapse. A node that left never registers
-again, whatever its refresh loop still does. A fleet node gives `leave()` 5 s, since an entry that stays behind
-lapses by itself.
+again, whatever its refresh loop still does. The table refuses a departure that meets another write to the
+count item, as those of nodes that stop together do, so `leave()` asks up to six times, with growing random
+pauses. A fleet node gives it 5 s in all, since an entry that stays behind lapses by itself, and logs one warning
+if the entry stays.
 
 **Which store an engine uses** (Requirements 5.2, 5.3):
 

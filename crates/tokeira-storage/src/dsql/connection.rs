@@ -46,8 +46,8 @@ const LEAK_SUSPECT_AFTER: StdDuration = StdDuration::from_secs(30);
 const LEAK_SCAN_INTERVAL: StdDuration = StdDuration::from_secs(5);
 const EMBEDDED_SHUTDOWN_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 /// How long a fleet node that stops waits for the ledger's table to take its
-/// entry out. An entry that stays behind lapses by itself, so a table that
-/// doesn't answer must not hold up the exit.
+/// entry out, every try included. An entry that stays behind lapses by itself,
+/// so a table that doesn't answer must not hold up the exit.
 const LEAVE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 const CLASS_BUDGET_PRESSURE_AFTER: StdDuration = StdDuration::from_secs(5);
 const CLASS_BUDGET_WARNING_COOLDOWN: StdDuration = StdDuration::from_secs(60);
@@ -820,17 +820,19 @@ impl DsqlConnectionDirector {
         // on a node that holds its starting connections would never end.
         self.admission.close();
         self.stop_tasks();
-        match tokio::time::timeout(LEAVE_TIMEOUT, self.reservoir.shutdown()).await {
-            Ok(stopped) => stopped,
-            Err(_) => {
-                tracing::warn!(
-                    timeout_seconds = LEAVE_TIMEOUT.as_secs(),
-                    "the DSQL connection ledger's table did not answer while this node stopped, \
-                     so the other nodes can use its allocation only once its entry lapses"
-                );
-                Ok(())
-            }
-        }
+        let reason = match tokio::time::timeout(LEAVE_TIMEOUT, self.reservoir.shutdown()).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => format!("no answer within {LEAVE_TIMEOUT:?}"),
+        };
+        // Not an error of the stop: the node is out of the way either way, and
+        // its entry lapses.
+        tracing::warn!(
+            reason,
+            "this node stopped without leaving the DSQL connection ledger, so the other nodes can \
+             use its allocation only once its entry lapses"
+        );
+        Ok(())
     }
 
     /// Close admission, drain the connections checked out, and leave the
@@ -871,11 +873,14 @@ impl DsqlConnectionDirector {
         if now >= deadline {
             bail!("timed out shutting down embedded DSQL connection resources");
         }
+        // An embedded engine's ledger is in its own memory, so an entry that
+        // stays there keeps nothing from anyone.
         tokio::time::timeout(
             deadline.saturating_duration_since(now),
             self.reservoir.leave(),
         )
         .await
+        .map(drop)
         .map_err(|_| anyhow::anyhow!("timed out shutting down embedded DSQL resources"))
     }
 

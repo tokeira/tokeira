@@ -74,8 +74,10 @@ pub(crate) async fn serve_until_stopped(
             (&mut server_task).await
         }
     };
-    // Not returned early: a server that failed or panicked leaves the same
-    // claim and connections behind as one that drained.
+    // Not returned early: a server that failed leaves the same claim and
+    // connections behind as one that drained, and so does one that panicked in
+    // a build that unwinds. The release profile aborts, so there a panic ends
+    // the process before this point.
     let served = ended
         .context("tokeirad server task panicked")
         .and_then(|served| served.context("tokeirad server task returned an error"));

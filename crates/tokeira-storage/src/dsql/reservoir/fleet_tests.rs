@@ -1067,7 +1067,7 @@ async fn the_fleet_stays_within_the_ceiling_as_nodes_come_and_go() {
         let going = size / 5;
         for (gone, node) in nodes.drain(..going).enumerate() {
             if gone % 2 == 0 {
-                node.ledger.leave().await;
+                assert!(node.ledger.leave().await.unwrap());
             }
         }
         for index in size..size + going {
@@ -1170,7 +1170,7 @@ async fn demand_takes_only_spare_connections_and_never_one_in_use() {
         // Then one node leaves, and the connections it held are spare.
         for second in 0..180 {
             if second == 90 {
-                nodes.pop().unwrap().ledger.leave().await;
+                assert!(nodes.pop().unwrap().ledger.leave().await.unwrap());
                 earlier.pop();
             }
             tokio::time::sleep(Duration::from_secs(1)).await;

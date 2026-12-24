@@ -4,7 +4,7 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -80,14 +80,20 @@ fn usage(held: u32, in_use: u32) -> NodeUse {
 /// A store whose rate item another node changes just before each of this
 /// node's first `races` rate updates: alternately one busy and one idle
 /// arrival time, so every condition this node planned from the last answer
-/// fails.
+/// fails. A sweep takes [`SWEEP_LATENCY`], and one that comes while another is
+/// under way is refused, as DynamoDB refuses a transaction on an item that
+/// another is writing.
 #[derive(Debug)]
 struct Racing {
     inner: InProcessLedgerStore,
     clock: Arc<dyn WallClock>,
     races: usize,
     updates: AtomicUsize,
+    sweeping: AtomicBool,
+    refused_sweeps: AtomicUsize,
 }
+
+const SWEEP_LATENCY: Duration = Duration::from_millis(5);
 
 impl Racing {
     fn new(clock: &Arc<dyn WallClock>, races: usize) -> Arc<Self> {
@@ -96,6 +102,8 @@ impl Racing {
             clock: Arc::clone(clock),
             races,
             updates: AtomicUsize::new(0),
+            sweeping: AtomicBool::new(false),
+            refused_sweeps: AtomicUsize::new(0),
         })
     }
 }
@@ -146,16 +154,23 @@ impl LedgerStore for Racing {
     }
 
     async fn sweep(&self, sweep: &Sweep) -> Result<bool, LedgerStoreError> {
-        self.inner.sweep(sweep).await
+        if self.sweeping.swap(true, Ordering::AcqRel) {
+            self.refused_sweeps.fetch_add(1, Ordering::AcqRel);
+            return Ok(false);
+        }
+        sleep(SWEEP_LATENCY).await;
+        let swept = self.inner.sweep(sweep).await;
+        self.sweeping.store(false, Ordering::Release);
+        swept
     }
 }
 
 /// The messages of the warnings logged while it is the default subscriber.
 #[derive(Clone, Debug, Default)]
-struct Warnings(Arc<Mutex<Vec<String>>>);
+pub(in crate::dsql) struct Warnings(Arc<Mutex<Vec<String>>>);
 
 impl Warnings {
-    fn messages(&self) -> Vec<String> {
+    pub(in crate::dsql) fn messages(&self) -> Vec<String> {
         self.0.lock().unwrap().clone()
     }
 }
@@ -438,7 +453,7 @@ async fn the_view_follows_every_refresh_and_allocation_moves_to_a_new_nodes_fair
     assert_eq!(count.get(CountField::Unallocated), 0);
 
     // Leaving releases the second node's allocation at once.
-    second.leave().await;
+    assert!(second.leave().await.unwrap());
     assert_eq!(
         store
             .read()
@@ -453,4 +468,27 @@ async fn the_view_follows_every_refresh_and_allocation_moves_to_a_new_nodes_fair
     // Its own refreshes go on until its process ends, and don't put it back.
     after_refreshes(3).await;
     assert_eq!(view.borrow().nodes, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_nodes_that_leave_at_once_both_leave() {
+    let clock = clock();
+    let store = Racing::new(&clock, 0);
+    let first = start(store.clone(), Arc::clone(&clock)).await;
+    let second = start(store.clone(), clock).await;
+    after_refreshes(3).await;
+    assert_eq!(store.read().await.unwrap().entries().count(), 2);
+
+    let left = tokio::join!(first.leave(), second.leave());
+    assert!(matches!(left, (Ok(true), Ok(true))), "{left:?}");
+    assert!(
+        store.refused_sweeps.load(Ordering::Acquire) > 0,
+        "the departures never met"
+    );
+    let after = store.read().await.unwrap();
+    assert_eq!(after.entries().count(), 0);
+    assert_eq!(
+        after.count.get(CountField::Unallocated),
+        after.count.get(CountField::Ceiling)
+    );
 }

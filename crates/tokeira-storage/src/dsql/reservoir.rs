@@ -65,7 +65,7 @@ use std::{
     time::{Duration as StdDuration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use sqlx::{Connection, Executor, PgConnection};
 use tokeira_observability::OutcomeLabel;
 use tokio::{
@@ -1280,21 +1280,29 @@ impl Reservoir {
     }
 
     /// Leave the fleet's ledger, releasing this node's allocation at once
-    /// rather than when its entry lapses.
-    pub(crate) async fn leave(&self) {
+    /// rather than when its entry lapses. An error means that the entry may
+    /// still be there.
+    pub(crate) async fn leave(&self) -> Result<()> {
         if let Some(ledger) = &self.ledger {
-            ledger.leave().await;
+            ensure!(
+                ledger.leave().await?,
+                "the DSQL connection ledger refused every try to take this node out, as it does \
+                 while other nodes write to it"
+            );
         }
+        Ok(())
     }
 
     /// Stop the reservoir and leave the fleet's ledger. Connections still
     /// checked out close as their permits drop; the process stopping closes
     /// any left moments later, well inside the margin the fleet ceiling keeps
     /// below the cluster's limit.
+    ///
+    /// The reservoir has stopped even when this returns an error, which says
+    /// why the node may still be in the ledger.
     pub async fn shutdown(&self) -> Result<()> {
         self.begin_shutdown();
-        self.leave().await;
-        Ok(())
+        self.leave().await
     }
 
     fn abort_tasks(&self) {

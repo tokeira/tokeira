@@ -2805,9 +2805,9 @@ fn warn_retired_conn_lease_table(config: &TokeiraConfig) -> bool {
 /// Parses `TokeiraConfig` from the CLI arguments, handles `--dump-config`, and
 /// serves the gRPC stack on `infrastructure.network.grpc_addr` until ctrl-C
 /// or SIGTERM, then drains gracefully: in-flight requests finish, background
-/// work is cancelled, and before exit a DSQL node releases its owner claim and
-/// shuts its connections down, while an in-memory node with a snapshot policy
-/// persists the final consistent cut.
+/// work is cancelled, and before exit a DSQL node shuts its connections down,
+/// after releasing its owner claim if it runs without a controller, while an
+/// in-memory node with a snapshot policy persists the final consistent cut.
 pub async fn run_from_cli(cli: Cli) -> Result<()> {
     run_from_cli_with_extensions(cli, ChasmExtensions::default()).await
 }

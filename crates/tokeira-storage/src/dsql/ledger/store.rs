@@ -144,8 +144,10 @@ pub(crate) trait LedgerStore: fmt::Debug + Send + Sync {
     /// Apply a change to the entry's shard item; report whether it applied.
     async fn update_entry(&self, change: EntryUpdate) -> Result<bool, LedgerStoreError>;
 
-    /// Remove a lapsed entry and release its allocation, both or neither;
-    /// report whether they applied.
+    /// Remove an entry that lapsed or whose node leaves, and release its
+    /// allocation, both or neither; report whether they applied. A shared store
+    /// also refuses a sweep that meets another write to either item, so a
+    /// refusal doesn't mean that the entry is gone or renewed.
     async fn sweep(&self, sweep: &Sweep) -> Result<bool, LedgerStoreError>;
 }
 

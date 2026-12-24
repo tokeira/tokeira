@@ -794,7 +794,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 5.5, 5.6, 21.1_
   - [x] 25.13 Answer that the run is missing whichever read of a call it is deleted before,
     and count an item of a batch that meets such a run as complete.
-    - DONE. Property 42 deletes the run before each read of 17 calls, with and without its
+    - DONE. Property 42 deletes the run before each read of 19 calls, with and without its
       history. Edge checks cover the calls that a batch makes, the text with and without
       a run id, and eight kinds of batch.
     - _Requirements: 21.7_

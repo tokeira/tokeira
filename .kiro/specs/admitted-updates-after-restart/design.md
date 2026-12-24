@@ -110,7 +110,7 @@ _For any_ completion that the run refuses, of a speculative task that an earlier
 
 - The kernel exposes `forget_lost_updates(state: &mut WorkflowState, held: impl Fn(&str) -> bool)`. It removes from `admitted_updates` each id that isn't history-admitted and for which `held` is false. If the pending workflow task is speculative, unstarted, and no admitted id outside the history-admitted set remains, it removes the task too. It records no event; the change reaches storage in the transition of the command applied next.
 - Immediately before `kernel.apply`, the lane (`reconcile_held_updates`) calls it on the state it loaded, with `held` asking the `UpdateRegistry` for an entry, and sets `in_flight_request_bytes`, the held requests' sizes, on an update command.
-- An admitted id with an entry is never lost: a request's entry is created before its admission, and is removed only once the update leaves `admitted_updates`. So in a process that hasn't restarted, nothing is forgotten (3.1).
+- An admitted id with an entry is never lost: a request's entry is created before its admission, and is removed only once the update leaves `admitted_updates`, or with every other entry of the shard when the shard leaves the node. So an owner forgets nothing that it admitted since it took the shard (3.1). A node that gets a shard back is a new owner of it.
 - The one exception is an update the worker rejects in a completion. The completion claims its entry before it commits, so the forget drops it first, and the kernel then takes the rejection as one of an update the run doesn't hold, at the total limit's check, which the update's own admission already met. The outcome is the same.
 
 ### Re-admitting a retry (`crates/tokeira-runtime/src/runtime/query.rs`, `crates/tokeira-kernel`)
@@ -137,6 +137,7 @@ _For any_ completion that the run refuses, of a speculative task that an earlier
 
 - `query_workflow` applies `forget_lost_updates` to the state it has read, without storing the result, before it looks for a pending workflow task (2.10). It does so only on the node that owns the run's shard, since another node's registry says nothing about the run's updates.
 - `DirectQueries` sends the queries that need no workflow task: a new one, and those released by a completion, a close or a forgotten task. It asks for the run's route each time, so a released query also reaches the workers of the version that serves the run. v1.32.0 sends both kinds through the same function (`queryDirectlyThroughMatching`, `service/history/api/queryworkflow/api.go:171-183,242-260 @ v1.32.0`).
+- If the route can't be read when a task ends, `DirectQueries` drops the queries that waited, and `query_workflow` answers `BufferedQueryCleared`, as it does when the shard leaves the node. The edge answers that as UNAVAILABLE, so the client asks again.
 
 ### Out of scope
 

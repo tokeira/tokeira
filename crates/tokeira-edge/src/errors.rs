@@ -784,8 +784,9 @@ impl From<anyhow::Error> for EdgeError {
         {
             return Self::NotFound("workflow update was aborted by closing workflow".to_string());
         }
-        // The run's shard left this node while the caller waited. v1.32.0 answers
-        // both waits UNAVAILABLE, with the texts these errors carry
+        // The run's shard left this node while the caller waited, or a buffered
+        // query found no route to a worker. v1.32.0 answers both waits UNAVAILABLE
+        // when the shard leaves, with the texts these errors carry
         // (service/history/workflow/update/errors_failures.go:12,
         // service/history/consts/const.go:89 @ v1.32.0).
         if value.is::<tokeira_runtime::UpdateAbortedByServer>()

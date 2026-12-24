@@ -694,6 +694,74 @@ async fn a_speculative_task_from_before_a_move_completes_its_update() {
     }
 }
 
+/// A reply that the run refuses records nothing for a speculative task from
+/// before a move, whose owner has sent the run no update. v1.32.0's next owner
+/// doesn't know such a task
+/// (service/history/api/respondworkflowtaskcompleted/api.go:201-212 @ v1.32.0).
+/// A query that waited behind it goes to a worker at once, or with the task that
+/// follows if the owner has admitted the update again by then. A node that has
+/// its home back counts as a new owner: it forgot what it sent with its home.
+#[tokio::test]
+async fn a_refused_reply_from_before_a_move_frees_the_query_behind_its_task() {
+    let answered = QueryResult::Completed {
+        result: payloads("state"),
+    };
+    for (back, admitted_again) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("back {back}, admitted again {admitted_again}");
+        let nodes = Nodes::new(false).await;
+        let (queue, run) = idle_run(&nodes).await;
+        let admitted = UpdateWaitPolicy::Admitted;
+        update_until(&nodes.a, &run, admitted.clone())
+            .await
+            .unwrap();
+        let task = workflow_task(&nodes.a, &queue).await;
+        let (owner, former) = nodes.moved(back).await;
+        if admitted_again {
+            update_until(owner, &run, admitted).await.unwrap();
+        }
+        let started = nodes.state(run.run_key).await.pending_workflow_task;
+        let started = started.expect(&case);
+        assert_eq!(started.task_type, WorkflowTaskType::Speculative, "{case}");
+        assert_eq!(started.logical_seq, task.token.logical_seq, "{case}");
+        let history = nodes.history(run.run_key).await;
+
+        let queries = owner.buffered_queries();
+        let steps = async {
+            while !queries.has_buffered(run.run_key) {
+                tokio::task::yield_now().await;
+            }
+            assert_not_owner(TaskReply::BadCommand.send(former, &task).await, &case);
+            assert!(queries.has_buffered(run.run_key), "{case}");
+            assert_workflow_task_gone(TaskReply::BadCommand.send(owner, &task).await, &case);
+            let query = if admitted_again {
+                let next = workflow_task(owner, &queue).await;
+                assert_ne!(next.token.logical_seq, task.token.logical_seq, "{case}");
+                // The task's transport takes the query out of the buffer.
+                let [query] = queries
+                    .drain_all(run.run_key)
+                    .try_into()
+                    .unwrap_or_else(|queries: Vec<_>| panic!("{case}: {} queries", queries.len()));
+                query.response_tx
+            } else {
+                let pending = nodes.state(run.run_key).await.pending_workflow_task;
+                assert!(pending.is_none(), "{case}: {pending:?}");
+                let query = owner
+                    .broker()
+                    .poll_query_task(&queue, &worker(), WAIT)
+                    .await;
+                query.expect(&case).response_tx
+            };
+            assert_eq!(nodes.history(run.run_key).await, history, "{case}");
+            query.send(answered.clone()).unwrap();
+        };
+        let (name, arguments) = ("query".to_string(), Payloads::default());
+        let query = owner.query_workflow(execution(&run), name, arguments, Duration::seconds(30));
+        let asked = async { tokio::join!(query, steps) };
+        let (answer, ()) = in_time(&case, asked).await;
+        assert_eq!(answer.unwrap(), answered, "{case}");
+    }
+}
+
 /// Bring a run on `a` past its first workflow task, so that its next one is
 /// whatever a caller asks for. Returns the task that is done.
 async fn idle_run(nodes: &Nodes) -> (QueueKey, StartedWorkflowTask) {

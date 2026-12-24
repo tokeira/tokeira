@@ -84,7 +84,7 @@ impl DirectQueries {
     /// Send queries that waited for a workflow task of the run.
     ///
     /// Nobody waits for the outcome here. If the run's route can't be read, the queries
-    /// are dropped, and dropping one ends its caller's wait with an error.
+    /// are dropped, and dropping one tells its caller to ask again.
     pub(super) async fn release(&self, state: &WorkflowState, waited: Vec<BufferedQuery>) {
         if waited.is_empty() {
             return;
@@ -228,7 +228,7 @@ where
         let state = match self.repo.load_run(run_key).await? {
             LoadedRun::Existing(state) => state,
             LoadedRun::Absent => {
-                return Err(anyhow!("execution disappeared before query dispatch"));
+                return Err(crate::KernelRejected(tokeira_kernel::Reject::MissingRun).into());
             }
         };
 
@@ -434,6 +434,9 @@ where
                 cleanup.disarm();
                 Ok(result)
             }
+            // A query that waited was let go, since no route to a worker could be read
+            // ([`DirectQueries::release`]). The caller can ask again.
+            Ok(Err(_)) if buffer_query => Err(crate::errors::BufferedQueryCleared.into()),
             Ok(Err(_)) => Err(anyhow!("query response channel closed")),
             Err(_) => Err(crate::errors::QueryTimedOut.into()),
         }

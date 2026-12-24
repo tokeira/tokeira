@@ -364,8 +364,9 @@ pub struct UpdateAbortedByClosingWorkflow;
 #[error("workflow update was aborted")]
 pub struct UpdateAbortedByServer;
 
-/// The run's shard left this node while a buffered query waited for its answer.
-/// It answers UNAVAILABLE with this exact message, so the caller asks again:
+/// A buffered query was let go without an answer: the run's shard left this node,
+/// or the workflow task that it waited for ended and no route to a worker could be
+/// read. It answers UNAVAILABLE with this exact message, so the caller asks again:
 /// v1.32.0's `consts.ErrBufferedQueryCleared`
 /// (service/history/consts/const.go:89,
 /// service/history/workflow/query_registry.go:154-165 @ v1.32.0).

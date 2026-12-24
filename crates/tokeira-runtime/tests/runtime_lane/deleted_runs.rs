@@ -20,7 +20,7 @@ use tokeira_kernel::{
 };
 use tokeira_proto::public::temporal::api::workflow::v1::versioning_override::PinnedOverrideBehavior;
 use tokeira_runtime::{
-    DeleteWorkflowRequest, ImpliedPin, KernelRejected, ResetActivitiesRequest,
+    DeleteWorkflowRequest, ImpliedPin, KernelRejected, QueryTimedOut, ResetActivitiesRequest,
     UnpauseActivitiesRequest, UpdateActivitiesOptionsRequest, UpdateLifecycleError,
     UpdateWaitPolicy, VersionReactivation,
 };
@@ -51,10 +51,15 @@ enum Call {
     Update {
         known: bool,
     },
-    PollUpdate,
+    /// For the stage that the update has reached, or for its outcome. The second waits,
+    /// and reads the run again before and after.
+    PollUpdate {
+        outcome: bool,
+    },
+    Query,
 }
 
-const CALLS: [Call; 17] = [
+const CALLS: [Call; 19] = [
     Call::ResetSticky,
     Call::Signal,
     Call::Terminate,
@@ -71,7 +76,9 @@ const CALLS: [Call; 17] = [
     Call::ResetActivities { restore: true },
     Call::Update { known: false },
     Call::Update { known: true },
-    Call::PollUpdate,
+    Call::PollUpdate { outcome: false },
+    Call::PollUpdate { outcome: true },
+    Call::Query,
 ];
 
 fn pinned() -> VersioningOverrideChange {
@@ -102,7 +109,7 @@ async fn run_for(
     RunKey,
 )> {
     let held = match call {
-        Call::Update { known: true } | Call::PollUpdate => Held::Update,
+        Call::Update { known: true } | Call::PollUpdate { .. } => Held::Update,
         _ => Held::Nothing,
     };
     let (repo, store, start, key) = setup(held).await?;
@@ -282,15 +289,27 @@ async fn make(
                 )
                 .await?;
         }
-        Call::PollUpdate => {
+        Call::PollUpdate { outcome } => {
+            let stage = if outcome {
+                UpdateWaitPolicy::Completed
+            } else {
+                UpdateWaitPolicy::Accepted
+            };
             caller
-                .poll_workflow_update(
-                    execution,
-                    "update".into(),
-                    UpdateWaitPolicy::Accepted,
-                    Duration::seconds(1),
-                )
+                .poll_workflow_update(execution, "update".into(), stage, Duration::seconds(1))
                 .await?;
+        }
+        Call::Query => {
+            let (name, arguments) = ("query".into(), Payloads::default());
+            let answer = caller
+                .query_workflow(execution, name, arguments, Duration::seconds(1))
+                .await;
+            // No worker serves the run, so a query that finds it waits its time out.
+            if let Err(error) = answer
+                && !error.is::<QueryTimedOut>()
+            {
+                return Err(error);
+            }
         }
     }
     Ok(())
@@ -357,8 +376,10 @@ async fn run_deleted_before_any_read_of_a_call_is_not_found() -> Result<()> {
                     Ok(()) => {
                         let calls = repo.calls.lock().expect("call log lock poisoned");
                         let (before, after) = calls.split_at(calls_before.load(Ordering::SeqCst));
-                        let only_reads =
-                            matches!(call, Call::Update { known: true } | Call::PollUpdate);
+                        let only_reads = matches!(
+                            call,
+                            Call::Update { known: true } | Call::PollUpdate { .. } | Call::Query
+                        );
                         assert!(
                             before.contains(&"commit")
                                 || only_reads && !after.contains(&"load_run"),

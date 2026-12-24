@@ -10,8 +10,10 @@ use super::{
     completion_inline_tests::completion,
     discovery_tests,
     start_routing_tests::{Fixture, run_by},
+    workflow_task::prepared_tests::GatedDeployments,
     *,
 };
+use std::sync::atomic::Ordering;
 use tokeira_storage::{DeploymentTaskQueueType, InMemoryStore};
 
 const VERSION: Option<&str> = Some("blue");
@@ -86,28 +88,60 @@ async fn ask_and_answer(
     assert_eq!(answer.unwrap(), answered);
 }
 
+async fn close(f: &Fixture, state: &WorkflowState) {
+    let now = f.runtime.clock.now();
+    let terminate = TerminateRequest {
+        first_execution_run_id: None,
+        identity: "operator".into(),
+        reason: "close".into(),
+        details: None,
+        links: Vec::new(),
+        request: RequestContext::unattributed(now),
+        now,
+    };
+    f.runtime
+        .terminate_workflow(execution(state), terminate)
+        .await
+        .unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_close_sends_a_waiting_query_to_the_runs_version() {
     let store = Arc::new(InMemoryStore::with_shard_count(8));
     let (f, state) = run_on_the_current_version(&store, true).await;
-    ask_and_answer(&f, &state, async {
-        let now = f.runtime.clock.now();
-        let terminate = TerminateRequest {
-            first_execution_run_id: None,
-            identity: "operator".into(),
-            reason: "close".into(),
-            details: None,
-            links: Vec::new(),
-            request: RequestContext::unattributed(now),
-            now,
-        };
-        f.runtime
-            .terminate_workflow(execution(&state), terminate)
-            .await
-            .unwrap();
-    })
-    .await;
+    ask_and_answer(&f, &state, close(&f, &state)).await;
     discovery_tests::stop(&f.runtime).await;
+}
+
+/// A node that has just restarted can't send a query on until it has read which version
+/// serves the run. If the read fails, the query's caller is told to ask again.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_query_without_a_route_is_to_be_asked_again() {
+    let store = Arc::new(InMemoryStore::with_shard_count(8));
+    let (before, state) = run_on_the_current_version(&store, true).await;
+    discovery_tests::stop(&before.runtime).await;
+
+    let deployments = GatedDeployments::open(store.clone());
+    deployments.closed.store(true, Ordering::SeqCst);
+    let after =
+        Fixture::with_deployments(store.clone(), store.clone(), system_clock(), deployments);
+    let query = after.runtime.query_workflow(
+        execution(&state),
+        "state".into(),
+        Payloads::default(),
+        // Longer than the node tries to read the route.
+        Duration::minutes(5),
+    );
+    let end = async {
+        while !after.runtime.buffered_queries().has_buffered(state.run_key) {
+            tokio::task::yield_now().await;
+        }
+        close(&after, &state).await;
+    };
+    let (answer, ()) = tokio::join!(query, end);
+    let error = answer.unwrap_err();
+    assert!(error.is::<crate::BufferedQueryCleared>(), "{error:#}");
+    discovery_tests::stop(&after.runtime).await;
 }
 
 /// Admit an update, which gets a speculative workflow task.

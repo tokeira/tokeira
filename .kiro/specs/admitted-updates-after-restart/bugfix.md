@@ -54,7 +54,7 @@ That is v1.31.0's `len(r.updates)` after a reload (`registry.go:189-204, 367-369
 - it buffers events, which arrived while the worker held the task;
 - it is moving to another version, because a worker of that version took one of its activities (`service/history/api/recordactivitytaskstarted/api.go:225-234 @ v1.32.0`).
 
-2.9 WHEN the system forgets a task under 2.7, none follows it, and the run has completed a workflow task before, THEN the queries that waited for the forgotten task SHALL go to a worker at once. In v1.32.0 the next owner has no task that a query could wait for (`service/history/api/queryworkflow/api.go:154-183 @ v1.32.0`). IF a task follows, or none has completed yet, THEN the queries SHALL wait for the next task.
+2.9 WHEN the system forgets a task under 2.7, none follows it, and the run has completed a workflow task before, THEN the queries that waited for the forgotten task SHALL go to a worker at once. In v1.32.0 the next owner has no task that a query could wait for (`service/history/api/queryworkflow/api.go:154-183 @ v1.32.0`). IF a task follows, or none has completed yet, THEN the queries SHALL wait for the next task. IF the system can't read which workers serve the run, THEN it SHALL answer the callers UNAVAILABLE, so that they ask again.
 
 2.10 WHEN a query arrives and the run's pending workflow task is one that 2.3 drops THEN the system SHALL handle the query as if the run had no pending workflow task, for the same reason.
 

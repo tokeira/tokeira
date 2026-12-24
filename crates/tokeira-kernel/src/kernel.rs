@@ -9658,9 +9658,10 @@ impl OffersInMatching {
 /// calls this on the state it loaded, with its view of the requests it holds,
 /// immediately before the kernel applies a command, so the change lands in
 /// that command's transition and records no event. A request is held from
-/// before its update's admission until the update leaves the admitted set, so
-/// a node that hasn't restarted forgets nothing it could still deliver. A reader may
-/// call it on its own copy of the state, to see the run as the next command will.
+/// before its update's admission until the update leaves the admitted set or the
+/// run's shard leaves the node, so an owner forgets nothing that it admitted since
+/// it took the shard. A reader may call it on its own copy of the state, to see the
+/// run as the next command will.
 ///
 /// A speculative workflow task that no worker has started and that has no
 /// update left to carry goes too: v1.31.0 keeps speculative tasks only in

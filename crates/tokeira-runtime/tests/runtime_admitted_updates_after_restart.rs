@@ -28,9 +28,9 @@ use tokeira_kernel::{
 };
 use tokeira_runtime::{
     ActivityTimeoutScannerConfig, KernelRejected, LaneConfig, NexusCompletionDeps,
-    NexusEndpointRegistry, NexusTimeoutScannerConfig, NoopNexusHttpClient, StartedWorkflowTask,
-    TimerScannerConfig, TokeiraRuntime, UpdateLifecycleStage, UpdateOutcome, UpdateWaitPolicy,
-    WorkflowActivation, WorkflowTimeoutScannerConfig,
+    NexusEndpointRegistry, NexusTimeoutScannerConfig, NoopNexusHttpClient, QueryResult,
+    StartedWorkflowTask, TimerScannerConfig, TokeiraRuntime, UpdateLifecycleStage, UpdateOutcome,
+    UpdateWaitPolicy, WorkflowActivation, WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{CommitResult, InMemoryStore, RunRepository};
 use tokeira_types::{
@@ -176,7 +176,20 @@ async fn poll(
     namespace_id: NamespaceId,
     wait_ms: u64,
 ) -> Result<Option<StartedWorkflowTask>> {
-    let activation = runtime
+    match poll_any(runtime, namespace_id, wait_ms).await? {
+        Some(WorkflowActivation::WorkflowTask(task)) => Ok(Some(task)),
+        Some(WorkflowActivation::QueryTask(_)) => anyhow::bail!("no query was sent"),
+        None => Ok(None),
+    }
+}
+
+/// One poll as [`poll`], for a workflow task or a query.
+async fn poll_any(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    namespace_id: NamespaceId,
+    wait_ms: u64,
+) -> Result<Option<WorkflowActivation>> {
+    runtime
         .poll_workflow_activation(
             QueueKey {
                 namespace_id,
@@ -189,12 +202,7 @@ async fn poll(
             WorkerIdentity("worker".to_string()),
             tokio::time::Duration::from_millis(wait_ms),
         )
-        .await?;
-    match activation {
-        Some(WorkflowActivation::WorkflowTask(task)) => Ok(Some(task)),
-        Some(WorkflowActivation::QueryTask(_)) => anyhow::bail!("no query was sent"),
-        None => Ok(None),
-    }
+        .await
 }
 
 fn completion(
@@ -785,17 +793,33 @@ async fn an_acceptance_from_before_the_restart_is_taken() -> Result<()> {
     Ok(())
 }
 
+/// What happened to a run between the worker's poll and its answer.
+#[derive(Clone, Copy, Debug)]
+enum Since {
+    /// Nothing: the node that gave the task out takes the answer.
+    Nothing,
+    /// A signal waits for the task's end, and the node restarted.
+    SignalAndRestart,
+    /// An activity started on a worker of another version, which the run now moves to,
+    /// and the node restarted.
+    MoveAndRestart,
+}
+
 /// A refused answer fails the task, and the history says so, if the node gave the task
-/// out itself, or if the run had to store the task with events that wait for it
-/// (`mutable_state_impl.go:7832-7844 @ v1.32.0`).
+/// out itself, or if the run shows a write that makes the task a normal one, which
+/// v1.32.0 stores (`mutable_state_impl.go:7785-7844 @ v1.32.0`).
 #[tokio::test]
 async fn a_refused_answer_to_a_known_task_fails_it() -> Result<()> {
-    for restarts in [false, true] {
+    for since in [
+        Since::Nothing,
+        Since::SignalAndRestart,
+        Since::MoveAndRestart,
+    ] {
         let store = Arc::new(InMemoryStore::default());
         let namespace_id = NamespaceId::new();
         let mut owner = restarted(store.clone()).await?;
         let (run_key, task) = sent_update(&owner, namespace_id).await?;
-        if restarts {
+        if matches!(since, Since::SignalAndRestart) {
             let signal = tokeira_kernel::SignalRequest {
                 signal_name: "wait".to_string(),
                 input: Payloads::default(),
@@ -807,14 +831,31 @@ async fn a_refused_answer_to_a_known_task_fails_it() -> Result<()> {
             owner
                 .signal_workflow(execution(namespace_id), signal)
                 .await?;
+        }
+        if !matches!(since, Since::Nothing) {
             stop(owner).await;
+            if matches!(since, Since::MoveAndRestart) {
+                seed(&store, run_key, |state| {
+                    let version = tokeira_kernel::WorkerDeploymentVersionRef {
+                        deployment_name: "orders".to_string(),
+                        build_id: "blue".to_string(),
+                    };
+                    state
+                        .start_version_transition(
+                            tokeira_kernel::VersionTarget::Deployment(version),
+                            1,
+                        )
+                        .unwrap();
+                })
+                .await?;
+            }
             owner = restarted(store.clone()).await?;
         }
         let error = owner
             .complete_workflow_task(completion(task, vec![reject("unknown")]))
             .await
             .expect_err("the run doesn't know the update");
-        assert!(!is_missing_task(&error), "restarts={restarts}: {error:#}");
+        assert!(!is_missing_task(&error), "{since:?}: {error:#}");
         let failed = store
             .read_history(run_key, 0, 100)
             .await?
@@ -826,8 +867,168 @@ async fn a_refused_answer_to_a_known_task_fails_it() -> Result<()> {
                 )
             })
             .count();
-        assert_eq!(failed, 1, "restarts={restarts}");
+        assert_eq!(failed, 1, "{since:?}");
     }
+    Ok(())
+}
+
+/// Ask the run a query, as a client does, and wait up to `wait_ms` for its answer.
+async fn ask(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    namespace_id: NamespaceId,
+    wait_ms: i64,
+) -> Result<QueryResult> {
+    runtime
+        .query_workflow(
+            execution(namespace_id),
+            "state".to_string(),
+            Payloads::default(),
+            Duration::milliseconds(wait_ms),
+        )
+        .await
+}
+
+fn query_answer() -> QueryResult {
+    QueryResult::Completed {
+        result: result_of("state"),
+    }
+}
+
+/// Return once a query about the run waits for a workflow task.
+async fn until_a_query_waits(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    run_key: RunKey,
+) -> Result<()> {
+    let waits = async {
+        while !runtime.buffered_queries().has_buffered(run_key) {
+            tokio::task::yield_now().await;
+        }
+    };
+    Ok(tokio::time::timeout(std::time::Duration::from_secs(5), waits).await?)
+}
+
+/// A worker of the run's queue takes the next query and answers it.
+async fn answer_query(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    namespace_id: NamespaceId,
+) -> Result<()> {
+    match poll_any(runtime, namespace_id, 1_000).await? {
+        Some(WorkflowActivation::QueryTask(query)) => query
+            .response_tx
+            .send(query_answer())
+            .map_err(|_| anyhow::anyhow!("the caller is gone")),
+        other => anyhow::bail!("no query arrived: {other:?}"),
+    }
+}
+
+/// A query that waits for a lost task still gets an answer when the run forgets the
+/// task: from a worker at once if no task follows (`HasPendingWorkflowTask`,
+/// `service/history/api/queryworkflow/api.go:147-183 @ v1.32.0`), and otherwise with
+/// the task that follows.
+#[tokio::test]
+async fn a_query_behind_a_forgotten_task_is_answered() -> Result<()> {
+    for admitted_since in [false, true] {
+        let store = Arc::new(InMemoryStore::default());
+        let namespace_id = NamespaceId::new();
+        let before = restarted(store.clone()).await?;
+        let (run_key, task) = sent_update(&before, namespace_id).await?;
+        stop(before).await;
+
+        let after = restarted(store.clone()).await?;
+        if admitted_since {
+            admit(&after, namespace_id, "new").await?;
+        }
+        let worker = async {
+            until_a_query_waits(&after, run_key).await?;
+            let error = after
+                .complete_workflow_task(completion(task, vec![reject("lost")]))
+                .await
+                .expect_err("the run lost the update");
+            assert!(is_missing_task(&error), "{error:#}");
+            if !admitted_since {
+                return answer_query(&after, namespace_id).await;
+            }
+            let next = poll(&after, namespace_id, 200).await?;
+            assert!(next.is_some(), "the new update gets a task");
+            // The task's transport takes the waiting query from here.
+            for query in after.buffered_queries().drain_all(run_key) {
+                query
+                    .response_tx
+                    .send(query_answer())
+                    .map_err(|_| anyhow::anyhow!("the caller is gone"))?;
+            }
+            Ok(())
+        };
+        let (answer, worked) = tokio::join!(ask(&after, namespace_id, 3_000), worker);
+        worked?;
+        assert_eq!(answer?, query_answer(), "admitted_since={admitted_since}");
+    }
+    Ok(())
+}
+
+/// A query doesn't wait for a task that was lost before a worker started it. A poll
+/// finds that task gone, so nothing would ever release the query.
+#[tokio::test]
+async fn a_query_does_not_wait_for_a_task_that_no_worker_can_get() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let namespace_id = NamespaceId::new();
+    let before = restarted(store.clone()).await?;
+    start(&before, namespace_id).await?;
+    let first = poll(&before, namespace_id, 200)
+        .await?
+        .expect("the first workflow task");
+    before
+        .complete_workflow_task(completion(first, Vec::new()))
+        .await?;
+    admit(&before, namespace_id, "lost").await?;
+    stop(before).await;
+
+    let after = restarted(store.clone()).await?;
+    let (answer, worked) = tokio::join!(
+        ask(&after, namespace_id, 3_000),
+        answer_query(&after, namespace_id)
+    );
+    worked?;
+    assert_eq!(answer?, query_answer());
+    Ok(())
+}
+
+/// No worker can answer a query before the run's first workflow task has completed. If
+/// the only task so far is forgotten, the query waits for the next one
+/// (`service/history/api/queryworkflow/api.go:153 @ v1.32.0`).
+#[tokio::test]
+async fn a_query_keeps_waiting_for_the_runs_first_task() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let namespace_id = NamespaceId::new();
+    let before = restarted(store.clone()).await?;
+    let request = StartRequest {
+        workflow_start_delay: Some(Duration::hours(1)),
+        ..start_request(namespace_id)
+    };
+    let run_key = request.run_key;
+    before.start_workflow(request).await?;
+    admit(&before, namespace_id, "lost").await?;
+    let task = poll(&before, namespace_id, 200)
+        .await?
+        .expect("the update's task doesn't wait for the delay");
+    stop(before).await;
+
+    let after = restarted(store.clone()).await?;
+    let worker = async {
+        until_a_query_waits(&after, run_key).await?;
+        let error = after
+            .complete_workflow_task(completion(task, vec![reject("lost")]))
+            .await
+            .expect_err("the run lost the update");
+        assert!(is_missing_task(&error), "{error:#}");
+        assert!(poll_any(&after, namespace_id, 200).await?.is_none());
+        assert!(after.buffered_queries().has_buffered(run_key));
+        anyhow::Ok(())
+    };
+    let (answer, worked) = tokio::join!(ask(&after, namespace_id, 1_000), worker);
+    worked?;
+    let error = answer.expect_err("no worker takes the query");
+    assert!(error.is::<tokeira_runtime::QueryTimedOut>(), "{error:#}");
     Ok(())
 }
 

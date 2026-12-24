@@ -1603,7 +1603,7 @@ fn a_lost_workflow_task_is_forgotten_without_a_record() {
 }
 
 /// Only the started speculative task that the token names is forgotten, and only while
-/// the run buffers nothing.
+/// the run buffers nothing and isn't moving to another version.
 #[test]
 fn only_a_lost_speculative_task_is_forgotten() {
     let run = |task_type, started| with_task(open_state(), task_type, started);
@@ -1625,10 +1625,19 @@ fn only_a_lost_speculative_task_is_forgotten() {
                 request_id: String::new(),
             },
         });
+    let mut moving = speculative.clone();
+    let version = tokeira_kernel::WorkerDeploymentVersionRef {
+        deployment_name: "orders".into(),
+        build_id: "blue".into(),
+    };
+    moving
+        .start_version_transition(tokeira_kernel::VersionTarget::Deployment(version), 1)
+        .unwrap();
     for state in [
         run(WorkflowTaskType::Normal, true),
         run(WorkflowTaskType::Speculative, false),
         buffering,
+        moving,
     ] {
         assert_eq!(
             refused(&state, forget_task(&state, |_| {})),

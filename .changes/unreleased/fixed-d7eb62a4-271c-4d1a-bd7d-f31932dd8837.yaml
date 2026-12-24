@@ -1,0 +1,5 @@
+kind: fixed
+body: After a restart, a query no longer waits for an update's workflow task that was lost with the old server process. It used to time out.
+time: 2026-12-24T18:05:00+00:00
+custom:
+    Slice: d7eb62a4-271c-4d1a-bd7d-f31932dd8837

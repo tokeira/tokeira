@@ -42,7 +42,7 @@ This feature wires query and update dispatch through the edge layer so that the 
 3. OTHERWISE, THE runtime SHALL place the query into a run-local `BufferedQueryRegistry` keyed by `(RunKey, query_id)`, storing the query payload, `required_barrier`, and a oneshot response channel.
 4. THE `BufferedQueryRegistry` SHALL enforce a bounded count per run (e.g., 256 buffered queries). Queries exceeding the limit SHALL be rejected with an appropriate error.
 5. THE `BufferedQueryRegistry` SHALL support cancellation/deadline cleanup: when a query caller times out, the entry SHALL be removed and the response channel dropped.
-6. WHEN a run transitions to a closed status, THE runtime SHALL drain all buffered queries for that run and send each a `QueryResult::Failed` with an appropriate message.
+6. WHEN a run transitions to a closed status, THE runtime SHALL drain all buffered queries for that run and dispatch each through the direct query-only path (4.6), so that a worker answers it from the closed run's history (`service/history/api/respondworkflowtaskcompleted/api.go:1010-1029 @ v1.31.0`).
 7. WHEN a server restarts, buffered queries are lost (the registry is in-memory). Query callers experience timeouts and retry. This matches Temporal's behavior.
 8. WHEN the run's shard leaves the server, THE runtime SHALL answer the run's buffered queries at once, so that their callers ask again (`runtime-sweeper-recovery` Requirement 15).
 
@@ -86,6 +86,7 @@ A buffered query with `required_barrier = B` may be attached to a poll response 
 3. IF the completion created or left behind a pending or started WFT, buffered queries SHALL remain in the registry (they will ride on the next WFT via piggybacking).
 4. IF the run is quiescent, buffered queries whose `required_barrier` is satisfied by the current `last_event_id` SHALL be dispatched through the direct query-only path or eager return.
 5. THE dispatch decision SHALL be based on authoritative run state (pending/started WFT from the run's durable state), NOT on broker delivery state.
+6. A buffered query that is dispatched directly SHALL go to the workers that a new query to the run would go to. For a run of a worker deployment, those are the workers of the version that serves the run (`service/history/api/queryworkflow/api.go:242-260,338-348 @ v1.32.0`).
 
 ### Requirement 5: Eager WFT Return with Barrier Check
 

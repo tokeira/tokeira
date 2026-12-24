@@ -72,7 +72,7 @@ use tokeira_storage::{
 };
 use tokeira_types::{
     ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, ExecutionStatus, HeartbeatStore,
-    Payload, Payloads, QueueKey, RequestContext, RequestId, RunId, RunKey, TaskKind, TaskQueueName,
+    Payload, Payloads, RequestContext, RequestId, RunId, RunKey, TaskKind, TaskQueueName,
     WorkerIdentity, WorkerInstanceKey, WorkerTaskClass, WorkflowId,
 };
 use uuid::Uuid;
@@ -809,6 +809,11 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     ) -> Result<std::convert::Infallible> {
         anyhow::bail!("completion page validation unavailable")
     }
+
+    /// Send the queries that waited for a workflow task of the run to its workers.
+    /// `state` is the open run after a completion that left no task to carry them. A
+    /// runtime that takes no queries has none to send.
+    async fn release_buffered_queries(&self, _state: &tokeira_kernel::WorkflowState) {}
 
     /// `RespondWorkflowTaskFailed`: fail the workflow task identified by
     /// `token`, or — for cause `GrpcMessageTooLarge` — force-close-terminate
@@ -5368,64 +5373,6 @@ impl WorkflowService {
         result
     }
 
-    /// Dispatch barrier-satisfied queries directly through the broker for
-    /// runs that are currently quiescent (no pending WFT).
-    ///
-    /// When a run has no in-flight workflow task, there is no poll response
-    /// to piggyback queries onto. Instead we publish each query as a
-    /// standalone `QueryTask` through the broker, which will route it to a
-    /// poller (preferring the sticky worker when real affinity is present).
-    /// This avoids the query sitting in the buffer indefinitely when no
-    /// further mutations are expected.
-    async fn dispatch_queries_direct(
-        &self,
-        run_key: RunKey,
-        state: &tokeira_kernel::WorkflowState,
-        barrier: i64,
-    ) {
-        let now = self.clock().now();
-        let sticky_affinity = state
-            .sticky
-            .as_ref()
-            .filter(|affinity| !affinity.sticky_queue.0.is_empty());
-        let sticky_preferred = sticky_affinity.map(|affinity| affinity.worker_identity.clone());
-        let sticky_queue = sticky_affinity.map(|affinity| affinity.sticky_queue.clone());
-        // The release time is the enqueue time for this direct query, so every
-        // query receives a fresh sticky-first window.
-        let sticky_deadline =
-            sticky_affinity.map(|affinity| now + affinity.schedule_to_start_timeout);
-        let queue = QueueKey {
-            namespace_id: state.namespace_id,
-            task_queue: state.task_queue.clone(),
-            task_kind: TaskKind::Workflow,
-            deployment: state.deployment.clone(),
-            build_id: state.build_id.clone(),
-        };
-        let origin = tokeira_types::WorkerTaskOrigin::from_queue_key(
-            &queue,
-            state.task_queue.clone(),
-            tokeira_types::WorkerTaskClass::Query,
-        );
-
-        for query in self.buffered_queries.drain_satisfied(run_key, barrier) {
-            self.broker
-                .publish_query_task(tokeira_runtime::QueryTask {
-                    priority_key: state.priority.as_ref().map_or(0, |p| p.priority_key),
-                    run_key,
-                    query_type: query.query_type,
-                    query_args: query.query_args,
-                    queue: queue.clone(),
-                    sticky_preferred: sticky_preferred.clone(),
-                    sticky_queue: sticky_queue.clone(),
-                    sticky_deadline,
-                    deadline: query.deadline,
-                    response_tx: query.response_tx,
-                    origin: origin.clone(),
-                })
-                .await;
-        }
-    }
-
     async fn build_direct_query_poll_response(
         &self,
         query: tokeira_runtime::QueryTask,
@@ -6938,10 +6885,7 @@ impl WorkflowService {
                         // QueryCompletionTypeUnblocked applies only when no new
                         // task exists, including an inline task whose reply was lost
                         // (respondworkflowtaskcompleted/api.go:731,1010-1029 @ v1.31.0).
-                        if self.buffered_queries.has_buffered(run_key) {
-                            self.dispatch_queries_direct(run_key, &state, state.last_event_id)
-                                .await;
-                        }
+                        self.runtime.release_buffered_queries(&state).await;
                     }
                 }
 
@@ -13712,7 +13656,7 @@ mod tests {
         let cache = Arc::new(InMemoryNamespaceCache::new());
         cache.insert(ResolvedNamespace::default()).await?;
         cache.insert(payments_namespace()).await?;
-        let service = WorkflowService::new(
+        let mut service = WorkflowService::new(
             Arc::new(RuntimeAdapter::new(runtime.clone())),
             Arc::new(NoopResolver),
             Arc::new(EmptyVisibilityApi),
@@ -13727,6 +13671,7 @@ mod tests {
             Arc::new(LocalOnlyRouter),
         )
         .with_nexus_registry(registry);
+        service.buffered_queries = runtime.buffered_queries();
 
         let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
         let workflow_id = WorkflowId("update-edge-workflow".to_string());

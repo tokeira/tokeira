@@ -68,6 +68,20 @@ Show the four defects first with tests that fail on the current code. Then:
     - **Property 7: A refused completion of a lost task records nothing**
     - **Validates: Requirements 2.7, 2.8**
     - DONE. The runtime's table holds a rejection, a response, a reply that names an unknown update beside a good acceptance, and a refused command. Controls check that an acceptance which echoes its request is still taken, and that a task this node handed out still fails.
+  - [x] 7.3 Keep the task while the run is moving to another version, as while it buffers events
+    - _Requirements: 2.8_
+    - DONE. The kernel's table of refusals and the runtime's `a_refused_answer_to_a_known_task_fails_it` each hold a case.
+
+- [x] 8. Queries that wait for a lost task
+  - [x] 8.1 Send the waiting queries to a worker when the runtime forgets a task and none follows it
+    - _Requirements: 2.9_
+    - DONE. `a_query_behind_a_forgotten_task_is_answered` covers both outcomes, and `a_query_keeps_waiting_for_the_runs_first_task` a run whose first task is still to come.
+  - [x] 8.2 Leave out a task that was lost before a worker started it when a query looks for a pending workflow task
+    - _Requirements: 2.10_
+    - DONE. `a_query_does_not_wait_for_a_task_that_no_worker_can_get` fails without it, and `a_node_without_the_run_doesnt_take_its_task_for_a_lost_one` if a node does so for a run that it doesn't own.
+  - [x] 8.3 Send every released query through the route of a new one, so that it reaches the workers of the run's version
+    - _Requirements: 2.9_
+    - DONE. One test each for a completion, a close and a forgotten task, on a run that belongs to a worker deployment.
 
 ## Notes
 

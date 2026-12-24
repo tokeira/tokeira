@@ -19,7 +19,7 @@ making the tier model explicit:
 - When a workflow has an in-flight workflow task (WFT), a query is buffered behind a barrier and
   attached to the next WFT poll response (`attach_buffered_queries`) — this works.
 - When a workflow is **quiescent** (no pending WFT — the steady state between agent turns), the query
-  is published to `query_ready` (`dispatch_queries_direct`) and **never delivered**, because no SDK
+  is published to `query_ready` (`publish_query_task`) and **never delivered**, because no SDK
   RPC drains that channel. The caller (`QueryWorkflow`) blocks until its deadline and returns
   `query timed out`. Observed in `tokeirad` logs as `num_queries=0` on every `poll_workflow_task_queue`
   response while the TUI's `get_turn_state` poll timed out.

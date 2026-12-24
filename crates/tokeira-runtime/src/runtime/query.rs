@@ -21,6 +21,7 @@ use tokeira_kernel::deadline_after;
 use super::*;
 use crate::errors::UpdateLifecycleError;
 use tokeira_observability::{QueryDispatchOutcomeLabel, QueryDispatchPathLabel};
+use tokeira_types::StickyAffinity;
 
 /// Resolve a query, history page, activity task by ID or explicitly named
 /// workflow operation (including describe) to a published run. A reservation
@@ -57,20 +58,153 @@ fn query_sticky_deadline(
     deadline_after(enqueued_at, schedule_to_start_timeout)
 }
 
+/// The workers that a query goes to when no workflow task carries it.
+struct QueryRoute {
+    /// The queue of the version that serves the run.
+    queue: QueueKey,
+    /// The worker that has cached the run, which gets the query first.
+    sticky: Option<StickyAffinity>,
+}
+
+/// Sends queries to a run's workers without a workflow task.
+///
+/// A new query goes this way if the run has no workflow task open, and one that waited
+/// for a task goes this way if none follows. Both take the route that the run has at
+/// that moment, as in v1.32.0 (`queryDirectlyThroughMatching`,
+/// service/history/api/queryworkflow/api.go:171-183,242-260 @ v1.32.0). It owns what it
+/// needs, so that a commit can leave the sending to a task of its own.
+pub(super) struct DirectQueries {
+    broker: InMemoryBroker,
+    /// `None` is a runtime without worker deployments.
+    registry: Option<DeploymentRegistry>,
+    clock: Arc<dyn Clock>,
+}
+
+impl DirectQueries {
+    /// Send queries that waited for a workflow task of the run.
+    ///
+    /// Nobody waits for the outcome here. If the run's route can't be read, the queries
+    /// are dropped, and dropping one ends its caller's wait with an error.
+    pub(super) async fn release(&self, state: &WorkflowState, waited: Vec<BufferedQuery>) {
+        if waited.is_empty() {
+            return;
+        }
+        if let Err(error) = self.send(state, waited).await {
+            tracing::warn!(?error, run_key = ?state.run_key, "waiting queries found no route to a worker");
+        }
+    }
+
+    async fn send(&self, state: &WorkflowState, queries: Vec<BufferedQuery>) -> Result<()> {
+        let QueryRoute { queue, sticky } = self.route(state).await?;
+        let origin = WorkerTaskOrigin::from_queue_key(
+            &queue,
+            state.task_queue.clone(),
+            WorkerTaskClass::Query,
+        );
+        // Each direct query gets a fresh sticky attempt window. Affinity
+        // itself has no expiry; v1.31.0 derives this request deadline from
+        // StickyTaskQueueScheduleToStartTimeout when the query is enqueued
+        // (`service/history/api/queryworkflow/api.go:350-410 @ v1.31.0`).
+        let now = self.clock.now();
+        let sticky_deadline = sticky
+            .as_ref()
+            .map(|affinity| query_sticky_deadline(now, affinity.schedule_to_start_timeout));
+        for query in queries {
+            self.broker
+                .publish_query_task(QueryTask {
+                    priority_key: state.priority.as_ref().map_or(0, |p| p.priority_key),
+                    run_key: state.run_key,
+                    query_type: query.query_type,
+                    query_args: query.query_args,
+                    queue: queue.clone(),
+                    sticky_preferred: sticky.as_ref().map(|sticky| sticky.worker_identity.clone()),
+                    sticky_queue: sticky.as_ref().map(|sticky| sticky.sticky_queue.clone()),
+                    sticky_deadline,
+                    deadline: query.deadline,
+                    response_tx: query.response_tx,
+                    origin: origin.clone(),
+                })
+                .await;
+        }
+        Ok(())
+    }
+
+    /// V3 query routing follows the same live target as a workflow task.
+    /// In particular, AUTO_UPGRADE queries move to a newly-current version
+    /// without waiting for another WFT to record that version on the run
+    /// (`TestUnpinnedQuery_Sticky`, versioning_3_test.go @ v1.31.0).
+    /// Reuse Tokeira's runtime resolver so routing remains a derived effect
+    /// of authoritative run + deployment state rather than edge state.
+    async fn route(&self, state: &WorkflowState) -> Result<QueryRoute> {
+        let mut queue = crate::workflow_delivery::normal_queue(state);
+        let mut routed_version = state.effective_deployment().cloned();
+        let has_versioning = state.has_routing_versioning_info();
+        if let Some(build) = crate::workflow_delivery::workflow_task_build_id(state) {
+            queue.deployment = None;
+            queue.build_id = Some(build);
+        } else if has_versioning && let Some(registry) = &self.registry {
+            let routing = registry
+                .workflow_task_routing_config(state.namespace_id, &state.task_queue.0)
+                .await?;
+            routed_version =
+                super::workflow_task::resolve_workflow_task_target_version(&routing, state)
+                    .deployment_version;
+            queue.deployment = routed_version
+                .as_ref()
+                .map(|version| DeploymentId(version.deployment_name.clone()));
+            queue.build_id = routed_version
+                .as_ref()
+                .map(|version| BuildId(version.build_id.clone()));
+        }
+        // A sticky worker is eligible only while it still owns the version to
+        // which the query routes. If AUTO_UPGRADE moved the target, v1.31.0
+        // bypasses the old sticky queue and sends the query to the new normal
+        // queue (`TestUnpinnedQuery_Sticky`, versioning_3_test.go @ v1.31.0).
+        let sticky_route_eligible =
+            !has_versioning || routed_version.as_ref() == state.effective_deployment();
+        let sticky = state
+            .sticky
+            .as_ref()
+            .filter(|affinity| sticky_route_eligible && !affinity.sticky_queue.0.is_empty())
+            .cloned();
+        Ok(QueryRoute { queue, sticky })
+    }
+}
+
 impl<R> TokeiraRuntime<R>
 where
     R: RunRepository + 'static,
 {
+    pub(super) fn direct_queries(&self) -> DirectQueries {
+        DirectQueries {
+            broker: self.broker.clone(),
+            registry: self.deployment_registry(),
+            clock: self.clock.clone(),
+        }
+    }
+
+    /// Send the run's waiting queries to its workers.
+    ///
+    /// `state` is the run after the commit that ended the workflow task they waited for.
+    /// The caller has seen that no other task is pending, since that one would carry
+    /// them.
+    pub async fn release_buffered_queries(&self, state: &WorkflowState) {
+        let waited = self
+            .buffered_queries
+            .drain_satisfied(state.run_key, state.last_event_id);
+        self.direct_queries().release(state, waited).await;
+    }
+
     /// Dispatch a read-only query to a workflow worker and await the response.
     ///
     /// Two delivery paths exist depending on whether the run has a pending
     /// workflow task (WFT). When a WFT is in flight, the query is buffered
     /// behind a *barrier* — the run's `last_event_id` at query time — so the
     /// worker cannot evaluate it against stale state. Once the WFT completes
-    /// and the run advances past the barrier, the transport layer releases the
-    /// query for delivery. When no WFT is pending the query goes directly to
-    /// the broker for immediate dispatch, because the run is quiescent and the
-    /// worker already has up-to-date state.
+    /// and the run advances past the barrier, the query is released for
+    /// delivery ([`Self::release_buffered_queries`]). When no WFT is pending
+    /// the query goes directly to the broker for immediate dispatch, because
+    /// the run is quiescent and the worker already has up-to-date state.
     pub async fn query_workflow(
         &self,
         execution: ExecutionRef,
@@ -108,6 +242,23 @@ where
             );
             return Ok(QueryResult::Rejected {
                 status: tokeira_types::ExecutionStatus::Paused,
+            });
+        }
+
+        // Leave out a speculative task that was lost before a worker started it. The
+        // start of such a task is refused, so a query that waited for it would wait
+        // until its caller's time is up. Only the owner of the run's home holds the
+        // requests that tell which updates are lost.
+        let mut state = state;
+        let owned = self
+            .shard_owner
+            .read()
+            .expect("shard_owner lock poisoned")
+            .is_active(self.execution_home(&state));
+        if owned {
+            tokeira_kernel::forget_lost_updates(&mut state, |update_id| {
+                self.update_registry
+                    .contains_registered_update(run_key, update_id)
             });
         }
 
@@ -192,71 +343,22 @@ where
             .into());
         }
 
-        let mut queue = QueueKey {
-            namespace_id: state.namespace_id,
-            task_queue: state.task_queue.clone(),
-            task_kind: TaskKind::Workflow,
-            deployment: state.deployment.clone(),
-            build_id: state.build_id.clone(),
-        };
-
-        // V3 query routing follows the same live target as a workflow task.
-        // In particular, AUTO_UPGRADE queries move to a newly-current version
-        // without waiting for another WFT to record that version on the run
-        // (`TestUnpinnedQuery_Sticky`, versioning_3_test.go @ v1.31.0).
-        // Reuse Tokeira's runtime resolver so routing remains a derived effect
-        // of authoritative run + deployment state rather than edge state.
-        let mut routed_version = state.effective_deployment().cloned();
-        let has_versioning = state.has_routing_versioning_info();
-        if let Some(build) = crate::workflow_delivery::workflow_task_build_id(&state) {
-            queue.deployment = None;
-            queue.build_id = Some(build);
-        } else if has_versioning && let Some(registry) = self.deployment_registry() {
-            let routing = registry
-                .workflow_task_routing_config(state.namespace_id, &state.task_queue.0)
-                .await?;
-            routed_version =
-                super::workflow_task::resolve_workflow_task_target_version(&routing, &state)
-                    .deployment_version;
-            queue.deployment = routed_version
-                .as_ref()
-                .map(|version| DeploymentId(version.deployment_name.clone()));
-            queue.build_id = routed_version
-                .as_ref()
-                .map(|version| BuildId(version.build_id.clone()));
-        }
-
-        let now = self.clock.now();
-        let deadline = now
+        let deadline = self
+            .clock
+            .now()
             .checked_add(timeout_after)
             .ok_or_else(|| anyhow!("query deadline exceeds the supported time range"))?;
-        // A sticky worker is eligible only while it still owns the version to
-        // which the query routes. If AUTO_UPGRADE moved the target, v1.31.0
-        // bypasses the old sticky queue and sends the query to the new normal
-        // queue (`TestUnpinnedQuery_Sticky`, versioning_3_test.go @ v1.31.0).
-        let sticky_route_eligible =
-            !has_versioning || routed_version.as_ref() == state.effective_deployment();
-        let sticky_affinity = state
-            .sticky
-            .as_ref()
-            .filter(|affinity| sticky_route_eligible && !affinity.sticky_queue.0.is_empty());
-        let sticky_preferred = sticky_affinity.map(|affinity| affinity.worker_identity.clone());
-        let sticky_queue = sticky_affinity.map(|affinity| affinity.sticky_queue.clone());
-        // Each direct query gets a fresh sticky attempt window. Affinity
-        // itself has no expiry; v1.31.0 derives this request deadline from
-        // StickyTaskQueueScheduleToStartTimeout when the query is enqueued
-        // (`service/history/api/queryworkflow/api.go:350-410 @ v1.31.0`).
-        let sticky_deadline = sticky_affinity
-            .map(|affinity| query_sticky_deadline(now, affinity.schedule_to_start_timeout));
-        let required_barrier = state.last_event_id;
-
         let (response_tx, response_rx) = oneshot::channel();
         let query_id = self.identities.next_uuid().to_string();
-        let origin = WorkerTaskOrigin::from_queue_key(
-            &queue,
-            state.task_queue.clone(),
-            tokeira_types::WorkerTaskClass::Query,
-        );
+        let query = BufferedQuery {
+            query_id: query_id.clone(),
+            query_type,
+            query_args,
+            required_barrier: state.last_event_id,
+            enqueued_at: std::time::Instant::now(),
+            deadline,
+            response_tx,
+        };
         // Direct dispatch requires BOTH a completed workflow task (else no
         // worker can answer) AND a quiescent run — closed, or open with no
         // in-flight WFT (`safeToDispatchDirectly`, queryworkflow/api.go:
@@ -277,50 +379,23 @@ where
         };
 
         if buffer_query {
-            self.buffered_queries
-                .buffer(
-                    run_key,
-                    BufferedQuery {
-                        query_id: query_id.clone(),
-                        query_type,
-                        query_args,
-                        required_barrier,
-                        enqueued_at: std::time::Instant::now(),
-                        deadline,
-                        response_tx,
-                    },
-                )
-                .map_err(|_| {
-                    runtime_metrics::record_query_dispatch(
-                        QueryDispatchPathLabel::Buffered,
-                        QueryDispatchOutcomeLabel::Rejected,
-                    );
-                    // v1.31.0's `ErrConsistentQueryBufferExceeded` — the edge
-                    // renders RESOURCE_EXHAUSTED with cause BUSY_WORKFLOW and
-                    // this exact message (queryworkflow/api.go:191-194
-                    // @ v1.31.0).
-                    anyhow::Error::new(crate::errors::ConsistentQueryBufferExceeded)
-                })?;
+            self.buffered_queries.buffer(run_key, query).map_err(|_| {
+                runtime_metrics::record_query_dispatch(
+                    QueryDispatchPathLabel::Buffered,
+                    QueryDispatchOutcomeLabel::Rejected,
+                );
+                // v1.31.0's `ErrConsistentQueryBufferExceeded` — the edge
+                // renders RESOURCE_EXHAUSTED with cause BUSY_WORKFLOW and
+                // this exact message (queryworkflow/api.go:191-194
+                // @ v1.31.0).
+                anyhow::Error::new(crate::errors::ConsistentQueryBufferExceeded)
+            })?;
             runtime_metrics::record_query_dispatch(
                 QueryDispatchPathLabel::Buffered,
                 QueryDispatchOutcomeLabel::Queued,
             );
         } else {
-            self.broker
-                .publish_query_task(QueryTask {
-                    priority_key: state.priority.as_ref().map_or(0, |p| p.priority_key),
-                    run_key,
-                    query_type,
-                    query_args,
-                    queue,
-                    sticky_preferred,
-                    sticky_queue,
-                    sticky_deadline,
-                    deadline,
-                    response_tx,
-                    origin,
-                })
-                .await;
+            self.direct_queries().send(&state, vec![query]).await?;
             runtime_metrics::record_query_dispatch(
                 QueryDispatchPathLabel::Direct,
                 QueryDispatchOutcomeLabel::Published,

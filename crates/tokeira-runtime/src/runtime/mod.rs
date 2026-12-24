@@ -155,6 +155,8 @@ mod ramp;
 #[cfg(test)]
 mod ramp_tests;
 #[cfg(test)]
+mod released_query_tests;
+#[cfg(test)]
 pub(crate) mod repair_tests;
 #[cfg(test)]
 mod reply_after_move_tests;

@@ -402,39 +402,11 @@ where
                 // cleared at close, so these deliver with full history.
                 let unblocked = self.buffered_queries.drain_all(run_key);
                 if !unblocked.is_empty() {
-                    let broker = self.broker.clone();
-                    let queue = QueueKey {
-                        namespace_id: new_state.namespace_id,
-                        task_queue: new_state.task_queue.clone(),
-                        task_kind: TaskKind::Workflow,
-                        deployment: new_state.deployment.clone(),
-                        build_id: new_state.build_id.clone(),
-                    };
-                    let origin = WorkerTaskOrigin::from_queue_key(
-                        &queue,
-                        new_state.task_queue.clone(),
-                        tokeira_types::WorkerTaskClass::Query,
-                    );
-                    let priority_key = new_state.priority.as_ref().map_or(0, |p| p.priority_key);
-                    let _query = self.runtime_shutdown.spawn_request(async move {
-                        for query in unblocked {
-                            broker
-                                .publish_query_task(crate::query::QueryTask {
-                                    priority_key,
-                                    run_key,
-                                    query_type: query.query_type,
-                                    query_args: query.query_args,
-                                    queue: queue.clone(),
-                                    sticky_preferred: None,
-                                    sticky_queue: None,
-                                    sticky_deadline: None,
-                                    deadline: query.deadline,
-                                    response_tx: query.response_tx,
-                                    origin: origin.clone(),
-                                })
-                                .await;
-                        }
-                    });
+                    let direct = self.direct_queries();
+                    let closed = new_state.clone();
+                    let _query = self
+                        .runtime_shutdown
+                        .spawn_request(async move { direct.release(&closed, unblocked).await });
                 }
                 self.wft_timeout_tracking.remove(run_key);
             }

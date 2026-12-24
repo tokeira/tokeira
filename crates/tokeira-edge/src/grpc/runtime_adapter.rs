@@ -32,6 +32,10 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+#[path = "released_query_tests.rs"]
+mod released_query_tests;
+
 #[derive(Clone, Debug)]
 pub struct RuntimeAdapter<R> {
     runtime: Arc<TokeiraRuntime<R>>,
@@ -332,6 +336,10 @@ where
         self.runtime
             .reject_paginated_workflow_task(req, namespace, deployment)
             .await
+    }
+
+    async fn release_buffered_queries(&self, state: &tokeira_kernel::WorkflowState) {
+        self.runtime.release_buffered_queries(state).await;
     }
 
     async fn complete_workflow_task(

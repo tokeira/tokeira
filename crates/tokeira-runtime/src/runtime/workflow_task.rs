@@ -1539,18 +1539,28 @@ where
 
     /// Drop the started task that `token` names, without a record, if it is a
     /// speculative one ([`Command::ForgetLostWorkflowTask`]). `false` means that the
-    /// run keeps the task, because it is a normal one or buffers events, or that the
+    /// run keeps the task, because v1.32.0 would have stored it by now, or that the
     /// task is over.
     async fn forget_lost_workflow_task(&self, token: &WorkflowTaskToken) -> Result<bool> {
         let command = Command::ForgetLostWorkflowTask {
             token: token.clone(),
             now: self.clock.now(),
         };
-        match self.submit_for_owned_shard(token.run_key, command).await {
-            Ok(result) => Ok(matches!(result, CommitResult::Applied { .. })),
-            Err(error) if error.is::<crate::KernelRejected>() => Ok(false),
-            Err(error) => Err(error),
+        let state = match self.submit_for_owned_shard(token.run_key, command).await {
+            Ok(CommitResult::Applied { new_state }) => new_state,
+            Ok(_) => return Ok(false),
+            Err(error) if error.is::<crate::KernelRejected>() => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        // The worker's reply is refused and the run stays open, so no later step
+        // releases the queries that waited for this task. A task that follows carries
+        // them. No worker can answer a query before the run's first workflow task has
+        // completed, so until then they wait for that one
+        // (service/history/api/queryworkflow/api.go:153-183 @ v1.32.0).
+        if state.pending_workflow_task.is_none() && state.previous_started_event_id > 0 {
+            self.release_buffered_queries(&state).await;
         }
+        Ok(true)
     }
 
     /// Validate a completion page against the stored started task. A valid page

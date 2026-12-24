@@ -4659,10 +4659,12 @@ impl BasicKernel {
     /// Apply [`Command::ForgetLostWorkflowTask`]: the task leaves the state as an
     /// unstarted one does in [`forget_lost_updates`].
     ///
-    /// A task with buffered events is refused. v1.32.0 makes a speculative task a
-    /// normal one in the write that buffers them, and stores it, so its next owner
-    /// still knows the task
-    /// (`service/history/workflow/mutable_state_impl.go:7832-7844 @ v1.32.0`).
+    /// A run that buffers events, or that is moving to another version, keeps the task.
+    /// v1.32.0 makes a speculative task a normal one in every write of the run that it
+    /// stores, so its next owner still knows the task
+    /// (`service/history/workflow/mutable_state_impl.go:7832-7844 @ v1.32.0`). A move
+    /// comes from such a write, because the start of a speculative task begins none
+    /// (`service/history/api/recordworkflowtaskstarted/api.go:180-191 @ v1.32.0`).
     fn apply_forget_lost_workflow_task(
         &self,
         loaded: LoadedRun,
@@ -4679,22 +4681,18 @@ impl BasicKernel {
             || pending.started_event_id != Some(token.started_event_id)
             || pending.task_type != WorkflowTaskType::Speculative
             || !state.buffered_events.is_empty()
+            || state
+                .versioning_info
+                .as_ref()
+                .is_some_and(|info| info.version_transition.is_some())
         {
             return Err(Reject::WorkflowTaskTokenMismatch);
         }
         let mut builder = TransitionBuilder::new(state, now, None);
         builder.state.pending_workflow_task = None;
-        // What waited for this task to end needs a task of its own now: a version
-        // transition, and an update that this owner admitted while the task was
-        // still in the state.
-        if builder
-            .state
-            .versioning_info
-            .as_ref()
-            .is_some_and(|info| info.version_transition.is_some())
-        {
-            builder.schedule_workflow_task();
-        } else if builder.state.has_admitted_update_to_send() {
+        // An update that this owner admitted while the task was still in the state has
+        // waited for it to end, and needs a task of its own now.
+        if builder.state.has_admitted_update_to_send() {
             builder.schedule_speculative_workflow_task();
         }
         builder.finish()
@@ -9661,7 +9659,8 @@ impl OffersInMatching {
 /// immediately before the kernel applies a command, so the change lands in
 /// that command's transition and records no event. A request is held from
 /// before its update's admission until the update leaves the admitted set, so
-/// a node that hasn't restarted forgets nothing it could still deliver.
+/// a node that hasn't restarted forgets nothing it could still deliver. A reader may
+/// call it on its own copy of the state, to see the run as the next command will.
 ///
 /// A speculative workflow task that no worker has started and that has no
 /// update left to carry goes too: v1.31.0 keeps speculative tasks only in

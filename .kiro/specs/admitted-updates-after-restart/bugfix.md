@@ -27,6 +27,8 @@ This spec makes a run keep exactly the admitted updates v1.31.0 keeps, and count
 
 1.5 WHEN a worker started a speculative workflow task before the restart, and answers it after the restart with a completion that the run refuses, such as a rejection that doesn't echo the update's request, THEN the system fails the workflow task and records three events, where v1.32.0 no longer knows the task and records nothing
 
+1.6 WHEN a query arrives after the restart and the run's pending workflow task is a speculative one that was lost before a worker started it, THEN the query waits for that task. No worker can get the task, since the start of a lost one is refused, so the query's caller waits until its time is up
+
 ### Expected Behavior (Correct)
 
 2.1 WHEN an admitted update that the run hasn't accepted has neither a request in the registry of the node that owns the run nor a WorkflowExecutionUpdateAdmitted event THEN the system SHALL forget it the next time it applies a command to the run, recording no event, as v1.31.0 forgets it when it reloads the run (`registry.go:168-224 @ v1.31.0`). Nothing else about the run SHALL change, except as 2.3 says.
@@ -48,7 +50,13 @@ That is v1.31.0's `len(r.updates)` after a reload (`registry.go:189-204, 367-369
 
 2.7 WHEN a worker completes a speculative workflow task that an earlier owner of the run handed out, and the run refuses the completion, THEN the system SHALL answer NOT_FOUND with `Workflow task not found.`, SHALL record nothing, and SHALL forget the task. IF the run then holds an admitted update that a message must carry, THEN the system SHALL schedule a speculative workflow task for it. v1.32.0 keeps a speculative task only in memory, so the next owner finds no task for the completion's token (`service/history/api/respondworkflowtaskcompleted/api.go:201-212 @ v1.32.0`). For example, a worker gets update `u1`, the node restarts, and the worker rejects `u1` without echoing its request: the worker is told that its task isn't there, and history holds nothing of the task.
 
-2.8 A speculative workflow task that is a normal one in v1.32.0, because events were buffered while the worker held it, SHALL fail as any other task does when the run refuses its completion. v1.32.0 converts such a task when it stores the events (`service/history/workflow/mutable_state_impl.go:7832-7844 @ v1.32.0`).
+2.8 WHEN the run shows that v1.32.0 made the speculative workflow task a normal one while the worker held it, THEN a completion that the run refuses SHALL fail the task as it fails any other. v1.32.0 makes the change in the first write of the run that it stores, and a restart doesn't lose a stored task (`closeTransactionHandleSpeculativeWorkflowTask`, `service/history/workflow/mutable_state_impl.go:7832-7844 @ v1.32.0`). The run shows such a write in two ways:
+- it buffers events, which arrived while the worker held the task;
+- it is moving to another version, because a worker of that version took one of its activities (`service/history/api/recordactivitytaskstarted/api.go:225-234 @ v1.32.0`).
+
+2.9 WHEN the system forgets a task under 2.7, none follows it, and the run has completed a workflow task before, THEN the queries that waited for the forgotten task SHALL go to a worker at once. In v1.32.0 the next owner has no task that a query could wait for (`service/history/api/queryworkflow/api.go:154-183 @ v1.32.0`). IF a task follows, or none has completed yet, THEN the queries SHALL wait for the next task.
+
+2.10 WHEN a query arrives and the run's pending workflow task is one that 2.3 drops THEN the system SHALL handle the query as if the run had no pending workflow task, for the same reason.
 
 ### Unchanged Behavior (Regression Prevention)
 
@@ -66,6 +74,7 @@ That is v1.31.0's `len(r.updates)` after a reload (`registry.go:189-204, 367-369
 
 - What a worker does with a WorkflowExecutionUpdateAdmitted event, and the UpdateAccepted event Tokeira records when the worker accepts such an update, whose request it takes from the acceptance.
 - A completion that the run can take, of a speculative workflow task that a worker had started when the node restarted. v1.32.0 loses the task with the node and answers NOT_FOUND. Tokeira keeps the task and takes the completion: an acceptance that echoes the update's request is recorded, so the worker's work isn't lost, and an empty completion is dropped without a follow-up (2.4). A failure that the worker reports for such a task, and the task's timeout, are recorded as for any task.
+- A write of the run that leaves no trace in its state while a worker holds a speculative workflow task. v1.32.0 makes the task a normal one also in a write that records no event, such as an activity's heartbeat, or the start of an activity that has a retry policy (`service/history/api/recordactivitytaskheartbeat/api.go:87-92`; `service/history/api/recordactivitytaskstarted/api.go:71-77 @ v1.32.0`). Tokeira's state doesn't show that such a write happened, so after a restart 2.7 applies: a refused completion answers NOT_FOUND, where v1.32.0 fails the task.
 - The schedule-to-start timer of a speculative workflow task that recovery republishes after a restart, which recovery doesn't re-arm.
 - The admitted updates a run keeps when its copied history is replayed and the replay closes it.
 - Updates a reset reapplied in a run stored before this change. Such a run holds no history-admitted updates (2.6), so after a restart those updates look lost and are forgotten, though their WorkflowExecutionUpdateAdmitted events would have delivered them through history. Only reset runs stored before the change, with reapplied updates still pending, are affected.

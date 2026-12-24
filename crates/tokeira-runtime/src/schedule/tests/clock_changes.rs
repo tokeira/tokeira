@@ -587,7 +587,7 @@ async fn an_outage_across_a_clock_change_starts_each_local_time_once() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
-    // Feature: v132-lifecycle-fidelity, Property 31
+    // Feature: v132-lifecycle-fidelity, Property 43
     // Splitting a window across ticks preserves every run exactly once, in order.
     #[test]
     fn prop_no_instant_runs_twice(
@@ -611,7 +611,7 @@ proptest! {
         }
     }
 
-    // Feature: v132-lifecycle-fidelity, Property 31
+    // Feature: v132-lifecycle-fidelity, Property 43
     // Each local event contributes its first or shifted instant unless excluded or merged.
     #[test]
     fn prop_each_local_time_runs_once(case in around_change(), short_prefix in any::<bool>()) {
@@ -632,7 +632,7 @@ proptest! {
         }
     }
 
-    // Feature: v132-lifecycle-fidelity, Property 32
+    // Feature: v132-lifecycle-fidelity, Property 44
     // One walk over a gap keeps, counts and drops the same times as any
     // number of shorter ones, and leaves the same next wake.
     #[test]
@@ -680,7 +680,7 @@ proptest! {
         }
     }
 
-    // Feature: v132-lifecycle-fidelity, Property 32
+    // Feature: v132-lifecycle-fidelity, Property 44
     // A driver that runs at any set of instants starts each local time once,
     // in order, until the schedule has no actions left.
     #[test]
@@ -711,7 +711,7 @@ proptest! {
         }
     }
 
-    // Feature: v132-lifecycle-fidelity, Property 31
+    // Feature: v132-lifecycle-fidelity, Property 43
     // Exclusions only remove runs by construction because walk advances either way.
     #[test]
     fn prop_exclusions_only_remove_runs(case in around_change()) {
@@ -720,7 +720,7 @@ proptest! {
         prop_assert!(filtered.iter().all(|time| all.contains(time)));
     }
 
-    // Feature: v132-lifecycle-fidelity, Property 31
+    // Feature: v132-lifecycle-fidelity, Property 43
     // Fresh and held previews, matching times and backfill agree with the tick.
     #[test]
     fn prop_previews_equal_runs(case in around_change()) {

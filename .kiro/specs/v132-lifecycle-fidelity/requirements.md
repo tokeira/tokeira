@@ -1849,7 +1849,7 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    THE next wake SHALL begin without waiting for that search.
    WHEN the engine stops, THE scheduler SHALL cancel and join its
    executors. Every schedule and every accepted change is in the store
-   (Requirement 30.19).
+   (Requirement 31.19).
    WHEN a schedule is created, THE scheduler SHALL set the last processed
    time to creation. WHEN it processes an active range, THE scheduler SHALL
    advance that time to the last automatic action admitted to the buffer,
@@ -2000,7 +2000,7 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
     use the offset in force before the change (RFC 5545 §3.3.5). In London
     a daily 01:30 then runs at 02:30 BST.
     A schedule SHALL keep this rule when a release of the server brings other
-    data for its zone (Requirement 30.30).
+    data for its zone (Requirement 31.30).
     WHEN several matches resolve to one instant, THE scheduler SHALL count
     it once. THE scheduler SHALL check exclusions against the time the clock
     shows at that instant before applying jitter. A Sunday exclusion from
@@ -2072,7 +2072,7 @@ gives the next run 5 seconds for both.
     the action still shows the requested 90-second run limit
     (`service/worker/scheduler/workflow.go:1152-1162,1513-1521 @ v1.32.0`).
 
-### Requirement 30: Schedules through failures, restarts and repeated requests
+### Requirement 31: Schedules through failures, restarts and repeated requests
 
 **User Story:** As a schedule owner, I want each scheduled local time to run
 exactly once so that a storage failure, a restart, a clock change or a client's

@@ -787,7 +787,7 @@ proptest! {
     // Each case encodes values of up to 150 KB several times.
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    // Feature: v132-lifecycle-fidelity, Property 33: a stored schedule reads back as it was
+    // Feature: v132-lifecycle-fidelity, Property 45: a stored schedule reads back as it was
     // written, whatever is in it and wherever its values are kept.
     #[test]
     fn a_stored_schedule_reads_back_as_written(
@@ -847,7 +847,7 @@ proptest! {
 }
 
 proptest! {
-    // Feature: v132-lifecycle-fidelity, Property 34: a node that takes changes while more
+    // Feature: v132-lifecycle-fidelity, Property 46: a node that takes changes while more
     // arrive, and that can't tell whether its write was made, applies each once.
     #[test]
     fn each_accepted_change_is_applied_once(
@@ -898,7 +898,7 @@ proptest! {
     // Each case encodes and hashes some 30 MiB.
     #![proptest_config(ProptestConfig::with_cases(16))]
 
-    // Feature: v132-lifecycle-fidelity, Property 35: the largest legal schedule fits its row,
+    // Feature: v132-lifecycle-fidelity, Property 47: the largest legal schedule fits its row,
     // and every write of it fits one transaction.
     #[test]
     fn the_largest_schedule_fits_its_row_and_each_write_a_transaction(

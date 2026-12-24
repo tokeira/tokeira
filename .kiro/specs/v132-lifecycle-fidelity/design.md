@@ -2279,7 +2279,7 @@ starts at the original failure, so its twentieth cause can still keep text
 | Request-id info (runtime) | signal entries `{event_type: SIGNALED, event_id: Option, buffered: bool}` behind the override | `WorkflowExtendedInfo.request_id_infos` |
 | `BufferedAction` (runtime) | `+ manual: bool`; `handle_due_action` takes an `ActionOrigin` | `workflow.go:727, 750-753, 1376-1414` |
 | Schedule record (runtime) | resolved `catchup_window`; `state_size_bytes` derived at describe; the answers held in a node's memory per conflict token, not stored | `service/worker/scheduler/workflow.go:411-413, 1333-1342`, `chasm/lib/scheduler/scheduler.go:745` |
-| Stored schedule (`tokeira_storage::schedule`) | `tokeira_schedule` (V140, its indexes V141 and V143): `schedule_key`, `version`, `conflict_token`, `wake_bucket`, `wake_at`, the lease, `asked_node`, `asked_at`, and three documents at layout 1; `tokeira_schedule_value` (V142): the values over 64 KiB, in parts | Requirement 30.12–30.18 |
+| Stored schedule (`tokeira_storage::schedule`) | `tokeira_schedule` (V140, its indexes V141 and V143): `schedule_key`, `version`, `conflict_token`, `wake_bucket`, `wake_at`, the lease, `asked_node`, `asked_at`, and three documents at layout 1; `tokeira_schedule_value` (V142): the values over 64 KiB, in parts | Requirement 31.12–30.18 |
 | Pause gate (edge consult site) | production `false`; conformance override `frontend.WorkflowPauseEnabled` | `constants.go:3634-3638` |
 | Backlinks policy (config) | conformance override `history.enableCHASMSignalBacklinks`, default `false` | `constants.go:3224-3231` |
 | Batch reset operation (`BatchOperationParams::Reset`) | `+ post_reset_overrides: Result<Vec<BatchPostResetOverride>, String>`, `+ reapply_exclude_signal: bool`, `+ reapply_exclude_update: bool` | `BatchOperationReset.post_reset_operations`, `options.reset_reapply_type`, `options.reset_reapply_exclude_types`, `reset_reapply_type` |
@@ -2621,7 +2621,7 @@ any resulting run limit.
 
 **Validates: Requirements 28.1, 28.2, 28.3, 28.4**
 
-### Property 31: Local times agree across searches and firing
+### Property 43: Local times agree across searches and firing
 
 *For any* calendar or cron string, each scheduled local date and time
 contributes exactly one instant before exclusions, including when the
@@ -2632,7 +2632,7 @@ firing, including when the answers are held.
 
 **Validates: Requirements 27.7, 27.8, 27.10, 27.12**
 
-### Property 32: A gap is walked the same whole or in pieces
+### Property 44: A gap is walked the same whole or in pieces
 
 *For any* calendar in a named zone, with or without exclusions and jitter, and
 *for any* set of instants at which a driver runs across a clock change, one walk
@@ -2643,50 +2643,50 @@ of these. With room in the buffer each starts once, in order, until a limited sc
 has no actions left. The property compares the times that each walk itself misses. The
 counter that describe returns also counts earlier misses again at a later wake.
 
-**Validates: Requirements 27.12, 30.1, 30.10, 30.11**
+**Validates: Requirements 27.12, 31.1, 31.10, 31.11**
 
-### Property 33: A stored schedule reads back as written
+### Property 45: A stored schedule reads back as written
 
 *For any* definition, memo, position, counts, search state and accepted changes,
 with values inside and outside the row, the schedule that is read equals the one
 that was written, and so does each large value.
 
-**Validates: Requirements 30.12, 30.16**
+**Validates: Requirements 31.12, 31.16**
 
-### Property 34: Each accepted change is applied once
+### Property 46: Each accepted change is applied once
 
 *For any* order of accepted changes and commits, where a commit can be refused or
 lose its answer before or after it is made, each trigger and backfill is taken once
 and the count of pauses taken equals the count accepted.
 
-**Validates: Requirements 30.14**
+**Validates: Requirements 31.14**
 
-### Property 35: The largest schedule fits
+### Property 47: The largest schedule fits
 
 *For any* split of the largest legal request between the parts of a definition,
 each document fits a DSQL value, and the create, a full update and the commit that
 applies it each fit one transaction.
 
-**Validates: Requirements 30.16**
+**Validates: Requirements 31.16**
 
-### Property 36: A node that stops changes no outcome
+### Property 48: A node that stops changes no outcome
 
 *For any* point of a pass at which a node stops, or at which its write fails before or after
 it is made, and *for any* two such faults in turn, the runs, the counts and the stored
 schedule become those that one node without a fault leaves.
 
-**Validates: Requirements 30.1, 30.2, 30.5, 30.14, 30.19**
+**Validates: Requirements 31.1, 31.2, 31.5, 31.14, 31.19**
 
-### Property 37: The owner of a home changes no outcome
+### Property 49: The owner of a home changes no outcome
 
 *For any* overlap policy, the runs and their histories, the counts and the recent actions are
 the same whether the node that drives a schedule or another one owns the workflows' homes.
 *For any* call between them that is lost, repeated, not understood or left without its
 answer, the runs, the counts and the recent actions stay the same too.
 
-**Validates: Requirements 30.5, 30.27, 30.28**
+**Validates: Requirements 31.5, 31.27, 31.28**
 
-### Property 38: Each local time has one turn under changing data
+### Property 50: Each local time has one turn under changing data
 
 *For any* two versions of a zone's data and *for any* order in which nodes of both take
 turns with a schedule, no instant has two actions, and every action belongs to a local time
@@ -2703,7 +2703,7 @@ names, each instant from the first change on has the offset that the file gives 
 search in the zone always moves forward. More changes in it that leave the offset as it was
 don't alter what the search finds.
 
-**Validates: Requirements 27.12, 30.30, 30.31, 30.34**
+**Validates: Requirements 27.12, 31.30, 31.31, 31.34**
 
 ## Error Handling
 

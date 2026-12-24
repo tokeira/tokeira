@@ -400,7 +400,7 @@ fn times(file: &File, hour: i32, every: i32) -> Vec<OffsetDateTime> {
 }
 
 proptest! {
-    // Feature: v132-lifecycle-fidelity, Property 38
+    // Feature: v132-lifecycle-fidelity, Property 50
     // A file gives each instant the offset of its last change, or of its rule from then on.
     #[test]
     fn prop_a_file_says_what_the_clock_shows(
@@ -424,7 +424,7 @@ proptest! {
         }
     }
 
-    // Feature: v132-lifecycle-fidelity, Property 38
+    // Feature: v132-lifecycle-fidelity, Property 50
     // A change that leaves the offset as it was moves no time.
     #[test]
     fn prop_a_change_to_the_same_offset_moves_no_time(
@@ -445,7 +445,7 @@ proptest! {
         prop_assert_eq!(times(&renamed, hour, every), times(&file, hour, every));
     }
 
-    // Feature: v132-lifecycle-fidelity, Property 38
+    // Feature: v132-lifecycle-fidelity, Property 50
     // No file makes a search stand still or go back.
     #[test]
     fn prop_a_search_moves_on_in_any_file(file in files(), hour in 0..24i32, every in 1..60i32) {

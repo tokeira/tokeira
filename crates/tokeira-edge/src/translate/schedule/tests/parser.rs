@@ -358,7 +358,7 @@ async fn cron_zones_use_the_embedded_names_and_preserve_their_spelling() {
 }
 
 proptest::proptest! {
-    // Feature: v132-lifecycle-fidelity, Property 31
+    // Feature: v132-lifecycle-fidelity, Property 43
     // Either cron prefix gives the runtime the same calendar and exclusions as explicit fields.
     #[test]
     fn zoned_cron_and_calendar_produce_the_same_schedule(

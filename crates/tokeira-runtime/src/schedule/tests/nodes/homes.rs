@@ -270,7 +270,7 @@ async fn two_actions(
     (outcome, histories)
 }
 
-// Feature: v132-lifecycle-fidelity, Property 37
+// Feature: v132-lifecycle-fidelity, Property 49
 // Who owns a workflow's home, and what goes wrong between the nodes, changes nothing that a
 // client can see.
 #[test]

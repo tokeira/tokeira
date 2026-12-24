@@ -572,7 +572,7 @@ async fn check_troubles(troubles: Vec<Vec<Trouble>>) {
     }
 }
 
-// Feature: v132-lifecycle-fidelity, Property 36
+// Feature: v132-lifecycle-fidelity, Property 48
 // Wherever a node stops, the next one leaves what one node without a fault would.
 #[test]
 fn a_node_that_stops_anywhere_changes_no_outcome() {

@@ -1214,7 +1214,7 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
 }
 
 proptest! {
-    // Feature: v132-lifecycle-fidelity, Property 38
+    // Feature: v132-lifecycle-fidelity, Property 50
     // Nodes of two releases take turns. Each local time that was still to come when the
     // schedule was made runs once, unless its instant had an action already, or it came in a
     // pause or an exclusion by the clock of the node that worked the schedule then.
@@ -1345,7 +1345,7 @@ proptest! {
         }
     }
 
-    // Feature: v132-lifecycle-fidelity, Property 38
+    // Feature: v132-lifecycle-fidelity, Property 50
     // A reading answers for its stretch of the clock as the zone itself does.
     #[test]
     fn prop_a_reading_stands_for_its_zone(

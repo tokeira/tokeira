@@ -377,7 +377,7 @@ Depends on: nothing (no dependencies on other umbrella features).
 - All property-based tests use `proptest` (already a project dependency) with minimum 100 iterations
 - Each property test is tagged with `// Feature: edge-schedule-transport, Property N: <title>`
 - The execution engine uses the `CancellationToken` + `tokio::select!` loop pattern (same as `run_timer_scanner`)
-- `v132-lifecycle-fidelity` specifies the stored schedule and how nodes drive it (Requirement 30)
+- `v132-lifecycle-fidelity` specifies the stored schedule and how nodes drive it (Requirement 31)
 - The kernel stays pure — schedule evaluation and execution are edge/runtime-layer concerns
 - Schedule-triggered workflow starts use the existing `StartWorkflowExecution` path
 - Tasks reference specific requirements for traceability

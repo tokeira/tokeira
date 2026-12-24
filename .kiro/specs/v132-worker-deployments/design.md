@@ -670,10 +670,11 @@ The broker resolves the destination before exposing a task to a poller so
 a failed read cannot leave a task without its response route.
 
 **Routing reads.** All three queue types share a namespace listing for
-one second after the read completes unless a local write invalidates it.
-For example, a two-second read of an empty namespace serves workflow,
-activity and Nexus dispatch for the next second. The interval is fixed
-so the history membership cache setting cannot change routing propagation.
+one second after the read completes unless a local write or a notice of
+another node's write invalidates it. For example, a two-second read of an
+empty namespace serves workflow, activity and Nexus dispatch for the next
+second. The interval is fixed so the history membership cache setting
+cannot change routing propagation.
 Concurrent requests share one current read per namespace. An applied
 local write or deletion invalidates the listing and signals the Nexus
 watcher. A failed conditional write does neither.
@@ -733,9 +734,10 @@ and `service/matching/task_queue_partition_manager.go:2144-2156,2451-2457 @ v1.3
 
 **Decision for writes on other nodes.** Tokeira keeps the namespace scan
 outside the lock so a slow refresh cannot stall every queue sharing the
-listing. A write on another node does not invalidate this node's listing.
-After a remote promotion to R, a workflow root caller here can still
-use C during another caller's refresh or the one-second retry delay.
+listing. A write on another node invalidates this node's listing when its
+notice arrives (see **Other nodes**). Until then, or if no notice arrives,
+a workflow root caller here can still use C during another caller's
+refresh or the one-second retry delay.
 A root caller that starts a refresh waits for it and can time out.
 Temporal's single workflow root sees its own writes and holds its lock
 during a database refresh

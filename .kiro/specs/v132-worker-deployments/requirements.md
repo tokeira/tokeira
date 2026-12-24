@@ -944,11 +944,11 @@ so that traffic and pinned workflow notifications agree.
     ramp. The warning identifies the namespace, deployment and number of queues.
 14. WHEN workflow, activity or Nexus dispatch reads routing, THE registry SHALL
     share a complete namespace listing for one second from completion unless
-    a local write invalidates it. THE registry SHALL keep the latest complete
-    delivery in read start order for five minutes after use and while a reader
-    holds that delivery. A completed initializer alone cannot extend that
-    time. For example, two requests a minute apart can both reach C during
-    an outage.
+    a local write or a notice of another node's write invalidates it. THE
+    registry SHALL keep the latest complete delivery in read start order for
+    five minutes after use and while a reader holds that delivery. A
+    completed initializer alone cannot extend that time. For example, two
+    requests a minute apart can both reach C during an outage.
     WHEN a local write or deletion takes effect, THE registry SHALL clear
     the retry delay and detach the current read so the next lookup can start
     a shared read. Callers already waiting can finish with the old answer.

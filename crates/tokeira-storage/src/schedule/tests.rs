@@ -308,6 +308,10 @@ fn full_record() -> ScheduleRecord {
                     offset: 18,
                     change: None,
                 }],
+                idle: vec![ClockStretch {
+                    from: -19,
+                    through: 20,
+                }],
             }),
         }),
         applied: AppliedChanges {
@@ -737,11 +741,15 @@ fn search_state() -> impl Strategy<Value = ScheduleSearch> {
         });
     let next = prop::option::of(reading.clone());
     let before = prop::collection::vec(reading.clone(), 0..3);
-    let clock = (reading, next, before).prop_map(|(here, next, before)| ScheduleClock {
-        here,
-        next,
-        before,
-    });
+    let stretch = any::<(i64, i64)>().prop_map(|(from, through)| ClockStretch { from, through });
+    let idle = prop::collection::vec(stretch, 0..3);
+    let clock =
+        (reading, next, before, idle).prop_map(|(here, next, before, idle)| ScheduleClock {
+            here,
+            next,
+            before,
+            idle,
+        });
     let clock = prop::option::of(clock);
     (
         wakeup,

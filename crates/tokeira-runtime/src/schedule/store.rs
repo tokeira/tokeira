@@ -22,8 +22,8 @@ use tokeira_projection::filter::{ScheduleFilter, ScheduleFilterTarget};
 use tokeira_storage::{
     LeaseClaim, RecordWrite, RunRepository,
     schedule::{
-        AcceptedChange, NewSchedule, SCHEDULE_LIST_LIMIT, ScheduleCreate, ScheduleInbox,
-        ScheduleLoad, ScheduleName, ScheduleRepository, StoredSchedule,
+        AcceptedChange, FoundSchedule, NewSchedule, SCHEDULE_LIST_LIMIT, ScheduleCreate,
+        ScheduleInbox, ScheduleLoad, ScheduleName, ScheduleRepository, StoredSchedule,
     },
 };
 use tokeira_types::NamespaceId;
@@ -59,6 +59,10 @@ const DELETED_AT_ONCE: usize = 50;
 /// For how many schedules this node remembers what it found out about their definition.
 const KNOWN_SCHEDULES: usize = 4096;
 
+/// How long a node leaves a due schedule to the others if it doesn't know the zone. Each of
+/// them looks for due schedules once a second.
+const OFFER_TIME: StdDuration = StdDuration::from_secs(5);
+
 /// The schedules, as one node serves and drives them.
 ///
 /// It holds no schedule but those that this node drives at the moment, and nothing here is
@@ -83,6 +87,9 @@ pub struct ScheduleStore {
     /// What this node found out about the definition of a schedule, with the number of the
     /// update that made it.
     known: Mutex<HashMap<Uuid, (u64, Known)>>,
+    /// The due schedules whose zone this node doesn't know, and since when it leaves each to
+    /// the others.
+    offers: Mutex<HashMap<Uuid, Instant>>,
     /// How many of the held schedules are being worked and don't merely wait.
     pub(super) at_work: watch::Sender<usize>,
     /// Bounds the schedules that are read, decided or written at once.
@@ -145,6 +152,7 @@ impl ScheduleStore {
             owner,
             held: Mutex::default(),
             known: Mutex::default(),
+            offers: Mutex::default(),
             at_work: watch::Sender::new(0),
             work_permits: Arc::new(tokio::sync::Semaphore::new(WORK_AT_ONCE)),
             search_permits: Arc::new(tokio::sync::Semaphore::new(default_search_bound())),
@@ -249,6 +257,32 @@ impl ScheduleStore {
     /// What this node knows about the definition that the record of `schedule` has.
     pub(super) fn known(&self, schedule: &StoredSchedule) -> Known {
         self.remember(schedule.head.key, schedule.record.updates, Known::default)
+    }
+
+    /// Whether the other nodes have had their chance to take a schedule that this one can't
+    /// work alone, because it doesn't know the zone. If not, this gives them that chance.
+    ///
+    /// It is so every time the schedule is due. A node of a newer release can have come since
+    /// the last time.
+    pub(super) fn nobody_took(&self, key: Uuid) -> bool {
+        let mut offers = self.offers.lock().expect("offered schedules");
+        let since = *offers.entry(key).or_insert_with(Instant::now);
+        let nobody = since.elapsed() >= OFFER_TIME;
+        if nobody {
+            offers.remove(&key);
+        }
+        nobody
+    }
+
+    /// Leave out of `due` what this node offers to the others at the moment. An offer that is
+    /// no longer due was taken.
+    pub(super) fn leave_offered(&self, due: &mut Vec<FoundSchedule>) {
+        let mut offers = self.offers.lock().expect("offered schedules");
+        offers.retain(|key, _| due.iter().any(|found| found.key == *key));
+        due.retain(|found| {
+            let since = offers.get(&found.key);
+            since.is_none_or(|since| since.elapsed() >= OFFER_TIME)
+        });
     }
 
     /// Keep `known` for later copies of the same definition.

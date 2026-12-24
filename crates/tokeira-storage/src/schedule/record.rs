@@ -245,10 +245,23 @@ pub struct ScheduleSearch {
 pub struct ScheduleClock {
     /// At the place up to which every time has had its turn.
     pub here: ClockReading,
-    /// At the next time, if it is known.
+    /// When the next start is due, jitter included, if that is known. After a change of the
+    /// data this is still the reading of the earlier data, until the driver has walked under
+    /// the new one.
     pub next: Option<ClockReading>,
     /// At the last place under other data, for each that was in use in the last two days.
     pub before: Vec<ClockReading>,
+    /// When in the last two days no time could have an action, oldest first.
+    pub idle: Vec<ClockStretch>,
+}
+
+/// A stretch of whole seconds since the Unix epoch, with both ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockStretch {
+    /// The first second.
+    pub from: i64,
+    /// The last one.
+    pub through: i64,
 }
 
 /// A clock and its last change in the two days up to a second.

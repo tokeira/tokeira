@@ -707,7 +707,7 @@ fn validate_update_payload(request: &workflowservice::UpdateScheduleRequest) -> 
 /// Refuse a time zone v1.32.0 cannot load, with its text, as it compiles
 /// the spec after the ranges and intervals pass
 /// ([`domain::check_schedule_time_zone`]). A spec that carries its own zone
-/// data is read from that data, and its name is not looked up
+/// data takes its times from that data, and its name is not looked up
 /// (`service/worker/scheduler/spec.go:272-275 @ v1.32.0`); data Go cannot
 /// read is refused ([`domain::check_schedule_time_zone_data`]). Go decodes
 /// an empty bytes field as no data, so empty data reads as none.
@@ -1202,9 +1202,16 @@ pub fn describe_schedule_response_to_proto(
     entry: &domain::ScheduleEntry,
 ) -> workflowservice::DescribeScheduleResponse {
     let memo = schedule_memo(&entry.memo);
+    let mut info = schedule_info_to_proto(&entry.info);
+    #[allow(deprecated)]
+    {
+        // What the last compile of the spec said (`compileSpec`,
+        // service/worker/scheduler/workflow.go:426-441 @ v1.32.0).
+        info.invalid_schedule_error = entry.invalid_spec_error().unwrap_or_default();
+    }
     workflowservice::DescribeScheduleResponse {
         schedule: Some(schedule_to_proto(entry)),
-        info: Some(schedule_info_to_proto(&entry.info)),
+        info: Some(info),
         memo: (!memo.fields.is_empty()).then_some(memo),
         search_attributes: schedule_attributes(search_attributes_without_nil_from_domain(
             &entry.search_attributes,
@@ -2058,6 +2065,33 @@ mod tests {
 
         assert!(list_spec.timezone_data.is_empty());
         assert_eq!(list_spec.timezone_name, "UTC");
+    }
+
+    // The node that accepted the schedule can have known a zone that this one doesn't.
+    #[test]
+    #[allow(deprecated)]
+    fn describe_says_why_a_schedule_takes_no_actions() {
+        let mut schedule = minimal_schedule();
+        let spec = schedule.spec.as_mut().expect("a spec");
+        spec.timezone_name = "Mars/Olympus".to_string();
+        let (_, _, mut entry, _) = create_schedule_request_to_edge(
+            workflowservice::CreateScheduleRequest {
+                namespace: "default".to_string(),
+                schedule_id: "s1".to_string(),
+                schedule: Some(schedule),
+                ..Default::default()
+            },
+            tokeira_types::DEFAULT_NAMESPACE_ID,
+            time::OffsetDateTime::now_utc(),
+        )
+        .expect("the zone data decides");
+        let error = |entry: &domain::ScheduleEntry| {
+            let info = describe_schedule_response_to_proto(entry).info;
+            info.expect("info").invalid_schedule_error
+        };
+        assert_eq!(error(&entry), "");
+        entry.spec.timezone_data = Vec::new().into();
+        assert_eq!(error(&entry), "unknown time zone Mars/Olympus");
     }
 
     #[test]

@@ -2283,19 +2283,45 @@ driver was stopped from midnight until noon.
     daily job runs at 09:00, and a new release reads 08:00 for that moment. The job
     doesn't run again an hour later. If a node first works the schedule at 08:30 with
     data that reads 09:30 for that moment, the job hasn't run and starts at once. The
-    rule SHALL also hold while nodes of two releases take turns with a schedule. v1.32.0
-    stores up to 14 next times and still uses them after an upgrade
-    (`service/worker/scheduler/workflow.go:216,547-662 @ v1.32.0`).
+    rule SHALL also hold while nodes of two releases take turns with a schedule. A time
+    that is late only because the data changed SHALL not count as missed: its catchup
+    window begins at the instant that the earlier data gave it. v1.32.0 stores up to 14
+    next times and still uses them after an upgrade, so it starts such a time at that
+    instant (`service/worker/scheduler/workflow.go:216,547-662 @ v1.32.0`).
 31. An interval SHALL keep its rhythm whatever the data says, and one instant SHALL
-    have one action, also when two local times come at it under different data. A pause
-    SHALL cover the times that newer data puts into it. WHEN an update changes the
-    spec, THEN the local times of the new one SHALL have had no turn yet. An update
-    that leaves the spec as it is SHALL change nothing about them.
+    have one action, also when two local times come at it under different data. An
+    exclusion SHALL apply by the clock of the data in use when a time comes. Whether a
+    local time was over when the schedule was made, when its spec changed and when a
+    pause ended SHALL be told by the clock of the data in use at that moment. If it was
+    over, it SHALL not run later. If it was still to come, it SHALL run, even if newer
+    data then puts it before that moment. For example, a client ends a pause at 09:10,
+    and newer data then reads 10:10 for that moment. The job for 09:30 starts at once. A
+    pause SHALL also cover the times that newer data puts into it while it lasts. An
+    update that leaves the spec as it is SHALL change nothing about any time.
 32. WHILE the next time of a schedule that criterion 30 covers is more than a day
     ahead, a node SHALL look at the schedule at least once a day, so that a time which
     newer data moves forward runs at most a day late. That look SHALL change nothing
-    that a client sees. A paused schedule, one in UTC and one that has only intervals
-    need no such look.
+    that a client sees. A paused schedule, one in UTC, one with its own zone data and
+    one that has only intervals need no such look.
+33. IF a node doesn't know the zone that a schedule names, THEN it SHALL never read the
+    schedule's times in another zone. It SHALL leave the schedule to the nodes that
+    know the zone, with what is stored about its times. WHILE no node that knows it takes
+    the schedule, THE scheduler SHALL do what v1.32.0 does with a spec that it can't
+    compile: it takes no scheduled action and shows no future times, still applies
+    requests, and still starts a trigger. Describe SHALL give the reason in
+    `invalid_schedule_error`, and `ListScheduleMatchingTimes` SHALL fail
+    `INVALID_ARGUMENT` `"invalid schedule: unknown time zone <name>"`. WHEN a node that
+    knows the zone takes the schedule, THEN it SHALL go on from the last instant walked
+    to, or from a later update, pause or unpause. For example, during an upgrade a client
+    makes a schedule in a zone that only the new release has. A node of the older release
+    starts nothing, and the next one of the new release starts the job on time
+    (`service/worker/scheduler/workflow.go:426-441,689-691,1131-1133,1165-1171`;
+    `service/history/api/queryworkflow/api.go:229 @ v1.32.0`).
+34. WHERE a spec carries its own zone data, that data SHALL give every time of the
+    schedule, whatever zone the spec names, and the data of a node SHALL change nothing
+    about them. For example, a spec names `Europe/London` and carries the data of
+    `America/New_York`. Its 09:00 is nine o'clock in New York
+    (`service/worker/scheduler/spec.go:272-275 @ v1.32.0`).
 
 ## Iteration and Feedback Notes
 

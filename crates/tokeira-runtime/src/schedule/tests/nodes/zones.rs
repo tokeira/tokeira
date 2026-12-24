@@ -10,7 +10,9 @@ use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 
 use super::*;
 use crate::schedule::{
-    local_time::releases::read_zone, tests::fixture::ScheduleStore as Fixture, turns::Reading,
+    local_time::releases::{forget_zone, read_zone},
+    tests::{fixture::ScheduleStore as Fixture, zone_files::zone_file},
+    turns::Reading,
 };
 
 const FIRST: &str = "FIRST0";
@@ -81,8 +83,17 @@ impl Zone {
         calendars: Vec<StructuredCalendarSpec>,
         edit: impl FnOnce(&mut ScheduleEntry),
     ) -> Self {
+        Self::created(name, MONDAY, calendars, edit).await
+    }
+
+    async fn created(
+        name: &'static str,
+        start: OffsetDateTime,
+        calendars: Vec<StructuredCalendarSpec>,
+        edit: impl FnOnce(&mut ScheduleEntry),
+    ) -> Self {
         read_zone(name, FIRST);
-        let cluster = Cluster::new(MONDAY, |entry| {
+        let cluster = Cluster::new(start, |entry| {
             entry.spec = ScheduleSpec {
                 structured_calendars: calendars,
                 timezone_name: name.into(),
@@ -99,40 +110,70 @@ impl Zone {
     /// Between its wakes the time jumps, because nothing looks at it.
     async fn drive(&self, rule: &str, until: OffsetDateTime) {
         read_zone(self.name, rule);
-        let node = self.cluster.node(rule);
+        self.drive_as(rule, until).await;
+    }
+
+    /// A node of a release that doesn't have the zone drives the schedule until `until`.
+    async fn drive_without_zone(&self, until: OffsetDateTime) {
+        forget_zone(self.name);
+        self.drive_as("no zone", until).await;
+    }
+
+    async fn drive_as(&self, node: &str, until: OffsetDateTime) {
+        let node = self.cluster.node(node);
         loop {
             self.cluster.pass(3, &[&node]).await;
             let wake = self.cluster.stored().await.head.wake_at;
             let next = wake.filter(|wake| *wake < until).unwrap_or(until);
-            let left = next - self.cluster.clock.now() - Duration::seconds(2);
+            let now = self.cluster.clock.now();
+            let left = next - now - Duration::seconds(2);
             if left.is_positive() {
                 advance(left.unsigned_abs()).await;
-            } else if next == until {
+            } else if next == until || now >= until {
                 break;
             }
         }
         node.stop().await;
     }
 
-    /// The nominal time of each action, and how long after it the workflow started.
-    async fn actions(&self) -> Vec<(OffsetDateTime, Duration)> {
-        let entry = self.cluster.describe().await;
-        let actions = entry.info.recent_actions.iter();
-        let action = |action: &ScheduleActionResult| {
-            let late = action.actual_time - action.schedule_time;
-            (action.schedule_time, late)
-        };
-        actions.map(action).collect()
+    async fn change(&self, change: ScheduleChange, request_id: &str) {
+        let front = &self.cluster.front;
+        let accepted = self.cluster.change(front, change, request_id).await;
+        accepted.expect("the change");
     }
 
-    /// The nominal time of each action. All of them started on time.
+    /// The time of each action. All of them started on time.
     async fn times(&self) -> Vec<OffsetDateTime> {
-        let actions = self.actions().await;
-        for (time, late) in &actions {
-            assert!(*late < Duration::seconds(2), "{time} was {late} late");
-        }
-        actions.into_iter().map(|(time, _)| time).collect()
+        let entry = self.cluster.describe().await;
+        let actions = entry.info.recent_actions.iter();
+        let time = |action: &ScheduleActionResult| {
+            let (time, late) = (
+                action.schedule_time,
+                action.actual_time - action.schedule_time,
+            );
+            assert!(late < Duration::seconds(3), "{time} was {late} late");
+            time
+        };
+        actions.map(time).collect()
     }
+
+    /// The instant that each workflow ID names, which is when its local time comes under the
+    /// data that it was started with.
+    async fn named(&self) -> Vec<OffsetDateTime> {
+        let runs = self.cluster.runs().await;
+        let named = |run: WorkflowState| {
+            let time = run.workflow_id.0.strip_prefix("wf-").expect("a prefix");
+            OffsetDateTime::parse(time, &time::format_description::well_known::Rfc3339).unwrap()
+        };
+        runs.into_iter().map(named).collect()
+    }
+}
+
+fn unpause() -> ScheduleChange {
+    patch(SchedulePatch {
+        unpause: Some("u".into()),
+        ..Default::default()
+    })
 }
 
 #[tokio::test(start_paused = true)]
@@ -195,15 +236,171 @@ async fn a_time_that_newer_data_puts_into_the_past_still_runs() {
         let zone = Zone::new("Test/Past", vec![nine(), half_past], |_| ()).await;
         zone.drive(FIRST, on(0, 9, 1)).await;
         zone.drive(EARLIER, on(1, 8, 10)).await;
-        let actions = zone.actions().await;
-        let times: Vec<_> = actions.iter().map(|(time, _)| *time).collect();
-        assert_eq!(times, [on(0, 9, 0), on(0, 8, 30), on(1, 8, 0)]);
-        // It starts with the wake for its old time.
-        let late = actions[1].1 - Duration::HOUR;
-        assert!(late.abs() < Duration::seconds(3), "{late}");
+        assert_eq!(zone.named().await, [on(0, 8, 30), on(0, 9, 0), on(1, 8, 0)]);
+        // It starts with the wake for its old time, and counts from then.
+        assert_eq!(zone.times().await, [on(0, 9, 0), on(0, 9, 30), on(1, 8, 0)]);
         zone.cluster.stop().await;
     })
     .await;
+}
+
+/// The time has come by the clock of the new data before a node looks, and that by more than
+/// the catchup window. It starts when it would have started without that data.
+#[tokio::test(start_paused = true)]
+async fn a_time_that_newer_data_moved_isnt_missed() {
+    // In the last one the clock goes from eight to nine this morning, so that only the next
+    // time differs.
+    for (rule, jitter) in [
+        (EARLIER, None),
+        (EARLIER, Some(Duration::HOUR)),
+        ("FIRST0EARLIER-1,J5/8,J300", None),
+    ] {
+        hooked(async {
+            let zone = Zone::new("Test/Window", vec![nine()], |entry| {
+                entry.policies.catchup_window = Duration::minutes(5);
+                entry.spec.jitter = jitter;
+                // The jitter depends on it.
+                entry.namespace_id = NamespaceId(Uuid::from_u128(1));
+            })
+            .await;
+            zone.drive(FIRST, on(0, 7, 0)).await;
+            let old = zone.cluster.describe().await.future_action_times(1)[0];
+            assert!(jitter.is_none() || old > on(0, 9, 5), "{old}");
+            zone.drive(rule, on(0, 12, 0)).await;
+            assert_eq!(zone.named().await, [on(0, 8, 0)]);
+            let info = zone.cluster.describe().await.info;
+            assert_eq!(info.missed_catchup_window, 0);
+            let [action] = &info.recent_actions[..] else {
+                panic!("{:?}", info.recent_actions);
+            };
+            assert_eq!(action.schedule_time, old);
+            zone.cluster.stop().await;
+        })
+        .await;
+    }
+}
+
+/// But an outage that is longer than the window still costs the run.
+#[tokio::test(start_paused = true)]
+async fn a_time_that_nobody_started_in_its_window_is_missed_under_newer_data_too() {
+    hooked(async {
+        let zone = Zone::new("Test/Outage", vec![nine()], |entry| {
+            entry.policies.catchup_window = Duration::minutes(5);
+        })
+        .await;
+        zone.drive(FIRST, on(0, 7, 0)).await;
+        advance((on(0, 9, 10) - zone.cluster.clock.now()).unsigned_abs()).await;
+        zone.drive(EARLIER, on(0, 12, 0)).await;
+        // The next day only the newer data counts, which has nine o'clock at 8:00.
+        advance((on(1, 8, 10) - zone.cluster.clock.now()).unsigned_abs()).await;
+        zone.drive(EARLIER, on(1, 12, 0)).await;
+        assert!(zone.named().await.is_empty());
+        let info = zone.cluster.describe().await.info;
+        // The second walk counts the first miss again, because a miss doesn't move the last
+        // processed time (`processTimeRange`, service/worker/scheduler/workflow.go @ v1.32.0).
+        assert_eq!(info.missed_catchup_window, 3);
+        zone.cluster.stop().await;
+    })
+    .await;
+}
+
+/// A new schedule or spec has the times that were still to come by the clock when it was
+/// made. An update of something else has no part in this.
+#[tokio::test(start_paused = true)]
+async fn newer_data_takes_no_time_from_a_change() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Change {
+        Create,
+        Notes,
+        Spec,
+    }
+    for change in [Change::Create, Change::Notes, Change::Spec] {
+        hooked(async {
+            let changed = on(0, 9, 10);
+            let start = if change == Change::Create {
+                changed
+            } else {
+                MONDAY
+            };
+            let mut calendars = vec![calendar(only(9), only(30))];
+            if change != Change::Spec {
+                calendars.push(hourly());
+            }
+            let zone = Zone::created("Test/Change", start, calendars, |_| ()).await;
+            zone.drive(FIRST, changed + Duration::seconds(10)).await;
+            if change != Change::Create {
+                let mut entry = zone.cluster.describe().await;
+                if change == Change::Spec {
+                    entry.spec.structured_calendars.push(hourly());
+                }
+                zone.change(update(&entry, "notes"), "update").await;
+            }
+            zone.drive(FIRST, on(0, 9, 15)).await;
+            zone.drive(EARLIER, on(0, 10, 30)).await;
+            // The new data has half past nine at 8:30, and ten at 9:00. Both were still to
+            // come. At 9:00 the old notes had an action already, and the others had none.
+            let mut expected = vec![on(0, 8, 30), on(0, 9, 0), on(0, 10, 0)];
+            if change == Change::Notes {
+                expected.extend([on(0, 7, 0), on(0, 8, 0)]);
+                expected.sort();
+            }
+            assert_eq!(zone.named().await, expected, "{change:?}");
+            zone.cluster.stop().await;
+        })
+        .await;
+    }
+}
+
+/// The start waits for its jitter while the notes are updated, and then the data changes.
+#[tokio::test(start_paused = true)]
+async fn an_update_leaves_a_time_that_waits_for_its_jitter() {
+    for (rule, hour) in [(LATER, 10), (EARLIER, 8)] {
+        hooked(async {
+            let zone = Zone::new("Test/Waiting", vec![nine()], |entry| {
+                entry.spec.jitter = Some(Duration::HOUR);
+                // The jitter depends on it.
+                entry.namespace_id = NamespaceId(Uuid::from_u128(1));
+            })
+            .await;
+            zone.drive(FIRST, on(0, 9, 2)).await;
+            let entry = zone.cluster.describe().await;
+            assert!(entry.future_action_times(1)[0] > on(0, 9, 5));
+            zone.change(update(&entry, "notes"), "update").await;
+            zone.drive(FIRST, on(0, 9, 4)).await;
+            zone.drive(rule, on(0, 23, 0)).await;
+            assert_eq!(zone.named().await, [on(0, hour, 0)]);
+            zone.cluster.stop().await;
+        })
+        .await;
+    }
+}
+
+/// An instant whose time the clock showed as excluded had no action.
+#[tokio::test(start_paused = true)]
+async fn an_exclusion_follows_the_clock_of_the_data() {
+    // At 9:00 the first data shows nine, which is excluded. The newer data shows eight or ten.
+    for (rule, instants) in [(LATER, &[11, 12][..]), (EARLIER, &[9, 10, 11, 12])] {
+        hooked(async {
+            let zone = Zone::new("Test/Excluded", vec![hourly()], |entry| {
+                let every = Range {
+                    start: 0,
+                    end: 59,
+                    step: 1,
+                };
+                entry.spec.exclude_calendars = vec![calendar(only(9), every)];
+            })
+            .await;
+            zone.drive(FIRST, on(0, 9, 1)).await;
+            // Nothing is due then, so only a request makes the walk pass nine o'clock.
+            zone.change(patch(SchedulePatch::default()), "wake").await;
+            zone.drive(FIRST, on(0, 9, 2)).await;
+            zone.drive(rule, on(0, 12, 30)).await;
+            let expected = [7, 8].iter().chain(instants).map(|hour| on(0, *hour, 0));
+            assert_eq!(zone.named().await, expected.collect::<Vec<_>>());
+            zone.cluster.stop().await;
+        })
+        .await;
+    }
 }
 
 /// One instant is one action, whatever the clock shows then.
@@ -231,10 +428,8 @@ async fn a_time_whose_instant_was_left_out_still_runs() {
         zone.drive(FIRST, on(0, 9, 1)).await;
         zone.drive(LATER, on(0, 10, 20)).await;
         zone.drive(FIRST, on(0, 12, 30)).await;
-        let actions = zone.actions().await;
-        let times: Vec<_> = actions.into_iter().map(|(time, _)| time).collect();
         let expected = (7..13).map(|hour| on(0, hour, 0));
-        assert_eq!(times, expected.collect::<Vec<_>>());
+        assert_eq!(zone.named().await, expected.collect::<Vec<_>>());
         zone.cluster.stop().await;
     })
     .await;
@@ -264,7 +459,34 @@ async fn an_interval_keeps_its_rhythm() {
     }
 }
 
-/// A pause skips its times for good, also under newer data.
+/// When the pause ends, half past nine and ten are still to come. Then newer data puts them
+/// into it.
+#[tokio::test(start_paused = true)]
+async fn a_pause_covers_no_time_that_was_still_to_come_at_its_end() {
+    hooked(async {
+        let half_past = calendar(only(9), only(30));
+        let zone = Zone::new("Test/Unpaused", vec![hourly(), half_past], |_| ()).await;
+        zone.drive(FIRST, on(0, 8, 10)).await;
+        zone.change(pause("p"), "p").await;
+        zone.drive(FIRST, on(0, 9, 10)).await;
+        zone.change(unpause(), "u").await;
+        zone.drive(FIRST, on(0, 9, 15)).await;
+        zone.drive(EARLIER, on(0, 10, 30)).await;
+        // Nine itself was over at the end. Its instant had no action, so ten can have it.
+        let expected = [
+            on(0, 7, 0),
+            on(0, 8, 0),
+            on(0, 8, 30),
+            on(0, 9, 0),
+            on(0, 10, 0),
+        ];
+        assert_eq!(zone.named().await, expected);
+        zone.cluster.stop().await;
+    })
+    .await;
+}
+
+/// What newer data puts into a pause while that lasts is skipped for good.
 #[tokio::test(start_paused = true)]
 async fn newer_data_makes_up_for_nothing_in_a_pause() {
     for rule in [LATER, EARLIER] {
@@ -272,15 +494,10 @@ async fn newer_data_makes_up_for_nothing_in_a_pause() {
             let half_past = calendar(only(9), only(30));
             let zone = Zone::new("Test/Paused", vec![nine(), half_past], |_| ()).await;
             zone.drive(FIRST, on(0, 8, 0)).await;
-            let front = &zone.cluster.front;
-            zone.cluster.change(front, pause("p"), "p").await.unwrap();
+            zone.change(pause("p"), "p").await;
             zone.drive(FIRST, on(0, 9, 10)).await;
             zone.drive(rule, on(0, 12, 0)).await;
-            let unpause = patch(SchedulePatch {
-                unpause: Some("u".into()),
-                ..Default::default()
-            });
-            zone.cluster.change(front, unpause, "u").await.unwrap();
+            zone.change(unpause(), "u").await;
             zone.drive(rule, on(1, 7, 0)).await;
             assert!(zone.times().await.is_empty());
             zone.cluster.stop().await;
@@ -341,6 +558,37 @@ async fn a_time_that_waits_for_its_jitter_moves_too() {
             let ids: Vec<_> = runs.into_iter().map(|run| run.workflow_id).collect();
             let id = schedule_workflow_id(&WorkflowId("wf".into()), on(0, hour, 0));
             assert_eq!(ids, [id]);
+            zone.cluster.stop().await;
+        })
+        .await;
+    }
+}
+
+/// Newer data moves the time after the next one to before the end of the next one's jitter.
+#[tokio::test(start_paused = true)]
+async fn a_time_that_newer_data_moves_into_a_wait_runs_too() {
+    for outage in [false, true] {
+        hooked(async {
+            let ten = calendar(only(10), only(0));
+            let zone = Zone::new("Test/Wait", vec![nine(), ten], |entry| {
+                entry.spec.jitter = Some(Duration::HOUR);
+                // The jitter depends on it.
+                entry.namespace_id = NamespaceId(Uuid::from_u128(1));
+                entry.policies.catchup_window = Duration::MINUTE;
+            })
+            .await;
+            zone.drive(FIRST, on(0, 8, 59)).await;
+            let wake = zone.cluster.stored().await.head.wake_at.expect("a wake");
+            assert!(wake > on(0, 9, 5), "{wake}");
+            if outage {
+                // No node had to look before the wake, so nothing is missed.
+                advance((wake - zone.cluster.clock.now()).unsigned_abs()).await;
+            }
+            // At 9:01 the clock goes forward by 57 minutes, and at 9:03 it shows ten.
+            zone.drive("AAA0BBB-0:57,J5/9:01,J300/0", on(0, 12, 0))
+                .await;
+            assert_eq!(zone.named().await, [on(0, 9, 0), on(0, 9, 3)]);
+            assert_eq!(zone.times().await.len(), 2);
             zone.cluster.stop().await;
         })
         .await;
@@ -438,6 +686,159 @@ async fn a_node_doesnt_show_a_time_that_ran_under_other_data() {
     .await;
 }
 
+/// An older release doesn't have the zone. Its nodes must not read nine o'clock from UTC, and
+/// what the others stored about the clock goes through their hands unchanged.
+#[tokio::test(start_paused = true)]
+async fn a_node_leaves_a_zone_it_doesnt_know_to_the_others() {
+    hooked(async {
+        let zone = Zone::new("Test/Unknown", vec![nine()], |_| ()).await;
+        zone.drive(LATER, on(0, 7, 0)).await;
+        let before = zone.cluster.stored().await;
+        zone.drive_without_zone(on(0, 10, 0) + Duration::seconds(4))
+            .await;
+        assert!(zone.named().await.is_empty());
+        let after = zone.cluster.stored().await;
+        assert_eq!(
+            (after.record, after.listing),
+            (before.record, before.listing)
+        );
+        zone.drive(LATER, on(0, 10, 10)).await;
+        assert_eq!(zone.named().await, [on(0, 10, 0)]);
+        // It takes a request if nobody else does.
+        zone.change(patch(SchedulePatch::default()), "wake").await;
+        zone.drive_without_zone(on(0, 10, 20)).await;
+        let stored = zone.cluster.stored().await;
+        assert!(stored.inbox.is_empty(&stored.record.applied));
+        zone.drive(FIRST, on(1, 12, 0)).await;
+        assert_eq!(zone.named().await, [on(0, 10, 0), on(1, 9, 0)]);
+        zone.cluster.stop().await;
+    })
+    .await;
+}
+
+/// The node that accepted the update knows the zone, and this one doesn't.
+#[tokio::test(start_paused = true)]
+async fn a_node_leaves_an_update_with_an_unknown_zone_to_the_others() {
+    hooked(async {
+        let zone = Zone::new("Test/Newer", vec![nine()], |entry| {
+            entry.spec.timezone_name = "UTC".into();
+        })
+        .await;
+        zone.drive(FIRST, on(0, 7, 0)).await;
+        let mut entry = zone.cluster.describe().await;
+        entry.spec.timezone_name = "Test/Newer".into();
+        zone.change(update(&entry, "notes"), "update").await;
+        zone.drive_without_zone(on(0, 7, 0)).await;
+        let stored = zone.cluster.stored().await;
+        assert!(!stored.inbox.is_empty(&stored.record.applied));
+        zone.drive(EARLIER, on(0, 9, 30)).await;
+        assert_eq!(zone.named().await, [on(0, 8, 0)]);
+        zone.cluster.stop().await;
+    })
+    .await;
+}
+
+/// The times that come while no node knows the zone run once one does.
+#[tokio::test(start_paused = true)]
+async fn a_schedule_whose_zone_nobody_knows_takes_only_requests() {
+    hooked(async {
+        let zone = Zone::new("Test/Nobody", vec![nine()], |entry| {
+            entry.spec.intervals = vec![IntervalSpec {
+                interval: Duration::HOUR,
+                phase: None,
+            }];
+        })
+        .await;
+        zone.drive(FIRST, on(0, 7, 1)).await;
+        zone.drive_without_zone(on(0, 9, 30)).await;
+        assert_eq!(zone.named().await, [on(0, 7, 0)]);
+        zone.cluster.trigger("t").await;
+        zone.drive_without_zone(on(0, 9, 31)).await;
+        let named = zone.named().await;
+        assert_eq!(named.len(), 2);
+        assert!(named[1] > on(0, 9, 29), "{named:?}");
+        let stored = zone.cluster.stored().await;
+        assert!(stored.listing.future_action_times.is_empty());
+        let entry = zone.cluster.describe().await;
+        assert!(entry.future_action_times(1).is_empty());
+        let unknown = "unknown time zone Test/Nobody";
+        assert_eq!(entry.invalid_spec_error().as_deref(), Some(unknown));
+        let times = list_schedule_matching_times(&entry, on(0, 9, 0), on(1, 9, 0));
+        let refused = ScheduleError::InvalidArgument(format!("invalid schedule: {unknown}"));
+        assert_eq!(times, Err(refused));
+        let backfill = schedule_backfill_times(&entry, on(0, 9, 0), on(1, 9, 0));
+        assert!(backfill.is_empty());
+        // Another release can know the zone, so it is kept however long this lasts.
+        assert_eq!(entry.next_wake(), NextWake::Never);
+        zone.drive(FIRST, on(0, 10, 1)).await;
+        let mut expected: Vec<_> = (7..11).map(|hour| on(0, hour, 0)).collect();
+        expected.push(named[1]);
+        expected.sort();
+        assert_eq!(zone.named().await, expected);
+        zone.cluster.stop().await;
+    })
+    .await;
+}
+
+/// A pause covers its time and a new spec begins, although nobody can tell which times that
+/// takes from the old one.
+#[tokio::test(start_paused = true)]
+async fn a_definition_changes_while_nobody_knows_the_zone() {
+    for new_zone in [false, true] {
+        hooked(async {
+            let zone = Zone::new("Test/Changed", vec![hourly()], |_| ()).await;
+            zone.drive(FIRST, on(0, 7, 1)).await;
+            zone.change(pause("p"), "p").await;
+            zone.drive_without_zone(on(0, 8, 30)).await;
+            zone.change(unpause(), "u").await;
+            zone.drive_without_zone(on(0, 8, 40)).await;
+            if new_zone {
+                let mut entry = zone.cluster.describe().await;
+                entry.spec.timezone_name = "UTC".into();
+                zone.change(update(&entry, "notes"), "update").await;
+                zone.drive_without_zone(on(0, 10, 1)).await;
+            } else {
+                zone.drive(FIRST, on(0, 10, 1)).await;
+            }
+            let expected = [on(0, 7, 0), on(0, 9, 0), on(0, 10, 0)];
+            assert_eq!(zone.named().await, expected);
+            zone.cluster.stop().await;
+        })
+        .await;
+    }
+}
+
+/// The data that a client supplies gives the times, whatever the name says. No node has newer
+/// data for it.
+#[tokio::test(start_paused = true)]
+async fn supplied_zone_data_gives_the_times() {
+    for name in ["UTC", "", "Test/Supplied", "No/Such/Zone"] {
+        hooked(async {
+            let zone = Zone::new("Test/Supplied", vec![nine()], |entry| {
+                entry.spec.timezone_name = name.into();
+                entry.spec.timezone_data = zone_file(LATER).into();
+                entry.spec.structured_calendars[0].day_of_month = vec![only(5), only(28)];
+            })
+            .await;
+            zone.drive(FIRST, on(0, 9, 30)).await;
+            zone.drive(EARLIER, on(0, 12, 0)).await;
+            assert_eq!(zone.named().await, [on(0, 10, 0)]);
+            let next = on(23, 10, 0);
+            // Nothing can change when it comes, so no node looks before.
+            assert_eq!(zone.cluster.stored().await.head.wake_at, Some(next));
+            let entry = zone.cluster.describe().await;
+            assert_eq!(entry.future_action_times(1), [next]);
+            assert_eq!(*entry.spec.timezone_data, *zone_file(LATER));
+            let day = (on(23, 0, 0), on(24, 0, 0));
+            let times = list_schedule_matching_times(&entry, day.0, day.1);
+            assert_eq!(times.unwrap(), [next]);
+            assert_eq!(schedule_backfill_times(&entry, day.0, day.1), [next]);
+            zone.cluster.stop().await;
+        })
+        .await;
+    }
+}
+
 /// A node that only stores the schedule again has worked none of its times.
 #[test]
 fn a_node_that_stops_before_its_walk_decides_nothing() {
@@ -474,7 +875,49 @@ fn a_node_that_stops_before_its_walk_decides_nothing() {
         store.record(namespace, &id, work).unwrap();
     }
     let ran: Vec<_> = ran.iter().map(|time| time.nominal).collect();
-    assert_eq!(ran, [on(0, 0, 30)]);
+    // At the create the clock showed 22:30, so midnight was still to come. The newer data
+    // puts it half an hour before that, and no walk of a node with that data left it out.
+    let midnight = on(0, 0, 0) - Duration::minutes(30);
+    assert_eq!(ran, [on(0, 0, 30), midnight]);
+}
+
+/// A node can store a schedule under newer data before it walks, as when it first finishes a
+/// start. The time is still late only because of the data.
+#[test]
+fn a_moved_time_keeps_its_old_instant_until_a_walk() {
+    const NAME: &str = "Test/Stored";
+    let store = Fixture::new();
+    let mut entry = sample_entry("stored");
+    entry.info = ScheduleInfo::new(MONDAY);
+    entry.policies.catchup_window = Duration::minutes(5);
+    entry.spec = ScheduleSpec {
+        structured_calendars: vec![nine()],
+        timezone_name: NAME.into(),
+        ..Default::default()
+    };
+    let (namespace, id) = keys(&entry);
+    store.set_time(MONDAY);
+    read_zone(NAME, FIRST);
+    store.create(entry).unwrap();
+    store
+        .record(namespace, &id, |entry| {
+            entry.elapsed(Wake::Timer, MONDAY);
+            entry.find_next();
+        })
+        .unwrap();
+    read_zone(NAME, EARLIER);
+    let now = on(0, 9, 1);
+    store.set_time(now);
+    store.record(namespace, &id, |_| ()).unwrap();
+    let mut due = Vec::new();
+    let entry = store.record(namespace, &id, |entry| {
+        due = entry.elapsed(Wake::Timer, now)
+    });
+    assert_eq!(entry.unwrap().info.missed_catchup_window, 0);
+    let [time] = &due[..] else {
+        panic!("{due:?}");
+    };
+    assert_eq!((time.nominal, time.scheduled), (on(0, 8, 0), on(0, 9, 0)));
 }
 
 /// The rules of one release: a change of the offset, on the Tuesday or the Wednesday.
@@ -482,7 +925,8 @@ fn a_node_that_stops_before_its_walk_decides_nothing() {
 struct Rules {
     before: i32,
     after: i32,
-    hour: i32,
+    /// When it comes, in minutes of the clock from Tuesday on.
+    minute: i32,
 }
 
 impl Rules {
@@ -493,7 +937,8 @@ impl Rules {
             format!("{sign}{}:{:02}", minutes.abs() / 60, minutes.abs() % 60)
         };
         let (before, after) = (offset(self.before), offset(self.after));
-        format!("AAA{before}BBB{after},J6/{},J300/0", self.hour)
+        let (hour, minute) = (self.minute / 60, self.minute % 60);
+        format!("AAA{before}BBB{after},J6/{hour}:{minute:02},J300/0")
     }
 
     fn zone(&self) -> TimeZone {
@@ -502,10 +947,20 @@ impl Rules {
 }
 
 fn rules() -> impl Strategy<Value = Rules> {
-    (-4..=4i32, -4..=4i32, 0..=30i32).prop_map(|(before, after, hour)| Rules {
+    (-4..=4i32, -4..=4i32, 0..=30 * 60).prop_map(|(before, after, minute)| Rules {
         before: before * 30,
         after: after * 30,
-        hour,
+        minute,
+    })
+}
+
+/// Half of the time the two differ only from the change on.
+fn two_releases() -> impl Strategy<Value = [Rules; 2]> {
+    (rules(), rules(), any::<bool>()).prop_map(|(first, mut second, alike)| {
+        if alike {
+            second.before = first.before;
+        }
+        [first, second]
     })
 }
 
@@ -524,42 +979,68 @@ enum Work {
     Searches,
 }
 
-/// Which release has the schedule next, after how many minutes.
-fn steps() -> impl Strategy<Value = Vec<(usize, i64, Work)>> {
+/// A node of one release takes the schedule over.
+#[derive(Clone, Copy, Debug)]
+struct Step {
+    release: usize,
+    /// How long after the step before.
+    minutes: i64,
+    work: Work,
+    /// Whether a client pauses the schedule then, or ends the pause. That takes a walk.
+    paused: bool,
+}
+
+fn steps() -> impl Strategy<Value = Vec<Step>> {
     let minutes = prop_oneof![1..90i64, 1..900i64];
     let work = prop_oneof![Just(Work::Loads), Just(Work::Walks), Just(Work::Searches)];
-    prop::collection::vec((0..2usize, minutes, work), 1..30)
+    let step = (0..2usize, minutes, work, prop::bool::weighted(0.2));
+    let step = step.prop_map(|(release, minutes, work, paused)| Step {
+        release,
+        minutes,
+        work,
+        paused,
+    });
+    prop::collection::vec(step, 1..30)
 }
 
 proptest! {
     // Feature: v132-lifecycle-fidelity, Property 38
-    // Nodes of two releases take turns. Each local time runs once, unless its instant had an
-    // action already.
+    // Nodes of two releases take turns. Each local time that was still to come when the
+    // schedule was made runs once, unless its instant had an action already, or it came in a
+    // pause or an exclusion by the clock of the node that worked the schedule then.
     #[test]
     fn prop_each_local_time_runs_once_across_releases(
-        releases in [rules(), rules()],
+        releases in two_releases(),
         steps in steps(),
-        hours in (0..24i32, 1..12i32),
+        hours in (0..24i32, prop_oneof![Just(1), 1..12i32]),
         minutes in prop_oneof![Just(60), Just(30), Just(20)],
         interval in prop::option::of(5..200i64),
         jitter in prop::option::of(1..120i64),
+        without in prop::option::of(0..24i32),
+        // The jitter depends on it.
+        namespace in any::<u128>(),
     ) {
         const NAME: &str = "Test/Property";
         let start = on(0, 0, 0);
         let zones = releases.each_ref().map(Rules::zone);
-        let calendar = calendar(
+        let times = calendar(
             Range { start: hours.0 % hours.1, end: 23, step: hours.1 },
             Range { start: 0, end: 59, step: minutes },
         );
         let mut entry = sample_entry("releases");
+        entry.namespace_id = NamespaceId(Uuid::from_u128(namespace));
         entry.info = ScheduleInfo::new(start);
         entry.spec = ScheduleSpec {
-            structured_calendars: vec![calendar],
+            structured_calendars: vec![times],
             intervals: interval
                 .map(|minutes| IntervalSpec { interval: Duration::minutes(minutes), phase: None })
                 .into_iter()
                 .collect(),
             jitter: jitter.map(Duration::minutes),
+            exclude_calendars: without
+                .map(|hour| calendar(only(hour), Range { start: 0, end: 59, step: 1 }))
+                .into_iter()
+                .collect(),
             timezone_name: NAME.into(),
             ..Default::default()
         };
@@ -575,6 +1056,10 @@ proptest! {
             }
             turns
         });
+        let excluded = |release: usize, second: i64| {
+            let shown = zones[release].to_datetime(Timestamp::from_second(second).unwrap());
+            without == Some(i32::from(shown.hour()))
+        };
 
         let store = Fixture::new();
         store.set_time(start);
@@ -582,20 +1067,26 @@ proptest! {
         let (namespace, id) = keys(&entry);
         store.create(entry).unwrap();
         let (mut now, mut ran) = (start, BTreeSet::new());
-        let (mut had_turn, mut processed) = (BTreeSet::new(), start);
-        // A time at the creation itself is no time of the schedule.
-        let end = start + Duration::minutes(steps.iter().map(|step| step.1).sum());
-        let inside = start.unix_timestamp() + 1..=end.unix_timestamp();
+        // What was over when the schedule was made is no time of it.
+        let first = start.unix_timestamp() + 1;
+        let mut had_turn: BTreeSet<_> = turns[0].range(..first).flat_map(|turn| turn.1).collect();
+        let (mut processed, mut pauses) = (start, Vec::new());
+        let end = start + Duration::minutes(steps.iter().map(|step| step.minutes).sum());
+        let end = end.unix_timestamp();
         // By the last step no time from before it waits for its jitter any more.
-        let last = (steps[0].0, 3 * 60, Work::Walks);
-        for (release, minutes, work) in steps.into_iter().chain([last]) {
+        let last = Step { release: steps[0].release, minutes: 3 * 60, work: Work::Walks, paused: false };
+        for Step { release, minutes, work, paused } in steps.into_iter().chain([last]) {
             now += Duration::minutes(minutes);
             store.set_time(now);
             read_zone(NAME, &releases[release].posix());
             let mut due = Vec::new();
+            let (mut walked, mut was_paused) = (first..first, false);
             let entry = store.record(namespace, &id, |entry| {
                 if work >= Work::Walks {
+                    walked.start = entry.first_unwalked();
                     due = entry.elapsed(Wake::Timer, now);
+                    walked.end = entry.first_unwalked();
+                    was_paused = std::mem::replace(&mut entry.state.paused, paused);
                 }
                 if work == Work::Searches {
                     entry.find_next();
@@ -605,26 +1096,41 @@ proptest! {
             let before = std::mem::replace(&mut processed, info.last_processed);
             prop_assert!(before <= processed);
             // At most one for each release and each side of its change.
-            prop_assert!(info.search.readings.len() <= 6, "{:?}", info.search.readings);
+            let readings = &info.search.clocks.readings;
+            prop_assert!(readings.len() <= 6, "{readings:?}");
             for time in due {
                 let second = time.nominal.unix_timestamp();
                 prop_assert!(ran.insert(second), "{} ran twice", time.nominal);
+                prop_assert!(!excluded(release, second), "{} is excluded", time.nominal);
                 let turns = turns[release].get(&second).into_iter().flatten();
-                let new = turns.filter(|local| had_turn.insert(**local)).count();
+                let new = turns.filter(|local| had_turn.insert(*local)).count();
                 let elapsed = interval.is_some_and(|minutes| second % (minutes * 60) == 0);
+                let elapsed = elapsed && walked.contains(&second);
                 prop_assert!(new > 0 || elapsed, "{} has nothing new", time.nominal);
+            }
+            let over = turns[release].range(..walked.end);
+            let over = over.filter(|(second, _)| was_paused || excluded(release, **second));
+            had_turn.extend(over.flat_map(|turn| turn.1));
+            if was_paused {
+                pauses.push(walked);
             }
         }
         for local in &locals {
             let instants = zones.each_ref().map(|zone| instant(zone, *local));
-            if instants.iter().all(|instant| inside.contains(instant)) {
+            if instants.iter().all(|instant| *instant <= end) {
                 let done = had_turn.contains(local) || instants.iter().any(|at| ran.contains(at));
                 prop_assert!(done, "{local} never ran");
             }
         }
         if let Some(minutes) = interval {
-            for second in inside.filter(|second| second % (minutes * 60) == 0) {
-                prop_assert!(ran.contains(&second), "the interval left out {second}");
+            let left_out = |second: &i64| {
+                excluded(0, *second)
+                    || excluded(1, *second)
+                    || pauses.iter().any(|pause| pause.contains(second))
+            };
+            for second in (first..=end).filter(|second| second % (minutes * 60) == 0) {
+                let done = ran.contains(&second) || left_out(&second);
+                prop_assert!(done, "the interval left out {second}");
             }
         }
     }

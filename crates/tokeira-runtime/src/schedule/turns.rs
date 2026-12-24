@@ -7,11 +7,16 @@
 //! again. Or the new data reads 10:00, and 09:30 lies in the past although it hasn't run.
 //!
 //! A schedule therefore stores, beside its place, how the data in use reads the clock there
-//! and at its next time ([`Reading`]). A node whose data reads either one differently
+//! and when its next start is due ([`Reading`]). A node whose data reads either one differently
 //! searches again from [`LONGEST_SHIFT`] before that place. It leaves out the local times
-//! that were over under the earlier readings, and finds those that were not.
+//! that were over under the earlier readings, and finds those that were not. That is so even
+//! if such a time now lies before the schedule was made, or in a pause that has ended. By
+//! the clock that the client saw then, it was still to come.
 //!
 //! Intervals count elapsed time. They go on from the place itself.
+//!
+//! A node of an older release may not know the zone at all. It can't tell when a local time
+//! comes, and passes the readings on as they are.
 
 use jiff::{
     Timestamp,
@@ -20,12 +25,21 @@ use jiff::{
 };
 use time::{Duration, OffsetDateTime};
 
-use super::{ScheduleEntry, Wakeup, local_time};
+use super::{ScheduleEntry, Wakeup, local_time, pass::NextWake};
 
 /// More than two versions of a zone's data can disagree about when a local time comes.
 /// Offsets lie between -12 and +14 hours, and a zone that crosses the date line skips a
 /// day. After this, an earlier reading decides nothing any more.
 pub(super) const LONGEST_SHIFT: Duration = Duration::days(2);
+
+/// How many pauses of the last [`LONGEST_SHIFT`] a schedule remembers, so that its row stays
+/// small whatever a client does. With more of them, a time that newer data puts into the
+/// oldest is left out, as if its instant had had an action.
+const MOST_IDLE: usize = 32;
+
+/// How often a node looks at a schedule whose zone no node knows. A newer release may have
+/// come meanwhile.
+const UNKNOWN_ZONE_LOOK: Duration = Duration::MINUTE;
 
 /// How one version of a zone's data reads the clock in the [`LONGEST_SHIFT`] that ends at
 /// one second.
@@ -87,7 +101,13 @@ impl Reading {
 
     /// Whether a local time has had its turn.
     pub(super) fn is_over(&self, local: DateTime) -> bool {
-        seconds_of(local).is_some_and(|local| self.instant(local) <= self.through)
+        self.turn_of(local)
+            .is_some_and(|second| second <= self.through)
+    }
+
+    /// The second at which a local time has its turn.
+    pub(super) fn turn_of(&self, local: DateTime) -> Option<i64> {
+        seconds_of(local).map(|local| self.instant(local))
     }
 
     /// What the clock showed at `second`.
@@ -112,28 +132,59 @@ impl Reading {
     }
 }
 
+/// Whole seconds from the first to the last of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Stretch {
+    pub(super) from: i64,
+    pub(super) through: i64,
+}
+
 /// What is over at a place in the walk, by how each version of the data read the clock when
 /// it was last in use, in that order. Without any, only the place counts.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Turns<'a>(pub(super) &'a [Reading]);
+pub(super) struct Turns<'a> {
+    readings: &'a [Reading],
+    /// When the schedule was made, and when no time of it could have an action.
+    created: i64,
+    idle: &'a [Stretch],
+}
 
 impl<'a> Turns<'a> {
-    pub(super) const NONE: Turns<'static> = Turns(&[]);
+    pub(super) const NONE: Turns<'static> = Turns {
+        readings: &[],
+        created: i64::MIN,
+        idle: &[],
+    };
 
     pub(super) fn is_empty(self) -> bool {
-        self.0.is_empty()
+        self.readings.is_empty()
     }
 
     /// Each reading with what was over before it.
     pub(super) fn each(self) -> impl Iterator<Item = (Turns<'a>, &'a Reading)> {
-        let readings = self.0.iter().enumerate();
-        readings.map(move |(nth, reading)| (Turns(&self.0[..nth]), reading))
+        let readings = self.readings.iter().enumerate();
+        readings.map(move |(nth, reading)| {
+            let before = Turns {
+                readings: &self.readings[..nth],
+                ..self
+            };
+            (before, reading)
+        })
     }
 
     /// The first second that no walk has reached. Interval times go on from here, and a
     /// calendar match before it is late.
     pub(super) fn first_new(self) -> i64 {
-        self.0.last().map_or(i64::MIN, |last| last.through + 1)
+        self.readings
+            .last()
+            .map_or(i64::MIN, |last| last.through + 1)
+    }
+
+    /// Whether a walk that reached `second` first took no action there, whatever the clock
+    /// showed.
+    pub(super) fn was_idle(self, second: i64) -> bool {
+        let covers = |idle: &Stretch| (idle.from..=idle.through).contains(&second);
+        second <= self.created || self.idle.iter().any(covers)
     }
 }
 
@@ -142,20 +193,77 @@ impl<'a> Turns<'a> {
 pub(super) struct ZoneClock {
     /// At the place of its walk.
     pub(super) here: Reading,
-    /// At its next time, if it knows it.
+    /// When its next start is due, jitter included, if it knows it. This can be
+    /// [`Clocks::earlier`].
     pub(super) next: Option<Reading>,
     /// Where the walk stood when other data was last in use.
     pub(super) before: Vec<Reading>,
+    pub(super) idle: Vec<Stretch>,
+}
+
+/// What a node that works a schedule knows of its zone's clock beyond its own data.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Clocks {
+    /// How far the walk came under other data, in the order in which each was last in use.
+    /// Mostly empty.
+    pub(super) readings: Vec<Reading>,
+    /// The definition before this one, and the time in which the schedule was paused or had
+    /// no actions left.
+    pub(super) idle: Vec<Stretch>,
+    /// How the earlier data read the clock when the next start was due, until a walk under
+    /// this node's data is stored.
+    pub(super) earlier: Option<Reading>,
+    /// What is stored, if this node doesn't know the zone.
+    unread: Option<ZoneClock>,
 }
 
 impl ScheduleEntry {
-    /// The zone whose data decides when the times of this schedule come, if any does.
+    /// Why this node can't say when a time of this schedule comes, in the words of v1.32.0
+    /// (`compileSpec`, `service/worker/scheduler/workflow.go:426-441 @ v1.32.0`). Every
+    /// create and update is checked, but the node that did it can have had newer time zone
+    /// data.
+    pub fn invalid_spec_error(&self) -> Option<String> {
+        self.spec.zone().err()
+    }
+
+    /// Whether another release may know the zone, and this one doesn't.
+    pub(super) fn zone_is_unknown(&self) -> bool {
+        local_time::is_unknown(&self.spec.timezone_name, &self.spec.timezone_data)
+    }
+
+    /// Say once for each definition that its times stay out.
+    pub(super) fn warn_of_unknown_zone(&self) {
+        if let Some(error) = self.invalid_spec_error()
+            && self.info.search.known.first_warning_of_zone()
+        {
+            let schedule_id = &self.schedule_id.0;
+            tracing::warn!(
+                error,
+                schedule_id,
+                "a schedule takes no scheduled actions while no node knows its time zone"
+            );
+        }
+    }
+
+    /// The zone whose data decides when the times of this schedule come, if any does. The
+    /// data that a client supplied never changes.
     fn followed_zone(&self) -> Option<TimeZone> {
         let spec = &self.spec;
         let calendars = [&spec.structured_calendars, &spec.exclude_calendars];
-        let follows = local_time::is_named(&spec.timezone_name)
+        let follows = spec.timezone_data.is_empty()
+            && local_time::is_named(&spec.timezone_name)
             && calendars.iter().any(|calendars| !calendars.is_empty());
         follows.then(|| local_time::zone(&spec.timezone_name))?
+    }
+
+    /// Which times are over beyond the place.
+    pub(super) fn turns(&self) -> Turns<'_> {
+        let Clocks { readings, idle, .. } = &self.info.search.clocks;
+        Turns {
+            readings,
+            created: self.info.create_time.unix_timestamp(),
+            idle,
+        }
     }
 
     /// The place up to which every time has had its turn.
@@ -169,27 +277,70 @@ impl ScheduleEntry {
         }
     }
 
+    /// The first second that no walk has come to.
+    pub(super) fn first_unwalked(&self) -> i64 {
+        let next = self.place().unix_timestamp() + 1;
+        next.max(self.turns().first_new())
+    }
+
+    /// Note that no time could have an action since the second `from`, up to the place.
+    pub(super) fn was_idle_since(&mut self, from: i64) {
+        let through = self.place().unix_timestamp();
+        if through < from {
+            return;
+        }
+        let idle = &mut self.info.search.clocks.idle;
+        match idle.last_mut() {
+            Some(last) if from <= last.through + 1 => last.through = through,
+            _ => idle.push(Stretch { from, through }),
+        }
+        if idle.len() > MOST_IDLE {
+            idle.remove(0);
+        }
+    }
+
     /// How this node's data reads the clock, for the next node.
     pub(super) fn zone_clock(&self) -> Option<ZoneClock> {
+        let clocks = &self.info.search.clocks;
+        if self.zone_is_unknown() {
+            return clocks.unread.clone();
+        }
         let zone = self.followed_zone()?;
         let read = |at: OffsetDateTime| Reading::at(&zone, at.unix_timestamp());
         let here = read(self.place())?;
+        // Not at its nominal time. The walk goes on from the end of the jitter, and other data
+        // can have a time before that.
+        let next = match self.info.search.wakeup {
+            Wakeup::At(time) => read(time.scheduled),
+            _ => None,
+        };
+        let recent = |idle: &&Stretch| here.through - idle.through <= LONGEST_SHIFT.whole_seconds();
         Some(ZoneClock {
             here,
-            next: match self.info.search.wakeup {
-                Wakeup::At(time) => read(time.nominal),
-                _ => None,
-            },
-            before: still_needed(&self.info.search.readings, &here),
+            next: clocks.earlier.or(next),
+            before: still_needed(&clocks.readings, &here),
+            idle: clocks.idle.iter().filter(recent).copied().collect(),
         })
     }
 
     /// Search again if this node's data reads the clock differently than the data that this
     /// schedule was last worked with. A next time that was found with that may be wrong.
     pub(super) fn follow_zone_data(&mut self, stored: ZoneClock) {
-        let ZoneClock { here, next, before } = stored;
-        self.info.search.readings = before;
-        let Some(zone) = self.followed_zone() else {
+        if self.zone_is_unknown() {
+            self.info.search.clocks.unread = Some(stored);
+            return;
+        }
+        let ZoneClock {
+            mut here,
+            next,
+            before,
+            idle,
+        } = stored;
+        let mut from = self.place();
+        let zone = self.followed_zone();
+        let clocks = &mut self.info.search.clocks;
+        (clocks.readings, clocks.idle) = (before, idle);
+        let Some(zone) = zone else {
             return;
         };
         let differs = |reading: &Reading| Reading::at(&zone, reading.through) != Some(*reading);
@@ -197,14 +348,19 @@ impl ScheduleEntry {
         if !moved && !next.as_ref().is_some_and(differs) {
             return;
         }
-        let mut from = self.place();
+        clocks.earlier = Some(next.unwrap_or(here));
         if moved {
-            let readings = &mut self.info.search.readings;
-            if has_walked(readings, &here) {
-                readings.push(here);
+            // A create stores the reading for its own time, and the store then gives the
+            // schedule another one.
+            here.through = from.unix_timestamp();
+            if has_walked(&clocks.readings, &here) {
+                clocks.readings.push(here);
             }
-            let first = from.saturating_sub(LONGEST_SHIFT);
-            from = from.min(first.max(self.before_definition()));
+            // Not from the place itself. If the last node stopped before it walked, that is
+            // already as far back as this.
+            let last = clocks.readings.last().unwrap_or(&here).through;
+            let last = OffsetDateTime::from_unix_timestamp(last).unwrap_or(from);
+            from = from.min(last.saturating_sub(LONGEST_SHIFT));
         }
         let search = &mut self.info.search;
         search.wakeup = Wakeup::Ahead {
@@ -216,13 +372,28 @@ impl ScheduleEntry {
         search.list_wakeup = None;
     }
 
-    /// When a node looks at this schedule although it has nothing to do, so that a next
-    /// time which newer data moves forward isn't missed by more than a day.
-    pub(super) fn next_look(&self, now: OffsetDateTime) -> Option<OffsetDateTime> {
-        self.followed_zone().filter(|_| !self.skips_actions())?;
+    /// When a node looks at this schedule although it has nothing to do before `next`, so
+    /// that a next time which newer data moves forward isn't late by more than a day.
+    pub(super) fn next_look(&self, next: NextWake, now: OffsetDateTime) -> Option<OffsetDateTime> {
+        if self.zone_is_unknown() {
+            return Some(now.saturating_add(UNKNOWN_ZONE_LOOK));
+        }
+        if self.skips_actions() || !matches!(next, NextWake::At(_)) {
+            return None;
+        }
+        self.followed_zone()?;
         // Schedules that rest together don't all look together again.
         let part = self.info.key.as_u128() % 3_600;
         Some(now.saturating_add(Duration::DAY - Duration::seconds(part as i64)))
+    }
+
+    /// Go on at `now` without the times since the place, because no node can tell them. A
+    /// definition or a pause that begins now has no part in them.
+    pub(super) fn pass_over_time(&mut self, now: OffsetDateTime) {
+        self.info.search.recompile();
+        self.info.search.clocks = Clocks::default();
+        self.info.search.last_tick = Some(now);
+        self.info.last_processed = self.info.last_processed.max(now);
     }
 }
 

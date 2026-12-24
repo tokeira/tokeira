@@ -34,7 +34,8 @@ use super::{
     driver::{Draft, Held, Interrupted, LONGEST_WAIT},
     in_flight::{DecidedStop, StartOutcome, claim_starts, new_request_id},
     increment_token, log_removed, refresh_schedule, schedule_last_event, search,
-    stored::{adds_jitter, definition_of},
+    stored::{adds_jitter, brings_unknown_zone, definition_of},
+    turns::Clocks,
 };
 use crate::{TokeiraRuntime, record_lease::answer};
 
@@ -171,6 +172,9 @@ impl ScheduleEntry {
     /// (`service/worker/scheduler/workflow.go:995-999,1088-1099,1311-1316 @ v1.32.0`).
     /// Tokeira has told both clients that their request was accepted.
     pub(super) fn apply_definition(&mut self, inbox: &ScheduleInbox, now: OffsetDateTime) {
+        if self.zone_is_unknown() && (inbox.replacement().is_some() || inbox.pause().is_some()) {
+            self.pass_over_time(now);
+        }
         if let Some(update) = inbox.replacement() {
             self.replace_definition(update, now);
         }
@@ -185,15 +189,20 @@ impl ScheduleEntry {
     /// (`service/worker/scheduler/workflow.go:325-335,715-720,995-1029 @ v1.32.0`).
     fn replace_definition(&mut self, update: &ScheduleReplacement, now: OffsetDateTime) {
         let (spec, action, policies, state) = definition_of(&update.definition);
-        if spec != self.spec {
-            // The local times of another spec are others.
-            self.info.search.readings.clear();
-        }
+        let same = spec == self.spec;
         (self.spec, self.action, self.policies, self.state) = (spec, action, policies, state);
         if let Some(attributes) = &update.search_attributes {
             self.search_attributes.clone_from(attributes);
         }
+        if !same {
+            // The local times of another spec are others.
+            self.info.search.clocks = Clocks::default();
+        }
         self.begin_definition(now);
+        if !same {
+            // None of them has had an action.
+            self.was_idle_since(i64::MIN);
+        }
         let (wakeup, matches) = self.window(now, Wake::Signal);
         self.info.search.wakeup = wakeup;
         self.info.search.last_tick = Some(now);
@@ -249,10 +258,19 @@ impl ScheduleEntry {
             }
             return due;
         }
+        if self.zone_is_unknown() {
+            // Leave the walk where it stands, for a node that can go on with it.
+            return due;
+        }
+        let first = self.first_unwalked();
         let (wakeup, mut matches) = self.window(now, wake);
         self.info.search.wakeup = wakeup;
         self.advance_processed(now, &mut matches, wake);
         self.info.search.last_tick = Some(now);
+        self.info.search.clocks.earlier = None;
+        if self.skips_actions() {
+            self.was_idle_since(first);
+        }
         matches.record(self);
         due.extend(matches.times);
         due
@@ -379,11 +397,15 @@ impl ScheduleEntry {
     /// and has no next time is removed [`SCHEDULE_RETENTION`] after its last event
     /// (`getRetentionExpiration`, `:1679-1691`). Buffered actions and running workflows hold
     /// nothing open, and a running workflow keeps running.
+    ///
+    /// v1.32.0 also removes a schedule that has no next time because its zone is unknown. Here
+    /// a node of another release can know the zone, so it stays.
     pub(super) fn next_wake(&self) -> NextWake {
         if let Some(at) = self.info.backfill_wakeup {
             return NextWake::At(at);
         }
-        let timer = if self.skips_actions() {
+        let unknown = self.zone_is_unknown();
+        let timer = if unknown || self.skips_actions() {
             None
         } else {
             match self.info.search.wakeup {
@@ -400,7 +422,7 @@ impl ScheduleEntry {
             .min();
         match next {
             Some(at) => NextWake::At(at),
-            None if self.state.paused => NextWake::Never,
+            None if unknown || self.state.paused => NextWake::Never,
             None => {
                 let last = schedule_last_event(&self.info);
                 NextWake::Expires(deadline_after(last, SCHEDULE_RETENTION))
@@ -427,7 +449,7 @@ impl ScheduleEntry {
             Wakeup::At(_) | Wakeup::Exhausted | Wakeup::LimitExceeded => return,
         };
         let seed = self.jitter_seed();
-        let turns = self.info.search.turns();
+        let turns = self.turns();
         let limits = Limits::current();
         let matches = search::look_ahead(&self.spec, after, &seed, limits, excluded, turns);
         self.info.search.wakeup = match matches.next {
@@ -458,6 +480,16 @@ impl ScheduleStore {
                 .await?;
         }
         let now = draft.cutoff();
+        if draft.zone_is_unknown() {
+            // During an upgrade a node of the newer release can do everything that is due. It
+            // claims the schedule at its next look, and until then nothing here changes.
+            if !self.nobody_took(held.key) {
+                let release = ScheduleHandover::Release { wake_at: Some(now) };
+                let released = self.commit(held, &mut draft, release).await?;
+                return Ok(if released { Rest::Done } else { Rest::Again });
+            }
+            draft.entry.warn_of_unknown_zone();
+        }
         let asked = draft.has_requests();
         let paused_until = draft.entry.info.backfill_wakeup;
         let signal = asked || closed || paused_until.is_some_and(|at| at <= now);
@@ -628,17 +660,17 @@ impl ScheduleStore {
             return self.remove(held, &draft).await;
         }
         // Only the first run is watched, and only while a start waits
-        // (service/worker/scheduler/workflow.go:836-844,1447-1458 @ v1.32.0).
-        let waits = !draft.entry.info.buffered_actions.is_empty();
+        // (service/worker/scheduler/workflow.go:836-844,1447-1458 @ v1.32.0). To watch it
+        // takes the lease, which a node that knows the zone needs.
+        let waits = !draft.entry.info.buffered_actions.is_empty() && !draft.entry.zone_is_unknown();
         let run = draft.entry.info.running_workflows.first();
         let run = run.filter(|_| waits).cloned();
         let soon = next.time().is_some_and(|at| at - now < KEEP_FOR);
         if run.is_none() && !soon {
             // A look that finds nothing changed ends here again, like any claim without a
             // reason, and moves nothing that a client can see.
-            let look = draft.entry.next_look(now);
-            let look = look.filter(|look| matches!(next, NextWake::At(at) if at > *look));
-            let wake_at = look.or_else(|| next.time());
+            let look = draft.entry.next_look(next, now);
+            let wake_at = look.into_iter().chain(next.time()).min();
             let release = ScheduleHandover::Release { wake_at };
             let released = self.commit(held, &mut draft, release).await?;
             return Ok(if released { Rest::Done } else { Rest::Again });
@@ -760,6 +792,12 @@ impl ScheduleStore {
 }
 
 impl Draft {
+    /// Whether this node can't tell the times of the schedule, as it is or after the update
+    /// that waits.
+    fn zone_is_unknown(&self) -> bool {
+        self.entry.zone_is_unknown() || brings_unknown_zone(&self.stored.inbox)
+    }
+
     /// Apply what requests asked for, and take it out of the inbox.
     fn apply_requests(&mut self, now: OffsetDateTime) {
         self.entry.apply_changes(&self.stored.inbox, now);

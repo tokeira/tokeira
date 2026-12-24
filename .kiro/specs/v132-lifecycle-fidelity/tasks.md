@@ -1281,12 +1281,37 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `hourly_times_run_once_when_the_clock_moves`, `an_interval_keeps_its_rhythm`,
       `newer_data_makes_up_for_nothing_in_a_pause` and
       `an_update_repeats_a_time_only_with_another_spec`.
+      `newer_data_takes_no_time_from_a_change` and
+      `a_pause_covers_no_time_that_was_still_to_come_at_its_end` move a time to before a
+      create, an update and the end of a pause.
+      `a_time_that_newer_data_moved_isnt_missed`,
+      `a_time_that_nobody_started_in_its_window_is_missed_under_newer_data_too`,
+      `a_moved_time_keeps_its_old_instant_until_a_walk`,
+      `a_time_that_newer_data_moves_into_a_wait_runs_too`,
+      `an_update_leaves_a_time_that_waits_for_its_jitter` and
+      `an_exclusion_follows_the_clock_of_the_data` check the rest.
     - _Requirements: 27.12, 30.30, 30.31_
   - [x] 29.2 Look at each schedule that follows a zone once a day
     - DONE. `the_daily_look_changes_nothing_that_a_client_sees`,
       `next_times_follow_the_data_of_the_node_that_shows_them` and
       `a_node_doesnt_show_a_time_that_ran_under_other_data`.
     - _Requirements: 30.30, 30.32_
+  - [x] 29.3 Leave a zone that a node doesn't know to the others
+    - DONE. `a_node_leaves_a_zone_it_doesnt_know_to_the_others`,
+      `a_node_leaves_an_update_with_an_unknown_zone_to_the_others`,
+      `a_schedule_whose_zone_nobody_knows_takes_only_requests` and
+      `a_definition_changes_while_nobody_knows_the_zone`. At the edge,
+      `describe_says_why_a_schedule_takes_no_actions`.
+    - _Requirements: 30.33_
+  - [x] 29.4 Take the times from the zone data that a spec carries
+    - DONE. `crates/tokeira-runtime/src/schedule/zone_file.rs`.
+      `supplied_zone_data_gives_the_times` runs such a schedule. In `tests/zone_files.rs`,
+      `a_real_file_reads_like_the_zone_it_is_from`,
+      `an_odd_file_is_read_as_v1_32_0_reads_it`,
+      `a_file_that_leaves_the_times_open_is_refused`,
+      `prop_a_file_says_what_the_clock_shows` and `prop_a_search_moves_on_in_any_file`
+      check the reader.
+    - _Requirements: 30.34_
 
 ## Task Dependency Graph
 
@@ -1345,7 +1370,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "26.5": ["26.3", "25.4"],
   "27.1": ["26.4"], "27.2": ["27.1"], "27.3": ["27.1", "26.5"], "27.4": ["27.2", "27.3"],
   "28.1": ["27.2"], "28.2": ["28.1"],
-  "29.1": ["26.2"], "29.2": ["29.1", "26.4"]
+  "29.1": ["26.2"], "29.2": ["29.1", "26.4"], "29.3": ["29.1"], "29.4": ["29.2"]
 }
 ```
 

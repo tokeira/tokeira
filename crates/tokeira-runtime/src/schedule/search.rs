@@ -6,7 +6,10 @@
 
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
@@ -15,7 +18,7 @@ use time::{Duration, OffsetDateTime, macros::datetime};
 use super::{
     IntervalSpec, Range, ScheduleEntry, ScheduleError, ScheduleSpec, StructuredCalendarSpec,
     Wakeup, apply_jitter, field_matches, local_time,
-    turns::{Reading, Turns},
+    turns::{Clocks, Reading, Stretch, Turns},
     year_matches,
 };
 
@@ -88,6 +91,14 @@ pub(super) struct Known {
     // the next time of a run with its excluded count carried, and keeps its
     // answer in the wakeup.
     held: Arc<Mutex<Option<HeldTimes>>>,
+    // Whether it has warned that no node knows the zone.
+    zone_warned: Arc<AtomicBool>,
+}
+
+impl Known {
+    pub(super) fn first_warning_of_zone(&self) -> bool {
+        !self.zone_warned.swap(true, Ordering::Relaxed)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -111,9 +122,8 @@ pub(super) struct SearchState {
     // A replacement needs the extent of this compilation's walk, even
     // when the last processed action is much earlier.
     pub(super) last_tick: Option<OffsetDateTime>,
-    /// How far the walk came under other time zone data, in the order in which each was
-    /// last in use. Mostly empty.
-    pub(super) readings: Vec<Reading>,
+    /// What was over under other time zone data.
+    pub(super) clocks: Clocks,
     /// Set on the copy that a describe works out, so that it reports nothing:
     /// the pass that applies the same changes for good will.
     pub(super) quiet: bool,
@@ -139,7 +149,7 @@ pub(super) struct SearchState {
 struct HeldTimes {
     token: Vec<u8>,
     /// Another node's walk can change these without a change to the token.
-    readings: Vec<Reading>,
+    over: (Vec<Reading>, Vec<Stretch>),
     since: OffsetDateTime,
     /// The first nominal time found, or `None` when there is none.
     until: Option<OffsetDateTime>,
@@ -163,13 +173,16 @@ impl SearchState {
     pub(super) fn recompile(&mut self) {
         *self = Self {
             quiet: self.quiet,
-            readings: std::mem::take(&mut self.readings),
+            clocks: std::mem::take(&mut self.clocks),
             ..Self::default()
         };
     }
 
-    pub(super) fn turns(&self) -> Turns<'_> {
-        Turns(&self.readings)
+    /// What decides whether a held answer still holds. Without readings, nothing uses the
+    /// rest.
+    fn over(&self) -> (&[Reading], &[Stretch]) {
+        let Clocks { readings, idle, .. } = &self.clocks;
+        (readings, if readings.is_empty() { &[] } else { idle })
     }
 
     /// The first `count` times after `now` of the version at `token`, if an
@@ -184,7 +197,7 @@ impl SearchState {
         let held = held.expect("held times lock is not poisoned");
         let held = held.as_ref()?;
         (held.token == token
-            && held.readings == self.readings
+            && (&held.over.0[..], &held.over.1[..]) == self.over()
             && held.since <= now
             && held.until.is_none_or(|until| now < until)
             && (held.all || held.times.len() >= count))
@@ -207,9 +220,10 @@ impl SearchState {
             return;
         }
         let held = &self.known.held;
+        let (readings, idle) = self.over();
         *held.lock().expect("held times lock is not poisoned") = Some(HeldTimes {
             token: token.to_vec(),
-            readings: self.readings.clone(),
+            over: (readings.to_vec(), idle.to_vec()),
             since,
             until: matches.first_nominal,
             times: matches.times.iter().map(|time| time.scheduled).collect(),
@@ -318,6 +332,9 @@ pub(super) struct Run<'a> {
     pub(super) keep: Keep,
     /// The calendar matches to leave out.
     pub(super) turns: Turns<'a>,
+    /// How earlier time zone data read the clock when the next start was due under it. A match
+    /// is due no sooner than that start, nor than the match itself was under that data.
+    pub(super) earlier: Option<Reading>,
 }
 
 impl Run<'_> {
@@ -328,13 +345,19 @@ impl Run<'_> {
         cached: None,
         keep: Keep::All,
         turns: Turns::NONE,
+        earlier: None,
     };
 }
 
 impl Matches {
     // Times arrive in order, so every miss precedes the first time that is
     // still within the window, and every drop follows the last one kept.
-    fn take(&mut self, time: Occurrence, keep: Keep) {
+    //
+    // `due` is when the action was to be taken. That is later than the time
+    // itself if newer time zone data has moved the time forward. The catchup
+    // window counts from it, and so does everything about the action from now
+    // on. The cursor still moves with the times that the spec has now.
+    fn take(&mut self, time: Occurrence, due: OffsetDateTime, keep: Keep) {
         match keep {
             Keep::All => self.times.push(time),
             Keep::Preview { after, room } => {
@@ -343,7 +366,7 @@ impl Matches {
                 }
             }
             Keep::Due { after, .. } if time.scheduled <= after => {}
-            Keep::Due { since, preview, .. } if time.scheduled < since => {
+            Keep::Due { since, preview, .. } if due < since => {
                 self.missed += 1;
                 if self.missed_prefix.len() < preview {
                     self.missed_prefix.push(time.scheduled);
@@ -352,7 +375,10 @@ impl Matches {
             Keep::Due { room, .. } => {
                 self.last_due = Some(time.scheduled);
                 if self.times.len() < room {
-                    self.times.push(time);
+                    self.times.push(Occurrence {
+                        scheduled: due,
+                        ..time
+                    });
                 } else {
                     self.dropped += 1;
                 }
@@ -415,6 +441,13 @@ pub fn list_schedule_matching_times(
     start: OffsetDateTime,
     end: OffsetDateTime,
 ) -> Result<Vec<OffsetDateTime>, ScheduleError> {
+    // A query that its handler fails is an invalid argument to the client
+    // (`handleListMatchingTimesQuery`, service/worker/scheduler/workflow.go:1165-1171
+    // and service/history/api/queryworkflow/api.go @ v1.32.0).
+    if let Some(error) = entry.invalid_spec_error() {
+        let error = format!("invalid schedule: {error}");
+        return Err(ScheduleError::InvalidArgument(error));
+    }
     // Both handlers check the request end only after GetNextTime succeeds
     // (chasm/lib/scheduler/scheduler.go:107,811-825 and
     // service/worker/scheduler/workflow.go:94,1173-1189 @ v1.32.0).
@@ -554,8 +587,8 @@ pub(super) fn pending_at_update(
         .min(CALENDAR_END)
         .min(spec.end_time.unwrap_or(CALENDAR_END));
     let calendars = live_calendars(spec, start);
-    let zone = local_time::zone(&spec.timezone_name).unwrap_or(TimeZone::UTC);
-    let turns = entry.info.search.turns();
+    let zone = spec.zone().ok()?;
+    let turns = entry.turns();
     let next = |start| next_nominal(spec, &calendars, &zone, start, end, turns);
     let mut nominal = next(start)?;
     let mut high = end.unix_timestamp();
@@ -592,8 +625,14 @@ fn walk(
     run: Run<'_>,
 ) -> Matches {
     let mut result = Matches::default();
+    // Without its zone nobody can say when a time comes, an interval's included, because
+    // the exclusions apply to it. v1.32.0 finds none either (`processTimeRange`,
+    // service/worker/scheduler/workflow.go:689-691 @ v1.32.0).
+    let Ok(zone) = spec.zone() else {
+        return result;
+    };
     if let Some(time) = run.cached {
-        result.take(time, run.keep);
+        result.take(time, time.scheduled, run.keep);
     }
     let mut cursor = spec
         .start_time
@@ -608,7 +647,6 @@ fn walk(
     };
     let through = spec.end_time.map_or(ceiling, |t| t.min(ceiling));
     let walk_to = through.min(run.horizon);
-    let zone = local_time::zone(&spec.timezone_name).unwrap_or(TimeZone::UTC);
     let calendars = live_calendars(spec, start);
     let mut excluded = run.excluded;
     while cursor <= walk_to && result.times.len() < count {
@@ -632,11 +670,7 @@ fn walk(
             // The following nominal time that caps the jitter is looked for
             // past the spec's end and the last calendar year, as v1.32.0's
             // `rawNextTime` does (`spec.go:335-337`).
-            // A match that newer time zone data has put into the past gets none. It is late
-            // already, and while it waited the walk would stand before the place that it
-            // reached under other data.
-            let late = nominal.unix_timestamp() < run.turns.first_new();
-            let jitter = spec.jitter.filter(|_| !late).map(|amount| {
+            let jitter = spec.jitter.map(|amount| {
                 if amount < Duration::seconds(1) {
                     return amount;
                 }
@@ -648,7 +682,11 @@ fn walk(
                 next_nominal(spec, &calendars, &zone, first, through, Turns::NONE)
                     .map_or(amount, |next| next - nominal)
             });
-            let actual = apply_jitter(nominal, jitter, seed);
+            // A match that newer time zone data has put into the past gets none. It is late
+            // already, and while it waited the walk would stand before the place that it
+            // reached under other data.
+            let late = nominal.unix_timestamp() < run.turns.first_new();
+            let actual = apply_jitter(nominal, jitter.filter(|_| !late), seed);
             if excluded >= limits.warn {
                 result.warnings.push(Some(actual));
             }
@@ -663,7 +701,16 @@ fn walk(
             }
             result.first_nominal.get_or_insert(nominal);
             result.last_found = Some(actual);
-            result.take(time, run.keep);
+            // No node had to look before the wake that the earlier data set. A time that
+            // came after that under it was due later still.
+            let due = run.earlier.map_or(actual, |earlier| {
+                let wake = OffsetDateTime::from_unix_timestamp(earlier.through).ok();
+                let before = came_at(spec, &zone, &earlier, nominal.unix_timestamp());
+                let before = before.map(|before| apply_jitter(before, jitter, seed));
+                let due = wake.max(before).map_or(actual, |due| due.min(end));
+                due.max(actual)
+            });
+            result.take(time, due, run.keep);
         }
         let Some(next) = nominal.checked_add(Duration::seconds(1)) else {
             break;
@@ -808,6 +855,11 @@ fn is_over(spec: &ScheduleSpec, turns: Turns<'_>, local: DateTime, second: i64) 
 /// Whether a walk under `reading` found an action at `second`. `before` is what was over
 /// when it began.
 fn acted(spec: &ScheduleSpec, before: Turns<'_>, reading: &Reading, second: i64) -> bool {
+    let first = second >= before.first_new();
+    // A walk that only came back to such a second can have taken an action there.
+    if first && before.was_idle(second) {
+        return false;
+    }
     let shown = reading.clock_at(second);
     if shown.is_none_or(|shown| excludes(spec, shown)) {
         return false;
@@ -816,14 +868,28 @@ fn acted(spec: &ScheduleSpec, before: Turns<'_>, reading: &Reading, second: i64)
         .intervals
         .iter()
         .map(|interval| interval_wait(interval, second));
-    second >= before.first_new() && waits.any(|wait| wait == Some(0))
-        || reading.turns_at(second).any(|local| {
-            let calendars = &spec.structured_calendars;
-            calendars
-                .iter()
-                .any(|cal| calendar_wait(cal, local) == Some(0))
-                && !is_over(spec, before, local, second)
-        })
+    first && waits.any(|wait| wait == Some(0))
+        || (reading.turns_at(second))
+            .any(|local| includes(spec, local) && !is_over(spec, before, local, second))
+}
+
+fn includes(spec: &ScheduleSpec, local: DateTime) -> bool {
+    let mut calendars = spec.structured_calendars.iter();
+    calendars.any(|cal| calendar_wait(cal, local) == Some(0))
+}
+
+/// When the calendar match that comes at `second` in `zone` came under earlier data. If
+/// there are two, the later one has not run yet.
+fn came_at(
+    spec: &ScheduleSpec,
+    zone: &TimeZone,
+    earlier: &Reading,
+    second: i64,
+) -> Option<OffsetDateTime> {
+    let now = Reading::at(zone, second)?;
+    let locals = now.turns_at(second).filter(|local| includes(spec, *local));
+    let before = locals.filter_map(|local| earlier.turn_of(local)).max()?;
+    OffsetDateTime::from_unix_timestamp(before).ok()
 }
 
 // Exclusions describe the clock at the nominal instant, before jitter.

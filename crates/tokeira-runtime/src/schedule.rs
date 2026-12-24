@@ -24,6 +24,7 @@ mod stored;
 mod turns;
 mod watcher;
 mod workflow_cron;
+mod zone_file;
 
 pub(crate) use watcher::ScheduleWatchers;
 
@@ -36,7 +37,7 @@ pub use search::{list_schedule_matching_times, schedule_backfill_times};
 pub use store::ScheduleStore;
 pub use stored::{ListedSchedule, SCHEDULE_LIST_ACTION_COUNT};
 use tokeira_kernel::deadline_after;
-use turns::Turns;
+use turns::{LONGEST_SHIFT, Turns};
 pub use workflow_cron::{cron_backoff_for_next_schedule, cron_initial_backoff};
 
 use std::{
@@ -44,6 +45,7 @@ use std::{
     sync::Arc,
 };
 
+use jiff::tz::TimeZone;
 use thiserror::Error;
 use time::{Duration, OffsetDateTime, UtcOffset, macros::format_description};
 use tokeira_kernel::{HistoryEventKind, LoadedRun};
@@ -137,7 +139,7 @@ impl ScheduleEntry {
         let count = self.future_action_count(count);
         #[cfg(test)]
         search::probe::NEXT_TIME_SEARCHES.set(search::probe::NEXT_TIME_SEARCHES.get() + 1);
-        let turns = self.info.search.turns();
+        let turns = self.turns();
         let matches = search::next_times(&self.spec, after, count, &self.jitter_seed(), turns);
         self.info
             .search
@@ -229,7 +231,11 @@ impl ScheduleEntry {
     }
 
     fn future_action_count(&self, count: usize) -> usize {
-        if self.state.limited_actions {
+        if self.zone_is_unknown() {
+            // (`getFutureActionTimes`, service/worker/scheduler/workflow.go:1131-1133
+            // @ v1.32.0)
+            0
+        } else if self.state.limited_actions {
             count.min(usize::try_from(self.state.remaining_actions).unwrap_or(0))
         } else {
             count
@@ -246,10 +252,23 @@ pub struct ScheduleSpec {
     pub end_time: Option<OffsetDateTime>,
     pub jitter: Option<Duration>,
     pub timezone_name: String,
-    /// Describe returns the zone file that was supplied. The copies of a schedule share
-    /// it, because only a list omits it (service/frontend/workflow_handler.go:4562-4566,
+    /// A zone file that was supplied decides the times, and the name then only labels it.
+    /// The copies of a schedule share the file, because only a list omits it
+    /// (service/frontend/workflow_handler.go:4562-4566,
     /// service/worker/scheduler/workflow.go:1201-1204 @ v1.32.0).
     pub timezone_data: Arc<[u8]>,
+}
+
+impl ScheduleSpec {
+    /// The clock that the calendars go by, or why there is none, in the words of v1.32.0
+    /// (`loadTimezone`, `service/worker/scheduler/spec.go:272-286 @ v1.32.0`).
+    fn zone(&self) -> Result<TimeZone, String> {
+        if self.timezone_data.is_empty() {
+            local_time::find(&self.timezone_name)
+        } else {
+            zone_file::read(&self.timezone_data)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -851,15 +870,7 @@ fn range_contains(range: &Range, value: i32) -> bool {
 /// For example `Europe/London` passes, and `Mars/Olympus` gives
 /// `unknown time zone Mars/Olympus`.
 pub fn check_schedule_time_zone(timezone_name: &str) -> Result<(), String> {
-    if matches!(timezone_name, "" | "UTC" | "Local") {
-        return Ok(());
-    }
-    if timezone_name.contains("..") || timezone_name.starts_with(['/', '\\']) {
-        return Err("time: invalid location name".to_owned());
-    }
-    local_time::zone(timezone_name)
-        .map(drop)
-        .ok_or_else(|| format!("unknown time zone {timezone_name}"))
+    local_time::find(timezone_name).map(drop)
 }
 
 /// Check a spec's own zone data as v1.32.0 reads it, and give the text
@@ -867,87 +878,17 @@ pub fn check_schedule_time_zone(timezone_name: &str) -> Result<(), String> {
 ///
 /// v1.32.0 reads a spec's zone data with Go's `time.LoadLocationFromTZData`
 /// instead of looking its name up (`loadTimezone`,
-/// `service/worker/scheduler/spec.go:272-275 @ v1.32.0`). That reader, in
-/// the Go release v1.32.0 builds with, refuses with `malformed time
-/// zone information` data that does not start with `TZif` and a version of
-/// 1, 2 or 3, that is shorter than its header's counts say, that has no
-/// local time types, or in which a time type names an abbreviation past
-/// the abbreviation bytes or a transition names a time type that does not
-/// exist (`src/time/zoneinfo_read.go:112-318` at Go 1.26.8, the release
-/// v1.32.0's `go.mod` names). For version 2 and 3 data it
-/// skips the 32-bit section and reads the 64-bit one. It does not check the
-/// footer's rule.
+/// `service/worker/scheduler/spec.go:272-275 @ v1.32.0`). That reader
+/// refuses with `malformed time zone information` data that does not start
+/// with `TZif` and a version of 1, 2 or 3, that is shorter than its header's
+/// counts say, that has no local time types, or in which a time type names an
+/// abbreviation past the abbreviation bytes or a transition names a time type
+/// that does not exist. The data gives the schedule its times, so a file that
+/// leaves them open is refused as well: transitions out of order, an offset of
+/// 26 hours or more, or a rule after the last transition that can't be read
+/// or names a day that only leap years have.
 pub fn check_schedule_time_zone_data(data: &[u8]) -> Result<(), String> {
-    tz_data_is_readable(data).ok_or_else(|| "malformed time zone information".to_owned())
-}
-
-fn tz_data_is_readable(data: &[u8]) -> Option<()> {
-    /// Reads the data front to back, as Go's `dataIO` does.
-    struct Reader<'a>(&'a [u8]);
-
-    impl<'a> Reader<'a> {
-        fn take(&mut self, len: u64) -> Option<&'a [u8]> {
-            let len = usize::try_from(len)
-                .ok()
-                .filter(|len| *len <= self.0.len())?;
-            let (taken, rest) = self.0.split_at(len);
-            self.0 = rest;
-            Some(taken)
-        }
-
-        /// The header's six counts: UTC/local indicators, standard/wall
-        /// indicators, leap seconds, transitions, time types and
-        /// abbreviation bytes.
-        fn counts(&mut self) -> Option<[u64; 6]> {
-            let mut counts = [0; 6];
-            for count in &mut counts {
-                let bytes: [u8; 4] = self.take(4)?.try_into().ok()?;
-                *count = u64::from(u32::from_be_bytes(bytes));
-            }
-            Some(counts)
-        }
-    }
-
-    let mut data = Reader(data);
-    if data.take(4)? != b"TZif" {
-        return None;
-    }
-    let version = match data.take(16)?[0] {
-        0 => 1,
-        b'2' => 2,
-        b'3' => 3,
-        _ => return None,
-    };
-    let [
-        mut utc_local,
-        mut std_wall,
-        mut leaps,
-        mut times,
-        mut types,
-        mut chars,
-    ] = data.counts()?;
-    if version > 1 {
-        data.take(times * 5 + types * 6 + chars + leaps * 8 + std_wall + utc_local + 20)?;
-        [utc_local, std_wall, leaps, times, types, chars] = data.counts()?;
-    }
-    let size = if version > 1 { 8 } else { 4 };
-    data.take(times * size)?;
-    let transition_types = data.take(times)?;
-    let type_records = data.take(types * 6)?;
-    let abbreviations = data.take(chars)?;
-    data.take(leaps * (size + 4))?;
-    data.take(std_wall)?;
-    data.take(utc_local)?;
-    let readable = types > 0
-        && type_records
-            .as_chunks::<6>()
-            .0
-            .iter()
-            .all(|record| usize::from(record[5]) < abbreviations.len())
-        && transition_types
-            .iter()
-            .all(|index| u64::from(*index) < types);
-    readable.then_some(())
+    zone_file::read(data).map(drop)
 }
 
 /// Match the scheduler's deterministic offset. A different draw can change
@@ -1063,7 +1004,7 @@ impl ScheduleEntry {
     /// drove for an hour leaves no time out and takes none twice.
     fn span(&self, now: OffsetDateTime, wake: Wake) -> Option<Span> {
         // The store's clock may have been set back since the update.
-        if self.info.update_time.is_some_and(|update| now < update) {
+        if self.info.update_time.is_some_and(|update| now < update) || self.zone_is_unknown() {
             return None;
         }
         let start = self.walk_start();
@@ -1158,7 +1099,7 @@ impl ScheduleEntry {
         };
         let skip = self.skips_actions();
         let after = self.info.last_processed;
-        let turns = self.info.search.turns();
+        let turns = self.turns();
         // Skipped times can only fill the remaining describe preview.
         // Signals advance the cursor across the whole range
         // (service/worker/scheduler/workflow.go:206-209,698-705,1107-1155 @ v1.32.0).
@@ -1173,11 +1114,11 @@ impl ScheduleEntry {
             let waiting = self.info.buffered_actions.len() + self.info.due_before_change.len();
             Keep::Due {
                 // After a change of the time zone data, a time from before the last processed
-                // one can still be due. The turns tell which.
+                // one can still be due, and one from before the create. The turns tell which.
                 after: if turns.is_empty() {
                     after
                 } else {
-                    self.info.create_time
+                    self.info.create_time.saturating_sub(LONGEST_SHIFT)
                 },
                 since: now.saturating_sub(self.policies.catchup_window),
                 room: pass::BUFFER_LIMIT.saturating_sub(waiting),
@@ -1197,6 +1138,7 @@ impl ScheduleEntry {
                 cached: span.cached,
                 keep,
                 turns,
+                earlier: self.info.search.clocks.earlier,
                 ..Run::WHOLE
             },
         );
@@ -1484,6 +1426,7 @@ mod tests {
     mod nodes;
     mod rare_calendars;
     mod search_limit;
+    mod zone_files;
 
     use std::{collections::HashMap, time::Duration as StdDuration};
 

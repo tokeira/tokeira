@@ -355,7 +355,9 @@ impl ScheduleStore {
     ) -> Result<()> {
         loop {
             let mut claims = Vec::new();
-            for found in answer(self.repository.due_schedules(&self.node)).await? {
+            let mut due = answer(self.repository.due_schedules(&self.node)).await?;
+            self.leave_offered(&mut due);
+            for found in due {
                 if let Some(held) = self.held(found.key) {
                     held.tell(self);
                     continue;

@@ -1,5 +1,5 @@
 kind: fixed
-body: Schedules follow new time zone data within a day of an upgrade. A local time that has run doesn't run again, and no time is left out.
+body: Schedules follow new time zone data within a day of an upgrade. A local time that has run doesn't run again, and one that was still to come isn't left out or counted as missed.
 time: 2026-12-23T20:17:00+00:00
 custom:
     Slice: 2a41137f-6d6a-4842-8a8a-aebc28a75e52

@@ -21,7 +21,6 @@ absent (`service/frontend/workflow_handler.go:6935-6942` and
 
 | Field | Tokeira | Temporal server |
 |---|---|---|
-| `ScheduleSpec.timezone_data` | Uses the zone name and discards embedded zone data. The workspace already includes `jiff`. Reading the bytes with `TimeZone::tzif` needs only a dependency from `tokeira-runtime` to `jiff`. | Loads the embedded definition and keeps it on describe. The list view clears it (`service/worker/scheduler/spec.go:273-274` and `service/worker/scheduler/workflow.go:1152-1159,1203 @ v1.32.0`). |
 | `ScheduleSpec.calendar`, `cron_string` | Emits an explicit year range for an unrestricted year. The parser accepts some invalid ranges and lacks cron time zone prefixes, `@every` and `@midnight`. | Represents all years with an empty range list, validates ranges, extracts the zone, converts `@every` to an interval and accepts `@midnight` as daily (`service/worker/scheduler/calendar.go:241-269,334-336,410-417,453-469 @ v1.32.0`). |
 | `NewWorkflowExecutionInfo.versioning_override` | Rejects an action with an override. | Accepts the action and returns it on describe. The generated start request omits the override (`service/frontend/workflow_handler.go:3928-3984`, `service/worker/scheduler/workflow.go:1152-1159,1514-1533` and `chasm/lib/scheduler/invoker_tasks.go:673-696 @ v1.32.0`). |
 

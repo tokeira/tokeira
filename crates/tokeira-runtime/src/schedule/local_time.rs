@@ -28,6 +28,20 @@ pub(super) fn zone(name: &str) -> Option<TimeZone> {
         .filter(|tz| tz.iana_name() == Some(name))
 }
 
+/// The zone of a spec that names it, or why Go's `time.LoadLocation` refuses the name.
+pub(super) fn find(name: &str) -> Result<TimeZone, String> {
+    if name.contains("..") || name.starts_with(['/', '\\']) {
+        return Err("time: invalid location name".to_owned());
+    }
+    zone(name).ok_or_else(|| format!("unknown time zone {name}"))
+}
+
+/// Whether another release may know the zone of a spec, and this one doesn't. A zone file that
+/// was supplied as `data` stands for itself.
+pub(super) fn is_unknown(name: &str, data: &[u8]) -> bool {
+    data.is_empty() && find(name).is_err()
+}
+
 /// Whether the time zone data says what the clock of `name` shows.
 pub(super) fn is_named(name: &str) -> bool {
     !matches!(name, "" | "UTC" | "Local")
@@ -79,27 +93,30 @@ pub(super) fn next(
         }
 
         // Within each stretch all wall fields advance by elapsed seconds.
-        // Compatible uses the pre-change offset for both gaps and folds
+        // The pre-change offset places the times of both gaps and folds
         // (PEP 495 fold=0). This deliberately differs from the skipped
         // hour and repeat handling in service/worker/scheduler/calendar.go:115-209
         // @ v1.32.0.
+        //
+        // Count from the cursor instead of asking for the instant of a local
+        // time. A client can supply a zone whose clock changes again before
+        // an earlier change is over. Such an instant can lie before the
+        // cursor, and the search would never end.
         let find = |reading: Offset| {
             let mut local = reading.to_datetime(at);
-            let mut remaining = end - start;
+            let mut second = start;
             loop {
                 let mut step = wait(local)?;
                 if step == 0 {
-                    let time = zone.to_ambiguous_timestamp(local).compatible().ok()?;
-                    let second = time.as_second();
                     if !is_over(local, second) {
                         return Some(second);
                     }
                     step = 1;
                 }
-                if step > remaining {
+                if step > end - second {
                     return None;
                 }
-                remaining -= step;
+                second += step;
                 local = local.checked_add(SignedDuration::from_secs(step)).ok()?;
             }
         };
@@ -133,5 +150,10 @@ pub(super) mod releases {
         let zone = TimeZone::posix(rule).expect("a POSIX rule");
         let mut zones = ZONES.lock().expect("zones of the tests");
         zones.insert(name.into(), zone);
+    }
+
+    /// Have `name` be unknown from now on.
+    pub(in super::super) fn forget_zone(name: &str) {
+        ZONES.lock().expect("zones of the tests").remove(name);
     }
 }

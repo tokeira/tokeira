@@ -16,9 +16,10 @@ use super::{
     SchedulePolicies, ScheduleSpec, ScheduleState, StartWorkflowAction, StructuredCalendarSpec,
     Wakeup, WorkflowExecution, WorkflowExecutionStatus, encode_token,
     in_flight::{DecidedStart, DecidedStop},
+    local_time,
     search::{Known, SearchState},
     token_number,
-    turns::{OffsetChange, Reading, ZoneClock},
+    turns::{Clocks, OffsetChange, Reading, Stretch, ZoneClock},
 };
 
 /// What a list keeps of each part of a spec (`SpecFieldLengthLimit`,
@@ -454,6 +455,15 @@ pub(super) fn adds_jitter(inbox: &stored::ScheduleInbox) -> bool {
     })
 }
 
+/// Whether the inbox has an update whose zone this node doesn't know. The node that accepted
+/// it does.
+pub(super) fn brings_unknown_zone(inbox: &stored::ScheduleInbox) -> bool {
+    inbox.replacement().is_some_and(|replacement| {
+        let spec = value(&replacement.definition.spec);
+        local_time::is_unknown(&spec.timezone_name, &spec.timezone_data)
+    })
+}
+
 /// The stored form of a conflict token.
 pub(super) fn token_of(token: &[u8]) -> i64 {
     i64::try_from(token_number(token)).unwrap_or(i64::MAX)
@@ -484,7 +494,7 @@ fn search_of(search: Option<&stored::ScheduleSearch>, known: Known) -> SearchSta
         list_wakeup: *list_wakeup,
         last_tick: *last_tick,
         // `follow_zone_data` takes them from the clock.
-        readings: Vec::new(),
+        clocks: Clocks::default(),
         quiet: false,
         known,
     }
@@ -498,8 +508,8 @@ fn stored_search(search: &SearchState, clock: Option<ZoneClock>) -> stored::Sche
         update_nominal,
         list_wakeup,
         last_tick,
-        // The clock has those that still matter.
-        readings: _,
+        // The clock has what still matters of them.
+        clocks: _,
         quiet: _,
         known: _,
     } = search;
@@ -627,9 +637,19 @@ nested!(
     BufferedAction, BufferedAction;
     Reading, ClockReading;
     OffsetChange, ClockChange;
+    Stretch, ClockStretch;
 );
 
-mirror!(ZoneClock, ScheduleClock { here, next, before });
+mirror!(
+    ZoneClock,
+    ScheduleClock {
+        here,
+        next,
+        before,
+        idle,
+    }
+);
+mirror!(Stretch, ClockStretch { from, through });
 mirror!(
     Reading,
     ClockReading {

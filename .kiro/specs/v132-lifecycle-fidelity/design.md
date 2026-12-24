@@ -810,9 +810,10 @@ scheduled starts.
 A time zone's data, when set, must read as Go's `LoadLocationFromTZData` reads it,
 or the request fails `"Invalid schedule spec: malformed time zone information"`
 (`loadTimezone`, `service/worker/scheduler/spec.go:272-275 @ v1.32.0`).
-`check_schedule_time_zone_data` in `crates/tokeira-runtime/src/schedule.rs` reads the
-header, the counts and the records as `src/time/zoneinfo_read.go:112-318` does at Go
-1.26.8, the release v1.32.0's `go.mod` names, and, as Go does, accepts any footer.
+`crates/tokeira-runtime/src/schedule/zone_file.rs` reads it as
+`src/time/zoneinfo_read.go:112-318` does at Go 1.26.8, the release v1.32.0's `go.mod`
+names. *A spec's own zone data*, below, names three kinds of file that it refuses and Go
+doesn't.
 
 Last, create checks the scheduler workflow's memo against `limit.memoSize.error`,
 2 MiB, failing `INVALID_ARGUMENT` `"Memo size exceeds limit."`, as history does after
@@ -1631,28 +1632,48 @@ therefore holds readings of the clock (`crates/tokeira-runtime/src/schedule/turn
 | Stored | Meaning |
 |---|---|
 | `here` | How the data in use read the clock in the two days up to the place of the walk: the offset at the end, and the last change of it with the offset before |
-| `next` | The same up to the next time, if it is known |
+| `next` | The same up to when the next start is due, jitter included, if it is known |
 | `before` | The readings of other data at the place where each was last in use |
+| `idle` | When in those two days no time could have an action: before the definition, in a pause, and with no actions left |
 
 Two days is more than two versions can differ: offsets lie between -12 and +14 hours, and a
 zone that crosses the date line skips a day. Jiff doesn't tell the version of its data, and
 a new version changes few zones, so a node compares readings. It does so each time it
-loads a schedule. If its own data gives the same ones, the stored next time holds.
-Otherwise it moves `here` to `before` and searches again, from two days before the place but
-not from before the definition. If `here` lies before the last reading in `before`, the node
+loads a schedule. If its own data gives the same ones, the node keeps the stored next time.
+Otherwise it moves `here` to `before` and searches again, from two days before the place. If
+`here` lies before the last reading in `before`, the node
 that stored it stopped before it walked. Then nothing has had its turn under its data, and
 `here` is dropped. A calendar match is left out in two cases:
 
 - It was over under one of the earlier readings: the instant at which its turn came lies at
   or before the place of that reading.
 - Its instant had an action under an earlier reading, although the clock showed another time
-  then. The workflow ID names the instant, so a second start would be the same workflow.
+  then. The workflow ID names the instant, so a second start would be the same workflow. An
+  instant that lies in `idle`, or that an exclusion left out by that reading, had none.
 
 So a match that no earlier walk reached is found even if it now lies in the past. It starts
-at once, without jitter, if the catchup window allows. For example, a job runs daily at
-09:00, and a node of the new release first works it when it is 08:30 by the old reading and
-09:30 by its own. The job starts then. An interval counts elapsed time, so its times go on
-from the place itself.
+at once, without jitter. For example, a job runs daily at 09:00, and a node of the new
+release first works it when it is 08:30 by the old reading and 09:30 by its own. The job
+starts then. An interval counts elapsed time, so its times go on from the place itself.
+
+The search isn't cut off where the definition or a pause began or ended. The readings decide
+there too, because each was taken by the clock that the client saw. For example, a client ends
+a pause at 09:10 while a job for 09:30 is still to come. Newer data then puts 09:30 into the
+pause. The reading from the end of the pause doesn't have 09:30 as over, and no instant of the
+pause had an action, so the job starts. A time that was over at that moment stays over. So the
+order of a change of the spec and of the data matters: what is over for a new spec is told by
+the data in use at its update. At most 32 pauses are kept. With more in two days, a time that
+newer data puts into the oldest is left out.
+
+A time that comes earlier under newer data is late at its next walk, and only the data is to
+blame. Until that walk is stored, `next` keeps the earlier data's reading. The walk reads
+from it when the local time would have come, with its jitter, and when the next start was due.
+No node had to look before that start, so the later of the two is the instant that counts for
+the catchup window, for the time that the action reports and for how long its start is tried.
+The workflow ID names the new instant, so that it stays unique. For example, a daily job with a
+catchup window of 10 minutes was stored for 09:00 UTC, and newer data puts it at 08:00 UTC. A
+node that wakes at 09:00 UTC starts it, as v1.32.0 does with the next time that it had
+stored.
 
 An earlier reading is dropped once the walk is two days past it. It is dropped sooner if the
 data in use gives the same one and has walked past the places of all the others. Until then
@@ -1661,18 +1682,55 @@ it still says what a node with other data left out. For example, an hourly job r
 returns, its 10:00 has had no action, and only the reading from 09:00 tells so. The list
 stays short however often nodes of two releases take turns.
 
-If only `next` differs, the place stands and the node searches from there. A time that newer
-data moves forward would still be missed until the old one, so a schedule whose next time is
-further away rests for at most a day, less a part of an hour that depends on its key, so that
-schedules don't all look together. Such a look claims the schedule, finds nothing to do
-and releases it. It writes only the lease and the next look.
+If only `next` differs, the place stands and the node searches from there. That can also be
+because of the jitter. For example, jobs for 09:00 and 10:00 have an hour of jitter, and the
+first one waits until 09:40. Newer data sets the clock forward at 09:01, so that it shows
+10:00 at 09:03 by the earlier clock. The walk goes on from 09:40, so only a reading that
+reaches that far shows that a time has come before it.
 
-Three cases are accepted. A time that newer data moves forward can run at its old wake, so
-late by the change, if no node looks at the schedule before that. If nodes of three
-versions that disagree take turns within two days, and two local times fall on one instant,
-a node can judge wrongly whether that instant had its action. The times that a list shows
-for a paused schedule are those of its last pass, while describe always uses the data of the
-node that answers.
+A time that newer data moves forward would still be missed until the old one, so a schedule
+whose next time is further away rests for at most a day, less a part of an hour that depends
+on its key, so that schedules don't all look together. Such a look claims the schedule, finds
+nothing to do and releases it. It writes only the lease and the next look.
+
+Four cases are accepted:
+
+- A time that newer data moves forward can run at its old wake, so late by the change, if no
+  node looks at the schedule before that.
+- If nodes of three versions that disagree take turns within two days, and two local times
+  fall on one instant, a node can judge wrongly whether that instant had its action.
+- The times that a list shows for a paused schedule are those of its last pass, while
+  describe always uses the data of the node that answers.
+- The two readings don't show a change of the clock that lies more than two days after the
+  place and more than two days before the next start. Without exclusions only a time whose
+  jitter is longer than two days depends on it, and keeps the start that the earlier data
+  gave it. The search found no other match in between. With exclusions more can, because the
+  clock says which instants an exclusion covers. For example, an interval comes each Wednesday
+  at 09:30 UTC, and only times shown between 10:00 and 11:00 are allowed. Newer data moves the
+  start of summer time from 29 to 15 March. The runs of 18 and 25 March are then left out,
+  unless something else makes a node search before them.
+
+*A zone that a node doesn't know.* A zone's name can be newer than a node's data, or no longer
+be in it. Such a node must not touch what is stored about the times, because it can't tell
+them. When the schedule is due, the node gives its lease back at once and leaves the schedule
+to the others for five seconds (`ScheduleStore::nobody_took` in
+`crates/tokeira-runtime/src/schedule/store.rs`). A node that knows the zone finds it at its
+next look, within a second. If the schedule is still due after that, no other node can work it.
+The node then does what needs no times: it applies the requests and starts triggers and the
+actions that already wait. A backfill finds no time. An update, a pause and an unpause pass
+over the time so far, as v1.32.0 does without a compiled spec. Otherwise the place and the
+readings stay as they are, so the times since then still run once a node knows the zone.
+Such a schedule is looked at each minute, and the log warns of it once for each definition.
+v1.32.0 removes it after seven days, because it has no next time. Here a later release can
+know the zone, so it stays (`ScheduleEntry::next_wake`).
+
+*A spec's own zone data.* `crates/tokeira-runtime/src/schedule/zone_file.rs` reads the data as
+Go does and writes it again as a plain file for jiff, which refuses some files that Go
+accepts, such as one without a rule for the time after its last change. The data never
+changes, so such a schedule stores no readings and needs no daily look. Three kinds of file
+fail as malformed although Go takes them, because their times would be a guess: one whose
+changes are out of order, one with an offset of 26 hours or more, and one whose rule for the
+time after the last change can't be read or names a day that only leap years have.
 
 *No waiting on a search.* No search whose length grows with the spec or with the
 distance to 2100 runs under a lock or on an async worker, and none keeps a schedule's
@@ -1827,8 +1885,8 @@ attempt arrived.
 
 A schedule waits for one call at a time. A node serves 64 at once, apart from the calls of
 other purposes, and lets further ones wait. A refusal would cost an attempt, and an automatic
-start whose catchup window is over has only one. The caller's deadline of 5 seconds ends the
-wait. Nodes authenticate each other as for the other calls between them, with a credential
+start whose catchup window is over is tried for only 5 seconds. The caller's deadline of 5
+seconds ends the wait. Nodes authenticate each other as for the other calls between them, with a credential
 that is good for this purpose alone.
 
 *Repeated requests.* A schedule remembers the ID of the request that created it and
@@ -2622,12 +2680,19 @@ answer, the runs, the counts and the recent actions stay the same too.
 
 *For any* two versions of a zone's data and *for any* order in which nodes of both take
 turns with a schedule, no instant has two actions, and every action belongs to a local time
-that has had no turn or to an interval. Each local time whose instants under both versions
-lie in the past has had its turn, by its own action or by the one of its instant. Every time
-of an interval has its action. A reading says what its zone's data says about each instant
-and each local time of the two days that it covers.
+that has had no turn or to an interval. A local time that was over when the schedule was
+made, or that came in a pause or an exclusion by the data in use then, has had its turn
+without an action. Each other local time whose instants under both versions lie in the past
+has had its turn, by its own action or by the one of its instant, and so has every time of an
+interval outside of pauses and exclusions. No action comes at an instant that the data in use
+excludes. A reading says what its zone's data says about each instant and each local time of
+the two days that it covers.
 
-**Validates: Requirements 27.12, 30.30, 30.31**
+*For any* zone file that Go accepts, except the three kinds that *A spec's own zone data*
+names, each instant from the first change on has the offset that the file gives it, and a
+search in the zone always moves forward.
+
+**Validates: Requirements 27.12, 30.30, 30.31, 30.34**
 
 ## Error Handling
 
@@ -2653,6 +2718,7 @@ and each local time of the two days that it covers.
 | Invalid schedule calendar or cron string, interval syntax or zone conflict | same | `INVALID_ARGUMENT` `"Invalid schedule spec: <parse error>"` |
 | Schedule calendar range, step or comment out of bounds | same | `INVALID_ARGUMENT` `"Invalid schedule spec: invalid calendar spec: <faults>"` |
 | Schedule interval under a second, or its phase negative or not under it | same | `INVALID_ARGUMENT` `"Invalid schedule spec: interval is too small"` / `"… phase is negative"` / `"… phase cannot be greater than Interval"` |
+| Matching-times query for a schedule whose zone the node doesn't know | `ScheduleError::InvalidArgument` | `INVALID_ARGUMENT` `"invalid schedule: unknown time zone <name>"` |
 | Matching-times query reaches the exclusion bound | `ScheduleError::InvalidArgument` | `INVALID_ARGUMENT` `"the schedule calendar specification has too many exclusions. Please modify the specification."` |
 | Malformed schedule query | visibility parser | `INVALID_ARGUMENT` `"invalid query: malformed SQL query: <diagnostic>"` |
 | Schedule query with invalid literal, operator or clause | visibility converter | `INVALID_ARGUMENT` `"invalid query: <converter message>"` |

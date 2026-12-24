@@ -137,7 +137,7 @@ _For any_ completion that the run refuses, of a speculative task that an earlier
 
 - `query_workflow` applies `forget_lost_updates` to the state it has read, without storing the result, before it looks for a pending workflow task (2.10). It does so only on the node that owns the run's shard, since another node's registry says nothing about the run's updates.
 - `DirectQueries` sends the queries that need no workflow task: a new one, and those released by a completion, a close or a forgotten task. It asks for the run's route each time, so a released query also reaches the workers of the version that serves the run. v1.32.0 sends both kinds through the same function (`queryDirectlyThroughMatching`, `service/history/api/queryworkflow/api.go:171-183,242-260 @ v1.32.0`).
-- If the route can't be read when a task ends, `DirectQueries` drops the queries that waited, and `query_workflow` answers `BufferedQueryCleared`, as it does when the shard leaves the node. The edge answers that as UNAVAILABLE, so the client asks again.
+- If the route can't be read when a task ends, `DirectQueries` drops the queries that waited, and `query_workflow` answers `BufferedQueryCleared`, as it does when the shard leaves the node. The edge answers that as UNAVAILABLE, so the client asks again. The answer comes at once if the read fails, and after 60 seconds at most if storage doesn't answer (`MATCHING_CALL_TIMEOUT`). The worker's reply that ended the task waits for the read as long.
 
 ### Out of scope
 

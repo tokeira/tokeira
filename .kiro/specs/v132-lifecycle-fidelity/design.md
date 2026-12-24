@@ -662,8 +662,8 @@ after it, so `run_applied_signal` looks at the state again when an event is miss
 whole history held no signal. If the state is gone it fails with `Reject::MissingRun`, the
 refusal that the lane gives for a run that is gone. Every other call that reads a run
 outside its lane answers a missing run the same way: an activity call that restores the
-options its activity was scheduled with, a pin that a call implies, and an update and its
-poll. `with_run` (`crates/tokeira-edge/src/workflow_service/current_run.rs`) turns that
+options its activity was scheduled with, a pin that a call implies, a query, and an update
+and its poll. `with_run` (`crates/tokeira-edge/src/workflow_service/current_run.rs`) turns that
 refusal into `NOT_FOUND` for every call that goes through it, a batch takes it as the end
 of its item, and a signal-with-start goes back to its policies. The answer names the run
 id if the caller did, as `1.32.0`'s does.

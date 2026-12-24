@@ -1371,9 +1371,9 @@ reused id never starts a second run.
    found, THEN the call SHALL answer as for a run that isn't there: `NOT_FOUND` for a
    signal, and the policies again for a signal-with-start
    (`common/persistence/execution_manager.go:474-481 @ v1.32.0`). The same SHALL hold for
-   a cancellation, a termination, a pause, an unpause, an options update, an update and
-   its poll, a sticky reset and the calls on an activity, whichever of its reads the run is
-   deleted before. An item of a batch that meets such a run SHALL count as complete, after
+   a cancellation, a termination, a pause, an unpause, an options update, a query, an
+   update and its poll, a sticky reset and the calls on an activity, whichever of its reads
+   the run is deleted before. An item of a batch that meets such a run SHALL count as complete, after
    one attempt (`service/worker/batcher/activities.go:962-984 @ v1.32.0`).
 8. WHEN a cancellation, a pause, an unpause or a start that attaches to a running
    workflow carries a request id that the run holds for a request of another kind, such

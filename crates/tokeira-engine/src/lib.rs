@@ -87,6 +87,7 @@ mod listener;
 mod namespace_tests;
 mod nexus_http_transport;
 mod node_claim;
+mod node_stop;
 mod node_transport;
 pub mod observability;
 mod peer;
@@ -101,6 +102,7 @@ pub use node_transport::NodeTransport;
 
 use http_api_transport::HttpApiLayer;
 use nexus_http_transport::NexusHttpLayer;
+use node_stop::NodeStorage;
 use node_transport::ServedConnection;
 use tokeira_auth::{
     Authorizer, ClaimMapper, DefaultAuthorizer, GrantRule, GrantRules, JwksKeyProvider,
@@ -2557,7 +2559,8 @@ impl TokeiradHandle {
         let (
             (server_task, bound_addr, shutdown_tx, background_cancel, log_broadcast, _recorder),
             snapshot_policy,
-            _node_claim,
+            // Storage in memory has nothing to give back.
+            _node_storage,
         ) = build_and_serve(addr, effective_config, extensions).await?;
         Ok(Self {
             bound_addr,
@@ -2802,8 +2805,9 @@ fn warn_retired_conn_lease_table(config: &TokeiraConfig) -> bool {
 /// Parses `TokeiraConfig` from the CLI arguments, handles `--dump-config`, and
 /// serves the gRPC stack on `infrastructure.network.grpc_addr` until ctrl-C
 /// or SIGTERM, then drains gracefully: in-flight requests finish, background
-/// work is cancelled, and (for in-memory storage with a snapshot policy) the
-/// final consistent cut is persisted before exit.
+/// work is cancelled, and before exit a DSQL node releases its owner claim and
+/// shuts its connections down, while an in-memory node with a snapshot policy
+/// persists the final consistent cut.
 pub async fn run_from_cli(cli: Cli) -> Result<()> {
     run_from_cli_with_extensions(cli, ChasmExtensions::default()).await
 }
@@ -2882,16 +2886,9 @@ async fn serve_from_cli(
     info!(config_source = %config_source, "loaded tokeirad configuration");
 
     let (
-        (
-            mut server_task,
-            bound_addr,
-            shutdown_tx,
-            background_cancel,
-            _log_broadcast,
-            wire_recorder,
-        ),
+        (server_task, bound_addr, shutdown_tx, background_cancel, _log_broadcast, wire_recorder),
         snapshot_policy,
-        node_claim,
+        node_storage,
     ) = build_and_serve(addr, effective_config, extensions).await?;
     readiness.mark_started();
     info!("tokeirad gRPC server listening on {bound_addr}");
@@ -2906,59 +2903,18 @@ async fn serve_from_cli(
     // host's own shutdown sequence. Only this served entrypoint reacts to
     // ctrl-C/SIGTERM, and the reaction is the graceful drain: stop accepting
     // connections via the listener's shutdown oneshot, await in-flight
-    // requests, cancel background work, then take the final snapshot below.
-    let serve_result = {
-        let drain_signal = async {
-            #[cfg(unix)]
-            {
-                let mut sigterm =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .context("failed to install the SIGTERM handler")?;
-                tokio::select! {
-                    result = tokio::signal::ctrl_c() => result
-                        .context("failed to listen for ctrl-c")
-                        .map(|()| "SIGINT"),
-                    _ = sigterm.recv() => Ok("SIGTERM"),
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                tokio::signal::ctrl_c()
-                    .await
-                    .context("failed to listen for ctrl-c")
-                    .map(|()| "ctrl-c")
-            }
-        };
-        tokio::select! {
-            result = &mut server_task => result
-                .context("tokeirad server task panicked")?
-                .context("tokeirad server task returned an error"),
-            signal = drain_signal => {
-                match signal {
-                    Ok(signal) => info!(signal, "shutdown signal received; draining tokeirad"),
-                    Err(error) => {
-                        // Signal delivery is broken; a blunt stop is the only
-                        // honest option left, but say why.
-                        tracing::warn!(?error, "signal handling failed; shutting down");
-                    }
-                }
-                let _ = shutdown_tx.send(());
-                (&mut server_task)
-                    .await
-                    .context("tokeirad server task panicked")?
-                    .context("tokeirad server task returned an error")
-            }
-        }
-    };
-    background_cancel.cancel();
-    // A node without a controller releases its single-node claim once its
-    // background work is cancelled and its admitted DSQL work has drained, so
-    // the next node starts at once. When the claim was lost, the claim's task
-    // started this drain, and the node exits with that error.
-    let claim_result = match node_claim {
-        Some(claim) => claim.shut_down().await,
-        None => Ok(()),
-    };
+    // requests, cancel background work, give the node's DSQL claim and
+    // connections back, then take the final snapshot below. When the claim was
+    // lost, the claim's task started this drain, and the node exits with that
+    // error.
+    let (serve_result, storage_result) = node_stop::serve_until_stopped(
+        server_task,
+        shutdown_tx,
+        background_cancel,
+        node_storage,
+        node_stop::stop_signal(),
+    )
+    .await;
     // The final consistent cut runs after the drain regardless of how the
     // server exited, so an error exit still leaves the freshest snapshot. A
     // snapshot failure must not mask the server's own exit status; it is
@@ -2988,7 +2944,7 @@ async fn serve_from_cli(
     }
 
     serve_result?;
-    claim_result?;
+    storage_result?;
     snapshot_result?;
     Ok(())
 }
@@ -3315,7 +3271,8 @@ fn distributed_schema_admission(decision: SchemaDecision) -> Result<u32> {
 /// and explicit in-memory deployments from being conflated. A DSQL node checks
 /// its schema before it builds anything ([`check_distributed_schema`]), and a
 /// DSQL node without a controller then takes its cluster's single-node claim
-/// ([`take_node_claim`]), which it returns for the caller to release.
+/// ([`take_node_claim`]). A DSQL node's claim and connections are returned for
+/// the caller to give back when the node stops ([`node_stop`]).
 ///
 /// Factored out so both the CLI entrypoint and the in-memory facade share one
 /// bootstrap path. Deliberately long and sequential: each block mirrors the
@@ -3329,7 +3286,7 @@ async fn build_and_serve(
 ) -> Result<(
     ServerStack,
     Option<EngineSnapshotPolicy>,
-    Option<node_claim::NodeClaim>,
+    Option<NodeStorage>,
 )> {
     // This is the existing single-node ownership decision, shared with peer
     // bootstrap. Membership size never grants the no-peer exemption.
@@ -3346,7 +3303,7 @@ async fn build_and_serve(
         )?)
     };
     let mut snapshot_inputs = None;
-    let mut node_claim = None;
+    let mut node_storage = None;
     let stack = match effective_config.infrastructure.storage {
         ConfigStorageKind::InMemory => {
             // The listener-backed in-memory server shares the embedded
@@ -3388,8 +3345,8 @@ async fn build_and_serve(
                 .context("failed to connect DSQL storage backend")?;
             // The check runs before anything is built, so a refusal leaves no
             // listener, runtime or shard lease behind. Shutting the store down
-            // closes its connections and releases the DynamoDB connection-slot
-            // blocks its reservoir took, which dropping it would leave owned.
+            // closes its connections and takes the node out of the connection
+            // ledger, where dropping it would leave its entry to lapse.
             if let Err(refusal) = check_distributed_schema(&dsql_store).await {
                 if let Err(error) = dsql_store.shutdown().await {
                     tracing::warn!(
@@ -3403,9 +3360,9 @@ async fn build_and_serve(
             // unfenced, so it serves only while it holds the cluster's
             // single-node claim. Refusing the claim leaves nothing started, as
             // refusing the schema does.
-            if no_controller {
+            let claim = if no_controller {
                 match take_node_claim(&dsql_store).await {
-                    Ok(claim) => node_claim = Some(claim),
+                    Ok(claim) => Some(claim),
                     Err(refusal) => {
                         if let Err(error) = dsql_store.shutdown().await {
                             tracing::warn!(
@@ -3416,7 +3373,13 @@ async fn build_and_serve(
                         return Err(refusal);
                     }
                 }
-            }
+            } else {
+                None
+            };
+            node_storage = Some(NodeStorage {
+                director: dsql_store.connection_director_arc(),
+                claim,
+            });
             build_dsql_stack(
                 StackTransport::Network(addr),
                 effective_config,
@@ -3432,19 +3395,22 @@ async fn build_and_serve(
     let stack = match stack {
         Ok(ConstructedStack::Network(stack)) => stack,
         Ok(ConstructedStack::Embedded(_)) => {
-            release_node_claim_after_failed_start(node_claim).await;
+            give_storage_back_after_failed_start(node_storage).await;
             return Err(anyhow!(
                 "network service construction returned an embedded stack"
             ));
         }
         Err(error) => {
-            release_node_claim_after_failed_start(node_claim).await;
+            give_storage_back_after_failed_start(node_storage).await;
             return Err(error);
         }
     };
     // A lost claim cancels the stack's background work, which also stops the
     // server: the node drains, and its caller exits with the claim's error.
-    if let Some(claim) = &node_claim {
+    if let Some(claim) = node_storage
+        .as_ref()
+        .and_then(|storage| storage.claim.as_ref())
+    {
         claim.drain_on_loss(stack.3.clone());
     }
     // The policy shares the stack's cancellation token so the periodic task
@@ -3452,7 +3418,7 @@ async fn build_and_serve(
     // stays with the caller's shutdown sequence.
     let snapshot_policy = snapshot_inputs
         .map(|(store, config)| EngineSnapshotPolicy::start(store, config, stack.3.clone()));
-    Ok((stack, snapshot_policy, node_claim))
+    Ok((stack, snapshot_policy, node_storage))
 }
 
 /// Take the DSQL cluster's single-node claim for a node without a controller,
@@ -3466,23 +3432,30 @@ async fn take_node_claim(dsql_store: &DsqlStore) -> Result<node_claim::NodeClaim
     let gate = acquired.gate();
     let mut claim = acquired.start(director.clone());
     if let Err(error) = director.install_ownership_gate(gate) {
-        release_node_claim_after_failed_start(Some(claim)).await;
+        warn_of_a_claim_lost_at_start(claim.shut_down().await);
         return Err(error.context("failed to install the single-node claim's admission gate"));
     }
     if let Err(error) = claim.wait_until_serving().await {
-        release_node_claim_after_failed_start(Some(claim)).await;
+        warn_of_a_claim_lost_at_start(claim.shut_down().await);
         return Err(error);
     }
     Ok(claim)
 }
 
-/// Stop a node's claim after a failed start: it is released as on a clean
-/// shutdown, unless an expired takeover's quiescence is still running, when it
-/// is left to expire (`single-node-claim` 2.8).
-async fn release_node_claim_after_failed_start(claim: Option<node_claim::NodeClaim>) {
-    if let Some(claim) = claim
-        && let Err(error) = claim.shut_down().await
-    {
+/// Give a DSQL node's claim and connections back after a failed start. The
+/// claim is released as on a clean shutdown, unless an expired takeover's
+/// quiescence is still running, when it is left to expire (`single-node-claim`
+/// 2.8).
+async fn give_storage_back_after_failed_start(storage: Option<NodeStorage>) {
+    if let Some(storage) = storage {
+        warn_of_a_claim_lost_at_start(storage.shut_down().await);
+    }
+}
+
+/// The start already failed with an error of its own, so a claim found lost
+/// while the node gave it back is only logged.
+fn warn_of_a_claim_lost_at_start(stopped: Result<()>) {
+    if let Err(error) = stopped {
         tracing::warn!(
             error = %format!("{error:#}"),
             "the single-node claim was lost while the node failed to start"
@@ -3539,6 +3512,7 @@ async fn build_dsql_stack(
         .context("failed to copy the visibility attribute index")?;
     let worker_deployment_repository: Arc<dyn WorkerDeploymentRepository> =
         Arc::new(worker_deployment_repository);
+    let (visibility_queries, projection_sink, client_sink) = visibility_forms(visibility_store);
     build_service_stack_with_storage(
         transport,
         effective_config,
@@ -3549,15 +3523,9 @@ async fn build_dsql_stack(
         namespace_repository,
         worker_task_provenance,
         projection_log,
-        visibility_store.clone(),
-        {
-            // No client waits for the projectors or the repair scan. One form for
-            // them all, so they share its stripes' locks.
-            let writer = visibility_store.writer();
-            move || writer.clone()
-        },
-        // A client does wait for the row its activity's call writes.
-        Arc::new(visibility_store),
+        visibility_queries,
+        projection_sink,
+        client_sink,
         Some(endpoint),
         chasm_node_repo,
         false,
@@ -3570,6 +3538,24 @@ async fn build_dsql_stack(
         construction,
     )
     .await
+}
+
+/// The forms of a DSQL node's visibility store, one for each user: the queries,
+/// the projectors and the repair scan, and the rows that clients' activity
+/// calls write.
+///
+/// A client waits for its query and for the row its activity's call writes. No
+/// client waits for the projectors or the scan: they share one background form,
+/// so that they share its stripes' locks.
+fn visibility_forms(
+    clients: DsqlVisibilityStore,
+) -> (
+    DsqlVisibilityStore,
+    impl Fn() -> DsqlVisibilityStore + Clone + Send + Sync + 'static,
+    Arc<DsqlVisibilityStore>,
+) {
+    let writer = clients.writer();
+    (clients.clone(), move || writer.clone(), Arc::new(clients))
 }
 
 async fn build_embedded(

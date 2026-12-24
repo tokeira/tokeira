@@ -144,8 +144,10 @@ pub struct DsqlVisibilityStore {
     /// lines. If the writer took it and then waited for its turn at a connection, a client's
     /// delete of a run in the same stripe would wait out that turn too. As it is, whoever
     /// holds the shared lock has all it needs, so a client waits there for one
-    /// transaction at most. This form's own lock comes first so that applies of one stripe
-    /// queue without a connection each: at most one of them holds one.
+    /// transaction at most. This form's own lock comes first so that the transactions that
+    /// count in one stripe queue without a connection each: at most one of them holds one,
+    /// or waits for one. What else an apply does takes its connections outside this lock:
+    /// the look-ups of search attributes, the batches of cells, the clean-up.
     ///
     /// Nothing that holds a connection or a shared lock ever waits for a lock of a form's
     /// own, so the order cannot turn into a circle. After a write conflict an apply gives
@@ -182,7 +184,8 @@ impl DsqlVisibilityStore {
     }
 
     /// The writer's store over the same rows. Take it once and clone it: the clones share
-    /// their stripes' locks, so they hold at most one connection for each stripe.
+    /// their stripes' locks, so that their transactions that count in one stripe take turns
+    /// at one connection.
     pub fn writer(&self) -> Self {
         Self {
             director: Arc::clone(&self.director),

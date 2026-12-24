@@ -450,4 +450,7 @@ async fn the_view_follows_every_refresh_and_allocation_moves_to_a_new_nodes_fair
     );
     after_refreshes(1).await;
     assert_eq!(view.borrow().nodes, 1);
+    // Its own refreshes go on until its process ends, and don't put it back.
+    after_refreshes(3).await;
+    assert_eq!(view.borrow().nodes, 1);
 }

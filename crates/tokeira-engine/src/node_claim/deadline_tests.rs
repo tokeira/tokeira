@@ -123,9 +123,11 @@ fn on_its_own_clock(test: impl Future<Output = ()>) {
         .block_on(test);
 }
 
-/// A connection whose server hangs up at the first request on it. The task
-/// ends with whether one came.
-async fn connection() -> (PgConnection, JoinHandle<bool>) {
+/// A connection whose server runs `asked` at the first request on it, and then
+/// hangs up. The task ends with whether a request came.
+pub(crate) async fn connection(
+    asked: impl Future<Output = ()> + Send + 'static,
+) -> (PgConnection, JoinHandle<bool>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let options = PgConnectOptions::new()
         .host("127.0.0.1")
@@ -141,7 +143,11 @@ async fn connection() -> (PgConnection, JoinHandle<bool>) {
         // AuthenticationOk, then ReadyForQuery outside a transaction.
         let ready = [b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I'];
         socket.write_all(&ready).await.unwrap();
-        socket.read_u8().await.is_ok()
+        let came = socket.read_u8().await.is_ok();
+        if came {
+            asked.await;
+        }
+        came
     });
     let connection = PgConnection::connect_with(&options).await.unwrap();
     (connection, server)
@@ -179,7 +185,7 @@ async fn waits_until_its_deadline(operation: Operation) {
 /// `operation` waits half its time without a connection, then takes the one
 /// that opens.
 async fn takes_a_connection_that_opens(operation: Operation) {
-    let (connection, server) = connection().await;
+    let (connection, server) = connection(async {}).await;
     tokio::time::pause();
     let director = DsqlConnectionDirector::unconnected_for_tests();
     let running = tokio::spawn(operation.failure(Arc::clone(&director)));

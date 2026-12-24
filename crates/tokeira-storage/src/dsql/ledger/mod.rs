@@ -227,6 +227,8 @@ struct State {
     /// retires down to it before the allocation is released.
     release: u32,
     registered: bool,
+    /// The node has left the fleet, and never registers again.
+    left: bool,
     /// The expiry of this node's entry as last written.
     expires_us: i64,
     usage: NodeUse,
@@ -404,6 +406,7 @@ impl Ledger {
             allocation: 0,
             release: 0,
             registered: false,
+            left: false,
             expires_us: 0,
             usage: NodeUse::default(),
             changed_at_us: i64::MIN,
@@ -464,7 +467,8 @@ impl Ledger {
     }
 
     /// Remove this node's entry and release its allocation, as a process does
-    /// when it stops, so the fleet need not wait for the entry to lapse.
+    /// when it stops, so the fleet need not wait for the entry to lapse. The
+    /// node stays away for good.
     pub(crate) async fn leave(&self) {
         self.shared.leave().await;
     }
@@ -1103,6 +1107,12 @@ impl Shared {
     /// the recoveries that are due.
     async fn settle(&self, snapshot: &Snapshot, now: i64) -> Result<(), LedgerStoreError> {
         let _allocating = self.allocating.lock().await;
+        // The refresh loop runs until the process ends, a second apart on a
+        // small fleet. One that ends after the node left would put its entry
+        // back, and the fleet would wait for that to lapse.
+        if self.lock().left {
+            return Ok(());
+        }
         if !snapshot.count.has(CountField::Ceiling) {
             let (limit, source) = {
                 let state = self.lock();
@@ -1476,7 +1486,8 @@ impl Shared {
     async fn leave(&self) {
         let _allocating = self.allocating.lock().await;
         let sweep = {
-            let state = self.lock();
+            let mut state = self.lock();
+            state.left = true;
             if !state.registered {
                 return;
             }

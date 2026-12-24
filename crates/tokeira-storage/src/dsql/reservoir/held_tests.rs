@@ -76,7 +76,8 @@ impl Watch {
     }
 }
 
-/// The in-process ledger store, whose answers to bookings can be held back.
+/// The in-process ledger store, whose answers to bookings and to a node that
+/// leaves can be held back.
 #[derive(Debug)]
 struct SlowStore {
     store: InProcessLedgerStore,
@@ -102,6 +103,15 @@ impl SlowStore {
 
     fn answer(&self) {
         self.held_back.send_replace(false);
+    }
+
+    async fn until_it_answers(&self) {
+        self.held_back
+            .subscribe()
+            .wait_for(|held_back| !held_back)
+            .await
+            .map(drop)
+            .unwrap();
     }
 
     /// Wait until `count` bookings wait for their answer.
@@ -136,12 +146,7 @@ impl LedgerStore for SlowStore {
         // Whoever books has just taken a place.
         self.watch.look("a booking");
         self.asking.send_modify(|asking| *asking += 1);
-        self.held_back
-            .subscribe()
-            .wait_for(|held_back| !held_back)
-            .await
-            .map(drop)
-            .unwrap();
+        self.until_it_answers().await;
         self.asking.send_modify(|asking| *asking -= 1);
         self.store.update_rate(update).await
     }
@@ -158,6 +163,7 @@ impl LedgerStore for SlowStore {
     }
 
     async fn sweep(&self, sweep: &Sweep) -> Result<bool, LedgerStoreError> {
+        self.until_it_answers().await;
         self.store.sweep(sweep).await
     }
 }
@@ -322,6 +328,37 @@ async fn no_operation_is_admitted_on_a_place_that_waits_for_the_ledger() {
     assert!(matches!(opened, Ok(Ok(_))), "{opened:?}");
     assert_eq!(turn.await.unwrap(), Turn::Rotated);
     drop(running);
+}
+
+/// Shutting a fleet node's director down gives its allocation back at once.
+#[tokio::test]
+async fn a_node_that_stops_leaves_the_ledger() {
+    let node = filled_node(MOST, time::Duration::minutes(50)).await;
+    assert_eq!(node.store.read().await.unwrap().entries().count(), 1);
+    let director = DsqlConnectionDirector::start(node.reservoir).unwrap();
+    let started = tokio::time::Instant::now();
+    director.shutdown().await.unwrap();
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    let left = node.store.read().await.unwrap();
+    assert_eq!(left.entries().count(), 0);
+    assert_eq!(
+        left.count.get(CountField::Unallocated),
+        left.count.get(CountField::Ceiling)
+    );
+}
+
+/// A ledger's table that doesn't answer holds a stop up for five seconds, not
+/// for as long as it is silent.
+#[tokio::test]
+async fn a_node_stops_though_the_ledger_does_not_answer() {
+    let node = filled_node(MOST, time::Duration::minutes(50)).await;
+    node.store.hold_answers_back();
+    let director = DsqlConnectionDirector::start(node.reservoir).unwrap();
+    let started = tokio::time::Instant::now();
+    let stopped = tokio::time::timeout(Duration::from_secs(60), director.shutdown()).await;
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+    assert_eq!(started.elapsed().as_secs(), 5);
+    assert_eq!(node.store.read().await.unwrap().entries().count(), 1);
 }
 
 /// One thread takes places and gives them up unopened while another reads the

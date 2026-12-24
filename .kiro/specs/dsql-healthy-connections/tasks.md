@@ -759,7 +759,9 @@ the engine's `WallClock` and run on Tokio's paused time.
     - _Requirements: 14.1, 14.2, 14.3, 14.4, 14.6, 14.7, 14.8_
     - DONE — The property and its cases are in `recovery/renewal_tests.rs`, over the production renewer and
       class admission. The four operations' examples, and one for the embedded engine's ownership step, are in
-      `node_claim/deadline_tests.rs`. A fleet node that stops closes admission first, so no wait outlasts it.
+      `node_claim/deadline_tests.rs`. Shutting a fleet node's director down closes admission first, so no wait
+      outlasts it. That is the last step of `tokeirad`'s stop, after the owner claim's release, and with it the
+      node leaves the ledger. The order is in `crates/tokeira-engine/src/node_stop.rs`, with its tests.
   - [x] 22.8 One admission for each operation
     - `acquire` panics, in builds with debug assertions, when the operation that asks or one around it already
       holds an admission. Add an example test. If the bar finds an operation that takes two, make it run on

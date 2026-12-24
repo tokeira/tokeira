@@ -246,7 +246,9 @@ A release on each retirement would undo what the refresh decides: a node below i
 to it at the next refresh.
 
 When the process stops, `leave()` removes the node's entry and releases its allocation in one transaction,
-as a lapse sweep does, so the fleet need not wait for the entry to lapse.
+as a lapse sweep does, so the fleet need not wait for the entry to lapse. A node that left never registers
+again, whatever its refresh loop still does. A fleet node gives `leave()` 5 s, since an entry that stays behind
+lapses by itself.
 
 **Which store an engine uses** (Requirements 5.2, 5.3):
 
@@ -856,7 +858,7 @@ impl DsqlConnectionDirector {
     | --- | --- | --- |
     | A shard lease's renewal | The end of the lease it holds | The shard is kept until its lease ends, not for about 8 s |
     | The owner claim's renewal | 10 s, or the claim's admission deadline if that is sooner | One attempt waits in line for up to 10 s, where it would fail each second and be tried again 2 s later. The claim is still lost 40 s after it was last confirmed |
-    | The owner claim's release, at a stop | 10 s | A stop with no connection to be had takes up to 9 s longer. A release that gets through lets the next process start at once; otherwise that process waits for the claim to expire |
+    | The owner claim's release, at a stop | 10 s | A stop with no connection to be had takes up to 9 s longer, and up to 9 s more if it comes while a renewal waits for one, because that wait ends first. A release that gets through lets the next process start at once; otherwise that process waits for the claim to expire |
     | The owner claim's acquisition, at a start | 30 s for each attempt | A start waits for a connection, where it would fail after 1 s |
     | The embedded engine's schema step and its claim's acquisition | The host's startup deadline | A start waits as long as the host allows, where it would fail after 1 s |
     | A shard's acquisition or release, reading or advancing the generation, listing leases, `tokeirad`'s schema check | None | None: it gives up after 1 s |
@@ -1546,10 +1548,11 @@ are open: ready, in use, being pinged or being settled.
     each attribute instead of five, even at the head of the line. Recommended as written.
 12. **A `control` operation that has a deadline waits until it, and one without gives up after a second on a node
     that holds fewer than five connections.** Shards are then kept while DSQL refuses connections. The cost is a
-    stop up to 9 s longer when no connection can be had for the owner claim's release, and a start that waits
-    for its deadline rather than failing at once. The alternative is that every `control` operation waits
-    without limit; then a controller's request to move a shard, and an embedded engine's stop, could hang on a
-    node that cannot connect. Recommended as written.
+    stop up to 9 s longer when no connection can be had for the owner claim's release, up to 9 s more when the
+    stop comes while a renewal of the claim waits for one, and a start that waits for its deadline rather than
+    failing at once. The alternative is that every `control` operation waits without limit; then a controller's
+    request to move a shard, and an embedded engine's stop, could hang on a node that cannot connect.
+    Recommended as written.
 13. **The class alert fires on waiters.** `DsqlClassBudgetSaturation` keeps its name, so silences and links to it
     keep working, and fires when a class has had waiters for five minutes. A node that is busy but keeps up can
     have waiters that long, so the alert is a warning. The alternative is to drop it and rely on

@@ -6,10 +6,12 @@
 //! operator-supplied cluster (`docs/testing/dsql-live-suites.md`) it records the
 //! class of every connection each call takes, on a node that runs no projector
 //! and no scan. The renewals of the node's leases, in `control`, are then all
-//! that it takes for itself.
+//! that it takes for itself. Which form of the visibility store each user gets
+//! is checked without a cluster too.
 
 use std::{sync::Arc, time::Duration};
 
+use tokeira_projection::{CompiledFilter, DsqlVisibilityStore, VisibilityStore as _};
 use tokeira_proto::{
     common,
     enums::{CommandType, IndexedValueType},
@@ -22,9 +24,14 @@ use tokeira_proto::{
         workflow_service_server::WorkflowService as _,
     },
 };
+use tokeira_storage::{DbClass, dsql::DsqlConnectionDirector};
+use tokeira_types::NamespaceId;
 use tonic::{Request, Response, Status};
 
-use crate::manual::{ManualOptions, ManualStack, build_manual_stack_with_options};
+use crate::{
+    manual::{ManualOptions, ManualStack, build_manual_stack_with_options},
+    visibility_forms,
+};
 
 /// The custom search attribute that the calls set and query.
 const CUSTOMER: &str = "CustomerId";
@@ -484,6 +491,35 @@ async fn the_scripts_calls_are_answered() {
     script.run(|_| calls += 1).await;
     assert!(calls > 0);
     stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test]
+async fn only_the_projectors_and_the_scan_get_the_background_store() {
+    let director = DsqlConnectionDirector::unconnected_for_tests();
+    let clients = DsqlVisibilityStore::new(Arc::clone(&director));
+    let (queries, projection_sink, client_sink) = visibility_forms(clients);
+    for (store, class) in [
+        (queries, DbClass::Read),
+        (projection_sink(), DbClass::Projection),
+        (Arc::unwrap_or_clone(client_sink), DbClass::Read),
+    ] {
+        let looking = tokio::spawn(async move {
+            let namespace = NamespaceId::new();
+            store
+                .count_executions(namespace, &CompiledFilter::default(), None)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while director.waiting_for_tests(class) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("nothing asked for a {class:?} connection"));
+        // It leaves the line, which is then empty for the next.
+        looking.abort();
+        assert!(looking.await.unwrap_err().is_cancelled());
+    }
 }
 
 #[cfg(feature = "dsql-integration")]

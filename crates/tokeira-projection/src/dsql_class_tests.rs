@@ -466,10 +466,10 @@ async fn a_clients_delete_does_not_wait_out_the_writers_turn_in_its_stripe() {
     }
 }
 
-/// However many applies of one stripe a form is given, one of them waits for a connection,
-/// so a flood of them holds no more than one for each stripe.
+/// However many applies of one stripe a form is given, one of them waits for the connection
+/// of its counting transaction. What an apply does outside that transaction is not in turn.
 #[tokio::test]
-async fn one_apply_of_a_stripe_at_a_time_asks_for_a_connection() {
+async fn one_apply_of_a_stripe_at_a_time_asks_for_a_connection_to_count() {
     let director = DsqlConnectionDirector::unconnected_for_tests();
     let clients = DsqlVisibilityStore::new(Arc::clone(&director));
     let [first, second] = runs_in_one_stripe();

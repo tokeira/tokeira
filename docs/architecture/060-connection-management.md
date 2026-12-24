@@ -17,7 +17,7 @@ Aurora DSQL connection management is a correctness and operability boundary. Tok
 
 Tokeira therefore treats the DSQL reservoir as the sole owner of physical database connections. There is no sqlx `PgPool` in the runtime path.
 
-The design goal is simple: an operation gets an already-safe connection at once while the node has a free one, and otherwise waits its turn for one. Only a node that cannot connect answers with storage backpressure, within about two seconds. A request never triggers a connection-open cascade.
+The design goal is simple: an operation gets an already-safe connection at once while the node has a free one, and otherwise waits its turn for one. Storage backpressure is the answer in two cases: when the node cannot connect, within about two seconds, and, rarely, when an operation's connection was retired just as its turn came and no other was free within a second. A request never triggers a connection-open cascade.
 
 ## Reservoir Ownership
 
@@ -104,7 +104,7 @@ Every storage operation is first admitted by its class (`ClassAdmission`), then 
 - A lease renewal, the owner claim, and the first steps of an embedded engine's start each lose more by giving up early than by waiting, so each states a deadline and waits until then, however few connections the node holds. A shard is given up when its lease ends, not because a renewal waited.
 - On a node that holds fewer than its five starting connections, any other operation gives up after one second (`CHECKOUT_WAIT`). Such a node cannot connect, and its callers are better answered.
 
-A node that stops ends every wait at once.
+Shutting a node's connections down ends every wait at once. That is the last step of a stop ([Shutdown](#shutdown)), and it also happens when a start is refused. Before it, a stopping node finishes the requests it has admitted, and their operations wait as described above.
 
 **One admission for each operation.** An operation that took a second admission while holding the first could wait forever on itself, so an operation that runs several statements runs them on the connection it holds. Builds with debug assertions panic when an operation asks for a second one, so a test finds it.
 
@@ -261,4 +261,13 @@ What a connection is used for is counted in round trips. `tokeira_dsql_operation
 
 ## Shutdown
 
-The reservoir aborts its background tasks on drop. It also exposes explicit shutdown paths through `Reservoir::shutdown`, `DsqlConnectionDirector::shutdown`, and `DsqlStore::shutdown` so embedding code can stop refilling before it drops the store. A stopped node's entry stays in the ledger until it lapses, `max(30 s, 3 refreshes)` later, and the next node to read it releases its allocation to the fleet.
+`tokeirad` stops its parts one after another, so that each still has what it needs:
+
+1. The server finishes the requests it has admitted.
+2. Background work is cancelled.
+3. A node without a controller releases its owner claim, over one of its connections, so that the next node can start at once.
+4. The node shuts its connections down. Every operation still waiting for one ends, and new ones are refused. Idle connections close at once, and one in use closes when its operation ends. The node then leaves the ledger, and the fleet can use its allocation at once.
+
+The last step also runs when the server ended by itself, when the node lost its claim, and when a start is refused. It gives the ledger's table five seconds. If the table doesn't answer in that time, or the process is killed, the node's entry stays until it lapses, `max(30 s, 3 refreshes)` after its last renewal, and the next node to read it releases its allocation to the fleet.
+
+Embedding code shuts connections down through `DsqlConnectionDirector::shutdown` or `DsqlStore::shutdown`. An embedded engine's director first waits, up to its deadline, for the connections in use to come back. Dropping a reservoir closes its idle connections and aborts its background tasks, and leaves the entry to lapse.

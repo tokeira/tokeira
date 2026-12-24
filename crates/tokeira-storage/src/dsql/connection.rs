@@ -45,6 +45,10 @@ use super::{
 const LEAK_SUSPECT_AFTER: StdDuration = StdDuration::from_secs(30);
 const LEAK_SCAN_INTERVAL: StdDuration = StdDuration::from_secs(5);
 const EMBEDDED_SHUTDOWN_TIMEOUT: StdDuration = StdDuration::from_secs(30);
+/// How long a fleet node that stops waits for the ledger's table to take its
+/// entry out. An entry that stays behind lapses by itself, so a table that
+/// doesn't answer must not hold up the exit.
+const LEAVE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 const CLASS_BUDGET_PRESSURE_AFTER: StdDuration = StdDuration::from_secs(5);
 const CLASS_BUDGET_WARNING_COOLDOWN: StdDuration = StdDuration::from_secs(60);
 /// The span a node's recent peak use covers: longer than a burst of work,
@@ -808,15 +812,25 @@ impl DsqlConnectionDirector {
     }
 
     /// Stop a fleet node's director: end every wait for a connection, close
-    /// the idle ones, and leave the ledger. Connections in use close as their
-    /// permits drop.
+    /// the idle ones, and leave the ledger, for which its table has
+    /// [`LEAVE_TIMEOUT`]. Connections in use close as their permits drop.
     async fn stop_at_once(&self) -> Result<()> {
         // First, so that no one waits on for a connection that can no longer
         // open. A wait with a deadline would last until then, and one without
         // on a node that holds its starting connections would never end.
         self.admission.close();
         self.stop_tasks();
-        self.reservoir.shutdown().await
+        match tokio::time::timeout(LEAVE_TIMEOUT, self.reservoir.shutdown()).await {
+            Ok(stopped) => stopped,
+            Err(_) => {
+                tracing::warn!(
+                    timeout_seconds = LEAVE_TIMEOUT.as_secs(),
+                    "the DSQL connection ledger's table did not answer while this node stopped, \
+                     so the other nodes can use its allocation only once its entry lapses"
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Close admission, drain the connections checked out, and leave the

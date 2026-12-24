@@ -971,7 +971,7 @@ async fn run_claim(mut task: ClaimTask) -> Phase {
 }
 
 #[cfg(test)]
-mod deadline_tests;
+pub(crate) mod deadline_tests;
 
 #[cfg(test)]
 mod tests {

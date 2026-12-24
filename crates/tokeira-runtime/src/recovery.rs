@@ -688,9 +688,9 @@ pub(crate) async fn run_lease_renewer_scoped<R>(
         let outcome = tokio::select! {
             biased;
             // The shard is released or the node stops: no one needs the lease,
-            // and the renewal may be waiting for a connection that the release
-            // itself wants. One already sent changes nothing after the release,
-            // which moves the epoch on.
+            // so the renewal leaves the line to work that is needed. One
+            // already sent changes nothing after a release, which moves the
+            // epoch on.
             _ = cancel.cancelled() => break,
             outcome = in_time => outcome,
         };

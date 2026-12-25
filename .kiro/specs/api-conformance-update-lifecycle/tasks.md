@@ -72,6 +72,21 @@ worker protocol body is unchanged. Polling is read-only.
   - Run `cargo test -p tokeira-edge`.
   - Run `cargo test -p tokeira-runtime`.
 
+- [x] 5. Runtime: every wait at a registry entry
+  - [x] 5.1 Wait for an update that an earlier owner took
+    - `UpdateRegistry::join` makes the entry from the run's state, under the shard-owner lock; the call reads the run again once it is attached
+    - The entry goes with its last waiting call, and a call that is to admit the update takes over an outdated one
+    - DONE. `a_later_owner_tells_its_callers_the_outcome` and `a_later_owners_callers_are_answered_when_the_home_leaves_again` cover the two ends of a wait, for a poll and for the update sent again. `a_change_before_the_entry_is_made_reaches_the_caller` covers a run that moves on before the entry is made, and `waiting_for_an_update_accepted_earlier_reads_nothing` compares the reads of a short wait and a long one
+    - _Requirements: 2.6, 2.7_
+  - [x] 5.2 Answer the calls attached to a failed admission
+    - The hold on the entry (`Admission`) goes with the command into the lane, which gives the entry up unless the run has the update; dropping the hold tells the attached calls to ask again
+    - DONE. `a_caller_of_a_failed_admission_is_told_to_ask_again` fails the admission's commit while a second call waits. `callers_learn_of_a_failed_admission_whose_caller_has_gone` ends the admitting call before the command is in the lane, before a refusal and before a failed commit. `a_failed_admission_gives_up_only_its_own_entry` covers an entry made anew
+    - _Requirements: 2.8_
+  - [x] 5.3 Keep an admitted update when its call has ended
+    - The lane keeps the entry when the command commits, and when it is refused because the run already has the update
+    - DONE. `an_admitted_update_outlives_its_caller` and `a_duplicate_admission_leaves_the_callers_entry`
+    - _Requirements: 2.9_
+
 ## Task Dependency Graph
 
 ```json
@@ -84,7 +99,8 @@ worker protocol body is unchanged. Polling is read-only.
     { "id": 4, "tasks": ["2.2", "2.3"] },
     { "id": 5, "tasks": ["2.5"] },
     { "id": 6, "tasks": ["3.1", "3.2", "3.3", "3.4", "3.5", "3.6", "3.7"] },
-    { "id": 7, "tasks": ["4"] }
+    { "id": 7, "tasks": ["4"] },
+    { "id": 8, "tasks": ["5.1", "5.2", "5.3"] }
   ]
 }
 ```

@@ -272,9 +272,7 @@ mod tests {
     fn undecided() -> impl Strategy<Value = Submitted> {
         prop_oneof![
             Just(Submitted::Failed("storage unavailable".to_string())),
-            Just(Submitted::Failed(
-                "conflict: not owner of execution-home shard".to_string()
-            )),
+            Just(Submitted::Failed("not shard owner for bundle".to_string())),
             Just(Submitted::Failed("lane OCC retry exhausted".to_string())),
             Just(Submitted::Rejected("kernel rejected command".to_string())),
         ]
@@ -326,8 +324,16 @@ mod tests {
         );
         assert!(matches!(
             Submitted::from_result(Ok(CommitResult::Conflict {
-                reason: "not owner of execution-home shard".to_string(),
+                reason: "the run changed".to_string(),
             })),
+            Submitted::Failed(_)
+        ));
+        assert!(matches!(
+            Submitted::from_result(Err(crate::NotShardOwner::local(
+                tokeira_types::ShardId(0),
+                tokeira_types::ShardEpoch::ZERO,
+            )
+            .into())),
             Submitted::Failed(_)
         ));
         assert_eq!(

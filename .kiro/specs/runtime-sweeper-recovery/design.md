@@ -37,7 +37,7 @@ Key decisions:
 - **Demand-loaded actors**: After sweep, run actors are not eagerly rehydrated. They load on demand when a command or due timer targets them, respecting DSQL connection pressure.
 - **Client-side shard filtering for timeout scanners**: The in-memory tracking states (`WorkflowTimeoutTrackingState`, `ActivityTrackingState`, `NexusTimeoutTrackingState`) already hold entries keyed by `RunKey`. Adding a `ShardId` field to each entry and filtering during snapshot iteration is simpler than storage-side filtering, since these are volatile structures rebuilt by the sweeper.
 - **Storage-side shard filtering for durable queries**: The `RunRepository` gains shard-filtered variants of `list_dispatchable_workflow_tasks`, `list_dispatchable_activity_tasks`, `list_due_timers`, and new sweep queries. This keeps sweep I/O bounded to the acquired shard.
-- **Epoch on tokens, not on every field**: Task tokens (`WorkflowTaskToken`, `ActivityTaskToken`) already carry a `shard_epoch` field. The runtime sets it at task-start time and validates it at completion time.
+- **Epoch on tokens, not on every field**: Task tokens (`WorkflowTaskToken`, `ActivityTaskToken`) already carry a `shard_epoch` field. The runtime sets it at task-start time. A reply is decided by the run's durable state and fenced by the owner's lease, so no reply is judged by it.
 - **Epoch on commit_transition**: The `RunRepository::commit_transition` signature is extended to accept a `ShardEpoch` parameter. The storage layer validates the epoch against the shard's current lease epoch and rejects mismatches with `CommitResult::Conflict`. This is the storage-side backstop that prevents stale owners from mutating state after failover.
 - **Durable activity timestamps**: The kernel's `ActivityState` is extended with `scheduled_at` and `started_at` fields so the sweeper can reconstruct `ActivityTrackingState` without replaying history. These are populated from the `happened_at` timestamp of the corresponding history events.
 - **Scanners start after sweep**: Shard-scoped background scanners (timer, workflow timeout, activity timeout, Nexus timeout) are started only after the shard transitions to Active. This prevents scanners from injecting commands before the sweep has reconstructed the volatile state they depend on. The Lease_Renewer is the only background task started before sweep.
@@ -365,7 +365,7 @@ async fn submit(&self, run_key: RunKey, command: Command) -> Result<CommitResult
 }
 ```
 
-### Epoch Fencing on Task Tokens
+### Shard Epoch on Task Tokens
 
 At workflow task start (`start_polled_workflow_task`):
 ```rust
@@ -378,20 +378,32 @@ token.shard_epoch = epoch;
 
 At activity task start (`start_activity_task`): same pattern.
 
-At completion validation (`validate_activity_token`, `complete_workflow_task`):
-```rust
-let shard_id = shard_for(token.run_key);
-let current_epoch = self.shard_owner.read().await
-    .epoch_of(shard_id)
-    .ok_or_else(|| anyhow!("shard not owned"))?;
-if token.shard_epoch != current_epoch {
-    return Err(anyhow!("stale shard epoch"));
-}
-```
+A worker's reply is decided in three steps:
 
-This read checks the epoch before the response reaches its lane. It does not fence the token's attempt: the attempt is checked again against the state the response changes (`api-conformance-activity-by-id` Requirement 13).
+1. **The node holds the shard.** `validate_activity_token`, the heartbeat and `ensure_reply_home_held` require a valid acquisition of the shard, active or still recovering, and otherwise return `NotShardOwner`. This comes before the task is judged, because only the owner answers for a task (`service/history/handler.go:426 @ v1.32.0`). An acquisition whose lease was withdrawn or has run out by the node's own clock is not valid, although its entry stays until its cleanup. Nor does the node answer when the token carries a newer epoch than its lease (`ensure_home_answers`). A shard's epoch only grows, so a later owner gave that token out. v1.32.0 compares the token's shard clock for this and unloads its shard (`service/history/api/consistency_checker.go:201-226 @ v1.32.0`). Tokeira refuses the reply and leaves the hold to the lease renewal, because a token comes from a client. This is the only use of the token's epoch: an older one decides nothing. A node that assigns itself its homes is the only owner. It doesn't fence its writes with its leases, so a newer epoch can't point to a later owner, and it compares none.
+2. **The run's stored state names the task.** An activity token must name the current, started attempt, and a workflow-task token the pending task's sequence, started event and attempt. The kernel compares the attempt of a completion, and the lane that of a failure (`WorkflowCheck::FailedAttempt`). An activity's attempt is checked again against the state the response changes (`api-conformance-activity-by-id` Requirement 13). A refusal from a run image that a lane had cached is judged again on the stored state, because a node that lost its shard without noticing keeps images that lack the tasks its successor started. That node's refusal is then the owner's too: the store is read after the reply arrived, so it holds the start that gave out the token, and an attempt or task that has ended stays ended. A reset activity is the exception, below.
+3. **The write is fenced.** The lane and the direct activity commits require the shard to be `Active` and carry the lease of the present acquisition. A lost lease ends the write as `NotShardOwner` (`bundle-lease-fence`).
 
-Note: completion validation uses `epoch_of()` (returns epoch in any state including Draining), not `owns()` (returns epoch only when Active). This allows in-flight completions to succeed during the Draining phase, consistent with Requirement 15.3. Command admission uses `is_active()` to gate new work.
+When a completion is refused for one of its commands, the failed workflow task is written in the same way. If that write finds the lease lost, the call answers `NotShardOwner` and not the command's error, so the new owner judges the commands (`service/history/api/respondworkflowtaskcompleted/api.go:701-710 @ v1.32.0`).
+
+A reply can reach any node. The edge resolves the run's owner from the token's run, or from the workflow ID of a call by ID, and passes the request on over one hop. Only what the durable state doesn't hold is lost with an owner: the queries and updates that wait in its memory. Their callers are answered as [below](#callers-that-wait-when-a-shard-leaves), and a worker's reply to a query that went with its owner answers not found as in v1.32.0 (`service/matching/matching_engine.go:1190 @ v1.32.0`).
+
+A reply that arrives twice, also through two nodes at once, is recorded once: both writes would change the same stored task, and only the owner's is admitted. The copy finds the attempt answered, and later the scheduled event tells a new activity from an old one of the same ID, and the attempt a retry from the one before it. v1.32.0 compares a start version as well, the namespace's failover version, which a single cluster leaves empty.
+
+A reset starts an activity again at attempt 1 under the same scheduled event, so these values can't tell the new attempt 1 from the first one. A late reply to the first is refused until a worker has started the new one, and is then recorded in its place. v1.32.0 does the same (`service/history/workflow/activity.go:319, 403`, `service/history/api/activity_util.go:58-80 @ v1.32.0`).
+
+A speculative workflow task is stored with its run, so its reply is accepted after a move. This differs from v1.32.0 on purpose. There the task is only in memory, a move loses it, its reply answers that it was not found (`docs/architecture/speculative-workflow-task.md:98-101 @ v1.32.0`), and the update runs again in a new task. Refusing it here would throw away an update that the worker has finished and the run still holds. The worker's echoed request brings the update back on the new owner. A caller that asks the new owner, before the reply or after it, gets the one outcome.
+
+### Callers That Wait When a Shard Leaves
+
+An update that isn't accepted yet, and a buffered query, live only in the memory of the shard's owner. v1.32.0 clears both registries of every run when it unloads a shard (`service/history/shard/context_impl.go:1486-1488`, `service/history/workflow/context.go:145-157 @ v1.32.0`), and so does Tokeira.
+
+- **Updates.** Each entry of the `UpdateRegistry` names its run's shard. `clear_shard` removes a shard's entries and answers their callers. It runs in `relinquish_shard`, in the cleanup of a lost acquisition, and in `begin_acquisition`. The last covers a node that loses its lease and wins it back before the cleanup ran, since that cleanup leaves the new acquisition alone. An entry kept across another owner's turn would still say that the update was sent and undecided, and the next completion at the node would tell the caller that an update already applied was rejected.
+- **What an update's caller gets.** An accepted update is in history, so its caller gets the stage read from there, as at the end of its wait. Any other caller gets `UpdateAbortedByServer`, which the edge answers as `UNAVAILABLE`.
+- **Updates of an earlier owner.** The new owner has no entry for an update that was accepted before the move. The first caller that waits for it there makes one from the run's state, so that its wait ends with the outcome or with the hold, as any other (`api-conformance-update-lifecycle` Requirement 2.7).
+- **Buffered queries.** `query_workflow` reads the shard's acquisition before it reads the run, and waits for the answer or for that acquisition's cancellation, which every departure and every new acquisition causes. The wait covers a query that a workflow task has already taken out of the `BufferedQueryRegistry`, which a clearing of the registry would miss. A query that finds no valid acquisition isn't buffered: only the owner starts the task that would answer it.
+
+The marks of runs that tried to close (`CloseAttempts`) are cleared in the same three places as the updates. The lane sets a mark after the commit, when the shard may have left already and nothing would clear it. So it sets one only while the shard is active, under the owner lock. A new acquisition of the shard isn't active before the lane has given back its write permit, so an active shard is still held as it was at the commit.
 
 ### Shard-to-Run Mapping
 
@@ -508,11 +520,11 @@ pub struct NexusTimeoutEntry {
 
 **Validates: Requirements 3.1, 3.2**
 
-### Property 4: Stale epoch completions are rejected
+### Property 4: A reply outlives its shard's epoch
 
-*For any* task completion or failure where `token.shard_epoch ≠ current_epoch` for the run's shard, the runtime SHALL reject the completion and the durable run state SHALL remain unchanged.
+*For any* reply to a running task and any later acquisition of the run's shard, the owner SHALL accept the reply once, refuse it when it is repeated, and fence its write at the owner's epoch. The one repeat it accepts is a reply to an attempt 1 while a reset runs the activity's attempt 1 again. A node that no longer holds the shard SHALL leave the durable run state unchanged.
 
-**Validates: Requirements 3.3**
+**Validates: Requirements 3.3, 3.4, 3.5**
 
 ### Property 5: Workflow task sweep completeness
 
@@ -576,9 +588,9 @@ pub struct NexusTimeoutEntry {
 
 ### Property 15: Tracking state cleanup on shard relinquish
 
-*For any* shard that is relinquished, all entries for runs in that shard SHALL be removed from `WorkflowTimeoutTrackingState`, `ActivityTrackingState`, and `NexusTimeoutTrackingState`.
+*For any* shard that is relinquished, all entries for runs in that shard SHALL be removed from `WorkflowTimeoutTrackingState`, `ActivityTrackingState`, and `NexusTimeoutTrackingState`. Its updates SHALL be removed from the `UpdateRegistry`, and every caller that waits for one of them or for a buffered query of the shard SHALL be answered at once.
 
-**Validates: Requirements 13.4, 15.4**
+**Validates: Requirements 13.4, 15.4, 15.6, 15.7**
 
 ### Property 16: Deterministic shard assignment in InMemoryStore
 
@@ -622,9 +634,10 @@ pub struct NexusTimeoutEntry {
 - Command submitted for a shard in `Draining` state: Same as above.
 - Command submitted for an unknown shard: Return `Err("shard not owned")`.
 
-### Epoch Mismatch on Completion
+### Replies After a Move
 
-- Task completion with stale `shard_epoch`: Return a clear error indicating epoch mismatch. The worker should discard the result. No state mutation occurs. Log at debug level (this is expected after failover).
+- Reply at the shard's owner, from any epoch: Decided by the run's stored task or attempt. A task that is no longer running answers `NOT_FOUND`.
+- Reply at a node that doesn't hold the shard, or while the shard is between owners or recovering: `NotShardOwner`, which the edge answers as `UNAVAILABLE`. The worker keeps its result and sends the reply again. No state mutation occurs.
 
 ### Timer Scanner Errors
 
@@ -668,5 +681,5 @@ Each correctness property (1–18) maps to a single property-based test. The gen
 
 - Full shard lifecycle: acquire → sweep → admit → relinquish → drain
 - Two-node failover simulation: node A loses lease, node B acquires, sweeps, and processes work
-- Epoch fencing end-to-end: worker holds token from epoch N, shard moves to epoch N+1, completion rejected
+- A move end-to-end: worker holds a token from epoch N, shard moves to epoch N+1 on another node, the reply is accepted once from any node, and the former owner commits nothing
 

@@ -5,9 +5,11 @@ use std::{cell::Cell, future::ready};
 use proptest::prelude::*;
 use tokeira_kernel::{
     BasicKernel, ChildResolution, ChildResolvedRequest, ChildStartConfirmedRequest,
-    ChildStartResult, Kernel, ParentClosePolicy, Priority, ReplayContext, StartWorkflowTaskRequest,
-    WorkflowCommand, WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause,
-    WorkflowTaskFailedRequest,
+    ChildStartResult, EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+    EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+    EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED, Kernel, ParentClosePolicy, Priority,
+    ReplayContext, StartWorkflowTaskRequest, WorkflowCommand, WorkflowState,
+    WorkflowTaskCompletedRequest, WorkflowTaskFailedCause, WorkflowTaskFailedRequest,
 };
 use tokeira_storage::{InMemoryStore, read_probe::ReadProbe};
 use tokeira_types::{RequestId, ShardEpoch, WorkflowId, WorkflowTaskToken};
@@ -400,6 +402,202 @@ async fn reset_run_takes_a_signal_with_its_resets_or_a_copied_signals_request_id
     }
 }
 
+/// A closed reset run still counts none of the signals that its reset copied or
+/// applied again once a later run has taken over the records of their IDs, and
+/// still knows the signals it took itself
+/// (`service/history/workflow/mutable_state_impl.go:2511-2530, 2550-2566`;
+/// `service/history/ndc/workflow_resetter.go:954-969 @ v1.32.0`).
+#[tokio::test]
+async fn closed_reset_run_knows_only_the_signals_it_took() {
+    let repo = Arc::new(InMemoryStore::default());
+    let runtime = deletion_runtime(repo.clone());
+    let mut start = deletion_start_request();
+    start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
+    let now = start.now;
+    let mut later = start.clone();
+    let mut state = commit_command(&repo, LoadedRun::Absent, Command::Start(start), false).await;
+    for id in ["copied", "copied-and-taken"] {
+        state = commit_command(&repo, LoadedRun::Existing(state), signal(id, now), false).await;
+    }
+    state = complete_commands(&repo, state, Vec::new(), false).await;
+    let fork = state.last_event_id - 1;
+    for id in ["reapplied", "reapplied-and-taken"] {
+        state = commit_command(&repo, LoadedRun::Existing(state), signal(id, now), false).await;
+    }
+    let run = |run_id| ExecutionRef {
+        namespace_id: state.namespace_id,
+        workflow_id: state.workflow_id.clone(),
+        run_id: Some(run_id),
+    };
+    let send = async |run_id, id: &str| {
+        let Command::Signal(request) = signal(id, now) else {
+            unreachable!()
+        };
+        runtime.signal_workflow(run(run_id), request).await
+    };
+    let reset_run_id = RunId::new();
+    Box::pin(runtime.reset_workflow(run(state.run_id), reset_request(fork, reset_run_id, now)))
+        .await
+        .unwrap();
+    let key = RunKey::derive(state.namespace_id, &state.workflow_id, reset_run_id);
+    let ids = |signals: Vec<(String, i64, bool)>| {
+        signals.into_iter().map(|(id, ..)| id).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(signaled_events(&repo, key).await),
+        [
+            "copied",
+            "copied-and-taken",
+            "reapplied",
+            "reapplied-and-taken"
+        ]
+    );
+    let taken = ["copied-and-taken", "reapplied-and-taken", "taken"];
+    for id in taken {
+        let answer = send(reset_run_id, id).await.unwrap();
+        assert!(matches!(answer, CommitResult::Applied { .. }), "{id}");
+    }
+
+    let LoadedRun::Existing(open) = repo.load_run(key).await.unwrap() else {
+        panic!("the reset run exists")
+    };
+    let terminate = Command::Terminate(replacement_termination(
+        RunId::new(),
+        RequestContext::unattributed(now),
+        now,
+    ));
+    commit_command(&repo, LoadedRun::Existing(open), terminate, false).await;
+    later.run_id = RunId::new();
+    later.run_key = RunKey::derive(later.namespace_id, &later.workflow_id, later.run_id);
+    let later_run_id = later.run_id;
+    commit_command(&repo, LoadedRun::Absent, Command::Start(later), false).await;
+    let refused = ["copied", "reapplied"];
+    for id in taken.into_iter().chain(refused) {
+        let answer = send(later_run_id, id).await.unwrap();
+        assert!(matches!(answer, CommitResult::Applied { .. }), "{id}");
+    }
+
+    for id in taken {
+        let repeat = send(reset_run_id, id).await.unwrap();
+        assert_eq!(repeat, CommitResult::Duplicate, "{id}");
+    }
+    for id in refused {
+        let error = send(reset_run_id, id).await.expect_err("the run closed");
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::KernelRejected>(),
+                Some(crate::KernelRejected(tokeira_kernel::Reject::RunClosed(_)))
+            ),
+            "{id}: {error:#}"
+        );
+        // The run that took the signal from its client still knows it.
+        let repeat = send(state.run_id, id).await.unwrap();
+        assert_eq!(repeat, CommitResult::Duplicate, "{id}");
+    }
+}
+
+/// A signal that reuses an attached start's request ID leaves that start's entry
+/// alone while backlinks are recorded, so the start's retry is still answered from
+/// the run and from a reset of it. v1.32.0 keeps the two IDs in two maps
+/// (`service/history/workflow/mutable_state_impl.go:2584-2601, 6174-6190
+/// @ v1.32.0`).
+#[tokio::test]
+async fn a_signal_leaves_an_attached_starts_entry_alone() {
+    for started in [false, true] {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = deletion_runtime(repo.clone());
+        crate::signal_backlinks::force(Some(true));
+        let mut start = deletion_start_request();
+        start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
+        // The runtime's clock would time an older task out and flush the buffer.
+        start.now = OffsetDateTime::now_utc();
+        let now = start.now;
+        let mut attaching = start.clone();
+        attaching.run_id = RunId::new();
+        attaching.run_key =
+            RunKey::derive(start.namespace_id, &start.workflow_id, attaching.run_id);
+        attaching.request.request_id = RequestId("attached".into());
+        attaching.conflict_policy = tokeira_kernel::WorkflowIdConflictPolicy::UseExisting;
+        attaching.on_conflict_options = Some(tokeira_kernel::OnConflictOptions {
+            attach_request_id: true,
+            ..Default::default()
+        });
+        let mut state = commit_command(&repo, LoadedRun::Absent, Command::Start(start), true).await;
+        state = complete_commands(&repo, state, Vec::new(), true).await;
+        let fork = state.last_event_id - 1;
+        if started {
+            state = start_task(&repo, state, true).await;
+        }
+        let answer = Box::pin(runtime.start_workflow_with_policy(attaching.clone()))
+            .await
+            .unwrap();
+        assert!(matches!(answer, StartWorkflowResult::UsedExisting { .. }));
+        let run = |run_id| ExecutionRef {
+            namespace_id: state.namespace_id,
+            workflow_id: state.workflow_id.clone(),
+            run_id: Some(run_id),
+        };
+        let Command::Signal(request) = signal("attached", now) else {
+            unreachable!()
+        };
+        let sent = runtime.signal_workflow(run(state.run_id), request).await;
+        let CommitResult::Applied { mut new_state } = sent.unwrap() else {
+            panic!("the signal is new to the run")
+        };
+        let entry = &new_state.request_id_infos["attached"];
+        assert_eq!(entry.buffered, started);
+        assert_eq!(
+            entry.event_type,
+            EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED
+        );
+        if started {
+            new_state = complete_commands(&repo, new_state, Vec::new(), true).await;
+        }
+
+        let new_run_id = RunId::new();
+        let reset_key = RunKey::derive(state.namespace_id, &state.workflow_id, new_run_id);
+        for key in [new_state.run_key, reset_key] {
+            if key == reset_key {
+                Box::pin(
+                    runtime.reset_workflow(run(state.run_id), reset_request(fork, new_run_id, now)),
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(signaled_events(&repo, key).await.len(), 1);
+            let LoadedRun::Existing(held) = repo.load_run(key).await.unwrap() else {
+                panic!("the run exists")
+            };
+            let entry = &held.request_id_infos["attached"];
+            let event = repo
+                .read_history_event(key, entry.event_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(
+                    event.kind,
+                    HistoryEventKind::WorkflowExecutionOptionsUpdated { .. }
+                ),
+                "started={started}: {event:?}"
+            );
+            assert!(!entry.buffered);
+            let retried = Box::pin(runtime.start_workflow_with_policy(attaching.clone()))
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    retried,
+                    StartWorkflowResult::Deduped { run_key, started_by_request: false, .. }
+                        if run_key == key
+                ),
+                "started={started}: {retried:?}"
+            );
+        }
+        crate::signal_backlinks::force(None);
+    }
+}
+
 fn signaled_infos(state: &WorkflowState) -> Vec<(String, i64, bool)> {
     state
         .request_id_infos
@@ -644,7 +842,16 @@ proptest! {
     // (chasm/lib/workflow/workflow.go:270-304;
     // service/history/workflow/mutable_state_impl.go:8604-8644 @ v1.32.0).
     #[test]
-    fn repeated_signal_request_ids_keep_the_first_event(steps in proptest::collection::vec((0u8..3, 0u8..3), 1..24)) {
+    fn repeated_signal_request_ids_keep_the_first_event(
+        steps in proptest::collection::vec((0u8..3, 0u8..3), 1..24),
+        // What another request left under one of the signals' IDs.
+        held in proptest::option::of(proptest::sample::select(vec![
+            EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+            EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+            EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+            EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
+        ])),
+    ) {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let repo = InMemoryStore::default();
             let start = deletion_start_request();
@@ -656,16 +863,23 @@ proptest! {
             let buffering = BasicKernel.apply(LoadedRun::Existing(started), command.clone()).unwrap();
             let applied = template.history_events.iter()
                 .find(|event| matches!(event.kind, HistoryEventKind::WorkflowExecutionSignaled { .. })).unwrap().clone();
-            let held = buffering.next_state.buffered_events.iter()
+            let waiting = buffering.next_state.buffered_events.iter()
                 .find(|event| matches!(event.kind, HistoryEventKind::WorkflowExecutionSignaled { .. })).unwrap().clone();
             let named = |kind: &mut HistoryEventKind, id: u8| {
                 if let HistoryEventKind::WorkflowExecutionSignaled { request_id, .. } = kind { *request_id = format!("id-{id}"); }
             };
 
             let mut state = base;
+            let entry = held.map(|event_type| tokeira_kernel::RequestIdInfo { event_id: 1, event_type, buffered: false });
+            if let Some(entry) = &entry {
+                state.request_id_infos.insert("id-0".into(), entry.clone());
+            }
+            // The entry of a start or update that isn't the run's own start stays.
+            let kept = entry.filter(|entry| entry.event_type != EVENT_TYPE_WORKFLOW_EXECUTION_STARTED);
             let mut next_event_id = 100;
             let mut model = std::collections::BTreeMap::<String, (i64, bool)>::new();
             for (id, step) in steps {
+                let recorded_as_signal = id != 0 || kept.is_none();
                 let mut transition = template.clone();
                 transition.history_events.clear();
                 transition.next_state = state.clone();
@@ -677,7 +891,9 @@ proptest! {
                         event.event_id = next_event_id;
                         named(&mut event.kind, id);
                         transition.history_events.push(event);
-                        model.entry(key).or_insert((next_event_id, false));
+                        if recorded_as_signal {
+                            model.entry(key).or_insert((next_event_id, false));
+                        }
                         next_event_id += 1;
                     }
                     // A flush of every buffered signal, in order.
@@ -696,10 +912,12 @@ proptest! {
                     }
                     // A signal held while a task is started.
                     _ => {
-                        let mut event = held.clone();
+                        let mut event = waiting.clone();
                         named(&mut event.kind, id);
                         transition.next_state.buffered_events.push(event);
-                        model.entry(key).or_insert((0, true));
+                        if recorded_as_signal {
+                            model.entry(key).or_insert((0, true));
+                        }
                     }
                 }
                 crate::signal_backlinks::record_with_mode(&repo, &LoadedRun::Existing(state), &command, &mut transition, true).await.unwrap();
@@ -707,6 +925,9 @@ proptest! {
                 let recorded: std::collections::BTreeMap<_, _> = signaled_infos(&state).into_iter()
                     .map(|(id, event_id, buffered)| (id, (event_id, buffered))).collect();
                 assert_eq!(recorded, model);
+                if let Some(kept) = &kept {
+                    assert_eq!(&state.request_id_infos["id-0"], kept);
+                }
             }
         });
     }

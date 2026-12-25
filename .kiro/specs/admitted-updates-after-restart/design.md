@@ -92,6 +92,12 @@ _For any_ reset and the commands after it, a run's history-admitted updates SHAL
 
 **Validates: Requirement 2.6**
 
+Property 7: A refused completion of a lost task records nothing
+
+_For any_ completion that the run refuses, of a speculative task that an earlier owner of the run handed out, the worker SHALL be told that the task isn't there, the run's history SHALL be unchanged, and the run SHALL hold no started task. A speculative task SHALL follow exactly when the run holds an update that a message must carry. The queries that waited for the task SHALL go to a worker exactly when no task follows and the run has completed one before. A task that this owner handed out, a normal task, one with buffered events, and one of a run that is moving to another version SHALL fail as before.
+
+**Validates: Requirements 2.7, 2.8, 2.9**
+
 ## Fix Implementation
 
 ### State (`crates/tokeira-kernel/src/state.rs`, `crates/tokeira-storage/src/codec.rs`)
@@ -104,7 +110,7 @@ _For any_ reset and the commands after it, a run's history-admitted updates SHAL
 
 - The kernel exposes `forget_lost_updates(state: &mut WorkflowState, held: impl Fn(&str) -> bool)`. It removes from `admitted_updates` each id that isn't history-admitted and for which `held` is false. If the pending workflow task is speculative, unstarted, and no admitted id outside the history-admitted set remains, it removes the task too. It records no event; the change reaches storage in the transition of the command applied next.
 - Immediately before `kernel.apply`, the lane (`reconcile_held_updates`) calls it on the state it loaded, with `held` asking the `UpdateRegistry` for an entry, and sets `in_flight_request_bytes`, the held requests' sizes, on an update command.
-- An admitted id with an entry is never lost: a request's entry is created before its admission, and is removed only once the update leaves `admitted_updates`. So in a process that hasn't restarted, nothing is forgotten (3.1).
+- An admitted id with an entry is never lost: a request's entry is created before its admission, and is removed only once the update leaves `admitted_updates`, or with every other entry of the shard when the shard leaves the node. So an owner forgets nothing that it admitted since it took the shard (3.1). A node that gets a shard back is a new owner of it.
 - The one exception is an update the worker rejects in a completion. The completion claims its entry before it commits, so the forget drops it first, and the kernel then takes the rejection as one of an update the run doesn't hold, at the total limit's check, which the update's own admission already met. The outcome is the same.
 
 ### Re-admitting a retry (`crates/tokeira-runtime/src/runtime/query.rs`, `crates/tokeira-kernel`)
@@ -119,6 +125,20 @@ _For any_ reset and the commands after it, a run's history-admitted updates SHAL
 - Both follow-up sites schedule a speculative task only when an admitted id outside `history_admitted_updates` remains. After the forget, every such id is held, so the task carries something (2.4).
 - Once the forget has run, `admitted_updates.len() + pending_updates.len()` is the in-flight count of 2.5. The update limits' admission check and a completion's re-admission slots use it, and the continue-as-new advice already does. `UpdateRequest::held_updates` and the completion request's `held_updates` go.
 
+### A refused completion of a lost task (`crates/tokeira-runtime/src/runtime/workflow_task.rs`, `crates/tokeira-kernel`)
+
+- A speculative task always carries an update, and the lane notes in the registry which updates a task takes when it starts. So a node that has sent the run no update didn't hand the run's speculative task out. `commit_workflow_task_completion` reads that before it submits the completion.
+- When the kernel refuses the commands or messages of such a completion, the runtime submits `Command::ForgetLostWorkflowTask` with the completion's token, before it would fail the task. The kernel takes it only for the started speculative task that the token names, and only while no events are buffered and no version transition is pending. The task leaves the state, nothing is recorded, and a speculative task follows if the run holds an update that a message must carry.
+- The worker then gets `Reject::NoPendingWorkflowTask`, which the edge answers as NOT_FOUND with `Workflow task not found.`. If the kernel refuses the command, the task fails as before.
+- The registry is asked, and not the stored state, because the state is the same for both owners. No stored form changes.
+- If no task follows, the runtime sends the run's waiting queries to a worker itself (2.9). Otherwise only a completion that the run takes, or the run's close, sends them on, and neither happens here.
+
+### Queries that wait for a workflow task (`crates/tokeira-runtime/src/runtime/query.rs`)
+
+- `query_workflow` applies `forget_lost_updates` to the state it has read, without storing the result, before it looks for a pending workflow task (2.10). It does so only on the node that owns the run's shard, since another node's registry says nothing about the run's updates.
+- `DirectQueries` sends the queries that need no workflow task: a new one, and those released by a completion, a close or a forgotten task. It asks for the run's route each time, so a released query also reaches the workers of the version that serves the run. v1.32.0 sends both kinds through the same function (`queryDirectlyThroughMatching`, `service/history/api/queryworkflow/api.go:171-183,242-260 @ v1.32.0`).
+- If the route can't be read when a task ends, `DirectQueries` drops the queries that waited, and `query_workflow` answers `BufferedQueryCleared`, as it does when the shard leaves the node. The edge answers that as UNAVAILABLE, so the client asks again. The answer comes at once if the read fails, and after 60 seconds at most if storage doesn't answer (`MATCHING_CALL_TIMEOUT`). The worker's reply that ended the task waits for the read as long.
+
 ### Out of scope
 
 - The items in the bugfix's Out of Scope.
@@ -131,9 +151,10 @@ _For any_ reset and the commands after it, a run's history-admitted updates SHAL
   - the retry of a lost update returns without an outcome;
   - the worker's empty completion of the post-restart speculative task is followed by another speculative task;
   - a run's advice counts its lost updates;
-  - after a reset that reapplies ten updates, an eleventh is admitted.
+  - after a reset that reapplies ten updates, an eleventh is admitted;
+  - a query behind an unstarted speculative task that was lost gets no answer.
 
-  Each test fails on the current code as 1.1-1.4 predict, and passes after the fix.
+  Each test fails on the current code as 1.1-1.4 and 1.6 predict, and passes after the fix.
 - Negative controls, each patched in, run, then reversed so the tree is byte-identical:
   - no forget;
   - the forget dropping history-admitted updates;
@@ -150,6 +171,7 @@ _For any_ reset and the commands after it, a run's history-admitted updates SHAL
 - Properties 1, 3, 4 and 6 run in the kernel over generated states and command sequences (`crates/tokeira-kernel/tests/admitted_updates_after_restart.rs`). Each state mixes held, lost and history-admitted updates, with any pending task.
 - Property 2 runs through the runtime on the in-memory store, over generated mixes of lost and held updates and retries (`crates/tokeira-runtime/tests/runtime_admitted_updates_after_restart.rs`).
 - Property 5 runs in the codec's tests, with the other sections alongside.
+- Property 7 runs in both files: in the kernel over the kinds of task and what the run holds, and through the runtime over a table of refused completions, with and without an update admitted since the restart. A query that waits behind the lost task is followed to a worker, or to the task that follows.
 
 ### Unit Tests
 
@@ -157,6 +179,8 @@ _For any_ reset and the commands after it, a run's history-admitted updates SHAL
 - A reset run's history-admitted updates after a reload.
 - `forget_lost_updates` on a run with a started speculative task, which it keeps.
 - A worker polling the speculative task that recovery republished for a lost update: the forget drops it, and the public poll path discards the start the run refuses.
+- A query on a run whose pending task was lost before a worker started it, which goes to a worker at once.
+- A query that a completion, a close or a forgotten task releases, on a run that belongs to a worker deployment: a worker of the run's version gets it (`released_query_tests.rs` in `crates/tokeira-runtime/src/runtime` and `crates/tokeira-edge/src/grpc`).
 
 ### Preservation Checking
 

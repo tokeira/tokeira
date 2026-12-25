@@ -144,6 +144,23 @@ Temporal.
 5. WHEN the server maximum wait time expires before the requested stage is reached, THE call SHALL
    return without error, reporting the actual reached `stage` (per the proto, `UNSPECIFIED` relative
    to the request when the requested stage was not reached), so the client may retry.
+6. WHEN the run's shard leaves the server while the call waits, THE call SHALL return at once. An
+   accepted update SHALL answer with its stage. Any other SHALL answer `UNAVAILABLE`, `workflow
+   update was aborted`, and the client's retry SHALL reach the shard's owner
+   (`WaitLifecycleStage`, `service/history/workflow/update/update.go:210-240 @ v1.32.0`;
+   `runtime-sweeper-recovery` Requirement 15). A poll that waits SHALL answer in the same way.
+7. WHEN a call waits for an update that the run took under an earlier owner of its shard, THE call
+   SHALL end as criteria 4 to 6 say, and SHALL read nothing from the store while nothing happens
+   (`NewRegistry`, `service/history/workflow/update/registry.go:189-218 @ v1.32.0`). A server that
+   doesn't hold the shard SHALL refuse such a call as `NotShardOwner`.
+8. WHEN a call attaches to an update that another call is still admitting, and the admission fails,
+   THE attached call SHALL answer `UNAVAILABLE`, `workflow update was aborted`, and its retry SHALL
+   admit the update. This SHALL hold also when the admitting call has ended before, for example at
+   its client's deadline. v1.32.0 lets no call attach before then, because it creates and admits an
+   update under one hold of the workflow's lock
+   (`service/history/api/updateworkflow/api.go:161-166 @ v1.32.0`).
+9. WHEN an update is admitted after the call that sent it has ended, THE update SHALL still reach the
+   worker, and every call that waits for it SHALL get its outcome.
 
 ### Requirement 3: Poll Update Consistency
 

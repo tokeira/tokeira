@@ -1,0 +1,5 @@
+kind: fixed
+body: An update call that joins another whose admission fails answers UNAVAILABLE, so that clients retry it, instead of INTERNAL.
+time: 2026-12-24T00:00:00+00:00
+custom:
+    Slice: 81a6b0da-bde8-449b-9bc5-848d21bb6f3a

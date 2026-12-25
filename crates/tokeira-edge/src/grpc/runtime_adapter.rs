@@ -32,6 +32,10 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+#[path = "released_query_tests.rs"]
+mod released_query_tests;
+
 #[derive(Clone, Debug)]
 pub struct RuntimeAdapter<R> {
     runtime: Arc<TokeiraRuntime<R>>,
@@ -332,6 +336,10 @@ where
         self.runtime
             .reject_paginated_workflow_task(req, namespace, deployment)
             .await
+    }
+
+    async fn release_buffered_queries(&self, state: &tokeira_kernel::WorkflowState) {
+        self.runtime.release_buffered_queries(state).await;
     }
 
     async fn complete_workflow_task(
@@ -1354,6 +1362,9 @@ where
             workflow_id: state.workflow_id,
             run_id: Some(state.run_id),
         }),
-        LoadedRun::Absent => Err(anyhow!("run not found: {:?}", run_key)),
+        // The caller resolved the key, so the run has just been deleted.
+        LoadedRun::Absent => {
+            Err(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::MissingRun).into())
+        }
     }
 }

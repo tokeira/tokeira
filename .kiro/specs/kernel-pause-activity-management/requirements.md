@@ -8,7 +8,7 @@ Workflow pause introduces a new non-terminal `ExecutionStatus::Paused` status. A
 
 Activity management commands that would normally dispatch activity tasks (UnpauseActivity, ResetActivity) suppress the `DispatchOp::EnqueueActivityTask` when the workflow is paused. The state mutation still occurs (pause_info cleared, stamp bumped, attempt reset), but the dispatch is deferred until the workflow is unpaused — at which point `UnpauseWorkflow` re-dispatches all pending activities.
 
-Activity management commands are pure state mutations that operate on individual activities within a workflow. They do not emit history events. They are operator-initiated and carry request deduplication.
+Activity management commands are pure state mutations that operate on individual activities within a workflow. They do not emit history events. They are operator-initiated, and leave no record of their request IDs.
 
 This feature depends on Features 1–10 (all complete). The authoritative specification is [docs/architecture/020-kernel.md](../../../docs/architecture/020-kernel.md). The parent requirements are at [kernel-complete-implementation/requirements.md](../kernel-complete-implementation/requirements.md).
 
@@ -152,7 +152,7 @@ This feature depends on Features 1–10 (all complete). The authoritative specif
 
 #### Acceptance Criteria
 
-1. WHEN an UpdateActivityOptions command is received for an open run with a known activity_id, THE Kernel SHALL emit a RequestDedupeOp for the request ID.
+1. WHEN an UpdateActivityOptions command is received for an open run with a known activity_id, THE Kernel SHALL emit no RequestDedupeOp. Every call is carried out, also one that reuses a request ID, and a record would answer a signal with that ID as a repeat (`service/history/api/updateactivityoptions/api.go:56-90`; `chasm/lib/activity/handler.go:494-510 @ v1.32.0`).
 2. WHEN an UpdateActivityOptions command is received, THE Kernel SHALL mutate the specified fields on the ActivityState (timeouts, task_queue).
 3. WHEN an UpdateActivityOptions command is received, THE Kernel SHALL increment the activity's stamp.
 4. WHEN an UpdateActivityOptions command is received, THE Kernel SHALL emit an ActivityOp::Upsert with the updated ActivityState.
@@ -168,7 +168,7 @@ This feature depends on Features 1–10 (all complete). The authoritative specif
 
 #### Acceptance Criteria
 
-1. WHEN a PauseActivity command is received for an open run with a known activity_id, THE Kernel SHALL emit a RequestDedupeOp for the request ID.
+1. WHEN a PauseActivity command is received for an open run with a known activity_id, THE Kernel SHALL emit no RequestDedupeOp. The activity keeps the request ID of its pause, which answers a repeat for as long as the pause lasts (`service/history/workflow/activity.go:260-275 @ v1.32.0`).
 2. WHEN a PauseActivity command is received, THE Kernel SHALL set ActivityPauseInfo on the activity carrying pause_time, identity, and reason.
 3. WHEN a PauseActivity command is received, THE Kernel SHALL increment the activity's stamp.
 4. WHEN a PauseActivity command is received, THE Kernel SHALL emit an ActivityOp::Upsert with the updated ActivityState.
@@ -184,14 +184,14 @@ This feature depends on Features 1–10 (all complete). The authoritative specif
 
 #### Acceptance Criteria
 
-1. WHEN an UnpauseActivity command is received for an open run with a known activity_id that has pause_info set, THE Kernel SHALL emit a RequestDedupeOp for the request ID.
+1. WHEN an UnpauseActivity command is received for an open run with a known activity_id that has pause_info set, THE Kernel SHALL emit no RequestDedupeOp. Only pause_info decides, so one request ID can serve every unpause (`service/history/api/unpauseactivity/api.go:26-46, 103-124 @ v1.32.0`).
 2. WHEN an UnpauseActivity command is received for a paused activity, THE Kernel SHALL clear ActivityPauseInfo (set to None) on the activity.
 3. WHEN an UnpauseActivity command is received for a paused activity, THE Kernel SHALL increment the activity's stamp.
 4. WHEN an UnpauseActivity command is received for a paused activity, THE Kernel SHALL emit an ActivityOp::Upsert with the updated ActivityState.
 5. WHEN an UnpauseActivity command is received for a paused activity and the workflow status is Running, THE Kernel SHALL emit a DispatchOp::EnqueueActivityTask to regenerate the activity task. WHEN the workflow status is Paused, THE Kernel SHALL NOT emit the DispatchOp (the dispatch is deferred until UnpauseWorkflow re-dispatches all activities).
 6. WHEN an UnpauseActivity command is received, THE Kernel SHALL NOT emit history events.
 7. WHEN an UnpauseActivity command is received, THE Kernel SHALL NOT schedule a workflow task.
-8. WHEN an UnpauseActivity command is received for an activity that is not paused, THE Kernel SHALL reject with ActivityNotPaused.
+8. WHEN an UnpauseActivity command is received for an activity that is not paused, THE Kernel SHALL accept the command and leave that activity as it is: no ActivityOp, no DispatchOp and the same stamp (`service/history/api/unpauseactivity/api.go:103-124 @ v1.32.0`).
 9. WHEN an UnpauseActivity command is received for an unknown activity_id, THE Kernel SHALL reject with UnknownActivity.
 10. WHEN an UnpauseActivity command is received for a missing run, THE Kernel SHALL reject with MissingRun.
 11. WHEN an UnpauseActivity command is received for a closed run, THE Kernel SHALL reject with RunClosed.
@@ -202,7 +202,7 @@ This feature depends on Features 1–10 (all complete). The authoritative specif
 
 #### Acceptance Criteria
 
-1. WHEN a ResetActivity command is received for an open run with a known activity_id, THE Kernel SHALL emit a RequestDedupeOp for the request ID.
+1. WHEN a ResetActivity command is received for an open run with a known activity_id, THE Kernel SHALL emit no RequestDedupeOp. Every call resets the activity, also one that reuses a request ID (`service/history/api/resetactivity/api.go:31-81 @ v1.32.0`).
 2. WHEN a ResetActivity command is received, THE Kernel SHALL reset the activity's attempt to 1.
 3. WHEN a ResetActivity command is received with reset_heartbeat set to true, THE Kernel SHALL clear the activity's heartbeat details if the field exists on ActivityState. NOTE: ActivityState does not currently carry heartbeat_details; the `reset_heartbeat` flag is accepted on the request struct for API compatibility but is a no-op until ActivityState gains that field in a future feature.
 4. WHEN a ResetActivity command is received, THE Kernel SHALL increment the activity's stamp.
@@ -227,7 +227,7 @@ This feature depends on Features 1–10 (all complete). The authoritative specif
 1. THE Kernel SHALL define a `WorkflowPaused` Reject variant for Update commands received while the workflow is paused.
 2. THE Kernel SHALL define an `AlreadyPaused` Reject variant for PauseWorkflow commands received when the workflow is already paused with a different request_id.
 3. THE Kernel SHALL define a `NotPaused` Reject variant for UnpauseWorkflow commands received when the workflow is not paused.
-4. THE Kernel SHALL define an `ActivityNotPaused` Reject variant (carrying activity_id) for UnpauseActivity commands received when the activity is not paused.
+4. THE Kernel SHALL define no Reject variant for UnpauseActivity commands received when the activity is not paused, because such a command succeeds (11.10.8).
 
 ### Requirement 11.13: Command Taxonomy — Feature 11 Additions
 

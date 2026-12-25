@@ -28,7 +28,7 @@ transitions call for. The load-bearing rule (root §3):
   task must be rejected at commit, never allowed to double-apply.
 - The update registry separates the *transport payload* (what the worker needs) from the
   *waiter* (the current API call). A caller soft-timeout clears the waiter only; it must
-  not erase the admitted update. See `update.rs` (`clear_waiter` vs `remove`).
+  not erase the admitted update. See `update.rs` (`clear_waiter` vs `Admission`).
 
 ## Determinism
 

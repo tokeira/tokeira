@@ -170,6 +170,12 @@ The implementation has two phases:
   - Verify: signal(5) → query returns 5 → update(10) returns old=5 → result=10
   - _Requirements: 13.1, 13.2, 13.3, 13.4, 14.1, 14.2, 14.3, 14.4_
 
+- [x] 21. Let go of a query with its caller
+  - `query_workflow` holds a `WaitingCaller` while it waits; its end makes the `PendingQueryStore` drop the entries that no caller waits on
+  - No entry is made for a caller that has left already
+  - DONE. `no_entry_outlives_the_callers` (Property 3) lets callers leave in any order, `a_query_without_its_caller_is_not_bound` covers one that left first, and `a_query_without_an_answer_leaves_nothing_in_the_store` a hang-up and a timeout through `query_workflow`
+  - _Requirements: 2.8_
+
 ## Architectural Follow-Up (Not in Scope)
 
 - [ ]* Remove `ScheduleQueryTask` kernel command

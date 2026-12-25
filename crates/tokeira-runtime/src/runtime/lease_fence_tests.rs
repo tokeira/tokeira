@@ -47,7 +47,16 @@ impl Clock for PausedTokioClock {
 /// A controller-managed runtime over `store` that fences its writes with the
 /// leases it acquires as `NODE_A`.
 pub(super) fn fenced_runtime(store: Arc<InMemoryStore>) -> Arc<TokeiraRuntime<InMemoryStore>> {
-    Arc::new(TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
+    Arc::new(fenced_node(store, NODE_A))
+}
+
+/// [`fenced_runtime`] under the lease owner `identity`, so several nodes can
+/// share one store.
+pub(super) fn fenced_node(
+    store: Arc<InMemoryStore>,
+    identity: &str,
+) -> TokeiraRuntime<InMemoryStore> {
+    TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
         store,
         1,
         LaneConfig {
@@ -62,12 +71,12 @@ pub(super) fn fenced_runtime(store: Arc<InMemoryStore>) -> Arc<TokeiraRuntime<In
         Arc::new(NoopNexusHttpClient),
         NexusCompletionDeps::default(),
         1,
-        NODE_A.to_owned(),
+        identity.to_owned(),
         "127.0.0.1:7233".to_owned(),
         false,
         None,
         tokeira_clock::system_clock(),
-    ))
+    )
 }
 
 /// Take the home over as `NODE_B` behind the runtime's back: release the lease
@@ -94,7 +103,7 @@ pub(super) async fn take_over_behind_its_back(
     }
 }
 
-fn start_request() -> StartRequest {
+pub(super) fn start_request() -> StartRequest {
     let run_id = RunId::new();
     StartRequest {
         advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,

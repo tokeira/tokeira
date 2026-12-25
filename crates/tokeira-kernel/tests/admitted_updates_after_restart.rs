@@ -1083,7 +1083,7 @@ fn a_rejection_of_an_unknown_update_needs_its_request() {
 /// run (`update/update.go:522-534 @ v1.32.0`).
 #[test]
 fn a_message_after_the_close_records_nothing() {
-    let admitted = BTreeSet::from(["admitted".to_string(), "second".to_string()]);
+    let admitted = ["admitted", "second", "third"].map(String::from).into();
     let mut state = with_task(
         with_updates(open_state(), &admitted, &BTreeSet::new(), 1),
         WorkflowTaskType::Normal,
@@ -1139,7 +1139,7 @@ fn a_message_after_the_close_records_nothing() {
             accepted("unknown"),
             responded("unknown"),
             empty("unknown"),
-            requestless_rejection("second"),
+            requestless_rejection("third"),
             rejected("unheard"),
         ],
         0,
@@ -1544,6 +1544,125 @@ fn the_forget_keeps_a_started_speculative_task() {
     forget_lost_updates(&mut state, |_| false);
     assert!(state.admitted_updates.is_empty());
     assert_eq!(state.pending_workflow_task, task);
+}
+
+fn forget_task(state: &WorkflowState, change: impl FnOnce(&mut WorkflowTaskToken)) -> Command {
+    let task = state.pending_workflow_task.as_ref().unwrap();
+    let mut token = WorkflowTaskToken {
+        run_key: state.run_key,
+        logical_seq: task.logical_seq,
+        started_event_id: 14,
+        attempt: task.attempt,
+        shard_epoch: ShardEpoch::ZERO,
+    };
+    change(&mut token);
+    Command::ForgetLostWorkflowTask { token, now: now() }
+}
+
+/// A started speculative task that an earlier owner handed out leaves the run without
+/// a record. An update that this owner has admitted since then gets a task of its own.
+#[test]
+fn a_lost_workflow_task_is_forgotten_without_a_record() {
+    let none = BTreeSet::new();
+    let id = BTreeSet::from(["update".to_string()]);
+    // An update that its event delivers needs no task.
+    for (held, reapplied, follows) in [
+        (&none, &none, false),
+        (&none, &id, false),
+        (&id, &none, true),
+    ] {
+        let state = with_task(
+            with_updates(open_state(), held, reapplied, 1),
+            WorkflowTaskType::Speculative,
+            true,
+        );
+        let forgotten = BasicKernel
+            .apply(
+                LoadedRun::Existing(state.clone()),
+                forget_task(&state, |_| {}),
+            )
+            .unwrap();
+        assert!(forgotten.history_events.is_empty());
+        assert_eq!(forgotten.next_state.last_event_id, state.last_event_id);
+        assert_eq!(
+            forgotten.next_state.admitted_updates,
+            state.admitted_updates
+        );
+        assert_eq!(forgotten.next_state.pending_updates, state.pending_updates);
+        let next = forgotten.next_state.pending_workflow_task;
+        assert_eq!(next.is_some(), follows);
+        if let Some(task) = next {
+            assert_eq!(task.task_type, WorkflowTaskType::Speculative);
+            assert_eq!(task.started_event_id, None);
+            assert_ne!(
+                Some(task.logical_seq),
+                state.pending_workflow_task.map(|task| task.logical_seq)
+            );
+        }
+    }
+}
+
+/// Only the started speculative task that the token names is forgotten, and only while
+/// the run buffers nothing and isn't moving to another version.
+#[test]
+fn only_a_lost_speculative_task_is_forgotten() {
+    let run = |task_type, started| with_task(open_state(), task_type, started);
+    let speculative = run(WorkflowTaskType::Speculative, true);
+    let refused = |state: &WorkflowState, command: Command| {
+        BasicKernel
+            .apply(LoadedRun::Existing(state.clone()), command)
+            .unwrap_err()
+    };
+    let mut buffering = speculative.clone();
+    buffering
+        .buffered_events
+        .push(tokeira_kernel::BufferedEvent {
+            principal: None,
+            admitted_at: now(),
+            kind: HistoryEventKind::WorkflowExecutionUnpaused {
+                identity: "client".into(),
+                reason: String::new(),
+                request_id: String::new(),
+            },
+        });
+    let mut moving = speculative.clone();
+    let version = tokeira_kernel::WorkerDeploymentVersionRef {
+        deployment_name: "orders".into(),
+        build_id: "blue".into(),
+    };
+    moving
+        .start_version_transition(tokeira_kernel::VersionTarget::Deployment(version), 1)
+        .unwrap();
+    for state in [
+        run(WorkflowTaskType::Normal, true),
+        run(WorkflowTaskType::Speculative, false),
+        buffering,
+        moving,
+    ] {
+        assert_eq!(
+            refused(&state, forget_task(&state, |_| {})),
+            Reject::WorkflowTaskTokenMismatch
+        );
+    }
+    for change in [
+        |token: &mut WorkflowTaskToken| token.logical_seq = LogicalTaskSeq(29),
+        |token: &mut WorkflowTaskToken| token.started_event_id = 13,
+        |token: &mut WorkflowTaskToken| token.attempt = 2,
+    ] {
+        assert_eq!(
+            refused(&speculative, forget_task(&speculative, change)),
+            Reject::WorkflowTaskTokenMismatch
+        );
+    }
+    let forget = forget_task(&speculative, |_| {});
+    assert_eq!(
+        refused(&open_state(), forget.clone()),
+        Reject::NoPendingWorkflowTask
+    );
+    assert_eq!(
+        BasicKernel.apply(LoadedRun::Absent, forget).unwrap_err(),
+        Reject::MissingRun
+    );
 }
 
 /// A lost update's retry, marked `readmit`, is admitted anew and delivered by a

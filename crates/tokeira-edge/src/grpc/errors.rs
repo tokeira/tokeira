@@ -148,10 +148,11 @@ impl From<EdgeError> for Status {
                 current_epoch,
                 current_owner_node_id,
             } => {
-                let mut status = Status::aborted(format!(
-                    "not shard owner for bundle {:?} at epoch {:?}",
-                    bundle_id, current_epoch
-                ));
+                // v1.32.0's frontend answers a history shard that has moved
+                // with this status and text
+                // (common/rpc/interceptor/frontend_service_error.go:41-42 @ v1.32.0).
+                // The metadata names the home for an operator.
+                let mut status = Status::unavailable("shard unavailable, please backoff and retry");
                 insert_metadata_value(
                     &mut status,
                     "tokeira-bundle-id",
@@ -804,7 +805,7 @@ mod tests {
                     current_epoch: tokeira_types::ShardEpoch(7),
                     current_owner_node_id: None,
                 },
-                Code::Aborted,
+                Code::Unavailable,
             ),
             (
                 EdgeError::FailedPrecondition("workflow is already paused".to_string()),
@@ -884,12 +885,34 @@ mod tests {
         }
         .into();
 
-        assert_eq!(status.code(), Code::Aborted);
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(
+            status.message(),
+            "shard unavailable, please backoff and retry"
+        );
         assert_eq!(status.metadata().get("tokeira-bundle-id").unwrap(), "4");
         assert_eq!(
             status.metadata().get("tokeira-current-epoch").unwrap(),
             "11"
         );
+    }
+
+    #[test]
+    fn callers_waiting_while_the_shard_leaves_are_told_to_ask_again() {
+        for (error, message) in [
+            (
+                anyhow::Error::new(tokeira_runtime::UpdateAbortedByServer),
+                "workflow update was aborted",
+            ),
+            (
+                anyhow::Error::new(tokeira_runtime::BufferedQueryCleared),
+                "buffered query cleared, please retry",
+            ),
+        ] {
+            let status: Status = EdgeError::from(error).into();
+            assert_eq!(status.code(), Code::Unavailable, "{message}");
+            assert_eq!(status.message(), message);
+        }
     }
 
     #[test]

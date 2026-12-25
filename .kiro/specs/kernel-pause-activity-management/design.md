@@ -53,7 +53,7 @@ sequenceDiagram
 
     Note over Operator,Kernel: Activity Management Commands (no history events)
     Operator->>Kernel: Command::UpdateActivityOptions / PauseActivity / UnpauseActivity / ResetActivity
-    Note over Kernel: expect_open(loaded)<br/>lookup activity by activity_id<br/>emit RequestDedupeOp<br/>mutate ActivityState (stamp++, field changes)<br/>emit ActivityOp::Upsert<br/>[UnpauseActivity/ResetActivity: emit DispatchOp::EnqueueActivityTask]<br/>NO history events, NO WFT scheduled
+    Note over Kernel: expect_open(loaded)<br/>lookup activity by activity_id<br/>mutate ActivityState (stamp++, field changes)<br/>emit ActivityOp::Upsert<br/>[UnpauseActivity/ResetActivity: emit DispatchOp::EnqueueActivityTask]<br/>NO history events, NO WFT scheduled
     Kernel-->>Operator: Transition committed
 ```
 
@@ -203,8 +203,6 @@ WorkflowPaused,
 AlreadyPaused,
 #[error("workflow is not paused")]
 NotPaused,
-#[error("activity is not paused: {0}")]
-ActivityNotPaused(String),
 ```
 
 **`HistoryEventKind`** gains:
@@ -388,10 +386,8 @@ fn apply_update_activity_options(
         return Err(Reject::UnknownActivity(req.activity_id));
     }
 
+    // No RequestDedupeOp: every call is carried out
     let mut builder = TransitionBuilder::new(state, req.now);
-    builder.request_dedupe_ops.push(RequestDedupeOp {
-        request_id: req.request.request_id.clone(),
-    });
 
     let activity = builder.state.activities.get_mut(&req.activity_id).unwrap();
     match req.task_queue {
@@ -439,10 +435,8 @@ fn apply_pause_activity(
         return Err(Reject::UnknownActivity(req.activity_id));
     }
 
+    // No RequestDedupeOp: the activity keeps the request ID of its pause
     let mut builder = TransitionBuilder::new(state, req.now);
-    builder.request_dedupe_ops.push(RequestDedupeOp {
-        request_id: req.request.request_id.clone(),
-    });
 
     let activity = builder.state.activities.get_mut(&req.activity_id).unwrap();
     activity.pause_info = Some(ActivityPauseInfo {
@@ -468,14 +462,12 @@ fn apply_unpause_activity(
     let state = expect_open(loaded)?;
     let activity = state.activities.get(&req.activity_id)
         .ok_or_else(|| Reject::UnknownActivity(req.activity_id.clone()))?;
-    if activity.pause_info.is_none() {
-        return Err(Reject::ActivityNotPaused(req.activity_id));
-    }
-
+    // No RequestDedupeOp: the activity's own state decides what the call does
+    let was_paused = activity.pause_info.is_some();
     let mut builder = TransitionBuilder::new(state, req.now);
-    builder.request_dedupe_ops.push(RequestDedupeOp {
-        request_id: req.request.request_id.clone(),
-    });
+    if !was_paused {
+        return Ok(builder.finish());
+    }
 
     let activity = builder.state.activities.get_mut(&req.activity_id).unwrap();
     activity.pause_info = None;
@@ -519,10 +511,8 @@ fn apply_reset_activity(
         return Err(Reject::UnknownActivity(req.activity_id));
     }
 
+    // No RequestDedupeOp: every call is carried out
     let mut builder = TransitionBuilder::new(state, req.now);
-    builder.request_dedupe_ops.push(RequestDedupeOp {
-        request_id: req.request.request_id.clone(),
-    });
 
     let activity = builder.state.activities.get_mut(&req.activity_id).unwrap();
     activity.attempt = 1;
@@ -609,7 +599,7 @@ stamp: 0,
 
 1. **`ExecutionStatus` enum** — add `Paused` variant. All exhaustive matches across the workspace must add the new arm. `is_open()` must include `Paused`.
 2. **`Command` enum** — add 6 new variants. All exhaustive matches on `Command` must add arms.
-3. **`Reject` enum** — add 4 new variants (`WorkflowPaused`, `AlreadyPaused`, `NotPaused`, `ActivityNotPaused`). All exhaustive matches on `Reject` must add arms.
+3. **`Reject` enum** — add 3 new variants (`WorkflowPaused`, `AlreadyPaused`, `NotPaused`). All exhaustive matches on `Reject` must add arms.
 4. **`HistoryEventKind` enum** — add 2 new variants (`WorkflowExecutionPaused`, `WorkflowExecutionUnpaused`). All exhaustive matches must add arms.
 5. **`WorkflowState` construction sites** — must include `pause_info: None, wft_stamp: 0` (or appropriate values).
 6. **`ActivityState` construction sites** — must include `pause_info: None, stamp: 0` (or appropriate values).
@@ -687,7 +677,7 @@ Lifecycle summary:
 
 ### Property 6: Activity management commands emit no history events and no WFT
 
-*For any* valid open `WorkflowState` with at least one pending activity, and *for any* valid activity management command (UpdateActivityOptions, PauseActivity, UnpauseActivity, ResetActivity), when the command is applied: (a) the transition shall contain zero history events, (b) the transition shall contain no `DispatchOp::EnqueueWorkflowTask`, (c) the transition shall contain exactly one `RequestDedupeOp`, (d) `transition_seq` shall increment exactly once.
+*For any* valid open `WorkflowState` with at least one pending activity, and *for any* valid activity management command (UpdateActivityOptions, PauseActivity, UnpauseActivity, ResetActivity), when the command is applied: (a) the transition shall contain zero history events, (b) the transition shall contain no `DispatchOp::EnqueueWorkflowTask`, (c) the transition shall contain no `RequestDedupeOp`, (d) `transition_seq` shall increment exactly once.
 
 **Validates: Requirements 11.8.5, 11.8.6, 11.9.5, 11.9.6, 11.10.6, 11.10.7, 11.11.7, 11.11.8, 11.14.3, 11.14.4**
 
@@ -715,9 +705,9 @@ Lifecycle summary:
 
 **Validates: Requirements 11.10.2, 11.10.5**
 
-### Property 11: UnpauseActivity rejects non-paused activity
+### Property 11: UnpauseActivity leaves a non-paused activity as it is
 
-*For any* valid open `WorkflowState` with a pending activity that has `pause_info == None`, and *for any* `UnpauseActivityRequest` targeting that activity, the result shall be `Err(Reject::ActivityNotPaused(activity_id))`.
+*For any* valid open `WorkflowState` with a pending activity that has `pause_info == None`, and *for any* `UnpauseActivityRequest` targeting that activity, the command shall succeed, the transition shall contain no `ActivityOp` and no `DispatchOp`, and the activity shall be unchanged.
 
 **Validates: Requirements 11.10.8**
 
@@ -766,7 +756,7 @@ Lifecycle summary:
 | UnpauseActivity against `LoadedRun::Absent` | `MissingRun` | Standard `expect_open` |
 | UnpauseActivity against closed run | `RunClosed(status)` | Standard `expect_open` |
 | UnpauseActivity for unknown activity_id | `UnknownActivity(id)` | Existing variant |
-| UnpauseActivity for non-paused activity | `ActivityNotPaused(id)` | New variant |
+| UnpauseActivity for non-paused activity | — (Ok, activity unchanged) | Skipped, as in `unpauseactivity/api.go:111-114 @ v1.32.0` |
 | ResetActivity against `LoadedRun::Absent` | `MissingRun` | Standard `expect_open` |
 | ResetActivity against closed run | `RunClosed(status)` | Standard `expect_open` |
 | ResetActivity for unknown activity_id | `UnknownActivity(id)` | Existing variant |
@@ -805,12 +795,12 @@ Individual `#[test]` functions covering:
 19. `wft_completed_paused_workflow_no_force_wft` — WorkflowTaskCompleted with force_new_workflow_task=true against paused state. Assert: completion proceeds, no new WFT scheduled.
 
 **Activity Management:**
-20. `update_activity_options_happy_path` — UpdateActivityOptions with Set timeouts. Assert: no events, stamp incremented, fields updated, one ActivityOp::Upsert, one RequestDedupeOp.
+20. `update_activity_options_happy_path` — UpdateActivityOptions with Set timeouts. Assert: no events, stamp incremented, fields updated, one ActivityOp::Upsert, no RequestDedupeOp.
 21. `update_activity_options_unknown_activity` — Assert: `Reject::UnknownActivity`.
 22. `pause_activity_happy_path` — PauseActivity. Assert: pause_info set, stamp incremented, one ActivityOp::Upsert, no events.
 23. `pause_activity_unknown_activity` — Assert: `Reject::UnknownActivity`.
 24. `unpause_activity_happy_path` — UnpauseActivity on paused activity. Assert: pause_info cleared, stamp incremented, one ActivityOp::Upsert, one EnqueueActivityTask, no events.
-25. `unpause_activity_not_paused` — UnpauseActivity on non-paused activity. Assert: `Reject::ActivityNotPaused`.
+25. `unpause_activity_not_paused` — UnpauseActivity on non-paused activity. Assert: Ok, no ActivityOp, no EnqueueActivityTask.
 26. `unpause_activity_unknown_activity` — Assert: `Reject::UnknownActivity`.
 27. `reset_activity_happy_path` — ResetActivity. Assert: attempt=1, stamp incremented, one ActivityOp::Upsert, one EnqueueActivityTask, no events.
 28. `reset_activity_unknown_activity` — Assert: `Reject::UnknownActivity`.
@@ -851,7 +841,7 @@ This ensures the existing structural property tests (event ID contiguity, transi
 8. **Property 8** — new test: generate random open state with activity, apply UpdateActivityOptions with random FieldChange values, assert field mutations.
 9. **Property 9** — new test: generate random open state with activity, apply PauseActivity, assert pause_info set correctly.
 10. **Property 10** — new test: generate random open state with paused activity, apply UnpauseActivity, assert pause_info cleared and EnqueueActivityTask emitted.
-11. **Property 11** — new test: generate random open state with non-paused activity, apply UnpauseActivity, assert ActivityNotPaused rejection.
+11. **Property 11** — new test: generate random open state with non-paused activity, apply UnpauseActivity, assert success with the activity unchanged.
 12. **Property 12** — new test: generate random open state with activity at arbitrary attempt, apply ResetActivity, assert attempt=1 and EnqueueActivityTask.
 13. **Property 13** — extend existing ScheduleActivity property test or add new test: generate random ScheduleActivity, assert stamp=0 and pause_info=None.
 14. **Property 14** — new test: generate random running state, apply UnpauseWorkflow, assert NotPaused rejection.

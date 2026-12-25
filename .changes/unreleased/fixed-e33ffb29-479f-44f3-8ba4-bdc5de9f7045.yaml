@@ -1,0 +1,5 @@
+kind: fixed
+body: A call that waits for an update accepted before its shard moved is woken by the outcome, and no longer reads the workflow's history 20 times a second.
+time: 2026-12-24T00:00:00+00:00
+custom:
+    Slice: e33ffb29-479f-44f3-8ba4-bdc5de9f7045

@@ -373,7 +373,7 @@ impl EdgeError {
             EdgeError::TooManyLongPolls => StatusCode::TOO_MANY_REQUESTS,
             EdgeError::RemoteRouteUnsupported { .. } => StatusCode::BAD_GATEWAY,
             EdgeError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            EdgeError::NotShardOwner { .. } => StatusCode::CONFLICT,
+            EdgeError::NotShardOwner { .. } => StatusCode::SERVICE_UNAVAILABLE,
             EdgeError::FailedPrecondition(_) => StatusCode::PRECONDITION_FAILED,
             EdgeError::ForwardedStatus(status) => match status.code() {
                 tonic::Code::Unauthenticated => StatusCode::UNAUTHORIZED,
@@ -783,6 +783,16 @@ impl From<anyhow::Error> for EdgeError {
             .is_some()
         {
             return Self::NotFound("workflow update was aborted by closing workflow".to_string());
+        }
+        // The run's shard left this node while the caller waited, or a buffered
+        // query found no route to a worker. v1.32.0 answers both waits UNAVAILABLE
+        // when the shard leaves, with the texts these errors carry
+        // (service/history/workflow/update/errors_failures.go:12,
+        // service/history/consts/const.go:89 @ v1.32.0).
+        if value.is::<tokeira_runtime::UpdateAbortedByServer>()
+            || value.is::<tokeira_runtime::BufferedQueryCleared>()
+        {
+            return Self::ServiceUnavailable(value.to_string());
         }
         // A completion referencing an unknown update with no resurrect
         // payload already failed the WFT server-side; the call surfaces

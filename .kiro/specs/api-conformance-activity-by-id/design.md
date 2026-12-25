@@ -516,7 +516,7 @@ exclusive option combination, the authoritative run state SHALL remain byte-iden
 | Activity exists but has not started for failure/cancel | `EdgeError::NotFound` (`ErrActivityTaskNotFound`) | `NOT_FOUND` |
 | Malformed task token | `ProtoConversionError` | `INVALID_ARGUMENT` |
 | Run not loaded (absent) | `EdgeError::WorkflowNotFound` | `NOT_FOUND` |
-| Shard epoch mismatch (runtime validation) | `EdgeError::Internal` | `UNAVAILABLE` (retry) |
+| Another node holds the run's shard, or none does | `EdgeError::NotShardOwner` | `UNAVAILABLE` (retry) |
 | Missing required fields in proto | `ProtoConversionError::MissingField` | `INVALID_ARGUMENT` |
 | Runtime commit conflict | Retry internally (OCC) | Transparent to caller |
 | No activity matches id/type selector | Activity not found | v1.31.0 activity-not-found status |
@@ -529,10 +529,10 @@ The ById handlers validate in this order:
 1. Proto field validation (missing namespace, workflow_id, activity_id)
 2. Non-empty `run_id` parse validation
 3. Execution resolution (namespace/workflow_id/run_id → RunKey)
-4. Run status: a closed run answers `ErrWorkflowCompleted` (Requirement 1.7)
-5. Activity lookup (activity_id in run state)
-6. Started-state validation for completion/failure/cancel handlers
-7. Token construction (shard epoch)
+4. Ownership: a node that doesn't hold the run's shard answers for no activity (`runtime-sweeper-recovery` Requirement 3)
+5. Run status: a closed run answers `ErrWorkflowCompleted` (Requirement 1.7)
+6. Activity lookup (activity_id in run state)
+7. Started-state validation for completion/failure/cancel handlers, then token construction
 8. Runtime delegation: an early read of the token, then the attempt check against the state the
    response changes, then the commit (Requirement 13)
 

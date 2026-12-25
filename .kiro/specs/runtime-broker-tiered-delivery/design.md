@@ -22,7 +22,7 @@ makes the query integration coherent.
   This works.
 - **Direct queries (quiescent run)** — `runtime/query.rs::query_workflow` publishes a `QueryTask` to
   the broker (`publish_query_task` → `query_ready`) when there is no pending WFT, and
-  `dispatch_queries_direct` does likewise for barrier-satisfied buffered queries on quiescent runs.
+  `release_buffered_queries` does likewise for barrier-satisfied buffered queries on quiescent runs.
   `query_ready` is drained only by `poll_query_task`.
 - **`respond_query_task_completed`** + `PendingQueryStore` + `LEGACY_QUERY_ID` — the completion side
   for single (legacy) query tasks. Present and functional, but nothing currently produces a poll

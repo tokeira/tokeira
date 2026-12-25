@@ -395,6 +395,53 @@ pub(crate) fn speculative_sticky_matches(loaded: &LoadedRun, token: &WorkflowTas
             && task.attempt == token.attempt))
 }
 
+/// Whether the failure recorded in the place of a refused completion released
+/// the task.
+///
+/// A repeated failure may commit only the release of held callbacks
+/// or return an applied no-op. In both cases the task stays started
+/// and buffered queries must wait for a later reply
+/// (service/history/api/respondworkflowtaskcompleted/api.go:486-515,768-780 @ v1.32.0).
+///
+/// A home lost to another node is the one failure that answers the call itself:
+/// the worker's commands were judged by a node that can no longer record the
+/// verdict, so the new owner has to judge them. v1.32.0 too answers a failed
+/// update with that error, not with the command's
+/// (service/history/api/respondworkflowtaskcompleted/api.go:701-710 @ v1.32.0).
+fn committed_task_failure(
+    submitted: Result<CommitResult>,
+    run_key: RunKey,
+    refused: &str,
+) -> Result<bool> {
+    match submitted {
+        Ok(result) => Ok(matches!(result, CommitResult::Applied { new_state }
+            if new_state
+                .pending_workflow_task
+                .as_ref()
+                .and_then(|task| task.started_event_id)
+                .is_none())),
+        Err(error) if error.is::<crate::NotShardOwner>() => Err(error),
+        Err(error) => {
+            tracing::warn!(?error, ?run_key, refused, "failed to persist WFT failure");
+            Ok(false)
+        }
+    }
+}
+
+/// Whether the kernel found the completion's task and refused what the completion
+/// asks for.
+fn refuses_the_commands(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::KernelRejected>(),
+        Some(crate::KernelRejected(
+            tokeira_kernel::Reject::InvalidCommandAttributes { .. }
+                | tokeira_kernel::Reject::CommandExceedsLimit { .. }
+                | tokeira_kernel::Reject::BadUpdateMessage { .. }
+                | tokeira_kernel::Reject::UpdateLimitExceeded(_)
+        ))
+    )
+}
+
 /// The `outcome` label of one completion call, decided here for every path
 /// (see [`runtime_metrics::WORKFLOW_TASK_COMPLETED_TOTAL`]).
 ///
@@ -1438,7 +1485,7 @@ where
         deployment: CompletionDeployment,
     ) -> Result<()> {
         let result = async {
-            self.validate_workflow_task_token(&req.token).await?;
+            self.ensure_reply_home_held(&req.token).await?;
             self.load_completion_for_commands(req, deployment).await
         }
         .await;
@@ -1490,6 +1537,32 @@ where
         }
     }
 
+    /// Drop the started task that `token` names, without a record, if it is a
+    /// speculative one ([`Command::ForgetLostWorkflowTask`]). `false` means that the
+    /// run keeps the task, because v1.32.0 would have stored it by now, or that the
+    /// task is over.
+    async fn forget_lost_workflow_task(&self, token: &WorkflowTaskToken) -> Result<bool> {
+        let command = Command::ForgetLostWorkflowTask {
+            token: token.clone(),
+            now: self.clock.now(),
+        };
+        let state = match self.submit_for_owned_shard(token.run_key, command).await {
+            Ok(CommitResult::Applied { new_state }) => new_state,
+            Ok(_) => return Ok(false),
+            Err(error) if error.is::<crate::KernelRejected>() => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        // The worker's reply is refused and the run stays open, so no later step
+        // releases the queries that waited for this task. A task that follows carries
+        // them. No worker can answer a query before the run's first workflow task has
+        // completed, so until then they wait for that one
+        // (service/history/api/queryworkflow/api.go:153-183 @ v1.32.0).
+        if state.pending_workflow_task.is_none() && state.previous_started_event_id > 0 {
+            self.release_buffered_queries(&state).await;
+        }
+        Ok(true)
+    }
+
     /// Validate a completion page against the stored started task. A valid page
     /// always returns [`crate::WorkflowTaskPageError::Disabled`], leaving the
     /// token usable for a complete, unpaginated reply.
@@ -1500,7 +1573,7 @@ where
         deployment: CompletionDeployment,
     ) -> Result<std::convert::Infallible> {
         let result = async {
-            self.validate_workflow_task_token(&req.token).await?;
+            self.ensure_reply_home_held(&req.token).await?;
             // This refusal has no commit fence. Read the authoritative image once
             // so a cached task cannot mask a concurrent completion or timeout.
             let loaded = self.load_completion_for_commands(&req, deployment).await?;
@@ -1659,7 +1732,7 @@ where
         deployment: CompletionDeployment,
         successor_error: Option<ContinueAsNewError>,
     ) -> Result<(CommitResult, Vec<(WorkflowCommand, uuid::Uuid)>)> {
-        self.validate_workflow_task_token(&req.token).await?;
+        self.ensure_reply_home_held(&req.token).await?;
         let run_key = req.token.run_key;
         let completion_token = req.token.clone();
         let completion_identity = req.identity.clone();
@@ -1720,6 +1793,7 @@ where
             inline.history_size_bytes = stats.history_size_bytes;
         }
         req.delivered_update_ids = self.update_registry.sent_update_ids(run_key);
+        let sent_none = req.delivered_update_ids.is_empty();
         // A server-decided failure of this completion is authored on behalf of
         // the same authenticated worker call. Preserve its edge-derived
         // principal before moving the request into the first kernel attempt.
@@ -1747,7 +1821,7 @@ where
                 run_key,
                 command,
                 successor_plan,
-                Some(deployment),
+                Some(crate::lane::WorkflowCheck::Completion(deployment)),
             )
             .await;
         // Version refusals precede the task outcome counters and failed-task
@@ -1763,14 +1837,20 @@ where
             }
             result => result,
         };
-        // A repeated failure may commit only the release of held callbacks
-        // or return an applied no-op. In both cases the task stays started
-        // and buffered queries must wait for a later reply
-        // (service/history/api/respondworkflowtaskcompleted/api.go:486-515,768-780 @ v1.32.0).
-        let committed_task_failure = |result| {
-            matches!(result, CommitResult::Applied { new_state }
-                if new_state.pending_workflow_task.as_ref().and_then(|task| task.started_event_id).is_none())
-        };
+        // The refusals below fail the task, and so record it, or leave it to time
+        // out. v1.32.0 looks for the task before it reads any command, and finds no
+        // speculative task that another owner of the run handed out
+        // (service/history/api/respondworkflowtaskcompleted/api.go:201-212 @ v1.32.0).
+        // A speculative task always carries an update, so this owner didn't hand
+        // the task out if it has sent none.
+        if sent_none
+            && result.as_ref().is_err_and(refuses_the_commands)
+            && self.forget_lost_workflow_task(&completion_token).await?
+        {
+            return Err(
+                crate::KernelRejected(tokeira_kernel::Reject::NoPendingWorkflowTask).into(),
+            );
+        }
         // v1.31.0's invalid-command contract: the completion is discarded, the
         // WORKFLOW TASK is failed with the command's cause (persisted — unless
         // a transient attempt keeps failing on a non-UnhandledCommand cause,
@@ -1826,15 +1906,8 @@ where
                         },
                     ),
                 )
-                .await
-                .inspect_err(|error| {
-                    tracing::warn!(
-                        ?error,
-                        ?run_key,
-                        "failed to persist WFT failure for invalid command"
-                    )
-                })
-                .is_ok_and(committed_task_failure);
+                .await;
+            let task_failed = committed_task_failure(task_failed, run_key, "invalid command")?;
             return Err(crate::errors::InvalidWorkflowCommand {
                 task_failed,
                 message: wire_message,
@@ -1887,15 +1960,8 @@ where
                         },
                     ),
                 )
-                .await
-                .inspect_err(|error| {
-                    tracing::warn!(
-                        ?error,
-                        ?run_key,
-                        "failed to persist WFT failure for bad update message"
-                    )
-                })
-                .is_ok_and(committed_task_failure);
+                .await;
+            let task_failed = committed_task_failure(task_failed, run_key, "bad update message")?;
             if not_found {
                 return Err(crate::errors::UpdateMessageNotFound {
                     message,
@@ -1928,7 +1994,7 @@ where
         request: RequestContext,
         now: OffsetDateTime,
     ) -> Result<CommitResult> {
-        self.validate_workflow_task_token(&token).await?;
+        self.ensure_reply_home_held(&token).await?;
         let run_key = token.run_key;
         let command = if matches!(
             failure_cause,
@@ -1968,7 +2034,9 @@ where
         // transition that records them, mirroring v1.31.0's single
         // `failWorkflowTask` funnel
         // (`workflow_task_state_machine.go:1010-1027 @ v1.31.0`).
-        self.submit_for_owned_shard(run_key, command).await
+        let check = crate::lane::WorkflowCheck::FailedAttempt(token.attempt);
+        self.submit_for_owned_shard_with_successor(run_key, command, None, Some(check))
+            .await
     }
 
     /// Select once before submission; original history and the clock survive lane OCC retries.

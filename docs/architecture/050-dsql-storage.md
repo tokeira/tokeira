@@ -203,7 +203,7 @@ Key point: task start is authoritative only after history says it started.
 Transaction:
 
 1. load `workflow_hot`,
-2. validate token against started-event ID / attempt / epoch,
+2. validate token against task sequence / started-event ID / attempt,
 3. apply kernel transition,
 4. append history batch,
 5. patch `workflow_hot`,

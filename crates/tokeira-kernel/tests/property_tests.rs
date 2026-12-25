@@ -3533,20 +3533,8 @@ proptest! {
                 prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
                 prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
             }
-            Command::UpdateActivityOptions(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
-            }
-            Command::UnpauseActivity(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
-            }
-            Command::ResetActivity(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
-            }
             // The run's own state answers the repeat of a pause, an unpause and an
-            // attached start.
+            // attached start. Every other activity command is carried out again.
             _ => prop_assert!(transition.request_dedupe_ops.is_empty()),
         }
     }
@@ -4779,10 +4767,8 @@ proptest! {
             Command::ResetActivity(reset_req),
         ).unwrap();
 
-        prop_assert_eq!(update_transition.request_dedupe_ops.len(), 1);
-        prop_assert_eq!(reset_transition.request_dedupe_ops.len(), 1);
-        prop_assert!(pause_transition.request_dedupe_ops.is_empty());
         for transition in [update_transition, pause_transition, reset_transition] {
+            prop_assert!(transition.request_dedupe_ops.is_empty());
             prop_assert!(transition.history_events.is_empty());
             prop_assert_eq!(transition.dispatch_ops.iter().all(|op| !matches!(op, DispatchOp::EnqueueWorkflowTask { .. })), true);
             prop_assert_eq!(transition.activity_ops.len(), 1);

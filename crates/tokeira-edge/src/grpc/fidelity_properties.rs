@@ -340,6 +340,21 @@ proptest! {
         prop_assert_eq!(echoed, tokeira_kernel::UpdateProtocolBody::Accepted {
             update_id: "update".into(), accepted_request: Some(admitted.clone()), sequencing_event_id: event_id,
         });
+        // The run refuses one that doesn't name the request's message
+        // (update/validation.go:73-79 @ v1.32.0).
+        for accepted_request in [None, Some(received.clone())] {
+            let has_request = accepted_request.is_some();
+            let unnamed = update::Acceptance {
+                accepted_request_message_id: String::new(), accepted_request_sequencing_event_id: event_id,
+                accepted_request,
+            };
+            let decoded = crate::grpc::translate::update_message_body(
+                "Acceptance", &unnamed.encode_to_vec(), "update".into(),
+            ).unwrap();
+            prop_assert_eq!(decoded, tokeira_kernel::UpdateProtocolBody::AcceptedWithoutMessageId {
+                update_id: "update".into(), has_request, sequencing_event_id: event_id,
+            });
+        }
 
         // A worker's response carries its meta's update ID to the kernel's
         // check, and no meta as none (update/validation.go:80-88 @ v1.32.0).

@@ -269,7 +269,8 @@ embedding crates; the engine release that carries it is a minor version bump.
   update admitted (redelivery via the registry's non-accepted set).
 - **RejectUnprocessed (Req 9):** after a successful non-heartbeat completion, resolve every
   update the task delivered but the worker ignored with `unprocessedUpdateFailure`; remove from
-  the sendable set.
+  the sendable set. An update that an admitted event delivers has no request in the registry, so the
+  task's start makes an entry for it, already sent.
 - **Metrics (Req 10):** commit/rollback counters (namespace label) at the completion seam; timer
   operation tag on the start-to-close firing.
 

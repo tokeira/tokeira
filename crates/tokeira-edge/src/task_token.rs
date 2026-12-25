@@ -86,7 +86,7 @@ pub(crate) fn execution_ids(bytes: &[u8]) -> Option<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use tokeira_types::{LogicalTaskSeq, RunKey, ShardEpoch, WorkflowTaskToken};
+    use tokeira_types::{ActivityTaskToken, LogicalTaskSeq, RunKey, ShardEpoch, WorkflowTaskToken};
 
     use super::*;
 
@@ -98,6 +98,48 @@ mod tests {
             attempt: 2,
             shard_epoch: ShardEpoch(3),
         }
+    }
+
+    // Release 0.9.1 serves the same workers during an upgrade. It reads these
+    // fields, passes over the run's IDs, and can't decode a token without an
+    // epoch.
+    #[test]
+    fn a_token_keeps_the_bytes_that_0_9_1_reads() {
+        let namespace_id = NamespaceId(uuid::Uuid::from_u128(1));
+        let run_key = RunKey(uuid::Uuid::from_u128(2));
+        let workflow = WorkflowTaskToken { run_key, ..token() };
+        let bytes = encode_workflow(workflow.clone(), namespace_id, "wf", "run").expect("encode");
+        assert_eq!(
+            String::from_utf8(bytes.clone()).expect("JSON"),
+            "{\"namespace_id\":\"00000000-0000-0000-0000-000000000001\",\
+             \"workflow_id\":\"wf\",\"run_id\":\"run\",\
+             \"run_key\":\"00000000-0000-0000-0000-000000000002\",\
+             \"logical_seq\":7,\"started_event_id\":11,\"attempt\":2,\"shard_epoch\":3}"
+        );
+        assert_eq!(
+            decode(&bytes).expect("decode"),
+            (workflow, Some(namespace_id))
+        );
+
+        let activity = ActivityTaskToken {
+            run_key,
+            activity_id: "activity".into(),
+            schedule_event_id: 5,
+            attempt: 2,
+            shard_epoch: ShardEpoch(3),
+        };
+        let bytes = encode(activity.clone(), namespace_id).expect("encode");
+        assert_eq!(
+            String::from_utf8(bytes.clone()).expect("JSON"),
+            "{\"namespace_id\":\"00000000-0000-0000-0000-000000000001\",\
+             \"run_key\":\"00000000-0000-0000-0000-000000000002\",\
+             \"activity_id\":\"activity\",\"schedule_event_id\":5,\
+             \"attempt\":2,\"shard_epoch\":3}"
+        );
+        assert_eq!(
+            decode(&bytes).expect("decode"),
+            (activity, Some(namespace_id))
+        );
     }
 
     #[test]

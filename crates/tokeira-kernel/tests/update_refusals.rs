@@ -11,10 +11,11 @@ use std::collections::BTreeSet;
 use proptest::prelude::*;
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
-    BasicKernel, Command, ContinueAsNewAdvicePolicy, HistoryEvent, LoadedRun, Reject,
-    ReplayContext, SignalRequest, StartRequest, StartWorkflowTaskRequest, Transition,
-    UpdateProtocolBody, UpdateRequest, WorkflowCommand, WorkflowState,
-    WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits, completed_update_ids,
+    BasicKernel, Command, ContinueAsNewAdvicePolicy, EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+    HistoryEvent, LoadedRun, Reject, ReplayContext, RequestIdInfo, SignalRequest, StartRequest,
+    StartWorkflowTaskRequest, Transition, UpdateProtocolBody, UpdateRequest, WorkflowCommand,
+    WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits,
+    completed_update_ids,
     event::{HistoryEventKind, UpdateEventOutcome},
     kernel::Kernel,
     limits::UpdateLimits,
@@ -194,17 +195,14 @@ impl Run {
 
     /// Complete the run's workflow task with `bodies` as protocol messages.
     fn complete(&mut self, bodies: Vec<UpdateProtocolBody>) -> Result<(), Reject> {
+        self.complete_with(bodies.into_iter().map(message).collect())
+    }
+
+    /// Complete the run's workflow task with `commands`.
+    fn complete_with(&mut self, commands: Vec<WorkflowCommand>) -> Result<(), Reject> {
         self.started_task();
         let pending = self.state.pending_workflow_task.as_ref().unwrap();
         let delivered = self.state.admitted_updates.iter().cloned().collect();
-        let commands = bodies
-            .into_iter()
-            .enumerate()
-            .map(|(index, body)| WorkflowCommand::ProtocolMessage {
-                message_id: format!("message-{}-{index}", self.commands),
-                body,
-            })
-            .collect();
         self.apply(Command::WorkflowTaskCompleted(
             WorkflowTaskCompletedRequest {
                 token: WorkflowTaskToken {
@@ -284,6 +282,13 @@ impl Run {
     }
 }
 
+fn message(body: UpdateProtocolBody) -> WorkflowCommand {
+    WorkflowCommand::ProtocolMessage {
+        message_id: "message".into(),
+        body,
+    }
+}
+
 fn accepted(update_id: &str) -> UpdateProtocolBody {
     UpdateProtocolBody::Accepted {
         accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
@@ -314,14 +319,109 @@ fn rejected(update_id: &str) -> UpdateProtocolBody {
     }
 }
 
-/// v1.31.0's answer to `message_type` for a completed update.
-fn completed_refusal(update_id: &str, message_type: &str) -> Reject {
+/// v1.32.0's answer to `message_type` for an update in `state`.
+fn refusal(update_id: &str, message_type: &str, state: &str) -> Reject {
     Reject::BadUpdateMessage {
         message: format!(
             "invalid state transition attempted for Update {update_id}: received \
-             *update.{message_type} message while in state Completed"
+             *update.{message_type} message while in state {state}"
         ),
         not_found: false,
+    }
+}
+
+/// An acceptance that echoes its update's request and names no request message.
+fn accepted_without_message_id(update_id: &str, sequencing_event_id: i64) -> UpdateProtocolBody {
+    UpdateProtocolBody::AcceptedWithoutMessageId {
+        update_id: update_id.into(),
+        has_request: true,
+        sequencing_event_id,
+    }
+}
+
+/// v1.32.0's answer to an acceptance without `field`.
+fn acceptance_without(field: &str) -> Reject {
+    Reject::BadUpdateMessage {
+        message: format!("invalid *update.Acceptance: {field} is not set"),
+        not_found: false,
+    }
+}
+
+/// Why v1.32.0 refuses a message.
+#[derive(Clone, Copy, Debug)]
+enum Refused {
+    NotFound,
+    In(&'static str),
+    NoMessageId,
+}
+
+/// The state that v1.32.0 leaves an update in when it takes a message of `kind`
+/// (`service/history/workflow/update/update.go:510-546, 607-824`,
+/// `service/history/workflow/update/abort_reason.go:52-68`,
+/// `service/history/workflow/update/validation.go:73-79 @ v1.32.0`), or its refusal.
+/// The run doesn't know an update in no state, and each acceptance and rejection here
+/// echoes the update's request.
+fn model_message(
+    state: Option<&'static str>,
+    kind: u8,
+    closed: bool,
+) -> Result<&'static str, Refused> {
+    let state = match (state, kind) {
+        (None, 2) => return Err(Refused::NotFound),
+        (None, _) => "Sent",
+        (Some(state), _) => state,
+    };
+    if closed && kind != 1 {
+        return Ok(if state == "Completed" {
+            state
+        } else {
+            "ProvisionallyAborted"
+        });
+    }
+    match (kind, state) {
+        (0, "Sent") => Ok("ProvisionallyAccepted"),
+        (1, "Sent") | (2, "Accepted" | "ProvisionallyAccepted") => Ok("ProvisionallyCompleted"),
+        (3, "Sent") => Err(Refused::NoMessageId),
+        _ => Err(Refused::In(state)),
+    }
+}
+
+/// v1.32.0 looks for the message ID last: after the update, its state and the event ID
+/// (`service/history/workflow/update/update.go:607-622`,
+/// `service/history/workflow/update/validation.go:73-79 @ v1.32.0`).
+#[test]
+fn an_acceptance_needs_its_message_id_after_everything_else() {
+    let refused = |known: bool, has_request: bool, sequencing_event_id: i64| {
+        let mut run = Run::start();
+        if known {
+            run.admit("update-0").unwrap();
+        }
+        run.started_task();
+        let before = run.state.clone();
+        let result = run.complete(vec![UpdateProtocolBody::AcceptedWithoutMessageId {
+            update_id: "update-0".into(),
+            has_request,
+            sequencing_event_id,
+        }]);
+        assert_eq!(run.state, before);
+        result.unwrap_err()
+    };
+    for known in [false, true] {
+        assert!(matches!(
+            refused(known, false, 0),
+            Reject::BadUpdateMessage {
+                not_found: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            refused(known, true, 0),
+            acceptance_without("accepted_request_sequencing_event_id")
+        );
+        assert_eq!(
+            refused(known, true, 1),
+            acceptance_without("accepted_request_message_id")
+        );
     }
 }
 
@@ -544,6 +644,53 @@ fn check_attachments(outcome: u8, arrivals: Vec<(u8, u8, u8)>) -> Result<(), Tes
     Ok(())
 }
 
+/// A later caller's callbacks attach to an update although a signal used the
+/// caller's request ID, and its repeat attaches nothing
+/// (`service/history/workflow/update/update.go:484 @ v1.32.0`).
+#[test]
+fn a_signals_request_id_takes_no_callbacks_away() {
+    let mut run = Run::start();
+    run.admit("u").unwrap();
+    run.complete(vec![accepted("u")]).unwrap();
+    // As the runtime records it while signal backlinks are on.
+    run.state.request_id_infos.insert(
+        "shared".into(),
+        RequestIdInfo {
+            event_id: run.state.last_event_id,
+            event_type: EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+            buffered: false,
+        },
+    );
+    for _ in 0..2 {
+        run.apply(Command::AttachUpdateCallbacks {
+            options: tokeira_kernel::WorkflowUpdateOptionsUpdate {
+                update_id: "u".into(),
+                attached_request_id: "shared".into(),
+                attached_completion_callbacks: vec![vec![1]],
+            },
+            sent: false,
+            now: now(),
+            principal: None,
+        })
+        .unwrap();
+    }
+    let attached: Vec<_> = run
+        .history
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
+            )
+        })
+        .map(|event| event.event_id)
+        .collect();
+    assert_eq!(attached.len(), 1);
+    let entry = &run.state.request_id_infos["shared"];
+    assert_eq!(entry.event_id, attached[0]);
+    assert_ne!(entry.event_type, EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
@@ -623,7 +770,67 @@ proptest! {
             _ => (responded(&update_id), "Response"),
         };
         let refused = run.complete(vec![body]);
-        prop_assert_eq!(refused, Err(completed_refusal(&update_id, name)));
+        prop_assert_eq!(refused, Err(refusal(&update_id, name, "Completed")));
+    }
+
+    // Feature: v132-lifecycle-fidelity, Property 41: A message is taken only in a state that allows it
+    /// Whatever messages a completion holds for one update, and wherever the command that
+    /// closes the workflow stands among them, the first that the update's state doesn't
+    /// allow fails the task and names that state.
+    #[test]
+    fn a_message_is_taken_only_in_a_state_that_allows_it(
+        before in 0u8..4,
+        kinds in prop::collection::vec(0u8..4, 1..5),
+        close_at in 0usize..6,
+    ) {
+        let id = "update-0";
+        let mut run = Run::start();
+        if before > 0 {
+            run.admit(id).unwrap();
+        }
+        if before > 1 {
+            run.complete(vec![accepted(id)]).unwrap();
+        }
+        if before > 2 {
+            run.complete(vec![responded(id)]).unwrap();
+        }
+        let mut state = [None, Some("Sent"), Some("Accepted"), Some("Completed")]
+            [usize::from(before)];
+        let mut expected = Ok(());
+        let mut commands = Vec::new();
+        for (index, kind) in kinds.into_iter().enumerate() {
+            if index == close_at {
+                commands.push(WorkflowCommand::CompleteWorkflow { result: Payloads::default() });
+            }
+            let (body, name) = match kind {
+                0 => (accepted(id), "Acceptance"),
+                1 => (rejected(id), "Rejection"),
+                2 => (responded(id), "Response"),
+                _ => (accepted_without_message_id(id, 1), "Acceptance"),
+            };
+            commands.push(message(body));
+            if expected.is_ok() {
+                match model_message(state, kind, index >= close_at) {
+                    Ok(next) => state = Some(next),
+                    Err(refused) => expected = Err((name, refused)),
+                }
+            }
+        }
+        let result = run.complete_with(commands);
+        match expected {
+            Ok(()) => prop_assert_eq!(result, Ok(())),
+            Err((name, Refused::In(state))) => {
+                prop_assert_eq!(result, Err(refusal(id, name, state)));
+            }
+            Err((_, Refused::NoMessageId)) => prop_assert_eq!(
+                result,
+                Err(acceptance_without("accepted_request_message_id"))
+            ),
+            Err((_, Refused::NotFound)) => prop_assert!(
+                matches!(result, Err(Reject::BadUpdateMessage { not_found: true, .. })),
+                "{:?}", result
+            ),
+        }
     }
 }
 

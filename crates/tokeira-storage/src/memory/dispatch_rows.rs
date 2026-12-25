@@ -15,7 +15,7 @@
 //! reads every run anyway.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     num::NonZeroU32,
     ops::Bound,
     sync::Arc,
@@ -24,6 +24,8 @@ use std::{
 use tokeira_types::{NamespaceId, RunKey, ShardId};
 use uuid::Uuid;
 
+#[cfg(test)]
+use super::growth_tests::MovedAtOnce;
 use crate::{
     STICKY_WORKFLOW_PAGE_LIMIT, StickyWorkflowDispatchPage, WorkflowDiscoveryRange,
     WorkflowDispatchPage, WorkflowDispatchPosition, WorkflowDispatchRouting, WorkflowDispatchRow,
@@ -67,7 +69,9 @@ struct Waiting {
 /// The rows by run, with one order for each read that the runtime repeats.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct WorkflowDispatchRows {
-    rows: HashMap<RunKey, Waiting>,
+    /// Sorted because a hash map that grows moves every row at once; see
+    /// [`super::StoreState`].
+    rows: BTreeMap<RunKey, Waiting>,
     /// The normal rows of each queue, in the order they are offered. A queue
     /// without rows has no entry.
     queues: BTreeMap<Arc<DigestedQueue>, BTreeSet<WorkflowDispatchPosition>>,
@@ -161,16 +165,10 @@ impl WorkflowDispatchRows {
         self.rows.is_empty()
     }
 
-    /// Every row, in no order that a result may depend on.
+    /// Every row, by run key.
     #[cfg(test)]
     pub(super) fn values(&self) -> impl Iterator<Item = &WorkflowDispatchRow> {
         self.rows.values().map(|waiting| &waiting.row)
-    }
-
-    /// Reinsert the rows in a chosen order, for `permute_host_maps`.
-    #[cfg(feature = "test-support")]
-    pub(super) fn permute(&mut self, reverse: bool) {
-        super::permute_map(&mut self.rows, reverse);
     }
 
     /// The tasks of one normal queue strictly after `after`, those of a queue
@@ -260,6 +258,13 @@ fn of_home(
         .range((from, Bound::Included((home, RunKey(Uuid::max())))))
         .inspect(|_| look_at_row())
         .map(|(_, run_key)| *run_key)
+}
+
+#[cfg(test)]
+impl MovedAtOnce for WorkflowDispatchRows {
+    fn moved_at_once(&self) -> usize {
+        self.rows.moved_at_once()
+    }
 }
 
 /// Lets a test count the rows that a page looks at.

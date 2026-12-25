@@ -1,7 +1,8 @@
-//! Four reads of the in-memory store: the waiting workflow tasks of a queue,
-//! those of an execution home, its sticky ones, and a shard's due timers. Each
-//! answers as a walk over every row would, but looks only at the rows it
-//! returns, and the timer read at the first one that isn't due.
+//! Five reads of the in-memory store: the waiting workflow tasks of a queue,
+//! those of an execution home, its sticky ones, a shard's due timers, and its
+//! runs that need recovery. Each answers as a walk over every row would. It
+//! looks only at the rows it returns, the timer read also at the first one that
+//! isn't due, and the recovery read also at the runs it passes over.
 //!
 //! The reads of waiting activities still walk every row.
 
@@ -580,6 +581,34 @@ async fn a_timer_page_costs_what_it_returns() {
             digests: 0,
         };
         assert_eq!(read_work::take(), expected, "{count} timers wait");
+    }
+}
+
+/// A shard reads its runs in such pages when it takes over.
+#[tokio::test]
+async fn a_recovery_page_costs_what_it_returns() {
+    let state = fresh_transition(RunKey::new()).next_state;
+    for count in [FEW, MANY] {
+        let store = InMemoryStore::default();
+        for index in 0..count {
+            let key = RunKey(uuid::Uuid::from_u128(u128::from(index) + 1));
+            let mut run = state.clone();
+            run.run_key = key;
+            let mut store = store.inner.lock().await;
+            store.runs.insert(key, Box::new(run));
+            store.run_shard_map.insert(key, ShardId(0));
+        }
+        read_work::take();
+        let page = store
+            .list_recovery_candidates_for_shard(ShardId(0), None, PAGE.get() as usize)
+            .await
+            .unwrap();
+        assert_eq!(page.states.len(), 4);
+        let expected = ReadWork {
+            rows: 4,
+            digests: 0,
+        };
+        assert_eq!(read_work::take(), expected, "{count} runs need recovery");
     }
 }
 

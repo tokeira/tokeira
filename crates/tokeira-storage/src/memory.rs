@@ -47,6 +47,8 @@ mod activity_repair;
 #[cfg(test)]
 mod close_batch_tests;
 mod dispatch_rows;
+#[cfg(test)]
+mod growth_tests;
 mod outbound;
 #[cfg(test)]
 mod outbound_tests;
@@ -164,33 +166,42 @@ impl std::fmt::Debug for InMemoryStore {
 /// Lease row for one shard/bundle: `(owner, epoch, node_endpoint)`.
 type BundleLeaseRow = (Option<String>, ShardEpoch, Option<String>);
 
+/// Everything the store holds, under its one lock.
+///
+/// A map that gets an entry for every run is a `BTreeMap`, which grows a small
+/// node at a time. A `HashMap` that is full moves all its entries to a bigger
+/// table at once, and every request waits for that, for longer the more runs
+/// are stored.
+///
+/// `runs` and `request_dedupe` are hash maps nevertheless. Each deleted run's
+/// purge walks all of both, and a walk over a sorted map takes two to three
+/// times as long.
 #[derive(Default)]
 struct StoreState {
     /// Current open run per workflow.
     ///
     /// Closed workflows are removed from this map, but remain present in
     /// `latest_run` and `execution_index` equivalents below.
-    current_open: HashMap<(NamespaceId, String), RunKey>,
+    current_open: BTreeMap<(NamespaceId, String), RunKey>,
     /// Current run per workflow, retained after close until a successor starts
     /// or the pointed-to run is explicitly deleted.
     ///
     /// DSQL persists the same distinction in `current_execution.is_open`.
     /// Keeping a pointer here prevents deleting the newest run from exposing an
     /// arbitrary older survivor through `find_latest_run`.
-    current_execution: HashMap<(NamespaceId, String), RunKey>,
+    current_execution: BTreeMap<(NamespaceId, String), RunKey>,
     /// Durable run lookup by full execution identity.
     ///
     /// This mirrors the DSQL explicit-run path: older closed runs remain
     /// addressable even after a newer run becomes current.
-    execution_index: HashMap<(NamespaceId, String, RunId), RunKey>,
+    execution_index: BTreeMap<(NamespaceId, String, RunId), RunKey>,
     /// Materialized hot state by run key.
     ///
-    /// A hash map that grows moves every entry, here under the store's lock, so
-    /// every request waits for it, for longer the more runs are stored. Each
-    /// state is more than 2 KB, so the map holds a pointer to it.
+    /// Each state is more than 2 KB, so the map holds a pointer to it, and a
+    /// growing map moves 24 bytes a run.
     runs: HashMap<RunKey, Box<WorkflowState>>,
     /// Deleted immutable state retained only for outstanding outbound proof.
-    retained_runs: HashMap<RunKey, Vec<u8>>,
+    retained_runs: BTreeMap<RunKey, Vec<u8>>,
     outbound_upgrade: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
     /// Updated under the run-write lock; snapshots rebuild this derived view.
     workflow_dispatch: dispatch_rows::WorkflowDispatchRows,
@@ -205,7 +216,7 @@ struct StoreState {
     /// [`crate::codec::history_batch_encoded_len`] over every committed batch,
     /// maintained in the same lock acquisition as the batch so it mirrors the
     /// DSQL `workflow_hot.history_size_bytes` column.
-    history_size: HashMap<RunKey, i64>,
+    history_size: BTreeMap<RunKey, i64>,
     /// Worker Deployment registry records by namespace/name.
     worker_deployments: HashMap<DeploymentKey, StoredWorkerDeployment>,
     /// Durable namespace Workflow Rules in deterministic id order.
@@ -228,13 +239,13 @@ struct StoreState {
     /// never reset — so a recreated deployment never reuses a prior token.
     deployment_token_hwm: HashMap<DeploymentKey, u64>,
     /// Authoritative event stream by run key.
-    history: HashMap<RunKey, Vec<tokeira_kernel::HistoryEvent>>,
+    history: BTreeMap<RunKey, Vec<tokeira_kernel::HistoryEvent>>,
     /// Server-computed attribution aligned with the authoritative event stream.
-    history_principals: HashMap<RunKey, Vec<Option<tokeira_types::EventPrincipal>>>,
+    history_principals: BTreeMap<RunKey, Vec<Option<tokeira_types::EventPrincipal>>>,
     /// Workflow-scoped request dedupe records.
     request_dedupe: HashMap<(NamespaceId, String, String), RequestRecord>,
     /// Test/admin transition audit records.
-    transition_audit: HashMap<RunKey, Vec<TransitionAuditRecord>>,
+    transition_audit: BTreeMap<RunKey, Vec<TransitionAuditRecord>>,
     /// Projection images awaiting projectors, in the DSQL log's key order.
     projection_log: BTreeMap<ProjectionLogKey, ProjectionRecord>,
     /// Disposable pointer to the latest projection image of each run.
@@ -242,7 +253,7 @@ struct StoreState {
     /// Keeping this outside the snapshot document avoids duplicating durable
     /// state. Restore reconstructs it from `projection_log` before the store is
     /// exposed.
-    latest_projection_keys: HashMap<RunKey, ProjectionLogKey>,
+    latest_projection_keys: BTreeMap<RunKey, ProjectionLogKey>,
     /// Counts actual image lookups without changing the production path.
     #[cfg(test)]
     projection_image_lookups: AtomicUsize,
@@ -284,7 +295,7 @@ struct StoreState {
     /// Independent hot columns, present only when a fixture differs from state.
     placement_columns: BTreeMap<RunKey, (NamespaceId, WorkflowId)>,
     /// Deterministic run-to-shard mapping.
-    run_shard_map: HashMap<RunKey, ShardId>,
+    run_shard_map: BTreeMap<RunKey, ShardId>,
     /// Total shard count for deterministic assignment.
     shard_count: u32,
     /// Bulk-write records by run (`bounded-bulk-writes`): the runs whose rows
@@ -668,24 +679,18 @@ impl InMemoryStore {
     /// longer available, without dropping incomplete executions from comparison.
     #[cfg(feature = "test-support")]
     pub async fn history_snapshot(&self) -> BTreeMap<RunKey, Vec<tokeira_kernel::HistoryEvent>> {
-        self.inner
-            .lock()
-            .await
-            .history
-            .iter()
-            .map(|(run, events)| (*run, events.clone()))
-            .collect()
+        self.inner.lock().await.history.clone()
     }
 
-    /// Reinsert authoritative maps in a chosen order without changing their
-    /// contents. Fixtures use this only at quiescence to detect traversal leaks.
+    /// Reinsert the runs and the waiting activities in a chosen order without
+    /// changing them. Fixtures use this only at quiescence to detect traversal
+    /// leaks. The histories and the waiting workflow tasks have one order, by
+    /// key.
     #[cfg(feature = "test-support")]
     pub async fn permute_host_maps(&self, reverse: bool) {
         let mut state = self.inner.lock().await;
         permute_map(&mut state.runs, reverse);
-        state.workflow_dispatch.permute(reverse);
         permute_map(&mut state.activity_dispatch, reverse);
-        permute_map(&mut state.history, reverse);
     }
 
     /// Lower the outbound budget for generated crash tests without changing production limits.
@@ -1244,9 +1249,11 @@ fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), 
 }
 
 /// Clone a map into sorted-key pair order for canonical encoding.
-fn sorted_pairs<K: Ord + Clone, V: Clone>(map: &HashMap<K, V>) -> Vec<(K, V)> {
+fn sorted_pairs<'a, K: Ord + Clone + 'a, V: Clone + 'a>(
+    map: impl IntoIterator<Item = (&'a K, &'a V)>,
+) -> Vec<(K, V)> {
     let mut pairs = map
-        .iter()
+        .into_iter()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<Vec<_>>();
     // Keys are unique, so sorting on the key alone is a total order.
@@ -1387,7 +1394,7 @@ impl SnapshotDoc {
     }
 
     fn into_state(self) -> StoreState {
-        let run_shard_map: HashMap<_, _> = self.run_shard_map.into_iter().collect();
+        let run_shard_map: BTreeMap<_, _> = self.run_shard_map.into_iter().collect();
         let timer_bucket = self
             .timer_bucket
             .iter()
@@ -1432,7 +1439,7 @@ impl SnapshotDoc {
                 .into_iter()
                 .map(|record| (projection_log_key(&record), record))
                 .collect(),
-            latest_projection_keys: HashMap::new(),
+            latest_projection_keys: BTreeMap::new(),
             #[cfg(test)]
             projection_image_lookups: AtomicUsize::new(0),
             bundle_leases: self.bundle_leases.into_iter().collect(),
@@ -3258,21 +3265,24 @@ impl RunRepository for InMemoryStore {
         // are the shard's runs whose state holds recovery work (recovery-index
         // Requirement 6), read through the same two-phase cursor as DSQL.
         let (rows, next) = read_candidate_page(cursor, limit, |phase, after, limit| {
-            let mut rows: Vec<(RunKey, WorkflowState)> = match phase {
+            let rows: Vec<(RunKey, WorkflowState)> = match phase {
                 RecoveryPhase::Legacy => Vec::new(),
+                // The placements are in the page's order, so the walk ends with
+                // the page and copies no other state.
                 RecoveryPhase::Flagged => store
-                    .runs
-                    .values()
-                    .filter(|state| {
-                        store.run_shard_map.get(&state.run_key) == Some(&shard_id)
-                            && recovery_needed(state)
-                            && after.is_none_or(|after| state.run_key > after)
-                    })
+                    .run_shard_map
+                    .range((
+                        after.map_or(Bound::Unbounded, Bound::Excluded),
+                        Bound::Unbounded,
+                    ))
+                    .inspect(|_| dispatch_rows::look_at_row())
+                    .filter(|(_, home)| **home == shard_id)
+                    .filter_map(|(run_key, _)| store.runs.get(run_key))
+                    .filter(|state| recovery_needed(state))
+                    .take(limit)
                     .map(|state| (state.run_key, WorkflowState::clone(state)))
                     .collect(),
             };
-            rows.sort_by_key(|(run_key, _)| *run_key);
-            rows.truncate(limit);
             std::future::ready(Ok(rows))
         })
         .await?;
@@ -4397,19 +4407,6 @@ mod tests {
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
         }
-    }
-
-    /// The run map moves every entry when it grows, while it holds the store's
-    /// lock, so an entry must hold a pointer and not the run's state.
-    #[test]
-    fn a_growing_run_map_moves_no_run_state() {
-        fn entry<K, V>(_: &HashMap<K, V>) -> usize {
-            size_of::<(K, V)>()
-        }
-        assert_eq!(
-            entry(&StoreState::default().runs),
-            size_of::<(RunKey, usize)>()
-        );
     }
 
     proptest! {

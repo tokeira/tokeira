@@ -1,5 +1,9 @@
-//! The reads that the runtime repeats while it serves: each costs what it
-//! returns, and answers as a walk over every row would.
+//! Four reads of the in-memory store: the waiting workflow tasks of a queue,
+//! those of an execution home, its sticky ones, and a shard's due timers. Each
+//! answers as a walk over every row would, but looks only at the rows it
+//! returns, and the timer read at the first one that isn't due.
+//!
+//! The reads of waiting activities still walk every row.
 
 use std::num::NonZeroU32;
 
@@ -573,6 +577,26 @@ async fn a_timer_page_costs_what_it_returns() {
         assert_eq!(due.len(), 4);
         let expected = ReadWork {
             rows: 4,
+            digests: 0,
+        };
+        assert_eq!(read_work::take(), expected, "{count} timers wait");
+    }
+}
+
+/// Most scans are of this kind: timers wait, and none is due.
+#[tokio::test]
+async fn a_timer_scan_stops_at_the_first_timer_that_is_not_due() {
+    for count in [FEW, MANY] {
+        let (store, _) = store_with(count).await;
+        read_work::take();
+        let now = OffsetDateTime::UNIX_EPOCH - Duration::seconds(1);
+        let due = store
+            .list_due_timers_for_shard(ShardId(0), now, None, PAGE.get() as usize)
+            .await
+            .unwrap();
+        assert_eq!(due, vec![]);
+        let expected = ReadWork {
+            rows: 1,
             digests: 0,
         };
         assert_eq!(read_work::take(), expected, "{count} timers wait");

@@ -10,7 +10,9 @@
 //! The rows change only through [`WorkflowDispatchRows::insert`] and
 //! [`WorkflowDispatchRows::remove`], so no order can miss a row or keep one
 //! that has gone. A snapshot holds none of this: a restart derives the rows
-//! from the runs, and the orders with them.
+//! from the runs, and the orders with them. That adds three digests and up to
+//! three inserts for each waiting task, a few microseconds, to a restart that
+//! reads every run anyway.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -101,11 +103,14 @@ impl WorkflowDispatchRows {
                 })
                 .and_then(|previous| previous.queue)
                 .unwrap_or_else(|| {
-                    Arc::new(DigestedQueue::new(
-                        row.namespace_id,
-                        &row.routing,
-                        lookup_keys(&row),
-                    ))
+                    let queue =
+                        DigestedQueue::new(row.namespace_id, &row.routing, lookup_keys(&row));
+                    // The rows of a queue share its key. Three digests of 64
+                    // characters in each row would add up with many waiting.
+                    self.queues
+                        .get_key_value(&queue)
+                        .map(|(shared, _)| shared.clone())
+                        .unwrap_or_else(|| Arc::new(queue))
                 })
         });
         if let Some(queue) = &queue {
@@ -261,4 +266,23 @@ fn of_home(
 pub(super) fn look_at_row() {
     #[cfg(test)]
     crate::read_work::row();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{derive_workflow_dispatch, memory::projection_accumulator_tests::fresh_transition};
+
+    #[test]
+    fn the_rows_of_a_queue_share_one_key() {
+        let state = fresh_transition(RunKey(Uuid::from_u128(1))).next_state;
+        let first = derive_workflow_dispatch(&state, ShardId(0)).unwrap();
+        let mut second = first.clone();
+        second.incarnation.run_key = RunKey(Uuid::from_u128(2));
+        let runs = [first.incarnation.run_key, second.incarnation.run_key];
+        let rows = WorkflowDispatchRows::from_iter([first, second]);
+        assert_eq!(rows.queues.len(), 1, "both wait in one queue");
+        let key = |run: &RunKey| rows.rows[run].queue.as_ref().unwrap();
+        assert!(Arc::ptr_eq(key(&runs[0]), key(&runs[1])));
+    }
 }

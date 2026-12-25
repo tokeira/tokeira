@@ -814,7 +814,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       (create and update) and `prop_schedule_describe_resolution` pin the rule.
       `TestScheduleCHASM/TestDescribeCatchupWindowAfterCreateAndUpdate/zero` and
       `TestScheduleCHASM/TestDescribeCatchupWindowAfterCreateAndUpdate/negative`
-      are Registry_Skips with the reason "v1.32.0's default scheduler raises the
+      need Registry_Skips with the reason "v1.32.0's default scheduler raises the
       window to 10 s".
     - _Requirements: 15.3_
   - [x] 26.2 Search a schedule's next times to the end of 2100
@@ -937,7 +937,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `schedule_attributes_are_null_for_every_schedule` and
       `prop_schedule_id_filter_algebra`, now with `NOT`, pin it.
       `TestScheduleCHASM/TestStateSizeBytesReported`,
-      `TestScheduleNextActionTimeVisibility` and `TestScheduleCountsVisibility` are
+      `TestScheduleNextActionTimeVisibility` and `TestScheduleCountsVisibility` need
       Registry_Skips with the reason "v1.32.0's default scheduler does not publish
       it".
     - _Requirements: 14.2, 15.4_
@@ -1523,8 +1523,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `a_schedule_whose_zone_nobody_knows_takes_only_requests` and
       `a_definition_changes_while_nobody_knows_the_zone`. When it is left and taken:
       `an_offer_lasts_until_nobody_has_touched_the_schedule_for_five_seconds`,
-      `many_schedules_in_an_unknown_zone_take_their_requests` and
-      `requests_dont_keep_a_schedule_in_an_unknown_zone_waiting`. Once a node knows the zone:
+      `many_schedules_in_an_unknown_zone_take_their_requests`,
+      `requests_dont_keep_a_schedule_in_an_unknown_zone_waiting` and
+      `an_offer_ends_when_the_node_finds_the_zone`. Once a node knows the zone:
       `a_list_shows_the_next_times_again_once_a_node_knows_the_zone` and
       `a_time_soon_after_a_node_without_the_zone_is_on_time`. At the edge,
       `describe_says_why_a_schedule_takes_no_actions`.
@@ -1539,7 +1540,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `a_file_of_changes_that_change_nothing_is_searched_quickly`,
       `prop_a_file_says_what_the_clock_shows`,
       `prop_a_change_to_the_same_offset_moves_no_time` and
-      `prop_a_search_moves_on_in_any_file` check the reader.
+      `prop_a_search_moves_on_in_any_file` check the reader. A spec and its copies read
+      their file once (`copies_of_a_file_are_read_once`).
     - _Requirements: 31.34_
 
 ## Task Dependency Graph

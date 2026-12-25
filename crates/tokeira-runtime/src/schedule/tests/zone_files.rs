@@ -81,7 +81,7 @@ pub(super) fn zone_file(rule: &str) -> Vec<u8> {
 
 fn read(data: &[u8]) -> TimeZone {
     let spec = ScheduleSpec {
-        timezone_data: data.into(),
+        timezone_data: data.to_vec().into(),
         ..ScheduleSpec::default()
     };
     spec.zone().expect("a zone file")

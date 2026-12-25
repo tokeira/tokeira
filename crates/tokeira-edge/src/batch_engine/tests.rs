@@ -16,6 +16,7 @@ use tokeira_runtime::{
 use tokeira_storage::{
     BatchCursor, BatchOperationKey, BatchOperationRecord, BatchOperationRepository, InMemoryStore,
     LeaseAfterWrite, LeaseClaim, NewBatchOperation, RecordWrite, StoredBatchRequest,
+    test_hooks::{StoreFault, repository::backend_fault},
 };
 use tokeira_types::{EventPrincipal, NamespaceId, ShardEpoch, ShardId};
 use tokio_util::sync::CancellationToken;
@@ -76,7 +77,7 @@ fn update_options() -> BatchOperationParams {
     BatchOperationParams::UpdateWorkflowExecutionOptions {
         identity: "op".to_owned(),
         versioning_override: tokeira_kernel::VersioningOverrideChange::Unchanged,
-        priority: tokeira_runtime::BatchPriorityChange::Unchanged,
+        priority: tokeira_kernel::FieldChange::Unchanged,
         faults: BatchOptionsFaults::default(),
     }
 }
@@ -210,11 +211,16 @@ async fn only_the_frontend_client_retries_an_internal_answer() {
     }
 }
 
-/// While no node answers for a target's workflow, its shard may be moving. One attempt
-/// then goes on looking for the owner, whatever the operation.
+/// While no node answers for a target's workflow, its shard may be moving, and while the
+/// store doesn't answer, nobody can change the workflow. Neither says anything about the
+/// target, so one attempt goes on until one of them does, whatever the operation.
 #[tokio::test(start_paused = true)]
-async fn an_attempt_looks_for_an_owner_until_its_deadline() {
-    let away: [fn() -> EdgeError; 2] = [
+async fn an_attempt_waits_for_an_owner_and_the_store_until_its_deadline() {
+    let away: [fn() -> EdgeError; 3] = [
+        || {
+            let lost = backend_fault::<()>(StoreFault::TimeoutBeforeApply);
+            lost.expect_err("a fault").into()
+        },
         || EdgeError::RemoteRouteUnsupported {
             target: "dead:7233".to_owned(),
         },

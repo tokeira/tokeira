@@ -83,7 +83,7 @@ dependency then cost. Run the rows in table order. Their numbers stay fixed so t
 
 | # | Suite | Exercises |
 |---|-------|-----------|
-| 30 | `TestScheduleV1`, `TestScheduleCHASM` | Schedule creation, description, updates, patches, deletion, listing and calendar/cron round-trips in both modes (`v132-lifecycle-fidelity`). 45 / 0 / 1 / 0 and 58 / 0 / 10 / 0. |
+| 30 | `TestScheduleV1`, `TestScheduleCHASM` | Schedule creation, description, updates, patches, deletion, listing and calendar/cron round-trips in both modes (`v132-lifecycle-fidelity`). 45 / 0 / 1 / 0 and 51 / 7 / 10 / 0. The [seven failures](conformance.md#the-default-schedulers-answers) expect the CHASM scheduler. |
 | 31 | `TestLinksTestSuite` | Event links, including seven signal-with-start cases. 12 / 0 / 0 / 0. |
 | 32 | `TestCallbacksSuiteHSM`, `TestCallbacksSuiteCHASM` | Completion callback admission and delivery (`v132-nexus`). Each mode excludes one token migration case. 11 / 0 / 0 / 0 each. |
 
@@ -159,7 +159,7 @@ before they start.
 | 53 | `TestNexusStandaloneTestSuite` | List and count reject unknown namespaces with standalone operations disabled (`v132-nexus`). The registry accounts for 41 reported skips and 15 exclusions before startup. 2 / 0 / 41 / 0. |
 | 54 | `TestMirroredIncludeExcludeSpec`, `TestMirroredIncludeExcludeSpecOnUpdate` | Matching-time limits with identical include and exclude calendars on create and update (`v132-lifecycle-fidelity`). 1 / 0 / 0 / 0 and 1 / 0 / 0 / 0. |
 | 55 | `TestScheduleFarFutureActionTimes`, `TestScheduleManyCalendars` | Calendar limits and distant action times (`v132-lifecycle-fidelity`). 1 / 0 / 0 / 0 and 1 / 0 / 0 / 0. |
-| 56 | `TestScheduleCountsVisibility`, `TestScheduleNextActionTimeVisibility` | Filtering by schedule counts and next action time (`v132-lifecycle-fidelity`). 1 / 0 / 0 / 0 and 1 / 0 / 0 / 0. |
+| 56 | `TestScheduleCountsVisibility`, `TestScheduleNextActionTimeVisibility` | Filtering by schedule counts and next action time (`v132-lifecycle-fidelity`). 0 / 1 / 0 / 0 and 0 / 1 / 0 / 0: v1.32.0's default scheduler [doesn't publish](conformance.md#the-default-schedulers-answers) these attributes. |
 | 57 | `TestScheduleCHASMWorkflowPauseInteraction`, `TestScheduleV1WorkflowPauseInteraction` | Schedule interaction with paused workflows in both scheduler modes (`v132-lifecycle-fidelity`). The registry excludes both entrypoints before they start. |
 | 58 | `TestTimeSkippingFastForwardFunctionalSuite` | Fast-forwarding a workflow clock (`v132-gated-surfaces`). |
 

@@ -2120,7 +2120,7 @@ whose next time is further away rests for at most a day, less a part of an hour 
 on its key, so that schedules don't all look together. Such a look claims the schedule, finds
 nothing to do and releases it. It writes only the lease and the next look.
 
-Four cases are accepted:
+Six cases are accepted:
 
 - A time that newer data moves forward can run at its old wake, so late by the change, if no
   node looks at the schedule before that.
@@ -2136,6 +2136,20 @@ Four cases are accepted:
   at 09:30 UTC, and only times shown between 10:00 and 11:00 are allowed. Newer data moves the
   start of summer time from 29 to 15 March. The runs of 18 and 25 March are then left out,
   unless something else makes a node search before them.
+- A reading ends at the next start and doesn't say which clock changes the earlier data had
+  after that. If newer data arrives during a long outage that spans such a change, the instant
+  at which a missed time would have come by the earlier data can be an hour off. It still has
+  one turn, but its catchup window counts from the wrong instant: with a short one, the time
+  may run although it should count as missed, or the reverse. No later change is stored, and
+  both ways to guess it, to keep the last offset or to shift by the difference of the two
+  readings, are wrong for some data.
+- A node that doesn't know a schedule's zone leaves it to the others for five seconds (see
+  below). If the store fails for every node just then, these seconds pass although nobody could
+  look, and that node can be the first to take the schedule afterwards. It handles the requests
+  that wait and leaves the times alone, and a node that knows the zone finds them within a
+  minute. Only if a pause, an unpause or an update waits are the times before it passed over.
+  The node's own failed looks don't tell it whether the others could look, and with longer
+  waits every request to a schedule whose zone nobody knows would take longer too.
 
 *A zone that a node doesn't know.* A zone's name can be newer than a node's data, or no longer
 be in it. Such a node must not touch what is stored about the times, because it can't tell

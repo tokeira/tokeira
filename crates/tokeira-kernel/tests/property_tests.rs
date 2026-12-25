@@ -33,9 +33,9 @@ use tokeira_kernel::{
     NexusOperationResolvedRequest, NexusResolution, NexusTimeoutType, ParentClosePolicy,
     PauseActivityRequest, PauseInfo, PauseWorkflowRequest, PendingExternalCancel,
     PendingExternalSignal, PendingNexusOperation, PendingUpdate, PendingWorkflowTask, Priority,
-    Reject, ReplayContext, RequestDedupeOp, ResetActivityRequest, ResetRequest, RetryContinuation,
-    RetryState, SignalRequest, StartRequest, StartWorkflowTaskRequest, TerminateRequest,
-    TimerDueRequest, TimerOp, TimerState, Transition, UnpauseActivityRequest,
+    PriorityPatch, Reject, ReplayContext, RequestDedupeOp, ResetActivityRequest, ResetRequest,
+    RetryContinuation, RetryState, SignalRequest, StartRequest, StartWorkflowTaskRequest,
+    TerminateRequest, TimerDueRequest, TimerOp, TimerState, Transition, UnpauseActivityRequest,
     UnpauseWorkflowRequest, UpdateActivityOptionsRequest, UpdateExecutionOptionsRequest,
     UpdateProtocolBody, UpdateRequest, UserMetadata, VersionTarget, VersioningBehavior,
     VersioningOverride, VersioningOverrideChange, WorkerDeploymentVersionRef, WorkerVersionStamp,
@@ -4997,7 +4997,7 @@ proptest! {
     }
 }
 
-fn workflow_priority_update(priority: Priority, now: OffsetDateTime) -> Command {
+fn workflow_priority_update(priority: impl Into<PriorityPatch>, now: OffsetDateTime) -> Command {
     Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
         versioning_override: VersioningOverrideChange::Unchanged,
         completion_callbacks: FieldChange::Unchanged,
@@ -5006,7 +5006,7 @@ fn workflow_priority_update(priority: Priority, now: OffsetDateTime) -> Command 
         attached_request_id: None,
         request: request_context("priority-update", now),
         now,
-        priority: FieldChange::Set(priority),
+        priority: FieldChange::Set(priority.into()),
         completion_callback_limit: None,
     })
 }
@@ -5234,6 +5234,41 @@ proptest! {
                 "old logical sequence must be stale"
             );
         }
+    }
+
+    // A workflow Priority patch changes the fields that it names and no other,
+    // whatever the run held when the client sent it.
+    #[test]
+    fn property_workflow_priority_patch_keeps_the_other_fields(
+        current in arb_priority(),
+        other in arb_priority_value(),
+        named in any::<(bool, bool, bool)>(),
+    ) {
+        let now = fixed_now();
+        let mut state = make_open_state(now);
+        state.priority = current.clone();
+        let patch = PriorityPatch {
+            priority_key: named.0.then_some(other.priority_key),
+            fairness_key: named.1.then(|| other.fairness_key.clone()),
+            fairness_weight: named.2.then_some(other.fairness_weight),
+        };
+        let before = current.clone().unwrap_or(Priority {
+            priority_key: 0,
+            fairness_key: String::new(),
+            fairness_weight: 0.0,
+        });
+        let expected = Priority {
+            priority_key: if named.0 { other.priority_key } else { before.priority_key },
+            fairness_key: if named.1 { other.fairness_key } else { before.fairness_key },
+            fairness_weight: if named.2 { other.fairness_weight } else { before.fairness_weight },
+        };
+
+        let transition = kernel()
+            .apply(LoadedRun::Existing(state), workflow_priority_update(patch, now))
+            .unwrap();
+
+        prop_assert_eq!(transition.is_noop(), current.as_ref() == Some(&expected));
+        prop_assert_eq!(transition.next_state.priority, Some(expected));
     }
 
     // Feature: task-queue-priority-fairness, Property 12

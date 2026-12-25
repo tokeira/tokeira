@@ -33,16 +33,17 @@ use crate::{
         NexusCancellationAttemptOutcome, NexusCancellationAttemptedRequest,
         NexusCancellationRetryRequest, NexusCompletionOutcome, NexusOperationResolvedRequest,
         NexusOperationRetryRequest, NexusResolution, PauseActivityRequest, PauseWorkflowRequest,
-        ResetActivityRequest, ResetRequest, ResetStickyRequest, RetryContinuation, RetryState,
-        ScheduleQueryTaskRequest, SearchAttributeSizes, SearchAttributesPatch, SignalRequest,
-        SignalWithStartRequest, StartAndUpdateRequest, StartRequest, StartWorkflowTaskRequest,
-        TerminateOnWorkflowTaskFailedRequest, TerminateRequest, TimerDueRequest,
-        UnpauseActivityRequest, UnpauseWorkflowRequest, UpdateActivityOptionsRequest,
-        UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest, VersioningOverrideChange,
-        WorkerVersionStamp, WorkflowCommand, WorkflowExecutionTimedOutRequest,
-        WorkflowStartDelayElapsedRequest, WorkflowTaskCompletedRequest,
-        WorkflowTaskCompletionLimits, WorkflowTaskFailedCause, WorkflowTaskFailedRequest,
-        WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType, WorkflowTaskWorkerVersion,
+        PriorityPatch, ResetActivityRequest, ResetRequest, ResetStickyRequest, RetryContinuation,
+        RetryState, ScheduleQueryTaskRequest, SearchAttributeSizes, SearchAttributesPatch,
+        SignalRequest, SignalWithStartRequest, StartAndUpdateRequest, StartRequest,
+        StartWorkflowTaskRequest, TerminateOnWorkflowTaskFailedRequest, TerminateRequest,
+        TimerDueRequest, UnpauseActivityRequest, UnpauseWorkflowRequest,
+        UpdateActivityOptionsRequest, UpdateExecutionOptionsRequest, UpdateProtocolBody,
+        UpdateRequest, VersioningOverrideChange, WorkerVersionStamp, WorkflowCommand,
+        WorkflowExecutionTimedOutRequest, WorkflowStartDelayElapsedRequest,
+        WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits, WorkflowTaskFailedCause,
+        WorkflowTaskFailedRequest, WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType,
+        WorkflowTaskWorkerVersion,
     },
     event::{
         ActivityResolution, AdmittedUpdateRequest, HistoryEvent, HistoryEventKind,
@@ -11700,21 +11701,28 @@ impl TransitionBuilder {
     }
 }
 
-/// Reduce a value-equivalent workflow Priority patch to an event-free no-op.
+/// Merge the selected Priority fields into the state loaded for this transition,
+/// and reduce a value-equivalent change to an event-free no-op.
 ///
-/// `MergeAndApply` in v1.31.0 authors no options-updated event when the merged
-/// value equals mutable state
-/// (`service/history/api/updateworkflowoptions/api.go @ v1.31.0`).
+/// `MergeAndApply` authors no options-updated event when the merged value equals
+/// mutable state (`service/history/api/updateworkflowoptions/api.go:142-161
+/// @ v1.32.0`).
 fn resolve_priority_change(
     state: &WorkflowState,
-    change: FieldChange<crate::state::Priority>,
+    change: FieldChange<PriorityPatch>,
 ) -> FieldChange<crate::state::Priority> {
+    let current = state.priority.as_ref();
     match change {
-        FieldChange::Set(value) if state.priority.as_ref() == Some(&value) => {
-            FieldChange::Unchanged
+        FieldChange::Set(patch) => {
+            let merged = patch.applied_to(current);
+            if current == Some(&merged) {
+                FieldChange::Unchanged
+            } else {
+                FieldChange::Set(merged)
+            }
         }
-        FieldChange::Clear if state.priority.is_none() => FieldChange::Unchanged,
-        other => other,
+        FieldChange::Clear if current.is_some() => FieldChange::Clear,
+        FieldChange::Clear | FieldChange::Unchanged => FieldChange::Unchanged,
     }
 }
 

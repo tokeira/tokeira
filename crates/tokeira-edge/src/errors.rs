@@ -295,6 +295,13 @@ pub enum EdgeError {
     #[error("service unavailable: {0}")]
     ServiceUnavailable(String),
 
+    /// The database didn't answer, so whether the call took effect isn't known. UNAVAILABLE,
+    /// as the stores of v1.32.0 turn a failed database call into that status
+    /// (`common/persistence/sql/common.go:52-80, 128-137 @ v1.32.0`). A variant of its own
+    /// lets a batch wait for the database as it waits for a workflow's owner.
+    #[error("{0}")]
+    StoreUnavailable(String),
+
     #[error(
         "not shard owner for bundle {bundle_id:?}: current_epoch={current_epoch:?}, current_owner={current_owner_node_id:?}"
     )]
@@ -316,8 +323,8 @@ pub type EdgeResult<T> = Result<T, EdgeError>;
 impl EdgeError {
     /// The error for a failed database read.
     ///
-    /// An unclassified failure becomes UNAVAILABLE, which the caller can retry,
-    /// and takes the prefix that says what was read. Every other error keeps its
+    /// An unclassified failure or an outage becomes UNAVAILABLE, which the caller can
+    /// retry, and takes the prefix that says what was read. Every other error keeps its
     /// status, as an admission limit keeps RESOURCE_EXHAUSTED.
     ///
     /// For a visibility read the prefix names the SQL operation. Search attribute
@@ -328,7 +335,9 @@ impl EdgeError {
     /// common/persistence/persistence_rate_limited_clients.go:24-28 @ v1.32.0).
     pub(crate) fn failed_read(error: anyhow::Error, prefix: &str) -> Self {
         match Self::from(error) {
-            Self::Internal(message) => Self::ServiceUnavailable(format!("{prefix}: {message}")),
+            Self::Internal(message) | Self::StoreUnavailable(message) => {
+                Self::ServiceUnavailable(format!("{prefix}: {message}"))
+            }
             classified => classified,
         }
     }
@@ -372,8 +381,9 @@ impl EdgeError {
             EdgeError::NamespaceAlreadyExists(_) => StatusCode::CONFLICT,
             EdgeError::TooManyLongPolls => StatusCode::TOO_MANY_REQUESTS,
             EdgeError::RemoteRouteUnsupported { .. } => StatusCode::BAD_GATEWAY,
-            EdgeError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            EdgeError::NotShardOwner { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            EdgeError::ServiceUnavailable(_)
+            | EdgeError::StoreUnavailable(_)
+            | EdgeError::NotShardOwner { .. } => StatusCode::SERVICE_UNAVAILABLE,
             EdgeError::FailedPrecondition(_) => StatusCode::PRECONDITION_FAILED,
             EdgeError::ForwardedStatus(status) => match status.code() {
                 tonic::Code::Unauthenticated => StatusCode::UNAUTHORIZED,
@@ -427,6 +437,7 @@ impl EdgeError {
             EdgeError::TooManyLongPolls => "too_many_long_polls",
             EdgeError::RemoteRouteUnsupported { .. } => "remote_route_unsupported",
             EdgeError::ServiceUnavailable(_) => "service_unavailable",
+            EdgeError::StoreUnavailable(_) => "store_unavailable",
             EdgeError::NotShardOwner { .. } => "not_shard_owner",
             EdgeError::FailedPrecondition(_) => "failed_precondition",
             EdgeError::ForwardedStatus(_) => "forwarded_status",
@@ -447,7 +458,9 @@ impl From<anyhow::Error> for EdgeError {
         let value = match value.downcast::<tokeira_projection::AttributeLookupError>() {
             Ok(provider) => {
                 return match Self::from(provider.0) {
-                    Self::Internal(message) => Self::ServiceUnavailable(message),
+                    Self::Internal(message) | Self::StoreUnavailable(message) => {
+                        Self::ServiceUnavailable(message)
+                    }
                     classified => classified,
                 };
             }
@@ -874,6 +887,8 @@ impl From<anyhow::Error> for EdgeError {
                     || message.contains("workflow is not paused")
                 {
                     Self::FailedPrecondition(message)
+                } else if tokeira_storage::is_store_outage(&value) {
+                    Self::StoreUnavailable(message)
                 } else {
                     Self::Internal(message)
                 }
@@ -1039,6 +1054,22 @@ mod tests {
             EdgeError::from(error),
             EdgeError::PersistenceLimitExceeded
         ));
+    }
+
+    // The stores of v1.32.0 turn such an error into UNAVAILABLE
+    // (common/persistence/sql/common.go:55,74,78,136 @ v1.32.0).
+    #[test]
+    fn a_store_that_doesnt_answer_is_unavailable() {
+        use tokeira_storage::test_hooks::{StoreFault, repository::backend_fault};
+        for fault in [
+            StoreFault::SerializationConflict,
+            StoreFault::TimeoutBeforeApply,
+            StoreFault::AmbiguousAfterApply,
+        ] {
+            let error = backend_fault::<()>(fault).unwrap_err();
+            let status = tonic::Status::from(EdgeError::from(error.context("loading the run")));
+            assert_eq!(status.code(), tonic::Code::Unavailable, "{fault:?}");
+        }
     }
 
     #[test]

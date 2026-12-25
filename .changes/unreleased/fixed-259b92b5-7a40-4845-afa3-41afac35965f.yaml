@@ -1,0 +1,5 @@
+kind: fixed
+body: A batch operation on a workflow listed without a run ID acts on its current run, resets and deletes a closed one too, and follows it to a new run, as v1.32.0 does.
+time: 2026-12-25T14:00:00+00:00
+custom:
+    Slice: 259b92b5-7a40-4845-afa3-41afac35965f

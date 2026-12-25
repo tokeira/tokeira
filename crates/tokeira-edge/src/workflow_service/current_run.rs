@@ -11,11 +11,19 @@
 use std::time::Duration;
 
 use tokeira_kernel::{LoadedRun, Reject, WorkflowState};
-use tokeira_runtime::{CurrentRunChanged, ResetPublicationConflict, lane::KernelRejected};
-use tokeira_types::{RunKey, WorkflowId};
+use tokeira_runtime::{
+    CurrentRunChanged, ResetPublicationConflict, WorkflowExecutionRef, lane::KernelRejected,
+    resolve_published_run,
+};
+use tokeira_types::{ExecutionRef, NamespaceId, RunId, RunKey, WorkflowId};
 use uuid::Uuid;
 
-use super::{EdgeError, EdgeResult, WorkflowService, missing_execution, parse_request_run_id};
+use super::{
+    BatchDispatchContext, DeleteWorkflowRequest, EdgeError, EdgeResult, FRONTEND_INVALID_RUN_ID,
+    WorkflowDeletion, WorkflowDeletionNotFound, WorkflowService, missing_execution,
+    parse_request_run_id, validated_run_id,
+};
+use crate::routing::ensure_local;
 
 /// Keep a closed refusal distinct until the pointer check. Other refusals
 /// can share its public status and text without permitting another attempt.
@@ -65,11 +73,45 @@ pub(super) struct RunTarget<'a> {
     /// A resolved explicit ID stays pinned, even on a closed run.
     pub(super) current: bool,
     service: &'a WorkflowService,
+    namespace_id: NamespaceId,
     namespace: &'a str,
     workflow_id: &'a str,
 }
 
 impl RunTarget<'_> {
+    /// The run's state. A closed run is checked as [`Self::confirm_closed`] checks it.
+    pub(super) async fn load(self) -> Result<WorkflowState, AttemptError> {
+        let LoadedRun::Existing(state) = self.service.repo.load_run(self.key).await? else {
+            let missing = missing_execution(self.namespace, self.workflow_id, None);
+            return Err(AttemptError::Missing(missing));
+        };
+        if !state.is_open() {
+            self.confirm_closed().await?;
+        }
+        Ok(state)
+    }
+
+    /// Delete the run. Without a run ID, only while it is the workflow's current one.
+    pub(super) async fn delete(
+        self,
+        request: DeleteWorkflowRequest,
+    ) -> Result<WorkflowDeletion, AttemptError> {
+        let runtime = &self.service.runtime;
+        let result = if self.current {
+            runtime.delete_current_workflow(self.key, request).await
+        } else {
+            runtime.delete_workflow(self.key, request).await
+        };
+        result.map_err(|error| {
+            AttemptError::runtime(error, |error| {
+                if error.is::<WorkflowDeletionNotFound>() {
+                    return missing_execution(self.namespace, self.workflow_id, None);
+                }
+                EdgeError::from(error)
+            })
+        })
+    }
+
     /// A size refusal commits the close and reservation before publication.
     /// Even a successful no-op on the predecessor would lose a cancel here
     /// (service/history/api/consistency_checker.go:257-272 @ v1.32.0).
@@ -77,11 +119,11 @@ impl RunTarget<'_> {
         if !self.current {
             return Ok(());
         }
-        let namespace_id = self.service.resolve_namespace_id(self.namespace).await?;
+        let workflow_id = WorkflowId(self.workflow_id.to_owned());
         let current = self
             .service
             .repo
-            .lookup_run(namespace_id, &WorkflowId(self.workflow_id.to_owned()), None)
+            .lookup_run(self.namespace_id, &workflow_id, None)
             .await?
             .map(|run| run.current())
             .ok_or_else(|| EdgeError::WorkflowNotFound {
@@ -123,34 +165,79 @@ impl WorkflowService {
         apply: impl Fn(RunTarget<'a>) -> F + Sync,
     ) -> EdgeResult<(RunKey, T)> {
         let run_id = parse_request_run_id(run_id)?;
+        let namespace = (self.resolve_namespace_id(namespace).await?, namespace);
+        self.with_run_in(namespace, workflow_id, run_id, apply)
+            .await
+    }
+
+    /// [`Self::with_run`] for one target of a batch, on the node that owns the workflow.
+    ///
+    /// v1.32.0's batcher sends each listed ID, unchecked, through the frontend call for
+    /// the item. That call validates it, and follows a target without one, as any client's
+    /// (`service/worker/batcher/activities.go:255-300, 680-791 @ v1.32.0`). The batch keeps
+    /// only the item's outcome, and every refusing layer answers INVALID_ARGUMENT, so one
+    /// text serves.
+    pub(super) async fn with_batch_run<
+        'a,
+        T: Send,
+        F: Future<Output = Result<T, AttemptError>> + Send,
+    >(
+        &'a self,
+        ctx: &'a BatchDispatchContext,
+        target: &'a WorkflowExecutionRef,
+        apply: impl Fn(RunTarget<'a>) -> F + Sync,
+    ) -> EdgeResult<(RunKey, T)> {
+        let workflow_id = target.workflow_id.as_str();
+        ensure_local(
+            self.router
+                .route_workflow(ctx.namespace_id, workflow_id)
+                .await?,
+        )?;
+        let run_id = target
+            .run_id
+            .as_deref()
+            .map(|run_id| validated_run_id(run_id, FRONTEND_INVALID_RUN_ID))
+            .transpose()?;
+        let namespace = (ctx.namespace_id, ctx.namespace_name.as_str());
+        self.with_run_in(namespace, workflow_id, run_id, apply)
+            .await
+    }
+
+    async fn with_run_in<'a, T: Send, F: Future<Output = Result<T, AttemptError>> + Send>(
+        &'a self,
+        (namespace_id, namespace): (NamespaceId, &'a str),
+        workflow_id: &'a str,
+        run_id: Option<RunId>,
+        apply: impl Fn(RunTarget<'a>) -> F + Sync,
+    ) -> EdgeResult<(RunKey, T)> {
         self.retry_moved(|| async {
+            let execution = ExecutionRef {
+                namespace_id,
+                workflow_id: WorkflowId(workflow_id.to_owned()),
+                run_id,
+            };
             // An explicit ID goes straight to the named lease, even if closed
             // (service/history/api/consistency_checker.go:187-198,236-272 @ v1.32.0).
             let key = if run_id.is_some() {
-                self.resolve_parsed_execution_run_key(namespace, workflow_id, run_id)
-                    .await?
+                resolve_published_run(self.repo.as_ref(), &execution).await?
             } else {
                 // A lease checks for a move only after observing closure.
                 // An open run can still admit a fenced transition directly.
                 self.repo
-                    .find_latest_run(
-                        self.resolve_namespace_id(namespace).await?,
-                        &WorkflowId(workflow_id.to_owned()),
-                    )
+                    .find_latest_run(namespace_id, &execution.workflow_id)
                     .await?
-                    .ok_or_else(|| EdgeError::WorkflowNotFound {
-                        namespace: namespace.to_owned(),
-                        workflow_id: workflow_id.to_owned(),
-                    })?
             };
             let target = RunTarget {
-                key,
+                key: key.ok_or_else(|| missing_execution(namespace, workflow_id, run_id))?,
                 current: run_id.is_none(),
                 service: self,
+                namespace_id,
                 namespace,
                 workflow_id,
             };
-            match apply(target).await {
+            // Boxed, so that the three retry layers don't carry the attempt through their
+            // own frames. In a debug build, a reset would then overflow a thread's 2 MiB.
+            match Box::pin(apply(target)).await {
                 Err(AttemptError::Closed(error)) => {
                     target.confirm_closed().await?;
                     Err(AttemptError::Failed(error))
@@ -162,7 +249,7 @@ impl WorkflowService {
                 Err(AttemptError::Missing(_)) => {
                     Err(missing_execution(namespace, workflow_id, run_id).into())
                 }
-                result => result.map(|value| (key, value)),
+                result => result.map(|value| (target.key, value)),
             }
         })
         .await
@@ -179,16 +266,7 @@ impl WorkflowService {
         run_id: Option<&str>,
     ) -> EdgeResult<WorkflowState> {
         let (_, state) = self
-            .with_run(namespace, workflow_id, run_id, |target| async move {
-                let LoadedRun::Existing(state) = self.repo.load_run(target.key).await? else {
-                    let missing = missing_execution(namespace, workflow_id, None);
-                    return Err(AttemptError::Missing(missing));
-                };
-                if !state.is_open() {
-                    target.confirm_closed().await?;
-                }
-                Ok(state)
-            })
+            .with_run(namespace, workflow_id, run_id, RunTarget::load)
             .await?;
         Ok(state)
     }

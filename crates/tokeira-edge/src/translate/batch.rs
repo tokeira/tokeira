@@ -454,29 +454,7 @@ pub fn start_batch_request_to_edge(
                 merge: update.merge_fault,
             };
             let versioning_override = kernel_override_change(update.versioning_override);
-            let priority = match update.priority {
-                crate::translate::PriorityChange::Unchanged => {
-                    tokeira_runtime::BatchPriorityChange::Unchanged
-                }
-                crate::translate::PriorityChange::Replace(priority) => {
-                    tokeira_runtime::BatchPriorityChange::Replace(priority.map(|priority| {
-                        tokeira_kernel::Priority {
-                            priority_key: priority.priority_key,
-                            fairness_key: priority.fairness_key,
-                            fairness_weight: priority.fairness_weight,
-                        }
-                    }))
-                }
-                crate::translate::PriorityChange::Patch {
-                    priority_key,
-                    fairness_key,
-                    fairness_weight,
-                } => tokeira_runtime::BatchPriorityChange::Patch {
-                    priority_key,
-                    fairness_key,
-                    fairness_weight,
-                },
-            };
+            let priority = crate::translate::to_internal::priority_change_to_kernel(update.priority);
             (
                 BatchOperationType::UpdateWorkflowExecutionOptions,
                 BatchOperationParams::UpdateWorkflowExecutionOptions {

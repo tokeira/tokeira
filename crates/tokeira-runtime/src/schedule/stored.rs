@@ -4,8 +4,6 @@
 //! that wrote them. Each conversion takes its value apart field by field, so that a new
 //! field doesn't compile until it has a place on both sides.
 
-use std::sync::Arc;
-
 use time::OffsetDateTime;
 use tokeira_storage::schedule::{self as stored, LargeValue, StoredSchedule};
 use tokeira_types::{Memo, SearchAttributes, WorkflowType};
@@ -89,7 +87,7 @@ fn listed_spec(spec: &ScheduleSpec) -> ScheduleSpec {
         end_time: spec.end_time,
         jitter: spec.jitter,
         timezone_name: spec.timezone_name.clone(),
-        timezone_data: Arc::default(),
+        timezone_data: Default::default(),
     }
 }
 
@@ -766,7 +764,7 @@ impl From<&stored::ScheduleSpec> for ScheduleSpec {
             end_time: *end_time,
             jitter: *jitter,
             timezone_name: timezone_name.clone(),
-            timezone_data: timezone_data.as_slice().into(),
+            timezone_data: timezone_data.clone().into(),
         }
     }
 }

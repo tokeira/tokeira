@@ -1728,7 +1728,8 @@ pub enum BatchTargetOutcome {
     /// Done, or there was nothing left to do it to.
     Applied = 1,
     Refused = 2,
-    /// The receiver doesn't own the workflow. It never passes the call on.
+    /// The receiver doesn't own the workflow, or its database didn't answer. It never passes
+    /// the call on.
     NotOwner = 3,
     /// The caller no longer works the batch, or the batch is over.
     NotWorked = 4,

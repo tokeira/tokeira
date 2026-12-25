@@ -173,13 +173,13 @@ impl BatchClient {
     /// answer scoped to the system (`IsServiceClientTransientError`,
     /// `common/util.go:204-209, 338-374 @ v1.32.0`); a refusal scoped to the
     /// namespace, such as a busy workflow, reaches the batcher at once. Both
-    /// retry a call that no owner of the target's shard answered
-    /// (`is_without_owner`).
+    /// retry a call that nothing answered ([`EdgeError::is_passing_outage`]).
     pub(crate) fn retries(self, error: &EdgeError) -> bool {
         match error {
             EdgeError::LaneOverloaded(_)
             | EdgeError::PersistenceLimitExceeded
             | EdgeError::ServiceUnavailable(_)
+            | EdgeError::StoreUnavailable(_)
             | EdgeError::RemoteRouteUnsupported { .. }
             | EdgeError::NotShardOwner { .. } => true,
             EdgeError::ForwardedStatus(status) => match status.code() {
@@ -198,20 +198,25 @@ impl BatchClient {
     }
 }
 
-/// Whether no node answered for the target's workflow, because its shard has no owner
-/// or its owner can't be reached.
-///
-/// When a node dies, its shards belong to nobody until their leases lapse, 30 seconds
-/// after the last renewal. The frontend client's one retry would spend all 51 attempts
-/// in about 10 seconds, and every workflow of that node would count as a failure. So an
-/// attempt goes on looking for the owner, with the SDK's waits, whatever the operation.
-/// v1.32.0 also gives such a call longer: its history client, its frontend and the
-/// batcher's client each repeat it (`common/util.go:42-53, 338-374 @ v1.32.0`).
-fn is_without_owner(error: &EdgeError) -> bool {
-    matches!(
-        error,
-        EdgeError::RemoteRouteUnsupported { .. } | EdgeError::NotShardOwner { .. }
-    )
+impl EdgeError {
+    /// Whether nothing answered for a batch's target: its shard has no owner, its owner
+    /// can't be reached, or the database didn't answer.
+    ///
+    /// When a node dies, its shards belong to nobody until their leases lapse, 30 seconds
+    /// after the last renewal, and a database that changes over is away for seconds. The
+    /// frontend client's one retry would spend all 51 attempts in about 10 seconds, and
+    /// every workflow that the outage touches would count as a failure. So an attempt goes
+    /// on asking, with the SDK's waits, whatever the operation. v1.32.0 also gives such a
+    /// call longer: its history client, its frontend and the batcher's client each repeat
+    /// it (`common/util.go:42-53, 338-374 @ v1.32.0`).
+    pub(crate) fn is_passing_outage(&self) -> bool {
+        matches!(
+            self,
+            EdgeError::RemoteRouteUnsupported { .. }
+                | EdgeError::NotShardOwner { .. }
+                | EdgeError::StoreUnavailable(_)
+        )
+    }
 }
 
 /// Make one attempt's call, retrying a load refusal as `client` would, until
@@ -260,14 +265,14 @@ where
         let Some(result) = call(deadline).await else {
             continue;
         };
-        let without_owner = match &result {
+        let passing = match &result {
             Err(BatchTargetError::Failed(error)) if client.retries(error) => {
-                is_without_owner(error)
+                error.is_passing_outage()
             }
             _ => return Some(result),
         };
         retries += 1;
-        let wait = if without_owner || client == BatchClient::Sdk {
+        let wait = if passing || client == BatchClient::Sdk {
             CLIENT_RETRY_INITIAL_INTERVAL
                 .saturating_mul(2u32.saturating_pow(retries))
                 .min(longest_wait)
@@ -351,10 +356,18 @@ where
 /// old ID shares none.
 ///
 /// A call is repeated when the answer to the first was lost, or when another node works
-/// its page again. The run knows the ID of a signal or a reset, and applies it once. A
-/// terminate, a cancel or a delete finds nothing left to do. A change to a workflow's
-/// options or to its activities is carried out again, whatever its ID, as in v1.32.0
-/// (`activities.go:753-840 @ v1.32.0`).
+/// its page again. What the second does is what it does in v1.32.0:
+///
+/// - Each run applies a signal once. A terminate, a cancel or a delete finds nothing left
+///   to do.
+/// - A reset is recognised only while the run that it made is the workflow's current one
+///   (`service/history/api/resetworkflow/api.go:87-100, 125-132 @ v1.32.0`). A reset by
+///   query can also list the runs that its own resets made. Their IDs are new, so they are
+///   reset too.
+/// - A change to a workflow's options or to its activities is carried out again, whatever
+///   its ID (`activities.go:753-840 @ v1.32.0`).
+/// - A target without a run ID is the current run, so the second call reaches one that
+///   started in between.
 fn target_request_id(
     request: &StartBatchOperationRequest,
     incarnation: Uuid,
@@ -550,7 +563,7 @@ async fn apply_operation(
             reapply_exclusions,
             identity: _,
         } => {
-            let fork_event_id = service
+            let (fork_event_id, base) = service
                 .resolve_reset_target_batch_internal(ctx, workflow_ref, target)
                 .await?;
             // The batcher resolves the target before the reset RPC checks
@@ -563,7 +576,7 @@ async fn apply_operation(
             service
                 .reset_workflow_batch_internal(
                     ctx,
-                    workflow_ref,
+                    &base,
                     BatchResetItem {
                         fork_event_id,
                         reason: reason.clone(),

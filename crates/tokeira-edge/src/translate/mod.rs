@@ -112,8 +112,8 @@ pub enum PriorityChange {
 
 /// Edge request for `UpdateWorkflowExecutionOptions`.
 ///
-/// The transport mask is reduced here, while nested Priority merging remains
-/// deferred until the edge has loaded the authoritative current run.
+/// The transport mask is reduced here. The run merges nested Priority fields into
+/// its own Priority, under the fence of the transition that changes it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UpdateWorkflowExecutionOptionsRequest {
     pub namespace: String,

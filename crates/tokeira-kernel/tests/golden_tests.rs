@@ -11178,10 +11178,9 @@ fn routing_refresh_fences_only_waiting_activities_and_preserves_backoff() {
     assert!(noop.is_noop());
     let mut priority = update;
     priority.versioning_override = VersioningOverrideChange::Unchanged;
-    priority.priority = FieldChange::Set(tokeira_kernel::Priority {
-        priority_key: 1,
-        fairness_key: String::new(),
-        fairness_weight: 0.0,
+    priority.priority = FieldChange::Set(tokeira_kernel::PriorityPatch {
+        priority_key: Some(1),
+        ..Default::default()
     });
     let updated = kernel()
         .apply(

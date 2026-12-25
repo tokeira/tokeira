@@ -807,7 +807,7 @@ where
         &self,
         run_key: tokeira_types::RunKey,
         versioning_override: tokeira_kernel::VersioningOverrideChange,
-        priority: tokeira_kernel::FieldChange<tokeira_kernel::Priority>,
+        priority: tokeira_kernel::FieldChange<tokeira_kernel::PriorityPatch>,
         request: tokeira_types::RequestContext,
         implied_pin: Option<tokeira_runtime::ImpliedPin>,
         reactivation: VersionReactivation,

@@ -6,7 +6,7 @@ use std::{
     sync::{Mutex, atomic::AtomicI64},
     time::Duration,
 };
-use tokeira_edge::grpc::admin_service::AdminServiceGrpc;
+use tokeira_edge::{BatchHost, grpc::admin_service::AdminServiceGrpc};
 use tokeira_kernel::{HistoryEventKind, WorkflowState};
 use tokeira_proto::{
     adminservice::{DescribeMutableStateRequest, admin_service_server::AdminService as _},
@@ -20,6 +20,9 @@ use tokeira_storage::test_hooks::{
     repository::HookedRepository,
 };
 use tokeira_types::{DEFAULT_NAMESPACE_ID, ExecutionStatus, RunKey};
+
+/// The build of the fixture's worker.
+const BUILD: &str = "build";
 
 #[derive(Debug, Default)]
 struct Clock(AtomicI64);
@@ -41,10 +44,15 @@ struct Gate {
     resume: Notify,
 }
 
+/// Whether the caller made the store call, or a batch that it started.
+fn by_caller(call: &StoreCall) -> bool {
+    call.key.task.0.first() == TaskKey::root("caller").0.first()
+}
+
 #[async_trait]
 impl StoreHook for Gate {
     async fn before(&self, call: &StoreCall) -> StoreDecision {
-        if call.key.task == TaskKey::root("caller")
+        if by_caller(call)
             && call.method == self.method.lock().unwrap().unwrap_or("load_run")
             && (call.method != "resolve_execution"
                 || call
@@ -65,7 +73,7 @@ impl StoreHook for Gate {
     }
 
     fn after(&self, call: &StoreCall, _: &StoreCompletion) {
-        if call.key.task != TaskKey::root("caller") {
+        if !by_caller(call) {
             return;
         }
         if matches!(
@@ -93,6 +101,8 @@ struct Fixture {
     gate: Arc<Gate>,
     clock: Arc<Clock>,
     tasks: RuntimeShutdownHandle,
+    /// The batches that this node works.
+    batches: RuntimeShutdownHandle,
     first: RunKey,
     first_id: String,
 }
@@ -127,24 +137,36 @@ impl Fixture {
         cache.insert(ResolvedNamespace::default()).await.unwrap();
         let broker = runtime.broker();
         let outbound = tokio::sync::Mutex::new(runtime.manual_passes().outbound);
-        let service = WorkflowService::new(
-            Arc::new(RuntimeAdapter::new(runtime)),
-            Arc::new(StoreExecutionResolver::new(
-                repo.clone(),
-                DEFAULT_NAMESPACE_ID,
-            )),
-            Arc::new(EmptyVisibilityApi),
-            repo,
-            Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001")),
-            cache.clone(),
-            Arc::new(EdgeInterceptors::permissive(cache).with_clock(clock.clone())),
-            PollerRegistry::default(),
-            PendingQueryStore::default(),
-            broker,
-            LongPollGate::new(None),
-            Arc::new(LocalOnlyRouter),
-        )
-        .with_workflow_pause_gate(true);
+        // Its tasks pass on whose they are, so that the gate can hold a batch.
+        let batches = RuntimeShutdownHandle::manual();
+        let host = BatchHost::new(store.clone(), "owner", batches.clone());
+        let service =
+            WorkflowService::new_with_stores_and_buffered_queries_and_history_wait_registry(
+                Arc::new(RuntimeAdapter::new(runtime)),
+                Arc::new(StoreExecutionResolver::new(
+                    repo.clone(),
+                    DEFAULT_NAMESPACE_ID,
+                )),
+                Arc::new(EmptyVisibilityApi),
+                repo,
+                Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001")),
+                cache.clone(),
+                Arc::new(EdgeInterceptors::permissive(cache).with_clock(clock.clone())),
+                PollerRegistry::default(),
+                PendingQueryStore::default(),
+                Default::default(),
+                broker,
+                Default::default(),
+                LongPollGate::new(None),
+                Arc::new(LocalOnlyRouter),
+                Default::default(),
+                WorkerRegistry::default(),
+                Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
+                Arc::default(),
+                Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
+                Arc::new(host),
+            )
+            .with_workflow_pause_gate(true);
         let admin = AdminServiceGrpc::new(service.clone());
         let grpc = WorkflowServiceGrpc::new(service);
         let first_id = grpc
@@ -166,9 +188,48 @@ impl Fixture {
             gate,
             clock,
             tasks,
+            batches,
             first,
             first_id,
         }
+    }
+
+    /// Apply `operation` in a batch that lists the workflow without a run ID, and wait for its
+    /// end. Returns whether the batch counts it as done.
+    async fn batch(&self, operation: BatchOperation) -> bool {
+        self.grpc
+            .start_batch_operation(Request::new(workflowservice::StartBatchOperationRequest {
+                namespace: "default".into(),
+                job_id: "batch".into(),
+                reason: "test".into(),
+                executions: execution().into_iter().collect(),
+                operation: Some(operation),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        self.batches.close_registration();
+        self.batches
+            .wait(std::time::Instant::now() + Duration::from_secs(24 * 3600))
+            .await
+            .expect("the batch ends");
+        let batch = self
+            .grpc
+            .describe_batch_operation(Request::new(
+                workflowservice::DescribeBatchOperationRequest {
+                    namespace: "default".into(),
+                    job_id: "batch".into(),
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let counts = (
+            batch.complete_operation_count,
+            batch.failure_operation_count,
+        );
+        assert!(matches!(counts, (1, 0) | (0, 1)), "{counts:?}");
+        counts == (1, 0)
     }
 
     async fn state(&self, key: RunKey) -> WorkflowState {
@@ -236,6 +297,10 @@ impl Fixture {
                 task_token: task.task_token,
                 commands,
                 force_create_new_workflow_task,
+                worker_version_stamp: Some(tokeira_proto::common::WorkerVersionStamp {
+                    build_id: BUILD.into(),
+                    use_versioning: false,
+                }),
                 ..Default::default()
             }))
             .await
@@ -290,10 +355,28 @@ impl Fixture {
         }
         caller.await
     }
+
+    /// Hold `call` at the gate until `other` is done.
+    async fn meanwhile<T>(
+        &self,
+        call: impl Future<Output = T>,
+        other: impl Future<Output = ()>,
+    ) -> T {
+        self.gate.pauses.store(1, Ordering::SeqCst);
+        let mut caller = Box::pin(in_task(TaskKey::root("caller"), call));
+        tokio::select! {
+            _ = &mut caller => panic!("the call ended before the gate"),
+            () = self.gate.resolved.notified() => {}
+        }
+        Box::pin(other).await;
+        self.gate.resume.notify_one();
+        caller.await
+    }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        self.batches.begin_shutdown();
         self.tasks.begin_shutdown();
     }
 }
@@ -412,27 +495,48 @@ async fn describe_reads_the_successor() {
     .await;
 }
 
+/// Changes the parts of the priority that `path` selects.
+fn options(
+    path: &str,
+    priority_key: i32,
+    fairness_key: &str,
+) -> workflowservice::UpdateWorkflowExecutionOptionsRequest {
+    workflowservice::UpdateWorkflowExecutionOptionsRequest {
+        namespace: "default".into(),
+        workflow_execution: execution(),
+        workflow_execution_options: Some(WorkflowExecutionOptions {
+            priority: Some(Priority {
+                priority_key,
+                fairness_key: fairness_key.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        update_mask: Some(prost_types::FieldMask {
+            paths: vec![path.into()],
+        }),
+        identity: "client".into(),
+    }
+}
+
+fn options_operation(path: &str, priority_key: i32) -> BatchOperation {
+    let change = options(path, priority_key, "");
+    BatchOperation::UpdateWorkflowOptionsOperation(
+        proto_batch::BatchOperationUpdateWorkflowExecutionOptions {
+            identity: change.identity,
+            workflow_execution_options: change.workflow_execution_options,
+            update_mask: change.update_mask,
+        },
+    )
+}
+
 #[tokio::test(start_paused = true)]
 async fn options_merge_against_the_successor() {
     in_task(TaskKey::root("worker"), async {
         let f = Fixture::start().await;
-        let options = f.grpc.update_workflow_execution_options(Request::new(
-            workflowservice::UpdateWorkflowExecutionOptionsRequest {
-                namespace: "default".into(),
-                workflow_execution: execution(),
-                workflow_execution_options: Some(WorkflowExecutionOptions {
-                    priority: Some(Priority {
-                        priority_key: 2,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                update_mask: Some(prost_types::FieldMask {
-                    paths: vec!["priority".into()],
-                }),
-                identity: "client".into(),
-            },
-        ));
+        let options = f
+            .grpc
+            .update_workflow_execution_options(Request::new(options("priority", 2, "")));
         f.race(&[true], options).await.unwrap();
         assert_eq!(f.current().await.priority.unwrap().priority_key, 2);
         assert!(f.state(f.first).await.priority.is_none());
@@ -1211,22 +1315,24 @@ async fn activity_completion_by_id_resolves_once_per_attempt_through_publication
     .await;
 }
 
+fn pause_activity() -> Request<workflowservice::PauseActivityRequest> {
+    Request::new(workflowservice::PauseActivityRequest {
+        namespace: "default".into(),
+        execution: execution(),
+        activity: Some(workflowservice::pause_activity_request::Activity::Id(
+            ACTIVITY.into(),
+        )),
+        request_id: "pause".into(),
+        reason: "hold".into(),
+        identity: "client".into(),
+    })
+}
+
 #[tokio::test(start_paused = true)]
 async fn activity_pause_reaches_the_successors_activity() {
     in_task(TaskKey::root("worker"), async {
         let f = Fixture::start().await;
-        let pause = f
-            .grpc
-            .pause_activity(Request::new(workflowservice::PauseActivityRequest {
-                namespace: "default".into(),
-                execution: execution(),
-                activity: Some(workflowservice::pause_activity_request::Activity::Id(
-                    ACTIVITY.into(),
-                )),
-                request_id: "pause".into(),
-                reason: "hold".into(),
-                identity: "client".into(),
-            }));
+        let pause = f.grpc.pause_activity(pause_activity());
         f.after_publication(pause, f.complete(vec![schedule_activity()], false))
             .await
             .unwrap();
@@ -1339,6 +1445,258 @@ async fn a_slow_lookup_consumes_each_layers_expiration_before_jitter() {
         assert_eq!(caller.await.unwrap_err().code(), Code::Unavailable);
         assert_eq!(f.gate.lookups.lock().unwrap().len(), 1);
         assert!(f.current().await.is_open());
+    })
+    .await;
+}
+
+fn reset_operation(target: Target) -> BatchOperation {
+    BatchOperation::ResetOperation(proto_batch::BatchOperationReset {
+        options: Some(ResetOptions {
+            target: Some(target),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+/// v1.32.0 sends each item through the direct call, and that follows the workflow
+/// (`service/worker/batcher/activities.go:680-791`,
+/// `service/history/api/consistency_checker.go:236-272 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_batch_follows_a_workflow_to_its_new_run() {
+    in_task(TaskKey::root("worker"), async {
+        for operation in [
+            BatchOperation::TerminationOperation(Default::default()),
+            BatchOperation::CancellationOperation(Default::default()),
+            BatchOperation::SignalOperation(proto_batch::BatchOperationSignal {
+                signal: "poke".into(),
+                ..Default::default()
+            }),
+            BatchOperation::DeletionOperation(Default::default()),
+            options_operation("priority", 2),
+        ] {
+            let f = Fixture::start().await;
+            let done = f.race(&[true], f.batch(operation.clone())).await;
+            assert!(done, "{operation:?}");
+            assert_eq!(
+                f.state(f.first).await.status,
+                ExecutionStatus::ContinuedAsNew
+            );
+            let latest = f
+                .store
+                .find_latest_run(DEFAULT_NAMESPACE_ID, &WorkflowId(WORKFLOW.into()))
+                .await
+                .unwrap();
+            let Some(latest) = latest else {
+                assert!(matches!(operation, BatchOperation::DeletionOperation(_)));
+                continue;
+            };
+            assert_ne!(latest, f.first, "{operation:?}");
+            let latest = f.state(latest).await;
+            let applied = match operation {
+                BatchOperation::TerminationOperation(_) => {
+                    latest.status == ExecutionStatus::Terminated
+                }
+                BatchOperation::CancellationOperation(_) => latest.cancel_requested,
+                BatchOperation::SignalOperation(_) => latest.signal_count == 1,
+                BatchOperation::UpdateWorkflowOptionsOperation(_) => {
+                    latest.priority.is_some_and(|p| p.priority_key == 2)
+                }
+                _ => false,
+            };
+            assert!(applied, "{operation:?}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_changes_the_activities_of_the_new_run() {
+    use proto_batch::{
+        batch_operation_reset_activities::Activity as Reset,
+        batch_operation_unpause_activities::Activity as Unpause,
+        batch_operation_update_activity_options::Activity as Update,
+    };
+    let longer = prost_types::Duration {
+        seconds: 90,
+        nanos: 0,
+    };
+    in_task(TaskKey::root("worker"), async {
+        for operation in [
+            BatchOperation::UnpauseActivitiesOperation(
+                proto_batch::BatchOperationUnpauseActivities {
+                    activity: Some(Unpause::MatchAll(true)),
+                    ..Default::default()
+                },
+            ),
+            BatchOperation::ResetActivitiesOperation(proto_batch::BatchOperationResetActivities {
+                activity: Some(Reset::MatchAll(true)),
+                ..Default::default()
+            }),
+            BatchOperation::UpdateActivityOptionsOperation(
+                proto_batch::BatchOperationUpdateActivityOptions {
+                    activity: Some(Update::MatchAll(true)),
+                    activity_options: Some(
+                        tokeira_proto::public::temporal::api::activity::v1::ActivityOptions {
+                            start_to_close_timeout: Some(longer),
+                            ..Default::default()
+                        },
+                    ),
+                    update_mask: Some(prost_types::FieldMask {
+                        paths: vec!["start_to_close_timeout".into()],
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let f = Fixture::start().await;
+            let paused = async {
+                f.complete(vec![schedule_activity()], false).await;
+                f.grpc.pause_activity(pause_activity()).await.unwrap();
+            };
+            let done = f
+                .after_publication(f.batch(operation.clone()), paused)
+                .await;
+            assert!(done, "{operation:?}");
+            let activity = &f.current().await.activities[ACTIVITY];
+            let applied = match operation {
+                BatchOperation::UpdateActivityOptionsOperation(_) => {
+                    activity.start_to_close_timeout == Some(time::Duration::seconds(90))
+                }
+                _ => activity.pause_info.is_none(),
+            };
+            assert!(applied, "{operation:?}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_resets_the_new_run() {
+    in_task(TaskKey::root("worker"), async {
+        let f = Fixture::start().await;
+        let second = Mutex::new(None);
+        let started = async {
+            f.complete(Vec::new(), true).await;
+            *second.lock().unwrap() = Some(f.current().await.run_key);
+        };
+        let reset = reset_operation(Target::FirstWorkflowTask(()));
+        assert!(f.after_publication(f.batch(reset), started).await);
+        let second = second.into_inner().unwrap().unwrap();
+        let second = f.state(second).await;
+        assert_eq!(second.status, ExecutionStatus::Terminated);
+        assert_eq!(second.reset_run_id, Some(f.current().await.run_id));
+        assert!(f.state(f.first).await.reset_run_id.is_none());
+    })
+    .await;
+}
+
+/// The point of a reset by build ID names its run, so the reset stays there
+/// (`getResetPoint`, `service/worker/batcher/activities.go:1156-1186 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_batch_reset_by_build_id_keeps_to_the_run_of_its_point() {
+    in_task(TaskKey::root("worker"), async {
+        let f = Fixture::start().await;
+        f.complete(Vec::new(), true).await;
+        *f.gate.method.lock().unwrap() = Some("read_history_to_end");
+        let reset = reset_operation(Target::BuildId(BUILD.into()));
+        assert!(f.race(&[true], f.batch(reset)).await);
+        let current = f.current().await;
+        assert!(current.is_open());
+        assert_eq!(
+            f.state(f.first).await.reset_run_id,
+            Some(current.run_id),
+            "{:?}",
+            current.original_execution_run_id
+        );
+    })
+    .await;
+}
+
+/// The point of the reset was found on the run before.
+#[tokio::test(start_paused = true)]
+async fn a_batch_reset_checks_its_point_on_the_new_run() {
+    in_task(TaskKey::root("worker"), async {
+        let f = Fixture::start().await;
+        f.complete(Vec::new(), true).await;
+        *f.gate.method.lock().unwrap() = Some("read_history_to_end");
+        let reset = reset_operation(Target::FirstWorkflowTask(()));
+        assert!(!f.race(&[true], f.batch(reset)).await);
+        assert!(f.state(f.first).await.reset_run_id.is_none());
+        let current = f.current().await;
+        assert_ne!(current.run_key, f.first);
+        assert!(current.is_open());
+    })
+    .await;
+}
+
+/// A target without a run ID is the workflow's latest run, open or closed
+/// (`service/history/api/consistency_checker.go:187-198,236-272 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_batch_resets_and_deletes_a_closed_workflow() {
+    in_task(TaskKey::root("worker"), async {
+        for reset in [false, true] {
+            let f = Fixture::start().await;
+            f.complete(Vec::new(), true).await;
+            f.close(false).await;
+            let operation = if reset {
+                reset_operation(Target::FirstWorkflowTask(()))
+            } else {
+                BatchOperation::DeletionOperation(Default::default())
+            };
+            assert!(f.batch(operation).await);
+            let latest = f
+                .store
+                .find_latest_run(DEFAULT_NAMESPACE_ID, &WorkflowId(WORKFLOW.into()))
+                .await
+                .unwrap();
+            if reset {
+                let latest = latest.expect("the run that the reset made");
+                assert_ne!(latest, f.first);
+                assert!(f.state(latest).await.is_open());
+            } else {
+                assert_eq!(latest, None);
+            }
+        }
+    })
+    .await;
+}
+
+/// The mask selects fields of the priority that the workflow has when it is changed
+/// (`MergeAndApply`, `service/history/api/updateworkflowoptions/api.go @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_change_of_one_priority_field_keeps_another_made_meanwhile() {
+    in_task(TaskKey::root("worker"), async {
+        for batch in [false, true] {
+            let f = Fixture::start().await;
+            // The call has read the workflow, and is about to change it.
+            *f.gate.method.lock().unwrap() = Some("resolve_execution");
+            let change = async {
+                if batch {
+                    assert!(f.batch(options_operation("priority.priority_key", 2)).await);
+                } else {
+                    let change = options("priority.priority_key", 2, "");
+                    let changed = f
+                        .grpc
+                        .update_workflow_execution_options(Request::new(change));
+                    changed.await.unwrap();
+                }
+            };
+            f.meanwhile(change, async {
+                let other = options("priority.fairness_key", 0, "tenant");
+                let changed = f
+                    .grpc
+                    .update_workflow_execution_options(Request::new(other));
+                changed.await.unwrap();
+            })
+            .await;
+            let priority = f.current().await.priority.unwrap();
+            assert_eq!(
+                (priority.priority_key, &*priority.fairness_key),
+                (2, "tenant"),
+                "in a batch: {batch}"
+            );
+        }
     })
     .await;
 }

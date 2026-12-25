@@ -211,9 +211,9 @@ fn encode_response(applied: Option<EdgeResult<()>>) -> wire::ApplyBatchTargetRes
     let (outcome, refusal) = match applied {
         None => (wire::BatchTargetOutcome::NotWorked, None),
         Some(Ok(())) => (wire::BatchTargetOutcome::Applied, None),
-        Some(Err(EdgeError::RemoteRouteUnsupported { .. } | EdgeError::NotShardOwner { .. })) => {
-            (wire::BatchTargetOutcome::NotOwner, None)
-        }
+        // The batch waits for the database as it waits for an owner, so that answer serves
+        // both.
+        Some(Err(error)) if error.is_passing_outage() => (wire::BatchTargetOutcome::NotOwner, None),
         Some(Err(error)) => {
             let node_overloaded = matches!(
                 error,

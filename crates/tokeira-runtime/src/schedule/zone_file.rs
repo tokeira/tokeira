@@ -13,7 +13,55 @@
 //! one whose rule can't be read or names a day that only leap years have. No compiler of
 //! zone files writes them.
 
+use std::{
+    ops::Deref,
+    sync::{Arc, OnceLock},
+};
+
 use jiff::{Timestamp, tz::TimeZone};
+
+/// A zone file as a client supplied it, empty if there is none.
+///
+/// Copies share the file and the clock that was read from it. A schedule asks for its clock
+/// several times in each pass, and a file can be as large as a request.
+#[derive(Clone, Debug, Default)]
+pub struct ZoneData(Arc<Shared>);
+
+#[derive(Debug, Default)]
+struct Shared {
+    bytes: Vec<u8>,
+    zone: OnceLock<Result<TimeZone, String>>,
+}
+
+impl ZoneData {
+    /// The zone that the file describes, or why there is none.
+    pub(super) fn zone(&self) -> Result<TimeZone, String> {
+        let zone = self.0.zone.get_or_init(|| read(&self.0.bytes));
+        zone.clone()
+    }
+}
+
+impl From<Vec<u8>> for ZoneData {
+    fn from(bytes: Vec<u8>) -> Self {
+        let zone = OnceLock::new();
+        Self(Arc::new(Shared { bytes, zone }))
+    }
+}
+
+impl Deref for ZoneData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0.bytes
+    }
+}
+
+/// Two files are equal if their bytes are, whichever of them has been read.
+impl PartialEq for ZoneData {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
 
 /// The zone that `data` describes, or why there is none, in the words of v1.32.0.
 pub(super) fn read(data: &[u8]) -> Result<TimeZone, String> {
@@ -242,5 +290,17 @@ impl Counts {
             + self.names
             + self.leaps * (size + 4)
             + self.indicators
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ZoneData;
+
+    #[test]
+    fn copies_of_a_file_are_read_once() {
+        let file = ZoneData::from(b"no zone file".to_vec());
+        assert!(file.clone().zone().is_err());
+        assert!(file.0.zone.get().is_some());
     }
 }

@@ -47,9 +47,10 @@ use std::{
     },
 };
 
-use sqlx::postgres::{PgDatabaseError, PgSeverity};
 use tokeira_observability::statement_accounting;
 use tracing::Span;
+
+use crate::outage::breaks_connection;
 
 tokio::task_local! {
     /// The flags of every connection checked out in the current operation.
@@ -257,28 +258,6 @@ impl<T> OperationOutcome for Result<T, crate::WorkerTaskProvenanceError> {
     fn failed(&self) -> bool {
         self.is_err()
     }
-}
-
-/// Whether `error` leaves the connection it came from unusable.
-///
-/// An IO or TLS error means the stream is gone. A protocol error means sqlx
-/// read a message it did not expect, so the stream's position is unknown. A
-/// FATAL or PANIC error response is the server ending the session; PostgreSQL
-/// closes the connection after sending one. Every other database error leaves
-/// the session usable, and sqlx's rollback-on-drop cleans up any transaction.
-pub(crate) fn breaks_connection(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .filter_map(|cause| cause.downcast_ref::<sqlx::Error>())
-        .any(|error| match error {
-            sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => true,
-            sqlx::Error::Database(database) => database
-                .try_downcast_ref::<PgDatabaseError>()
-                .is_some_and(|database| {
-                    matches!(database.severity(), PgSeverity::Fatal | PgSeverity::Panic)
-                }),
-            _ => false,
-        })
 }
 
 #[cfg(test)]

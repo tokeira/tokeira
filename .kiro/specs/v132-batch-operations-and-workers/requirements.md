@@ -341,10 +341,10 @@ transient reason, so that a short spell of load does not mark items failed.
    Item_Attempt_Limit, THE item SHALL count as one failure.
 4. Tokeira's load refusals (`EdgeError::WorkflowBusy`, `WorkflowClosing`,
    `LaneOverloaded`, `ResourceExhausted`, `ConcurrentLimitExceeded`,
-   `PersistenceLimitExceeded` and `ServiceUnavailable`,
-   `crates/tokeira-edge/src/errors.rs:60-135, 272`) SHALL be Retryable_Item_Errors. A
-   refusal under load is a normal answer the batch retries; it is not a failure until the
-   Item_Attempt_Limit is spent.
+   `PersistenceLimitExceeded` and `ServiceUnavailable`) and its answer to a store that
+   fails (`StoreUnavailable`; all in `crates/tokeira-edge/src/errors.rs`) SHALL be
+   Retryable_Item_Errors. A refusal under load is a normal answer the batch retries; it is
+   not a failure until the Item_Attempt_Limit is spent.
 5. EACH attempt, first or retry, SHALL wait for the batch's pace of 50 attempts a second,
    as each `1.32.0` attempt waits on the batch rate limiter (`activities.go:962-969`).
    The wait is part of the attempt. THE edge SHALL ignore the request's
@@ -359,11 +359,22 @@ transient reason, so that a short spell of load does not mark items failed.
    both deliver. A signal's and a reset's IDs are those `1.32.0` derives from the job ID
    (`activities.go:608-615, 698-699, 743-744 @ v1.32.0`;
    `tests/workflow_api_batch_signal_test.go:56-85`). WHEN an attempt follows one that was
-   carried out but whose answer was lost, a signal or a reset SHALL be applied once, and a
-   terminate, a cancel or a delete finds nothing left to do. A change to a workflow's
-   options or to its activities SHALL be carried out again, as `1.32.0` does, which sends
-   it without an ID (`activities.go:753-840 @ v1.32.0`). Example: an unpause is sent, its
-   answer is lost, somebody pauses the activity again, and the second attempt unpauses it.
+   carried out but whose answer was lost, or that a node made which no longer works the
+   batch, THE second SHALL have the effect it has in `1.32.0`:
+   - each run applies a signal once;
+   - a reset is recognised as long as the run that it made is still the workflow's current
+     one (`service/history/api/resetworkflow/api.go:87-100, 125-132 @ v1.32.0`). WHERE the
+     batch was started with a query, a run that one of its own resets made is reset too if a
+     page lists it: the first page, when it is listed again, or a later one, when the run has
+     closed;
+   - a terminate, a cancel or a delete that names a run finds nothing left to do;
+   - a call that names no run reaches the workflow's current run, which may have started in
+     between. Example: a delete by workflow ID is carried out, its answer is lost, a client
+     starts the workflow again, and the second attempt deletes the new run;
+   - a change to a workflow's options or to its activities is carried out again, because
+     `1.32.0` sends it without an ID (`activities.go:753-840 @ v1.32.0`). Example: an
+     unpause is sent, its answer is lost, somebody pauses the activity again, and the
+     second attempt unpauses it.
 9. WHEN one attempt's call is refused with an answer its `1.32.0` client retries, THE
    batch SHALL retry that call inside the same attempt, as that client retries it, with fixed
    delays and no configuration. The deadline for retries is 30 seconds. A call in flight
@@ -392,7 +403,28 @@ transient reason, so that a short spell of load does not mark items failed.
      busy workflow, ends that attempt at once. Example: a signal answered `INTERNAL`
      once and then accepted is sent twice within one attempt and counts as complete.
 
-   Only when those calls are spent does the attempt fail and criterion 1 apply.
+   WHILE the store doesn't answer, whatever the operation, THE attempt SHALL go on with a
+   terminate's waits until its 30 seconds end, as it does without an owner
+   ([Requirement 17.12](#requirement-17-a-batch-survives-a-restart-and-is-visible-from-every-node)).
+   Example: DSQL drops its connections for 10 seconds. A signal batch waits, and none of its
+   workflows counts as a failure. Only when those calls are spent does the attempt fail and
+   criterion 1 apply.
+10. WHERE a target names no run, each call SHALL act on the workflow's current run, open or
+    closed, and SHALL look for it anew. A workflow that isn't there answers `NOT_FOUND`.
+    WHEN the run that the call found closes, and a new one has taken its place before the
+    call could change it, THE call SHALL be made on the new run
+    (`service/history/api/consistency_checker.go:187-198, 236-272 @ v1.32.0`). Examples: a
+    listed workflow continues as new while a batch terminates it, and the new run is
+    terminated. A batch deletes a listed workflow that is closed, and its last run is gone.
+    A batch resets one, and it starts again from the chosen point. WHERE a target names a
+    run, the calls SHALL keep to that run. A reset by build ID SHALL look for its point on
+    the current run and then keep to the run the point is on
+    (`service/worker/batcher/activities.go:1156-1186 @ v1.32.0`).
+11. WHEN a batch, or a client, updates some fields of a workflow's priority, THE fields that
+    the mask doesn't name SHALL keep the values they have at the moment of the change
+    (`service/history/api/updateworkflowoptions/api.go:89, 142-161, 239-262 @ v1.32.0`).
+    Example: a batch sets the priority key while a client sets the fairness key. The
+    workflow ends with both.
 
 ### Requirement 6: System workers in the registry
 

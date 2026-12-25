@@ -106,7 +106,13 @@ A batch operation is one record: a row in DSQL with the request that started it,
 
 One node at a time works a batch, under a lease of 30 seconds that it renews every 10 (`crates/tokeira-edge/src/batch_engine/`). It lists up to 1,000 matching runs, applies the operation to each as an ordinary fenced transition, on the node that owns the run, and then records the page in one write. If the node dies, another one finds the lapsed lease within a second and lists that page again.
 
-A target of that page may then get the operation a second time, with the request ID it had before. A signal or a reset is applied once, because the run knows the ID, and a terminate, a cancel or a delete finds nothing left to do. A change to a workflow's options or to its activities is carried out again, as Temporal does. The options end up the same, but an activity that somebody paused in between is unpaused, and one that was reset goes back to its first attempt again.
+A target of that page may then get the operation a second time, with the request ID it had before. What happens then is what happens in Temporal:
+
+- **Signal.** Each run applies it once, because the run knows the ID.
+- **Reset.** The repeated reset is recognised as long as the run that the first one made is still the workflow's current one. A batch that resets by query can also find runs that its own resets made, and it resets those too. This happens when the batch changes hands in its first page, or when such a run has closed before a later page is listed.
+- **Terminate, cancel, delete.** For a target with a run ID there is nothing left to do.
+- **A target without a run ID** means the workflow's current run, so a repeated call reaches a run that was started in between.
+- **Changes to a workflow's options or to its activities** are carried out again. The options end up the same, but an activity that somebody paused in between is unpaused, and one that was reset goes back to its first attempt again.
 
 A batch starts at most 50 attempts a second. While a node is overloaded, all the batches it works share that one pace. A finished batch is deleted after its namespace's retention. The [batch specification](../../.kiro/specs/v132-batch-operations-and-workers/design.md#durable-batches-requirement-17) has the details. The compatibility matrix records batch operations as experimental.
 

@@ -11,6 +11,7 @@ use http_body_util::{BodyExt, Full};
 use proptest::prelude::*;
 use prost::Message;
 use tokeira_auth::peer::{PeerMaterial, PeerVerifier};
+use tokeira_storage::test_hooks::{StoreFault, repository::backend_fault};
 use tokeira_types::{ShardEpoch, ShardId};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -333,6 +334,10 @@ fn answers_keep_their_meaning_across_nodes() {
             current_epoch: ShardEpoch::ZERO,
             current_owner_node_id: None,
         }))),
+        // The owner couldn't reach the store, which says nothing about the target.
+        read(Some(
+            backend_fault(StoreFault::TimeoutBeforeApply).map_err(EdgeError::from),
+        )),
         decode(wire::ApplyBatchTargetResponse::default()),
         decode(wire::ApplyBatchTargetResponse {
             outcome: wire::BatchTargetOutcome::Refused as i32,

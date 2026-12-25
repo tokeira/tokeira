@@ -178,11 +178,12 @@ incarnation instead of its job ID, so a new job that reuses a deleted job's ID s
 none with it.
 
 **A repeated call.** A call is made again when the answer to the first was lost, or when
-another node works its page again. What the run then does depends on the operation:
+another node works its page again. What the second does to the run depends on the operation:
 
 | Operation | The second call |
 |---|---|
-| signal, reset | is applied once, because the run knows the request ID |
+| signal | changes nothing, because the run knows the request ID |
+| reset | changes nothing while the run that the first made is still the workflow's current one, because that run knows the request ID; after that it resets again |
 | terminate, cancel, delete | finds the run closed, asked to cancel, or gone, and changes nothing |
 | update of a workflow's options | sets the same options, and writes no event if they are still set |
 | update of activity options | sets the same options again |
@@ -191,6 +192,36 @@ another node works its page again. What the run then does depends on the operati
 
 The last four are carried out whatever their request ID, as in `1.32.0`, whose batcher
 sends them without one (`service/worker/batcher/activities.go:753-840 @ v1.32.0`).
+
+The table speaks of one run. In two cases the second call can reach another:
+
+- **A target without a run ID** means the workflow's current run, so the second call goes to
+  a run that was started in between. For example, a client starts a terminated workflow
+  again, and the second call terminates the new run.
+- **A reset by query** lists the open runs first, the newest at the head, and then the
+  closed ones. If a batch changes hands within its first page, the next node also lists the
+  runs that the page's own resets made, and resets them. A later page also lists those of
+  them that have closed meanwhile. It lists the runs that the batch closed by resetting them
+  too, and there the table's rule for a reset decides.
+
+`1.32.0` does the same. It lists an unfinished page again, in this order, adds no status to
+the query of a reset, and recognises a repeated reset by the current run's request ID only
+(`service/worker/batcher/activities.go:415-428, 531-549`;
+`common/persistence/sql/sqlplugin/postgresql/query_converter.go:141-178`;
+`service/history/api/resetworkflow/api.go:87-100, 125-132 @ v1.32.0`).
+
+**A target without a run ID.** Each call looks for the current run, open or closed, and works
+on it as the client's own call does. `WorkflowService::with_batch_run` and `with_run`, which
+serves the client, share one body: it goes on to the new run when the one it had found closed
+and was replaced before the call changed anything
+(`crates/tokeira-edge/src/workflow_service/current_run.rs`). A signal, a terminate or an
+update of a closed workflow answers `NOT_FOUND`, so the target counts as complete. A delete
+removes the closed run and a reset starts from it.
+
+A reset makes two calls: one finds the point and the other resets. The second looks for the
+current run again and checks the point there. A reset by build ID differs, because the point
+names a run: the second call keeps to that run
+(`service/worker/batcher/activities.go:718-750, 1171-1183 @ v1.32.0`).
 
 `ITEM_RETRY_LIMIT = 50` carries a comment citing `service/worker/batcher/workflow.go:24,
 339-342 @ v1.32.0`, and explains that a public start never overrides it, so it is a
@@ -219,6 +250,16 @@ process, with no client in between, so each call goes through one small function
   `RESOURCE_EXHAUSTED` answer scoped to the system only: `Internal`, `LaneOverloaded`,
   `PersistenceLimitExceeded` and `ServiceUnavailable` (`common/util.go:42-43, 169-172,
   204-209, 338-374 @ v1.32.0`).
+- **No owner, or no store.** Whatever the operation, a call that reaches no owner of the
+  workflow, or whose owner gets no answer from the store, is made again with the waits of
+  a terminate until the attempt ends. "No owner" under
+  [Targets on other nodes](#targets-on-other-nodes) gives the reason. The edge tells such a
+  store failure by the database error beneath it (`is_store_outage`,
+  `crates/tokeira-storage/src/outage.rs`) and answers `UNAVAILABLE`
+  (`EdgeError::StoreUnavailable`), as `1.32.0` answers a failed database call
+  (`common/persistence/sql/common.go:52-80, 128-137 @ v1.32.0`). A store that is only
+  busy answers `RESOURCE_EXHAUSTED`, after a wait of its own, and keeps the client's
+  retries.
 
 Other answers end the call immediately. The waits use the batch engine's clock
 and the [attempt deadline and retry delays](#architecture-departures).
@@ -434,7 +475,9 @@ target or setting of its own.
   `UNAVAILABLE`: it never accepts a batch that would be lost.
 - **Describe, list and stop** need DSQL too, and answer `UNAVAILABLE` without it.
 - **While DSQL is away** a Working_Node stops sending within 20 seconds of its last
-  renewal. The batch goes on, from its last finished page, once DSQL answers. A look, a
+  renewal. The batch goes on, from its last finished page, once DSQL answers. A target whose
+  call fails meanwhile keeps its place and is tried again within its attempt, so an outage
+  of seconds costs no target an attempt, and one of minutes only a few of its 51. A look, a
   takeover, and each read and write of a running batch wait five seconds for an answer and
   then count as failed. One connection that falls silent therefore delays a batch, or the
   stop of one, by seconds, although the renewals go on.
@@ -874,8 +917,8 @@ waits between them equal the reference: for terminate and cancel, a wait of 200 
 before the n-th retry, each capped at one tenth of the time left when the call began and
 at least 200 ms, and no call at or after the 30-second deadline; for any other operation,
 at most two calls 200 ms apart; any answer the client does not retry ends the attempt at
-once. (A call that reaches no owner is retried as in
-[Targets on other nodes](#targets-on-other-nodes), whatever the operation.)
+once. (A call that reaches no owner, or whose owner gets no answer from the store, is
+retried as in [Targets on other nodes](#targets-on-other-nodes), whatever the operation.)
 
 **Validates: Requirements 5.9**
 

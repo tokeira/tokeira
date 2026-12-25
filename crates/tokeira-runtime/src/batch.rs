@@ -6,7 +6,8 @@
 
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
-    ActivityControlTarget, ActivityRetryPolicyPatch, FieldChange, VersioningOverrideChange,
+    ActivityControlTarget, ActivityRetryPolicyPatch, FieldChange, PriorityPatch,
+    VersioningOverrideChange,
 };
 pub use tokeira_storage::{BatchOperationState, BatchOperationType};
 use tokeira_types::{NamespaceId, Payloads, TaskQueueName};
@@ -55,8 +56,9 @@ pub enum BatchOperationParams {
         identity: String,
         /// Validated versioning-override change selected by the update mask.
         versioning_override: VersioningOverrideChange,
-        /// Validated Priority mutation selected by the update mask.
-        priority: BatchPriorityChange,
+        /// Validated Priority mutation selected by the update mask. Each run
+        /// merges it into its own Priority.
+        priority: FieldChange<PriorityPatch>,
         /// Faults the single-workflow options update would raise for these
         /// options and this mask. A start checks only that the options and the
         /// mask are present, so each item meets these faults through its own
@@ -163,24 +165,6 @@ impl BatchOptionsFaults {
             && self.implied_pinned.is_none()
             && self.membership.is_none()
     }
-}
-
-/// Which parts of the Priority an options batch changes.
-#[derive(Clone, Debug, PartialEq)]
-pub enum BatchPriorityChange {
-    /// No Priority path was selected.
-    Unchanged,
-    /// Whole-field replacement; `None` clears Priority.
-    Replace(Option<tokeira_kernel::Priority>),
-    /// Nested fields to merge into each target's current Priority.
-    Patch {
-        /// Selected priority key.
-        priority_key: Option<i32>,
-        /// Selected fairness key.
-        fairness_key: Option<String>,
-        /// Selected fairness weight.
-        fairness_weight: Option<f32>,
-    },
 }
 
 impl BatchOperationParams {

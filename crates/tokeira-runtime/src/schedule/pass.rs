@@ -490,6 +490,8 @@ impl ScheduleStore {
                 return Ok(if released { Rest::Done } else { Rest::Again });
             }
             draft.entry.warn_of_unknown_zone();
+        } else {
+            self.end_offer(held.key);
         }
         let asked = draft.has_requests();
         let paused_until = draft.entry.info.backfill_wakeup;

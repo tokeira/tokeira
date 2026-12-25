@@ -325,6 +325,14 @@ impl WorkflowRuntimeApi for RecordingRuntime {
         })
     }
 
+    async fn delete_current_workflow(
+        &self,
+        run_key: RunKey,
+        request: DeleteWorkflowRequest,
+    ) -> Result<WorkflowDeletion> {
+        self.delete_workflow(run_key, request).await
+    }
+
     async fn cancel_workflow(
         &self,
         run_key: RunKey,
@@ -342,7 +350,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
         &self,
         run_key: RunKey,
         _versioning_override: tokeira_kernel::VersioningOverrideChange,
-        _priority: tokeira_kernel::FieldChange<tokeira_kernel::Priority>,
+        _priority: tokeira_kernel::FieldChange<tokeira_kernel::PriorityPatch>,
         _request: RequestContext,
         _implied_pin: Option<tokeira_runtime::ImpliedPin>,
         _reactivation: tokeira_runtime::VersionReactivation,

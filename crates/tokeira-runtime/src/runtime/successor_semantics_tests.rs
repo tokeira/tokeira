@@ -2552,10 +2552,9 @@ async fn implied_pin_checks_the_filled_version_before_the_mask() {
                     .update_workflow_execution_options(
                         execution_of(&start),
                         VersioningOverrideChange::Unchanged,
-                        FieldChange::Set(tokeira_kernel::Priority {
-                            priority_key: 1,
-                            fairness_key: String::new(),
-                            fairness_weight: 0.0,
+                        FieldChange::Set(tokeira_kernel::PriorityPatch {
+                            priority_key: Some(1),
+                            ..Default::default()
                         }),
                         RequestContext {
                             request_id: RequestId("priority-only".into()),
@@ -2780,10 +2779,9 @@ async fn priority_update_after_concurrent_clear_does_not_reactivate_the_old_pin(
     let update = runtime.update_workflow_execution_options(
         execution_of(&start),
         VersioningOverrideChange::Unchanged,
-        FieldChange::Set(tokeira_kernel::Priority {
-            priority_key: 2,
-            fairness_key: String::new(),
-            fairness_weight: 0.0,
+        FieldChange::Set(tokeira_kernel::PriorityPatch {
+            priority_key: Some(2),
+            ..Default::default()
         }),
         RequestContext {
             request_id: RequestId("priority".into()),

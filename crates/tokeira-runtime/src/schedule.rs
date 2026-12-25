@@ -39,11 +39,9 @@ pub use stored::{ListedSchedule, SCHEDULE_LIST_ACTION_COUNT};
 use tokeira_kernel::deadline_after;
 use turns::{LONGEST_SHIFT, Turns};
 pub use workflow_cron::{cron_backoff_for_next_schedule, cron_initial_backoff};
+pub use zone_file::ZoneData;
 
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, VecDeque};
 
 use jiff::tz::TimeZone;
 use thiserror::Error;
@@ -256,7 +254,7 @@ pub struct ScheduleSpec {
     /// The copies of a schedule share the file, because only a list omits it
     /// (service/frontend/workflow_handler.go:4562-4566,
     /// service/worker/scheduler/workflow.go:1201-1204 @ v1.32.0).
-    pub timezone_data: Arc<[u8]>,
+    pub timezone_data: ZoneData,
 }
 
 impl ScheduleSpec {
@@ -266,7 +264,7 @@ impl ScheduleSpec {
         if self.timezone_data.is_empty() {
             local_time::find(&self.timezone_name)
         } else {
-            zone_file::read(&self.timezone_data)
+            self.timezone_data.zone()
         }
     }
 }
@@ -1428,7 +1426,7 @@ mod tests {
     mod search_limit;
     mod zone_files;
 
-    use std::{collections::HashMap, time::Duration as StdDuration};
+    use std::{collections::HashMap, sync::Arc, time::Duration as StdDuration};
 
     use proptest::prelude::*;
     use time::Month;

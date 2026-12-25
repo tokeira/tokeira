@@ -500,7 +500,7 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       `a_refused_credential_fails_its_targets_without_a_wait`,
       `a_batch_that_ends_waits_for_no_other_node`,
       `a_batch_outwaits_the_move_of_a_shard`,
-      `an_attempt_looks_for_an_owner_until_its_deadline`,
+      `an_attempt_waits_for_an_owner_and_the_store_until_its_deadline`,
       `a_target_without_a_reachable_owner_fails_alone`, `a_busy_owner_lets_calls_wait` and
       `answers_keep_their_meaning_across_nodes`.
   - [x] 6.7 Share one pace while the node is overloaded
@@ -522,3 +522,25 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       `a_node_that_learned_the_call_but_refuses_the_key_is_not_waited_for`,
       `a_batch_that_ends_waits_for_no_upgrade` and
       `property_a_page_counts_whole_or_not_at_all`.
+  - [x] 6.9 Follow a target without a run ID to its current run
+    - `WorkflowService::with_batch_run`; a batch's reset and a client's share one function.
+    - _Requirements: 5.10_
+    - DONE. `a_batch_follows_a_workflow_to_its_new_run`,
+      `a_batch_changes_the_activities_of_the_new_run`,
+      `a_batch_resets_the_new_run`,
+      `a_batch_reset_checks_its_point_on_the_new_run`,
+      `a_batch_reset_by_build_id_keeps_to_the_run_of_its_point` and
+      `a_batch_resets_and_deletes_a_closed_workflow`.
+  - [x] 6.10 Merge a workflow's priority where it is changed
+    - `PriorityPatch`, which the kernel merges into the state that the commit is fenced on.
+    - _Requirements: 5.11_
+    - DONE. `a_change_of_one_priority_field_keeps_another_made_meanwhile` and
+      `property_workflow_priority_patch_keeps_the_other_fields`.
+  - [x] 6.11 Wait for a store that doesn't answer within the attempt
+    - `is_store_outage` in `crates/tokeira-storage/src/outage.rs`;
+      `EdgeError::StoreUnavailable`.
+    - _Requirements: 5.4, 5.9_
+    - DONE. `an_attempt_waits_for_an_owner_and_the_store_until_its_deadline`,
+      `answers_keep_their_meaning_across_nodes`,
+      `a_store_that_doesnt_answer_is_unavailable` and
+      `an_outage_is_a_database_that_failed_and_not_one_that_refused`.

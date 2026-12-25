@@ -966,6 +966,33 @@ async fn an_offer_lasts_until_nobody_has_touched_the_schedule_for_five_seconds()
     .await;
 }
 
+/// Once the node can tell the times itself, it leaves nothing more to the others.
+#[tokio::test(start_paused = true)]
+async fn an_offer_ends_when_the_node_finds_the_zone() {
+    hooked(async {
+        let zone = Zone::new("Test/Found", vec![nine()], |_| ()).await;
+        zone.drive(FIRST, on(0, 7, 0)).await;
+        forget_zone(zone.name);
+        let node = zone.cluster.node("node");
+        zone.cluster.trigger("first").await;
+        zone.cluster.pass(1, &[&node]).await;
+        assert!(zone.cluster.runs().await.is_empty());
+        read_zone(zone.name, FIRST);
+        for _ in 0..10 {
+            if !zone.cluster.runs().await.is_empty() {
+                break;
+            }
+            zone.cluster.pass(1, &[&node]).await;
+        }
+        zone.cluster.trigger("second").await;
+        zone.cluster.pass(2, &[&node]).await;
+        assert_eq!(zone.cluster.runs().await.len(), 2);
+        node.stop().await;
+        zone.cluster.stop().await;
+    })
+    .await;
+}
+
 /// Clients never leave the schedule alone for as long as it waits for another node.
 #[tokio::test(start_paused = true)]
 async fn requests_dont_keep_a_schedule_in_an_unknown_zone_waiting() {

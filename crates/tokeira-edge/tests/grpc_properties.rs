@@ -712,6 +712,7 @@ fn expected_code(err: &EdgeError) -> Code {
         EdgeError::TooManyLongPolls => Code::ResourceExhausted,
         EdgeError::RemoteRouteUnsupported { .. } => Code::Unavailable,
         EdgeError::ServiceUnavailable(_) => Code::Unavailable,
+        EdgeError::StoreUnavailable(_) => Code::Unavailable,
         EdgeError::NotShardOwner { .. } => Code::Unavailable,
         EdgeError::FailedPrecondition(_) => Code::FailedPrecondition,
         EdgeError::ForwardedStatus(status) => status.code(),
@@ -1616,6 +1617,7 @@ fn arb_edge_error() -> impl Strategy<Value = EdgeError> {
         any::<bool>().prop_map(|_| EdgeError::TooManyLongPolls),
         arb_small_string().prop_map(EdgeError::StartRefusedForLoad),
         arb_small_string().prop_map(|target| EdgeError::RemoteRouteUnsupported { target }),
+        arb_small_string().prop_map(EdgeError::StoreUnavailable),
         arb_small_string().prop_map(EdgeError::Internal),
     ]
 }

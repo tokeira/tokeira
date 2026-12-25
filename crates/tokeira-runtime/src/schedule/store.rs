@@ -307,6 +307,12 @@ impl ScheduleStore {
         offers.insert(key, Offer { at, store_time });
     }
 
+    /// This node can tell the schedule's times now. From here on it takes the schedule at once
+    /// again, when it is due and when a client asks for something.
+    pub(super) fn end_offer(&self, key: Uuid) {
+        self.offers.lock().expect("offered schedules").remove(&key);
+    }
+
     /// Leave out of `due`, which a look has found, what still lies there for the others. To
     /// claim it would take it from them, and begin their time again.
     pub(super) fn leave_offered(&self, due: &mut Vec<FoundSchedule>) {

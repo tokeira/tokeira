@@ -72,7 +72,7 @@ use tokeira_storage::{
 use tokeira_types::{
     ActivityTaskToken, BuildId, DeploymentId, EventPrincipal, ExecutionRef, ExecutionStatus,
     HeartbeatStore, Payload, Payloads, RequestContext, RequestId, RunId, RunKey, TaskKind,
-    TaskQueueName, WorkerIdentity, WorkerInstanceKey, WorkerTaskClass, WorkflowId,
+    TaskQueueName, WorkerIdentity, WorkerInstanceKey, WorkerTaskClass,
 };
 use uuid::Uuid;
 
@@ -112,28 +112,27 @@ use crate::{
         NamespaceCapabilities, NamespaceDescription, NamespaceStateUpdate, PauseActivityRequest,
         PauseActivityResponse, PauseWorkflowExecutionRequest, PauseWorkflowExecutionResponse,
         PollActivityTaskQueueRequest, PollActivityTaskQueueResponse, PollWorkflowTaskQueueRequest,
-        PollWorkflowTaskQueueResponse, PriorityChange, QueryResultDto, QueryWorkflowRequest,
-        QueryWorkflowResponse, RecordActivityTaskHeartbeatByIdRequest,
-        RecordActivityTaskHeartbeatByIdResponse, RecordActivityTaskHeartbeatRequest,
-        RecordActivityTaskHeartbeatResponse, RegisterNamespaceRequest,
-        RequestCancelWorkflowExecutionRequest, RequestCancelWorkflowExecutionResponse,
-        RequestedRetention, ResetActivityRequest, ResetActivityResponse,
-        ResetWorkflowExecutionRequest, ResetWorkflowExecutionResponse, ResolvedWorkflowExecution,
-        RespondActivityTaskCanceledByIdRequest, RespondActivityTaskCanceledByIdResponse,
-        RespondActivityTaskCanceledRequest, RespondActivityTaskCanceledResponse,
-        RespondActivityTaskCompletedByIdRequest, RespondActivityTaskCompletedByIdResponse,
-        RespondActivityTaskCompletedRequest, RespondActivityTaskCompletedResponse,
-        RespondActivityTaskFailedByIdRequest, RespondActivityTaskFailedByIdResponse,
-        RespondActivityTaskFailedRequest, RespondActivityTaskFailedResponse,
-        RespondWorkflowTaskCompletedRequest, RespondWorkflowTaskCompletedResponse,
-        SignalWithStartWorkflowExecutionRequest, SignalWithStartWorkflowExecutionResponse,
-        SignalWorkflowExecutionRequest, SignalWorkflowExecutionResponse,
-        StartWorkflowExecutionRequest, StartWorkflowExecutionResponse, SystemCapabilities,
-        SystemInfo, TaskQueueConfig, TaskQueuePartition, TaskQueueVersionInfo,
-        TerminateWorkflowExecutionRequest, TerminateWorkflowExecutionResponse,
-        UnpauseActivityRequest, UnpauseActivityResponse, UnpauseWorkflowExecutionRequest,
-        UnpauseWorkflowExecutionResponse, UpdateActivityOptionsRequest,
-        UpdateActivityOptionsResponse, UpdateNamespaceRequest,
+        PollWorkflowTaskQueueResponse, QueryResultDto, QueryWorkflowRequest, QueryWorkflowResponse,
+        RecordActivityTaskHeartbeatByIdRequest, RecordActivityTaskHeartbeatByIdResponse,
+        RecordActivityTaskHeartbeatRequest, RecordActivityTaskHeartbeatResponse,
+        RegisterNamespaceRequest, RequestCancelWorkflowExecutionRequest,
+        RequestCancelWorkflowExecutionResponse, RequestedRetention, ResetActivityRequest,
+        ResetActivityResponse, ResetWorkflowExecutionRequest, ResetWorkflowExecutionResponse,
+        ResolvedWorkflowExecution, RespondActivityTaskCanceledByIdRequest,
+        RespondActivityTaskCanceledByIdResponse, RespondActivityTaskCanceledRequest,
+        RespondActivityTaskCanceledResponse, RespondActivityTaskCompletedByIdRequest,
+        RespondActivityTaskCompletedByIdResponse, RespondActivityTaskCompletedRequest,
+        RespondActivityTaskCompletedResponse, RespondActivityTaskFailedByIdRequest,
+        RespondActivityTaskFailedByIdResponse, RespondActivityTaskFailedRequest,
+        RespondActivityTaskFailedResponse, RespondWorkflowTaskCompletedRequest,
+        RespondWorkflowTaskCompletedResponse, SignalWithStartWorkflowExecutionRequest,
+        SignalWithStartWorkflowExecutionResponse, SignalWorkflowExecutionRequest,
+        SignalWorkflowExecutionResponse, StartWorkflowExecutionRequest,
+        StartWorkflowExecutionResponse, SystemCapabilities, SystemInfo, TaskQueueConfig,
+        TaskQueuePartition, TaskQueueVersionInfo, TerminateWorkflowExecutionRequest,
+        TerminateWorkflowExecutionResponse, UnpauseActivityRequest, UnpauseActivityResponse,
+        UnpauseWorkflowExecutionRequest, UnpauseWorkflowExecutionResponse,
+        UpdateActivityOptionsRequest, UpdateActivityOptionsResponse, UpdateNamespaceRequest,
         UpdateWorkflowExecutionOptionsRequest, UpdateWorkflowExecutionOptionsResponse,
         UpdateWorkflowExecutionRequest, UpdateWorkflowExecutionResponse, VersioningOverride,
         VersioningOverrideChange, WorkflowExecutionDescription, WorkflowQueryDto, from_internal,
@@ -1237,7 +1236,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         &self,
         run_key: RunKey,
         versioning_override: tokeira_kernel::VersioningOverrideChange,
-        priority: FieldChange<tokeira_kernel::Priority>,
+        priority: FieldChange<tokeira_kernel::PriorityPatch>,
         request: RequestContext,
         implied_pin: Option<tokeira_runtime::ImpliedPin>,
         reactivation: VersionReactivation,
@@ -4477,32 +4476,25 @@ impl WorkflowService {
         identity: String,
         reason: String,
     ) -> EdgeResult<()> {
-        ensure_local(
-            self.router
-                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
-                .await?,
-        )?;
-        let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
         let now = self.clock().now();
-        let outcome = self
-            .runtime
-            .terminate_workflow(
-                run_key,
-                TerminateRequest {
-                    first_execution_run_id: None,
-                    // The batch's own reason, as v1.32.0 passes
-                    // `batchOperation.Request.Reason` to each termination
-                    // (service/worker/batcher/activities.go:680-684 @ v1.32.0).
-                    reason,
-                    details,
-                    identity,
-                    links: Vec::new(),
-                    request: ctx.request(now),
-                    now,
-                },
-            )
-            .await
-            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
+        let request = TerminateRequest {
+            first_execution_run_id: None,
+            // The batch's own reason, as v1.32.0 passes
+            // `batchOperation.Request.Reason` to each termination
+            // (service/worker/batcher/activities.go:680-684 @ v1.32.0).
+            reason,
+            details,
+            identity,
+            links: Vec::new(),
+            request: ctx.request(now),
+            now,
+        };
+        let (run_key, outcome) = self
+            .with_batch_run(ctx, workflow_ref, |target| {
+                let call = self.runtime.terminate_workflow(target.key, request.clone());
+                async move { Ok(call.await?) }
+            })
+            .await?;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
@@ -4513,34 +4505,33 @@ impl WorkflowService {
         ctx: &BatchDispatchContext,
         workflow_ref: &tokeira_runtime::WorkflowExecutionRef,
     ) -> EdgeResult<()> {
-        ensure_local(
-            self.router
-                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
-                .await?,
-        )?;
-        let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
         let now = self.clock().now();
-        let outcome = self
-            .runtime
-            .cancel_workflow(
-                run_key,
-                CancelRequest {
-                    first_execution_run_id: None,
-                    // v1.32.0's batch cancel goes through the SDK's
-                    // `CancelWorkflow`, whose request carries no reason
-                    // (service/worker/batcher/activities.go:687 @ v1.32.0;
-                    // internal/internal_workflow_client.go:2568-2582 at sdk
-                    // v1.44.0), so the cancel-requested event has none either.
-                    reason: String::new(),
-                    external_initiator: None,
-                    external_initiated_event_id: 0,
-                    links: Vec::new(),
-                    request: ctx.request(now),
-                    now,
-                },
-            )
-            .await
-            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
+        let request = CancelRequest {
+            first_execution_run_id: None,
+            // v1.32.0's batch cancel goes through the SDK's
+            // `CancelWorkflow`, whose request carries no reason
+            // (service/worker/batcher/activities.go:687 @ v1.32.0;
+            // internal/internal_workflow_client.go:2568-2582 at sdk
+            // v1.44.0), so the cancel-requested event has none either.
+            reason: String::new(),
+            external_initiator: None,
+            external_initiated_event_id: 0,
+            links: Vec::new(),
+            request: ctx.request(now),
+            now,
+        };
+        let (run_key, outcome) = self
+            .with_batch_run(ctx, workflow_ref, |target| {
+                let call = self.runtime.cancel_workflow(target.key, request.clone());
+                async move {
+                    let outcome = call.await?;
+                    if !outcome.execution_status.is_open() {
+                        target.confirm_closed().await?;
+                    }
+                    Ok(outcome)
+                }
+            })
+            .await?;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
@@ -4553,28 +4544,29 @@ impl WorkflowService {
         signal_name: String,
         input: Payloads,
     ) -> EdgeResult<()> {
-        ensure_local(
-            self.router
-                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
-                .await?,
-        )?;
-        let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
         let now = self.clock().now();
-        let outcome = self
-            .runtime
-            .signal_workflow(
-                run_key,
-                SignalRequest {
-                    signal_name,
-                    input,
-                    header: None,
-                    links: Vec::new(),
-                    request: ctx.request(now),
-                    now,
-                },
-            )
-            .await
-            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
+        let request = SignalRequest {
+            signal_name,
+            input,
+            header: None,
+            links: Vec::new(),
+            request: ctx.request(now),
+            now,
+        };
+        let (run_key, outcome) = self
+            .with_batch_run(ctx, workflow_ref, |target| {
+                let call = self.runtime.signal_workflow(target.key, request.clone());
+                async move {
+                    let outcome = call.await?;
+                    // Only a duplicate names no run. It succeeds on a closed run too
+                    // (service/history/api/signalworkflow/api.go:42-57 @ v1.32.0).
+                    if outcome.run_id.is_none() && target.current {
+                        target.load().await?;
+                    }
+                    Ok(outcome)
+                }
+            })
+            .await?;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
@@ -4586,29 +4578,17 @@ impl WorkflowService {
         workflow_ref: &tokeira_runtime::WorkflowExecutionRef,
         _identity: String,
     ) -> EdgeResult<()> {
-        ensure_local(
-            self.router
-                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
-                .await?,
-        )?;
-        let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
         let now = self.clock().now();
-        let deletion = self
-            .runtime
-            .delete_workflow(
-                run_key,
-                DeleteWorkflowRequest {
-                    request: ctx.request(now),
-                    now,
-                    // A batch purges each run before it deletes the next, so
-                    // the work it leaves queued stays bounded.
-                    purge_inline: true,
-                },
-            )
-            .await
-            .map_err(|error| {
-                map_workflow_deletion_error(error, &ctx.namespace_name, &workflow_ref.workflow_id)
-            })?;
+        let request = DeleteWorkflowRequest {
+            request: ctx.request(now),
+            now,
+            // A batch purges each run before it deletes the next, so
+            // the work it leaves queued stays bounded.
+            purge_inline: true,
+        };
+        let (_, deletion) = self
+            .with_batch_run(ctx, workflow_ref, |target| target.delete(request.clone()))
+            .await?;
         self.visibility
             .apply_deletion(deletion.tombstone)
             .await
@@ -4670,75 +4650,72 @@ impl WorkflowService {
         Ok((resolved_post_reset, pinned_versions))
     }
 
+    /// Reset `target` at `fork_event_id`, with `overrides` as
+    /// [`Self::resolve_post_reset_overrides`] takes them. `request` gives the rest once the
+    /// reset has passed every check. A client's reset and a batch's both come here.
+    async fn reset_run(
+        &self,
+        target: RunTarget<'_>,
+        fork_event_id: i64,
+        overrides: Vec<(tokeira_kernel::VersioningOverrideChange, bool)>,
+        request: impl FnOnce() -> ResetRequest + Send,
+    ) -> Result<ResetWorkflowResult, AttemptError> {
+        let base = target.load().await?;
+        let history = self.repo.read_history_to_end(target.key, 0).await?;
+        validate_reset_target(&history, fork_event_id)?;
+        let (overrides, pinned_versions) =
+            self.resolve_post_reset_overrides(&base, overrides).await?;
+        let mut request = request();
+        request.post_reset_versioning_overrides = overrides;
+        // With a run ID, the runtime reads the current pointer when it admits the reset.
+        request.expected_current_run_key = target.current.then_some(target.key);
+        let execution = ExecutionRef {
+            namespace_id: base.namespace_id,
+            workflow_id: base.workflow_id,
+            run_id: Some(base.run_id),
+        };
+        let result = match self.runtime.reset_workflow(execution, request).await {
+            Ok(result) => result,
+            Err(error) => return Err(target.reset_error(error).await),
+        };
+        for pinned in pinned_versions {
+            self.reactivate_pinned_override(base.namespace_id, Some(pinned));
+        }
+        Ok(result)
+    }
+
     pub(crate) async fn reset_workflow_batch_internal(
         &self,
         ctx: &BatchDispatchContext,
         workflow_ref: &tokeira_runtime::WorkflowExecutionRef,
         item: BatchResetItem<'_>,
     ) -> EdgeResult<()> {
-        let BatchResetItem {
-            fork_event_id,
-            reason,
-            reapply_exclusions,
-            post_reset_overrides,
-        } = item;
-        ensure_local(
-            self.router
-                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
-                .await?,
-        )?;
-        let execution = self.execution_ref_from_batch(ctx, workflow_ref)?;
-        let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
-        let history = self
-            .repo
-            .read_history_to_end(run_key, 0)
-            .await
-            .map_err(EdgeError::from)?;
-        validate_reset_target(&history, fork_event_id)?;
-        let base_state = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
-            LoadedRun::Existing(state) => state,
-            LoadedRun::Absent => {
-                return Err(EdgeError::WorkflowNotFound {
-                    namespace: ctx.namespace_name.clone(),
-                    workflow_id: workflow_ref.workflow_id.clone(),
-                });
-            }
-        };
-        let (post_reset_versioning_overrides, pinned_versions) = self
-            .resolve_post_reset_overrides(
-                &base_state,
-                post_reset_overrides
+        let item = &item;
+        let (_, result) = self
+            .with_batch_run(ctx, workflow_ref, |target| {
+                let overrides = item
+                    .post_reset_overrides
                     .iter()
                     .map(|post_reset| (post_reset.change.clone(), post_reset.checks_membership))
-                    .collect(),
-            )
+                    .collect();
+                self.reset_run(target, item.fork_event_id, overrides, || {
+                    let now = self.clock().now();
+                    ResetRequest {
+                        fork_event_id: item.fork_event_id,
+                        new_run_id: RunId(self.identities().next_uuid()),
+                        reapply_exclude_signal: item.reapply_exclusions.signal,
+                        reapply_exclude_update: item.reapply_exclusions.update,
+                        reapply_exclude_nexus: item.reapply_exclusions.nexus,
+                        reapply_exclude_all: item.reapply_exclusions.all,
+                        post_reset_versioning_overrides: Vec::new(),
+                        expected_current_run_key: None,
+                        reason: item.reason.clone(),
+                        request: ctx.request(now),
+                        now,
+                    }
+                })
+            })
             .await?;
-        let new_run_id = RunId(self.identities().next_uuid());
-        let now = self.clock().now();
-        let result = self
-            .runtime
-            .reset_workflow(
-                execution,
-                ResetRequest {
-                    fork_event_id,
-                    new_run_id,
-                    reapply_exclude_signal: reapply_exclusions.signal,
-                    reapply_exclude_update: reapply_exclusions.update,
-                    reapply_exclude_nexus: reapply_exclusions.nexus,
-                    reapply_exclude_all: reapply_exclusions.all,
-                    post_reset_versioning_overrides,
-                    // The runtime reads the current pointer when it admits the reset.
-                    expected_current_run_key: None,
-                    reason,
-                    request: ctx.request(now),
-                    now,
-                },
-            )
-            .await
-            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
-        for pinned in pinned_versions {
-            self.reactivate_pinned_override(base_state.namespace_id, Some(pinned));
-        }
         self.notify_history_run_key(result.successor_run_key, 0)
             .await;
         Ok(())
@@ -4751,18 +4728,13 @@ impl WorkflowService {
         workflow_ref: &tokeira_runtime::WorkflowExecutionRef,
         request: tokeira_runtime::ResetActivitiesRequest,
     ) -> EdgeResult<()> {
-        ensure_local(
-            self.router
-                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
-                .await?,
-        )?;
         validate_activity_jitter(request.jitter)?;
-        let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
-        let outcome = self
-            .runtime
-            .reset_activities(run_key, request)
-            .await
-            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
+        let (run_key, outcome) = self
+            .with_batch_run(ctx, workflow_ref, |target| {
+                let call = self.runtime.reset_activities(target.key, request.clone());
+                async move { Ok(call.await?) }
+            })
+            .await?;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
@@ -4777,29 +4749,22 @@ impl WorkflowService {
         reset_heartbeat: bool,
         jitter: Option<time::Duration>,
     ) -> EdgeResult<()> {
-        ensure_local(
-            self.router
-                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
-                .await?,
-        )?;
         validate_activity_jitter(jitter)?;
-        let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
         let now = self.clock().now();
-        let outcome = self
-            .runtime
-            .unpause_activities(
-                run_key,
-                tokeira_runtime::UnpauseActivitiesRequest {
-                    target,
-                    reset_attempts,
-                    reset_heartbeat,
-                    jitter,
-                    request: ctx.request(now),
-                    now,
-                },
-            )
-            .await
-            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
+        let request = tokeira_runtime::UnpauseActivitiesRequest {
+            target,
+            reset_attempts,
+            reset_heartbeat,
+            jitter,
+            request: ctx.request(now),
+            now,
+        };
+        let (run_key, outcome) = self
+            .with_batch_run(ctx, workflow_ref, |target| {
+                let call = self.runtime.unpause_activities(target.key, request.clone());
+                async move { Ok(call.await?) }
+            })
+            .await?;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
@@ -4810,7 +4775,7 @@ impl WorkflowService {
         ctx: &BatchDispatchContext,
         workflow_ref: &tokeira_runtime::WorkflowExecutionRef,
         versioning_override: tokeira_kernel::VersioningOverrideChange,
-        priority: tokeira_runtime::BatchPriorityChange,
+        priority: FieldChange<tokeira_kernel::PriorityPatch>,
         faults: &tokeira_runtime::BatchOptionsFaults,
     ) -> EdgeResult<()> {
         // Each batch item receives the direct RPC's request checks before
@@ -4825,53 +4790,45 @@ impl WorkflowService {
                 &versioning_override,
                 tokeira_kernel::VersioningOverrideChange::Unchanged
             )
-            && matches!(priority, tokeira_runtime::BatchPriorityChange::Unchanged)
+            && matches!(priority, FieldChange::Unchanged)
         {
             return Ok(());
         }
-        ensure_local(
-            self.router
-                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
-                .await?,
-        )?;
-        let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
-        let state = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
-            LoadedRun::Existing(state) => state,
-            LoadedRun::Absent => {
-                return Err(EdgeError::WorkflowNotFound {
-                    namespace: ctx.namespace_name.clone(),
-                    workflow_id: workflow_ref.workflow_id.clone(),
-                });
-            }
-        };
-        if !state.is_open() {
-            return Err(EdgeError::NotFound(
-                "workflow execution already completed".to_string(),
-            ));
-        }
-        if let Some(fault) = faults.versioning_override.clone() {
-            return Err(EdgeError::BadRequest(fault));
-        }
-        let reactivation = if let Some(version) = &faults.membership {
-            self.validate_version_membership(state.namespace_id, &state.task_queue.0, version)
-                .await?
-        } else {
-            VersionReactivation::Unchecked
-        };
-        let implied_pin = options_pin_check(faults.implied_pinned, faults.merge.as_deref())?;
-        let priority = resolve_batch_priority_change(state.priority.as_ref(), priority);
-        let outcome = self
-            .runtime
-            .update_workflow_execution_options(
-                run_key,
-                versioning_override,
-                priority,
-                ctx.request(self.clock().now()),
-                implied_pin,
-                reactivation,
-            )
-            .await
-            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
+        let change = (&versioning_override, &priority);
+        let (run_key, outcome) = self
+            .with_batch_run(ctx, workflow_ref, |target| async move {
+                let state = target.load().await?;
+                if !state.is_open() {
+                    let closed = "workflow execution already completed";
+                    return Err(EdgeError::NotFound(closed.to_owned()).into());
+                }
+                if let Some(fault) = faults.versioning_override.clone() {
+                    return Err(EdgeError::BadRequest(fault).into());
+                }
+                let queue = &state.task_queue.0;
+                let reactivation = if let Some(version) = &faults.membership {
+                    self.validate_version_membership(state.namespace_id, queue, version)
+                        .await?
+                } else {
+                    VersionReactivation::Unchecked
+                };
+                let merge_fault = faults.merge.as_deref();
+                let implied_pin = options_pin_check(faults.implied_pinned, merge_fault)?;
+                let (versioning_override, priority) = change;
+                let outcome = self
+                    .runtime
+                    .update_workflow_execution_options(
+                        target.key,
+                        versioning_override.clone(),
+                        priority.clone(),
+                        ctx.request(self.clock().now()),
+                        implied_pin,
+                        reactivation,
+                    )
+                    .await?;
+                Ok(outcome)
+            })
+            .await?;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
@@ -4883,65 +4840,59 @@ impl WorkflowService {
         workflow_ref: &tokeira_runtime::WorkflowExecutionRef,
         patch: BatchActivityOptionsPatch,
     ) -> EdgeResult<()> {
-        ensure_local(
-            self.router
-                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
-                .await?,
-        )?;
-        let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
         let now = self.clock().now();
-        let (outcome, _) = self
-            .runtime
-            .update_activity_options(
-                run_key,
-                UpdateActivitiesOptionsRequest {
-                    target: patch.target,
-                    task_queue: patch.task_queue,
-                    schedule_to_close_timeout: patch.schedule_to_close_timeout,
-                    schedule_to_start_timeout: patch.schedule_to_start_timeout,
-                    start_to_close_timeout: patch.start_to_close_timeout,
-                    heartbeat_timeout: patch.heartbeat_timeout,
-                    retry_policy: patch.retry_policy,
-                    priority: patch.priority,
-                    restore_original_options: patch.restore_original_options,
-                    request: ctx.request(now),
-                    now,
-                },
-            )
-            .await
-            .map_err(|error| batch_item_error(error, ctx, workflow_ref))?;
+        let request = UpdateActivitiesOptionsRequest {
+            target: patch.target,
+            task_queue: patch.task_queue,
+            schedule_to_close_timeout: patch.schedule_to_close_timeout,
+            schedule_to_start_timeout: patch.schedule_to_start_timeout,
+            start_to_close_timeout: patch.start_to_close_timeout,
+            heartbeat_timeout: patch.heartbeat_timeout,
+            retry_policy: patch.retry_policy,
+            priority: patch.priority,
+            restore_original_options: patch.restore_original_options,
+            request: ctx.request(now),
+            now,
+        };
+        let (run_key, (outcome, _)) = self
+            .with_batch_run(ctx, workflow_ref, |target| {
+                let call = self
+                    .runtime
+                    .update_activity_options(target.key, request.clone());
+                async move { Ok(call.await?) }
+            })
+            .await?;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
     }
 
+    /// The event a batch's reset forks at, and what it resets. For a build ID that is the run
+    /// in which the build began, and otherwise what the batch listed. The reset then looks
+    /// for the current run again, and checks the event there
+    /// (`service/worker/batcher/activities.go:718-750, 1171-1183 @ v1.32.0`).
     pub(crate) async fn resolve_reset_target_batch_internal(
         &self,
         ctx: &BatchDispatchContext,
         workflow_ref: &tokeira_runtime::WorkflowExecutionRef,
-        target: &BatchResetTarget,
-    ) -> EdgeResult<i64> {
-        let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
+        point: &BatchResetTarget,
+    ) -> EdgeResult<(i64, tokeira_runtime::WorkflowExecutionRef)> {
+        let mut base = workflow_ref.clone();
+        let (run_key, state) = self
+            .with_batch_run(ctx, workflow_ref, RunTarget::load)
+            .await?;
+        if let BatchResetTarget::BuildId(build_id) = point {
+            base.run_id = Some(state.run_id.0.to_string());
+            let now = self.clock().now();
+            let event_id = resolve_build_id_reset_point(&state.auto_reset_points, build_id, now)?;
+            return Ok((event_id, base));
+        }
         let history = self
             .repo
             .read_history_to_end(run_key, 0)
             .await
             .map_err(EdgeError::from)?;
-        if let BatchResetTarget::BuildId(build_id) = target {
-            let loaded = self.repo.load_run(run_key).await.map_err(EdgeError::from)?;
-            let tokeira_kernel::LoadedRun::Existing(state) = loaded else {
-                return Err(EdgeError::WorkflowNotFound {
-                    namespace: ctx.namespace_name.clone(),
-                    workflow_id: workflow_ref.workflow_id.clone(),
-                });
-            };
-            return resolve_build_id_reset_point(
-                &state.auto_reset_points,
-                build_id,
-                self.clock().now(),
-            );
-        }
-        resolve_reset_target_from_history(&history, target)
+        Ok((resolve_reset_target_from_history(&history, point)?, base))
     }
 
     pub(crate) fn request_schedule_refresh(&self, snapshot: &tokeira_runtime::ScheduleEntry) {
@@ -8015,7 +7966,7 @@ impl WorkflowService {
         let implied_pin = options_pin_check(req.implied_pinned, req.merge_fault.as_deref())?;
 
         let versioning_override = resolve_versioning_override_change(&req.versioning_override);
-        let priority = resolve_priority_change(state.priority.as_ref(), &req.priority);
+        let priority = to_internal::priority_change_to_kernel(req.priority.clone());
         if matches!(
             versioning_override,
             tokeira_kernel::VersioningOverrideChange::Unchanged
@@ -8132,26 +8083,7 @@ impl WorkflowService {
                         &req.namespace,
                         &req.workflow_id,
                         req.run_id.as_deref(),
-                        |target| {
-                            let result = if target.current {
-                                self.runtime
-                                    .delete_current_workflow(target.key, request.clone())
-                            } else {
-                                self.runtime.delete_workflow(target.key, request.clone())
-                            };
-                            let req = &req;
-                            async move {
-                                result.await.map_err(|error| {
-                                    AttemptError::runtime(error, |error| {
-                                        map_workflow_deletion_error(
-                                            error,
-                                            &req.namespace,
-                                            &req.workflow_id,
-                                        )
-                                    })
-                                })
-                            }
-                        },
+                        |target| target.delete(request.clone()),
                     )
                     .await?;
                 self.visibility
@@ -8211,70 +8143,33 @@ impl WorkflowService {
         ctx: &EdgeContext,
         req: &ResetWorkflowExecutionRequest,
     ) -> Result<ResetWorkflowExecutionResponse, AttemptError> {
-        let run_key = target.key;
-        let base_state = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
-            tokeira_kernel::LoadedRun::Existing(state) => state,
-            tokeira_kernel::LoadedRun::Absent => {
-                return Err(AttemptError::Missing(missing_execution(
-                    &req.namespace,
-                    &req.workflow_id,
-                    None,
-                )));
-            }
-        };
-        if !base_state.is_open() {
-            target.confirm_closed().await?;
-        }
-        let history = self
-            .repo
-            .read_history_to_end(run_key, 0)
-            .await
-            .map_err(EdgeError::from)?;
-        validate_reset_target(&history, req.workflow_task_finish_event_id)?;
-        let base_run_id = Some(base_state.run_id);
-        let execution = ExecutionRef {
-            namespace_id: ctx.namespace_id()?,
-            workflow_id: tokeira_types::WorkflowId(req.workflow_id.clone()),
-            run_id: base_run_id,
-        };
-        let (resolved_post_reset, pinned_versions) = self
-            .resolve_post_reset_overrides(
-                &base_state,
-                req.post_reset_versioning_overrides
-                    .iter()
-                    .map(|change| {
-                        (
-                            resolve_versioning_override_change(change),
-                            matches!(
-                                change,
-                                VersioningOverrideChange::Set(override_)
-                                    if override_.checks_membership()
-                            ),
-                        )
-                    })
-                    .collect(),
-            )
+        let overrides = req
+            .post_reset_versioning_overrides
+            .iter()
+            .map(|change| {
+                (
+                    resolve_versioning_override_change(change),
+                    matches!(
+                        change,
+                        VersioningOverrideChange::Set(override_)
+                            if override_.checks_membership()
+                    ),
+                )
+            })
+            .collect();
+        let fork_event_id = req.workflow_task_finish_event_id;
+        // The transport reducer cannot resolve implied pinning without mutable
+        // state, so the overrides it gives are replaced by those resolved there.
+        let outcome = self
+            .reset_run(target, fork_event_id, overrides, || {
+                to_internal::reset_request_with_identities(
+                    req.clone(),
+                    ctx,
+                    self.clock().now(),
+                    self.identities().as_ref(),
+                )
+            })
             .await?;
-        // The transport reducer cannot resolve implied pinning without
-        // mutable state. Replace its explicit-only reduction with the
-        // state-aware sequence resolved above.
-        let mut req = req.clone();
-        req.post_reset_versioning_overrides.clear();
-        let mut internal = to_internal::reset_request_with_identities(
-            req,
-            ctx,
-            self.clock().now(),
-            self.identities().as_ref(),
-        );
-        internal.post_reset_versioning_overrides = resolved_post_reset;
-        internal.expected_current_run_key = target.current.then_some(run_key);
-        let outcome = match self.runtime.reset_workflow(execution, internal).await {
-            Ok(outcome) => outcome,
-            Err(error) => return Err(target.reset_error(error).await),
-        };
-        for pinned in pinned_versions {
-            self.reactivate_pinned_override(base_state.namespace_id, Some(pinned));
-        }
 
         let last_event_id =
             read_last_event_id(self.repo.as_ref(), outcome.successor_run_key).await?;
@@ -11196,43 +11091,6 @@ impl WorkflowService {
         })
     }
 
-    fn execution_ref_from_batch(
-        &self,
-        ctx: &BatchDispatchContext,
-        workflow_ref: &tokeira_runtime::WorkflowExecutionRef,
-    ) -> EdgeResult<ExecutionRef> {
-        Ok(ExecutionRef {
-            namespace_id: ctx.namespace_id,
-            workflow_id: WorkflowId(workflow_ref.workflow_id.clone()),
-            // v1.32.0's batcher sends each listed ID, unchecked, through the
-            // frontend call for the item, which validates it as any request's
-            // (service/worker/batcher/activities.go:255-300 @ v1.32.0). The
-            // batch keeps only the item's outcome, and every refusing layer
-            // answers INVALID_ARGUMENT, so one text serves.
-            run_id: workflow_ref
-                .run_id
-                .as_deref()
-                .map(|run_id| validated_run_id(run_id, FRONTEND_INVALID_RUN_ID))
-                .transpose()?,
-        })
-    }
-
-    async fn resolve_batch_run_key(
-        &self,
-        ctx: &BatchDispatchContext,
-        workflow_ref: &tokeira_runtime::WorkflowExecutionRef,
-    ) -> EdgeResult<RunKey> {
-        let execution = self.execution_ref_from_batch(ctx, workflow_ref)?;
-        self.repo
-            .resolve_execution(&execution)
-            .await
-            .map_err(EdgeError::from)?
-            .ok_or(EdgeError::WorkflowNotFound {
-                namespace: ctx.namespace_name.clone(),
-                workflow_id: workflow_ref.workflow_id.clone(),
-            })
-    }
-
     async fn notify_history_run_key(&self, run_key: RunKey, last_event_id: i64) {
         self.history_waiters.notify(run_key, last_event_id).await;
     }
@@ -11386,7 +11244,7 @@ fn scoped_worker_allows_completion_targets(
 
 fn optional_task_provenance_error_kind(error: &EdgeError) -> &'static str {
     match error {
-        EdgeError::ServiceUnavailable(_) => "unavailable",
+        EdgeError::ServiceUnavailable(_) | EdgeError::StoreUnavailable(_) => "unavailable",
         EdgeError::ForwardedStatus(_) => "forwarded_status",
         EdgeError::Internal(_) => "internal",
         EdgeError::PermissionDenied { .. } => "denied",
@@ -11638,6 +11496,7 @@ pub(crate) fn grpc_error_code(error: &EdgeError) -> &'static str {
         EdgeError::TooManyLongPolls => "resource_exhausted",
         EdgeError::RemoteRouteUnsupported { .. } => "unavailable",
         EdgeError::ServiceUnavailable(_) => "unavailable",
+        EdgeError::StoreUnavailable(_) => "unavailable",
         EdgeError::NotShardOwner { .. } => "unavailable",
         EdgeError::FailedPrecondition(_) => "failed_precondition",
         EdgeError::ForwardedStatus(_) => "forwarded_status",
@@ -11963,82 +11822,6 @@ fn resolve_versioning_override_change(
     }
 }
 
-fn resolve_priority_change(
-    current: Option<&tokeira_kernel::Priority>,
-    change: &PriorityChange,
-) -> FieldChange<tokeira_kernel::Priority> {
-    match change {
-        PriorityChange::Unchanged => FieldChange::Unchanged,
-        PriorityChange::Replace(Some(priority)) => FieldChange::Set(tokeira_kernel::Priority {
-            priority_key: priority.priority_key,
-            fairness_key: priority.fairness_key.clone(),
-            fairness_weight: priority.fairness_weight,
-        }),
-        PriorityChange::Replace(None) => FieldChange::Clear,
-        PriorityChange::Patch {
-            priority_key,
-            fairness_key,
-            fairness_weight,
-        } => {
-            let mut merged = current.cloned().unwrap_or_else(empty_kernel_priority);
-            if let Some(priority_key) = priority_key {
-                merged.priority_key = *priority_key;
-            }
-            if let Some(fairness_key) = fairness_key {
-                merged.fairness_key = fairness_key.clone();
-            }
-            if let Some(fairness_weight) = fairness_weight {
-                merged.fairness_weight = *fairness_weight;
-            }
-            if current == Some(&merged) {
-                FieldChange::Unchanged
-            } else {
-                FieldChange::Set(merged)
-            }
-        }
-    }
-}
-
-fn resolve_batch_priority_change(
-    current: Option<&tokeira_kernel::Priority>,
-    change: tokeira_runtime::BatchPriorityChange,
-) -> FieldChange<tokeira_kernel::Priority> {
-    match change {
-        tokeira_runtime::BatchPriorityChange::Unchanged => FieldChange::Unchanged,
-        tokeira_runtime::BatchPriorityChange::Replace(Some(priority)) => FieldChange::Set(priority),
-        tokeira_runtime::BatchPriorityChange::Replace(None) => FieldChange::Clear,
-        tokeira_runtime::BatchPriorityChange::Patch {
-            priority_key,
-            fairness_key,
-            fairness_weight,
-        } => {
-            let mut merged = current.cloned().unwrap_or_else(empty_kernel_priority);
-            if let Some(priority_key) = priority_key {
-                merged.priority_key = priority_key;
-            }
-            if let Some(fairness_key) = fairness_key {
-                merged.fairness_key = fairness_key;
-            }
-            if let Some(fairness_weight) = fairness_weight {
-                merged.fairness_weight = fairness_weight;
-            }
-            if current == Some(&merged) {
-                FieldChange::Unchanged
-            } else {
-                FieldChange::Set(merged)
-            }
-        }
-    }
-}
-
-fn empty_kernel_priority() -> tokeira_kernel::Priority {
-    tokeira_kernel::Priority {
-        priority_key: 0,
-        fairness_key: String::new(),
-        fairness_weight: 0.0,
-    }
-}
-
 fn kernel_priority_to_edge(priority: &tokeira_kernel::Priority) -> crate::translate::Priority {
     crate::translate::Priority {
         priority_key: priority.priority_key,
@@ -12148,20 +11931,6 @@ fn public_start_error(error: EdgeError) -> EdgeError {
     }
 }
 
-fn map_workflow_deletion_error(
-    error: anyhow::Error,
-    namespace: &str,
-    workflow_id: &str,
-) -> EdgeError {
-    if error.downcast_ref::<WorkflowDeletionNotFound>().is_some() {
-        return EdgeError::WorkflowNotFound {
-            namespace: namespace.to_string(),
-            workflow_id: workflow_id.to_string(),
-        };
-    }
-    EdgeError::from(error)
-}
-
 /// Whether the runtime found that the call's run is gone.
 fn is_missing_run(error: &anyhow::Error) -> bool {
     matches!(
@@ -12170,23 +11939,6 @@ fn is_missing_run(error: &anyhow::Error) -> bool {
             tokeira_kernel::Reject::MissingRun
         ))
     )
-}
-
-/// The error of a batch item's call to the runtime.
-///
-/// v1.32.0 completes an item on any not-found answer
-/// (`service/worker/batcher/activities.go:962-984 @ v1.32.0`), so a run that was
-/// deleted after the item found it needs that answer. As an internal error it
-/// would be tried again first.
-fn batch_item_error(
-    error: anyhow::Error,
-    ctx: &BatchDispatchContext,
-    workflow_ref: &tokeira_runtime::WorkflowExecutionRef,
-) -> EdgeError {
-    if is_missing_run(&error) {
-        return missing_execution(&ctx.namespace_name, &workflow_ref.workflow_id, None);
-    }
-    EdgeError::from(error)
 }
 
 fn workflow_rule_error_to_edge(error: WorkflowRuleError) -> EdgeError {
@@ -13665,21 +13417,11 @@ mod tests {
         )?
         .executions
         .expect("listed executions");
-        let exact = service
-            .resolve_batch_run_key(
-                &ctx,
-                &tokeira_runtime::WorkflowExecutionRef {
-                    workflow_id: workflow_id.0.clone(),
-                    run_id: Some(run_id.0.to_string()),
-                },
-            )
-            .await?;
-        assert_eq!(
-            service.resolve_batch_run_key(&ctx, &listed[0]).await?,
-            exact
-        );
+        let load = super::RunTarget::load;
+        let (_, state) = service.with_batch_run(&ctx, &listed[0], load).await?;
+        assert_eq!(state.run_id, run_id);
         let blank = service
-            .resolve_batch_run_key(&ctx, &listed[1])
+            .with_batch_run(&ctx, &listed[1], load)
             .await
             .unwrap_err();
         assert!(
@@ -13818,7 +13560,7 @@ mod tests {
                     &ctx,
                     &item,
                     tokeira_kernel::VersioningOverrideChange::SetImpliedPinned,
-                    tokeira_runtime::BatchPriorityChange::Unchanged,
+                    FieldChange::Unchanged,
                     &checks,
                 )
                 .await
@@ -13857,10 +13599,8 @@ mod tests {
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert_eq!(error.message(), partial);
         apply(None).await?;
-        let key = service.resolve_batch_run_key(&ctx, &item).await?;
-        let tokeira_kernel::LoadedRun::Existing(state) = service.repo.load_run(key).await? else {
-            panic!("missing run")
-        };
+        let load = super::RunTarget::load;
+        let (_, state) = service.with_batch_run(&ctx, &item, load).await?;
         assert_eq!(
             state.versioning_override(),
             Some(&tokeira_kernel::VersioningOverride::PinnedUnrecognised {

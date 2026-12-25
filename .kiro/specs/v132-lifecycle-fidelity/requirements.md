@@ -1081,10 +1081,13 @@ state size described as `1.32.0` describes them.
    workflow by its id and first execution run id, so it follows the latest run of the
    chain, and a continue-as-new hands it the new run
    (`service/worker/scheduler/workflow.go:1609, 1636`,
-   `activities.go:143-147, 354-358 @ v1.32.0`). The CHASM leaves check that a buffered
-   schedule drains as continued-as-new runs complete, and that completing a reset run
-   completes the original action (`tests/schedule_test.go:443, 1549-1672, 2536, 2566,
-   2605-2612, 2733, 2778-2785`).
+   `activities.go:143-147, 354-358 @ v1.32.0`). It asks for a run's state when it has a
+   start to decide, when a describe requests it and while a start waits for the run
+   (`workflow.go:1361-1370, 1383-1386, 1450-1458`), so until then its recent actions show
+   a run that has completed as running. The CHASM scheduler gets a callback from the
+   run instead. Its leaves check that callback, across a continue-as-new and one or two
+   resets (`tests/schedule_test.go:413-416, 443, 1549-1672, 2458-2612, 2615-2800`), and
+   are outside the claim.
    WHEN CancelOther or TerminateOther targets a tracked workflow, THE scheduler
    SHALL send the workflow ID and the first execution run ID of the chain it
    started. For example, if A continues as B, cancellation targets B. IF the

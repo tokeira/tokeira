@@ -216,7 +216,14 @@ pub enum BatchResetTarget {
     WorkflowTaskId(i64),
     FirstWorkflowTask,
     LastWorkflowTask,
-    BuildId(String),
+    /// The first workflow task that a worker of `build_id` completed.
+    BuildId {
+        build_id: String,
+        /// Refuse a task of another run than the target names. A target that names no run
+        /// is then always refused, as v1.32.0 compares the two IDs as they are
+        /// (`service/worker/batcher/activities.go:1178-1180 @ v1.32.0`).
+        current_run_only: bool,
+    },
 }
 
 /// One target of a batch, as its request or visibility names it.

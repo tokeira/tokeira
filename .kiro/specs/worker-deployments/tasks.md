@@ -391,7 +391,7 @@ each placed in the crate the design specifies.
     - Add a boolean-returning workflow-task-family membership lookup to the shared
       `DeploymentRegistry`, reusing its positive/negative cache. Same-task-queue
       inheritance needs no repository read; missing cross-task-queue membership is a
-      normal `false`, while storage failure aborts WFT completion with `INTERNAL`.
+      normal `false`, while storage failure aborts WFT completion.
     - Implement the pure `resolve_continue_as_new_versioning` reference-shaped helper
       over the loaded predecessor, routing config, initial behavior, and pre-resolved
       membership booleans. Unknown non-zero initial behaviors take the non-ramping

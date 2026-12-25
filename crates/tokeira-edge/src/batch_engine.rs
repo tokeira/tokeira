@@ -340,9 +340,15 @@ where
         match classify(&result, params) {
             AttemptVerdict::Complete => return Some(ItemOutcome::Complete),
             AttemptVerdict::Retryable if retries < ITEM_RETRY_LIMIT => retries += 1,
-            AttemptVerdict::Retryable | AttemptVerdict::NonRetryable => {
-                return Some(ItemOutcome::Failed);
+            // A call can fail because this node shuts down, and that is no target's end. If
+            // it counted, the last page of a batch could be recorded as finished, and no
+            // other node would go on with it.
+            AttemptVerdict::Retryable => {
+                return pace
+                    .unless_ended(std::future::ready(ItemOutcome::Failed))
+                    .await;
             }
+            AttemptVerdict::NonRetryable => return Some(ItemOutcome::Failed),
         }
     }
 }
@@ -367,7 +373,8 @@ where
 /// - A change to a workflow's options or to its activities is carried out again, whatever
 ///   its ID (`activities.go:753-840 @ v1.32.0`).
 /// - A target without a run ID is the current run, so the second call reaches one that
-///   started in between.
+///   started in between. A reset by build ID is the exception: `target` then names the run
+///   that the first call found (`BatchJob::send`).
 fn target_request_id(
     request: &StartBatchOperationRequest,
     incarnation: Uuid,
@@ -697,7 +704,7 @@ pub(crate) fn resolve_reset_target_from_history(
             .find(|event| is_reset_target_event(&event.kind))
             .map(|event| event.event_id)
             .ok_or_else(|| EdgeError::BadRequest("no workflow task event found".to_string())),
-        BatchResetTarget::BuildId(_) => Err(EdgeError::BadRequest(
+        BatchResetTarget::BuildId { .. } => Err(EdgeError::BadRequest(
             "batch reset BuildId target is not supported yet".to_string(),
         )),
     }

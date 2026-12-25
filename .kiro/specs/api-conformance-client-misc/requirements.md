@@ -246,9 +246,10 @@ the corresponding auto-reset point.
 4. Resetting to a recorded build point SHALL preserve the existing reset
    transition's fork/reapply semantics and allow a new worker build to replay
    from that boundary.
-5. Cross-run reset-point rollover and `current_run_only` remain governed by the
-   existing batch/reset field-support classification; this tier SHALL not
-   fabricate cross-run points it cannot resolve.
+5. Cross-run reset-point rollover remains governed by the existing batch/reset
+   field-support classification, and `current_run_only` by the
+   [batch specification](../v132-batch-operations-and-workers/requirements.md);
+   this tier SHALL not fabricate cross-run points it cannot resolve.
 
 ### Requirement 7: Upstream Data-Converter Skips
 

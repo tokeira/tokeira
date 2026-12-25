@@ -2,6 +2,7 @@
 //! can read by activity ID, including after closure and reuse.
 
 use super::*;
+use crate::workflow_service::Outage;
 use std::sync::atomic::AtomicUsize;
 use tokeira_proto::enums::{ActivityIdConflictPolicy as Conflict, ActivityIdReusePolicy as Reuse};
 use tokeira_storage::test_hooks::{
@@ -187,6 +188,78 @@ async fn race_starts(
         .into_inner();
     assert!(!replay.started);
     assert_eq!(replay.run_id, run);
+}
+
+/// The store can go away between any two of its calls. The caller reads `UNAVAILABLE`,
+/// which it can retry, and never that its activity is missing or that the server is broken.
+#[tokio::test]
+async fn a_store_that_does_not_answer_makes_each_call_unavailable() {
+    let outage = Arc::new(Outage::default());
+    let h = Harness::with_runtime_store(
+        ActivityConfig::default(),
+        Arc::new(EmptyVisibilityApi),
+        Arc::new(PollNoneRuntime),
+        Arc::new(HookedRepository::new(
+            Arc::new(InMemoryChasmNodeStore::new()),
+            outage.clone(),
+        )),
+    );
+    let start = wire_start(vec![], vec![]);
+    let (namespace, activity_id) = ("default".to_string(), start.activity_id.clone());
+    let describe = DescribeActivityExecutionRequest {
+        namespace: namespace.clone(),
+        activity_id: activity_id.clone(),
+        ..Default::default()
+    };
+    let terminate = workflowservice::TerminateActivityExecutionRequest {
+        namespace: namespace.clone(),
+        activity_id: activity_id.clone(),
+        request_id: "terminate".into(),
+        ..Default::default()
+    };
+    let delete = DeleteActivityExecutionRequest {
+        namespace,
+        activity_id,
+        ..Default::default()
+    };
+    in_task(TaskKey::root("outage"), async {
+        for method in ["current_run", "persist_new_execution"] {
+            outage.only(method);
+            let lost = h.grpc.start_activity_execution(Request::new(start.clone()));
+            let status = lost.await.unwrap_err();
+            assert_eq!(status.code(), tonic::Code::Unavailable, "{method}");
+        }
+        outage.only("nothing");
+        h.grpc
+            .start_activity_execution(Request::new(start.clone()))
+            .await
+            .unwrap();
+
+        outage.only("load_execution");
+        let lost = h.grpc.describe_activity_execution(Request::new(describe));
+        assert_eq!(lost.await.unwrap_err().code(), tonic::Code::Unavailable);
+        outage.only("persist_dirty");
+        let lost = h
+            .grpc
+            .terminate_activity_execution(Request::new(terminate.clone()));
+        assert_eq!(lost.await.unwrap_err().code(), tonic::Code::Unavailable);
+        outage.only("nothing");
+        h.grpc
+            .terminate_activity_execution(Request::new(terminate))
+            .await
+            .unwrap();
+        outage.only("delete_execution");
+        let lost = h
+            .grpc
+            .delete_activity_execution(Request::new(delete.clone()));
+        assert_eq!(lost.await.unwrap_err().code(), tonic::Code::Unavailable);
+        outage.only("nothing");
+        h.grpc
+            .delete_activity_execution(Request::new(delete))
+            .await
+            .unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]

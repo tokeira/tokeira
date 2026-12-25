@@ -62,7 +62,7 @@ The execution engine applies operations using internal `WorkflowService` batch-d
 7. THE handler SHALL store the `reason` and `identity` (from the request) alongside the batch operation entry.
 8. WHEN the operation variant is `signal_operation`, THE handler SHALL store the signal name and input payloads from the `BatchOperationSignal` message. The `header` field is dropped at translation time — it is not stored or delivered. The kernel `SignalRequest` has no header field. This is documented in UNSUPPORTED_FIELDS.md.
 9. WHEN the operation variant is `termination_operation`, THE handler SHALL store the termination details from the `BatchOperationTermination` message.
-10. WHEN the operation variant is `reset_operation`, THE handler SHALL translate the `BatchOperationReset` message into a `BatchResetTarget` enum preserving the supported target variants: `WorkflowTaskId(i64)`, `FirstWorkflowTask`, `LastWorkflowTask`, `BuildId(String)`. The `reset_reapply_type`, `current_run_only`, and `reset_reapply_exclude_types` fields are not supported and are documented in UNSUPPORTED_FIELDS.md. The engine resolves the concrete `fork_event_id` per-workflow at dispatch time.
+10. WHEN the operation variant is `reset_operation`, THE handler SHALL translate the `BatchOperationReset` message into a `BatchResetTarget` enum preserving the supported target variants: `WorkflowTaskId(i64)`, `FirstWorkflowTask`, `LastWorkflowTask`, `BuildId { build_id, current_run_only }`. It SHALL keep the reapply type and the excluded types. The engine resolves the concrete `fork_event_id` per-workflow at dispatch time.
 
 ### Requirement 3: Proto Translation for Batch Operation Types
 

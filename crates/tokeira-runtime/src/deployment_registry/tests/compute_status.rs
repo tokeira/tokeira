@@ -294,7 +294,7 @@ async fn failed_early_validation_write_retries_on_the_next_sweep() {
         let cmd = validate_compute_cmd(f.namespace.namespace_id, "d", Some("b"));
         assert!(matches!(
             f.registry.validate_compute_config(cmd).await,
-            Err(RegistryError::FailedPrecondition(_))
+            Err(RegistryError::StoreUnavailable(_))
         ));
         let retained = f.status().await.unwrap();
         assert_eq!(retained.checked_at, first.checked_at);
@@ -317,7 +317,7 @@ async fn failed_retry_marker_preserves_the_stored_deadline() {
         let cmd = validate_compute_cmd(f.namespace.namespace_id, "d", Some("b"));
         assert!(matches!(
             f.registry.validate_compute_config(cmd).await,
-            Err(RegistryError::FailedPrecondition(_))
+            Err(RegistryError::StoreUnavailable(_))
         ));
         f.fault.write.store(false, Ordering::Relaxed);
         f.clock.advance(Duration::hours(5));
@@ -587,13 +587,13 @@ async fn failed_controller_read_fails_describe_and_list() {
             f.registry
                 .describe_deployment(deployment_key(ns, "d"))
                 .await,
-            Err(RegistryError::FailedPrecondition(_))
+            Err(RegistryError::StoreUnavailable(_))
         ));
         assert!(matches!(
             f.registry
                 .list_deployments(list_cmd(ns, 10, String::new()))
                 .await,
-            Err(RegistryError::FailedPrecondition(_))
+            Err(RegistryError::StoreUnavailable(_))
         ));
     })
     .await;

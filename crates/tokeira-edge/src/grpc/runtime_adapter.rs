@@ -15,9 +15,11 @@ use tokeira_runtime::{
     TaskQueueVersioningView, TokeiraRuntime, UpdateActivitiesOptionsRequest, UpdateComputeConfig,
     UpdateLifecycleSnapshot, UpdateMetadata, UpdateTransportResolution, UpdateWaitPolicy,
     ValidateComputeConfig, VersionMetadataView, VersionReactivation, VersionView, WorkflowDeletion,
+    resolve_version_selector,
 };
 use tokeira_storage::{
-    CommitResult, ConflictToken, DeploymentKey, DeploymentTaskQueueType, RunRepository,
+    BuildId, CommitResult, ConflictToken, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
+    RunRepository,
 };
 use tokeira_types::{
     ActivityTaskToken, ExecutionRef, NamespaceId, Payload, Payloads, QueueKey, RequestContext,
@@ -32,6 +34,9 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+#[path = "deployment_outage_tests.rs"]
+mod deployment_outage_tests;
 #[cfg(test)]
 #[path = "released_query_tests.rs"]
 mod released_query_tests;
@@ -1051,16 +1056,17 @@ where
             RegistryError::AlreadyExistsAutoCreated => EdgeError::AlreadyExists(format!(
                 "Worker Deployment with name {deployment_name:?} already exists (auto-created from worker polls)"
             )),
-            other => registry_error_to_edge(other),
+            other => deployment_call_error(&deployment_name, other),
         })?;
         Ok(deployment_mutation_outcome(view.conflict_token, view))
     }
 
     async fn describe_worker_deployment(&self, key: DeploymentKey) -> EdgeResult<DeploymentView> {
+        let deployment_name = key.deployment_name.0.clone();
         self.worker_deployment_registry()?
             .describe_deployment(key)
             .await
-            .map_err(registry_error_to_edge)
+            .map_err(|error| deployment_call_error(&deployment_name, error))
     }
 
     async fn worker_deployment_exists(&self, key: DeploymentKey) -> EdgeResult<bool> {
@@ -1073,24 +1079,28 @@ where
     }
 
     async fn delete_worker_deployment(&self, req: DeleteDeployment) -> EdgeResult<()> {
+        let deployment_name = req.deployment_name.0.clone();
         self.worker_deployment_registry()?
             .delete_deployment(req)
             .await
-            .map_err(registry_error_to_edge)
+            .map_err(|error| deployment_call_error(&deployment_name, error))
     }
 
     async fn list_worker_deployments(&self, req: ListDeployments) -> EdgeResult<DeploymentPage> {
         self.worker_deployment_registry()?
             .list_deployments(req)
             .await
-            .map_err(registry_error_to_edge)
+            // A listing names no deployment, and v1.32.0 leaves the name in the text empty
+            // (service/worker/workerdeployment/client.go:721 @ v1.32.0).
+            .map_err(|error| deployment_call_error("", error))
     }
 
     async fn create_worker_deployment_version(&self, req: CreateVersion) -> EdgeResult<()> {
+        let deployment_name = req.deployment_name.0.clone();
         self.worker_deployment_registry()?
             .create_version(req)
             .await
-            .map_err(registry_error_to_edge)
+            .map_err(|error| deployment_call_error(&deployment_name, error))
     }
 
     async fn describe_worker_deployment_version(
@@ -1099,26 +1109,30 @@ where
     ) -> EdgeResult<VersionView> {
         let report_stats = req.report_task_queue_stats;
         let namespace_id = req.namespace_id;
+        let deployment_name =
+            named_deployment(&req.deployment_name, req.build_id.as_ref(), &req.version);
         let mut view = self
             .worker_deployment_registry()?
             .describe_version(req)
             .await
-            .map_err(registry_error_to_edge)?;
+            .map_err(|error| deployment_call_error(&deployment_name, error))?;
         if report_stats {
             self.runtime
                 .populate_version_stats(namespace_id, &mut view)
                 .await
-                .map_err(registry_error_to_edge)?;
+                .map_err(|error| deployment_call_error(&deployment_name, error))?;
         }
         Ok(view)
     }
 
     async fn delete_worker_deployment_version(&self, req: DeleteVersion) -> EdgeResult<()> {
         let namespace_id = req.namespace_id;
+        let deployment_name =
+            named_deployment(&req.deployment_name, req.build_id.as_ref(), &req.version);
         self.worker_deployment_registry()?
             .delete_version(req)
             .await
-            .map_err(registry_error_to_edge)?;
+            .map_err(|error| deployment_call_error(&deployment_name, error))?;
         // A pinned run's activity leaves a version that is gone for the queue's own
         // routing (service/matching/task_queue_partition_manager.go:2156-2209 and
         // service/matching/matching_engine.go:2291-2303 @ v1.32.0).
@@ -1130,11 +1144,12 @@ where
         &self,
         req: SetCurrent,
     ) -> EdgeResult<DeploymentMutationOutcome<SetCurrentOutcome>> {
+        let deployment_name = req.deployment_name.0.clone();
         let view = self
             .worker_deployment_registry()?
             .set_current_version(req)
             .await
-            .map_err(registry_error_to_edge)?;
+            .map_err(|error| deployment_call_error(&deployment_name, error))?;
         self.follow_new_routing(view.deployment.namespace_id);
         Ok(deployment_mutation_outcome(view.conflict_token, view))
     }
@@ -1143,11 +1158,12 @@ where
         &self,
         req: SetRamping,
     ) -> EdgeResult<DeploymentMutationOutcome<SetRampingOutcome>> {
+        let deployment_name = req.deployment_name.0.clone();
         let view = self
             .worker_deployment_registry()?
             .set_ramping_version(req)
             .await
-            .map_err(registry_error_to_edge)?;
+            .map_err(|error| deployment_call_error(&deployment_name, error))?;
         self.follow_new_routing(view.deployment.namespace_id);
         Ok(deployment_mutation_outcome(view.conflict_token, view))
     }
@@ -1156,10 +1172,11 @@ where
         &self,
         req: UpdateComputeConfig,
     ) -> EdgeResult<()> {
+        let deployment_name = req.deployment_name.0.clone();
         self.worker_deployment_registry()?
             .update_compute_config(req)
             .await
-            .map_err(registry_error_to_edge)
+            .map_err(|error| deployment_call_error(&deployment_name, error))
     }
 
     async fn validate_worker_deployment_version_compute_config(
@@ -1169,6 +1186,10 @@ where
         self.worker_deployment_registry()?
             .validate_compute_config(req)
             .await
+            // Every failure is INVALID_ARGUMENT in v1.32.0, also one of its own store
+            // (service/worker/workerdeployment/client.go:2148-2163 @ v1.32.0). That tells
+            // the caller to change a configuration that nobody has checked, so a store
+            // that didn't answer stays UNAVAILABLE here.
             .map_err(registry_error_to_edge)
     }
 
@@ -1176,21 +1197,24 @@ where
         &self,
         req: UpdateMetadata,
     ) -> EdgeResult<VersionMetadataView> {
+        let deployment_name =
+            named_deployment(&req.deployment_name, req.build_id.as_ref(), &req.version);
         self.worker_deployment_registry()?
             .update_version_metadata(req)
             .await
-            .map_err(registry_error_to_edge)
+            .map_err(|error| deployment_call_error(&deployment_name, error))
     }
 
     async fn set_worker_deployment_manager(
         &self,
         req: SetManager,
     ) -> EdgeResult<DeploymentMutationOutcome<SetManagerOutcome>> {
+        let deployment_name = req.deployment_name.0.clone();
         let view = self
             .worker_deployment_registry()?
             .set_manager(req)
             .await
-            .map_err(registry_error_to_edge)?;
+            .map_err(|error| deployment_call_error(&deployment_name, error))?;
         Ok(deployment_mutation_outcome(view.conflict_token, view))
     }
 
@@ -1285,6 +1309,45 @@ fn deployment_mutation_outcome<T>(
     }
 }
 
+/// The deployment of the version that a request names, whether by its two parts or by the
+/// older single string. It is empty when neither form names one.
+fn named_deployment(
+    deployment_name: &DeploymentName,
+    build_id: Option<&BuildId>,
+    version: &str,
+) -> String {
+    resolve_version_selector(deployment_name, build_id, version)
+        .ok()
+        .flatten()
+        .map(|version| version.deployment_name.0)
+        .unwrap_or_default()
+}
+
+/// The answer to a worker deployment call that failed.
+///
+/// v1.32.0 keeps deployments in workflows of its own. Whatever makes a call to one of them
+/// fail for now, a busy workflow or a database that is away, the caller reads the same
+/// text and tries again later (`convertAndRecordError`,
+/// service/worker/workerdeployment/client.go:1629-1664 @ v1.32.0). A refused database
+/// connection keeps its own status there and here (util.go:371-415).
+fn deployment_call_error(deployment_name: &str, error: RegistryError) -> EdgeError {
+    match error {
+        RegistryError::StoreUnavailable(_) | RegistryError::RoutingUnavailable => {
+            // The text that the caller gets hides the cause.
+            tracing::warn!(deployment_name, %error, "worker deployment call failed");
+        }
+        RegistryError::ResourceExhausted(_) => {}
+        error => return registry_error_to_edge(error),
+    }
+    EdgeError::ForwardedStatus(Box::new(super::errors::deployment_busy_status(
+        deployment_name,
+    )))
+}
+
+/// The answer to a call that failed on a deployment's record without being a worker
+/// deployment call itself, such as a start that pins a version. A store that didn't answer
+/// makes it `UNAVAILABLE` (common/worker_versioning/worker_versioning.go:302-330 @ v1.32.0
+/// passes the error on).
 pub(crate) fn registry_error_to_edge(error: RegistryError) -> EdgeError {
     match error {
         RegistryError::RoutingUnavailable | RegistryError::PollersUnknown(_) => {
@@ -1311,8 +1374,10 @@ pub(crate) fn registry_error_to_edge(error: RegistryError) -> EdgeError {
             EdgeError::ForwardedStatus(Box::new(tonic::Status::cancelled(error.to_string())))
         }
         RegistryError::Internal(message) => {
-            crate::workflow_service::masked_internal_error(&message, "worker deployment routing")
+            crate::workflow_service::masked_internal_error(&message, "worker deployment call")
         }
+        RegistryError::StoreUnavailable(message) => EdgeError::StoreUnavailable(message),
+        RegistryError::StoreAtCapacity(_) => EdgeError::PersistenceLimitExceeded,
         // Explicit version creation and worker registration share the
         // namespace-scoped deployment cause and the workflow's message.
         // service/worker/workerdeployment/client.go:383-404,1361-1367 and

@@ -1,0 +1,5 @@
+kind: fixed
+body: If the database is away when an activity reports its outcome to the engine component that started it, the outcome is delivered again later. It used to be lost.
+time: 2026-12-25T18:02:00+00:00
+custom:
+    Slice: 3a97f4c6-e15b-42d0-96c8-08bd71a2f5e9

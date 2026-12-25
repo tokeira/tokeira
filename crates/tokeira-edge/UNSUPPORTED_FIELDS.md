@@ -21,4 +21,4 @@ absent (`service/frontend/workflow_handler.go:6935-6942` and
 
 | Field | Tokeira | Temporal server |
 |---|---|---|
-| `BatchOperationReset.options.current_run_only` | Selects a build ID's event in the targeted run without retaining the flag or switching runs. | For a build ID reset point on another run, fails the item when the flag is true and selects the point's run otherwise (`service/worker/batcher/activities.go:1068,1171-1183 @ v1.32.0`). |
+| `BatchOperationReset.options.build_id` | Finds a build that began in the targeted run. | Also finds one that began in an earlier run and was carried over when the workflow continued as new, and then resets that run, unless `current_run_only` is set (`service/worker/batcher/activities.go:1156-1186`, `service/history/workflow/mutable_state_impl.go:3095-3099 @ v1.32.0`). |

@@ -544,3 +544,9 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       `answers_keep_their_meaning_across_nodes`,
       `a_store_that_doesnt_answer_is_unavailable` and
       `an_outage_is_a_database_that_failed_and_not_one_that_refused`.
+  - [x] 6.12 Keep the run that a reset by build ID finds
+    - `BatchJob::find_reset_run`; `BatchResetTarget::BuildId` carries `current_run_only`.
+    - _Requirements: 5.8, 5.10_
+    - DONE. `a_reset_by_build_id_stays_with_the_run_it_has_found`,
+      `a_target_that_waits_for_an_upgrade_keeps_the_run_to_reset` and
+      `a_reset_for_the_current_run_alone_needs_its_run_id`.

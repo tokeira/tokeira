@@ -2261,6 +2261,8 @@ fn map_chasm_err(error: ChasmError) -> EdgeError {
         ChasmError::RetriesExhausted { attempts } => EdgeError::Internal(format!(
             "activity transition retries exhausted after {attempts} conflicts"
         )),
+        ChasmError::StoreUnavailable(message) => EdgeError::StoreUnavailable(message),
+        ChasmError::StoreAtCapacity => EdgeError::PersistenceLimitExceeded,
         ChasmError::Internal(message) => EdgeError::Internal(message),
         // `ChasmError` is `#[non_exhaustive]`; surface any future variant safely.
         other => EdgeError::Internal(format!("unexpected chasm error: {other}")),

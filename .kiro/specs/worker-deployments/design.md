@@ -1360,7 +1360,7 @@ action_name) and `grpc/errors.rs` (tonic mapping) get entries for the new varian
 | Set current/ramping to unknown build_id with `allow_no_pollers` false | `NotFound` (v1.31.0 `errVersionNotFound`) | not-found | `NOT_FOUND` |
 | Create deployment name exists | `AlreadyExists` | `AlreadyExists` (new) | `ALREADY_EXISTS` |
 | Create version (name,build_id) exists | `AlreadyExists` (v1.31.0 `ErrWorkerDeploymentVersionAlreadyExists`) | `AlreadyExists` | `ALREADY_EXISTS` |
-| Add version at max with no eligible eviction candidate; add task-queue family at max | `ResourceExhausted(reason)` (v1.31.0 `errTooManyVersions` / `errMaxTaskQueuesInVersionType`) | `ResourceExhausted(reason)` | `RESOURCE_EXHAUSTED` |
+| Add version at max with no eligible eviction candidate; add task-queue family at max | `RegistrationLimitReached(reason)` (v1.31.0 `errTooManyVersions` / `errMaxTaskQueuesInVersionType`) | `ForwardedStatus` with the reason | `RESOURCE_EXHAUSTED` |
 | Delete deployment with versions; delete current/ramping/pollered/draining version | `FailedPrecondition` | `FailedPrecondition` | `FAILED_PRECONDITION` |
 | Conflict-token mismatch | `FailedPrecondition` (v1.31.0 `errFailedPrecondition`) | `FailedPrecondition` | `FAILED_PRECONDITION` |
 | Manager-identity mismatch | `FailedPrecondition` (v1.31.0 `ErrManagerIdentityMismatch`) | `FailedPrecondition` | `FAILED_PRECONDITION` |
@@ -1368,7 +1368,12 @@ action_name) and `grpc/errors.rs` (tonic mapping) get entries for the new varian
 | Missing target membership for a still-owned queue with backlog/add-rate, guard flag false | `FailedPrecondition` (v1.31.0 `ErrCurrentVersionDoesNotHaveAllTaskQueues` / `ErrRampingVersionDoesNotHaveAllTaskQueues`) | `FailedPrecondition` | `FAILED_PRECONDITION` |
 | Pinned run cannot transition (dispatch path) | kernel `ErrPinnedWorkflowCannotTransition` → drop stale task | n/a (matching drops) | n/a |
 | Cross-task-queue CaN Version membership absent | normal non-inheritance decision | n/a | no error; successor follows its eligible initial routing |
-| Registry/storage read fails while preparing CaN operands | runtime error before WFT completion submission | `Internal` | `INTERNAL`; predecessor WFT remains uncompleted |
+| The database doesn't answer a v2 RPC, or its write keeps losing to others | `StoreUnavailable` / `RoutingUnavailable` / `ResourceExhausted` | `ForwardedStatus` with v1.32.0's text for the deployment (`service/worker/workerdeployment/client.go:1629-1664`) | `RESOURCE_EXHAUSTED`, scope `NAMESPACE`, cause `BUSY_WORKFLOW` |
+| The database doesn't answer `ValidateWorkerDeploymentVersionComputeConfig` | `StoreUnavailable` | `StoreUnavailable` | `UNAVAILABLE`. v1.32.0 answers `INVALID_ARGUMENT` (`client.go:2148-2163`), which tells the caller to change a configuration that nobody has checked |
+| The write of that call's result keeps losing to others | `ResourceExhausted` | `ResourceExhausted` | `RESOURCE_EXHAUSTED`, without a scope or a cause |
+| The database doesn't answer the check of a pin in a start, a reset or an options update | `StoreUnavailable` | `StoreUnavailable` | `UNAVAILABLE` (`common/worker_versioning/worker_versioning.go:302-362, 807-845`) |
+| This node has no database connection to spare | `StoreAtCapacity` | `PersistenceLimitExceeded` | `RESOURCE_EXHAUSTED`, scope `SYSTEM` |
+| The database doesn't answer while CaN operands are prepared | runtime error before WFT completion submission | `StoreUnavailable` | `UNAVAILABLE`; predecessor WFT remains uncompleted |
 | 5 deprecated `Deployment` companions | n/a (no state access) | `Unimplemented` (exact v1.31.0 message) | `UNIMPLEMENTED` |
 
 The 13 v2 RPCs never return `UNIMPLEMENTED` (Requirement 12.5). `EdgeError::Internal`

@@ -22,7 +22,10 @@ use tokeira_edge::{
     ResolvedNamespace, VisibilityApi, WorkflowExecutionSummary, WorkflowService,
     grpc::workflow_service::WorkflowServiceGrpc,
 };
-use tokeira_kernel::{StartRequest, WorkflowIdConflictPolicy, WorkflowIdReusePolicy};
+use tokeira_kernel::{
+    ResetRequest, StartRequest, VersioningBehavior, WorkerVersionStamp, WorkflowIdConflictPolicy,
+    WorkflowIdReusePolicy, WorkflowTaskCompletedRequest, WorkflowTaskWorkerVersion,
+};
 use tokeira_proto::{
     public::temporal::api::{
         batch::v1 as batch,
@@ -36,15 +39,16 @@ use tokeira_proto::{
 };
 use tokeira_runtime::{
     BufferedQueryRegistry, InMemoryBroker, LaneConfig, RuntimeShutdownHandle, ScheduleStore,
-    TimerScannerConfig, TokeiraRuntime, WorkerRegistry, WorkflowTimeoutScannerConfig,
+    StartedWorkflowTask, TimerScannerConfig, TokeiraRuntime, WorkerRegistry,
+    WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{
     BatchOperationKey, BatchOperationRepository, InMemoryStore, StoredBatchOperation,
 };
 use tokeira_types::{
-    DEFAULT_NAMESPACE_ID, ExecutionStatus, Memo, Payloads, QueueKey, RequestContext, RequestId,
-    RunId, RunKey, SearchAttributes, TaskKind, TaskQueueName, WorkerIdentity, WorkflowId,
-    WorkflowType,
+    DEFAULT_NAMESPACE_ID, ExecutionRef, ExecutionStatus, Memo, Payloads, QueueKey, RequestContext,
+    RequestId, RunId, RunKey, SearchAttributes, TaskKind, TaskQueueName, WorkerIdentity,
+    WorkflowId, WorkflowType,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -213,13 +217,7 @@ impl Cluster {
         count: usize,
         task: bool,
     ) -> Vec<WorkflowExecution> {
-        let runtime = TokeiraRuntime::new(
-            self.store.clone(),
-            4,
-            LaneConfig::default(),
-            TimerScannerConfig::default(),
-            WorkflowTimeoutScannerConfig::default(),
-        );
+        let runtime = self.runtime();
         let mut seeded = Vec::new();
         for index in 0..count {
             let workflow_id = format!("{prefix}-{index:04}");
@@ -230,22 +228,7 @@ impl Cluster {
                 .await
                 .expect("seed workflow");
             if task {
-                let queue = QueueKey {
-                    namespace_id: DEFAULT_NAMESPACE_ID,
-                    task_queue: TaskQueueName("queue".to_owned()),
-                    task_kind: TaskKind::Workflow,
-                    deployment: None,
-                    build_id: None,
-                };
-                runtime
-                    .poll_workflow_task(
-                        queue,
-                        WorkerIdentity("worker".to_owned()),
-                        Duration::from_secs(1),
-                    )
-                    .await
-                    .expect("poll workflow task")
-                    .expect("a seeded workflow has a workflow task");
+                begin_task(&runtime).await;
             }
             self.seeded
                 .lock()
@@ -262,6 +245,93 @@ impl Cluster {
             });
         }
         seeded
+    }
+
+    /// Start one workflow, and let a worker of `build_id` complete its first task. The
+    /// event of that completion is [`FIRST_COMPLETION`].
+    pub(crate) async fn seed_build(&self, build_id: &str) -> WorkflowExecution {
+        let runtime = self.runtime();
+        let request = start_request("built", self.clock.now());
+        let run = WorkflowExecution {
+            workflow_id: request.workflow_id.0.clone(),
+            run_id: request.run_id.0.to_string(),
+        };
+        runtime
+            .start_workflow_with_policy(request)
+            .await
+            .expect("seed workflow");
+        let task = begin_task(&runtime).await;
+        let stamp = WorkerVersionStamp {
+            build_id: build_id.to_owned(),
+            use_versioning: false,
+        };
+        runtime
+            .complete_workflow_task(WorkflowTaskCompletedRequest {
+                client_discards_speculative_with_events: false,
+                token: task.token,
+                identity: WorkerIdentity("worker".to_owned()),
+                sdk_metadata: None,
+                metering_metadata: None,
+                worker_version: Some(WorkflowTaskWorkerVersion {
+                    stamp: Some(stamp),
+                    ..Default::default()
+                }),
+                versioning_behavior: VersioningBehavior::Unspecified,
+                deployment_version: None,
+                worker_deployment_name: None,
+                sticky: None,
+                commands: Vec::new(),
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
+                force_new_workflow_task: false,
+                limits: Default::default(),
+                delivered_update_ids: Vec::new(),
+                request: RequestContext::unattributed(self.clock.now()),
+                now: self.clock.now(),
+                command_annotations: Default::default(),
+                command_sizes: Vec::new(),
+            })
+            .await
+            .expect("complete workflow task");
+        run
+    }
+
+    /// Reset `run` to its [`FIRST_COMPLETION`], which gives the workflow a new current run.
+    pub(crate) async fn reset(&self, run: &WorkflowExecution) {
+        let run_id = run.run_id.parse().expect("a seeded run has a valid ID");
+        let execution = ExecutionRef {
+            namespace_id: DEFAULT_NAMESPACE_ID,
+            workflow_id: WorkflowId(run.workflow_id.clone()),
+            run_id: Some(RunId(run_id)),
+        };
+        let request = ResetRequest {
+            fork_event_id: FIRST_COMPLETION,
+            new_run_id: RunId::new(),
+            reapply_exclude_signal: false,
+            reapply_exclude_update: false,
+            reapply_exclude_nexus: false,
+            reapply_exclude_all: false,
+            post_reset_versioning_overrides: Vec::new(),
+            expected_current_run_key: None,
+            reason: "reset".to_owned(),
+            request: RequestContext::unattributed(self.clock.now()),
+            now: self.clock.now(),
+        };
+        self.runtime()
+            .reset_workflow(execution, request)
+            .await
+            .expect("reset workflow");
+    }
+
+    fn runtime(&self) -> TokeiraRuntime<InMemoryStore> {
+        TokeiraRuntime::new(
+            self.store.clone(),
+            4,
+            LaneConfig::default(),
+            TimerScannerConfig::default(),
+            WorkflowTimeoutScannerConfig::default(),
+        )
     }
 
     pub(crate) async fn node(&self, name: &str, runtime: RecordingRuntime) -> Node {
@@ -366,6 +436,27 @@ impl Cluster {
             .map(|(workflow_id, _)| workflow_id)
             .collect()
     }
+}
+
+/// The event of the first workflow task's completion, after the start and the task's
+/// schedule and start.
+pub(crate) const FIRST_COMPLETION: i64 = 4;
+
+/// Begin the workflow task that is next on the queue of the seeded workflows.
+async fn begin_task(runtime: &TokeiraRuntime<InMemoryStore>) -> StartedWorkflowTask {
+    let queue = QueueKey {
+        namespace_id: DEFAULT_NAMESPACE_ID,
+        task_queue: TaskQueueName("queue".to_owned()),
+        task_kind: TaskKind::Workflow,
+        deployment: None,
+        build_id: None,
+    };
+    let worker = WorkerIdentity("worker".to_owned());
+    runtime
+        .poll_workflow_task(queue, worker, Duration::from_secs(1))
+        .await
+        .expect("poll workflow task")
+        .expect("a seeded workflow has a workflow task")
 }
 
 pub(crate) struct Node {
@@ -520,13 +611,15 @@ pub(crate) fn signal_with(data: Vec<u8>) -> Operation {
 }
 
 fn start_request(workflow_id: &str, now: OffsetDateTime) -> StartRequest {
+    let run_id = RunId::new();
+    let id = WorkflowId(workflow_id.to_owned());
     StartRequest {
         advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
         initiator: None,
-        run_key: RunKey::new(),
+        run_key: RunKey::derive(DEFAULT_NAMESPACE_ID, &id, run_id),
         namespace_id: DEFAULT_NAMESPACE_ID,
-        workflow_id: WorkflowId(workflow_id.to_owned()),
-        run_id: RunId::new(),
+        workflow_id: id,
+        run_id,
         workflow_type: WorkflowType("test".to_owned()),
         task_queue: TaskQueueName("queue".to_owned()),
         input: Payloads::default(),

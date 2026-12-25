@@ -64,6 +64,8 @@ pub(crate) struct RecordingRuntime {
     takes: Duration,
     /// Signals refused as busy before one is accepted.
     busy_signals: AtomicUsize,
+    /// Resets that are carried out although their answer is lost.
+    lost_resets: AtomicUsize,
     /// Every run is deleted once the batch has found it.
     deletes_runs: bool,
 }
@@ -75,6 +77,7 @@ impl Default for RecordingRuntime {
             gate: Semaphore::new(OPEN),
             takes: Duration::ZERO,
             busy_signals: AtomicUsize::new(0),
+            lost_resets: AtomicUsize::new(0),
             deletes_runs: false,
         }
     }
@@ -103,6 +106,14 @@ impl RecordingRuntime {
         Self {
             busy_signals: AtomicUsize::new(signals),
             ..Self::default()
+        }
+    }
+
+    /// Holds the first reset until [`Self::open`], and then loses its answer.
+    pub(crate) fn losing_a_reset() -> Self {
+        Self {
+            lost_resets: AtomicUsize::new(1),
+            ..Self::holding_after(0)
         }
     }
 
@@ -192,13 +203,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
             input_bytes: req.input.0.iter().map(|payload| payload.data.len()).sum(),
         })
         .await;
-        let refuse = self
-            .busy_signals
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok();
-        if refuse {
+        if take_one(&self.busy_signals) {
             return Err(anyhow::Error::new(tokeira_runtime::WorkflowBusy));
         }
         self.answer()
@@ -425,6 +430,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
         })
         .await;
         self.check_run()?;
+        anyhow::ensure!(!take_one(&self.lost_resets), "the answer was lost");
         Ok(ResetWorkflowResult {
             successor_run_key: RunKey::new(),
             successor_run_id: RunId::new(),
@@ -501,6 +507,14 @@ impl WorkflowRuntimeApi for RecordingRuntime {
     ) -> Result<bool> {
         Ok(false)
     }
+}
+
+/// Whether there was one left to take.
+fn take_one(left: &AtomicUsize) -> bool {
+    left.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+        left.checked_sub(1)
+    })
+    .is_ok()
 }
 
 fn outcome() -> WorkflowMutationOutcome {

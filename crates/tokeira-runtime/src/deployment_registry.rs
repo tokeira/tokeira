@@ -39,10 +39,11 @@ use tokeira_clock::{Clock, system_clock};
 use tokeira_storage::{
     BuildId, ComputeConfig, ComputeConfigScalingGroup, ComputeProvider, ComputeScaler,
     ConflictToken, DeploymentCasResult, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
-    DrainageInfo, RoutingConfigUpdateState, RunRepository, StoredQueueRouting, StoredRoutingConfig,
-    StoredVersion, StoredWorkerDeployment, VersionDrainageStatus, VersionMetadata,
-    VersionTaskQueue, WorkerComputeProviderCheck, WorkerDeploymentRepository,
-    WorkerDeploymentVersionKey, WorkerDeploymentVersionStatus,
+    DrainageInfo, PersistenceCapacityExhausted, RoutingConfigUpdateState, RunRepository,
+    StoredQueueRouting, StoredRoutingConfig, StoredVersion, StoredWorkerDeployment,
+    VersionDrainageStatus, VersionMetadata, VersionTaskQueue, WorkerComputeProviderCheck,
+    WorkerDeploymentRepository, WorkerDeploymentVersionKey, WorkerDeploymentVersionStatus,
+    is_store_outage,
 };
 use tokeira_types::{
     BuildId as RuntimeBuildId, ControllerInstanceKey, DeploymentId, NamespaceId, Payload,
@@ -1955,8 +1956,7 @@ impl DeploymentRegistry {
     /// whose store can fail for reasons that don't concern the name.
     ///
     /// A failed read returns the store's own error. It says nothing about the
-    /// name, so the caller must neither take it for `false` nor report it as
-    /// the failed precondition that [`RegistryError`] makes of store errors.
+    /// name, so the caller must not take it for `false`.
     pub async fn deployment_exists(&self, key: &DeploymentKey) -> anyhow::Result<bool> {
         Ok(self.repository.load_deployment(key).await?.is_some())
     }
@@ -3561,13 +3561,33 @@ pub enum RegistryError {
     Internal(String),
     #[error("{0}")]
     ResourceExhausted(String),
+    /// The database didn't answer. That says nothing about the deployment, and the
+    /// same call can succeed later. A write may or may not have been applied.
+    #[error("{0}")]
+    StoreUnavailable(String),
+    /// This node had no database connection to spare. The store call that needed one
+    /// neither read nor wrote. Earlier store calls of the same operation may have.
+    #[error(transparent)]
+    StoreAtCapacity(#[from] PersistenceCapacityExhausted),
     #[error("invalid worker deployment argument: {0}")]
     InvalidArgument(String),
 }
 
 impl RegistryError {
+    /// Tell a store that a later call can reach from one that no repetition helps.
+    ///
+    /// The second is a fault of the server, such as a record that can't be read. It must
+    /// never look like a refusal of the request.
     fn from_storage_error(error: anyhow::Error) -> Self {
-        Self::FailedPrecondition(format!("registry storage operation failed: {error}"))
+        if error.is::<PersistenceCapacityExhausted>() {
+            return PersistenceCapacityExhausted.into();
+        }
+        let message = format!("registry storage operation failed: {error}");
+        if is_store_outage(&error) {
+            Self::StoreUnavailable(message)
+        } else {
+            Self::Internal(message)
+        }
     }
 }
 
@@ -4691,6 +4711,7 @@ mod tests {
         CommitResult, ComputeConfig, ComputeConfigScalingGroup, ComputeProvider, ComputeScaler,
         DeploymentTaskQueueType, DrainageInfo, InMemoryStore, StoredVersion, VersionDrainageStatus,
         VersionMetadata, WorkerDeploymentRepository, WorkerDeploymentVersionStatus,
+        test_hooks::{StoreFault, repository::backend_fault},
     };
     use tokeira_types::{
         Memo, NamespaceId, Payloads, RequestContext, RequestId, RunId, RunKey, SearchAttributes,
@@ -5528,6 +5549,7 @@ mod tests {
         NotFound,
         FailedPrecondition,
         ResourceExhausted,
+        Store,
         InvalidArgument,
     }
 
@@ -5593,8 +5615,29 @@ mod tests {
             RegistryError::DeploymentLimitReached(_)
             | RegistryError::RegistrationLimitReached(_)
             | RegistryError::ResourceExhausted(_) => RegistryErrorKind::ResourceExhausted,
+            RegistryError::StoreUnavailable(_) | RegistryError::StoreAtCapacity(_) => {
+                RegistryErrorKind::Store
+            }
             RegistryError::InvalidArgument(_) => RegistryErrorKind::InvalidArgument,
         }
+    }
+
+    #[test]
+    fn a_store_that_failed_never_looks_like_a_refused_request() {
+        let outage = backend_fault::<()>(StoreFault::TimeoutBeforeApply).unwrap_err();
+        assert!(matches!(
+            RegistryError::from_storage_error(outage.context("loading")),
+            RegistryError::StoreUnavailable(message) if message.ends_with("loading")
+        ));
+        let full = anyhow::anyhow!("pool timed out").context(PersistenceCapacityExhausted);
+        assert_eq!(
+            RegistryError::from_storage_error(full),
+            RegistryError::StoreAtCapacity(PersistenceCapacityExhausted)
+        );
+        assert!(matches!(
+            RegistryError::from_storage_error(anyhow::anyhow!("a record can't be read")),
+            RegistryError::Internal(message) if message.ends_with("a record can't be read")
+        ));
     }
 
     async fn inject_model_version(
@@ -8375,7 +8418,7 @@ mod tests {
                 self.resume.notified().await;
             }
             if self.fail_next_read.swap(false, Ordering::Relaxed) {
-                anyhow::bail!("membership read failed");
+                return backend_fault(StoreFault::TimeoutBeforeApply);
             }
             Ok(snapshot)
         }
@@ -9045,8 +9088,10 @@ mod tests {
         for start in starts {
             assert_eq!(
                 start.await,
-                Err(RegistryError::FailedPrecondition(
-                    "registry storage operation failed: membership read failed".into()
+                Err(RegistryError::StoreUnavailable(
+                    "registry storage operation failed: error communicating with database: \
+                     store operation timed out"
+                        .into()
                 ))
             );
         }

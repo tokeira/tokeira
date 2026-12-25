@@ -1134,9 +1134,8 @@ impl Shared {
         Ok(seen)
     }
 
-    /// Apply the policy after a read: create a missing count item, sweep
-    /// lapsed entries, correct a wrong count, keep this node's entry, move its
-    /// allocation, and take the recoveries that are due.
+    /// Apply the policy after a read: bring the count and the allocations in
+    /// order, keep this node's entry, and take the recoveries that are due.
     async fn settle(&self, snapshot: &Snapshot, now: i64) -> Result<(), LedgerStoreError> {
         let _allocating = self.allocating.lock().await;
         // The refresh loop runs until the process ends, a second apart on a
@@ -1145,6 +1144,31 @@ impl Shared {
         if self.lock().left {
             return Ok(());
         }
+        // The count item can refuse writes while the entries take them, and then
+        // every node that has something to write there fails. Were they to stop
+        // renewing, all would lapse, and the first to sweep them would find the
+        // connections they still hold unallocated. So the error waits.
+        let allocated = self.settle_allocations(snapshot, now).await;
+        // After a return whose write to the count failed, this also gives the
+        // entry its whole allocation again, so that the two add up until the
+        // next try.
+        self.renew(now).await?;
+        // A refused renewal means the entry lapsed and its allocation was
+        // released: register again before the view is published, so the reservoir is
+        // never offered an allocation of nothing for the connections it holds.
+        self.register(now).await?;
+        allocated?;
+        self.recover(now).await
+    }
+
+    /// The part of a refresh that writes the count item: create it if it is
+    /// missing, sweep lapsed entries, correct a wrong count, register this node,
+    /// and move its allocation.
+    async fn settle_allocations(
+        &self,
+        snapshot: &Snapshot,
+        now: i64,
+    ) -> Result<(), LedgerStoreError> {
         if !snapshot.count.has(CountField::Ceiling) {
             let (limit, source) = {
                 let state = self.lock();
@@ -1181,23 +1205,17 @@ impl Shared {
             }
         }
         if !lapsed {
-            self.correct(snapshot, now).await?;
+            self.correct(snapshot).await?;
         }
         self.register(now).await?;
         self.release_unused(now).await?;
-        self.decide(now).await?;
-        self.renew(now).await?;
-        // A refused renewal means the entry lapsed and its allocation was
-        // released: register again before the view is published, so the reservoir is
-        // never offered an allocation of nothing for the connections it holds.
-        self.register(now).await?;
-        self.recover(now).await
+        self.decide(now).await
     }
 
     /// Compare the count with the entries that this refresh read, and correct
     /// a difference that enough refreshes have seen. While the two add up, which
     /// is nearly always, this asks nothing of the store.
-    async fn correct(&self, snapshot: &Snapshot, now: i64) -> Result<(), LedgerStoreError> {
+    async fn correct(&self, snapshot: &Snapshot) -> Result<(), LedgerStoreError> {
         let (update, difference) = {
             let mut state = self.lock();
             let earlier = state.miscount.take();
@@ -1205,7 +1223,7 @@ impl Shared {
             let Some(miscount) = &state.miscount else {
                 return Ok(());
             };
-            let Some(update) = miscount.correction(now) else {
+            let Some(update) = miscount.correction() else {
                 return Ok(());
             };
             (update, miscount.difference)

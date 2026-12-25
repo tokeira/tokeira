@@ -353,9 +353,9 @@ async fn a_wrong_count_is_corrected_once(store: &dyn LedgerStore) {
         let snapshot = store.read().await.expect("the store answers");
         miscount = Miscount::look(miscount, &snapshot.count, snapshot.entries());
     }
-    // On the clock of the node that created the count, no time has passed.
     let correction = miscount
-        .and_then(|miscount| miscount.correction(NOW))
+        .as_ref()
+        .and_then(Miscount::correction)
         .expect("three looks in a row found the same");
 
     let corrected = store

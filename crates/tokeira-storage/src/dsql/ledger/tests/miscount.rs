@@ -43,6 +43,16 @@ enum Write {
     Other,
 }
 
+/// Every write that the count item takes, a sweep's among them.
+const COUNT_WRITES: &[Write] = &[
+    Write::Creation,
+    Write::Allocation,
+    Write::Return,
+    Write::Correction,
+    Write::Sweep,
+    Write::Other,
+];
+
 fn count_write(update: &Update<CountField>) -> Write {
     let sets = |field| {
         update
@@ -76,6 +86,8 @@ enum Fault {
     SentAgain,
     /// It applies, and the node gets an error.
     Unanswered,
+    /// It doesn't apply, and the node gets an error.
+    Failed,
     /// It applies, and its answer waits for [`Link::go_on`].
     HeldAfter,
     /// It reaches the store only after [`Link::go_on`].
@@ -88,6 +100,9 @@ struct Link {
     store: Arc<InProcessLedgerStore>,
     /// What befalls the next write of a kind.
     next: Mutex<Option<(Write, Fault)>>,
+    /// The writes that fail without applying, until [`Self::fail`] says
+    /// otherwise.
+    failing: Mutex<&'static [Write]>,
     held: watch::Sender<bool>,
     /// Set for a way that takes time: a few milliseconds there and back, and
     /// as many between a read of the count and one of the entries, because
@@ -112,6 +127,7 @@ impl Link {
         Arc::new(Self {
             store: Arc::clone(store),
             next: Mutex::new(None),
+            failing: Mutex::new(&[]),
             held: watch::Sender::new(false),
             random: random.map(Mutex::new),
             losing: AtomicBool::new(false),
@@ -121,6 +137,14 @@ impl Link {
 
     fn befall(&self, write: Write, fault: Fault) {
         *self.next.lock().unwrap() = Some((write, fault));
+    }
+
+    fn fail(&self, writes: &'static [Write]) {
+        *self.failing.lock().unwrap() = writes;
+    }
+
+    fn fails(&self, write: Write) -> bool {
+        self.failing.lock().unwrap().contains(&write)
     }
 
     async fn hold(&self) {
@@ -164,6 +188,9 @@ impl Link {
     }
 
     fn fault(&self, write: Write) -> Option<Fault> {
+        if self.fails(write) {
+            return Some(Fault::Failed);
+        }
         if let Some(fault) = self.awaited(write) {
             return Some(fault);
         }
@@ -172,10 +199,10 @@ impl Link {
         if !losing || !random.gen_ratio(1, 20) {
             return None;
         }
-        Some(if random.r#gen() {
-            Fault::SentAgain
-        } else {
-            Fault::Unanswered
+        Some(match random.gen_range(0..3) {
+            0 => Fault::SentAgain,
+            1 => Fault::Unanswered,
+            _ => Fault::Failed,
         })
     }
 
@@ -190,8 +217,10 @@ impl Link {
     {
         self.travel().await;
         let fault = self.fault(write);
-        if fault == Some(Fault::HeldBefore) {
-            self.hold().await;
+        match fault {
+            Some(Fault::Failed) => return Err(no_answer().await),
+            Some(Fault::HeldBefore) => self.hold().await,
+            _ => {}
         }
         let mut answer = apply().await;
         match fault {
@@ -199,13 +228,9 @@ impl Link {
                 self.travel().await;
                 answer = apply().await;
             }
-            Some(Fault::Unanswered) => {
-                let unreachable = InProcessLedgerStore::default();
-                unreachable.set_failing(true);
-                return Err(unreachable.read().await.unwrap_err());
-            }
+            Some(Fault::Unanswered) => return Err(no_answer().await),
             Some(Fault::HeldAfter) => self.hold().await,
-            Some(Fault::HeldBefore) | None => {}
+            Some(Fault::HeldBefore | Fault::Failed) | None => {}
         }
         self.travel().await;
         answer
@@ -285,6 +310,9 @@ impl LedgerStore for Link {
     // applies once.
     async fn sweep(&self, sweep: &Sweep) -> Result<Swept, LedgerStoreError> {
         self.travel().await;
+        if self.fails(Write::Sweep) {
+            return Err(no_answer().await);
+        }
         if self.awaited(Write::Sweep) == Some(Fault::HeldBefore) {
             self.hold().await;
         }
@@ -292,6 +320,13 @@ impl LedgerStore for Link {
         self.travel().await;
         swept
     }
+}
+
+/// What a node gets from a store that doesn't answer.
+async fn no_answer() -> LedgerStoreError {
+    let store = InProcessLedgerStore::default();
+    store.set_failing(true);
+    store.read().await.unwrap_err()
 }
 
 async fn count(store: &InProcessLedgerStore, field: CountField) -> i64 {
@@ -509,7 +544,7 @@ const MOVES: [(Write, i64, u32); 2] =
     [(Write::Allocation, 490, 590), (Write::LoweredEntry, 90, 10)];
 
 #[tokio::test(start_paused = true)]
-async fn a_move_under_way_is_not_taken_for_a_fault_however_long_it_takes() {
+async fn a_move_is_not_taken_for_a_fault_while_its_node_waits_for_an_answer() {
     for (write, under_way, after) in MOVES {
         let store = Arc::new(InProcessLedgerStore::default());
         let (link, first, _second) = held_between_two_writes(&store, write).await;
@@ -543,6 +578,158 @@ async fn a_node_that_stalls_past_its_lapse_between_two_writes_leaves_the_count_r
         assert_eq!(allocation(&first), after, "{write:?}");
         assert_every_connection_counts_once(&*store).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_return_that_keeps_failing_is_not_taken_for_a_fault() {
+    let clock = clock();
+    let store = Arc::new(InProcessLedgerStore::default());
+    let link = Link::new(&store);
+    let first = start(link.clone(), Arc::clone(&clock)).await;
+    let second = start(store.clone(), clock).await;
+    first.report_use(at_most(100));
+    second.report_use(at_most(50));
+    after_refreshes(4).await;
+    let created = count(&store, CountField::CeilingAt).await;
+
+    link.fail(&[Write::Return]);
+    first.report_use(at_most(10));
+    for _ in 0..40 {
+        after_refreshes(1).await;
+        assert_every_connection_counts_once(&*store).await;
+    }
+    assert_eq!(store.read().await.unwrap().entries().count(), 2);
+
+    link.fail(&[]);
+    after_refreshes(2).await;
+    assert_eq!((allocation(&first), allocation(&second)), (10, 50));
+    assert_eq!(count(&store, CountField::Unallocated).await, 9_000 - 60);
+    assert_every_connection_counts_once(&*store).await;
+    assert_eq!(count(&store, CountField::CeilingAt).await, created);
+}
+
+/// A node whose release keeps failing, as looks see it that never fall where its
+/// entry has the whole allocation again.
+#[tokio::test(start_paused = true)]
+async fn a_return_that_comes_after_its_correction_is_taken_back() {
+    let clock = clock();
+    let store = Arc::new(InProcessLedgerStore::default());
+    let ledger = start(store.clone(), Arc::clone(&clock)).await;
+    ledger.report_use(at_most(1_000));
+    after_refreshes(4).await;
+    let mut returning = NodeEntry {
+        node: NodeId::from_raw(7).unwrap(),
+        allocation: 300,
+        usage: usage(200, 0),
+        expires_us: clock.now_us() + 30_000_000,
+    };
+    lose(&store, 300).await;
+    let registered = store.update_entry(EntryUpdate::Register(returning)).await;
+    assert!(registered.unwrap());
+    assert_every_connection_counts_once(&*store).await;
+
+    returning.allocation = 200;
+    for returned in [false, true] {
+        if returned {
+            lose(&store, -100).await;
+            assert_eq!(missing(&store).await, -100);
+        }
+        for _ in 0..5 {
+            returning.expires_us += 1_000_000;
+            let renewed = store.update_entry(EntryUpdate::Renew(returning)).await;
+            assert!(renewed.unwrap());
+            after_refreshes(1).await;
+        }
+        assert_every_connection_counts_once(&*store).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_takes_long_to_register_again_ends_with_a_right_count() {
+    let clock = clock();
+    let store = Arc::new(InProcessLedgerStore::default());
+    let link = Link::new(&store);
+    let first = start(link.clone(), Arc::clone(&clock)).await;
+    let second = start(store.clone(), clock).await;
+    first.report_use(NodeUse {
+        most: 100,
+        ..usage(100, 100)
+    });
+    second.report_use(at_most(50));
+    after_refreshes(4).await;
+    assert_eq!((allocation(&first), allocation(&second)), (100, 50));
+
+    link.befall(Write::Entry, Fault::HeldBefore);
+    link.until_held().await;
+    after_refreshes(35).await;
+    assert_eq!(only_entry(&*store).await.allocation, 50);
+    assert_every_connection_counts_once(&*store).await;
+
+    link.befall(Write::Allocation, Fault::HeldAfter);
+    link.go_on();
+    link.until_held().await;
+    assert_eq!(missing(&store).await, 100);
+    // Nothing in the store says that the node is there.
+    after_refreshes(4).await;
+    assert_every_connection_counts_once(&*store).await;
+
+    link.go_on();
+    sleep(Duration::from_millis(1)).await;
+    assert_eq!(missing(&store).await, -100);
+    after_refreshes(10).await;
+    assert_eq!((allocation(&first), allocation(&second)), (100, 50));
+    assert_every_connection_counts_once(&*store).await;
+}
+
+/// A node that renewed its entry only after a write to the count would lapse with
+/// all the others, and the first to sweep them would find the connections they
+/// hold unallocated.
+#[tokio::test(start_paused = true)]
+async fn no_entry_lapses_while_the_count_takes_no_writes() {
+    let clock = clock();
+    let store = Arc::new(InProcessLedgerStore::default());
+    let mut nodes = Vec::new();
+    for _ in 0..4 {
+        let link = Link::new(&store);
+        let ledger = start(link.clone(), Arc::clone(&clock)).await;
+        ledger.report_use(at_most(100));
+        nodes.push((link, ledger));
+    }
+    after_refreshes(6).await;
+    for (link, ledger) in &nodes {
+        assert_eq!(allocation(ledger), 100);
+        link.fail(COUNT_WRITES);
+    }
+    let lapsed = async || {
+        let now = clock.now_us();
+        let snapshot = store.read().await.unwrap();
+        assert_eq!(snapshot.entries().count(), 4);
+        snapshot.entries().filter(|entry| entry.lapsed(now)).count()
+    };
+
+    // One node has connections to return, one wants more, and each of the others
+    // has only the correction to write.
+    nodes[0].1.report_use(at_most(10));
+    nodes[1].1.report_use(at_most(300));
+    lose(&store, 60).await;
+    after_refreshes(40).await;
+    assert_eq!(lapsed().await, 0);
+    for (_, ledger) in &nodes {
+        assert!(!ledger.view().borrow().reachable);
+    }
+
+    // One ends, and the others have its entry to sweep.
+    drop(nodes.pop());
+    after_refreshes(70).await;
+    assert_eq!(lapsed().await, 1);
+
+    for (link, _) in &nodes {
+        link.fail(&[]);
+    }
+    after_refreshes(6).await;
+    let allocations: Vec<_> = nodes.iter().map(|(_, ledger)| allocation(ledger)).collect();
+    assert_eq!(allocations, [10, 300, 100]);
+    assert_every_connection_counts_once(&*store).await;
 }
 
 /// The second node looks half a second after the first has written, and so sees

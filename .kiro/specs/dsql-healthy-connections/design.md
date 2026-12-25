@@ -547,30 +547,47 @@ between its two writes. A node therefore corrects a difference once it has seen 
 
 | What its refreshes saw | How many | Why that is enough |
 | --- | --- | --- |
-| The difference, while no allocation changed and every node renewed its entry in between | 3 in a row | A node renews its entry after each change, with the new allocation. So at the middle look no node was between its two writes |
+| The difference, while no allocation changed and every node renewed its entry in between | 3 in a row | A node renews its entry after each change, with the new allocation. So at the middle look no node was between its two writes, except as listed below |
 | Connections missing, while allocations change | 31 in a row | They span a lapse. A node that stalled between its two writes has been swept by then |
-| Connections counted twice, while allocations change | 5 of 31 | A node between its two writes only takes from the count, so it can hide this error but never looks like it. Only a read that caught a change halfway does, which is rare |
+| Connections counted twice, while allocations change | 5 of 31 | A node between its two writes only takes from the count, so it can hide this error but never looks like it. A read that catches one item before a change and the other after it does |
+
+DynamoDB reads the items of one `BatchGetItem` one by one, so a read can catch a change halfway. For a node's
+own changes that rarely looks like connections counted twice, because their two writes are a round trip apart.
+A sweep and a departure change both items at once. A read that takes the entry before one and the count after
+it shows that node's whole allocation twice.
 
 A refresh that finds a lapsed entry sweeps it and compares nothing. The looks start again when the ceiling
 changes.
 
 The correction is one update of the count item. It adds the smallest difference of those looks to `unallocated`
-and moves `ceiling_at_us` on, on the condition that `ceiling_at_us` is what every look read.
+and moves `ceiling_at_us` on by one microsecond, on the condition that `ceiling_at_us` is what every look read.
+The ceiling's next rise counts from that time, so a correction doesn't put it off.
 
 - **It applies once**, though several nodes find the error at about the same time. The first moves
   `ceiling_at_us`, so the others are refused, and so is the SDK's second try after a lost answer. A condition on
   `unallocated` would not do: later allocations can bring it back to the value that a slower node read.
 - **A node assumes only this between its read and its write.** The other nodes may allocate, release and sweep
   meanwhile. Each of these changes `unallocated` and the allocations alike, and leaves the error as it was.
-- **It can be wrong only for a while.** A node that stalls while it releases, or while it registers again, may
-  finish after the correction. That leaves a difference like any other, and the next looks correct it.
+- **It can be wrong, but only for a while.** Four kinds of change can pass for missing connections:
+  - a node that registers again after a lapse, because it has no entry until its second write;
+  - a node that stalls while it releases, once its entry has been swept;
+  - a release that fails at the count item again and again. The node lowers its entry before each try and gives
+    it its whole allocation back after a failure. Looks that fall only between the two see a lowered entry that
+    is renewed;
+  - in a large fleet, or with a slow table, different nodes in turn, with one of them between its two writes at
+    every one of 31 looks.
+
+  The node's own second write then comes on top of the correction. More connections are unallocated than there
+  are, and the fleet may go above its ceiling by as many. The next looks find that and take it back, within the
+  times below.
 
 How long a wrong count lasts, and what that means:
 
 - **When allocations rest: 3 to 5 refreshes**, so 3 to 5 seconds up to 200 nodes. A sole node whose first
   allocation was lost opens no connection until then.
-- **When every node changes its allocation all the time: a minute, at most a minute and a half.** These are the
-  longest of 20 simulated runs each, over real `Ledger`s whose use changes three times in two seconds:
+- **When every node changes its allocation all the time: about a minute, and up to a minute and a half in
+  simulations.** These are the longest of 20 simulated runs each, over real `Ledger`s whose use changes three
+  times in two seconds:
 
   | 50 connections | A call takes | 3 nodes | 20 nodes | 50 nodes |
   | --- | --- | --- | --- | --- |
@@ -582,16 +599,28 @@ How long a wrong count lasts, and what that means:
   | Missing | 40 to 120 ms | 31 s | 76 s | 73 s |
 
   Missing connections can take two or three rounds of 31 looks, because one read that caught a change halfway
-  makes the correction too small or starts the looks again. Only a fleet in which changes hide the error from
-  more than 26 of 31 looks could go on counting connections twice for longer.
+  makes the correction too small or starts the looks again. Two kinds of fleet can take longer than the table
+  says: one in which changes hide the error from more than 26 of 31 looks, and one of more than about 390 nodes
+  whose ceiling is climbing back. There 31 looks take longer than the minute between two rises, so missing
+  connections come back once the ceiling is up again or allocations rest.
 - **A killed node's entry adds the time until it lapses**, 30 seconds or more, because until then the node may
-  only be stalled. So a node that starts after a sole node was killed at its start waits about 33 seconds.
-- Nothing that serves stops for a correction, and no start, stop or request waits for one. The time does not
-  grow with stored data; above 200 nodes it grows as the refresh interval does.
+  only be stalled. So the first connection of a node that starts after a sole node was killed at its start comes
+  about 33 seconds after the kill.
+- **`tokeirad` may give up its start before that.** Its warmup ends after 30 seconds, and its schema check then
+  waits one second for a connection. So a node that starts within about two seconds of the kill exits with an
+  error after about 31 seconds and has to be started again, as a supervisor does. It leaves the ledger as it
+  exits, so the next start works. In a busy fleet, a new node whose first allocation was lost can exit in the
+  same way, and may need more than one start.
+- Nothing that serves stops for a correction. The time does not grow with stored data; above 200 nodes it grows
+  as the refresh interval does.
 
 A count that is right costs nothing more to compare, however many nodes there are. A wrong one costs one update,
-and at most one refused update from each other node. The ceiling's next rise can come up to a minute later. The
-correcting node logs one line with the difference. An operator has nothing to do.
+and at most one refused update from each other node. The correcting node logs one line with the difference.
+
+**When only the count item fails.** The count item can refuse writes while the entries take them. A refresh whose
+write to the count fails therefore still renews the node's entry before it reports the failure, and the next
+refresh tries the write again. Otherwise every node with something to write there would lapse, and the first to
+sweep them would find the connections they still hold unallocated.
 
 The table refuses an update that meets a sweep's transaction on the same item, and the SDK doesn't send it
 again. The store does: it sends the update up to five times in all, with growing random pauses that come to
@@ -1119,7 +1148,7 @@ A lapsed entry counts like any other: the sweep that removes it returns its allo
 | `limit` | N | Cluster connection limit in use |
 | `limit_source` | S | `cluster`, `account` or `default` |
 | `ceiling` | N | Fleet ceiling |
-| `ceiling_at_us` | N | When the ceiling last changed, or `unallocated` was last corrected |
+| `ceiling_at_us` | N | When the ceiling last changed, and a microsecond more for each correction of `unallocated` since |
 | `last_53300_us` | N | The latest count refusal, for recovery |
 | `unallocated` | N | The ceiling less every node's allocation; negative only after the ceiling fell |
 | `short_until_us` | N | A node below its fair share wants connections allocated until then |
@@ -1482,7 +1511,7 @@ SHALL apply, whatever allocations and releases come between them, and the count 
 | A retired setting is set | Accepted and ignored | One warning naming the key |
 | `GetServiceQuota` denied, throttled, failing or not answering within `QUOTA_CALL_TIMEOUT` | Last value kept, or 10,000 before any read | One warning per run of failures; gauge label `source` |
 | Per-cluster read: `NoSuchResourceException` | The account's value applies | Label `source=account` |
-| Store failure, after SDK retries | Out-of-reach mode (Requirement 6) | One warning; `tokeira_dsql_connection_ledger_unreachable` = 1 |
+| Store failure, after SDK retries | Out-of-reach mode (Requirement 6). If only writes to the count item fail, the node still renews its entry | One warning; `tokeira_dsql_connection_ledger_unreachable` = 1 |
 | Store never read at startup | The node starts, opens nothing and keeps trying | One warning naming the table; the warmup warning gives the connections held |
 | Failed condition on a ledger item | The returned item corrects the node's view; retried up to 4 times | Nothing, unless contention persists (debug log) |
 | `TransactionCanceledException` while sweeping a lapse | Left to the next refresh | Nothing |

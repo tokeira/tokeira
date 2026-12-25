@@ -73,8 +73,8 @@ pub(crate) enum CountField {
     LimitSource,
     /// `ceiling`: the most the fleet holds.
     Ceiling,
-    /// `ceiling_at_us`: when the ceiling last changed, or `unallocated` was
-    /// last corrected.
+    /// `ceiling_at_us`: when the ceiling last changed, and a microsecond more
+    /// for each correction of `unallocated` since.
     CeilingAt,
     /// `last_53300_us`: the latest count refusal.
     LastCountRefusal,
@@ -744,25 +744,38 @@ pub(crate) fn plan_sweeps<'a>(
 ///
 /// - After [`STEADY_LOOKS`] between which every node wrote its entry and none
 ///   changed its allocation. A node writes its entry after each move, with the
-///   new allocation. So at the middle look no node was between two writes,
-///   however long a write may take, and the difference seen then is an error.
+///   new allocation, and writes nothing while one of its writes is on its way.
+///   So at the middle look no node was between two writes, except as below, and
+///   the difference seen then is an error.
 /// - When allocations never rest that long, after [`MOVING_LOOKS`] in a row that
 ///   find connections missing. A node that was between two writes since the
-///   first look has lapsed by then, and is swept before the correction. Only
-///   different nodes in turn, one at every single look, can still pass for an
-///   error.
+///   first look has lapsed by then, and is swept before the correction.
 /// - Or after [`DOUBLED_LOOKS`], among as many looks, that find more connections
 ///   than there are. A node between two writes never looks like that, because
 ///   it takes connections out of the count before it records them, and records
 ///   a release before it returns them. It can hide the error from a look, so
-///   the looks need not follow each other. What does look like that is a read
-///   that caught one item before a move and the other after it. That is rare,
-///   because the move's two writes are a round trip apart.
+///   the looks need not follow each other. What can look like that is a read
+///   that caught one item before a change and the other after it. A node's own
+///   moves rarely allow it, because their two writes are a round trip apart. A
+///   sweep or a departure changes both items at once, so a read that took the
+///   entry before it and the count after shows that whole allocation twice.
 ///
 /// The correction is the smallest difference of all the looks, so that it takes
-/// no move for a part of the error. Should it still be too much, for instance
-/// because a node stalls while it releases, that is an error like any other:
-/// the next looks find it and correct it.
+/// no move for a part of the error. A few moves pass for missing connections all
+/// the same:
+///
+/// - A node that registers again after a lapse has no entry between its two
+///   writes, so nothing shows that it has not finished.
+/// - A node that stalls while it releases has none either, once it is swept.
+/// - A node whose release fails at the count item records it at each refresh,
+///   and takes that back when the write has failed. Looks that never fall in
+///   between see it renew the lowered allocation.
+/// - In a large fleet, or with a slow table, different nodes in turn can be
+///   between two writes at every single look.
+///
+/// The move's own second write then comes on top of the correction, and more
+/// connections are unallocated than there are. That is an error like any other:
+/// the next looks find it and take it back.
 ///
 /// A node may assume very little between its read and the correction: others go
 /// on allocating, releasing and sweeping. None of that matters, because each
@@ -891,12 +904,15 @@ impl Miscount {
     /// value a slower node read. The same check refuses the client's second try
     /// when the answer to the first was lost.
     ///
-    /// Moving that time on puts the ceiling's next rise off by up to
-    /// [`CEILING_RECOVERY_US`], and changes nothing else.
-    pub(crate) fn correction(&self, now_us: i64) -> Option<Update<CountField>> {
-        // Another node's clock may be ahead of this one's, and the time must
-        // still change.
-        let at = now_us.max(self.ceiling_at_us.saturating_add(1));
+    /// The time moves on by a microsecond and not to now, because the ceiling's
+    /// next rise counts from it ([`plan_ceiling_recovery`]) and need not wait
+    /// for a correction. A change of the ceiling writes its own node's time
+    /// there. That may be the value a correction wrote, which is harmless: the
+    /// ceiling and `unallocated` change alike. Only a clock that is seconds
+    /// behind, at the one microsecond that an older correction still checks,
+    /// could let that one apply as well, and the next looks would take it back.
+    pub(crate) fn correction(&self) -> Option<Update<CountField>> {
+        let at = self.ceiling_at_us.saturating_add(1);
         let needed = if self.difference > 0 {
             MOVING_LOOKS
         } else {

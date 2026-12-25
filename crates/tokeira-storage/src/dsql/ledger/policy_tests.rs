@@ -1470,7 +1470,6 @@ proptest! {
         allocations in vec(0_u32..900, 1..8),
         error in prop_oneof![-500_i64..0, 1_i64..500],
         moves in vec((0_usize..8, 1_u32..50, any::<bool>()), 0..20),
-        clock_ahead in -5_i64..=5,
     ) {
         let mut entries: Vec<NodeEntry> = allocations
             .iter()
@@ -1487,7 +1486,7 @@ proptest! {
             for miscount in &mut seen {
                 let earlier = miscount.take();
                 if let Some(earlier) = &earlier {
-                    prop_assert_eq!(earlier.correction(T0), None, "before look {}", look);
+                    prop_assert_eq!(earlier.correction(), None, "before look {}", look);
                 }
                 *miscount = Miscount::look(earlier, &item, &entries);
             }
@@ -1500,7 +1499,7 @@ proptest! {
         let mut corrected = 0;
         for miscount in seen {
             let miscount = miscount.expect("the count is still wrong");
-            let correction = miscount.correction(T0 + clock_ahead);
+            let correction = miscount.correction();
             corrected += u32::from(correction.expect("three looks agree").apply(&mut item));
             for (index, count, allocates) in moves.by_ref().take(3) {
                 let index = index % entries.len();
@@ -1549,7 +1548,7 @@ fn corrected_while_moving(differences: &[i64]) -> Option<(u32, i64)> {
         let allocated = i64::from(entry.allocation) + difference;
         assert!(plan_create(10_000, LimitSource::Default, allocated, T0).apply(&mut item));
         seen = Miscount::look(seen.take(), &item, [&entry]);
-        let correction = seen.as_ref()?.correction(T0)?;
+        let correction = seen.as_ref()?.correction()?;
         let before = item.get(CountField::Unallocated);
         assert!(correction.apply(&mut item));
         Some((look + 1, item.get(CountField::Unallocated) - before))
@@ -1576,17 +1575,73 @@ fn a_changed_ceiling_time_starts_the_looks_again() {
     let mut entry = registered(0, 60);
     let mut seen = None;
     for changed in [0, 0, 1, 1, 1] {
-        assert_eq!(
-            seen.as_ref()
-                .and_then(|seen: &Miscount| seen.correction(T0)),
-            None
-        );
+        assert_eq!(seen.as_ref().and_then(Miscount::correction), None);
         let mut item = CountItem::default();
         assert!(plan_create(10_000, LimitSource::Default, 100, T0 + changed).apply(&mut item));
         entry.expires_us += SECOND_US;
         seen = Miscount::look(seen, &item, [&entry]);
     }
-    assert!(seen.unwrap().correction(T0).is_some());
+    assert!(seen.unwrap().correction().is_some());
+}
+
+/// A count item 40 connections short of its ceiling, last changed at `at`, and the
+/// correction that three looks at it agree on.
+fn short_since(at: i64) -> (CountItem, Update<CountField>) {
+    let mut item = CountItem::default();
+    assert!(plan_create(10_000, LimitSource::Default, 100, T0).apply(&mut item));
+    let fall = plan_count_refusal(&item, 5_000, at).unwrap();
+    assert!(fall.apply(&mut item));
+    let mut entry = registered(0, 60);
+    let mut seen = None;
+    for _ in 0..STEADY_LOOKS {
+        entry.expires_us += SECOND_US;
+        seen = Miscount::look(seen, &item, [&entry]);
+    }
+    (item, seen.unwrap().correction().unwrap())
+}
+
+#[test]
+fn a_correction_does_not_put_off_the_ceilings_rise() {
+    let fell = T0 + SECOND_US;
+    let (mut item, correction) = short_since(fell);
+    assert!(correction.apply(&mut item));
+    // A microsecond later than without it.
+    let due = fell + 60 * SECOND_US + 1;
+    assert!(plan_ceiling_recovery(&item, due - 1).is_none());
+    let rise = plan_ceiling_recovery(&item, due).unwrap();
+    assert!(rise.apply(&mut item));
+    assert_eq!(item.get(CountField::Ceiling), 5_500);
+}
+
+/// Two nodes send the same correction, and the ceiling changes before both or
+/// between them, at the very time that the item then holds.
+#[test]
+fn a_ceiling_change_in_the_same_microsecond_lets_a_correction_apply_once() {
+    for (before, after) in [(true, false), (false, true), (true, true)] {
+        let at = T0 + SECOND_US;
+        let (mut item, correction) = short_since(at);
+        let missing = |item: &CountItem| {
+            item.get(CountField::Ceiling) - item.get(CountField::Unallocated) - 60
+        };
+        let lower = |item: &mut CountItem, limit| {
+            let now = item.get(CountField::CeilingAt);
+            let change = plan_limit(item, limit, LimitSource::Cluster, now).unwrap();
+            assert!(change.apply(item));
+            assert_eq!(item.get(CountField::CeilingAt), now);
+            assert_eq!(item.get(CountField::Ceiling), ceiling_target(limit));
+        };
+        assert_eq!(missing(&item), 40);
+        if before {
+            lower(&mut item, 4_000);
+        }
+        assert!(correction.apply(&mut item));
+        assert_eq!(missing(&item), 0);
+        if after {
+            lower(&mut item, 2_000);
+        }
+        assert!(!correction.apply(&mut item));
+        assert_eq!(missing(&item), 0);
+    }
 }
 
 /// A node that has not written its entry since may still be between two writes.
@@ -1602,7 +1657,7 @@ fn a_silent_node_holds_a_correction_back_until_it_writes_or_is_swept() {
     let mut seen = None;
     for _ in 0..20 {
         seen = look(seen, Some(silent));
-        assert_eq!(seen.as_ref().unwrap().correction(T0), None);
+        assert_eq!(seen.as_ref().unwrap().correction(), None);
     }
     let renewed = NodeEntry {
         expires_us: silent.expires_us + 1,
@@ -1610,13 +1665,13 @@ fn a_silent_node_holds_a_correction_back_until_it_writes_or_is_swept() {
     };
     for last in [Some(renewed), None] {
         let seen = look(seen.clone(), last);
-        assert_eq!(seen.as_ref().unwrap().correction(T0), None);
+        assert_eq!(seen.as_ref().unwrap().correction(), None);
         let last = last.map(|last| NodeEntry {
             expires_us: last.expires_us + 1,
             ..last
         });
         let seen = look(seen, last).unwrap();
-        assert!(seen.correction(T0).is_some());
+        assert!(seen.correction().is_some());
         assert_eq!(seen.difference, 40);
     }
 }

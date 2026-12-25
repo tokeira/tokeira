@@ -29,14 +29,19 @@ use self::rate::{
 /// probes after a refusal as the fleet would. It counts what it books, so the
 /// fleet's rate item can be charged for them once the store answers.
 ///
+/// It lasts as long as the outage. The store may answer the reads and fail
+/// only some writes, and a new one after each read would give the node a full
+/// bucket every time and forget the refusals it got: see [`Self::keep_up`].
+///
 /// A node that has never read the fleet has no share to keep to and builds
 /// none: it opens nothing until the store answers.
 #[derive(Clone, Debug)]
 pub(crate) struct LocalLedger {
     item: RateItem,
     share: u32,
-    allocation: u32,
     booked: u32,
+    /// How many of `booked` the fleet's rate item has been charged for.
+    charged: u32,
     /// The node's place in each priority's line on the local item.
     places: [Option<i64>; 3],
 }
@@ -58,40 +63,58 @@ pub(crate) enum LocalAdmission {
 }
 
 impl LocalLedger {
-    /// A local ledger from the node's last view of the rate item, the live
-    /// nodes it saw and its allocation then. It keeps the fleet's level and
-    /// any pause under way; its own bucket starts full at the node's share.
-    pub(crate) fn new(seen: &RateItem, nodes: u32, allocation: u32) -> Self {
-        let mut item = RateItem::default();
+    /// A local ledger from the node's last view of the rate item and the live
+    /// nodes it saw. It keeps the fleet's level and any pause under way; its own
+    /// bucket starts full at the node's share.
+    pub(crate) fn new(seen: &RateItem, nodes: u32) -> Self {
+        let mut local = Self {
+            item: RateItem::default(),
+            share: 1,
+            booked: 0,
+            charged: 0,
+            places: [None; 3],
+        };
+        local.keep_up(seen, nodes);
+        local
+    }
+
+    /// Take over a later read of the fleet's rate item and nodes, while other
+    /// calls still fail: a pause that another node began, and a higher level. The
+    /// node's own refusals stay, as does what it has spent of its bucket.
+    pub(crate) fn keep_up(&mut self, seen: &RateItem, nodes: u32) {
+        self.share = nodes.max(1);
         for field in [
             RateField::Level,
             RateField::LevelAt,
             RateField::LastRateRefusal,
-            RateField::PauseUntil,
-            RateField::Pauses,
         ] {
-            if seen.has(field) {
-                item.set(field, seen.get(field));
-            }
+            let latest = seen.get(field).max(self.item.get(field));
+            self.item.set(field, latest);
         }
-        Self {
-            item,
-            share: nodes.max(1),
-            allocation,
-            booked: 0,
-            places: [None; 3],
+        // While no node writes the fleet's item, a pause stays on it for good.
+        // One that ended before this node last opened a connection is over for
+        // it: taken again, it would cost a probe and an empty bucket each time.
+        let over = self
+            .item
+            .get(RateField::PauseUntil)
+            .max(self.item.get(RateField::LastAdmit));
+        if seen.get(RateField::PauseUntil) > over {
+            for field in [RateField::PauseUntil, RateField::Pauses] {
+                self.item.set(field, seen.get(field));
+            }
         }
     }
 
-    /// Book one connection for a node holding `held`.
+    /// Book one connection for a node that holds `held` of its `allocation`.
     pub(crate) fn admit(
         &mut self,
         priority: Priority,
         node: NodeId,
         now_us: i64,
         held: u32,
+        allocation: u32,
     ) -> LocalAdmission {
-        if held >= self.allocation {
+        if held >= allocation {
             return LocalAdmission::Full;
         }
         // The item is the node's own, so its view is never stale and every
@@ -167,12 +190,24 @@ impl LocalLedger {
         plan_probe_result(&self.item, probe, now_us).apply(&mut self.item);
     }
 
-    /// Connections booked while out of reach, each to be charged to the
-    /// fleet's rate item once the store answers. Every booking counts,
-    /// refused connects included: DSQL may have spent a token on each, so
-    /// charging them all errs on the side of the fleet's rate.
-    pub(crate) fn booked(&self) -> u32 {
-        self.booked
+    /// Connections booked while out of reach and not yet charged to the
+    /// fleet's rate item. Every booking counts, refused connects included: DSQL
+    /// may have spent a token on each, so charging them all errs on the side of
+    /// the fleet's rate.
+    pub(crate) fn uncharged(&self) -> u32 {
+        self.booked - self.charged
+    }
+
+    /// Record that the fleet's rate item was charged for `count` of
+    /// [`Self::uncharged`].
+    pub(crate) fn charge(&mut self, count: u32) {
+        self.charged += count;
+    }
+
+    /// The connections that the fleet's rate item was charged for since the
+    /// outage began.
+    pub(crate) fn charged(&self) -> u32 {
+        self.charged
     }
 
     /// One connection's cost at the node's share of the pace, for when the

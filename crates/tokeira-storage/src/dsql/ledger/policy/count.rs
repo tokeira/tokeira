@@ -23,6 +23,11 @@
 //! stopped or stalled, and any node that reads it releases its allocation
 //! once.
 //!
+//! An allocation moves in two writes, and a process can end or an answer be
+//! lost between them, which leaves `unallocated` wrong. Each refresh compares
+//! it with the entries, and corrects a difference that stays (see
+//! [`Miscount`]).
+//!
 //! Every function here is pure, like the rate half's: it takes the time and
 //! a node's view, and returns decisions and conditional updates.
 
@@ -68,7 +73,8 @@ pub(crate) enum CountField {
     LimitSource,
     /// `ceiling`: the most the fleet holds.
     Ceiling,
-    /// `ceiling_at_us`: when the ceiling last changed.
+    /// `ceiling_at_us`: when the ceiling last changed, and a microsecond more
+    /// for each correction of `unallocated` since.
     CeilingAt,
     /// `last_53300_us`: the latest count refusal.
     LastCountRefusal,
@@ -622,7 +628,8 @@ pub(crate) struct ItemWrites {
 /// Bounds on each item's writes a second. The rate item takes every
 /// admission's attempts plus one write a second for each kind of rarer
 /// change (a pause, a probe and its result, a step, a level); the count item
-/// one change per node per refresh, plus as many for the rarer changes; a
+/// one change per node per refresh and, in the one that corrects a wrong count,
+/// one correction, plus as many for the rarer changes; a
 /// shard item its nodes' renewals, taking the worst case in which every node
 /// hashes to it.
 #[cfg(test)]
@@ -632,7 +639,7 @@ pub(crate) fn item_writes(nodes: u32, rate: f64, attempts: u32) -> ItemWrites {
         f64::from(nodes) * SECOND_US as f64 / refresh_interval_us(nodes) as f64;
     ItemWrites {
         rate_item: rate * f64::from(attempts) + RARE_CHANGES_PER_SECOND,
-        count_item: refreshes_per_second + RARE_CHANGES_PER_SECOND,
+        count_item: 2.0 * refreshes_per_second + RARE_CHANGES_PER_SECOND,
         shard_item: refreshes_per_second,
     }
 }
@@ -723,4 +730,200 @@ pub(crate) fn plan_sweeps<'a>(
             release: entry.allocation,
         })
         .collect()
+}
+
+/// A count that doesn't add up, as one node's refreshes in a row have seen it:
+/// `unallocated` and the entries' allocations don't come to the ceiling.
+///
+/// That is normal while a node is between the two writes that move its
+/// allocation, and for good when the second write never comes (its process
+/// ended) or when the first applied twice or without its node knowing it (its
+/// answer was lost). A look can't tell the two apart, and neither can it trust
+/// itself to have read the count and the entries at the same moment. So a node
+/// corrects only what several looks agree on:
+///
+/// - After [`STEADY_LOOKS`] between which every node wrote its entry and none
+///   changed its allocation. A node writes its entry after each move, with the
+///   new allocation, and writes nothing until its last write is answered or
+///   given up. So at the middle look no node was between two writes, except as
+///   below, and the difference seen then is an error.
+/// - When allocations never rest that long, after [`MOVING_LOOKS`] in a row that
+///   find connections missing. A node that was between two writes since the
+///   first look has lapsed by then, and is swept before the correction.
+/// - Or after [`DOUBLED_LOOKS`], among as many looks, that find more connections
+///   than there are. A node between two writes never looks like that, because
+///   it takes connections out of the count before it records them, and records
+///   a release before it returns them. It can hide the error from a look, so
+///   the looks need not follow each other. What can look like that is a read
+///   that caught one item before a change and the other after it. A node's own
+///   moves rarely allow it, because their two writes are a round trip apart. A
+///   sweep or a departure changes both items at once, so a read that took the
+///   entry before it and the count after shows that whole allocation twice.
+///
+/// The correction is the smallest difference of all the looks, so that it takes
+/// no move for a part of the error. A few moves pass for missing connections all
+/// the same:
+///
+/// - A node that registers again after a lapse has no entry between its two
+///   writes, so nothing shows that it has not finished.
+/// - A node that stalls while it releases has none either, once it is swept.
+/// - A node whose release fails at the count item records it at each refresh,
+///   and takes that back when the write has failed. Looks that never fall in
+///   between see it renew the lowered allocation.
+/// - In a large fleet, or with a slow table, different nodes in turn can be
+///   between two writes at every single look.
+///
+/// The move's own second write then comes on top of the correction, and more
+/// connections are unallocated than there are. That is an error like any other:
+/// the next looks find it and take it back.
+///
+/// A node may assume very little between its read and the correction: others go
+/// on allocating, releasing and sweeping. None of that matters, because each
+/// such move changes `unallocated` and the allocations alike and leaves the
+/// error as it was. Only another node's correction takes it away, and
+/// [`Self::correction`] applies only if there was none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Miscount {
+    /// The difference nearest to zero of the looks that found one. Above zero,
+    /// connections are missing: allocated to no node. Below, more are
+    /// unallocated than there are.
+    pub(crate) difference: i64,
+    /// Looks since the first that found it, that one included.
+    looks: u32,
+    /// How many of them found it.
+    found: u32,
+    /// Looks since an allocation last changed, each counted only once every
+    /// node had written its entry since the one before.
+    steady: u32,
+    /// `ceiling_at_us` at every look.
+    ceiling_at_us: i64,
+    /// The entries at the latest look that `steady` counts.
+    entries: BTreeMap<NodeId, NodeEntry>,
+}
+
+/// The looks that tell an error from a move while allocations rest: one to
+/// compare with on either side of the one that counts.
+pub(crate) const STEADY_LOOKS: u32 = 3;
+/// The looks that tell them apart while allocations move. They span thirty
+/// refresh intervals, which is a lapse at least ([`lapse_us`]).
+pub(crate) const MOVING_LOOKS: u32 = 31;
+/// Of so many looks, those that must find more connections than there are. Even
+/// if one look in a hundred caught a move halfway, five of 31 would do so only
+/// about once in 70,000 times.
+pub(crate) const DOUBLED_LOOKS: u32 = 5;
+
+impl Miscount {
+    /// What a refresh that read `count` and `entries` makes of them, after what
+    /// `earlier` ones saw: nothing once a look adds up.
+    pub(crate) fn look<'a>(
+        earlier: Option<Self>,
+        count: &CountItem,
+        entries: impl IntoIterator<Item = &'a NodeEntry>,
+    ) -> Option<Self> {
+        if !count.has(CountField::Ceiling) {
+            return None;
+        }
+        let entries: BTreeMap<_, _> = entries
+            .into_iter()
+            .map(|entry| (entry.node, *entry))
+            .collect();
+        let allocated: i64 = entries
+            .values()
+            .map(|entry| i64::from(entry.allocation))
+            .sum();
+        let difference =
+            count.get(CountField::Ceiling) - count.get(CountField::Unallocated) - allocated;
+        let first = Self {
+            difference,
+            looks: 1,
+            found: 1,
+            steady: 1,
+            ceiling_at_us: count.get(CountField::CeilingAt),
+            entries,
+        };
+        // A changed time may mean another node's correction, after which the
+        // earlier looks say nothing.
+        let Some(earlier) = earlier.filter(|earlier| earlier.ceiling_at_us == first.ceiling_at_us)
+        else {
+            return (difference != 0).then_some(first);
+        };
+        let looks = earlier.looks + 1;
+        if earlier.difference.signum() != difference.signum() {
+            // This shows that none are missing, but a move under way may hide
+            // some that are counted twice.
+            return if earlier.difference < 0 && looks < MOVING_LOOKS {
+                Some(Self {
+                    looks,
+                    steady: 0,
+                    ..earlier
+                })
+            } else {
+                (difference != 0).then_some(first)
+            };
+        }
+        let nearest = if difference > 0 {
+            difference.min(earlier.difference)
+        } else {
+            difference.max(earlier.difference)
+        };
+        let found = earlier.found + 1;
+        let before = |entry: &NodeEntry| earlier.entries.get(&entry.node);
+        let moved = first
+            .entries
+            .values()
+            .any(|entry| before(entry).is_none_or(|before| before.allocation != entry.allocation));
+        let silent = first
+            .entries
+            .values()
+            .any(|entry| before(entry).is_some_and(|before| before.expires_us == entry.expires_us));
+        let steady = if moved { 1 } else { earlier.steady + 1 };
+        Some(if silent && !moved {
+            Self {
+                difference: nearest,
+                looks,
+                found,
+                ..earlier
+            }
+        } else {
+            Self {
+                difference: nearest,
+                looks,
+                found,
+                steady,
+                ..first
+            }
+        })
+    }
+
+    /// The update that corrects `unallocated`, once the looks suffice.
+    ///
+    /// Several nodes find the same error at about the same time. Each sends
+    /// this, and it applies once: it checks that `ceiling_at_us` is what every
+    /// look read, and moves it on. To check `unallocated` instead would not do,
+    /// because allocations after the first correction may bring it back to the
+    /// value a slower node read. The same check refuses the client's second try
+    /// when the answer to the first was lost.
+    ///
+    /// The time moves on by a microsecond and not to now, because the ceiling's
+    /// next rise counts from it ([`plan_ceiling_recovery`]) and need not wait
+    /// for a correction. A change of the ceiling writes its own node's time
+    /// there. That may be the value a correction wrote, which is harmless: the
+    /// ceiling and `unallocated` change alike. Only a clock that is seconds
+    /// behind, at the one microsecond that an older correction still checks,
+    /// could let that one apply as well, and the next looks would take it back.
+    pub(crate) fn correction(&self) -> Option<Update<CountField>> {
+        let at = self.ceiling_at_us.saturating_add(1);
+        let needed = if self.difference > 0 {
+            MOVING_LOOKS
+        } else {
+            DOUBLED_LOOKS
+        };
+        (self.steady >= STEADY_LOOKS || self.found >= needed).then(|| {
+            Update::new()
+                .check(Check::Present(CountField::Ceiling))
+                .check(Check::Equals(CountField::CeilingAt, self.ceiling_at_us))
+                .effect(Effect::Set(CountField::CeilingAt, at))
+                .effect(Effect::Add(CountField::Unallocated, self.difference))
+        })
+    }
 }

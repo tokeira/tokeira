@@ -513,7 +513,12 @@ allocation in one `TransactWriteItems`:
 
 That happens once per lapse, so transactions stay off the hot item's busy path. A node whose entry lapsed
 while it was stalled finds its renewal refused. It re-registers by allocating the connections it holds,
-which may push `unallocated` negative, and the table above then evens the fleet out.
+which may push `unallocated` negative, and the table above then evens the fleet out. If it can't write its
+entry after that, the next try allocates only what it holds beyond what it has allocated already. It allocates
+everything again if the count may have got that back: `ceiling_at_us` has moved, as it does with a correction
+and a new count item, or so much time has passed that an entry whose answer was lost can have been swept.
+Until it has an entry again, the view offers the node what it last reported to hold. It keeps those
+connections and never has more, so it adds none to the fleet's total.
 
 The expiry check makes the release happen once only if every write of an entry sets a new expiry, a release
 included. A refresh releases before it renews, so a node resuming from a stall may lower an entry that has
@@ -522,7 +527,7 @@ the same connections would be released twice. `spec/tla/51_connection_allocation
 the counterexample.
 
 A node allocates before it writes its entry, when it registers and when it grows. A node that stops ends both
-writes first. Two rare faults still leave `unallocated` wrong (Decision 6):
+writes first. Two rare faults still make `unallocated` wrong:
 
 - **A process is killed between the two writes.** What it had just allocated is in no entry, so no node can use
   it and no sweep returns it. For a running node that is what it was adding. For a starting node it is its
@@ -534,15 +539,118 @@ writes first. Two rare faults still leave `unallocated` wrong (Decision 6):
   are lost in the same way. A release that applies twice makes `unallocated` too high, and the fleet may go
   above its ceiling by as much.
 
-Nothing in the engine corrects this. The ceiling's recovery doesn't, because every change of the ceiling moves
-`ceiling` and `unallocated` by the same amount. The fault shows when `unallocated` and the allocations of all
-entries don't come to the ceiling. An operator corrects it by deleting the count item: the next refresh creates
-it again from the entries (see *Data Models*), with the ceiling at its target. No connection in use is closed.
-It is best done while no node starts or stops, because an allocation under way at that moment is missed.
+A node that lowers its entry while the count item is missing has the same effect: the recreated item already
+counts what it lowered, and the node then raises its entry again. Removing an entry is safe, because its
+transaction is refused while there is no count item.
+
+**Correcting a wrong count** (5.11). `unallocated` and the allocations of all entries should come to the
+ceiling. Each refresh compares them, from the read it makes anyway. Above zero, the difference is connections
+missing: allocated to no node. Below zero, it is connections counted twice.
+
+One look proves nothing, because connections also seem to be missing for the few milliseconds that a node is
+between its two writes. A node therefore corrects a difference once it has seen enough of them:
+
+| What its refreshes saw | How many | Why that is enough |
+| --- | --- | --- |
+| The difference, while no allocation changed and every node renewed its entry in between | 3 in a row | A node renews its entry after each change, with the new allocation. So at the middle look no node was between its two writes, except as listed below |
+| Connections missing, while allocations change | 31 in a row | They span a lapse. A node that stalled between its two writes has been swept by then |
+| Connections counted twice, while allocations change | 5 of 31 | A node between its two writes only takes from the count, so it can hide this error but never looks like it. A read that catches one item before a change and the other after it does |
+
+DynamoDB reads the items of one `BatchGetItem` one by one, so a read can catch a change halfway. For a node's
+own changes that rarely looks like connections counted twice, because their two writes are a round trip apart.
+A sweep and a departure change both items at once. A read that takes the entry before one and the count after
+it shows that node's whole allocation twice.
+
+A refresh that finds a lapsed entry sweeps it and compares nothing. The looks start again when the ceiling
+changes.
+
+The correction is one update of the count item. It adds the smallest difference of those looks to `unallocated`
+and moves `ceiling_at_us` on by one microsecond, on the condition that `ceiling_at_us` is what every look read.
+The ceiling's next rise counts from that time, so a correction doesn't put it off.
+
+- **It applies once**, though several nodes find the error at about the same time. The first moves
+  `ceiling_at_us`, so the others are refused, and so is the SDK's second try after a lost answer. A condition on
+  `unallocated` would not do: later allocations can bring it back to the value that a slower node read.
+- **A node assumes only this between its read and its write.** The other nodes may allocate, release and sweep
+  meanwhile. Each of these changes `unallocated` and the allocations alike, and leaves the error as it was.
+- **It can be wrong, but only for a while.** Four kinds of change can pass for missing connections:
+  - a node that registers again after a lapse, because it has no entry until its second write;
+  - a node that stalls while it releases, once its entry has been swept;
+  - a release that fails at the count item again and again. The node lowers its entry before each try and gives
+    it its whole allocation back after a failure. Looks that fall only between the two see a lowered entry that
+    is renewed;
+  - in a large fleet, or with a slow table, different nodes in turn, with one of them between its two writes at
+    every one of 31 looks.
+
+  The node's own second write then comes on top of the correction. More connections are unallocated than there
+  are, and the fleet may go above its ceiling by as many. The next looks find that and take it back, within the
+  times below.
+
+How long a wrong count lasts, and what that means:
+
+- **When allocations rest: 3 to 5 refreshes**, so 3 to 5 seconds up to 200 nodes. A sole node whose first
+  allocation was lost opens no connection until then.
+- **When every node changes its allocation all the time: about a minute, and up to a minute and a half in
+  simulations.** These are the longest of 20 simulated runs each, over real `Ledger`s whose use changes three
+  times in two seconds:
+
+  | 50 connections | A call takes | 3 nodes | 20 nodes | 50 nodes |
+  | --- | --- | --- | --- | --- |
+  | Counted twice | 2 to 10 ms | 5 s | 8 s | 16 s |
+  | Counted twice | 2 to 40 ms | 9 s | 16 s | 25 s |
+  | Counted twice | 40 to 120 ms | 10 s | 26 s | 60 s |
+  | Missing | 2 to 10 ms | 24 s | 61 s | 61 s |
+  | Missing | 2 to 40 ms | 11 s | 64 s | 92 s |
+  | Missing | 40 to 120 ms | 31 s | 76 s | 73 s |
+
+  Missing connections can take two or three rounds of 31 looks, because one read that caught a change halfway
+  makes the correction too small or starts the looks again. Two kinds of fleet can take longer than the table
+  says: one in which changes hide the error from more than 26 of 31 looks, and one of more than about 390 nodes
+  whose ceiling is climbing back. There 31 looks take longer than the minute between two rises, so missing
+  connections come back once the ceiling is up again or allocations rest.
+- **A killed node's entry adds the time until it lapses**, 30 seconds or more, because until then the node may
+  only be stalled. So the first connection of a node that starts after a sole node was killed at its start comes
+  about 33 seconds after the kill.
+- **`tokeirad` may give up its start before that.** Its warmup ends after 30 seconds, and its schema check then
+  waits one second for a connection. So a node that starts within about two seconds of the kill exits with an
+  error after about 31 seconds and has to be started again, as a supervisor does. It leaves the ledger as it
+  exits, so the next start works. In a busy fleet, a new node whose first allocation was lost can exit in the
+  same way, and may need more than one start.
+- Nothing that serves stops for a correction. The time does not grow with stored data; above 200 nodes it grows
+  as the refresh interval does.
+
+A count that is right costs nothing more to compare, however many nodes there are. A wrong one costs one update,
+and at most one refused update from each other node. The correcting node logs one line with the difference.
+
+**When only the count item fails.** The count item can refuse writes while the entries take them. A refresh whose
+write to the count fails therefore still renews the node's entry before it reports the failure, and the next
+refresh tries the write again. Otherwise every node with something to write there would lapse, and the first to
+sweep them would find the connections they still hold unallocated.
 
 The table refuses an update that meets a sweep's transaction on the same item, and the SDK doesn't send it
 again. The store does: it sends the update up to five times in all, with growing random pauses that come to
 300 ms at most. The table has answered, so this is not a store failure.
+
+**When a call hangs.** The SDK limits only the connect, to 3.1 seconds. Once a request is sent, it waits for the
+answer without a limit. So the store gives each operation 3 seconds (`CALL_LIMIT`), every try of the SDK and its
+own included, and then takes it as a store failure. A write that is given up may still apply. That is a lost
+answer, as above.
+
+A refresh makes its calls one after the other, so a call that hangs holds up the renewal of the node's entry.
+Between two renewals four calls can hang: the write that raises the ceiling again, the charge of the rate item,
+the count's new limit after a quota read, and the next refresh's first write to the count. The quota read has 2
+seconds of its own, and a call that is answered takes milliseconds. With the refresh interval, that leaves time
+to renew:
+
+| Nodes | Longest time between two renewals | The entry stands for |
+| --- | --- | --- |
+| Up to 200 | 4 × 3 s + 2 s + 1 s = 15 s | 30 s |
+| 2,000 | 4 × 3 s + 2 s + 10 s = 24 s | 30 s |
+| 10,000 | 4 × 3 s + 2 s + 50 s = 64 s | 150 s |
+
+A refresh that gets no answer to its read renews nothing. The table is then out of reach, and the entry lapses if
+that lasts. If other nodes still reach the table, one of them returns the node's allocation while the node holds its
+connections. The fleet may then go above its ceiling by as many, until the node has registered again.
 
 **When the store is out of reach** (Requirement 6). After a store failure, past the SDK's retries:
 
@@ -550,10 +658,18 @@ again. The store does: it sends the update up to five times in all, with growing
   rate and burst from its last view, and opens connections only within its last allocation, so the fleet
   count stays exact.
 - It pauses and probes locally after a refusal.
+- The limiter lasts as long as the outage. While only some writes fail, each refresh still reads the table, and
+  the node takes over another node's pause and a higher level. Its own bucket isn't filled again, and its own
+  refusals stay.
 - A node that has never read the fleet opens nothing, and warns once.
-- When the store answers again, the node charges the rate item for what it opened, with one busy update that
-  adds that many intervals. Then it books from the ledger again.
+- Each refresh that can read the table charges the rate item for what the node opened since the last charge, with
+  one busy update that adds that many intervals. It does so after the renewal, because the rate item may be what
+  fails. The node books from the ledger again after a refresh in which every call succeeds and nothing is left to
+  charge.
 - A gauge reads one while the store is out of reach.
+- The node logs one warning when an outage begins, and one line with the connections it charged when it ends.
+  An outage ends with a refresh in which nothing fails. So it is one outage while only some writes fail,
+  although every refresh reads the table.
 
 ### 2. The quota reader (`crates/tokeira-storage/src/dsql/quota.rs`)
 
@@ -1066,7 +1182,7 @@ A lapsed entry counts like any other: the sweep that removes it returns its allo
 | `limit` | N | Cluster connection limit in use |
 | `limit_source` | S | `cluster`, `account` or `default` |
 | `ceiling` | N | Fleet ceiling |
-| `ceiling_at_us` | N | When the ceiling last changed |
+| `ceiling_at_us` | N | When the ceiling last changed, and a microsecond more for each correction of `unallocated` since |
 | `last_53300_us` | N | The latest count refusal, for recovery |
 | `unallocated` | N | The ceiling less every node's allocation; negative only after the ceiling fell |
 | `short_until_us` | N | A node below its fair share wants connections allocated until then |
@@ -1082,7 +1198,7 @@ of 1,000 nodes puts about 16 entries in each, about 1 KB.
 | Item | Writes a second, at most | Why it is bounded |
 | --- | --- | --- |
 | Rate item | learned rate × 4 attempts (360) + pauses, steps, levels | Admissions are paced by the rate itself |
-| Count item | nodes ÷ refresh interval (200) + ceiling and limit changes | Each node changes its allocation at most once a refresh |
+| Count item | nodes ÷ refresh interval (200) + ceiling and limit changes; twice that in the one refresh that corrects a wrong count | Each node changes its allocation, and sends a correction, at most once a refresh |
 | Each shard item | (nodes ÷ 64) ÷ refresh interval | Renewals only |
 
 The refresh interval is `max(1 s, nodes ÷ 200 s)`, so the count item's writes stay at 200 a second however
@@ -1104,6 +1220,7 @@ large the fleet. Each node reads all 66 items in one `BatchGetItem` per refresh.
 | `PUBLISHED_LIMIT`, `PUBLISHED_RATE`, `PUBLISHED_BURST` | 10,000; 100/s; 1,000 | DSQL's quotas page |
 | `QUOTA_READ_INTERVAL` | 10 min ± 10% | A raised quota takes effect within minutes; the API's rate is never approached |
 | `QUOTA_CALL_TIMEOUT` | 2 s | A read answers in a few hundred milliseconds; bounds what an endpoint out of reach adds to a start |
+| `CALL_LIMIT` | 3 s | Four calls that hang leave time to renew the entry (see *When a call hangs*); usually enough for the SDK's three tries, but a connect that hangs takes all of it |
 | `CEILING_RECOVERY`, `LEVEL_RECOVERY` | 60 s | Long enough that a recurring cause shows again before the next step |
 | `LEVEL_RAISE_SPACING` | 1 s | The refusals of one storm arrive together and count once |
 | `CEILING_STEP` | 1/20 of the limit | Back to nine tenths in ten minutes after a drop to half |
@@ -1119,6 +1236,7 @@ large the fleet. Each node reads all 66 items in one `BatchGetItem` per refresh.
 | `NODE_SHARDS` | 64 | Shard items stay about 1 KB up to 1,000 nodes |
 | `REFRESH_INTERVAL` | `max(1 s, nodes ÷ 200 s)` | Requirement 5.9 |
 | `LAPSE` | `max(30 s, 3 refreshes)` | A paused process is not taken for dead |
+| `STEADY_LOOKS`, `MOVING_LOOKS`, `DOUBLED_LOOKS` | 3, 31, 5 | The refreshes that tell a wrong count from a change under way (see *Allocations*) |
 | `PEAK_WINDOW` | 60 s | Longer than a burst of work; shorter than a shift in load |
 | `LIFETIME` | 50 min | Requirement 9.1 |
 | `GUARD_WINDOW`, hand-out age | 45 s; 54 min 15 s | Requirement 9.4 |
@@ -1220,7 +1338,7 @@ differ by however many the first received alone.
 *For any* sequence of growths, releases, lapses and ceiling changes:
 
 - `unallocated` SHALL equal the ceiling less the sum of the entries' allocations, less any allocation lost to
-  a process that ended between allocating and recording its allocation;
+  a process that ended between allocating and recording its allocation, and not yet corrected;
 - no node SHALL hold more than its allocation;
 - while `unallocated ≥ 0`, the sum of held connections SHALL NOT exceed the ceiling.
 
@@ -1413,6 +1531,14 @@ are open: ready, in use, being pinged or being settled.
 
 **Validates: Requirements 12.3, 12.12**
 
+### Property 29: A wrong count is corrected once
+
+*For any* allocations, and any difference between the ceiling and what `unallocated` and the allocations come
+to, no node SHALL correct the count before its third look, exactly one of the corrections that the nodes send
+SHALL apply, whatever allocations and releases come between them, and the count SHALL then add up.
+
+**Validates: Requirement 5.11**
+
 ## Error Handling
 
 | Condition | What happens | Operator sees |
@@ -1420,12 +1546,13 @@ are open: ready, in use, being pinged or being settled.
 | A retired setting is set | Accepted and ignored | One warning naming the key |
 | `GetServiceQuota` denied, throttled, failing or not answering within `QUOTA_CALL_TIMEOUT` | Last value kept, or 10,000 before any read | One warning per run of failures; gauge label `source` |
 | Per-cluster read: `NoSuchResourceException` | The account's value applies | Label `source=account` |
-| Store failure, after SDK retries | Out-of-reach mode (Requirement 6) | One warning; `tokeira_dsql_connection_ledger_unreachable` = 1 |
+| Store failure, after SDK retries, or no answer within `CALL_LIMIT` | Out-of-reach mode (Requirement 6). If only writes to the count item or the rate item fail, the node still renews its entry | One warning per outage; `tokeira_dsql_connection_ledger_unreachable` = 1 |
 | Store never read at startup | The node starts, opens nothing and keeps trying | One warning naming the table; the warmup warning gives the connections held |
 | Failed condition on a ledger item | The returned item corrects the node's view; retried up to 4 times | Nothing, unless contention persists (debug log) |
 | `TransactionCanceledException` while sweeping a lapse | Left to the next refresh | Nothing |
 | `TransactionCanceledException` while a node leaves | As the reason for the entry says (see *The ledger*): done, or asked again up to six times | One warning if the entry stays |
 | `TransactionConflictException` on an update | Sent again, up to five times in all; then a store failure | Nothing, unless every try is refused |
+| `unallocated` and the allocations don't come to the ceiling | Corrected once enough refreshes agree (see *Allocations*) | One log line with the difference |
 | DSQL `53400` | Fleet pause, unless one is under way; the level may rise, at most once a second | Refusal counter; pause counter; one log line on a level change |
 | DSQL `53300` | Fleet pause, unless one is under way; the ceiling may fall | Refusal counter; one log line on a ceiling change |
 | Connect timeout, DNS lookup failure or other error before DSQL answers | The attempt fails; its place in the live count is freed. Never reported as a refusal | Existing refill error metrics |
@@ -1536,10 +1663,10 @@ are open: ready, in use, being pinged or being settled.
    because every new behaviour (rotation, liveness, settling, demand) is needed on both paths.
 6. **Allocations count what was allocated, not the connections held.** The count is exact as long as every
    allocation reaches its node's entry and every answer arrives. A process killed between allocating and
-   recording loses what it was allocating, up to a starting node's whole fair share. That errs safe for the
-   cluster's limit, but the fleet can't use those connections. A lost answer can lose connections too, or give
-   the fleet too many. The ceiling's recovery returns nothing, because it moves the ceiling and `unallocated`
-   alike. An operator corrects the count by deleting the count item (see *Allocations*).
+   recording loses what it was allocating, up to a starting node's whole fair share. A lost answer can lose
+   connections too, or give the fleet too many. The refreshes correct both (see *Allocations*). The alternative
+   is one transaction for both writes, which the SDK can send again safely. But then every allocation would be a
+   transaction on the one item that all nodes write, and DynamoDB refuses transactions that meet.
 7. **sqlx's statement cache stays at its default of 100 per connection.** The engine has about 320 distinct
    statements, so even a busy connection prepares some again. A cache that holds all of them costs memory
    on every connection, which the process limits then trade against the connection count. The live tests

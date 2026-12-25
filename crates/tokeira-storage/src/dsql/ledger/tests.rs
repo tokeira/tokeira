@@ -1,5 +1,7 @@
 //! `Ledger` over `InProcessLedgerStore`, on paused time.
 
+mod miscount;
+
 use std::{
     fmt,
     sync::{
@@ -25,10 +27,14 @@ use super::{
     clock::{VirtualWallClock, WallClock},
     item::{Effect, Update},
     policy::{
-        count::{CountField, EntryUpdate, NodeEntry, Sweep, shard_of},
+        count::{
+            CountField, EntryUpdate, NodeEntry, Sweep, lapse_us, refresh_interval_us, shard_of,
+        },
         rate::{NodeId, RateField, RateItem},
     },
-    store::{InProcessLedgerStore, LedgerStore, LedgerStoreError, Snapshot, Swept, Written},
+    store::{
+        CALL_LIMIT, InProcessLedgerStore, LedgerStore, LedgerStoreError, Snapshot, Swept, Written,
+    },
 };
 use crate::dsql::quota::{QuotaReadError, QuotaReader};
 
@@ -266,22 +272,32 @@ impl LedgerStore for Unanswered {
     }
 }
 
-/// The messages of the warnings logged while it is the default subscriber.
+/// The messages logged while it is the default subscriber, from information up.
 #[derive(Clone, Debug, Default)]
-pub(in crate::dsql) struct Warnings(Arc<Mutex<Vec<String>>>);
+pub(in crate::dsql) struct Warnings(Arc<Mutex<Vec<(Level, String)>>>);
 
 impl Warnings {
     pub(in crate::dsql) fn messages(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
+        self.at(Level::WARN)
+    }
+
+    fn at(&self, level: Level) -> Vec<String> {
+        let logged = self.0.lock().unwrap();
+        logged
+            .iter()
+            .filter(|(at, _)| *at == level)
+            .map(|(_, message)| message.clone())
+            .collect()
     }
 }
 
 impl<S: Subscriber> Layer<S> for Warnings {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
-        if *event.metadata().level() == Level::WARN {
+        let level = *event.metadata().level();
+        if level <= Level::INFO {
             let mut message = String::new();
             event.record(&mut Message(&mut message));
-            self.0.lock().unwrap().push(message);
+            self.0.lock().unwrap().push((level, message));
         }
     }
 }
@@ -447,6 +463,22 @@ async fn a_node_waiting_on_a_probe_asks_again_by_its_next_refresh() {
         !other.admit(Priority::Needed).await.unwrap().is_probe(),
         "the next ask after the probe connected books"
     );
+}
+
+/// The sum at [`CALL_LIMIT`]: four calls that hang, a quota read and the refresh
+/// interval lie between two renewals.
+#[test]
+fn calls_that_hang_leave_time_to_renew_the_entry() {
+    let hanging = 4 * CALL_LIMIT + super::QUOTA_CALL_TIMEOUT;
+    let time = |us: i64| Duration::from_micros(us.try_into().unwrap());
+    for nodes in 1..=10_000 {
+        let between = hanging + time(refresh_interval_us(nodes));
+        let spare = time(lapse_us(nodes)).checked_sub(between);
+        assert!(
+            spare >= Some(Duration::from_secs(6)),
+            "{between:?} between two renewals of {nodes} nodes"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -22,17 +22,19 @@ use tokio::time::Instant;
 use super::{
     item::{Effect, Update},
     policy::{
-        count::{EntryUpdate, NodeEntry, NodeUse, Sweep, plan_release, shard_of},
+        count::{EntryUpdate, NodeEntry, NodeUse, Sweep, plan_allocate, plan_release, shard_of},
         rate::{NodeId, RateField},
     },
-    store::{CONFLICT_ATTEMPTS, DynamoDbLedgerStore, LedgerStore, Swept},
+    store::{
+        CALL_LIMIT, CONFLICT_ATTEMPTS, DynamoDbLedgerStore, LedgerStore, LedgerStoreError, Swept,
+    },
 };
 
 const NODE: i64 = 7;
 const EXPIRES: i64 = 1_800_000_000_000_000;
 
 /// Gives its answers in turn, the last one again and again, and keeps the
-/// bodies of the requests.
+/// bodies of the requests. Without any, it takes requests and never answers.
 #[derive(Clone, Debug)]
 struct Table {
     answers: Arc<Mutex<VecDeque<(u16, String)>>>,
@@ -47,7 +49,9 @@ impl HttpConnector for Table {
             .unwrap()
             .push(String::from_utf8(body).unwrap());
         let mut answers = self.answers.lock().unwrap();
-        let (status, body) = answers.front().cloned().unwrap();
+        let Some((status, body)) = answers.front().cloned() else {
+            return HttpConnectorFuture::new(std::future::pending());
+        };
         if answers.len() > 1 {
             answers.pop_front();
         }
@@ -119,17 +123,21 @@ fn failed_with_entry(raw: i64) -> String {
     )
 }
 
-#[tokio::test]
-async fn a_cancelled_sweep_says_whether_it_can_still_apply() {
+fn a_sweep() -> Sweep {
     let node = NodeId::from_raw(NODE).unwrap();
-    let sweep = Sweep {
+    Sweep {
         shard: shard_of(node),
         remove: EntryUpdate::Remove {
             node,
             expires_us: EXPIRES - 1,
         },
         release: 4,
-    };
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_sweep_says_whether_it_can_still_apply() {
+    let sweep = a_sweep();
     let none = r#"{"Code":"None"}"#;
     let raced = r#"{"Code":"TransactionConflict"}"#;
     let failed = r#"{"Code":"ConditionalCheckFailed"}"#;
@@ -189,6 +197,20 @@ async fn an_update_that_meets_a_transaction_is_sent_again() {
     assert_eq!(table.requests().len(), 9);
 }
 
+/// The client sends an update again when its answer is lost. If the first had
+/// applied, the second may fail its condition, and the node hears only that.
+#[tokio::test(start_paused = true)]
+async fn an_allocation_whose_answer_is_lost_may_come_back_as_refused() {
+    let (_, body) = failure("InternalServerError", "");
+    let refused = failure("ConditionalCheckFailedException", "");
+    let table = Table::answering([(500, body), refused]);
+    let written = table.store().update_count(&plan_allocate(4)).await.unwrap();
+    assert!(!written.applied);
+    let requests = table.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_update_that_transactions_always_refuse_fails_within_a_second() {
     let table = Table::answering([conflict()]);
@@ -205,4 +227,29 @@ async fn an_update_that_transactions_always_refuse_fails_within_a_second() {
     let took = started.elapsed();
     assert!(took > Duration::ZERO, "it never paused");
     assert!(took < Duration::from_secs(1), "{took:?}");
+}
+
+async fn fails_at_the_limit<T: std::fmt::Debug>(
+    call: impl Future<Output = Result<T, LedgerStoreError>>,
+) {
+    let started = Instant::now();
+    let error = call.await.unwrap_err().to_string();
+    assert!(error.contains("no answer within 3s"), "{error}");
+    let took = started.elapsed();
+    let limit = CALL_LIMIT..CALL_LIMIT + Duration::from_millis(10);
+    assert!(limit.contains(&took), "{error}: {took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_is_never_answered_fails_at_the_limit() {
+    let table = Table::answering([]);
+    let store = table.store();
+    let level = Update::new().effect(Effect::Set(RateField::Level, 1));
+    fails_at_the_limit(store.read()).await;
+    fails_at_the_limit(store.read_rate()).await;
+    fails_at_the_limit(store.update_rate(&level)).await;
+    fails_at_the_limit(store.update_count(&plan_release(4))).await;
+    fails_at_the_limit(store.update_entry(renewal())).await;
+    fails_at_the_limit(store.sweep(&a_sweep())).await;
+    assert_eq!(table.requests().len(), 6);
 }

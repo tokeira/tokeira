@@ -140,7 +140,7 @@ _For any_ completion that the run refuses, of a speculative task that an earlier
 - `query_workflow` reads the run again once its query is in the buffer. A commit that this read doesn't see settles the query later. If the read shows that the task has ended, the query needs no task any more, and `query_workflow` sends it itself. v1.32.0 needs no second read, since it buffers a query under the workflow's lock (`service/history/api/queryworkflow/api.go:190-204 @ v1.32.0`).
 - `DirectQueries` sends the queries that need no workflow task: a new one, and those that a commit released. It asks for the run's route each time, so a released query also reaches the workers of the version that serves the run. v1.32.0 sends both kinds through the same function (`queryDirectlyThroughMatching`, `service/history/api/queryworkflow/api.go:171-183,242-260 @ v1.32.0`).
 - Released queries are sent in a task of their own. Neither the lane nor the worker whose reply ended the task waits for the read of the route.
-- If the route can't be read when a task ends, `DirectQueries` drops the queries that waited, and `query_workflow` answers `BufferedQueryCleared`, as it does when the shard leaves the node. The edge answers that as UNAVAILABLE, so the client asks again.
+- If the route can't be read when a task ends, `DirectQueries` drops the queries that waited, and `query_workflow` answers `BufferedQueryCleared`, as it does when the shard leaves the node. The edge answers that as UNAVAILABLE, so the client asks again. The answer comes at once if the read fails, and after 60 seconds at most if storage doesn't answer (`MATCHING_CALL_TIMEOUT`).
 
 ### Out of scope
 

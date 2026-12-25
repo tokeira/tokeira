@@ -474,10 +474,12 @@ proptest! {
                 });
                 prop_assert_eq!(&attempts, &expected.iter().map(|(calls, _)| *calls).collect::<Vec<_>>());
             }
-            // Only a stop gives a page up, and then something was left undone.
+            // Only a stop gives a page up, and then something was left undone, or a target
+            // failed for the last time after the stop.
             None => {
                 prop_assert!(stop_after.is_some_and(|stop| stop <= observed.calls()));
-                prop_assert!(observed.calls() < expected_calls);
+                let one_failed = expected.iter().any(|(_, completed)| !completed);
+                prop_assert!(observed.calls() < expected_calls || one_failed);
             }
         }
         prop_assert!(observed.most_in_flight.get() <= 5);
@@ -507,6 +509,23 @@ async fn an_options_batch_the_merge_refuses_fails_each_item_after_51_attempts() 
             failed: 3
         })
     );
+}
+
+/// A call can fail because its node shuts down. Even after a target's last attempt that
+/// counts for nothing. The page would otherwise be recorded, and with the last page the
+/// batch as completed, and no other node would try the target again.
+#[tokio::test(start_paused = true)]
+async fn a_last_attempt_that_fails_in_a_shutdown_fails_no_target() {
+    let (pace, ended) = alone();
+    let params = signal();
+    let counts = apply_page(&pace, vec![()], |(), _| {
+        run_item(&params, &pace, ITEM_RETRY_LIMIT, |_| {
+            ended.cancel();
+            std::future::ready(attempt(Outcome::Other))
+        })
+    })
+    .await;
+    assert_eq!(counts, None);
 }
 
 /// Send `targets` targets through `pace`, each in a call that takes `takes`, and return

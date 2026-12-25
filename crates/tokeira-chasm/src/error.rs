@@ -153,8 +153,9 @@ pub enum ChasmError {
     #[error("{0}")]
     StoreUnavailable(String),
 
-    /// Every connection to the store was in use, so nothing was read or written.
-    #[error("every connection to the store is in use")]
+    /// This node had no connection to the store to spare. The store call that needed one
+    /// neither read nor wrote. Earlier store calls of the same operation may have.
+    #[error("this node has no connection to the store to spare")]
     StoreAtCapacity,
 
     /// An invariant the substrate expects to hold was violated. Indicates a bug

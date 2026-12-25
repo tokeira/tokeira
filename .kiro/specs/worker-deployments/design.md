@@ -1369,7 +1369,8 @@ action_name) and `grpc/errors.rs` (tonic mapping) get entries for the new varian
 | Pinned run cannot transition (dispatch path) | kernel `ErrPinnedWorkflowCannotTransition` → drop stale task | n/a (matching drops) | n/a |
 | Cross-task-queue CaN Version membership absent | normal non-inheritance decision | n/a | no error; successor follows its eligible initial routing |
 | The database doesn't answer a v2 RPC, or its write keeps losing to others | `StoreUnavailable` / `RoutingUnavailable` / `ResourceExhausted` | `ForwardedStatus` with v1.32.0's text for the deployment (`service/worker/workerdeployment/client.go:1629-1664`) | `RESOURCE_EXHAUSTED`, scope `NAMESPACE`, cause `BUSY_WORKFLOW` |
-| The same for `ValidateWorkerDeploymentVersionComputeConfig` | `StoreUnavailable` | `StoreUnavailable` | `UNAVAILABLE`. v1.32.0 answers `INVALID_ARGUMENT` (`client.go:2148-2163`), which tells the caller to change a configuration that nobody has checked |
+| The database doesn't answer `ValidateWorkerDeploymentVersionComputeConfig` | `StoreUnavailable` | `StoreUnavailable` | `UNAVAILABLE`. v1.32.0 answers `INVALID_ARGUMENT` (`client.go:2148-2163`), which tells the caller to change a configuration that nobody has checked |
+| The write of that call's result keeps losing to others | `ResourceExhausted` | `ResourceExhausted` | `RESOURCE_EXHAUSTED`, without a scope or a cause |
 | The database doesn't answer the check of a pin in a start, a reset or an options update | `StoreUnavailable` | `StoreUnavailable` | `UNAVAILABLE` (`common/worker_versioning/worker_versioning.go:302-362, 807-845`) |
 | This node has no database connection to spare | `StoreAtCapacity` | `PersistenceLimitExceeded` | `RESOURCE_EXHAUSTED`, scope `SYSTEM` |
 | The database doesn't answer while CaN operands are prepared | runtime error before WFT completion submission | `StoreUnavailable` | `UNAVAILABLE`; predecessor WFT remains uncompleted |

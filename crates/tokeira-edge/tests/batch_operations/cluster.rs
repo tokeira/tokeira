@@ -247,8 +247,8 @@ impl Cluster {
         seeded
     }
 
-    /// Start one workflow, of whose first task a worker of `build_id` completes. That
-    /// completion is [`FIRST_COMPLETION`].
+    /// Start one workflow, and let a worker of `build_id` complete its first task. The
+    /// event of that completion is [`FIRST_COMPLETION`].
     pub(crate) async fn seed_build(&self, build_id: &str) -> WorkflowExecution {
         let runtime = self.runtime();
         let request = start_request("built", self.clock.now());

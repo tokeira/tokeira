@@ -4,7 +4,7 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -37,10 +37,11 @@ use tracing_subscriber::{
 use uuid::Uuid;
 
 use super::{
+    assert_one_reset_made_twice,
     cluster::{Cluster, Node, key, listed, queried, signal},
     left_behind, names,
     recording_runtime::RecordingRuntime,
-    sorted,
+    reset_to_build, sorted, unnamed,
 };
 
 /// Another node owns every workflow whose ID ends with an odd digit.
@@ -526,6 +527,64 @@ async fn a_target_leaves_a_node_of_the_previous_release_with_its_shard() {
     assert_eq!(a.progress("job").await, (State::Completed, 10, 10, 0));
     assert_eq!(sorted(cluster.touched(&a.runtime)), names(0..10));
     assert!(began.elapsed() < moved + Duration::from_millis(1_500));
+}
+
+/// While the flag is set, a node of the previous release owns every workflow.
+#[derive(Default)]
+struct WithOldNode(AtomicBool);
+
+#[async_trait]
+impl EdgeRouter for WithOldNode {
+    async fn route_workflow(&self, _: NamespaceId, _: &str) -> EdgeResult<RouteTarget> {
+        Ok(if self.0.load(Ordering::Relaxed) {
+            RouteTarget::Remote {
+                target: "old:7233".to_owned(),
+            }
+        } else {
+            RouteTarget::Local
+        })
+    }
+
+    async fn route_task_queue(
+        &self,
+        _: NamespaceId,
+        _: &str,
+        _: TaskKind,
+    ) -> EdgeResult<RouteTarget> {
+        Ok(RouteTarget::Local)
+    }
+}
+
+/// The answer to a reset is lost, and then the workflow's shard goes to a node that doesn't
+/// know the call. When the target's wait is over, the batch repeats the reset of the run
+/// that it had found, and leaves the run that the reset made alone.
+#[tokio::test(start_paused = true)]
+async fn a_target_that_waits_for_an_upgrade_keeps_the_run_to_reset() {
+    let cluster = Cluster::new();
+    let run = cluster.seed_build("blue").await;
+    let never = Upgraded::at(Instant::now() + Duration::from_secs(365 * 24 * 3600));
+    let router = Arc::new(WithOldNode::default());
+    let a = cluster
+        .node_with(
+            "a",
+            RecordingRuntime::losing_a_reset(),
+            router.clone(),
+            |host| host.with_forwarder(never.clone()),
+        )
+        .await;
+    a.start(listed("job", reset_to_build(false), vec![unnamed(&run)]))
+        .await
+        .expect("start");
+    a.runtime.arrived(1).await;
+    cluster.reset(&run).await;
+    router.0.store(true, Ordering::Relaxed);
+    a.runtime.open();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(never.asked.load(Ordering::Relaxed) > 0);
+    assert_eq!(a.runtime.calls().len(), 1);
+    router.0.store(false, Ordering::Relaxed);
+    a.finish().await;
+    assert_one_reset_made_twice(&a, &run).await;
 }
 
 /// A node without peer credentials answers like one of the previous release, and nothing but

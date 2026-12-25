@@ -547,5 +547,6 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
   - [x] 6.12 Keep the run that a reset by build ID finds
     - `BatchJob::find_reset_run`; `BatchResetTarget::BuildId` carries `current_run_only`.
     - _Requirements: 5.8, 5.10_
-    - DONE. `a_reset_by_build_id_stays_with_the_run_it_has_found` and
+    - DONE. `a_reset_by_build_id_stays_with_the_run_it_has_found`,
+      `a_target_that_waits_for_an_upgrade_keeps_the_run_to_reset` and
       `a_reset_for_the_current_run_alone_needs_its_run_id`.

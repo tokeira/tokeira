@@ -340,9 +340,15 @@ where
         match classify(&result, params) {
             AttemptVerdict::Complete => return Some(ItemOutcome::Complete),
             AttemptVerdict::Retryable if retries < ITEM_RETRY_LIMIT => retries += 1,
-            AttemptVerdict::Retryable | AttemptVerdict::NonRetryable => {
-                return Some(ItemOutcome::Failed);
+            // A call can fail because this node shuts down, and that is no target's end. If
+            // it counted, the last page of a batch could be recorded as finished, and no
+            // other node would go on with it.
+            AttemptVerdict::Retryable => {
+                return pace
+                    .unless_ended(std::future::ready(ItemOutcome::Failed))
+                    .await;
             }
+            AttemptVerdict::NonRetryable => return Some(ItemOutcome::Failed),
         }
     }
 }

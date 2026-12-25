@@ -123,6 +123,25 @@ struct Page {
     next: Option<BatchCursor>,
 }
 
+/// One target of a page, and what this node has learned of it. It is the same item until
+/// the target ends, also after a wait for another node.
+#[derive(Clone)]
+struct Item {
+    target: WorkflowExecutionRef,
+    /// The run that a reset by build ID has found for a target without a run ID, with the
+    /// context of a call for that run ([`BatchJob::send`]).
+    found: Arc<OnceLock<(WorkflowExecutionRef, BatchDispatchContext)>>,
+}
+
+impl From<WorkflowExecutionRef> for Item {
+    fn from(target: WorkflowExecutionRef) -> Self {
+        Self {
+            target,
+            found: Arc::default(),
+        }
+    }
+}
+
 impl BatchJob {
     /// Work the batch from `row` until it ends or this node lets go of it.
     pub(super) async fn run(self, mut row: StoredBatchOperation) {
@@ -172,8 +191,9 @@ impl BatchJob {
                     }
                 }
             };
-            let run = |target, retries| self.run_target(target, retries);
-            let counts = apply_page(&self.pace, page.targets, run).await?;
+            let items = page.targets.into_iter().map(Item::from).collect();
+            let run = |item, retries| self.run_target(item, retries);
+            let counts = apply_page(&self.pace, items, run).await?;
             let mut record = row.record.clone();
             record.completed += counts.completed;
             record.failed += counts.failed;
@@ -297,22 +317,21 @@ impl BatchJob {
     }
 
     /// Bring one target to its end, or find that it has to wait for another node.
-    async fn run_target(&self, target: WorkflowExecutionRef, retries: u32) -> Option<ItemOutcome> {
-        let context = self.context_for(&target);
+    async fn run_target(&self, item: Item, retries: u32) -> Option<ItemOutcome> {
+        let context = self.context_for(&item.target);
         // Hundreds of targets may wait for one node. Looking at them comes before the
         // pace, so that it takes no attempt from the others.
-        let route = self.service.route_batch_target(&context, &target);
+        let route = self.service.route_batch_target(&context, &item.target);
         if let Ok(RouteTarget::Remote { target: owner }) = self.pace.unless_ended(route).await?
             && !self.host.old_nodes.may_ask(&owner)
         {
             return Some(ItemOutcome::Waits { retries });
         }
-        let found = OnceLock::new();
         run_item(
             &self.batch.request.operation_params,
             &self.pace,
             retries,
-            |deadline| self.send(&target, &context, &found, deadline),
+            |deadline| self.send(&item, &context, deadline),
         )
         .await
     }
@@ -350,22 +369,22 @@ impl BatchJob {
         Ok(Some((run, context)))
     }
 
-    /// Make one call for `target`, on the node that owns its workflow at this moment.
+    /// Make one call for `item`, on the node that owns its workflow at this moment.
     /// Ownership may move while a target is retried, so each call looks it up. `None` if
     /// this node may not send any more, or not now.
     ///
-    /// `found` keeps the run that a reset by build ID has found, for every later call:
-    /// v1.32.0's batcher writes it into the target, and derives the request ID from it
-    /// (`service/worker/batcher/activities.go:718-750, 1171-1183 @ v1.32.0`). If the
-    /// answer to a reset is lost, the next call then repeats that reset, and doesn't look
-    /// at the run it made.
+    /// The item keeps the run that a reset by build ID has found, for every later call that
+    /// this node makes: v1.32.0's batcher writes it into the target, and derives the request
+    /// ID from it (`service/worker/batcher/activities.go:718-750, 1171-1183 @ v1.32.0`). If
+    /// the answer to a reset is lost, the next call then repeats that reset, and doesn't
+    /// look at the run it made.
     async fn send(
         &self,
-        target: &WorkflowExecutionRef,
+        item: &Item,
         context: &BatchDispatchContext,
-        found: &OnceLock<(WorkflowExecutionRef, BatchDispatchContext)>,
         deadline: Instant,
     ) -> Option<Result<(), BatchTargetError>> {
+        let Item { target, found } = item;
         if found.get().is_none() {
             match self.find_reset_run(target, context).await {
                 Ok(Some(run)) => {

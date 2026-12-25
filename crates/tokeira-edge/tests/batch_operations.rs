@@ -39,7 +39,7 @@ use tonic::Code;
 use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 use uuid::Uuid;
 
-use cluster::{Cluster, key, listed, queried, signal, signal_with};
+use cluster::{Cluster, Node, key, listed, queried, signal, signal_with};
 use peers::{Messages, Warnings};
 use recording_runtime::{RecordedCall, RecordingRuntime};
 
@@ -813,6 +813,12 @@ async fn a_reset_by_build_id_stays_with_the_run_it_has_found() {
     cluster.reset(&run).await;
     node.runtime.open();
     node.finish().await;
+    assert_one_reset_made_twice(&node, &run).await;
+}
+
+/// The batch `job` on `node` has reset `run` to `blue`, and the second call was the first
+/// one again.
+async fn assert_one_reset_made_twice(node: &Node, run: &WorkflowExecution) {
     assert_eq!(node.progress("job").await, (State::Completed, 1, 1, 0));
     let parts = ["reset", &run.workflow_id, &run.run_id];
     let expected_id = batch_engine::deterministic_request_id("job", &parts);

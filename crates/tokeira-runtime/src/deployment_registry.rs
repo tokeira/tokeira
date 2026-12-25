@@ -3565,8 +3565,8 @@ pub enum RegistryError {
     /// same call can succeed later. A write may or may not have been applied.
     #[error("{0}")]
     StoreUnavailable(String),
-    /// Every database connection of this node was in use, so nothing was read or
-    /// written.
+    /// This node had no database connection to spare. The store call that needed one
+    /// neither read nor wrote. Earlier store calls of the same operation may have.
     #[error(transparent)]
     StoreAtCapacity(#[from] PersistenceCapacityExhausted),
     #[error("invalid worker deployment argument: {0}")]

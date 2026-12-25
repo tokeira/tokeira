@@ -227,7 +227,8 @@ names a run: the second call keeps to that run
 The batcher writes that run into its target, so a repeated attempt and the request ID have it
 too. In Tokeira the node that works the batch does the same. Before the first call for such a
 target it reads the run and its point from the store (`BatchJob::find_reset_run`), and sends
-the run with the target, to the workflow's owner too. Without that, the attempt after a lost
+the run with the target, to the workflow's owner too. It keeps the run until the target ends,
+also while the target waits for another node. Without that, the attempt after a lost
 answer would look for the point on the run that the first one made. This costs one more read
 of the run for each target that names no run. With `current_run_only` nothing is looked up:
 the owner refuses such a target after the point's own checks.
@@ -347,6 +348,11 @@ signal once. `1.32.0` resumes from the last page in its heartbeat in the same wa
 
 A write to the record that gets no answer is read back before it is tried again, so a
 page is never counted twice.
+
+A node that shuts down writes no end for a batch that isn't done. It gives up the page and
+releases the lease, and the record still says that the batch runs. A call may fail because
+of the shutdown itself, so a failure after it doesn't count, even if it was the target's last
+attempt.
 
 A count or a list that fails is repeated with the waits of `1.32.0`'s batch activity, 10
 seconds and then 1.7 times as long each, up to 5 minutes, without end
@@ -915,7 +921,8 @@ between that reach a node which doesn't know them, and any point at which the ba
 the page's counts equal the reference: an item is complete if its first non-retryable
 outcome within 51 attempts is Ok or NotFound, failed otherwise; calls that a node doesn't
 know count for nothing; the two counts add up to the number of items; and a page in which
-any item was given up counts for nothing.
+any item was given up counts for nothing. An item is given up if the batch ends here before
+the item does, or before its last attempt fails.
 
 **Validates: Requirements 5.1–5.6, 16.3, 17.9, 17.21**
 

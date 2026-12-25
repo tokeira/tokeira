@@ -1,5 +1,5 @@
 kind: changed
-body: While the database is away, a worker deployment call answers RESOURCE_EXHAUSTED and asks its caller to try again later, as in v1.32.0. It used to answer FAILED_PRECONDITION.
+body: While the database is away, worker deployment calls answer RESOURCE_EXHAUSTED, as in v1.32.0, and not FAILED_PRECONDITION. Only a compute configuration's check answers UNAVAILABLE.
 time: 2026-12-25T18:00:00+00:00
 custom:
     Slice: 6f0e2b71-9c3d-4a58-8d17-52ab94c7e30f

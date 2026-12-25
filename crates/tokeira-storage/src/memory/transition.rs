@@ -285,7 +285,7 @@ pub(super) fn write(
     // same lock protects state and derived intent from partial observation.
     match workflow_dispatch {
         Some(row) => {
-            store.workflow_dispatch.insert(run_key, row);
+            store.workflow_dispatch.insert(row);
         }
         None => {
             store.workflow_dispatch.remove(&run_key);

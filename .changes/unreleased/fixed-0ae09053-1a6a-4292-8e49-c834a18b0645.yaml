@@ -1,0 +1,5 @@
+kind: fixed
+body: An in-memory server with many waiting workflow tasks or timers goes on finishing work. Before, each search for work that was ready held up every other request.
+time: 2026-12-25T14:07:47+00:00
+custom:
+    Slice: 0ae09053-1a6a-4292-8e49-c834a18b0645

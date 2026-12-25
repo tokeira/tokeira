@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 
 pub(crate) fn lookup_digest(domain: &[u8], value: Option<&str>) -> String {
+    #[cfg(test)]
+    crate::read_work::digest();
     let mut digest = Sha256::new();
     digest.update(b"tokeira-workflow-dispatch-v1\0");
     digest.update((domain.len() as u64).to_be_bytes());

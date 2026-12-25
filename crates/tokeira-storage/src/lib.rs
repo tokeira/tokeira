@@ -57,6 +57,8 @@ mod preservation_property_tests;
 #[cfg(test)]
 mod projection_accumulator_oracle;
 pub mod read_probe;
+#[cfg(test)]
+mod read_work;
 pub mod recovery_index;
 pub mod schema_contract;
 pub mod signals;

@@ -27,7 +27,7 @@ use std::{
 
 use anyhow::Result;
 use async_trait::async_trait;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, PrimitiveDateTime};
 use tokeira_kernel::{BasicKernel, LoadedRun, ReplayContext, TimerOp, Transition, WorkflowState};
 use tokeira_types::{
     ExecutionRef, GenerationCounter, NamespaceId, QueueKey, RequestId, RunId, RunKey, ShardEpoch,
@@ -46,6 +46,7 @@ use tokeira_types::ExecutionStatus;
 mod activity_repair;
 #[cfg(test)]
 mod close_batch_tests;
+mod dispatch_rows;
 mod outbound;
 #[cfg(test)]
 mod outbound_tests;
@@ -188,7 +189,7 @@ struct StoreState {
     retained_runs: HashMap<RunKey, Vec<u8>>,
     outbound_upgrade: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
     /// Updated under the run-write lock; snapshots rebuild this derived view.
-    workflow_dispatch: HashMap<RunKey, WorkflowDispatchRow>,
+    workflow_dispatch: dispatch_rows::WorkflowDispatchRows,
     /// Reconstructible source operations, maintained with every run write.
     outbound_operations: BTreeMap<tokeira_kernel::OperationKey, crate::OperationRow>,
     /// Immutable close obligations; retirement is durable and never reconstructed.
@@ -678,7 +679,7 @@ impl InMemoryStore {
     pub async fn permute_host_maps(&self, reverse: bool) {
         let mut state = self.inner.lock().await;
         permute_map(&mut state.runs, reverse);
-        permute_map(&mut state.workflow_dispatch, reverse);
+        state.workflow_dispatch.permute(reverse);
         permute_map(&mut state.activity_dispatch, reverse);
         permute_map(&mut state.history, reverse);
     }
@@ -960,7 +961,7 @@ impl InMemoryStore {
                     run.workflow_id.0.as_bytes(),
                     Self::effective_shard_count(&state),
                 );
-                derive_workflow_dispatch(run, home).map(|row| (run.run_key, row))
+                derive_workflow_dispatch(run, home)
             })
             .collect();
         let outbound_ready = outbound_upgrade::ready(&state);
@@ -1394,7 +1395,7 @@ impl SnapshotDoc {
             execution_index: self.execution_index.into_iter().collect(),
             runs: self.runs.into_iter().collect(),
             retained_runs: self.retained_runs.into_iter().collect(),
-            workflow_dispatch: HashMap::new(),
+            workflow_dispatch: Default::default(),
             outbound_operations: BTreeMap::new(),
             outbound_intents: self.outbound_intents.into_iter().collect(),
             preparations: self.preparations.into_iter().collect(),
@@ -2516,7 +2517,7 @@ impl RunRepository for InMemoryStore {
         model.delete(1);
         store.commit_bulk_transaction(&model);
         if let Some(row) = dispatch {
-            store.workflow_dispatch.insert(successor_run_key, row);
+            store.workflow_dispatch.insert(row);
         } else {
             store.workflow_dispatch.remove(&successor_run_key);
         }
@@ -2583,7 +2584,7 @@ impl RunRepository for InMemoryStore {
         };
         if let Some(row) = row {
             row.validate()?;
-            store.workflow_dispatch.insert(run_key, row);
+            store.workflow_dispatch.insert(row);
         } else {
             store.workflow_dispatch.remove(&run_key);
         }
@@ -2865,13 +2866,7 @@ impl RunRepository for InMemoryStore {
         limit: std::num::NonZeroU32,
     ) -> Result<WorkflowDispatchPage> {
         let store = self.inner.lock().await;
-        let page = workflow_dispatch_page_with_keys(
-            &store,
-            range,
-            after,
-            limit,
-            WorkflowDispatchRow::lookup_keys,
-        );
+        let page = store.workflow_dispatch.queue_page(range, after, limit);
         #[cfg(feature = "test-support")]
         store.observe_runs(page.candidates.iter().map(|row| row.incarnation.run_key));
         Ok(page)
@@ -2884,15 +2879,7 @@ impl RunRepository for InMemoryStore {
         limit: std::num::NonZeroU32,
     ) -> Result<Vec<RunKey>> {
         let store = self.inner.lock().await;
-        let mut keys: Vec<_> = store
-            .workflow_dispatch
-            .values()
-            .filter(|row| row.execution_home == home)
-            .map(|row| row.incarnation.run_key)
-            .filter(|key| after.is_none_or(|position| *key > position))
-            .collect();
-        keys.sort_unstable();
-        keys.truncate(limit.get() as usize);
+        let keys = store.workflow_dispatch.home_page(home, after, limit);
         #[cfg(feature = "test-support")]
         store.observe_runs(keys.iter().copied());
         Ok(keys)
@@ -2904,26 +2891,11 @@ impl RunRepository for InMemoryStore {
         after: Option<RunKey>,
         limit: std::num::NonZeroU32,
     ) -> Result<crate::StickyWorkflowDispatchPage> {
-        let limit = limit.get().min(crate::STICKY_WORKFLOW_PAGE_LIMIT) as usize;
         let store = self.inner.lock().await;
-        let mut candidates: Vec<_> = store
-            .workflow_dispatch
-            .values()
-            .filter(|row| {
-                row.execution_home == home
-                    && row.sticky
-                    && after.is_none_or(|key| row.incarnation.run_key > key)
-            })
-            .collect();
-        candidates.sort_unstable_by_key(|row| row.incarnation.run_key);
-        candidates.truncate(limit);
+        let page = store.workflow_dispatch.sticky_page(home, after, limit);
         #[cfg(feature = "test-support")]
-        store.observe_runs(candidates.iter().map(|row| row.incarnation.run_key));
-        Ok(crate::StickyWorkflowDispatchPage {
-            last_examined: candidates.last().map(|row| row.incarnation.run_key),
-            exhausted: candidates.len() < limit,
-            candidates: candidates.into_iter().cloned().collect(),
-        })
+        store.observe_runs(page.candidates.iter().map(|row| row.incarnation.run_key));
+        Ok(page)
     }
 
     async fn list_dispatchable_workflow_tasks(
@@ -3352,24 +3324,41 @@ impl RunRepository for InMemoryStore {
         limit: usize,
     ) -> Result<Vec<DueTimer>> {
         let store = self.inner.lock().await;
-        let key = |timer: &DueTimer| (timer.fire_at, timer.run_key, timer.timer_id.clone());
-        let mut due = store
+        let shard = shard_uuid(shard_id);
+        let from = after.map_or_else(
+            || {
+                Bound::Included(TimerPosition {
+                    shard,
+                    fire_at: PrimitiveDateTime::MIN.assume_utc(),
+                    run_key: RunKey(uuid::Uuid::nil()),
+                    timer_id: String::new(),
+                })
+            },
+            |after| {
+                Bound::Excluded(TimerPosition {
+                    shard,
+                    fire_at: after.fire_at,
+                    run_key: after.run_key,
+                    timer_id: after.timer_id.clone(),
+                })
+            },
+        );
+        // The map's own order is the DSQL listing's (`timer_bucket`'s primary
+        // key), so a cursor resumes the same way in both stores. The timer
+        // scanner reads this at least five times a second under the store's one
+        // lock, so it stops at the first timer that isn't due, however many wait.
+        let due = store
             .timer_bucket
-            .iter()
-            .filter(|(position, timer)| {
-                position.shard == shard_uuid(shard_id) && timer.fire_at <= now
-            })
+            .range((from, Bound::Unbounded))
+            .inspect(|_| dispatch_rows::look_at_row())
+            .take_while(|(position, _)| position.shard == shard && position.fire_at <= now)
+            .take(limit)
             .map(|(position, timer)| DueTimer {
                 run_key: position.run_key,
                 timer_id: timer.timer_id.clone(),
                 fire_at: timer.fire_at,
             })
-            .filter(|timer| after.is_none_or(|after| key(timer) > key(after)))
             .collect::<Vec<_>>();
-        // The DSQL listing's order (`timer_bucket`'s primary key after
-        // `shard_id`), so a cursor resumes the same way in both stores.
-        due.sort_by_key(key);
-        due.truncate(limit);
         #[cfg(feature = "test-support")]
         store.observe_runs(due.iter().map(|timer| timer.run_key));
         Ok(due)
@@ -3785,36 +3774,6 @@ fn partition_for(run_key: RunKey) -> u32 {
     (raw as u32) % 16
 }
 
-fn workflow_dispatch_page_with_keys(
-    store: &StoreState,
-    range: &WorkflowDiscoveryRange,
-    after: Option<WorkflowDispatchPosition>,
-    limit: std::num::NonZeroU32,
-    row_keys: impl Fn(&WorkflowDispatchRow) -> [String; 3],
-) -> WorkflowDispatchPage {
-    let keys = range.lookup_keys();
-    let (mode, _, _) = range.routing.coordinates();
-    let mut rows: Vec<_> = store
-        .workflow_dispatch
-        .values()
-        .filter(|row| {
-            !row.sticky
-                && row.namespace_id == range.namespace_id
-                && row.routing.coordinates().0 == mode
-                && row_keys(row) == keys
-                && after.is_none_or(|position| row.position() > position)
-        })
-        .cloned()
-        .collect();
-    rows.sort_by_key(WorkflowDispatchRow::position);
-    rows.truncate(limit.get() as usize);
-    WorkflowDispatchPage {
-        last_examined: rows.last().map(WorkflowDispatchRow::position),
-        exhausted: rows.len() < limit.get() as usize,
-        candidates: rows,
-    }
-}
-
 /// The run's history rows as DSQL stores them: one per commit that recorded
 /// events, which is one transition-audit record with events.
 fn history_rows(store: &StoreState, run_key: RunKey) -> usize {
@@ -3836,6 +3795,8 @@ fn principals_len(principals: &[Option<tokeira_types::EventPrincipal>]) -> Resul
     }
 }
 
+#[cfg(test)]
+mod bounded_read_tests;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]

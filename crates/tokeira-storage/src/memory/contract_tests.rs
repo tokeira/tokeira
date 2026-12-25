@@ -113,8 +113,8 @@ impl ContractBackend for InMemoryStore {
             "workflow_dispatch",
             store
                 .workflow_dispatch
-                .iter()
-                .filter(|(key, _)| scope.contains(**key))
+                .values()
+                .filter(|row| scope.contains(row.incarnation.run_key))
         );
         capture!(
             "backlog",

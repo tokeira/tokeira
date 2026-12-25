@@ -30,7 +30,7 @@ fn runtime() -> tokio::runtime::Runtime {
 
 /// An idle reservoir holding one connection for each `(age, idle)`, added in
 /// order, so the last is on top. Returns each connection's id and server side.
-async fn holding(
+pub(super) async fn holding(
     server: &FakeServer,
     connections: &[(StdDuration, StdDuration)],
 ) -> (Reservoir, Vec<(u64, Arc<Wire>)>) {

@@ -2038,6 +2038,8 @@ fn to_std(value: time::Duration, fallback: StdDuration) -> StdDuration {
 }
 
 #[cfg(test)]
+mod dropped_call_tests;
+#[cfg(test)]
 mod fake_server;
 #[cfg(test)]
 mod fleet_tests;

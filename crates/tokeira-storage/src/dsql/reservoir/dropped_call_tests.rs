@@ -1,0 +1,179 @@
+//! Repository calls that end in the middle of a statement: who gets their
+//! connection next, and what is left of what they were writing.
+//!
+//! Each test runs one call of the run repository on a pool of one connection,
+//! whose server holds the call's statement until the test says how it ends. The
+//! clock is paused only while a caller or the settler waits for its limit.
+
+use tokeira_types::{Memo, Payloads};
+use tokio::task::JoinHandle;
+
+use super::{
+    fake_server::{Column, FakeServer, Wire},
+    liveness_tests::holding,
+    *,
+};
+use crate::{
+    ConnectionDirector, CurrentExecutionConflictPolicy, DbClass, PairCommitResult, RunRepository,
+    WriteFence,
+    atomic_successors_test_support::{pair, start},
+    dsql::{DsqlConnectionDirector, DsqlPermit, DsqlRunRepository},
+};
+
+/// A run repository on a pool of one connection.
+struct Store {
+    director: Arc<DsqlConnectionDirector>,
+    repository: Arc<DsqlRunRepository>,
+    wire: Arc<Wire>,
+}
+
+impl Store {
+    async fn start() -> Self {
+        let server = FakeServer::start().await;
+        let (reservoir, wires) = holding(&server, &[(StdDuration::ZERO, StdDuration::ZERO)]).await;
+        let director = Arc::new(DsqlConnectionDirector::start(reservoir).unwrap());
+        let repository = DsqlRunRepository::new(
+            Arc::clone(&director),
+            1,
+            1,
+            CurrentExecutionConflictPolicy::Reject,
+            time::Duration::seconds(30),
+        )
+        .unwrap();
+        Self {
+            director,
+            repository: Arc::new(repository),
+            wire: Arc::clone(&wires[0].1),
+        }
+    }
+
+    async fn acquire(&self) -> anyhow::Result<DsqlPermit> {
+        ConnectionDirector::acquire(&*self.director, DbClass::Read).await
+    }
+
+    /// Drop `call` once the server has its statement `text` and hasn't run it.
+    async fn drop_at<T: std::fmt::Debug>(&self, text: &'static str, call: Call<T>) {
+        self.wire.hold_at_statement(text);
+        let call = call(Arc::clone(&self.repository));
+        self.wire.reply_held().await;
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+    }
+
+    /// No caller gets the connection while the server is busy with the dropped
+    /// statement. The next one gets it once the server has answered and the
+    /// transaction is over.
+    async fn assert_free_only_once_settled(&self, case: &str) {
+        tokio::time::pause();
+        let early = self.acquire().await;
+        tokio::time::resume();
+        assert!(early.is_err(), "{case}: handed out in mid-statement");
+
+        self.wire.release();
+        let next = self.acquire().await;
+        assert!(next.is_ok(), "{case}: {:?}", next.err());
+        assert!(!self.wire.in_transaction(), "{case}");
+        assert!(self.wire.rollbacks() >= 1, "{case}");
+    }
+
+    /// Nobody gets the connection any more, and its place is free.
+    async fn assert_retired(&self, case: &str) {
+        tokio::time::pause();
+        let next = self.acquire().await;
+        tokio::time::resume();
+        assert!(next.is_err(), "{case}: handed out broken");
+        assert_eq!(self.director.reservoir_for_tests().live_count(), 0);
+    }
+}
+
+type Call<T> = Box<dyn FnOnce(Arc<DsqlRunRepository>) -> JoinHandle<anyhow::Result<T>>>;
+
+/// A continued run and its successor, with the two runs, on a store whose
+/// server knows the first.
+fn continued_run(store: &Store) -> ([uuid::Uuid; 2], Call<PairCommitResult>) {
+    let state = start().next_state;
+    let (closing, successor) = pair(&state, 0, Payloads::default(), Memo::default(), None);
+    let (run, next) = (state.run_key, successor.next_state.run_key);
+    let mut hot_row = vec![Column::Null; 5];
+    hot_row[0] = Column::Int8(i64::try_from(closing.expected_seq.0).unwrap());
+    let wire = &store.wire;
+    wire.answer("SELECT transition_seq, history_size_bytes", hot_row);
+    let claim = "SELECT generation FROM run_creation_claim";
+    wire.answer(claim, vec![Column::Uuid(next.0)]);
+    let pointer = "SELECT run_key FROM current_execution";
+    wire.answer(pointer, vec![Column::Uuid(run.0)]);
+    let commit: Call<_> = Box::new(move |repository| {
+        tokio::spawn(async move {
+            let fence = WriteFence::Unfenced;
+            let commit = repository.commit_transition_pair(run, closing, next, successor, fence);
+            commit.await
+        })
+    });
+    ([run.0, next.0], commit)
+}
+
+#[tokio::test]
+async fn a_pair_dropped_between_its_two_runs_leaves_neither() {
+    let store = Store::start().await;
+    let (_, commit) = continued_run(&store);
+    store.drop_at("INSERT INTO workflow_hot", commit).await;
+    store.assert_free_only_once_settled("mid-write").await;
+    assert!(store.wire.committed_runs().is_empty());
+}
+
+/// How a `COMMIT` ends whose caller is gone.
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    /// The server runs it and answers.
+    Answered,
+    /// The server closes the connection without running it.
+    NeverRun,
+    /// The settler closes the connection at its limit; the server runs the
+    /// `COMMIT` later.
+    RunTooLate,
+}
+
+/// Nobody learns the outcome of such a `COMMIT`, so the server alone decides
+/// it, for both runs at once. Settling must not change it.
+#[tokio::test]
+async fn a_pair_dropped_in_its_commit_leaves_both_runs_or_neither() {
+    for ending in [Ending::Answered, Ending::NeverRun, Ending::RunTooLate] {
+        let store = Store::start().await;
+        let (runs, commit) = continued_run(&store);
+        store.drop_at("COMMIT", commit).await;
+        let case = format!("{ending:?}");
+        let expected = match ending {
+            Ending::Answered => {
+                store.assert_free_only_once_settled(&case).await;
+                runs.to_vec()
+            }
+            Ending::NeverRun => {
+                store.wire.close();
+                store.wire.ended().await;
+                store.assert_retired(&case).await;
+                Vec::new()
+            }
+            Ending::RunTooLate => {
+                tokio::time::pause();
+                let live = store.director.reservoir_for_tests().live();
+                let closed = async {
+                    while live.count() > 0 {
+                        let changed = live.held_changed();
+                        tokio::pin!(changed);
+                        changed.as_mut().enable();
+                        if live.count() > 0 {
+                            changed.await;
+                        }
+                    }
+                };
+                let closed = tokio::time::timeout(SETTLE_TIMEOUT * 2, closed).await;
+                tokio::time::resume();
+                assert!(closed.is_ok(), "{case}: the connection was never closed");
+                store.wire.release();
+                store.wire.ended().await;
+                runs.to_vec()
+            }
+        };
+        assert_eq!(store.wire.committed_runs(), expected, "{case}");
+    }
+}

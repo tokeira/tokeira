@@ -152,13 +152,15 @@ The ledger starts at nine tenths of DSQL's published rate and burst: 90 connecti
 
 **Out of reach.** A node that cannot reach the table, after the SDK's own retries, admits through a process-local limiter at its share of the fleet's pace, within its last allocation, and charges the rate item for what it opened once the table answers. `tokeira_dsql_connection_ledger_unreachable` reads one meanwhile. A write that the table refuses because another node is being taken out of the same item is sent again, up to five times in all, with short random pauses, before it counts as a failure. A node that has never read the table starts and opens no connection until the table answers, and warns once, naming the table.
 
-**A wrong count.** Two rare faults leave connections allocated to no node. A process can be killed between allocating connections and recording them in its entry: a running node then loses what it was adding, and a starting node its whole fair share, which for a sole node is the whole ceiling. Or the answer to an update is lost, and the SDK sends the update again though it had applied. A release sent twice errs the other way, and the fleet may go above its ceiling. The engine doesn't correct the count itself. The fault shows when `tokeira_dsql_node_connection_allocation` stays below `tokeira_dsql_node_connection_fair_share` on a node, though the allocations of all nodes come to less than `tokeira_dsql_fleet_connection_ceiling`. Deleting the count item corrects it, best while no node starts or stops:
+**A wrong count.** Two rare faults leave connections allocated to no node. A process can be killed between allocating connections and recording them in its entry: a running node then loses what it was adding, and a starting node its whole fair share, which for a sole node is the whole ceiling. Or the answer to an update is lost, and the SDK sends the update again though it had applied. A release sent twice errs the other way, and the fleet may go above its ceiling.
 
-```bash
-aws dynamodb delete-item --table-name <table> --key '{"pk": {"S": "dsql_connect_count#<endpoint>"}}'
-```
+The fleet corrects both by itself. At every refresh each node compares the free connections in the count item with the nodes' entries, from the read it makes anyway. A difference also shows for a few milliseconds whenever a node changes its allocation, so a node waits until several refreshes agree. Then it corrects the count, and other nodes that found the same are refused.
 
-The next refresh creates the item again from the nodes' entries, with the ceiling at nine tenths of the limit. No connection in use is closed.
+- While allocations rest, that takes 3 to 5 refreshes: 3 to 5 seconds in a fleet of up to 200 nodes. A sole node whose first allocation was lost opens no connection until then.
+- While allocations change all the time, it takes up to about a minute, at most a minute and a half in simulations of 50 nodes.
+- What a killed node had just allocated comes back once its entry has lapsed too, 30 seconds or more later. So a node that starts after a sole node was killed at its start may wait about 33 seconds for its first connection.
+
+A correction holds nothing else up, and how long it takes doesn't depend on the stored data. While the count is right, comparing it costs no DynamoDB call. The node that corrects it logs `corrected the fleet's count of unallocated DSQL connections` with the difference: above zero, connections came back; below zero, the count held too many. An operator has nothing to do.
 
 The acquisition order is:
 

@@ -522,7 +522,7 @@ the same connections would be released twice. `spec/tla/51_connection_allocation
 the counterexample.
 
 A node allocates before it writes its entry, when it registers and when it grows. A node that stops ends both
-writes first. Two rare faults still leave `unallocated` wrong (Decision 6):
+writes first. Two rare faults still make `unallocated` wrong:
 
 - **A process is killed between the two writes.** What it had just allocated is in no entry, so no node can use
   it and no sweep returns it. For a running node that is what it was adding. For a starting node it is its
@@ -534,11 +534,64 @@ writes first. Two rare faults still leave `unallocated` wrong (Decision 6):
   are lost in the same way. A release that applies twice makes `unallocated` too high, and the fleet may go
   above its ceiling by as much.
 
-Nothing in the engine corrects this. The ceiling's recovery doesn't, because every change of the ceiling moves
-`ceiling` and `unallocated` by the same amount. The fault shows when `unallocated` and the allocations of all
-entries don't come to the ceiling. An operator corrects it by deleting the count item: the next refresh creates
-it again from the entries (see *Data Models*), with the ceiling at its target. No connection in use is closed.
-It is best done while no node starts or stops, because an allocation under way at that moment is missed.
+A node that lowers its entry while the count item is missing has the same effect: the recreated item already
+counts what it lowered, and the node then raises its entry again. Removing an entry is safe, because its
+transaction is refused while there is no count item.
+
+**Correcting a wrong count** (5.11). `unallocated` and the allocations of all entries should come to the
+ceiling. Each refresh compares them, from the read it makes anyway. Above zero, the difference is connections
+missing: allocated to no node. Below zero, it is connections counted twice.
+
+One look proves nothing, because connections also seem to be missing for the few milliseconds that a node is
+between its two writes. A node therefore corrects a difference once it has seen enough of them:
+
+| What its refreshes saw | How many | Why that is enough |
+| --- | --- | --- |
+| The difference, while no allocation changed and every node renewed its entry in between | 3 in a row | A node renews its entry after each change, with the new allocation. So at the middle look no node was between its two writes |
+| Connections missing, while allocations change | 31 in a row | They span a lapse. A node that stalled between its two writes has been swept by then |
+| Connections counted twice, while allocations change | 5 of 31 | A node between its two writes only takes from the count, so it can hide this error but never looks like it. Only a read that caught a change halfway does, which is rare |
+
+A refresh that finds a lapsed entry sweeps it and compares nothing. The looks start again when the ceiling
+changes.
+
+The correction is one update of the count item. It adds the smallest difference of those looks to `unallocated`
+and moves `ceiling_at_us` on, on the condition that `ceiling_at_us` is what every look read.
+
+- **It applies once**, though several nodes find the error at about the same time. The first moves
+  `ceiling_at_us`, so the others are refused, and so is the SDK's second try after a lost answer. A condition on
+  `unallocated` would not do: later allocations can bring it back to the value that a slower node read.
+- **A node assumes only this between its read and its write.** The other nodes may allocate, release and sweep
+  meanwhile. Each of these changes `unallocated` and the allocations alike, and leaves the error as it was.
+- **It can be wrong only for a while.** A node that stalls while it releases, or while it registers again, may
+  finish after the correction. That leaves a difference like any other, and the next looks correct it.
+
+How long a wrong count lasts, and what that means:
+
+- **When allocations rest: 3 to 5 refreshes**, so 3 to 5 seconds up to 200 nodes. A sole node whose first
+  allocation was lost opens no connection until then.
+- **When every node changes its allocation all the time: a minute, at most a minute and a half.** These are the
+  longest of 20 simulated runs each, over real `Ledger`s whose use changes three times in two seconds:
+
+  | 50 connections | A call takes | 3 nodes | 20 nodes | 50 nodes |
+  | --- | --- | --- | --- | --- |
+  | Counted twice | 2 to 10 ms | 5 s | 8 s | 16 s |
+  | Counted twice | 2 to 40 ms | 9 s | 16 s | 25 s |
+  | Counted twice | 40 to 120 ms | 10 s | 26 s | 60 s |
+  | Missing | 2 to 10 ms | 24 s | 61 s | 61 s |
+  | Missing | 2 to 40 ms | 11 s | 64 s | 92 s |
+  | Missing | 40 to 120 ms | 31 s | 76 s | 73 s |
+
+  Missing connections can take two or three rounds of 31 looks, because one read that caught a change halfway
+  makes the correction too small or starts the looks again. Only a fleet in which changes hide the error from
+  more than 26 of 31 looks could go on counting connections twice for longer.
+- **A killed node's entry adds the time until it lapses**, 30 seconds or more, because until then the node may
+  only be stalled. So a node that starts after a sole node was killed at its start waits about 33 seconds.
+- Nothing that serves stops for a correction, and no start, stop or request waits for one. The time does not
+  grow with stored data; above 200 nodes it grows as the refresh interval does.
+
+A count that is right costs nothing more to compare, however many nodes there are. A wrong one costs one update,
+and at most one refused update from each other node. The ceiling's next rise can come up to a minute later. The
+correcting node logs one line with the difference. An operator has nothing to do.
 
 The table refuses an update that meets a sweep's transaction on the same item, and the SDK doesn't send it
 again. The store does: it sends the update up to five times in all, with growing random pauses that come to
@@ -1066,7 +1119,7 @@ A lapsed entry counts like any other: the sweep that removes it returns its allo
 | `limit` | N | Cluster connection limit in use |
 | `limit_source` | S | `cluster`, `account` or `default` |
 | `ceiling` | N | Fleet ceiling |
-| `ceiling_at_us` | N | When the ceiling last changed |
+| `ceiling_at_us` | N | When the ceiling last changed, or `unallocated` was last corrected |
 | `last_53300_us` | N | The latest count refusal, for recovery |
 | `unallocated` | N | The ceiling less every node's allocation; negative only after the ceiling fell |
 | `short_until_us` | N | A node below its fair share wants connections allocated until then |
@@ -1082,7 +1135,7 @@ of 1,000 nodes puts about 16 entries in each, about 1 KB.
 | Item | Writes a second, at most | Why it is bounded |
 | --- | --- | --- |
 | Rate item | learned rate × 4 attempts (360) + pauses, steps, levels | Admissions are paced by the rate itself |
-| Count item | nodes ÷ refresh interval (200) + ceiling and limit changes | Each node changes its allocation at most once a refresh |
+| Count item | nodes ÷ refresh interval (200) + ceiling and limit changes; twice that in the one refresh that corrects a wrong count | Each node changes its allocation, and sends a correction, at most once a refresh |
 | Each shard item | (nodes ÷ 64) ÷ refresh interval | Renewals only |
 
 The refresh interval is `max(1 s, nodes ÷ 200 s)`, so the count item's writes stay at 200 a second however
@@ -1119,6 +1172,7 @@ large the fleet. Each node reads all 66 items in one `BatchGetItem` per refresh.
 | `NODE_SHARDS` | 64 | Shard items stay about 1 KB up to 1,000 nodes |
 | `REFRESH_INTERVAL` | `max(1 s, nodes ÷ 200 s)` | Requirement 5.9 |
 | `LAPSE` | `max(30 s, 3 refreshes)` | A paused process is not taken for dead |
+| `STEADY_LOOKS`, `MOVING_LOOKS`, `DOUBLED_LOOKS` | 3, 31, 5 | The refreshes that tell a wrong count from a change under way (see *Allocations*) |
 | `PEAK_WINDOW` | 60 s | Longer than a burst of work; shorter than a shift in load |
 | `LIFETIME` | 50 min | Requirement 9.1 |
 | `GUARD_WINDOW`, hand-out age | 45 s; 54 min 15 s | Requirement 9.4 |
@@ -1220,7 +1274,7 @@ differ by however many the first received alone.
 *For any* sequence of growths, releases, lapses and ceiling changes:
 
 - `unallocated` SHALL equal the ceiling less the sum of the entries' allocations, less any allocation lost to
-  a process that ended between allocating and recording its allocation;
+  a process that ended between allocating and recording its allocation, and not yet corrected;
 - no node SHALL hold more than its allocation;
 - while `unallocated ≥ 0`, the sum of held connections SHALL NOT exceed the ceiling.
 
@@ -1413,6 +1467,14 @@ are open: ready, in use, being pinged or being settled.
 
 **Validates: Requirements 12.3, 12.12**
 
+### Property 29: A wrong count is corrected once
+
+*For any* allocations, and any difference between the ceiling and what `unallocated` and the allocations come
+to, no node SHALL correct the count before its third look, exactly one of the corrections that the nodes send
+SHALL apply, whatever allocations and releases come between them, and the count SHALL then add up.
+
+**Validates: Requirement 5.11**
+
 ## Error Handling
 
 | Condition | What happens | Operator sees |
@@ -1426,6 +1488,7 @@ are open: ready, in use, being pinged or being settled.
 | `TransactionCanceledException` while sweeping a lapse | Left to the next refresh | Nothing |
 | `TransactionCanceledException` while a node leaves | As the reason for the entry says (see *The ledger*): done, or asked again up to six times | One warning if the entry stays |
 | `TransactionConflictException` on an update | Sent again, up to five times in all; then a store failure | Nothing, unless every try is refused |
+| `unallocated` and the allocations don't come to the ceiling | Corrected once enough refreshes agree (see *Allocations*) | One log line with the difference |
 | DSQL `53400` | Fleet pause, unless one is under way; the level may rise, at most once a second | Refusal counter; pause counter; one log line on a level change |
 | DSQL `53300` | Fleet pause, unless one is under way; the ceiling may fall | Refusal counter; one log line on a ceiling change |
 | Connect timeout, DNS lookup failure or other error before DSQL answers | The attempt fails; its place in the live count is freed. Never reported as a refusal | Existing refill error metrics |
@@ -1536,10 +1599,10 @@ are open: ready, in use, being pinged or being settled.
    because every new behaviour (rotation, liveness, settling, demand) is needed on both paths.
 6. **Allocations count what was allocated, not the connections held.** The count is exact as long as every
    allocation reaches its node's entry and every answer arrives. A process killed between allocating and
-   recording loses what it was allocating, up to a starting node's whole fair share. That errs safe for the
-   cluster's limit, but the fleet can't use those connections. A lost answer can lose connections too, or give
-   the fleet too many. The ceiling's recovery returns nothing, because it moves the ceiling and `unallocated`
-   alike. An operator corrects the count by deleting the count item (see *Allocations*).
+   recording loses what it was allocating, up to a starting node's whole fair share. A lost answer can lose
+   connections too, or give the fleet too many. The refreshes correct both (see *Allocations*). The alternative
+   is one transaction for both writes, which the SDK can send again safely. But then every allocation would be a
+   transaction on the one item that all nodes write, and DynamoDB refuses transactions that meet.
 7. **sqlx's statement cache stays at its default of 100 per connection.** The engine has about 320 distinct
    statements, so even a busy connection prepares some again. A cache that holds all of them costs memory
    on every connection, which the process limits then trade against the connection count. The live tests

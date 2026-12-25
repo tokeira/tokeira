@@ -22,7 +22,7 @@ use tokio::time::Instant;
 use super::{
     item::{Effect, Update},
     policy::{
-        count::{EntryUpdate, NodeEntry, NodeUse, Sweep, plan_release, shard_of},
+        count::{EntryUpdate, NodeEntry, NodeUse, Sweep, plan_allocate, plan_release, shard_of},
         rate::{NodeId, RateField},
     },
     store::{CONFLICT_ATTEMPTS, DynamoDbLedgerStore, LedgerStore, Swept},
@@ -187,6 +187,20 @@ async fn an_update_that_meets_a_transaction_is_sent_again() {
     assert!(store.update_entry(renewal()).await.unwrap());
     assert!(!store.update_entry(renewal()).await.unwrap());
     assert_eq!(table.requests().len(), 9);
+}
+
+/// The client sends an update again when its answer is lost. If the first had
+/// applied, the second may fail its condition, and the node hears only that.
+#[tokio::test(start_paused = true)]
+async fn an_allocation_whose_answer_is_lost_may_come_back_as_refused() {
+    let (_, body) = failure("InternalServerError", "");
+    let refused = failure("ConditionalCheckFailedException", "");
+    let table = Table::answering([(500, body), refused]);
+    let written = table.store().update_count(&plan_allocate(4)).await.unwrap();
+    assert!(!written.applied);
+    let requests = table.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
 }
 
 #[tokio::test(start_paused = true)]

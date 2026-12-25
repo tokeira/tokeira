@@ -10,10 +10,10 @@ use super::{
         LocalAdmission, LocalLedger,
         count::{
             CountField, CountItem, Decision, EntryUpdate, Fleet, LimitInUse, LimitSource, Mark,
-            NodeEntry, NodeUse, PUBLISHED_LIMIT, ShardItem, Sweep, ceiling_target, decide,
-            fair_share, item_writes, mark_until_us, plan_allocate, plan_ceiling_recovery,
-            plan_count_refusal, plan_create, plan_limit, plan_mark, plan_release, plan_sweeps,
-            refresh_interval_us,
+            Miscount, NodeEntry, NodeUse, PUBLISHED_LIMIT, STEADY_LOOKS, ShardItem, Sweep,
+            ceiling_target, decide, fair_share, item_writes, mark_until_us, plan_allocate,
+            plan_ceiling_recovery, plan_count_refusal, plan_create, plan_limit, plan_mark,
+            plan_release, plan_sweeps, refresh_interval_us,
         },
         rate::{
             ADMISSION_ATTEMPTS, AdmissionPlan, Booking, FIRST_STEP, FLOOR_BURST, FLOOR_RATE,
@@ -1464,6 +1464,60 @@ proptest! {
         prop_assert_eq!(unread.admit(Priority::Needed, node(0), T0, 0), LocalAdmission::Full);
     }
 
+    // Feature: dsql-healthy-connections, Property 29: A wrong count is corrected once
+    #[test]
+    fn a_wrong_count_is_corrected_once(
+        allocations in vec(0_u32..900, 1..8),
+        error in prop_oneof![-500_i64..0, 1_i64..500],
+        moves in vec((0_usize..8, 1_u32..50, any::<bool>()), 0..20),
+        clock_ahead in -5_i64..=5,
+    ) {
+        let mut entries: Vec<NodeEntry> = allocations
+            .iter()
+            .enumerate()
+            .map(|(index, allocation)| registered(index, *allocation))
+            .collect();
+        let allocated: i64 = allocations.iter().copied().map(i64::from).sum();
+        let mut item = CountItem::default();
+        prop_assert!(
+            plan_create(10_000, LimitSource::Default, allocated + error, T0).apply(&mut item)
+        );
+        let mut seen: Vec<Option<Miscount>> = vec![None; entries.len()];
+        for look in 1..=STEADY_LOOKS {
+            for miscount in &mut seen {
+                let earlier = miscount.take();
+                if let Some(earlier) = &earlier {
+                    prop_assert_eq!(earlier.correction(T0), None, "before look {}", look);
+                }
+                *miscount = Miscount::look(earlier, &item, &entries);
+            }
+            for entry in &mut entries {
+                entry.expires_us += SECOND_US;
+            }
+        }
+        // Every node sends its correction, and allocations move in between.
+        let mut moves = moves.into_iter();
+        let mut corrected = 0;
+        for miscount in seen {
+            let miscount = miscount.expect("the count is still wrong");
+            let correction = miscount.correction(T0 + clock_ahead);
+            corrected += u32::from(correction.expect("three looks agree").apply(&mut item));
+            for (index, count, allocates) in moves.by_ref().take(3) {
+                let index = index % entries.len();
+                let entry = &mut entries[index];
+                if allocates && plan_allocate(count).apply(&mut item) {
+                    entry.allocation += count;
+                } else if !allocates {
+                    let count = count.min(entry.allocation);
+                    entry.allocation -= count;
+                    prop_assert!(plan_release(count).apply(&mut item));
+                }
+            }
+        }
+        prop_assert_eq!(corrected, 1);
+        prop_assert_eq!(Miscount::look(None, &item, &entries), None);
+    }
+
     // Feature: dsql-healthy-connections, Property 24: Item writes stay under DynamoDB's per-item limit
     #[test]
     fn item_writes_stay_under_dynamodbs_per_item_limit(nodes in 1_u32..=1_000, level in 0..=LEVEL_MAX) {
@@ -1471,6 +1525,99 @@ proptest! {
         prop_assert!(writes.rate_item < 1_000.0, "{writes:?}");
         prop_assert!(writes.count_item < 1_000.0, "{writes:?}");
         prop_assert!(writes.shard_item < 1_000.0, "{writes:?}");
+    }
+}
+
+fn registered(index: usize, allocation: u32) -> NodeEntry {
+    NodeEntry {
+        node: node(index),
+        allocation,
+        usage: NodeUse::default(),
+        expires_us: T0 + 30 * SECOND_US,
+    }
+}
+
+/// After how many looks a correction is due, and how much it returns, when the
+/// count is off by `differences` in turn, over and over, and one node allocates
+/// at every look. `None` if it never is within 1,000.
+fn corrected_while_moving(differences: &[i64]) -> Option<(u32, i64)> {
+    let mut seen = None;
+    (0..1_000).find_map(|look| {
+        let entry = registered(0, look);
+        let difference = differences[look as usize % differences.len()];
+        let mut item = CountItem::default();
+        let allocated = i64::from(entry.allocation) + difference;
+        assert!(plan_create(10_000, LimitSource::Default, allocated, T0).apply(&mut item));
+        seen = Miscount::look(seen.take(), &item, [&entry]);
+        let correction = seen.as_ref()?.correction(T0)?;
+        let before = item.get(CountField::Unallocated);
+        assert!(correction.apply(&mut item));
+        Some((look + 1, item.get(CountField::Unallocated) - before))
+    })
+}
+
+/// A move under way takes from the count, so it can look like missing
+/// connections, and can hide ones that are counted twice.
+#[test]
+fn a_few_looks_prove_connections_counted_twice_and_only_all_of_them_missing_ones() {
+    assert_eq!(corrected_while_moving(&[90, 40, 60]), Some((31, 40)));
+    assert_eq!(corrected_while_moving(&[90, 40, 60, 0]), None);
+    assert_eq!(corrected_while_moving(&[-40, -10, -25]), Some((5, -10)));
+    assert_eq!(corrected_while_moving(&[-40, -10, 5]), Some((7, -10)));
+    assert_eq!(corrected_while_moving(&[-40, 5, 0, 9, 0]), Some((21, -40)));
+    // A rare one is a read that caught a move halfway.
+    assert_eq!(corrected_while_moving(&[-40, 0, 0, 0, 0, 0, 0, 0]), None);
+}
+
+/// The time also changes with a correction, after which the earlier looks say
+/// nothing.
+#[test]
+fn a_changed_ceiling_time_starts_the_looks_again() {
+    let mut entry = registered(0, 60);
+    let mut seen = None;
+    for changed in [0, 0, 1, 1, 1] {
+        assert_eq!(
+            seen.as_ref()
+                .and_then(|seen: &Miscount| seen.correction(T0)),
+            None
+        );
+        let mut item = CountItem::default();
+        assert!(plan_create(10_000, LimitSource::Default, 100, T0 + changed).apply(&mut item));
+        entry.expires_us += SECOND_US;
+        seen = Miscount::look(seen, &item, [&entry]);
+    }
+    assert!(seen.unwrap().correction(T0).is_some());
+}
+
+/// A node that has not written its entry since may still be between two writes.
+#[test]
+fn a_silent_node_holds_a_correction_back_until_it_writes_or_is_swept() {
+    let mut item = CountItem::default();
+    assert!(plan_create(10_000, LimitSource::Default, 100, T0).apply(&mut item));
+    let (mut renewing, silent) = (registered(0, 60), registered(1, 0));
+    let mut look = |seen: Option<Miscount>, silent: Option<NodeEntry>| {
+        renewing.expires_us += SECOND_US;
+        Miscount::look(seen, &item, [renewing].iter().chain(&silent))
+    };
+    let mut seen = None;
+    for _ in 0..20 {
+        seen = look(seen, Some(silent));
+        assert_eq!(seen.as_ref().unwrap().correction(T0), None);
+    }
+    let renewed = NodeEntry {
+        expires_us: silent.expires_us + 1,
+        ..silent
+    };
+    for last in [Some(renewed), None] {
+        let seen = look(seen.clone(), last);
+        assert_eq!(seen.as_ref().unwrap().correction(T0), None);
+        let last = last.map(|last| NodeEntry {
+            expires_us: last.expires_us + 1,
+            ..last
+        });
+        let seen = look(seen, last).unwrap();
+        assert!(seen.correction(T0).is_some());
+        assert_eq!(seen.difference, 40);
     }
 }
 

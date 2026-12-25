@@ -33,9 +33,10 @@ Variant chooses one rule to break:
 - `count_first`: releasing writes the count item before the entry.
 - `unchecked`: a sweep removes the entry whatever its expiry.
 
-Time, the ceiling's changes, the refresh table's decisions and the count
-item's recreation are outside this model; a node allocates or releases one
-connection at a time, as any decision is a sum of such steps.
+Time, the ceiling's changes, the refresh table's decisions, the count item's
+recreation and the correction that returns what is lost are outside this
+model; a node allocates or releases one connection at a time, as any decision
+is a sum of such steps.
 ***************************************************************************)
 CONSTANTS N, Ceiling, Stalls, Crashes, Variant
 VARIABLES unallocated, entry, allocation, held, registered, step, transit,

@@ -432,6 +432,10 @@ whole fleet shares, so that the fleet keeps within DSQL's quotas however many no
 10. THE Engine's documentation SHALL describe the DynamoDB table the Ledger needs, for the operator to
     create: its key, its billing mode, its time-to-live attribute, its Region, and the permissions the engine
     needs on it.
+11. IF the connections the Ledger counts as free and those it has allocated to nodes do not add up to the fleet
+    ceiling, because a node ended or an answer was lost while an allocation changed, THEN THE Ledger SHALL
+    correct the count by itself, without an operator's step, and SHALL NOT hold up a start, a stop or a request
+    for it.
 
 ### Requirement 6: When the ledger is out of reach
 

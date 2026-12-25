@@ -1,5 +1,7 @@
 //! `Ledger` over `InProcessLedgerStore`, on paused time.
 
+mod miscount;
+
 use std::{
     fmt,
     sync::{

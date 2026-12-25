@@ -555,7 +555,9 @@ fn expiry_in(shard: &ShardItem, sweep: &Sweep) -> Option<i64> {
 /// second time.
 ///
 /// That says nothing about a try whose answer is lost. The SDK sends such a try
-/// again itself, and an addition that had already applied then applies twice.
+/// again itself, and an addition that had already applied then applies twice, or
+/// its condition now fails. The ledger's later refreshes find what that leaves
+/// wrong in the count and correct it.
 async fn send_past_transactions(
     request: UpdateItemFluentBuilder,
 ) -> Result<UpdateItemOutput, Box<SdkError<UpdateItemError>>> {

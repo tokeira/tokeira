@@ -22,9 +22,10 @@
 //! store and publishes the node's view of the fleet: what it may hold, how
 //! fast the fleet may open connections, and whether a pause is under way. Its
 //! refresh loop reads every item once a refresh interval, sweeps lapsed
-//! entries, renews this node's entry and moves its allocation as the policy
-//! decides; the reservoir books each new connection through [`Ledger::admit`]
-//! and reports how the connect ended through the [`Admission`].
+//! entries, corrects a count that doesn't add up, renews this node's entry and
+//! moves its allocation as the policy decides; the reservoir books each new
+//! connection through [`Ledger::admit`] and reports how the connect ended
+//! through the [`Admission`].
 //!
 //! While the store is out of reach, a node that has read the fleet books from
 //! a process-local ledger at its share of the fleet's pace and within its
@@ -68,8 +69,8 @@ use self::{
     policy::{
         LocalAdmission, LocalLedger,
         count::{
-            CountField, CountItem, Decision, EntryUpdate, Fleet, LimitInUse, Mark, NodeEntry,
-            Sweep, ceiling_target, decide, lapse_us, mark_until_us, plan_allocate,
+            CountField, CountItem, Decision, EntryUpdate, Fleet, LimitInUse, Mark, Miscount,
+            NodeEntry, Sweep, ceiling_target, decide, lapse_us, mark_until_us, plan_allocate,
             plan_ceiling_recovery, plan_count_refusal, plan_create, plan_limit, plan_mark,
             plan_register, plan_release, plan_sweeps, refresh_interval_us, shard_of,
         },
@@ -229,6 +230,8 @@ struct State {
     count: CountItem,
     /// Other nodes' live entries, as the latest read found them.
     others: Vec<NodeEntry>,
+    /// Set while the count and the entries this node reads don't add up.
+    miscount: Option<Miscount>,
     read_once: bool,
     /// Set while the store is out of reach.
     local: Option<LocalLedger>,
@@ -413,6 +416,7 @@ impl Ledger {
             rate: RateItem::default(),
             count: CountItem::default(),
             others: Vec::new(),
+            miscount: None,
             read_once: false,
             local: None,
             unread_warned: false,
@@ -1131,8 +1135,8 @@ impl Shared {
     }
 
     /// Apply the policy after a read: create a missing count item, sweep
-    /// lapsed entries, keep this node's entry, move its allocation, and take
-    /// the recoveries that are due.
+    /// lapsed entries, correct a wrong count, keep this node's entry, move its
+    /// allocation, and take the recoveries that are due.
     async fn settle(&self, snapshot: &Snapshot, now: i64) -> Result<(), LedgerStoreError> {
         let _allocating = self.allocating.lock().await;
         // The refresh loop runs until the process ends, a second apart on a
@@ -1160,7 +1164,13 @@ impl Shared {
                 .await?;
             self.lock().count = written.item;
         }
-        for sweep in plan_sweeps(snapshot.entries(), self.node, now) {
+        let sweeps = plan_sweeps(snapshot.entries(), self.node, now);
+        // A lapsed entry's node may only be stalled, with an allocation it has
+        // not recorded yet. Once swept it can't record it any more, but the
+        // sweep may be refused, so the comparison waits for a refresh that finds
+        // no lapsed entry.
+        let lapsed = !sweeps.is_empty();
+        for sweep in sweeps {
             // Any other answer leaves the entry to the next refresh, which
             // reads it as it is then.
             if self.store.sweep(&sweep).await? == Swept::Applied {
@@ -1169,6 +1179,9 @@ impl Shared {
                     state.count.get(CountField::Unallocated) + i64::from(sweep.release);
                 state.count.set(CountField::Unallocated, unallocated);
             }
+        }
+        if !lapsed {
+            self.correct(snapshot, now).await?;
         }
         self.register(now).await?;
         self.release_unused(now).await?;
@@ -1179,6 +1192,39 @@ impl Shared {
         // never offered an allocation of nothing for the connections it holds.
         self.register(now).await?;
         self.recover(now).await
+    }
+
+    /// Compare the count with the entries that this refresh read, and correct
+    /// a difference that enough refreshes have seen. While the two add up, which
+    /// is nearly always, this asks nothing of the store.
+    async fn correct(&self, snapshot: &Snapshot, now: i64) -> Result<(), LedgerStoreError> {
+        let (update, difference) = {
+            let mut state = self.lock();
+            let earlier = state.miscount.take();
+            state.miscount = Miscount::look(earlier, &snapshot.count, snapshot.entries());
+            let Some(miscount) = &state.miscount else {
+                return Ok(());
+            };
+            let Some(update) = miscount.correction(now) else {
+                return Ok(());
+            };
+            (update, miscount.difference)
+        };
+        let written = self.store.update_count(&update).await?;
+        let unallocated = written.item.get(CountField::Unallocated);
+        self.lock().count = written.item;
+        if written.applied {
+            tracing::info!(
+                endpoint = %self.endpoint,
+                difference,
+                unallocated,
+                "corrected the fleet's count of unallocated DSQL connections by {}: a node \
+                 stopped, or lost an answer from {}, while it moved its allocation",
+                difference,
+                self.store.location()
+            );
+        }
+        Ok(())
     }
 
     fn entry(&self, state: &State, allocation: u32, expires_us: i64) -> NodeEntry {

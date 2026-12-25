@@ -825,6 +825,25 @@ the engine's `WallClock` and run on Tokio's paused time.
       on the 32 homes that the fan-out measurement prepares. It passes over `control`, which the node's
       renewals take every second.
 
+- [ ] 23. A wrong count of free connections corrects itself
+  - [x] 23.1 The correction, in `crates/tokeira-storage/src/dsql/ledger/`
+    - Property test: Property 29. Tag: `// Feature: dsql-healthy-connections, Property 29: A wrong count is
+      corrected once`.
+    - `policy/count.rs` gains `Miscount`: what a node's refreshes have seen of a difference, and the update that
+      corrects it. `Shared::settle` compares after its sweeps, from the snapshot it has.
+    - Add example tests over real `Ledger`s, each through its own way to one in-process store that loses, repeats
+      or holds back answers: a sole node whose first answer is lost, a node killed at its start, a release that
+      applies twice, a share lowered while the count item is missing, two nodes that correct at once, and a node
+      that stalls between its two writes. Add random runs with and without faults, and one of busy fleets of 3
+      and 20 nodes.
+    - Add the correction to the stores' contract cases, which also run against DynamoDB.
+    - _Requirements: 5.11_
+    - DONE — The tests are in `ledger/tests/miscount.rs`, `policy_tests.rs` and `store_tests.rs`. 060 says how long
+      a wrong count lasts and no longer asks the operator to delete the item. The model
+      `51_connection_allocation.tla` keeps its scope: the correction is outside it.
+  - [ ] 23.2 Live check: the stores' contract cases against a DynamoDB table
+    - _Requirements: 5.11_
+
 ## Task Dependency Graph
 
 ```json
@@ -850,19 +869,21 @@ the engine's `WallClock` and run on Tokio's paused time.
   "19": ["16"],
   "20": ["17", "18", "19"],
   "21": ["20"],
-  "22": ["21"]
+  "22": ["21"],
+  "23": ["22"]
 }
 ```
 
 ## Notes
 
-- **Three PRs.**
+- **Four PRs.**
   - The first stands alone. Nodes keep today's targets, but every connection is booked from one ledger, and
     a refusal pauses the fleet.
   - The second carries the healthy share. Its validation runs come before it merges, because they show
     whether `main` still overloads at 250 a second.
   - The third carries one pool, whole, in one PR. It lands before the 1.32 release, and before the start
     limit's rule, which is set against the waits that one pool gives.
+  - The fourth is small: a wrong count of free connections corrects itself. It lands before the 1.32 release too.
 - **The operator provides the environment.** The ledger's table, its permissions, the quota permission and
   the open-file limit are the operator's to provide. The engine documents them (task 17.4) and warns when
   one is missing. No task changes a platform definition.

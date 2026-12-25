@@ -5,7 +5,8 @@
 //! round trip to (`tokeira_observability::statement_accounting`). It makes sure
 //! no connection the operation broke is handed to another caller. And it makes
 //! sure a connection the operation left in the middle of an exchange is settled
-//! before anyone uses it again.
+//! before anyone uses it again. Only the steps of an engine's start and the
+//! owner claim take a connection outside the scope.
 //!
 //! Every checkout inside an operation registers its connection's
 //! `ConnectionFlags` in a task-local scope. How the operation ends decides
@@ -33,17 +34,17 @@
 //! first, the next operation would be admitted on a connection that isn't there,
 //! and refused although the pool is only busy.
 //!
-//! The marks of an operation that failed land after its permit dropped, so the
-//! connection may already be back in the ready stack; that is why checkout and
-//! the scanner look at the flags, not only the return path. An operation awaits
-//! each of its statements, so the server is done with them by then, and settling
-//! takes two round trips. A caller that takes the
-//! connection in that window is safe: sqlx flushes a queued `ROLLBACK` and
-//! reads owed replies before its first statement, and the settler's own
-//! `ROLLBACK` outside a transaction only warns. An operation that held more
-//! than one connection marks all of them, the healthy ones included: such
-//! failures are rare, and a spare settle or reconnect costs less than handing
-//! the next caller a dead connection.
+//! The marks of an operation that failed or panicked land after its permit
+//! dropped, so the connection may already be back in the ready stack; that is
+//! why checkout and the scanner look at the flags, not only the return path. An
+//! operation awaits each of its statements, so the server is done with them by
+//! then, and settling takes two round trips. A caller that takes the connection
+//! in that window is safe: sqlx flushes a queued `ROLLBACK` and reads owed
+//! replies before its first statement, and the settler's own `ROLLBACK` outside
+//! a transaction only warns. An operation that held more than one connection
+//! marks all of them, the healthy ones included: such failures are rare, and a
+//! spare settle or reconnect costs less than handing the next caller a dead
+//! connection.
 //!
 //! The reservoir checks liveness itself: it pings a connection idle for a
 //! second before handing it out, and pings idle connections every few minutes

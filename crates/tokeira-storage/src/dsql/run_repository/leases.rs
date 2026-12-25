@@ -75,7 +75,7 @@ impl LeaseRepository for DsqlRunRepository {
         owner: String,
         node_endpoint: String,
     ) -> Result<LeaseOutcome> {
-        record_dsql_operation!(self, "try_acquire_bundle", Some(bundle), {
+        record_scoped_dsql_operation!(self, "try_acquire_bundle", Some(bundle), {
             let shard_uuid = Self::shard_id_to_uuid(bundle);
             let app_now = OffsetDateTime::now_utc();
             let new_expiry = app_now + self.lease_duration;
@@ -181,7 +181,7 @@ impl LeaseRepository for DsqlRunRepository {
         node_endpoint: String,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<LeaseOutcome> {
-        record_dsql_operation!(self, "renew_bundle", Some(bundle), {
+        record_scoped_dsql_operation!(self, "renew_bundle", Some(bundle), {
             let caller_epoch = epoch_to_sql(epoch)?;
             let shard_uuid = Self::shard_id_to_uuid(bundle);
             // Taken before the wait for a connection, which may be long: the
@@ -258,7 +258,7 @@ impl LeaseRepository for DsqlRunRepository {
 
     #[instrument(name = "dsql.list_bundle_leases", skip(self))]
     async fn list_bundle_leases(&self) -> Result<Vec<BundleLease>> {
-        record_dsql_operation!(self, "list_bundle_leases", None, {
+        record_scoped_dsql_operation!(self, "list_bundle_leases", None, {
             let mut permit = self.director.acquire(DbClass::Control).await?;
             let rows =
                 sqlx::query_as::<_, (Uuid, Option<String>, i64, OffsetDateTime, Option<String>)>(
@@ -302,7 +302,7 @@ impl LeaseRepository for DsqlRunRepository {
         owner: String,
         epoch: ShardEpoch,
     ) -> Result<LeaseOutcome> {
-        record_dsql_operation!(self, "relinquish_bundle", Some(bundle), {
+        record_scoped_dsql_operation!(self, "relinquish_bundle", Some(bundle), {
             let shard_uuid = Self::shard_id_to_uuid(bundle);
             let caller_epoch = epoch_to_sql(epoch)?;
             let mut permit = self.director.acquire(DbClass::Control).await?;
@@ -348,7 +348,7 @@ impl ControlRepository for DsqlRunRepository {
         &self,
         expected: GenerationCounter,
     ) -> Result<GenerationAdvanceResult> {
-        record_dsql_operation!(self, "advance_generation", None, {
+        record_scoped_dsql_operation!(self, "advance_generation", None, {
             let expected = convert::i64_from_u64(expected.0, "routing_generation.generation")?;
             let mut permit = self.director.acquire(DbClass::Control).await?;
             let row = sqlx::query_as::<_, (i64,)>(
@@ -378,7 +378,7 @@ impl ControlRepository for DsqlRunRepository {
 
     #[instrument(name = "dsql.current_generation", skip(self))]
     async fn current_generation(&self) -> Result<GenerationCounter> {
-        record_dsql_operation!(self, "current_generation", None, {
+        record_scoped_dsql_operation!(self, "current_generation", None, {
             let mut permit = self.director.acquire(DbClass::Control).await?;
             read_generation(permit.connection()?).await
         })

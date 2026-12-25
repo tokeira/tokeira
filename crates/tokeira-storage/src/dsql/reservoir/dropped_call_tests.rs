@@ -5,7 +5,7 @@
 //! whose server holds the call's statement until the test says how it ends. The
 //! clock is paused only while a caller or the settler waits for its limit.
 
-use tokeira_types::{Memo, Payloads};
+use tokeira_types::{GenerationCounter, Memo, Payloads, ShardEpoch, ShardId};
 use tokio::task::JoinHandle;
 
 use super::{
@@ -14,8 +14,8 @@ use super::{
     *,
 };
 use crate::{
-    ConnectionDirector, CurrentExecutionConflictPolicy, DbClass, PairCommitResult, RunRepository,
-    WriteFence,
+    ConnectionDirector, ControlRepository, CurrentExecutionConflictPolicy, DbClass,
+    LeaseRepository, PairCommitResult, RunRepository, WriteFence,
     atomic_successors_test_support::{pair, start},
     dsql::{DsqlConnectionDirector, DsqlPermit, DsqlRunRepository},
 };
@@ -87,6 +87,91 @@ impl Store {
 }
 
 type Call<T> = Box<dyn FnOnce(Arc<DsqlRunRepository>) -> JoinHandle<anyhow::Result<T>>>;
+
+/// The lease and routing calls: the name, the statement each is held at, and
+/// the call.
+fn lease_calls() -> Vec<(&'static str, &'static str, Call<()>)> {
+    let node = || "node".to_owned();
+    vec![
+        (
+            "try_acquire_bundle",
+            "INSERT INTO shard_lease",
+            Box::new(move |repository| {
+                tokio::spawn(async move {
+                    let call = repository.try_acquire_bundle(ShardId(0), node(), node());
+                    call.await.map(drop)
+                })
+            }),
+        ),
+        (
+            "renew_bundle",
+            "UPDATE shard_lease",
+            Box::new(move |repository| {
+                tokio::spawn(async move {
+                    let call =
+                        repository.renew_bundle(ShardId(0), node(), ShardEpoch(1), node(), None);
+                    call.await.map(drop)
+                })
+            }),
+        ),
+        (
+            "list_bundle_leases",
+            "SELECT shard_id",
+            Box::new(|repository| {
+                tokio::spawn(async move { repository.list_bundle_leases().await.map(drop) })
+            }),
+        ),
+        (
+            "relinquish_bundle",
+            "UPDATE shard_lease",
+            Box::new(move |repository| {
+                tokio::spawn(async move {
+                    let call = repository.relinquish_bundle(ShardId(0), node(), ShardEpoch(1));
+                    call.await.map(drop)
+                })
+            }),
+        ),
+        (
+            "advance_generation",
+            "UPDATE routing_generation",
+            Box::new(|repository| {
+                tokio::spawn(async move {
+                    let call = repository.advance_generation(GenerationCounter(1));
+                    call.await.map(drop)
+                })
+            }),
+        ),
+        (
+            "current_generation",
+            "SELECT generation",
+            Box::new(|repository| {
+                tokio::spawn(async move { repository.current_generation().await.map(drop) })
+            }),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_lease_call_dropped_in_its_statement_keeps_its_connection_until_it_is_settled() {
+    for (name, statement, call) in lease_calls() {
+        let store = Store::start().await;
+        store.drop_at(statement, call).await;
+        store.assert_free_only_once_settled(name).await;
+    }
+}
+
+#[tokio::test]
+async fn a_lease_call_whose_connection_breaks_hands_it_to_nobody() {
+    for (name, statement, call) in lease_calls() {
+        let store = Store::start().await;
+        store.wire.hold_at_statement(statement);
+        let call = call(Arc::clone(&store.repository));
+        store.wire.reply_held().await;
+        store.wire.close();
+        assert!(call.await.unwrap().is_err(), "{name}");
+        store.assert_retired(name).await;
+    }
+}
 
 /// A continued run and its successor, with the two runs, on a store whose
 /// server knows the first.

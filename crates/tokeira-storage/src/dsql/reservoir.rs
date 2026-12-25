@@ -907,9 +907,10 @@ impl Reservoir {
         }
     }
 
-    /// [`Self::checkout_until`], waiting [`CHECKOUT_WAIT`] at most.
+    /// Take a ready connection, pinged first if it was idle, waiting
+    /// [`CHECKOUT_WAIT`] at most.
     pub async fn checkout(&self) -> Result<ReservoirEntry, ReservoirError> {
-        self.checkout_until(tokio::time::Instant::now() + CHECKOUT_WAIT)
+        self.checkout_until(tokio::time::Instant::now() + CHECKOUT_WAIT, &mut None)
             .await
     }
 
@@ -920,9 +921,15 @@ impl Reservoir {
     /// ping fails is retired and checkout takes the next, within the same
     /// wait. Dropping this future takes no connection out of service: a
     /// connection being pinged goes to the settler.
-    pub async fn checkout_until(
+    ///
+    /// `class_permit` is the caller's admission. It stays with the caller,
+    /// unless the ping is cut short: then it goes to the settler with the
+    /// connection, because the caller's place is free only once that
+    /// connection is.
+    pub(crate) async fn checkout_until(
         &self,
         deadline: tokio::time::Instant,
+        class_permit: &mut Option<ClassPermit>,
     ) -> Result<ReservoirEntry, ReservoirError> {
         loop {
             let Some(entry) = self.shared.ready.pop_top()? else {
@@ -942,7 +949,10 @@ impl Reservoir {
                 }
             }
             let entry = if now.saturating_duration_since(entry.last_used) >= CHECKOUT_PING_IDLE {
-                match self.ping_before_handing_out(entry, deadline).await {
+                match self
+                    .ping_before_handing_out(entry, deadline, class_permit)
+                    .await
+                {
                     Pinged::Alive(entry) => entry,
                     Pinged::Dead => continue,
                     Pinged::OutOfTime => {
@@ -991,10 +1001,12 @@ impl Reservoir {
         &self,
         entry: ReservoirEntry,
         deadline: tokio::time::Instant,
+        class_permit: &mut Option<ClassPermit>,
     ) -> Pinged {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let mut pinging = Pinging {
             entry: Some(entry),
+            class_permit,
             shared: &self.shared,
         };
         let answered =
@@ -1328,9 +1340,12 @@ enum Pinged {
 
 /// A connection being pinged at checkout. Dropped before the ping ends — the
 /// caller gave up, or its wait ran out — it goes to the settler, which pings
-/// it again, so a caller giving up never costs a connection.
+/// it again, so a caller giving up never costs a connection. The caller's
+/// admission goes with it: released now, it would admit the next caller to a
+/// connection that isn't there.
 struct Pinging<'a> {
     entry: Option<ReservoirEntry>,
+    class_permit: &'a mut Option<ClassPermit>,
     shared: &'a Shared,
 }
 
@@ -1362,7 +1377,7 @@ impl Pinging<'_> {
 impl Drop for Pinging<'_> {
     fn drop(&mut self) {
         if let Some(entry) = self.entry.take() {
-            self.shared.settle(entry, None);
+            self.shared.settle(entry, self.class_permit.take());
         }
     }
 }

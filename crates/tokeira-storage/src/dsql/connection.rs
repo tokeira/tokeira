@@ -939,7 +939,7 @@ impl DsqlConnectionDirector {
             .map(OwnershipAdmissionGate::admit)
             .transpose()?;
         let started = Instant::now();
-        let class_permit = self.admission.acquire(class, deadline).await?;
+        let mut class_permit = Some(self.admission.acquire(class, deadline).await?);
         // Admission may have waited while the gate closed: a closed gate
         // starts no checkout, though the admission it counted drains normally.
         if ownership_gate
@@ -949,10 +949,12 @@ impl DsqlConnectionDirector {
             bail!("DSQL connection admission is closed");
         }
         // A reservoir still empty when the wait ends is backpressure: the
-        // admission drops with this frame.
+        // admission drops with this frame, unless the checkout sent it to the
+        // settler with a connection whose ping was cut short.
+        let checkout_deadline = deadline.unwrap_or_else(|| TokioInstant::now() + CHECKOUT_WAIT);
         let entry = self
             .reservoir
-            .checkout_until(deadline.unwrap_or_else(|| TokioInstant::now() + CHECKOUT_WAIT))
+            .checkout_until(checkout_deadline, &mut class_permit)
             .await
             .map_err(|error| match error {
                 ReservoirError::Empty => capacity_exhausted(),
@@ -968,7 +970,7 @@ impl DsqlConnectionDirector {
                     .as_ref()
                     .is_some_and(|gate| gate.state() != OwnershipAdmissionState::Open)
             {
-                return_path.give_back(entry, Some(class_permit));
+                return_path.give_back(entry, class_permit);
                 bail!("embedded DSQL connection admission is closed");
             }
             self.in_flight.fetch_add(1, Ordering::AcqRel) + 1
@@ -983,7 +985,7 @@ impl DsqlConnectionDirector {
         Ok(DsqlPermit {
             class,
             entry: Some(entry),
-            class_permit: Some(class_permit),
+            class_permit,
             return_path,
             director_in_flight: Arc::clone(&self.in_flight),
             in_flight_changed: Arc::clone(&self.in_flight_changed),

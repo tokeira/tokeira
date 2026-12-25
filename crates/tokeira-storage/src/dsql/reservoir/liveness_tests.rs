@@ -464,6 +464,79 @@ async fn a_given_up_connection_is_free_only_once_it_is_settled() {
     );
 }
 
+/// What ends the ping of a checkout before the server answers it.
+#[derive(Clone, Copy, Debug)]
+enum PingCutShort {
+    ByTheCaller,
+    ByItsDeadline,
+}
+
+/// The server takes three seconds over the ping, while every other connection
+/// is in use.
+#[tokio::test]
+async fn a_connection_whose_ping_was_cut_short_is_free_only_once_it_is_settled() {
+    for cut_short in [PingCutShort::ByTheCaller, PingCutShort::ByItsDeadline] {
+        let server = FakeServer::start().await;
+        let idle = (CHECKOUT_PING_IDLE, CHECKOUT_PING_IDLE);
+        let fresh = (StdDuration::ZERO, StdDuration::ZERO);
+        let mut connections = [fresh; MIN_TARGET];
+        connections[MIN_TARGET - 1] = idle;
+        let (reservoir, wires) = holding(&server, &connections).await;
+        let on_top = Arc::clone(&wires[MIN_TARGET - 1].1);
+        on_top.hold();
+        let director = Arc::new(DsqlConnectionDirector::start(reservoir).unwrap());
+        let acquire = || ConnectionDirector::acquire(&*director, DbClass::Read);
+        let within = match cut_short {
+            PingCutShort::ByTheCaller => SETTLE_TIMEOUT,
+            PingCutShort::ByItsDeadline => PING_TIMEOUT / 2,
+        };
+        let pinging = tokio::spawn({
+            let director = Arc::clone(&director);
+            let deadline = tokio::time::Instant::now() + within;
+            async move { director.acquire_control(deadline).await }
+        });
+        on_top.reply_held().await;
+        let mut in_use = Vec::new();
+        for _ in 1..MIN_TARGET {
+            in_use.push(acquire().await.unwrap());
+        }
+        let next = tokio::spawn({
+            let director = Arc::clone(&director);
+            async move { ConnectionDirector::acquire(&*director, DbClass::Read).await }
+        });
+        while director.reservoir_for_tests().demand().waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        tokio::time::pause();
+        match cut_short {
+            PingCutShort::ByTheCaller => {
+                pinging.abort();
+                assert!(pinging.await.unwrap_err().is_cancelled());
+            }
+            PingCutShort::ByItsDeadline => assert!(pinging.await.unwrap().is_err()),
+        }
+        for _ in 0..3 {
+            tokio::time::advance(CHECKOUT_WAIT).await;
+        }
+        assert!(!next.is_finished(), "{cut_short:?}: {:?}", next.await);
+
+        tokio::time::resume();
+        on_top.release();
+        in_use.push(next.await.unwrap().unwrap());
+        // Every place is there again, and none twice.
+        let one_more = tokio::time::timeout(StdDuration::ZERO, acquire()).await;
+        assert!(one_more.is_err(), "{cut_short:?}");
+        drop(in_use);
+        let reservoir = director.reservoir_for_tests();
+        assert_eq!(
+            (reservoir.ready_count(), reservoir.held()),
+            (MIN_TARGET, MIN_TARGET),
+            "{cut_short:?}"
+        );
+    }
+}
+
 /// Where the connection of an operation is when its caller gives up after the
 /// last reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

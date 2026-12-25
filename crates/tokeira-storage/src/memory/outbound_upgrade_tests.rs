@@ -97,7 +97,7 @@ async fn legacy_source(repo: &InMemoryStore, index: u8, child: bool) -> Workflow
     );
     source.outbound = None;
     let mut store = repo.inner.lock().await;
-    store.runs.insert(source.run_key, source.clone());
+    store.runs.insert(source.run_key, Box::new(source.clone()));
     store
         .outbound_operations
         .retain(|key, _| key.source_run != source.run_key);
@@ -177,7 +177,7 @@ proptest! {
             expected.last_event_id = events.last().unwrap().event_id;
             {
                 let mut store = repo.inner.lock().await;
-                store.runs.insert(source.run_key, expected.clone()); store.history.insert(source.run_key, events.clone());
+                store.runs.insert(source.run_key, Box::new(expected.clone())); store.history.insert(source.run_key, events.clone());
                 store.history_principals.insert(source.run_key, vec![None; events.len()]);
                 store.modeled_transactions.clear();
             }

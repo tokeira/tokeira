@@ -92,7 +92,7 @@ async fn child_pair_refuses_stale_source_pointer_sequence_and_both_fences_withou
                 .lock()
                 .await
                 .runs
-                .insert(child, successor.next_state.clone());
+                .insert(child, Box::new(successor.next_state.clone()));
         }
         let stale = WriteFence::Lease(crate::ExecutionHomeFence {
             home: ShardId(0),

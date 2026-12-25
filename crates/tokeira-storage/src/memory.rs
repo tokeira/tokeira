@@ -184,7 +184,11 @@ struct StoreState {
     /// addressable even after a newer run becomes current.
     execution_index: HashMap<(NamespaceId, String, RunId), RunKey>,
     /// Materialized hot state by run key.
-    runs: HashMap<RunKey, WorkflowState>,
+    ///
+    /// A hash map that grows moves every entry, here under the store's lock, so
+    /// every request waits for it, for longer the more runs are stored. Each
+    /// state is more than 2 KB, so the map holds a pointer to it.
+    runs: HashMap<RunKey, Box<WorkflowState>>,
     /// Deleted immutable state retained only for outstanding outbound proof.
     retained_runs: HashMap<RunKey, Vec<u8>>,
     outbound_upgrade: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
@@ -1332,7 +1336,10 @@ impl SnapshotDoc {
             current_open: sorted_pairs(current_open),
             current_execution: sorted_pairs(current_execution),
             execution_index: sorted_pairs(execution_index),
-            runs: sorted_pairs(runs),
+            runs: sorted_pairs(runs)
+                .into_iter()
+                .map(|(run_key, state)| (run_key, *state))
+                .collect(),
             retained_runs: sorted_pairs(retained_runs),
             history_size: sorted_pairs(history_size),
             worker_deployments: sorted_pairs(worker_deployments),
@@ -1393,7 +1400,11 @@ impl SnapshotDoc {
             current_open: self.current_open.into_iter().collect(),
             current_execution: self.current_execution.into_iter().collect(),
             execution_index: self.execution_index.into_iter().collect(),
-            runs: self.runs.into_iter().collect(),
+            runs: self
+                .runs
+                .into_iter()
+                .map(|(run_key, state)| (run_key, Box::new(state)))
+                .collect(),
             retained_runs: self.retained_runs.into_iter().collect(),
             workflow_dispatch: Default::default(),
             outbound_operations: BTreeMap::new(),
@@ -1479,7 +1490,7 @@ impl RunRepository for InMemoryStore {
     async fn load_outbound_source(&self, run: RunKey) -> Result<LoadedRun> {
         let store = self.inner.lock().await;
         if let Some(state) = store.runs.get(&run) {
-            return Ok(LoadedRun::Existing(state.clone()));
+            return Ok(LoadedRun::Existing(WorkflowState::clone(state)));
         }
         store
             .retained_runs
@@ -1692,7 +1703,7 @@ impl RunRepository for InMemoryStore {
             .iter()
             .filter(|(key, _)| after.is_none_or(|after| **key > after))
             .min_by_key(|(key, _)| **key)
-            .map(|(_, state)| state.clone());
+            .map(|(_, state)| WorkflowState::clone(state));
         #[cfg(feature = "test-support")]
         if let Some(state) = &state {
             store.observe_run(state.run_key);
@@ -1822,7 +1833,7 @@ impl RunRepository for InMemoryStore {
         store.observe_run(run_key);
         let loaded = match store.runs.get(&run_key) {
             Some(state) => {
-                let mut state = state.clone();
+                let mut state = WorkflowState::clone(state);
                 if state.used_worker_deployment_versions.is_none() {
                     // State, statistics and seed share this lock. Only the returned
                     // copy is ready: a load alone must not make pruning safe.
@@ -2240,7 +2251,7 @@ impl RunRepository for InMemoryStore {
             let base_state = store
                 .runs
                 .get(&base_run_key)
-                .cloned()
+                .map(|state| WorkflowState::clone(state))
                 .ok_or_else(|| anyhow::anyhow!("base run not found: {:?}", base_run_key))?;
             let base_history = store
                 .history
@@ -2524,7 +2535,7 @@ impl RunRepository for InMemoryStore {
         store.history_size.insert(successor_run_key, history_size);
         store
             .runs
-            .insert(successor_run_key, successor_state.clone());
+            .insert(successor_run_key, Box::new(successor_state.clone()));
         store.execution_index.insert(
             (
                 successor_state.namespace_id,
@@ -3257,7 +3268,7 @@ impl RunRepository for InMemoryStore {
                             && recovery_needed(state)
                             && after.is_none_or(|after| state.run_key > after)
                     })
-                    .map(|state| (state.run_key, state.clone()))
+                    .map(|state| (state.run_key, WorkflowState::clone(state)))
                     .collect(),
             };
             rows.sort_by_key(|(run_key, _)| *run_key);
@@ -4388,6 +4399,19 @@ mod tests {
         }
     }
 
+    /// The run map moves every entry when it grows, while it holds the store's
+    /// lock, so an entry must hold a pointer and not the run's state.
+    #[test]
+    fn a_growing_run_map_moves_no_run_state() {
+        fn entry<K, V>(_: &HashMap<K, V>) -> usize {
+            size_of::<(K, V)>()
+        }
+        assert_eq!(
+            entry(&StoreState::default().runs),
+            size_of::<(RunKey, usize)>()
+        );
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
 
@@ -4443,10 +4467,15 @@ mod tests {
                 let run_key = RunKey::new();
                 let mut state = sample_state(run_key);
                 state.used_worker_deployment_versions = versions.clone();
-                store.inner.lock().await.runs.insert(run_key, state.clone());
+                store
+                    .inner
+                    .lock()
+                    .await
+                    .runs
+                    .insert(run_key, Box::new(state.clone()));
                 let snapshot = store.snapshot().await.unwrap();
                 let restored = InMemoryStore::from_snapshot(&snapshot).unwrap();
-                assert_eq!(restored.inner.lock().await.runs[&run_key], state);
+                assert_eq!(*restored.inner.lock().await.runs[&run_key], state);
 
                 let doc = SnapshotDoc::capture(&*store.inner.lock().await);
                 let positional = postcard::to_allocvec(&(SNAPSHOT_FORMAT_VERSION, &doc)).unwrap();
@@ -5817,7 +5846,7 @@ mod tests {
         history: Vec<HistoryEvent>,
     ) {
         let mut inner = store.inner.lock().await;
-        inner.runs.insert(run_key, state.clone());
+        inner.runs.insert(run_key, Box::new(state.clone()));
         inner
             .history_principals
             .insert(run_key, vec![None; history.len()]);

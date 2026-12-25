@@ -1057,9 +1057,32 @@ where
             Ok(Ok(UpdateResolution::Cleared { accepted: false }) | Err(_)) => {
                 Err(crate::errors::UpdateAbortedByServer.into())
             }
+            // The time is up, so the caller gets the stage that the update has
+            // reached. A rejection leaves no trace in the run. If the run no longer
+            // has the update, it was still only admitted when the time ended
+            // (`WaitLifecycleStage`,
+            // service/history/workflow/update/update.go:244-248 @ v1.32.0). A run
+            // deleted meanwhile has no update to answer for.
             Err(_) => {
-                self.snapshot_or_update_not_found(run_key, execution, &update_id)
-                    .await
+                let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
+                    return Err(UpdateLifecycleError::UpdateNotFound { run_key, update_id }.into());
+                };
+                let found = self
+                    .look_up_update_in(run_key, &state, execution.clone(), &update_id)
+                    .await?;
+                Ok(match found {
+                    UpdateLookup::Found(snapshot) => snapshot,
+                    UpdateLookup::Lost | UpdateLookup::Unknown => UpdateLifecycleSnapshot {
+                        workflow_execution: ExecutionRef {
+                            run_id: Some(state.run_id),
+                            ..execution
+                        },
+                        update_id,
+                        update_name: String::new(),
+                        stage: UpdateLifecycleStage::Admitted,
+                        outcome: None,
+                    },
+                })
             }
         }
     }

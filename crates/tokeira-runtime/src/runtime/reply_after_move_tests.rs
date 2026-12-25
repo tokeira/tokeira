@@ -599,6 +599,17 @@ fn update_completed() -> WorkflowCommand {
     }
 }
 
+fn update_rejected() -> WorkflowCommand {
+    WorkflowCommand::ProtocolMessage {
+        message_id: "reject".into(),
+        body: UpdateProtocolBody::Rejected {
+            update_id: "update".into(),
+            failure: Payload::new(b"no".to_vec()),
+            has_request: true,
+        },
+    }
+}
+
 fn assert_update_completed(outcome: &crate::UpdateOutcome, case: &str) {
     assert!(
         matches!(outcome, crate::UpdateOutcome::Completed { result, .. }
@@ -1389,30 +1400,33 @@ fn reject_meanwhile<'a>(
     with_start: bool,
     read: std::time::Duration,
 ) -> impl Future<Output = ()> + 'a {
-    let (mut looked, mut go_on) = repo.pause(Point::Loaded);
+    // With a start, the lookup reads the run twice.
+    let held = hold_read_after(repo, 1 + usize::from(with_start));
     async move {
-        // With a start, the lookup reads the run twice.
-        if with_start {
-            looked.await.unwrap();
-            let next = repo.pause(Point::Loaded);
-            go_on.send(()).unwrap();
-            (looked, go_on) = next;
-        }
-        looked.await.unwrap();
-        let (looking_again, look) = repo.pause(Point::Load);
-        go_on.send(()).unwrap();
-        looking_again.await.unwrap();
-        let rejected = WorkflowCommand::ProtocolMessage {
-            message_id: "reject".into(),
-            body: UpdateProtocolBody::Rejected {
-                update_id: "update".into(),
-                failure: Payload::new(b"no".to_vec()),
-                has_request: true,
-            },
-        };
-        reply_with(node, queue, rejected).await;
+        let look = held.await;
+        reply_with(node, queue, update_rejected()).await;
         tokio::time::advance(read).await;
         look.send(()).unwrap();
+    }
+}
+
+/// Let `reads` reads of the run pass and hold the next one before it begins. Returns
+/// what lets that one go on. Call this before the first read.
+fn hold_read_after(repo: &Repo, reads: usize) -> impl Future<Output = oneshot::Sender<()>> + '_ {
+    let mut passing = repo.pause(Point::Loaded);
+    async move {
+        for _ in 1..reads {
+            let (read, go_on) = passing;
+            read.await.unwrap();
+            passing = repo.pause(Point::Loaded);
+            go_on.send(()).unwrap();
+        }
+        let (read, go_on) = passing;
+        read.await.unwrap();
+        let (held, release) = repo.pause(Point::Load);
+        go_on.send(()).unwrap();
+        held.await.unwrap();
+        release
     }
 }
 
@@ -1467,6 +1481,45 @@ async fn a_repeat_admitted_anew_has_the_time_that_is_left() {
         assert_eq!(answer.stage, UpdateLifecycleStage::Admitted, "{case}");
         assert_eq!(asked.elapsed().as_secs(), 30, "{case}");
     }
+}
+
+/// The worker can reject an update just after a caller's time has ended, before the
+/// caller's last read of the run, which then doesn't find the update. The caller gets
+/// the stage that the update had when the time ended
+/// (service/history/workflow/update/update.go:244-248 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn an_update_rejected_after_its_callers_time_is_answered_as_admitted() {
+    let mut answers = Vec::new();
+    // How often each call reads the run before its time ends.
+    for (call, reads) in [("poll", 2), ("repeat", 3), ("repeat with a start", 4)] {
+        let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+        let (node, queue, run) = idle_run_on(&repo).await;
+        update_until(&node, &run, UpdateWaitPolicy::Admitted)
+            .await
+            .unwrap();
+        let last_read = hold_read_after(&repo, reads);
+        let asked = tokio::time::Instant::now();
+        let steps = async {
+            let look = last_read.await;
+            assert_eq!(asked.elapsed().as_secs(), 30, "{call}");
+            reply_with(&node, &queue, update_rejected()).await;
+            look.send(()).unwrap();
+        };
+        let waits = Box::pin(async {
+            match call {
+                "poll" => poll_update(&node, &run, Duration::seconds(30)).await,
+                _ => repeat_update(&node, &queue, &run, call != "repeat").await,
+            }
+        });
+        let (answer, ()) = tokio::join!(waits, steps);
+        let answer = answer.map(|update| (update.stage, update.outcome));
+        answers.push((call, answer.map_err(|error| error.to_string())));
+    }
+    let admitted = Ok((UpdateLifecycleStage::Admitted, None));
+    assert!(
+        answers.iter().all(|(_, answer)| *answer == admitted),
+        "{answers:?}"
+    );
 }
 
 /// Reset a run to a point before its update. The new run holds the update as

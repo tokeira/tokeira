@@ -14962,7 +14962,7 @@ mod tests {
     // (service/history/api/recordworkflowtaskstarted/api.go:439-450 @ v1.32.0).
     #[tokio::test(start_paused = true)]
     async fn the_next_attempt_of_a_task_carries_its_queries() -> Result<()> {
-        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
         let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
         let first = poll_default_task(&runtime, namespace_id).await?;
         let mut rx = waiting_query(&service, first.run_key);
@@ -14975,6 +14975,25 @@ mod tests {
             .await?
             .into_inner();
         assert!(taken.queries.contains_key("q"));
+        // The query still counts as waiting while the worker has it, so a second one is
+        // refused (service/history/api/queryworkflow/api.go:190-194 @ v1.32.0).
+        let second = service
+            .query_workflow(
+                &HeaderMap::new(),
+                crate::translate::QueryWorkflowRequest {
+                    namespace: "default".into(),
+                    workflow_id: workflow_id.0,
+                    run_id: Some(run_id.0.to_string()),
+                    query_type: "read".into(),
+                    query_args: Payloads::default(),
+                    timeout: std::time::Duration::from_secs(10),
+                },
+            )
+            .await;
+        assert!(matches!(
+            second,
+            Err(EdgeError::ConsistentQueryBufferExceeded)
+        ));
         grpc.respond_workflow_task_failed(tonic::Request::new(
             workflowservice::RespondWorkflowTaskFailedRequest {
                 namespace: "default".into(),

@@ -235,8 +235,8 @@ pub struct RuntimeDispatchPublisher<R> {
     /// Resolves the originator namespace name for the External-endpoint outbound metric.
     /// `None` outside the full server (unit harnesses), where the metric is then omitted.
     namespace_resolver: Option<Arc<dyn NexusNamespaceResolver>>,
-    /// The queries that wait for a workflow task, and what owns the task that sends
-    /// them on. `None` outside the runtime, where nobody asks any.
+    /// The queries that wait for a workflow task, and the handle that spawns the task
+    /// that sends them on. `None` outside the runtime, where nobody asks any.
     waiting_queries: Option<(BufferedQueryRegistry, RuntimeShutdownHandle)>,
     /// Stamps and judges callback, outbound and delayed-dispatch deadlines; the
     /// runtime's clock, so the lanes and scanners judge what this stamps.
@@ -373,8 +373,10 @@ where
         self
     }
 
-    /// Settle the queries in `waiting` after each commit. `shutdown` owns the tasks
-    /// that send them on.
+    /// Settle the queries in `waiting` after each commit. The tasks that send them on
+    /// are spawned through `shutdown`, but in production they are plain tasks that a
+    /// stop doesn't wait for. One can take as long as the read of its run's route, up
+    /// to a minute, and a stop must not take that long.
     pub(crate) fn with_waiting_queries(
         mut self,
         waiting: BufferedQueryRegistry,

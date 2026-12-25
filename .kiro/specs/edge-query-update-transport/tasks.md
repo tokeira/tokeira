@@ -95,7 +95,7 @@ The implementation has two phases:
   - [x] 14.1 Create `buffered_queries.rs` module in `tokeira-runtime`
     - Implement `BufferedQuery` struct with `query_id`, `query_type`, `query_args`, `required_barrier: i64`, `response_tx: oneshot::Sender<QueryResult>`
     - Implement `BufferedQueryRegistry` with `Arc<Mutex<HashMap<RunKey, VecDeque<BufferedQuery>>>>`
-    - Implement `buffer(run_key, query) -> Result<(), BufferedQuery>` with per-run bounded count (256)
+    - Implement `buffer(run_key, query) -> Result<(), BufferedQuery>`, which holds at most one query per run and gives a second one back
     - Implement `drain_satisfied(run_key, observable_barrier) -> Vec<BufferedQuery>` — returns queries where `required_barrier ≤ observable_barrier`, leaves others
     - Implement `drain_all(run_key) -> Vec<BufferedQuery>`
     - Implement `remove(run_key, query_id) -> Option<BufferedQuery>` for timeout cleanup

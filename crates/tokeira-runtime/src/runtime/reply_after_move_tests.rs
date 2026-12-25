@@ -1356,6 +1356,66 @@ async fn a_duplicate_admission_leaves_the_callers_entry() {
     assert_update_completed(&answer.unwrap().outcome.unwrap(), "a duplicate");
 }
 
+/// Send the run's update again, alone or with a start. Its caller waits 30 seconds.
+async fn repeat_update(
+    node: &TokeiraRuntime<Repo>,
+    queue: &QueueKey,
+    run: &StartedWorkflowTask,
+    with_start: bool,
+) -> Result<UpdateLifecycleSnapshot> {
+    if !with_start {
+        return send_update(node, run).await;
+    }
+    let start = StartRequest {
+        namespace_id: run.origin.namespace_id,
+        workflow_id: run.workflow_id.clone(),
+        task_queue: queue.task_queue.clone(),
+        conflict_policy: WorkflowIdConflictPolicy::UseExisting,
+        ..start_request()
+    };
+    let (timeout, stage) = (Duration::seconds(30), UpdateWaitPolicy::Completed);
+    Box::pin(node.execute_multi_operation(start, update(), request(), timeout, stage, 0, false))
+        .await
+        .map(|both| both.update)
+}
+
+/// Reject the run's update after its repeat has looked it up. The read of the run that
+/// begins the repeat's wait takes `read` and finds the update gone. Call this before
+/// the repeat.
+fn reject_meanwhile<'a>(
+    node: &'a TokeiraRuntime<Repo>,
+    repo: &'a Repo,
+    queue: &'a QueueKey,
+    with_start: bool,
+    read: std::time::Duration,
+) -> impl Future<Output = ()> + 'a {
+    let (mut looked, mut go_on) = repo.pause(Point::Loaded);
+    async move {
+        // With a start, the lookup reads the run twice.
+        if with_start {
+            looked.await.unwrap();
+            let next = repo.pause(Point::Loaded);
+            go_on.send(()).unwrap();
+            (looked, go_on) = next;
+        }
+        looked.await.unwrap();
+        let (looking_again, look) = repo.pause(Point::Load);
+        go_on.send(()).unwrap();
+        looking_again.await.unwrap();
+        let rejected = WorkflowCommand::ProtocolMessage {
+            message_id: "reject".into(),
+            body: UpdateProtocolBody::Rejected {
+                update_id: "update".into(),
+                failure: Payload::new(b"no".to_vec()),
+                has_request: true,
+            },
+        };
+        reply_with(node, queue, rejected).await;
+        tokio::time::advance(read).await;
+        look.send(()).unwrap();
+    }
+}
+
 /// A repeat can find an update that the worker rejects before the repeat is at its
 /// entry. A rejection leaves nothing in the run, so the repeat is admitted as an
 /// update that the run never had. v1.32.0 looks an update up and joins or creates it
@@ -1370,55 +1430,42 @@ async fn a_repeat_of_an_update_rejected_meanwhile_is_admitted_anew() {
         update_until(&node, &run, UpdateWaitPolicy::Admitted)
             .await
             .unwrap();
-        let repeat = async {
-            if !with_start {
-                return send_update(&node, &run).await;
-            }
-            let start = StartRequest {
-                namespace_id: run.origin.namespace_id,
-                workflow_id: run.workflow_id.clone(),
-                task_queue: queue.task_queue.clone(),
-                conflict_policy: WorkflowIdConflictPolicy::UseExisting,
-                ..start_request()
-            };
-            let (timeout, stage) = (Duration::seconds(30), UpdateWaitPolicy::Completed);
-            Box::pin(node.execute_multi_operation(
-                start,
-                update(),
-                request(),
-                timeout,
-                stage,
-                0,
-                false,
-            ))
-            .await
-            .map(|both| both.update)
-        };
-        let (looked, go_on) = repo.pause(Point::Loaded);
+        let at_once = std::time::Duration::ZERO;
+        let rejected = reject_meanwhile(&node, &repo, &queue, with_start, at_once);
         let steps = async {
-            looked.await.unwrap();
-            let (looking_again, look) = repo.pause(Point::Load);
-            go_on.send(()).unwrap();
-            looking_again.await.unwrap();
-            let rejected = WorkflowCommand::ProtocolMessage {
-                message_id: "reject".into(),
-                body: UpdateProtocolBody::Rejected {
-                    update_id: "update".into(),
-                    failure: Payload::new(b"no".to_vec()),
-                    has_request: true,
-                },
-            };
-            reply_with(&node, &queue, rejected).await;
-            look.send(()).unwrap();
+            rejected.await;
             let task = assert_worker_gets_the_update(&node, &queue, &case).await;
             let mut reply = completion(&task, false);
             reply.commands = vec![update_accepted(), update_completed()];
             node.complete_workflow_task(reply).await.unwrap();
         };
+        let repeat = repeat_update(&node, &queue, &run, with_start);
         let asked = async { tokio::join!(repeat, steps) };
         let (answer, ()) = in_time(&case, asked).await;
         let answer = answer.unwrap_or_else(|error| panic!("{case}: {error:?}"));
         assert_update_completed(&answer.outcome.expect(&case), &case);
+    }
+}
+
+/// Such a repeat waits no longer than its caller asked for. Its new admission has the
+/// time that is left, not the full time again.
+#[tokio::test(start_paused = true)]
+async fn a_repeat_admitted_anew_has_the_time_that_is_left() {
+    for with_start in [false, true] {
+        let case = format!("with start {with_start}");
+        let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+        let (node, queue, run) = idle_run_on(&repo).await;
+        update_until(&node, &run, UpdateWaitPolicy::Admitted)
+            .await
+            .unwrap();
+        let slow = std::time::Duration::from_secs(20);
+        let rejected = reject_meanwhile(&node, &repo, &queue, with_start, slow);
+        let asked = tokio::time::Instant::now();
+        let repeat = Box::pin(repeat_update(&node, &queue, &run, with_start));
+        let (answer, ()) = tokio::join!(repeat, rejected);
+        let answer = answer.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert_eq!(answer.stage, UpdateLifecycleStage::Admitted, "{case}");
+        assert_eq!(asked.elapsed().as_secs(), 30, "{case}");
     }
 }
 

@@ -16,6 +16,8 @@
 //!   whether the caller returns at admission or blocks for the final
 //!   resolution. The caller registration is always cleaned up on every error
 //!   and timeout path so a failed update cannot leak a parked waiter.
+use std::ops::ControlFlow;
+
 use tokeira_kernel::deadline_after;
 
 use super::*;
@@ -578,16 +580,17 @@ where
                         &request,
                     )
                     .await?;
-                if let Some(snapshot) = repeated {
-                    return Ok(snapshot);
-                }
+                let time_left = match repeated {
+                    ControlFlow::Break(snapshot) => return Ok(snapshot),
+                    ControlFlow::Continue(time_left) => time_left,
+                };
                 // The run let the update go after the lookup, so this request is
                 // handled as if it came now.
                 return Box::pin(self.update_workflow(
                     execution,
                     update,
                     request,
-                    timeout_after,
+                    time_left,
                     wait_policy,
                     request_bytes,
                     callbacks_without_request_id,
@@ -731,10 +734,11 @@ where
     /// admission alone cannot tell it that its hold was discarded
     /// (service/history/workflow/update/update.go:258-286,411-433 @ v1.32.0).
     ///
-    /// `None` means that the run no longer has the update, because the worker rejected
-    /// it after the caller's lookup, for example. The caller then admits its own
-    /// request. v1.32.0 looks an update up and joins or creates it under one lock, so
-    /// no repeat finds nothing there (`FindOrCreate`,
+    /// `Continue` means that the run no longer has the update, because the worker
+    /// rejected it after the caller's lookup, for example. The caller then admits its
+    /// own request, in the time that `Continue` says is left of `timeout_after`.
+    /// v1.32.0 looks an update up and joins or creates it under one lock, so no repeat
+    /// finds nothing there (`FindOrCreate`,
     /// service/history/workflow/update/registry.go:226-237 @ v1.32.0). A caller whose
     /// time is up gets the error instead.
     #[allow(clippy::too_many_arguments)] // Same wait inputs plus the repeat request and its attribution.
@@ -747,7 +751,7 @@ where
         timeout_after: Duration,
         attachment: Option<tokeira_kernel::WorkflowUpdateOptionsUpdate>,
         request: &RequestContext,
-    ) -> Result<Option<UpdateLifecycleSnapshot>> {
+    ) -> Result<ControlFlow<UpdateLifecycleSnapshot, Duration>> {
         let asked = tokio::time::Instant::now();
         let attached = if attachment.is_some()
             && matches!(
@@ -777,16 +781,17 @@ where
             self.wait_for_update_stage(run_key, execution, update_id, wait_policy, timeout_after)
                 .await
         };
+        let time_left = timeout_after - asked.elapsed();
         match reached {
-            Ok(snapshot) => Ok(Some(snapshot)),
+            Ok(snapshot) => Ok(ControlFlow::Break(snapshot)),
             Err(error)
-                if asked.elapsed() < timeout_after
+                if time_left.is_positive()
                     && matches!(
                         error.downcast_ref(),
                         Some(UpdateLifecycleError::UpdateNotFound { .. })
                     ) =>
             {
-                Ok(None)
+                Ok(ControlFlow::Continue(time_left))
             }
             Err(error) => Err(error),
         }

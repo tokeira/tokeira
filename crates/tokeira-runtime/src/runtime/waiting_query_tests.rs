@@ -65,6 +65,41 @@ async fn answer_the_query_task(node: &TokeiraRuntime<Repo>, queue: &QueueKey) {
     query.response_tx.send(answered()).unwrap();
 }
 
+/// One query of a run waits at a time. A second one is refused while a worker has the
+/// first, and the next can wait once the first has its answer
+/// (service/history/api/queryworkflow/api.go:190-196 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn a_second_query_is_refused_until_the_first_has_its_answer() {
+    let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+    let (node, queue, run) = idle_run_on(&repo).await;
+    node.submit(run.run_key, signal()).await.unwrap();
+    for case in ["the first", "the next"] {
+        let task = workflow_task(&node, &queue).await;
+        let steps = async {
+            let given = answer_to_the_waiting_query(&node, &task).await;
+            let refused = ask(&node, &task).await.expect_err(case);
+            assert!(
+                refused.is::<crate::errors::ConsistentQueryBufferExceeded>(),
+                "{case}: {refused:#}"
+            );
+            // The reply asks for another task, which the next query waits for.
+            let mut reply = completion(&task, false);
+            reply.force_new_workflow_task = true;
+            node.complete_workflow_task_with_validation(
+                reply,
+                CompletionDeployment::None,
+                None,
+                given,
+            )
+            .await
+            .unwrap();
+        };
+        let asked = async { tokio::join!(ask(&node, &task), steps) };
+        let (answer, ()) = in_time(case, asked).await;
+        assert_eq!(answer.unwrap(), answered(), "{case}");
+    }
+}
+
 /// The task can end after the query has read the run and before the query is in the
 /// buffer. The commit that ended it finds no query then, so the query looks again.
 /// v1.32.0 does both under the workflow's lock

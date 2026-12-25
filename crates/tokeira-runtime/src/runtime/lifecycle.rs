@@ -12,7 +12,10 @@
 //! decides whether to start fresh, reuse an existing run, replace it atomically,
 //! or reject — matching Temporal's `WorkflowIdConflictPolicy` (against an
 //! *open* run) and `WorkflowIdReusePolicy` (against the *latest closed* run).
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    ops::ControlFlow,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use tokeira_kernel::deadline_after;
 use tokeira_proto::public::temporal::api::workflow::v1::versioning_override::PinnedOverrideBehavior;
@@ -746,7 +749,7 @@ where
         request: StartRequest,
         update: AdmittedUpdateRequest,
         update_request: RequestContext,
-        update_timeout: Duration,
+        mut update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
         callbacks_without_request_id: bool,
@@ -866,18 +869,21 @@ where
                         started: false,
                         source,
                     })?;
-                // If the run let the update go after the lookup, the call goes to
-                // the start below, as for an update that the run never knew.
-                if let Some(update) = repeated {
-                    return Ok(MultiOperationResult {
-                        run_key,
-                        run_id,
-                        first_execution_run_id: state.first_execution_run_id.unwrap_or(run_id),
-                        started: false,
-                        update_already_completed,
-                        execution_status,
-                        update,
-                    });
+                match repeated {
+                    ControlFlow::Break(update) => {
+                        return Ok(MultiOperationResult {
+                            run_key,
+                            run_id,
+                            first_execution_run_id: state.first_execution_run_id.unwrap_or(run_id),
+                            started: false,
+                            update_already_completed,
+                            execution_status,
+                            update,
+                        });
+                    }
+                    // The run let the update go after the lookup, so the call goes to
+                    // the start below, as for an update that the run never knew.
+                    ControlFlow::Continue(time_left) => update_timeout = time_left,
                 }
             }
         }

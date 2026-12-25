@@ -1,0 +1,5 @@
+kind: changed
+body: A query that must wait for a workflow task is refused with RESOURCE_EXHAUSTED while the run has another that waits or is with a worker, as in Temporal v1.32.0.
+time: 2026-12-25T12:35:00+00:00
+custom:
+    Slice: 45e3f8b3-7fee-4bc5-b327-4f9e0be6974b

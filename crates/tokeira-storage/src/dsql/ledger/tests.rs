@@ -268,22 +268,32 @@ impl LedgerStore for Unanswered {
     }
 }
 
-/// The messages of the warnings logged while it is the default subscriber.
+/// The messages logged while it is the default subscriber, from information up.
 #[derive(Clone, Debug, Default)]
-pub(in crate::dsql) struct Warnings(Arc<Mutex<Vec<String>>>);
+pub(in crate::dsql) struct Warnings(Arc<Mutex<Vec<(Level, String)>>>);
 
 impl Warnings {
     pub(in crate::dsql) fn messages(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
+        self.at(Level::WARN)
+    }
+
+    fn at(&self, level: Level) -> Vec<String> {
+        let logged = self.0.lock().unwrap();
+        logged
+            .iter()
+            .filter(|(at, _)| *at == level)
+            .map(|(_, message)| message.clone())
+            .collect()
     }
 }
 
 impl<S: Subscriber> Layer<S> for Warnings {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
-        if *event.metadata().level() == Level::WARN {
+        let level = *event.metadata().level();
+        if level <= Level::INFO {
             let mut message = String::new();
             event.record(&mut Message(&mut message));
-            self.0.lock().unwrap().push(message);
+            self.0.lock().unwrap().push((level, message));
         }
     }
 }

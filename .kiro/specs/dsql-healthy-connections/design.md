@@ -513,7 +513,10 @@ allocation in one `TransactWriteItems`:
 
 That happens once per lapse, so transactions stay off the hot item's busy path. A node whose entry lapsed
 while it was stalled finds its renewal refused. It re-registers by allocating the connections it holds,
-which may push `unallocated` negative, and the table above then evens the fleet out.
+which may push `unallocated` negative, and the table above then evens the fleet out. If it can't write its
+entry after that, the next try allocates only what it holds beyond what it has allocated already. It allocates
+everything again if the count may have got that back: `ceiling_at_us` has moved, as it does with a correction
+and a new count item, or so much time has passed that an entry whose answer was lost can have been swept.
 
 The expiry check makes the release happen once only if every write of an entry sets a new expiry, a release
 included. A refresh releases before it renews, so a node resuming from a stall may lower an entry that has
@@ -626,6 +629,20 @@ The table refuses an update that meets a sweep's transaction on the same item, a
 again. The store does: it sends the update up to five times in all, with growing random pauses that come to
 300 ms at most. The table has answered, so this is not a store failure.
 
+**When a call hangs.** The SDK limits the connect to 3.1 seconds. Once a request is sent, neither the SDK nor
+the ledger limits the wait for its answer. A refresh makes its calls one after the other, so one that hangs, to
+the count item for instance, holds up the renewal too.
+
+- **Until its entry lapses**, 30 seconds or more, only its allocation stands still. The node serves with the
+  connections it holds.
+- **Then another node returns its allocation**, as if it had stopped. The waiting node goes on serving and holds
+  its connections, so the fleet may go above its ceiling by as many. It logs nothing, and its gauge doesn't show
+  it, because no call has failed yet.
+- **It ends with the call.** If the other end is gone, the operating system gives the connection up, after about
+  15 minutes with Linux's defaults, and the SDK tries again on a new one. An endpoint that takes the request and
+  never answers can hold it for longer. The node then finds its renewal refused and allocates again for what it
+  holds.
+
 **When the store is out of reach** (Requirement 6). After a store failure, past the SDK's retries:
 
 - A node that has read the fleet admits through a local limiter. It runs at its fair share of the learned
@@ -636,6 +653,9 @@ again. The store does: it sends the update up to five times in all, with growing
 - When the store answers again, the node charges the rate item for what it opened, with one busy update that
   adds that many intervals. Then it books from the ledger again.
 - A gauge reads one while the store is out of reach.
+- The node logs one warning when an outage begins, and one line with the connections it charged when it ends.
+  An outage ends with a refresh in which nothing fails. So it is one outage while only some writes fail,
+  although every refresh reads the table.
 
 ### 2. The quota reader (`crates/tokeira-storage/src/dsql/quota.rs`)
 
@@ -1511,7 +1531,7 @@ SHALL apply, whatever allocations and releases come between them, and the count 
 | A retired setting is set | Accepted and ignored | One warning naming the key |
 | `GetServiceQuota` denied, throttled, failing or not answering within `QUOTA_CALL_TIMEOUT` | Last value kept, or 10,000 before any read | One warning per run of failures; gauge label `source` |
 | Per-cluster read: `NoSuchResourceException` | The account's value applies | Label `source=account` |
-| Store failure, after SDK retries | Out-of-reach mode (Requirement 6). If only writes to the count item fail, the node still renews its entry | One warning; `tokeira_dsql_connection_ledger_unreachable` = 1 |
+| Store failure, after SDK retries | Out-of-reach mode (Requirement 6). If only writes to the count item fail, the node still renews its entry | One warning per outage; `tokeira_dsql_connection_ledger_unreachable` = 1 |
 | Store never read at startup | The node starts, opens nothing and keeps trying | One warning naming the table; the warmup warning gives the connections held |
 | Failed condition on a ledger item | The returned item corrects the node's view; retried up to 4 times | Nothing, unless contention persists (debug log) |
 | `TransactionCanceledException` while sweeping a lapse | Left to the next refresh | Nothing |

@@ -69,10 +69,10 @@ use self::{
     policy::{
         LocalAdmission, LocalLedger,
         count::{
-            CountField, CountItem, Decision, EntryUpdate, Fleet, LimitInUse, Mark, Miscount,
-            NodeEntry, Sweep, ceiling_target, decide, lapse_us, mark_until_us, plan_allocate,
-            plan_ceiling_recovery, plan_count_refusal, plan_create, plan_limit, plan_mark,
-            plan_register, plan_release, plan_sweeps, refresh_interval_us, shard_of,
+            CountField, CountItem, Decision, EntryUpdate, Fleet, LAPSE_FLOOR_US, LimitInUse, Mark,
+            Miscount, NodeEntry, Sweep, ceiling_target, decide, lapse_us, mark_until_us,
+            plan_allocate, plan_ceiling_recovery, plan_count_refusal, plan_create, plan_limit,
+            plan_mark, plan_register, plan_release, plan_sweeps, refresh_interval_us, shard_of,
         },
         rate::{
             ADMISSION_ATTEMPTS, AdmissionPlan, Booking, ITEM_TTL_SECONDS, NodeId, PROBE_TIMEOUT_US,
@@ -236,6 +236,11 @@ struct State {
     /// Set while the store is out of reach.
     local: Option<LocalLedger>,
     unread_warned: bool,
+    /// Set from the warning that the store is out of reach until a refresh in
+    /// which nothing failed: the connections charged to the fleet since. While
+    /// only some writes fail, each refresh ends `local` with its read and begins
+    /// it again with the first failed write, and that is one outage to an operator.
+    outage: Option<u32>,
     /// The connections the count item has allocated to this node.
     allocation: u32,
     /// The part of the allocation the policy asked back and the node has not
@@ -243,6 +248,9 @@ struct State {
     /// retires down to it before the allocation is released.
     release: u32,
     registered: bool,
+    /// The count item's `ceiling_at_us` when this node last allocated there to
+    /// register.
+    allocated_under_us: i64,
     /// The node has left the fleet, and never registers again.
     left: bool,
     /// The expiry of this node's entry as last written.
@@ -420,9 +428,11 @@ impl Ledger {
             read_once: false,
             local: None,
             unread_warned: false,
+            outage: None,
             allocation: 0,
             release: 0,
             registered: false,
+            allocated_under_us: i64::MIN,
             left: false,
             expires_us: 0,
             usage: NodeUse::default(),
@@ -687,6 +697,10 @@ impl Shared {
             let nodes = state.nodes();
             let allocation = state.offered();
             state.local = Some(LocalLedger::new(&state.rate, nodes, allocation));
+            if state.outage.is_some() {
+                return;
+            }
+            state.outage = Some(0);
             tracing::warn!(
                 endpoint = %self.endpoint,
                 location = self.store.location(),
@@ -1080,15 +1094,6 @@ impl Shared {
                     return;
                 }
             }
-            tracing::info!(
-                endpoint = %self.endpoint,
-                location = self.store.location(),
-                charged = booked,
-                "the DSQL connection ledger in {} answers again; this node charged the fleet's \
-                 pace for the {} connections it opened meanwhile",
-                self.store.location(),
-                booked
-            );
         }
         {
             let mut state = self.lock();
@@ -1101,11 +1106,38 @@ impl Shared {
                 .collect();
             state.read_once = true;
             state.local = None;
+            if let Some(charged) = &mut state.outage {
+                *charged = charged.saturating_add(booked.unwrap_or(0));
+            }
         }
-        if let Err(error) = self.settle(&snapshot, now).await {
-            self.lose_store(&error);
+        match self.settle(&snapshot, now).await {
+            Ok(()) => self.note_outage_over(),
+            Err(error) => self.lose_store(&error),
         }
         self.publish();
+    }
+
+    /// Log the end of an outage after a refresh in which nothing failed, unless
+    /// an admission has lost the store again meanwhile.
+    fn note_outage_over(&self) {
+        let charged = {
+            let mut state = self.lock();
+            if state.local.is_some() {
+                return;
+            }
+            state.outage.take()
+        };
+        if let Some(charged) = charged {
+            tracing::info!(
+                endpoint = %self.endpoint,
+                location = self.store.location(),
+                charged,
+                "the DSQL connection ledger in {} answers again; this node charged the fleet's \
+                 pace for the {} connections it opened meanwhile",
+                self.store.location(),
+                charged
+            );
+        }
     }
 
     /// Charge the rate item for `booked` connections opened while it was out
@@ -1150,13 +1182,15 @@ impl Shared {
         // connections they still hold unallocated. So the error waits.
         let allocated = self.settle_allocations(snapshot, now).await;
         // After a return whose write to the count failed, this also gives the
-        // entry its whole allocation again, so that the two add up until the
-        // next try.
+        // entry its whole allocation again. If that write didn't apply, the two add
+        // up until the next try. If it applied and only its answer was lost, the
+        // count holds the returned connections a second time until `correct` takes
+        // them back.
         self.renew(now).await?;
         // A refused renewal means the entry lapsed and its allocation was
         // released: register again before the view is published, so the reservoir is
         // never offered an allocation of nothing for the connections it holds.
-        self.register(now).await?;
+        self.register().await?;
         allocated?;
         self.recover(now).await
     }
@@ -1207,7 +1241,7 @@ impl Shared {
         if !lapsed {
             self.correct(snapshot).await?;
         }
-        self.register(now).await?;
+        self.register().await?;
         self.release_unused(now).await?;
         self.decide(now).await
     }
@@ -1259,27 +1293,46 @@ impl Shared {
     /// it allocates again for the connections it holds, whether or not
     /// `unallocated` covers them; the fleet evens out around them. It
     /// allocates before it writes the entry: a node that stops in between
-    /// leaves connections allocated but unused, never counted twice.
-    async fn register(&self, now: i64) -> Result<(), LedgerStoreError> {
-        let (registered, held) = {
+    /// leaves connections allocated but unused, never counted twice. If the entry
+    /// can't be written, the next try allocates only what the node holds beyond
+    /// that, while the count still has it as allocated.
+    ///
+    /// It reads the clock itself. A node mostly registers again after a stall in
+    /// the middle of a refresh, and an entry that counted from the time the
+    /// refresh began would have lapsed before it was written.
+    async fn register(&self) -> Result<(), LedgerStoreError> {
+        let (mut allocation, short) = {
+            let now = self.clock.now_us();
             let state = self.lock();
-            (state.registered, state.usage.held)
-        };
-        if registered {
-            return Ok(());
-        }
-        if held > 0 {
-            let written = self.store.update_count(&plan_register(held)).await?;
-            let mut state = self.lock();
-            state.count = written.item;
-            if written.applied {
-                state.allocation = held;
-                state.changed_at_us = now;
+            if state.registered {
+                return Ok(());
             }
+            // The count may have got back what an earlier try allocated, and an
+            // entry for it would then count it twice. A correction returned it as
+            // missing, or the count item was created anew: both move
+            // `ceiling_at_us`. Or the entry was written, its answer was lost, and
+            // another node swept it once it had lapsed. If the count got nothing
+            // back after all, because it was the ceiling that moved, the
+            // connections are missing until `correct` returns them.
+            let given_back = state.count.get(CountField::CeilingAt) != state.allocated_under_us
+                || now.saturating_sub(state.changed_at_us) >= LAPSE_FLOOR_US;
+            let allocation = if given_back { 0 } else { state.allocation };
+            (allocation, state.usage.held.saturating_sub(allocation))
+        };
+        if short > 0 {
+            let written = self.store.update_count(&plan_register(short)).await?;
+            let mut state = self.lock();
+            if written.applied {
+                allocation += short;
+                state.allocated_under_us = written.item.get(CountField::CeilingAt);
+                state.changed_at_us = self.clock.now_us();
+            }
+            state.count = written.item;
         }
         let (entry, expires) = {
-            let state = self.lock();
-            let expires = now + lapse_us(state.nodes());
+            let mut state = self.lock();
+            state.allocation = allocation;
+            let expires = self.clock.now_us() + lapse_us(state.nodes());
             (self.entry(&state, state.allocation, expires), expires)
         };
         // Refused only when the entry already exists, which this node's own

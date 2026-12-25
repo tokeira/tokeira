@@ -835,9 +835,10 @@ the engine's `WallClock` and run on Tokio's paused time.
     - Add example tests over real `Ledger`s, each through its own way to one in-process store that loses, repeats
       or holds back answers, or refuses writes: a sole node whose first answer is lost, a node killed at its
       start, a release that applies twice, a share lowered while the count item is missing, two nodes that correct
-      at once, a node that stalls between its two writes, one that takes long to register again, a release that
-      keeps failing or comes after its correction, and a count item that takes no writes for longer than a lapse.
-      Add random runs with and without faults, and one of busy fleets of 3 and 20 nodes.
+      at once, a node that stalls between its two writes, one that takes long or several tries to register again,
+      a release that keeps failing or comes after its correction, and a count item that takes no writes for longer
+      than a lapse, which the log shows as one outage. Add random runs with and without faults, and one of busy
+      fleets of 3 and 20 nodes.
     - Add unit tests that a correction doesn't put off the ceiling's rise, and applies once though the ceiling
       changes in the same microsecond.
     - Add the correction to the stores' contract cases, which also run against DynamoDB.

@@ -137,7 +137,6 @@ fn read_baseline_separates_background_reads_and_rejects_extra_start_reads() {
 }
 
 pub(super) async fn owner_service<R: RunRepository + 'static>(
-    repo: Arc<R>,
     owner: Arc<TokeiraRuntime<R>>,
     auth: Arc<dyn crate::interceptors::Authenticator>,
 ) -> WorkflowTaskDispatchGrpc<R> {
@@ -150,30 +149,8 @@ pub(super) async fn owner_service<R: RunRepository + 'static>(
         .insert(ResolvedNamespace::active("other"))
         .await
         .unwrap();
-    let interceptors = Arc::new(EdgeInterceptors::configured(
-        namespaces.clone(),
-        auth,
-        false,
-    ));
-    let workflow = WorkflowService::new_with_buffered_queries_and_history_wait_registry(
-        Arc::new(crate::grpc::runtime_adapter::RuntimeAdapter::new(
-            owner.clone(),
-        )),
-        Arc::new(crate::InMemoryExecutionResolver::new()),
-        Arc::new(crate::EmptyVisibilityApi),
-        repo.clone(),
-        Arc::new(crate::InMemoryOperatorApi::new("test", "test")),
-        namespaces,
-        interceptors.clone(),
-        crate::PollerRegistry::default(),
-        crate::PendingQueryStore::default(),
-        owner.buffered_queries(),
-        owner.broker(),
-        crate::LongPollGate::new(None),
-        Arc::new(crate::LocalOnlyRouter),
-        crate::HistoryWaitRegistry::default(),
-    );
-    WorkflowTaskDispatchGrpc::new(owner.clone(), interceptors, workflow)
+    let interceptors = Arc::new(EdgeInterceptors::configured(namespaces, auth, false));
+    WorkflowTaskDispatchGrpc::new(owner, interceptors)
 }
 
 async fn case<R: RunRepository + LeaseRepository + 'static>(
@@ -283,12 +260,7 @@ async fn case<R: RunRepository + LeaseRepository + 'static>(
             .unwrap();
     }
 
-    let service = owner_service(
-        repo.clone(),
-        owner.clone(),
-        Arc::new(super::tests::WorkerAuth::default()),
-    )
-    .await;
+    let service = owner_service(owner.clone(), Arc::new(super::tests::WorkerAuth::default())).await;
     let cancel = CancellationToken::new();
     let (address, transport) = if sockets {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -583,9 +583,8 @@ async fn node_with_activity<R: RunRepository + 'static>(
         tokeira_edge::HistoryWaitRegistry::default(),
     )
     .with_peer_poll_records(Some(Arc::new(poll_records)));
-    let service =
-        WorkflowTaskDispatchGrpc::new(runtime.clone(), interceptors.clone(), workflow.clone())
-            .with_peer(Some(peer.clone()));
+    let service = WorkflowTaskDispatchGrpc::new(runtime.clone(), interceptors.clone())
+        .with_peer(Some(peer.clone()));
     let faults = Arc::new(Faults::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

@@ -4955,7 +4955,6 @@ where
     let dispatch_grpc = tokeira_edge::grpc::workflow_dispatch::WorkflowTaskDispatchGrpc::new(
         runtime.clone(),
         interceptors.clone(),
-        workflow_service.clone(),
     )
     .with_peer(peer.clone());
     let activity_dispatch_grpc =

@@ -111,28 +111,27 @@ use crate::{
         NamespaceCapabilities, NamespaceDescription, NamespaceStateUpdate, PauseActivityRequest,
         PauseActivityResponse, PauseWorkflowExecutionRequest, PauseWorkflowExecutionResponse,
         PollActivityTaskQueueRequest, PollActivityTaskQueueResponse, PollWorkflowTaskQueueRequest,
-        PollWorkflowTaskQueueResponse, PriorityChange, QueryResultDto, QueryWorkflowRequest,
-        QueryWorkflowResponse, RecordActivityTaskHeartbeatByIdRequest,
-        RecordActivityTaskHeartbeatByIdResponse, RecordActivityTaskHeartbeatRequest,
-        RecordActivityTaskHeartbeatResponse, RegisterNamespaceRequest,
-        RequestCancelWorkflowExecutionRequest, RequestCancelWorkflowExecutionResponse,
-        RequestedRetention, ResetActivityRequest, ResetActivityResponse,
-        ResetWorkflowExecutionRequest, ResetWorkflowExecutionResponse, ResolvedWorkflowExecution,
-        RespondActivityTaskCanceledByIdRequest, RespondActivityTaskCanceledByIdResponse,
-        RespondActivityTaskCanceledRequest, RespondActivityTaskCanceledResponse,
-        RespondActivityTaskCompletedByIdRequest, RespondActivityTaskCompletedByIdResponse,
-        RespondActivityTaskCompletedRequest, RespondActivityTaskCompletedResponse,
-        RespondActivityTaskFailedByIdRequest, RespondActivityTaskFailedByIdResponse,
-        RespondActivityTaskFailedRequest, RespondActivityTaskFailedResponse,
-        RespondWorkflowTaskCompletedRequest, RespondWorkflowTaskCompletedResponse,
-        SignalWithStartWorkflowExecutionRequest, SignalWithStartWorkflowExecutionResponse,
-        SignalWorkflowExecutionRequest, SignalWorkflowExecutionResponse,
-        StartWorkflowExecutionRequest, StartWorkflowExecutionResponse, SystemCapabilities,
-        SystemInfo, TaskQueueConfig, TaskQueuePartition, TaskQueueVersionInfo,
-        TerminateWorkflowExecutionRequest, TerminateWorkflowExecutionResponse,
-        UnpauseActivityRequest, UnpauseActivityResponse, UnpauseWorkflowExecutionRequest,
-        UnpauseWorkflowExecutionResponse, UpdateActivityOptionsRequest,
-        UpdateActivityOptionsResponse, UpdateNamespaceRequest,
+        PollWorkflowTaskQueueResponse, PriorityChange, QueryWorkflowRequest, QueryWorkflowResponse,
+        RecordActivityTaskHeartbeatByIdRequest, RecordActivityTaskHeartbeatByIdResponse,
+        RecordActivityTaskHeartbeatRequest, RecordActivityTaskHeartbeatResponse,
+        RegisterNamespaceRequest, RequestCancelWorkflowExecutionRequest,
+        RequestCancelWorkflowExecutionResponse, RequestedRetention, ResetActivityRequest,
+        ResetActivityResponse, ResetWorkflowExecutionRequest, ResetWorkflowExecutionResponse,
+        ResolvedWorkflowExecution, RespondActivityTaskCanceledByIdRequest,
+        RespondActivityTaskCanceledByIdResponse, RespondActivityTaskCanceledRequest,
+        RespondActivityTaskCanceledResponse, RespondActivityTaskCompletedByIdRequest,
+        RespondActivityTaskCompletedByIdResponse, RespondActivityTaskCompletedRequest,
+        RespondActivityTaskCompletedResponse, RespondActivityTaskFailedByIdRequest,
+        RespondActivityTaskFailedByIdResponse, RespondActivityTaskFailedRequest,
+        RespondActivityTaskFailedResponse, RespondWorkflowTaskCompletedRequest,
+        RespondWorkflowTaskCompletedResponse, SignalWithStartWorkflowExecutionRequest,
+        SignalWithStartWorkflowExecutionResponse, SignalWorkflowExecutionRequest,
+        SignalWorkflowExecutionResponse, StartWorkflowExecutionRequest,
+        StartWorkflowExecutionResponse, SystemCapabilities, SystemInfo, TaskQueueConfig,
+        TaskQueuePartition, TaskQueueVersionInfo, TerminateWorkflowExecutionRequest,
+        TerminateWorkflowExecutionResponse, UnpauseActivityRequest, UnpauseActivityResponse,
+        UnpauseWorkflowExecutionRequest, UnpauseWorkflowExecutionResponse,
+        UpdateActivityOptionsRequest, UpdateActivityOptionsResponse, UpdateNamespaceRequest,
         UpdateWorkflowExecutionOptionsRequest, UpdateWorkflowExecutionOptionsResponse,
         UpdateWorkflowExecutionRequest, UpdateWorkflowExecutionResponse, VersioningOverride,
         VersioningOverrideChange, WorkflowExecutionDescription, WorkflowQueryDto, from_internal,
@@ -217,8 +216,6 @@ pub struct WorkflowCompletionDetails {
     pub workflow_task: Option<StartedWorkflowTask>,
     /// Activities started in the completion commit, in command order.
     pub activity_tasks: Vec<StartedActivityTask>,
-    /// Open committed image with no pending WFT, for buffered-query release.
-    pub quiescent_state: Option<tokeira_kernel::WorkflowState>,
     /// Last completed started ID when a speculative task was discarded.
     pub reset_history_event_id: i64,
 }
@@ -786,11 +783,16 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
 
     /// A deferred refusal must reach the lane with the original close.
     /// Runtimes without that capability cannot safely accept this task.
+    ///
+    /// The runtime gives `_answers` to the callers of the queries that the task
+    /// carried, once the task has ended. A runtime that takes no queries has nobody
+    /// to give them to.
     async fn complete_workflow_task_with_validation(
         &self,
         req: WorkflowTaskCompletedRequest,
         deployment: tokeira_runtime::CompletionDeployment,
         successor_error: Option<tokeira_runtime::ContinueAsNewError>,
+        _answers: tokeira_runtime::QueryAnswers,
     ) -> Result<WorkflowMutationOutcome> {
         if successor_error.is_some() {
             anyhow::bail!("continue-as-new validation unavailable");
@@ -809,11 +811,6 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     ) -> Result<std::convert::Infallible> {
         anyhow::bail!("completion page validation unavailable")
     }
-
-    /// Send the queries that waited for a workflow task of the run to its workers.
-    /// `state` is the open run after a completion that left no task to carry them. A
-    /// runtime that takes no queries has none to send.
-    async fn release_buffered_queries(&self, _state: &tokeira_kernel::WorkflowState) {}
 
     /// `RespondWorkflowTaskFailed`: fail the workflow task identified by
     /// `token`, or — for cause `GrpcMessageTooLarge` — force-close-terminate
@@ -5307,72 +5304,6 @@ impl WorkflowService {
         )
     }
 
-    /// Attach buffered queries whose consistency barrier has been met.
-    ///
-    /// Queries in the `BufferedQueryRegistry` each carry a `required_barrier`
-    /// (the `last_event_id` the caller must observe). We only drain queries
-    /// whose barrier is at or below `observable_barrier` — this guarantees
-    /// the worker will evaluate the query against state that includes the
-    /// write the caller was waiting on. Queries whose barrier is still ahead
-    /// stay buffered until the next WFT completion advances the watermark.
-    async fn attach_buffered_queries(
-        &self,
-        run_key: RunKey,
-        observable_barrier: i64,
-        task_token: &[u8],
-        target: &mut std::collections::HashMap<String, WorkflowQueryDto>,
-    ) {
-        for query in self
-            .buffered_queries
-            .drain_satisfied(run_key, observable_barrier)
-        {
-            let query_id = self.identities().next_uuid().to_string();
-            self.pending_queries
-                .insert(task_token, query_id.clone(), query.response_tx)
-                .await;
-            target.insert(
-                query_id,
-                WorkflowQueryDto {
-                    query_type: query.query_type,
-                    query_args: query.query_args,
-                },
-            );
-        }
-    }
-
-    /// Bind a preflighted query selection to a committed task without consuming
-    /// buffered payloads. A lost reply can be retried by the next task attempt.
-    pub(crate) async fn bind_prepared_queries(
-        &self,
-        run: RunKey,
-        barrier: i64,
-        token: &[u8],
-        queries: Vec<tokeira_runtime::BufferedQueryTransport>,
-    ) -> std::collections::HashMap<String, WorkflowQueryDto> {
-        let mut result = std::collections::HashMap::new();
-        for query in queries
-            .into_iter()
-            .filter(|query| query.required_barrier <= barrier)
-        {
-            self.pending_queries
-                .insert_buffered(
-                    token,
-                    query.query_id.clone(),
-                    self.buffered_queries.clone(),
-                    run,
-                )
-                .await;
-            result.insert(
-                query.query_id,
-                WorkflowQueryDto {
-                    query_type: query.query_type,
-                    query_args: query.query_args,
-                },
-            );
-        }
-        result
-    }
-
     async fn build_direct_query_poll_response(
         &self,
         query: tokeira_runtime::QueryTask,
@@ -6127,7 +6058,6 @@ impl WorkflowService {
         started: &StartedWorkflowTask,
         response: &mut PollWorkflowTaskQueueResponse,
     ) -> EdgeResult<()> {
-        let task_token = response.task_token.clone();
         let observable_barrier = response
             .payload
             .history
@@ -6135,7 +6065,7 @@ impl WorkflowService {
             .map(|event| event.event_id)
             .unwrap_or(response.started_event_id);
         let decorations = self
-            .workflow_task_decorations(started, observable_barrier, &task_token)
+            .workflow_task_decorations(started, observable_barrier)
             .await?;
         response.queries.extend(decorations.queries);
         response.messages.extend(decorations.messages);
@@ -6148,16 +6078,14 @@ impl WorkflowService {
         &self,
         started: &StartedWorkflowTask,
         observable_barrier: i64,
-        task_token: &[u8],
     ) -> EdgeResult<crate::grpc::workflow_dispatch::WorkflowTaskDecorations> {
-        let mut decorations = crate::grpc::workflow_dispatch::WorkflowTaskDecorations::default();
-        self.attach_buffered_queries(
-            started.run_key,
-            observable_barrier,
-            task_token,
-            &mut decorations.queries,
-        )
-        .await;
+        let mut decorations = crate::grpc::workflow_dispatch::WorkflowTaskDecorations {
+            queries: crate::grpc::workflow_dispatch::queries_for_task(
+                self.buffered_queries.snapshot(started.run_key),
+                observable_barrier,
+            ),
+            ..Default::default()
+        };
 
         // Selection is fixed by the committed start. A slow poll response
         // cannot consume a later admission (service/history/api/recordworkflowtaskstarted/api.go:452-457 @ v1.32.0).
@@ -6474,30 +6402,6 @@ impl WorkflowService {
         }
     }
 
-    async fn deliver_query_results(
-        &self,
-        task_token: &[u8],
-        results: &HashMap<String, QueryResultDto>,
-    ) {
-        for (query_id, result) in results {
-            if let Some(sender) = self.pending_queries.take(task_token, query_id).await {
-                let _ = sender.send(match result {
-                    QueryResultDto::Answered { result } => QueryResult::Completed {
-                        result: result.clone(),
-                    },
-                    QueryResultDto::Failed {
-                        error_message,
-                        failure,
-                    } => QueryResult::Failed {
-                        message: error_message.clone(),
-                        failure: failure.clone(),
-                    },
-                    QueryResultDto::ResultTooLarge => QueryResult::ResultTooLarge,
-                });
-            }
-        }
-    }
-
     /// Owner-local waiter delivery and cross-namespace checks use the original admitted caller.
     async fn respond_workflow_task_completed_admitted(
         &self,
@@ -6577,7 +6481,10 @@ impl WorkflowService {
                 }
                 let query_only = task_token.logical_seq.0 == 0;
                 let deployment = req.completion_deployment;
-                let results = std::mem::take(&mut req.query_results);
+                let answers: tokeira_runtime::QueryAnswers = std::mem::take(&mut req.query_results)
+                    .into_iter()
+                    .map(|(query_id, result)| (query_id, result.into()))
+                    .collect();
                 let command_admission = std::mem::take(&mut req.command_admission);
                 let mut req = to_internal::workflow_task_completed_with_token(
                     req,
@@ -6654,7 +6561,6 @@ impl WorkflowService {
                         _ => namespace_id,
                     };
                 }
-                let answer_queries = self.deliver_query_results(&bytes, &results);
 
                 let successor_error = crate::search_attribute_admission::admit_commands(
                     self.visibility.as_ref(),
@@ -6716,7 +6622,6 @@ impl WorkflowService {
                 }
 
                 if query_only && req.commands.is_empty() {
-                    answer_queries.await;
                     self.delete_consumed_task_provenance(
                         provenance,
                         Action::RespondWorkflowTaskCompleted,
@@ -6768,27 +6673,22 @@ impl WorkflowService {
                 };
 
                 let run_key = req.token.run_key;
-                let outcome = self
-                    .runtime
-                    .complete_workflow_task_with_validation(req, deployment, successor_error)
-                    .await;
-                // A persisted task failure still carries query answers. A
-                // version refusal, a refused command target or a dropped
-                // transient failure bypasses them: history answers only once
-                // it has handled every command or failed the task
+                // The run's lane gives the answers out once the task has ended, also
+                // when this call has ended before. A persisted task failure still
+                // carries them. A version refusal, a refused command target or a
+                // dropped transient failure doesn't: history answers only once it has
+                // handled every command or failed the task
                 // (service/history/api/respondworkflowtaskcompleted/api.go:221-272,442-451,510-513,768-780 @ v1.32.0).
-                if outcome.as_ref().err().is_none_or(|error| {
-                    error.is::<tokeira_runtime::WorkflowTaskHeartbeatTimedOut>()
-                        || error
-                            .downcast_ref::<tokeira_runtime::InvalidWorkflowCommand>()
-                            .is_some_and(|e| e.task_failed)
-                        || error
-                            .downcast_ref::<tokeira_runtime::UpdateMessageNotFound>()
-                            .is_some_and(|e| e.task_failed)
-                }) {
-                    answer_queries.await;
-                }
-                let mut outcome = outcome.map_err(|error| completion_error(error, &bytes))?;
+                let mut outcome = self
+                    .runtime
+                    .complete_workflow_task_with_validation(
+                        req,
+                        deployment,
+                        successor_error,
+                        answers,
+                    )
+                    .await
+                    .map_err(|error| completion_error(error, &bytes))?;
                 self.delete_consumed_task_provenance(
                     provenance,
                     Action::RespondWorkflowTaskCompleted,
@@ -6847,46 +6747,39 @@ impl WorkflowService {
                     }
                 }
 
-                if let Some(details) = details {
-                    if let Some(started) = details.workflow_task {
-                        let mut workflow_task = from_internal::poll_response(
-                            started.clone(),
-                            self.repo.as_ref(),
-                            namespace_id,
+                if let Some(started) = details.and_then(|details| details.workflow_task) {
+                    let mut workflow_task = from_internal::poll_response(
+                        started.clone(),
+                        self.repo.as_ref(),
+                        namespace_id,
+                    )
+                    .await
+                    .map_err(EdgeError::from)?;
+                    // Completion update processing precedes decoration. Inline
+                    // tasks carry incremental history even without a sticky poll
+                    // (respondworkflowtaskcompleted/api.go:747-764 @ v1.31.0).
+                    self.decorate_workflow_task_response(&started, &mut workflow_task)
+                        .await?;
+                    let deadline_message =
+                        "Workflow Task deadline exceeds the supported time range.";
+                    let expires_at = started
+                        .started_time
+                        .checked_add(started.workflow_task_timeout)
+                        .ok_or_else(|| EdgeError::Internal(deadline_message.to_owned()))?;
+                    if self
+                        .register_optional_scoped_task_provenance(
+                            &context,
+                            Action::PollWorkflowTaskQueue,
+                            &workflow_task.task_token,
+                            &started.origin,
+                            expires_at,
                         )
                         .await
-                        .map_err(EdgeError::from)?;
-                        // Completion update processing precedes decoration. Inline
-                        // tasks carry incremental history even without a sticky poll
-                        // (respondworkflowtaskcompleted/api.go:747-764 @ v1.31.0).
-                        self.decorate_workflow_task_response(&started, &mut workflow_task)
-                            .await?;
-                        let deadline_message =
-                            "Workflow Task deadline exceeds the supported time range.";
-                        let expires_at = started
-                            .started_time
-                            .checked_add(started.workflow_task_timeout)
-                            .ok_or_else(|| EdgeError::Internal(deadline_message.to_owned()))?;
-                        if self
-                            .register_optional_scoped_task_provenance(
-                                &context,
-                                Action::PollWorkflowTaskQueue,
-                                &workflow_task.task_token,
-                                &started.origin,
-                                expires_at,
-                            )
-                            .await
-                        {
-                            resp.workflow_task = Some(workflow_task);
-                        }
-                        // A withheld reply remains started. Only its timeout may
-                        // make it pollable again; never republish on evidence failure.
-                    } else if let Some(state) = details.quiescent_state {
-                        // QueryCompletionTypeUnblocked applies only when no new
-                        // task exists, including an inline task whose reply was lost
-                        // (respondworkflowtaskcompleted/api.go:731,1010-1029 @ v1.31.0).
-                        self.runtime.release_buffered_queries(&state).await;
+                    {
+                        resp.workflow_task = Some(workflow_task);
                     }
+                    // A withheld reply remains started. Only its timeout may
+                    // make it pollable again; never republish on evidence failure.
                 }
 
                 Ok(resp)
@@ -12991,8 +12884,9 @@ mod tests {
         workflowservice::{self, workflow_service_server::WorkflowService as _},
     };
     use tokeira_runtime::{
-        InMemoryBroker, LaneConfig, TaskQueueConfigEntry, TaskQueueConfigKind, TimerScannerConfig,
-        TokeiraRuntime, UpdateLifecycleStage, UpdateWaitPolicy, WorkflowTimeoutScannerConfig,
+        InMemoryBroker, LaneConfig, QueryResult, TaskQueueConfigEntry, TaskQueueConfigKind,
+        TimerScannerConfig, TokeiraRuntime, UpdateLifecycleStage, UpdateWaitPolicy,
+        WorkflowTimeoutScannerConfig,
     };
     use tokeira_storage::{
         CommitResult, InMemoryStore, ProvenancePut, RunRepository, WorkerTaskProvenance,
@@ -13015,9 +12909,9 @@ mod tests {
         routing::LocalOnlyRouter,
         translate::{
             ActivityOptions, ExecuteMultiOperationOutcome, ExecuteMultiOperationRequest,
-            PollWorkflowTaskQueueRequest, Priority, RespondWorkflowTaskCompletedRequest,
-            SignalWorkflowExecutionRequest, UpdateActivityOptionsRequest, UpdateWaitPolicyDto,
-            UpdateWorkflowExecutionRequest,
+            PollWorkflowTaskQueueRequest, Priority, QueryResultDto,
+            RespondWorkflowTaskCompletedRequest, SignalWorkflowExecutionRequest,
+            UpdateActivityOptionsRequest, UpdateWaitPolicyDto, UpdateWorkflowExecutionRequest,
         },
     };
     use prost::Message as _;
@@ -14139,17 +14033,10 @@ mod tests {
                 .contains("TimerId must not contain the NUL character"),
             "{status}"
         );
-        let mut poll = tonic::Request::new(workflowservice::PollWorkflowTaskQueueRequest {
-            namespace: "default".into(),
-            task_queue: Some(TaskQueue {
-                name: "queue-a".into(),
-                ..Default::default()
-            }),
-            identity: "worker".into(),
-            ..Default::default()
-        });
-        poll.set_timeout(std::time::Duration::from_secs(60));
-        let retry = grpc.poll_workflow_task_queue(poll).await?.into_inner();
+        let retry = grpc
+            .poll_workflow_task_queue(wire_poll())
+            .await?
+            .into_inner();
         assert_eq!(retry.attempt, 2);
         assert!(!retry.task_token.is_empty());
         assert_ne!(retry.task_token, token);
@@ -14290,6 +14177,20 @@ mod tests {
             commands,
             ..Default::default()
         })
+    }
+
+    fn wire_poll() -> tonic::Request<workflowservice::PollWorkflowTaskQueueRequest> {
+        let mut poll = tonic::Request::new(workflowservice::PollWorkflowTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: Some(TaskQueue {
+                name: "queue-a".into(),
+                ..Default::default()
+            }),
+            identity: "worker".into(),
+            ..Default::default()
+        });
+        poll.set_timeout(std::time::Duration::from_secs(60));
+        poll
     }
 
     #[allow(deprecated)] // Target namespaces are deprecated on the wire.
@@ -14982,52 +14883,50 @@ mod tests {
         Ok(())
     }
 
-    // The worker returns the bytes its poll node encoded, while the owner
-    // held the query under its own. Nodes of two releases encode one task
-    // with and without its IDs; either reply answers the query.
+    // The worker returns the bytes its poll node encoded. Nodes of two releases
+    // encode one task with and without its IDs; either reply answers the query.
     #[tokio::test]
-    async fn a_reply_answers_a_query_held_under_either_encoding() -> Result<()> {
-        for ids_on_hold in [true, false] {
+    async fn a_reply_answers_a_query_with_either_encoding_of_its_task() -> Result<()> {
+        for with_ids in [true, false] {
             let (service, runtime, namespace_id, workflow_id, run_id) =
                 update_test_service().await?;
             let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
             let task = poll_default_task(&runtime, namespace_id).await?;
-            let with_ids = crate::task_token::encode_workflow(
-                task.token.clone(),
-                namespace_id,
-                &workflow_id.0,
-                &run_id.0.to_string(),
-            )?;
-            let without_ids = crate::task_token::encode(task.token.clone(), namespace_id)?;
-            let (held, replied) = if ids_on_hold {
-                (with_ids, without_ids)
+            let replied = if with_ids {
+                crate::task_token::encode_workflow(
+                    task.token,
+                    namespace_id,
+                    &workflow_id.0,
+                    &run_id.0.to_string(),
+                )?
             } else {
-                (without_ids, with_ids)
+                crate::task_token::encode(task.token, namespace_id)?
             };
-            let (tx, mut rx) = tokio::sync::oneshot::channel();
-            service.pending_queries.insert(&held, "q".into(), tx).await;
+            let mut rx = waiting_query(&service, task.run_key);
             let mut request = wire_reply(&replied, vec![wire_timer()]);
             request
                 .get_mut()
                 .query_results
                 .insert("q".into(), Default::default());
             grpc.respond_workflow_task_completed(request).await?;
-            assert!(rx.try_recv().is_ok(), "held with IDs: {ids_on_hold}");
+            assert!(rx.try_recv().is_ok(), "with IDs: {with_ids}");
         }
         Ok(())
     }
 
     // The client of a query hangs up, or its time runs out, while the worker
     // that took the query never answers. The caller takes its entry along
-    // (service/history/api/queryworkflow/api.go:196 @ v1.32.0).
+    // (service/matching/matching_engine.go:1139-1140 @ v1.32.0).
     #[tokio::test(start_paused = true)]
     async fn a_query_without_an_answer_leaves_nothing_in_the_store() -> Result<()> {
         for hangs_up in [true, false] {
-            let (mut service, runtime, namespace_id, workflow_id, run_id) =
+            let (service, runtime, namespace_id, workflow_id, run_id) =
                 update_test_service().await?;
-            service.buffered_queries = runtime.buffered_queries();
+            let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
             let task = poll_default_task(&runtime, namespace_id).await?;
-            let token = crate::task_token::encode(task.token.clone(), namespace_id)?;
+            let token = crate::task_token::encode(task.token, namespace_id)?;
+            grpc.respond_workflow_task_completed(wire_reply(&token, Vec::new()))
+                .await?;
             let headers = HeaderMap::new();
             let mut query = Box::pin(service.query_workflow(
                 &headers,
@@ -15040,20 +14939,11 @@ mod tests {
                     timeout: std::time::Duration::from_secs(10),
                 },
             ));
-            let taken = async {
-                loop {
-                    let queries = service.buffered_queries.snapshot(task.run_key);
-                    if !queries.is_empty() {
-                        break service
-                            .bind_prepared_queries(task.run_key, i64::MAX, &token, queries)
-                            .await;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            };
             tokio::select! {
                 answer = &mut query => panic!("answered: {answer:?}"),
-                taken = taken => assert_eq!(taken.len(), 1),
+                taken = grpc.poll_workflow_task_queue(wire_poll()) => {
+                    assert!(taken?.into_inner().query.is_some());
+                }
             }
             assert!(!service.pending_queries.is_empty());
             if !hangs_up {
@@ -15064,6 +14954,110 @@ mod tests {
             drop(query);
             assert!(service.pending_queries.is_empty(), "hung up");
         }
+        Ok(())
+    }
+
+    // A worker that fails or loses its task leaves the task's queries unanswered. The
+    // next attempt carries them again
+    // (service/history/api/recordworkflowtaskstarted/api.go:439-450 @ v1.32.0).
+    #[tokio::test(start_paused = true)]
+    async fn the_next_attempt_of_a_task_carries_its_queries() -> Result<()> {
+        let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
+        let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
+        let first = poll_default_task(&runtime, namespace_id).await?;
+        let mut rx = waiting_query(&service, first.run_key);
+        let token = crate::task_token::encode(first.token, namespace_id)?;
+        let mut reply = wire_reply(&token, Vec::new());
+        reply.get_mut().force_create_new_workflow_task = true;
+        grpc.respond_workflow_task_completed(reply).await?;
+        let taken = grpc
+            .poll_workflow_task_queue(wire_poll())
+            .await?
+            .into_inner();
+        assert!(taken.queries.contains_key("q"));
+        // The query still counts as waiting while the worker has it, so a second one is
+        // refused (service/history/api/queryworkflow/api.go:190-194 @ v1.32.0).
+        let second = service
+            .query_workflow(
+                &HeaderMap::new(),
+                crate::translate::QueryWorkflowRequest {
+                    namespace: "default".into(),
+                    workflow_id: workflow_id.0,
+                    run_id: Some(run_id.0.to_string()),
+                    query_type: "read".into(),
+                    query_args: Payloads::default(),
+                    timeout: std::time::Duration::from_secs(10),
+                },
+            )
+            .await;
+        assert!(matches!(
+            second,
+            Err(EdgeError::ConsistentQueryBufferExceeded)
+        ));
+        grpc.respond_workflow_task_failed(tonic::Request::new(
+            workflowservice::RespondWorkflowTaskFailedRequest {
+                namespace: "default".into(),
+                task_token: taken.task_token,
+                ..Default::default()
+            },
+        ))
+        .await?;
+        let retry = grpc
+            .poll_workflow_task_queue(wire_poll())
+            .await?
+            .into_inner();
+        assert_eq!(retry.attempt, 2);
+        assert!(retry.queries.contains_key("q"));
+        assert!(rx.try_recv().is_err());
+        let mut reply = wire_reply(&retry.task_token, Vec::new());
+        reply
+            .get_mut()
+            .query_results
+            .insert("q".into(), Default::default());
+        grpc.respond_workflow_task_completed(reply).await?;
+        assert!(rx.try_recv().is_ok());
+        Ok(())
+    }
+
+    // The task that a reply returns inline carries the waiting queries as a polled one
+    // does. If the worker leaves one unanswered and no task follows, a worker gets it as
+    // a query task
+    // (service/history/api/respondworkflowtaskcompleted/api.go:768,1018-1112 @ v1.32.0).
+    #[tokio::test(start_paused = true)]
+    async fn a_query_that_an_inline_task_left_unanswered_goes_to_a_worker() -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
+        let task = poll_default_task(&runtime, namespace_id).await?;
+        let mut rx = waiting_query(&service, task.run_key);
+        let token = crate::task_token::encode(task.token, namespace_id)?;
+        let mut reply = wire_reply(&token, Vec::new());
+        reply.get_mut().force_create_new_workflow_task = true;
+        reply.get_mut().return_new_workflow_task = true;
+        let inline = grpc
+            .respond_workflow_task_completed(reply)
+            .await?
+            .into_inner()
+            .workflow_task
+            .expect("the inline task");
+        assert!(inline.queries.contains_key("q"));
+        grpc.respond_workflow_task_completed(wire_reply(&inline.task_token, Vec::new()))
+            .await?;
+        assert!(rx.try_recv().is_err());
+        let taken = grpc
+            .poll_workflow_task_queue(wire_poll())
+            .await?
+            .into_inner();
+        assert_eq!(taken.query.expect("the query").query_type, "read");
+        grpc.respond_query_task_completed(tonic::Request::new(
+            workflowservice::RespondQueryTaskCompletedRequest {
+                namespace: "default".into(),
+                task_token: taken.task_token,
+                completed_type: tokeira_proto::enums::QueryResultType::Answered as i32,
+                ..Default::default()
+            },
+        ))
+        .await?;
+        assert!(matches!(rx.await?, QueryResult::Completed { .. }));
         Ok(())
     }
 
@@ -15453,10 +15447,35 @@ mod tests {
     fn answer_query(request: &mut RespondWorkflowTaskCompletedRequest) {
         request.query_results.insert(
             "q".into(),
-            super::QueryResultDto::Answered {
+            QueryResultDto::Answered {
                 result: Payloads::default(),
             },
         );
+    }
+
+    // The query that [`answer_query`] answers, held as the runtime holds one while the
+    // run has a workflow task.
+    fn waiting_query(
+        service: &WorkflowService,
+        run_key: RunKey,
+    ) -> tokio::sync::oneshot::Receiver<QueryResult> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        service
+            .buffered_queries
+            .buffer(
+                run_key,
+                tokeira_runtime::BufferedQuery {
+                    query_id: "q".into(),
+                    query_type: "read".into(),
+                    query_args: Payloads::default(),
+                    required_barrier: 0,
+                    enqueued_at: std::time::Instant::now(),
+                    deadline: OffsetDateTime::now_utc() + Duration::minutes(1),
+                    response_tx: tx,
+                },
+            )
+            .expect("buffer");
+        rx
     }
 
     // A repeated failure whose cause is not UNHANDLED_COMMAND is dropped, so
@@ -15483,8 +15502,7 @@ mod tests {
         let retry = poll_default_task(&runtime, namespace_id).await?;
         assert_eq!(retry.token.attempt, 2);
         let token = crate::task_token::encode(retry.token, namespace_id)?;
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-        service.pending_queries.insert(&token, "q".into(), tx).await;
+        let mut rx = waiting_query(&service, retry.run_key);
         let mut request = scoped_workflow_completion(token, invalid());
         request.namespace = "default".into();
         answer_query(&mut request);
@@ -15501,318 +15519,6 @@ mod tests {
             service.repo.read_history_to_end(retry.run_key, 0).await?,
             history
         );
-        assert!(matches!(
-            rx.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        Ok(())
-    }
-
-    // Stands in for a store that refused the task failure. Nothing commits,
-    // and the runtime reports the failure as not stored.
-    struct UnstoredFailureRuntime(Arc<dyn super::WorkflowRuntimeApi>);
-
-    #[async_trait]
-    impl super::WorkflowRuntimeApi for UnstoredFailureRuntime {
-        async fn start_workflow(
-            &self,
-            req: StartRequest,
-        ) -> Result<super::WorkflowMutationOutcome> {
-            self.0.start_workflow(req).await
-        }
-
-        async fn start_workflow_with_policy(
-            &self,
-            req: StartRequest,
-        ) -> Result<tokeira_runtime::StartWorkflowResult> {
-            self.0.start_workflow_with_policy(req).await
-        }
-
-        async fn start_workflow_with_policy_and_callback_limit(
-            &self,
-            req: StartRequest,
-            completion_callback_limit: usize,
-        ) -> Result<tokeira_runtime::StartWorkflowResult> {
-            self.0
-                .start_workflow_with_policy_and_callback_limit(req, completion_callback_limit)
-                .await
-        }
-
-        async fn signal_with_start_workflow(
-            &self,
-            req: tokeira_kernel::SignalWithStartRequest,
-        ) -> Result<tokeira_runtime::SignalWithStartResult> {
-            self.0.signal_with_start_workflow(req).await
-        }
-
-        async fn signal_workflow(
-            &self,
-            run_key: RunKey,
-            req: tokeira_kernel::SignalRequest,
-        ) -> Result<super::WorkflowMutationOutcome> {
-            self.0.signal_workflow(run_key, req).await
-        }
-
-        async fn poll_workflow_task(
-            &self,
-            queue: tokeira_types::QueueKey,
-            worker_identity: WorkerIdentity,
-            timeout: std::time::Duration,
-        ) -> Result<Option<tokeira_runtime::StartedWorkflowTask>> {
-            self.0
-                .poll_workflow_task(queue, worker_identity, timeout)
-                .await
-        }
-
-        async fn complete_workflow_task(
-            &self,
-            req: tokeira_kernel::WorkflowTaskCompletedRequest,
-        ) -> Result<super::WorkflowMutationOutcome> {
-            self.0.complete_workflow_task(req).await
-        }
-
-        async fn complete_workflow_task_with_deployment(
-            &self,
-            _req: tokeira_kernel::WorkflowTaskCompletedRequest,
-            _deployment: tokeira_runtime::CompletionDeployment,
-        ) -> Result<super::WorkflowMutationOutcome> {
-            Err(tokeira_runtime::InvalidWorkflowCommand {
-                task_failed: false,
-                message: "BadSearchAttributes: unknown key".into(),
-            }
-            .into())
-        }
-
-        async fn poll_activity_task(
-            &self,
-            queue: tokeira_types::QueueKey,
-            worker_identity: WorkerIdentity,
-            timeout: std::time::Duration,
-        ) -> Result<Option<tokeira_runtime::StartedActivityTask>> {
-            self.0
-                .poll_activity_task(queue, worker_identity, timeout)
-                .await
-        }
-
-        async fn complete_activity_task(
-            &self,
-            token: tokeira_types::ActivityTaskToken,
-            result: Payloads,
-            worker_identity: Option<WorkerIdentity>,
-            request: RequestContext,
-        ) -> Result<super::WorkflowMutationOutcome> {
-            self.0
-                .complete_activity_task(token, result, worker_identity, request)
-                .await
-        }
-
-        async fn fail_activity_task(
-            &self,
-            token: tokeira_types::ActivityTaskToken,
-            failure: Payload,
-            failure_classification: tokeira_runtime::retry::ActivityFailure,
-            last_heartbeat_details: Option<Payloads>,
-            worker_identity: Option<WorkerIdentity>,
-            request: RequestContext,
-        ) -> Result<()> {
-            self.0
-                .fail_activity_task(
-                    token,
-                    failure,
-                    failure_classification,
-                    last_heartbeat_details,
-                    worker_identity,
-                    request,
-                )
-                .await
-        }
-
-        async fn record_activity_heartbeat(
-            &self,
-            token: tokeira_types::ActivityTaskToken,
-            details: Option<Payloads>,
-            identity: Option<WorkerIdentity>,
-        ) -> Result<tokeira_runtime::ActivityHeartbeatOutcome> {
-            self.0
-                .record_activity_heartbeat(token, details, identity)
-                .await
-        }
-
-        async fn terminate_workflow(
-            &self,
-            run_key: RunKey,
-            req: tokeira_kernel::TerminateRequest,
-        ) -> Result<super::WorkflowMutationOutcome> {
-            self.0.terminate_workflow(run_key, req).await
-        }
-
-        async fn cancel_workflow(
-            &self,
-            run_key: RunKey,
-            req: tokeira_kernel::CancelRequest,
-        ) -> Result<super::WorkflowMutationOutcome> {
-            self.0.cancel_workflow(run_key, req).await
-        }
-
-        async fn reset_workflow(
-            &self,
-            execution: ExecutionRef,
-            req: tokeira_kernel::ResetRequest,
-        ) -> Result<tokeira_runtime::ResetWorkflowResult> {
-            self.0.reset_workflow(execution, req).await
-        }
-
-        async fn query_workflow(
-            &self,
-            execution: ExecutionRef,
-            query_type: String,
-            query_args: Payloads,
-            timeout: std::time::Duration,
-        ) -> Result<tokeira_runtime::QueryResult> {
-            self.0
-                .query_workflow(execution, query_type, query_args, timeout)
-                .await
-        }
-
-        async fn update_workflow(
-            &self,
-            execution: ExecutionRef,
-            update: tokeira_runtime::AdmittedUpdateRequest,
-            request: RequestContext,
-            timeout: std::time::Duration,
-            wait_policy: UpdateWaitPolicy,
-            request_bytes: u64,
-            callbacks_without_request_id: bool,
-        ) -> Result<tokeira_runtime::UpdateLifecycleSnapshot> {
-            self.0
-                .update_workflow(
-                    execution,
-                    update,
-                    request,
-                    timeout,
-                    wait_policy,
-                    request_bytes,
-                    callbacks_without_request_id,
-                )
-                .await
-        }
-
-        async fn pending_update_transports(
-            &self,
-            run_key: RunKey,
-            include_sent: bool,
-        ) -> Result<Vec<tokeira_runtime::AdmittedUpdateRequest>> {
-            self.0
-                .pending_update_transports(run_key, include_sent)
-                .await
-        }
-
-        async fn resolve_update_transport(
-            &self,
-            run_key: RunKey,
-            update_id: String,
-            resolution: tokeira_runtime::UpdateTransportResolution,
-        ) -> Result<bool> {
-            self.0
-                .resolve_update_transport(run_key, update_id, resolution)
-                .await
-        }
-
-        async fn peek_update_info(
-            &self,
-            run_key: RunKey,
-            update_id: String,
-        ) -> Result<Option<tokeira_runtime::AdmittedUpdateRequest>> {
-            self.0.peek_update_info(run_key, update_id).await
-        }
-
-        async fn resolve_nexus_operation(
-            &self,
-            run_key: RunKey,
-            operation_id: String,
-            scheduled_event_id: i64,
-            expected_attempt: Option<u32>,
-            resolution: tokeira_kernel::NexusResolution,
-        ) -> Result<bool> {
-            self.0
-                .resolve_nexus_operation(
-                    run_key,
-                    operation_id,
-                    scheduled_event_id,
-                    expected_attempt,
-                    resolution,
-                )
-                .await
-        }
-
-        async fn record_nexus_cancellation_attempt(
-            &self,
-            run_key: RunKey,
-            operation_id: String,
-            scheduled_event_id: i64,
-            requested_event_id: i64,
-            expected_attempt: u32,
-            outcome: tokeira_kernel::NexusCancellationAttemptOutcome,
-        ) -> Result<bool> {
-            self.0
-                .record_nexus_cancellation_attempt(
-                    run_key,
-                    operation_id,
-                    scheduled_event_id,
-                    requested_event_id,
-                    expected_attempt,
-                    outcome,
-                )
-                .await
-        }
-    }
-
-    // Query answers ride on a stored task failure. When the store refuses
-    // the failure the task stays started, so the answers wait
-    // (service/history/api/respondworkflowtaskcompleted/api.go:486-515,768-780 @ v1.32.0).
-    #[tokio::test]
-    async fn an_unstored_task_failure_delivers_no_query_answers() -> Result<()> {
-        let (_, runtime, namespace_id, _, _) = update_test_service().await?;
-        let cache = Arc::new(InMemoryNamespaceCache::new());
-        cache.insert(ResolvedNamespace::default()).await?;
-        let service = WorkflowService::new(
-            Arc::new(UnstoredFailureRuntime(Arc::new(RuntimeAdapter::new(
-                runtime.clone(),
-            )))),
-            Arc::new(NoopResolver),
-            Arc::new(EmptyVisibilityApi),
-            runtime.repo(),
-            Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001")),
-            cache.clone(),
-            Arc::new(crate::interceptors::EdgeInterceptors::permissive(cache)),
-            PollerRegistry::default(),
-            crate::PendingQueryStore::default(),
-            InMemoryBroker::default(),
-            LongPollGate::new(None),
-            Arc::new(LocalOnlyRouter),
-        );
-        let task = poll_default_task(&runtime, namespace_id).await?;
-        let token = crate::task_token::encode(task.token, namespace_id)?;
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-        service.pending_queries.insert(&token, "q".into(), tx).await;
-        let mut request = scoped_workflow_completion(
-            token,
-            vec![WorkflowCommand::InvalidSearchAttributes {
-                message: "unknown key".into(),
-            }],
-        );
-        request.namespace = "default".into();
-        answer_query(&mut request);
-        let before = service.repo.load_run(task.run_key).await?;
-        let error = service
-            .respond_workflow_task_completed(&HeaderMap::new(), request)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            tonic::Status::from(error).code(),
-            tonic::Code::InvalidArgument
-        );
-        assert_eq!(service.repo.load_run(task.run_key).await?, before);
         assert!(matches!(
             rx.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
@@ -15845,8 +15551,7 @@ mod tests {
             ..task.token
         };
         let token = crate::task_token::encode(query_only, namespace_id)?;
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-        service.pending_queries.insert(&token, "q".into(), tx).await;
+        let mut rx = waiting_query(&service, task.run_key);
         let mut request = scoped_workflow_completion(
             token,
             vec![WorkflowCommand::StartChildWorkflow {
@@ -16085,6 +15790,7 @@ mod tests {
         let before = service.repo.load_run(first.run_key).await?;
         let history = service.repo.read_history_to_end(first.run_key, 0).await?;
         let paginated = intermediate_page || page_number > 0;
+        let mut rx = waiting_query(&service, first.run_key);
         for stale in [true, false] {
             if stale && !paginated {
                 continue;
@@ -16094,11 +15800,6 @@ mod tests {
                 token.attempt += 1;
             }
             let task_token = crate::task_token::encode(token, namespace_id)?;
-            let (tx, mut rx) = tokio::sync::oneshot::channel();
-            service
-                .pending_queries
-                .insert(&task_token, "q".into(), tx)
-                .await;
             let mut wire = tokeira_proto::workflowservice::RespondWorkflowTaskCompletedRequest {
                 namespace: "default".into(),
                 task_token,
@@ -16182,8 +15883,7 @@ mod tests {
             .await?
             .unwrap();
         let token = crate::task_token::encode(first.token, namespace_id)?;
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-        service.pending_queries.insert(&token, "q".into(), tx).await;
+        let mut rx = waiting_query(&service, first.run_key);
         let mut request = scoped_workflow_completion(
             token,
             vec![WorkflowCommand::StartChildWorkflow {
@@ -16211,7 +15911,7 @@ mod tests {
         request.namespace = "default".into();
         request.query_results.insert(
             "q".into(),
-            super::QueryResultDto::Answered {
+            QueryResultDto::Answered {
                 result: Payloads::default(),
             },
         );

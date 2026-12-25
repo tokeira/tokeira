@@ -2,8 +2,7 @@
 
 use super::*;
 use crate::{
-    EdgeInterceptors, InMemoryNamespaceCache, WorkflowService,
-    grpc::{runtime_adapter::RuntimeAdapter, workflow_dispatch::WorkflowTaskDispatchGrpc},
+    EdgeInterceptors, InMemoryNamespaceCache, grpc::workflow_dispatch::WorkflowTaskDispatchGrpc,
 };
 use proptest::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -85,24 +84,8 @@ fn service(
     peer: Arc<PeerOfferEndpoint>,
 ) -> WorkflowTaskDispatchGrpc<InMemoryStore> {
     let namespaces = Arc::new(InMemoryNamespaceCache::new());
-    let interceptors = Arc::new(EdgeInterceptors::permissive(namespaces.clone()));
-    let workflow = WorkflowService::new_with_buffered_queries_and_history_wait_registry(
-        Arc::new(RuntimeAdapter::new(runtime.clone())),
-        Arc::new(crate::InMemoryExecutionResolver::new()),
-        Arc::new(crate::EmptyVisibilityApi),
-        runtime.repo().clone(),
-        Arc::new(crate::InMemoryOperatorApi::new("test", "test")),
-        namespaces,
-        interceptors.clone(),
-        crate::PollerRegistry::default(),
-        crate::PendingQueryStore::default(),
-        runtime.buffered_queries(),
-        runtime.broker(),
-        crate::LongPollGate::new(None),
-        Arc::new(crate::LocalOnlyRouter),
-        crate::HistoryWaitRegistry::default(),
-    );
-    WorkflowTaskDispatchGrpc::new(runtime, interceptors, workflow).with_peer(Some(peer))
+    let interceptors = Arc::new(EdgeInterceptors::permissive(namespaces));
+    WorkflowTaskDispatchGrpc::new(runtime, interceptors).with_peer(Some(peer))
 }
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()

@@ -40,8 +40,7 @@ async fn a_completion_sends_a_waiting_query_to_the_runs_version() {
         .insert(ResolvedNamespace::default())
         .await
         .unwrap();
-    let (_, service) = edge(&runtime, namespaces);
-    let grpc = WorkflowServiceGrpc::new(service);
+    let grpc = WorkflowServiceGrpc::new(edge(&runtime, namespaces));
     let registry = runtime.deployment_registry().unwrap();
     registry
         .register_polled_deployment(RegisterPolledDeployment {

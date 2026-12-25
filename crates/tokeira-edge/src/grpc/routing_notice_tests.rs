@@ -55,7 +55,7 @@ async fn public_service(runtime: &Arc<TokeiraRuntime<InMemoryStore>>) -> Workflo
         .await
         .unwrap();
     let deployments = Arc::new(RuntimeAdapter::new(runtime.clone()));
-    let (_, workflow) = edge(runtime, namespaces);
+    let workflow = edge(runtime, namespaces);
     WorkflowServiceGrpc::new(workflow.with_worker_deployment_runtime(deployments))
 }
 

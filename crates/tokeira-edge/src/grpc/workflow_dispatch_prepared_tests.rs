@@ -137,7 +137,7 @@ async fn fixture(index: u32, sticky: bool, warm: bool) -> Fixture {
         signal(&runtime, key).await;
     }
     let policy = Arc::new(Policy::default());
-    let service = read_baseline::owner_service(repo.clone(), runtime.clone(), policy.clone()).await;
+    let service = read_baseline::owner_service(runtime.clone(), policy.clone()).await;
     Fixture {
         repo,
         runtime,
@@ -239,7 +239,7 @@ proptest! {
             let real_home = execution_home_bundle(state.namespace_id.0.as_bytes(), state.workflow_id.0.as_bytes(), 8);
             let misplaced = read_baseline::runtime(f.repo.clone(), "misplaced-owner");
             misplaced.acquire_shard(ShardId((real_home.0 + 1) % 8)).await.unwrap();
-            let misplaced_service = read_baseline::owner_service(f.repo.clone(), misplaced.clone(), Arc::new(Policy::default())).await;
+            let misplaced_service = read_baseline::owner_service(misplaced.clone(), Arc::new(Policy::default())).await;
             let error = misplaced_service.start_workflow_task(tests::authorized_reply(f.request.clone())).await.unwrap_err();
             assert_eq!(error.code(), tonic::Code::Unavailable);
             assert_eq!(f.repo.load_run(f.key).await.unwrap(), before);

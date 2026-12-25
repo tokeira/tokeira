@@ -851,12 +851,12 @@ where
                         return Err(refuse_callbacks().into());
                     }
                 }
-                let update = self
+                let repeated = self
                     .wait_for_repeat_update(
                         run_key,
                         current.clone(),
                         update_id,
-                        wait_policy,
+                        wait_policy.clone(),
                         update_timeout,
                         Self::update_attachment(&update).filter(|_| !update_already_completed),
                         &update_request,
@@ -866,15 +866,19 @@ where
                         started: false,
                         source,
                     })?;
-                return Ok(MultiOperationResult {
-                    run_key,
-                    run_id,
-                    first_execution_run_id: state.first_execution_run_id.unwrap_or(run_id),
-                    started: false,
-                    update_already_completed,
-                    execution_status,
-                    update,
-                });
+                // If the run let the update go after the lookup, the call goes to
+                // the start below, as for an update that the run never knew.
+                if let Some(update) = repeated {
+                    return Ok(MultiOperationResult {
+                        run_key,
+                        run_id,
+                        first_execution_run_id: state.first_execution_run_id.unwrap_or(run_id),
+                        started: false,
+                        update_already_completed,
+                        execution_status,
+                        update,
+                    });
+                }
             }
         }
 

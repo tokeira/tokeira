@@ -15,6 +15,7 @@ use tokeira_kernel::deadline_after;
 
 use super::*;
 use crate::{
+    buffered_queries::QueryAnswers,
     deployment_registry::RoutingSnapshot,
     runtime::routing_change::settle_workflow_tasks,
     successor::{
@@ -1546,21 +1547,12 @@ where
             token: token.clone(),
             now: self.clock.now(),
         };
-        let state = match self.submit_for_owned_shard(token.run_key, command).await {
-            Ok(CommitResult::Applied { new_state }) => new_state,
-            Ok(_) => return Ok(false),
-            Err(error) if error.is::<crate::KernelRejected>() => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        // The worker's reply is refused and the run stays open, so no later step
-        // releases the queries that waited for this task. A task that follows carries
-        // them. No worker can answer a query before the run's first workflow task has
-        // completed, so until then they wait for that one
-        // (service/history/api/queryworkflow/api.go:153-183 @ v1.32.0).
-        if state.pending_workflow_task.is_none() && state.previous_started_event_id > 0 {
-            self.release_buffered_queries(&state).await;
+        match self.submit_for_owned_shard(token.run_key, command).await {
+            Ok(CommitResult::Applied { .. }) => Ok(true),
+            Ok(_) => Ok(false),
+            Err(error) if error.is::<crate::KernelRejected>() => Ok(false),
+            Err(error) => Err(error),
         }
-        Ok(true)
     }
 
     /// Validate a completion page against the stored started task. A valid page
@@ -1596,8 +1588,7 @@ where
     /// After the kernel commits the completion, it checks whether events
     /// arrived between WFT-Started and now (buffered events, e.g. signals).
     /// If so, a new WFT is scheduled immediately so the worker replays those
-    /// events. The transport layer also uses this commit point to release any
-    /// buffered queries whose barrier has been satisfied.
+    /// events. The lane also settles the queries that waited for this task.
     pub async fn complete_workflow_task(
         &self,
         req: WorkflowTaskCompletedRequest,
@@ -1627,24 +1618,28 @@ where
         req: WorkflowTaskCompletedRequest,
         deployment: CompletionDeployment,
     ) -> Result<WorkflowTaskCompletionOutcome> {
-        self.complete_workflow_task_with_validation(req, deployment, None)
+        self.complete_workflow_task_with_validation(req, deployment, None, QueryAnswers::new())
             .await
     }
 
     /// Carry a refusal on the first continue-as-new through normal task
     /// matching and failure handling. A refused close cannot start a run.
+    ///
+    /// `answers` reach their callers when the commit ends the task, also when this
+    /// call is dropped before. If the task doesn't end, its queries keep waiting.
     pub async fn complete_workflow_task_with_validation(
         &self,
         req: WorkflowTaskCompletedRequest,
         deployment: CompletionDeployment,
         successor_error: Option<ContinueAsNewError>,
+        answers: QueryAnswers,
     ) -> Result<WorkflowTaskCompletionOutcome> {
         let inline_requested = req.inline_workflow_task.is_some();
         let inline_identity = req.identity.clone();
         let completed_seq = req.token.logical_seq;
         let run_key = req.token.run_key;
         let result = self
-            .commit_workflow_task_completion(req, deployment, successor_error)
+            .commit_workflow_task_completion(req, deployment, successor_error, Arc::new(answers))
             .await;
         // Counted at the commit, once per call. Later reads that build the
         // inline or eager responses cannot change what was committed.
@@ -1731,6 +1726,7 @@ where
         req: WorkflowTaskCompletedRequest,
         deployment: CompletionDeployment,
         successor_error: Option<ContinueAsNewError>,
+        answers: Arc<QueryAnswers>,
     ) -> Result<(CommitResult, Vec<(WorkflowCommand, uuid::Uuid)>)> {
         self.ensure_reply_home_held(&req.token).await?;
         let run_key = req.token.run_key;
@@ -1821,7 +1817,10 @@ where
                 run_key,
                 command,
                 successor_plan,
-                Some(crate::lane::WorkflowCheck::Completion(deployment)),
+                Some(crate::lane::WorkflowCheck::Completion {
+                    deployment,
+                    answers: answers.clone(),
+                }),
             )
             .await;
         // Version refusals precede the task outcome counters and failed-task
@@ -1885,7 +1884,7 @@ where
                 None => cause.as_str().to_string(),
             };
             let task_failed = self
-                .submit_for_owned_shard(
+                .submit_for_owned_shard_with_successor(
                     run_key,
                     Command::WorkflowTaskCompletionFailed(
                         tokeira_kernel::WorkflowTaskFailedRequest {
@@ -1905,6 +1904,8 @@ where
                             terminate_reason: terminates.then(|| wire_message.clone()),
                         },
                     ),
+                    None,
+                    Some(crate::lane::WorkflowCheck::RefusedCompletion(answers)),
                 )
                 .await;
             let task_failed = committed_task_failure(task_failed, run_key, "invalid command")?;
@@ -1939,7 +1940,7 @@ where
             // workflow_task_completed_handler.go:1502-1510 @ v1.31.0).
             let persisted_message = format!("{}: {}", cause.as_str(), message);
             let task_failed = self
-                .submit_for_owned_shard(
+                .submit_for_owned_shard_with_successor(
                     run_key,
                     Command::WorkflowTaskCompletionFailed(
                         tokeira_kernel::WorkflowTaskFailedRequest {
@@ -1959,6 +1960,8 @@ where
                             terminate_reason: None,
                         },
                     ),
+                    None,
+                    Some(crate::lane::WorkflowCheck::RefusedCompletion(answers)),
                 )
                 .await;
             let task_failed = committed_task_failure(task_failed, run_key, "bad update message")?;

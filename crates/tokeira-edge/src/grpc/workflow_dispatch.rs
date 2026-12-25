@@ -41,7 +41,7 @@ use tokeira_types::{
 use tonic::{Code, Request, Response, Status, metadata::MetadataValue};
 
 use crate::{
-    Action, EdgeInterceptors, ProtocolMessageDto, RoutingCache, WorkflowQueryDto, WorkflowService,
+    Action, EdgeInterceptors, ProtocolMessageDto, RoutingCache, WorkflowQueryDto,
     grpc::metadata::metadata_to_header_map, interceptors::normalize_worker_poll_target,
     workflow_service::resolved_namespace_id,
 };
@@ -60,6 +60,30 @@ const START_METADATA_RESERVE: usize = 4 * 1024 * 1024;
 pub(crate) struct WorkflowTaskDecorations {
     pub(crate) queries: HashMap<String, WorkflowQueryDto>,
     pub(crate) messages: Vec<ProtocolMessageDto>,
+}
+
+/// The run's waiting queries that a workflow task carries, by ID: those that ask for
+/// no event after `barrier`, the last one that the task's worker sees.
+///
+/// The worker gets copies. The queries stay with the runtime until the task ends, so
+/// a lost task or a lost reply takes none of them along.
+pub(crate) fn queries_for_task(
+    queries: Vec<tokeira_runtime::BufferedQueryTransport>,
+    barrier: i64,
+) -> HashMap<String, WorkflowQueryDto> {
+    queries
+        .into_iter()
+        .filter(|query| query.required_barrier <= barrier)
+        .map(|query| {
+            (
+                query.query_id,
+                WorkflowQueryDto {
+                    query_type: query.query_type,
+                    query_args: query.query_args,
+                },
+            )
+        })
+        .collect()
 }
 
 impl WorkflowTaskDecorations {
@@ -380,7 +404,6 @@ fn refused_offer_status(reason: &'static str) -> Status {
 pub struct WorkflowTaskDispatchGrpc<R> {
     runtime: Arc<TokeiraRuntime<R>>,
     interceptors: Arc<EdgeInterceptors>,
-    workflow_service: WorkflowService,
     attachment_limit: usize,
     peer: Option<Arc<super::workflow_offer::PeerOfferEndpoint>>,
 }
@@ -396,25 +419,17 @@ impl<R> Clone for WorkflowTaskDispatchGrpc<R> {
         Self {
             runtime: self.runtime.clone(),
             interceptors: self.interceptors.clone(),
-            workflow_service: self.workflow_service.clone(),
             attachment_limit: self.attachment_limit,
             peer: self.peer.clone(),
         }
     }
 }
 impl<R: RunRepository + 'static> WorkflowTaskDispatchGrpc<R> {
-    /// Construct around the public edge's runtime, interceptors and service.
-    /// `workflow_service` must share its pending-query store with the public
-    /// completion handler, which receives the execution owner's task tokens.
-    pub fn new(
-        runtime: Arc<TokeiraRuntime<R>>,
-        interceptors: Arc<EdgeInterceptors>,
-        workflow_service: WorkflowService,
-    ) -> Self {
+    /// Construct around the public edge's runtime and interceptors.
+    pub fn new(runtime: Arc<TokeiraRuntime<R>>, interceptors: Arc<EdgeInterceptors>) -> Self {
         Self {
             runtime,
             interceptors,
-            workflow_service,
             attachment_limit: MAX_START_RESPONSE_BYTES - START_METADATA_RESERVE,
             peer: None,
         }
@@ -610,18 +625,7 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
             ));
         }
         let mut decorations = WorkflowTaskDecorations {
-            queries: queries
-                .iter()
-                .map(|query| {
-                    (
-                        query.query_id.clone(),
-                        WorkflowQueryDto {
-                            query_type: query.query_type.clone(),
-                            query_args: query.query_args.clone(),
-                        },
-                    )
-                })
-                .collect(),
+            queries: queries_for_task(queries.clone(), i64::MAX),
             messages: updates
                 .iter()
                 .map(|update| update_message(update, i64::MAX))
@@ -664,16 +668,6 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
         )
         .await
         .map_err(forwarded_start_error)?;
-        // The owner holds the task's queries under this token, encoded with the
-        // run's IDs as a poll response is. Waiters are keyed by the task it
-        // names, so a reply carrying the polling node's encoding finds them.
-        let task_token = crate::task_token::encode_workflow(
-            started.token.clone(),
-            namespace_id,
-            &started.workflow_id.0,
-            &started.run_id.0.to_string(),
-        )
-        .map_err(|_| Status::internal("failed to encode workflow token"))?;
         // Match the immutable poll-history boundary, including a transient or
         // speculative suffix. Later events must not release queries early.
         let barrier = started
@@ -691,10 +685,7 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
         for message in &mut decorations.messages {
             message.sequencing_event_id = Some(started.token.started_event_id - 1);
         }
-        decorations.queries = self
-            .workflow_service
-            .bind_prepared_queries(run_key, barrier, &task_token, queries)
-            .await;
+        decorations.queries = queries_for_task(queries, barrier);
         let response = StartWorkflowTaskResponse {
             started_task_json: serde_json::to_vec(&started)
                 .map_err(|_| Status::internal("failed to encode workflow start"))?,
@@ -717,7 +708,7 @@ mod tests {
     use super::*;
     use crate::{
         EdgeContext, EdgeError, EdgeResult, InMemoryNamespaceCache, NamespaceCache,
-        ResolvedNamespace, interceptors::Authenticator,
+        ResolvedNamespace, WorkflowService, interceptors::Authenticator,
     };
     use std::{
         collections::BTreeMap,
@@ -1046,10 +1037,9 @@ mod tests {
             crate::HistoryWaitRegistry::default(),
         );
         let public_service =
-            crate::grpc::workflow_service::WorkflowServiceGrpc::new(workflow_service.clone());
+            crate::grpc::workflow_service::WorkflowServiceGrpc::new(workflow_service);
         let owner_reply_service = public_service.clone();
-        let service =
-            WorkflowTaskDispatchGrpc::new(runtime.clone(), interceptors.clone(), workflow_service);
+        let service = WorkflowTaskDispatchGrpc::new(runtime.clone(), interceptors.clone());
         let mut small_envelope_service = service.clone();
         small_envelope_service.attachment_limit = 1024;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

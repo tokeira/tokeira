@@ -173,8 +173,17 @@ The implementation has two phases:
 - [x] 21. Let go of a query with its caller
   - `query_workflow` holds a `WaitingCaller` while it waits; its end makes the `PendingQueryStore` drop the entries that no caller waits on
   - No entry is made for a caller that has left already
-  - DONE. `no_entry_outlives_the_callers` (Property 3) lets callers leave in any order, `a_query_without_its_caller_is_not_bound` covers one that left first, and `a_query_without_an_answer_leaves_nothing_in_the_store` a hang-up and a timeout through `query_workflow`
+  - DONE. `no_entry_outlives_the_callers` (Property 3) lets callers leave in any order, `a_query_without_its_caller_is_not_held` covers one that left first, and `a_query_without_an_answer_leaves_nothing_in_the_store` a hang-up and a timeout through `query_workflow`
   - _Requirements: 2.8_
+
+- [x] 22. Settle the queries in the run's lane
+  - [x] 22.1 Hand the worker's answers to the runtime, and let the lane deliver them and send the other queries on after the commit
+    - The sending is a task of its own, so that the worker's response doesn't wait for it
+    - _Requirements: 2.6, 3.1, 4.1, 4.3, 4.4, 4.7_
+    - DONE. `a_worker_that_hangs_up_strands_no_query` drops the worker's call while its commit is being stored, `answers_count_once_the_task_has_ended` covers a commit that fails, and `a_run_that_nobody_closes_strands_no_query` a timeout and a reset. `a_query_that_an_inline_task_left_unanswered_goes_to_a_worker` and `the_next_attempt_of_a_task_carries_its_queries` run through the gRPC calls.
+  - [x] 22.2 Read the run again once a query is in the registry
+    - _Requirements: 4.8_
+    - DONE. `a_query_that_missed_the_end_of_its_task_goes_to_a_worker` ends the task between the query's first read and the registry.
 
 ## Architectural Follow-Up (Not in Scope)
 

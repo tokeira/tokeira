@@ -59,7 +59,7 @@ A buffered query with `required_barrier = B` may be attached to a poll response 
 3. Buffered queries whose `required_barrier` is NOT satisfied, or for which a started WFT blocks release, SHALL remain in the registry.
 4. Piggybacking SHALL only occur when the WFT being built is the ONLY started WFT for the run (i.e., the poll response is being constructed now and no other WFT is in-flight). If another WFT has already been dispatched to a worker, queries SHALL NOT be attached to this response.
 5. FOR EACH attached query, THE Edge_Layer SHALL use the query's unique identifier as the map key and populate the `WorkflowQuery` proto with the `query_type` and `query_args`.
-6. THE Edge_Layer SHALL retain the query response channels (in the `PendingQueryStore`) so that query results from the Completion_Request can be routed back to the waiting callers.
+6. THE system SHALL retain the query response channels (in the `BufferedQueryRegistry`) while a worker has the task, so that query results from the Completion_Request can be routed back to the waiting callers, and so that the next task carries the queries if no Completion_Request comes.
 7. WHEN no buffered queries have a satisfied barrier for the polled task, THE Edge_Layer SHALL return the Poll_Response with an empty `queries` map.
 8. WHEN the caller of a query stops waiting, because it has an answer, its time is up, its client hung up or its shard left the server, THE Edge_Layer SHALL let go of what it retains for that caller, also when no worker ever answers. The `PendingQueryStore` SHALL be empty whenever no caller waits (`service/history/api/queryworkflow/api.go:196`, `service/matching/matching_engine.go:1139-1140 @ v1.32.0`).
 
@@ -69,8 +69,8 @@ A buffered query with `required_barrier = B` may be attached to a poll response 
 
 #### Acceptance Criteria
 
-1. WHEN a Completion_Request contains a `query_results` map, THE Edge_Layer SHALL extract each entry and route the result back to the corresponding waiting query caller.
-2. FOR EACH entry in the `query_results` map, THE Edge_Layer SHALL match the map key (query ID) to the retained response channel and send the appropriate `QueryResult` (`Completed` with the answer payloads, or `Failed` with the error message).
+1. WHEN a Completion_Request contains a `query_results` map, THE Edge_Layer SHALL extract each entry, and the system SHALL route the result back to the corresponding waiting query caller once the commit has ended the workflow task, also when the worker no longer waits for the response. IF the task doesn't end, THEN its queries SHALL remain buffered (`service/history/api/respondworkflowtaskcompleted/api.go:510-519,673-710,768 @ v1.32.0`).
+2. FOR EACH entry in the `query_results` map, THE system SHALL match the map key (query ID) to the retained response channel and send the appropriate `QueryResult` (`Completed` with the answer payloads, or `Failed` with the error message).
 3. WHEN a `query_results` entry references a query ID that has no retained response channel (caller timed out), THE Edge_Layer SHALL silently discard the result without returning an error.
 4. WHEN a Completion_Request contains `query_results` but no commands, THE Edge_Layer SHALL treat the completion as a query-only response and skip command processing.
 5. THE Edge_Layer SHALL translate `WorkflowQueryResult` proto `result_type` of `QUERY_RESULT_TYPE_ANSWERED` to `QueryResult::Completed` and `QUERY_RESULT_TYPE_FAILED` to `QueryResult::Failed`.
@@ -81,12 +81,14 @@ A buffered query with `required_barrier = B` may be attached to a poll response 
 
 #### Acceptance Criteria
 
-1. AFTER applying a WFT completion, THE Edge_Layer SHALL read authoritative post-completion run state to determine whether the run is quiescent.
+1. AFTER every commit of a run, a WFT completion among them, THE run's lane SHALL determine from the committed run state whether the run is quiescent.
 2. A run is **quiescent** when `pending_workflow_task.is_none()` AND `started_workflow_task.is_none()` in the authoritative run state. This is the only condition under which buffered queries may be released post-completion.
 3. IF the completion created or left behind a pending or started WFT, buffered queries SHALL remain in the registry (they will ride on the next WFT via piggybacking).
 4. IF the run is quiescent, buffered queries whose `required_barrier` is satisfied by the current `last_event_id` SHALL be dispatched through the direct query-only path or eager return.
 5. THE dispatch decision SHALL be based on authoritative run state (pending/started WFT from the run's durable state), NOT on broker delivery state.
 6. A buffered query that is dispatched directly SHALL go to the workers that a new query to the run would go to. For a run of a worker deployment, those are the workers of the version that serves the run (`service/history/api/queryworkflow/api.go:242-260,338-348 @ v1.32.0`).
+7. THE response to the worker SHALL NOT wait for the dispatch of buffered queries, and the dispatch SHALL NOT depend on whether the worker still waits for the response.
+8. WHEN the workflow task that a query would wait for ends before the query is in the registry, THE system SHALL dispatch the query directly. v1.32.0 looks at the run and buffers the query under one lock (`service/history/api/queryworkflow/api.go:190-204 @ v1.32.0`).
 
 ### Requirement 5: Eager WFT Return with Barrier Check
 

@@ -41,7 +41,7 @@ async fn shut_down(homes: Option<RemotePollRecords>, queue: &str) -> Result<(), 
         .insert(ResolvedNamespace::default())
         .await
         .unwrap();
-    let (_, service) = edge(&serving, namespaces);
+    let service = edge(&serving, namespaces);
     let answer = WorkflowServiceGrpc::new(service.with_peer_poll_records(homes.map(Arc::new)))
         .shutdown_worker(Request::new(ShutdownWorkerRequest {
             namespace: "default".into(),

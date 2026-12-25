@@ -49,6 +49,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     activity_timeout::ActivityTrackingState,
     broker::{InMemoryActivityBroker, InMemoryBroker, ReservedPoller},
+    buffered_queries::{BufferedQueryRegistry, QueryAnswers},
     deployment_registry::DeploymentRegistry,
     fairness::DeliveryMetrics,
     lane::{DispatchPublisher, LaneHandle},
@@ -63,8 +64,10 @@ use crate::{
         nexus_completion_backoff,
     },
     poller_scaling::TaskSource,
+    runtime::DirectQueries,
     scanner::pick_lane_for_run_key,
     shard::ShardOwner,
+    shutdown::RuntimeShutdownHandle,
     workflow_task::{resolve_child_versioning, route_activity_task_queue},
 };
 use tracing::Instrument as _;
@@ -232,6 +235,9 @@ pub struct RuntimeDispatchPublisher<R> {
     /// Resolves the originator namespace name for the External-endpoint outbound metric.
     /// `None` outside the full server (unit harnesses), where the metric is then omitted.
     namespace_resolver: Option<Arc<dyn NexusNamespaceResolver>>,
+    /// The queries that wait for a workflow task, and what owns the task that sends
+    /// them on. `None` outside the runtime, where nobody asks any.
+    waiting_queries: Option<(BufferedQueryRegistry, RuntimeShutdownHandle)>,
     /// Stamps and judges callback, outbound and delayed-dispatch deadlines; the
     /// runtime's clock, so the lanes and scanners judge what this stamps.
     pub(crate) clock: Arc<dyn Clock>,
@@ -274,6 +280,7 @@ impl<R> Clone for RuntimeDispatchPublisher<R> {
             delivery_metrics: self.delivery_metrics.clone(),
             worker_deployment_registry: self.worker_deployment_registry.clone(),
             namespace_resolver: self.namespace_resolver.clone(),
+            waiting_queries: self.waiting_queries.clone(),
             clock: self.clock.clone(),
         }
     }
@@ -326,6 +333,7 @@ where
             delivery_metrics,
             worker_deployment_registry: None,
             namespace_resolver: None,
+            waiting_queries: None,
             clock: system_clock(),
         }
     }
@@ -362,6 +370,17 @@ where
         registry: Arc<RwLock<Option<DeploymentRegistry>>>,
     ) -> Self {
         self.worker_deployment_registry = Some(registry);
+        self
+    }
+
+    /// Settle the queries in `waiting` after each commit. `shutdown` owns the tasks
+    /// that send them on.
+    pub(crate) fn with_waiting_queries(
+        mut self,
+        waiting: BufferedQueryRegistry,
+        shutdown: RuntimeShutdownHandle,
+    ) -> Self {
+        self.waiting_queries = Some((waiting, shutdown));
         self
     }
 
@@ -1367,6 +1386,26 @@ where
     ) -> Result<()> {
         self.publish_routed(committed.run_key, execution_home, Some(committed), ops)
             .await
+    }
+
+    fn settle_queries(&self, committed: &WorkflowState, answers: Option<&QueryAnswers>) {
+        let Some((waiting, shutdown)) = &self.waiting_queries else {
+            return;
+        };
+        let released = waiting.settle(committed, answers);
+        if released.is_empty() {
+            return;
+        }
+        // The read of the run's route can take long, just after a restart for example.
+        // Neither the lane nor the caller of the command waits for it.
+        let direct = DirectQueries::new(
+            self.broker.clone(),
+            self.deployment_registry(),
+            self.clock.clone(),
+        );
+        let committed = committed.clone();
+        let _sending =
+            shutdown.spawn_request(async move { direct.release(&committed, released).await });
     }
 
     async fn metric_namespace(&self, namespace_id: NamespaceId) -> Option<String> {

@@ -73,22 +73,32 @@ struct QueryRoute {
 /// that moment, as in v1.32.0 (`queryDirectlyThroughMatching`,
 /// service/history/api/queryworkflow/api.go:171-183,242-260 @ v1.32.0). It owns what it
 /// needs, so that a commit can leave the sending to a task of its own.
-pub(super) struct DirectQueries {
+pub(crate) struct DirectQueries {
     broker: InMemoryBroker,
-    /// `None` is a runtime without worker deployments.
     registry: Option<DeploymentRegistry>,
     clock: Arc<dyn Clock>,
 }
 
 impl DirectQueries {
+    /// `registry` decides which version serves a run. `None` is a runtime without
+    /// worker deployments.
+    pub(crate) fn new(
+        broker: InMemoryBroker,
+        registry: Option<DeploymentRegistry>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            broker,
+            registry,
+            clock,
+        }
+    }
+
     /// Send queries that waited for a workflow task of the run.
     ///
     /// Nobody waits for the outcome here. If the run's route can't be read, the queries
     /// are dropped, and dropping one tells its caller to ask again.
-    pub(super) async fn release(&self, state: &WorkflowState, waited: Vec<BufferedQuery>) {
-        if waited.is_empty() {
-            return;
-        }
+    pub(crate) async fn release(&self, state: &WorkflowState, waited: Vec<BufferedQuery>) {
         if let Err(error) = self.send(state, waited).await {
             tracing::warn!(?error, run_key = ?state.run_key, "waiting queries found no route to a worker");
         }
@@ -171,60 +181,24 @@ impl DirectQueries {
     }
 }
 
+/// A run that takes a query.
+struct QueriedRun {
+    state: WorkflowState,
+    /// Whether the query must wait for a workflow task.
+    waits: bool,
+}
+
 impl<R> TokeiraRuntime<R>
 where
     R: RunRepository + 'static,
 {
-    pub(super) fn direct_queries(&self) -> DirectQueries {
-        DirectQueries {
-            broker: self.broker.clone(),
-            registry: self.deployment_registry(),
-            clock: self.clock.clone(),
-        }
-    }
-
-    /// Send the run's waiting queries to its workers.
-    ///
-    /// `state` is the run after the commit that ended the workflow task they waited for.
-    /// The caller has seen that no other task is pending, since that one would carry
-    /// them.
-    pub async fn release_buffered_queries(&self, state: &WorkflowState) {
-        let waited = self
-            .buffered_queries
-            .drain_satisfied(state.run_key, state.last_event_id);
-        self.direct_queries().release(state, waited).await;
-    }
-
-    /// Dispatch a read-only query to a workflow worker and await the response.
-    ///
-    /// Two delivery paths exist depending on whether the run has a pending
-    /// workflow task (WFT). When a WFT is in flight, the query is buffered
-    /// behind a *barrier* — the run's `last_event_id` at query time — so the
-    /// worker cannot evaluate it against stale state. Once the WFT completes
-    /// and the run advances past the barrier, the query is released for
-    /// delivery ([`Self::release_buffered_queries`]). When no WFT is pending
-    /// the query goes directly to the broker for immediate dispatch, because
-    /// the run is quiescent and the worker already has up-to-date state.
-    pub async fn query_workflow(
+    /// Read the run for a query with `timeout_after` left, and refuse the query as the
+    /// run's state asks. `None` is a paused run.
+    async fn queried_run(
         &self,
-        execution: ExecutionRef,
-        query_type: String,
-        query_args: Payloads,
+        run_key: RunKey,
         timeout_after: Duration,
-    ) -> Result<QueryResult> {
-        let run_key = resolve_published_run(self.repo.as_ref(), &execution)
-            .await?
-            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
-
-        // Taken before the run is read: if the home leaves this node after the
-        // read, even if it comes back at once, the workflow task that a buffered
-        // query waits for may complete elsewhere.
-        let home = self.home_for_identity(execution.namespace_id, &execution.workflow_id);
-        let acquisition = self
-            .shard_owner
-            .read()
-            .expect("shard_owner lock poisoned")
-            .acquisition(home);
+    ) -> Result<Option<QueriedRun>> {
         let state = match self.repo.load_run(run_key).await? {
             LoadedRun::Existing(state) => state,
             LoadedRun::Absent => {
@@ -240,9 +214,7 @@ where
                 QueryDispatchPathLabel::Direct,
                 QueryDispatchOutcomeLabel::Rejected,
             );
-            return Ok(QueryResult::Rejected {
-                status: tokeira_types::ExecutionStatus::Paused,
-            });
+            return Ok(None);
         }
 
         // Leave out a speculative task that was lost before a worker started it. The
@@ -343,6 +315,59 @@ where
             .into());
         }
 
+        // Direct dispatch requires BOTH a completed workflow task (else no
+        // worker can answer) AND a quiescent run — closed, or open with no
+        // in-flight WFT (`safeToDispatchDirectly`, queryworkflow/api.go:
+        // 147-183 @ v1.31.0). Everything else buffers behind the barrier and
+        // rides (or is unblocked by) the next workflow task.
+        let safe_to_dispatch_directly = has_completed_any_wft
+            && (!state.status.is_open() || state.pending_workflow_task.is_none());
+        Ok(Some(QueriedRun {
+            state,
+            waits: !safe_to_dispatch_directly,
+        }))
+    }
+
+    /// Dispatch a read-only query to a workflow worker and await the response.
+    ///
+    /// Two delivery paths exist depending on whether the run has a pending
+    /// workflow task (WFT). When a WFT is in flight, the query is buffered
+    /// behind a *barrier* — the run's `last_event_id` at query time — so the
+    /// worker cannot evaluate it against stale state. The next workflow task
+    /// carries it. If a commit leaves the run without one, the lane releases the
+    /// query for direct delivery
+    /// ([`DispatchPublisher::settle_queries`](crate::lane::DispatchPublisher::settle_queries)).
+    /// When no WFT is pending the query goes directly to the broker for
+    /// immediate dispatch, because the run is quiescent and the worker already
+    /// has up-to-date state.
+    pub async fn query_workflow(
+        &self,
+        execution: ExecutionRef,
+        query_type: String,
+        query_args: Payloads,
+        timeout_after: Duration,
+    ) -> Result<QueryResult> {
+        const PAUSED: QueryResult = QueryResult::Rejected {
+            status: tokeira_types::ExecutionStatus::Paused,
+        };
+        let run_key = resolve_published_run(self.repo.as_ref(), &execution)
+            .await?
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
+
+        // Taken before the run is read: if the home leaves this node after the
+        // read, even if it comes back at once, the workflow task that a buffered
+        // query waits for may complete elsewhere.
+        let home = self.home_for_identity(execution.namespace_id, &execution.workflow_id);
+        let acquisition = self
+            .shard_owner
+            .read()
+            .expect("shard_owner lock poisoned")
+            .acquisition(home);
+        let Some(QueriedRun { state, waits }) = self.queried_run(run_key, timeout_after).await?
+        else {
+            return Ok(PAUSED);
+        };
+
         let deadline = self
             .clock
             .now()
@@ -359,26 +384,24 @@ where
             deadline,
             response_tx,
         };
-        // Direct dispatch requires BOTH a completed workflow task (else no
-        // worker can answer) AND a quiescent run — closed, or open with no
-        // in-flight WFT (`safeToDispatchDirectly`, queryworkflow/api.go:
-        // 147-183 @ v1.31.0). Everything else buffers behind the barrier and
-        // rides (or is unblocked by) the next workflow task.
-        let safe_to_dispatch_directly = has_completed_any_wft
-            && (!state.status.is_open() || state.pending_workflow_task.is_none());
-        let buffer_query = !safe_to_dispatch_directly;
         // Only the home's owner starts the workflow task that answers a buffered
         // query, so one that waits here ends with this node's hold.
         let hold = match acquisition {
-            _ if !buffer_query => None,
+            _ if !waits => None,
             Some(held) if held.valid() => Some(held.cancel),
             lost => {
                 let epoch = lost.map_or(ShardEpoch::ZERO, |lost| lost.epoch);
                 return Err(NotShardOwner::local(home, epoch).into());
             }
         };
+        let cleanup = BufferedQueryCleanup {
+            registry: self.buffered_queries.clone(),
+            run_key,
+            query_id: query_id.clone(),
+            enabled: waits,
+        };
 
-        if buffer_query {
+        let direct = if waits {
             self.buffered_queries.buffer(run_key, query).map_err(|_| {
                 runtime_metrics::record_query_dispatch(
                     QueryDispatchPathLabel::Buffered,
@@ -390,28 +413,47 @@ where
                 // @ v1.31.0).
                 anyhow::Error::new(crate::errors::ConsistentQueryBufferExceeded)
             })?;
-            runtime_metrics::record_query_dispatch(
-                QueryDispatchPathLabel::Buffered,
-                QueryDispatchOutcomeLabel::Queued,
-            );
+            // The run is read again now that the query is in the buffer. A commit
+            // that this read doesn't see settles the query later. One that it does
+            // see may have been settled before the query was there, so the query is
+            // handled as if it had come after that commit. v1.32.0 needs no second
+            // read, since it buffers the query under the workflow's lock
+            // (service/history/api/queryworkflow/api.go:190-204 @ v1.32.0).
+            match self.queried_run(run_key, timeout_after).await? {
+                None => return Ok(PAUSED),
+                Some(run) if run.waits => None,
+                // Whoever takes the query out of the buffer sends it: this call, or
+                // the lane after that commit.
+                Some(run) => self
+                    .buffered_queries
+                    .remove(run_key, &query_id)
+                    .map(|query| (run.state, query)),
+            }
         } else {
-            self.direct_queries().send(&state, vec![query]).await?;
+            Some((state, query))
+        };
+        if let Some((state, query)) = direct {
+            DirectQueries::new(
+                self.broker.clone(),
+                self.deployment_registry(),
+                self.clock.clone(),
+            )
+            .send(&state, vec![query])
+            .await?;
             runtime_metrics::record_query_dispatch(
                 QueryDispatchPathLabel::Direct,
                 QueryDispatchOutcomeLabel::Published,
+            );
+        } else {
+            runtime_metrics::record_query_dispatch(
+                QueryDispatchPathLabel::Buffered,
+                QueryDispatchOutcomeLabel::Queued,
             );
         }
 
         let timeout_after: std::time::Duration = timeout_after
             .try_into()
             .map_err(|_| anyhow!("query timeout must be non-negative"))?;
-
-        let cleanup = BufferedQueryCleanup {
-            registry: self.buffered_queries.clone(),
-            run_key,
-            query_id,
-            enabled: buffer_query,
-        };
 
         let answer = tokio::time::timeout(timeout_after, response_rx);
         let answer = match hold {
@@ -434,9 +476,10 @@ where
                 cleanup.disarm();
                 Ok(result)
             }
-            // A query that waited was let go, since no route to a worker could be read
-            // ([`DirectQueries::release`]). The caller can ask again.
-            Ok(Err(_)) if buffer_query => Err(crate::errors::BufferedQueryCleared.into()),
+            // A query that waited was let go: no route to a worker could be read
+            // ([`DirectQueries::release`]), or the run closed before a worker could
+            // answer (`BufferedQueryRegistry::settle`). The caller can ask again.
+            Ok(Err(_)) if waits => Err(crate::errors::BufferedQueryCleared.into()),
             Ok(Err(_)) => Err(anyhow!("query response channel closed")),
             Err(_) => Err(crate::errors::QueryTimedOut.into()),
         }
@@ -524,17 +567,32 @@ where
         // anew, taking over the id the run still holds.
         let readmit = match lookup {
             UpdateLookup::Found(snapshot) => {
-                return self
+                let repeated = self
                     .wait_for_repeat_update(
                         run_key,
-                        execution,
+                        execution.clone(),
                         update_id,
-                        wait_policy,
+                        wait_policy.clone(),
                         timeout_after,
                         attachment.filter(|_| snapshot.stage != UpdateLifecycleStage::Completed),
                         &request,
                     )
-                    .await;
+                    .await?;
+                if let Some(snapshot) = repeated {
+                    return Ok(snapshot);
+                }
+                // The run let the update go after the lookup, so this request is
+                // handled as if it came now.
+                return Box::pin(self.update_workflow(
+                    execution,
+                    update,
+                    request,
+                    timeout_after,
+                    wait_policy,
+                    request_bytes,
+                    callbacks_without_request_id,
+                ))
+                .await;
             }
             UpdateLookup::Lost => true,
             UpdateLookup::Unknown => false,
@@ -672,6 +730,13 @@ where
     /// abort the sent update before this caller resumes, and the durable
     /// admission alone cannot tell it that its hold was discarded
     /// (service/history/workflow/update/update.go:258-286,411-433 @ v1.32.0).
+    ///
+    /// `None` means that the run no longer has the update, because the worker rejected
+    /// it after the caller's lookup, for example. The caller then admits its own
+    /// request. v1.32.0 looks an update up and joins or creates it under one lock, so
+    /// no repeat finds nothing there (`FindOrCreate`,
+    /// service/history/workflow/update/registry.go:226-237 @ v1.32.0). A caller whose
+    /// time is up gets the error instead.
     #[allow(clippy::too_many_arguments)] // Same wait inputs plus the repeat request and its attribution.
     pub(super) async fn wait_for_repeat_update(
         &self,
@@ -682,7 +747,8 @@ where
         timeout_after: Duration,
         attachment: Option<tokeira_kernel::WorkflowUpdateOptionsUpdate>,
         request: &RequestContext,
-    ) -> Result<UpdateLifecycleSnapshot> {
+    ) -> Result<Option<UpdateLifecycleSnapshot>> {
+        let asked = tokio::time::Instant::now();
         let attached = if attachment.is_some()
             && matches!(
                 wait_policy,
@@ -697,7 +763,7 @@ where
         };
         self.attach_update_callbacks(run_key, attachment, request)
             .await?;
-        if let Some(wait) = attached {
+        let reached = if let Some(wait) = attached {
             self.wait_for_update_stage_with_receiver(
                 run_key,
                 execution,
@@ -710,6 +776,19 @@ where
         } else {
             self.wait_for_update_stage(run_key, execution, update_id, wait_policy, timeout_after)
                 .await
+        };
+        match reached {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(error)
+                if asked.elapsed() < timeout_after
+                    && matches!(
+                        error.downcast_ref(),
+                        Some(UpdateLifecycleError::UpdateNotFound { .. })
+                    ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
     }
 

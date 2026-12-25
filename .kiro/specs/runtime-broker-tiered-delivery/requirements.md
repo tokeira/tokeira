@@ -17,7 +17,7 @@ making the tier model explicit:
 - The broker holds queries in a separate `query_ready` channel drained only by `poll_query_task` — a
   long-poll **the standard Temporal SDK never calls**. The SDK only calls `PollWorkflowTaskQueue`.
 - When a workflow has an in-flight workflow task (WFT), a query is buffered behind a barrier and
-  attached to the next WFT poll response (`attach_buffered_queries`) — this works.
+  attached to the next WFT poll response (`workflow_task_decorations`) — this works.
 - When a workflow is **quiescent** (no pending WFT — the steady state between agent turns), the query
   is published to `query_ready` (`publish_query_task`) and **never delivered**, because no SDK
   RPC drains that channel. The caller (`QueryWorkflow`) blocks until its deadline and returns
@@ -65,7 +65,7 @@ All behaviour claims in this spec are verified against the local checkout at `..
 - The `update`-redelivery defect — **already fixed** (`runtime: don't re-offer an accepted update on
   later workflow tasks`, commit `2565975`); listed here only so the implementer does not re-open it.
 - Consistent-query (`queries` map on a real WFT) behaviour — already works via
-  `attach_buffered_queries`; this spec must not regress it.
+  `workflow_task_decorations`; this spec must not regress it.
 - DSQL / cross-process broker behaviour.
 
 ## Glossary
@@ -142,10 +142,10 @@ change is contained and consistent.
 #### Acceptance Criteria
 
 1. THE direct query path SHALL register the caller's `response_tx` in `PendingQueryStore` keyed by the
-   query task token (using `LEGACY_QUERY_ID`), consistent with `attach_buffered_queries`.
+   query task token (using `LEGACY_QUERY_ID`).
 2. THE existing `respond_query_task_completed` handler SHALL resolve the caller without modification
    beyond what Requirement 3 requires.
-3. THE change SHALL NOT regress the consistent-query path (`attach_buffered_queries` /
+3. THE change SHALL NOT regress the consistent-query path (`workflow_task_decorations` /
    `RespondWorkflowTaskCompleted.query_results`).
 
 ### Requirement 5: Make the broker delivery tiers explicit

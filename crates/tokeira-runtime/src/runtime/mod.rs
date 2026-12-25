@@ -174,6 +174,8 @@ mod successor_semantics_tests;
 mod timer_deadline_tests;
 #[cfg(test)]
 mod version_stats_tests;
+#[cfg(test)]
+mod waiting_query_tests;
 pub(crate) mod workflow_task;
 
 pub use query::resolve_published_run;
@@ -187,6 +189,7 @@ pub(crate) use activity::{
     activity_start_rejected_by_in_flight_transition, commit_activity_retry,
     evaluate_activity_eligibility,
 };
+pub(crate) use query::DirectQueries;
 
 pub use tokeira_storage::reported_problems::{
     REPORTED_PROBLEMS_THRESHOLD, WorkflowTaskReportedProblem, reported_problem_from_state,
@@ -1147,6 +1150,7 @@ where
                 .with_outbound_wake(outbound_wake.clone())
                 .with_namespace_resolver(namespace_resolver.clone())
                 .with_worker_deployment_registry(worker_deployment_registry.clone())
+                .with_waiting_queries(buffered_queries.clone(), runtime_shutdown.clone())
                 .with_clock(clock.clone());
                 #[cfg(feature = "test-support")]
                 let publisher = publisher.with_hint_gate(hint_gate.clone());
@@ -1326,6 +1330,7 @@ where
         .with_outbound_wake(outbound_wake.clone())
         .with_namespace_resolver(namespace_resolver.clone())
         .with_worker_deployment_registry(worker_deployment_registry.clone())
+        .with_waiting_queries(buffered_queries.clone(), runtime_shutdown.clone())
         .with_clock(clock.clone());
         #[cfg(feature = "test-support")]
         let completion_scanner_publisher =

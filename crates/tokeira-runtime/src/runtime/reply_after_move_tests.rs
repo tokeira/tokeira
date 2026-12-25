@@ -92,7 +92,7 @@ async fn hand_over(from: &Node, to: &Node) {
 
 /// The outcome of `work`, which must come long before its callers' time is up.
 /// Boxed, because two calls side by side take up much of a test thread's stack.
-fn in_time<T>(case: &str, work: impl Future<Output = T>) -> impl Future<Output = T> {
+pub(super) fn in_time<T>(case: &str, work: impl Future<Output = T>) -> impl Future<Output = T> {
     let work = tokio::time::timeout(WAIT, Box::pin(work));
     async move { work.await.unwrap_or_else(|_| panic!("{case}: no answer")) }
 }
@@ -110,7 +110,7 @@ fn payloads(data: &str) -> Payloads {
 }
 
 /// Start a run on `node` and return its workflow-task queue.
-async fn start<R: RunRepository + 'static>(node: &TokeiraRuntime<R>) -> QueueKey {
+pub(super) async fn start<R: RunRepository + 'static>(node: &TokeiraRuntime<R>) -> QueueKey {
     let mut start = start_request();
     // A reset refuses a run whose key isn't its IDs'.
     start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
@@ -125,7 +125,7 @@ async fn start<R: RunRepository + 'static>(node: &TokeiraRuntime<R>) -> QueueKey
     queue
 }
 
-async fn workflow_task<R: RunRepository + 'static>(
+pub(super) async fn workflow_task<R: RunRepository + 'static>(
     node: &TokeiraRuntime<R>,
     queue: &QueueKey,
 ) -> StartedWorkflowTask {
@@ -180,7 +180,7 @@ fn signal_request() -> SignalRequest {
     }
 }
 
-fn signal() -> Command {
+pub(super) fn signal() -> Command {
     Command::Signal(signal_request())
 }
 
@@ -525,7 +525,7 @@ async fn a_workflow_task_reply_from_before_a_move_is_accepted_once() {
     }
 }
 
-fn execution(task: &StartedWorkflowTask) -> ExecutionRef {
+pub(super) fn execution(task: &StartedWorkflowTask) -> ExecutionRef {
     ExecutionRef {
         namespace_id: task.origin.namespace_id,
         workflow_id: task.workflow_id.clone(),
@@ -1073,7 +1073,7 @@ async fn a_change_before_the_entry_is_made_reaches_the_caller() {
 }
 
 /// One node over a store that counts its calls and can fail them.
-async fn node_on_repo(repo: &Arc<Repo>) -> TokeiraRuntime<Repo> {
+pub(super) async fn node_on_repo(repo: &Arc<Repo>) -> TokeiraRuntime<Repo> {
     fixture_on(repo.clone(), tokeira_clock::system_clock()).await
 }
 
@@ -1144,7 +1144,9 @@ async fn a_caller_of_a_failed_admission_is_told_to_ask_again() {
 }
 
 /// A run past its first workflow task on a node over `repo`.
-async fn idle_run_on(repo: &Arc<Repo>) -> (TokeiraRuntime<Repo>, QueueKey, StartedWorkflowTask) {
+pub(super) async fn idle_run_on(
+    repo: &Arc<Repo>,
+) -> (TokeiraRuntime<Repo>, QueueKey, StartedWorkflowTask) {
     let node = node_on_repo(repo).await;
     let queue = start(&node).await;
     let run = workflow_task(&node, &queue).await;
@@ -1354,6 +1356,72 @@ async fn a_duplicate_admission_leaves_the_callers_entry() {
     assert_update_completed(&answer.unwrap().outcome.unwrap(), "a duplicate");
 }
 
+/// A repeat can find an update that the worker rejects before the repeat is at its
+/// entry. A rejection leaves nothing in the run, so the repeat is admitted as an
+/// update that the run never had. v1.32.0 looks an update up and joins or creates it
+/// under one lock (`FindOrCreate`,
+/// service/history/workflow/update/registry.go:226-237 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn a_repeat_of_an_update_rejected_meanwhile_is_admitted_anew() {
+    for with_start in [false, true] {
+        let case = format!("with start {with_start}");
+        let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+        let (node, queue, run) = idle_run_on(&repo).await;
+        update_until(&node, &run, UpdateWaitPolicy::Admitted)
+            .await
+            .unwrap();
+        let repeat = async {
+            if !with_start {
+                return send_update(&node, &run).await;
+            }
+            let start = StartRequest {
+                namespace_id: run.origin.namespace_id,
+                workflow_id: run.workflow_id.clone(),
+                task_queue: queue.task_queue.clone(),
+                conflict_policy: WorkflowIdConflictPolicy::UseExisting,
+                ..start_request()
+            };
+            let (timeout, stage) = (Duration::seconds(30), UpdateWaitPolicy::Completed);
+            Box::pin(node.execute_multi_operation(
+                start,
+                update(),
+                request(),
+                timeout,
+                stage,
+                0,
+                false,
+            ))
+            .await
+            .map(|both| both.update)
+        };
+        let (looked, go_on) = repo.pause(Point::Loaded);
+        let steps = async {
+            looked.await.unwrap();
+            let (looking_again, look) = repo.pause(Point::Load);
+            go_on.send(()).unwrap();
+            looking_again.await.unwrap();
+            let rejected = WorkflowCommand::ProtocolMessage {
+                message_id: "reject".into(),
+                body: UpdateProtocolBody::Rejected {
+                    update_id: "update".into(),
+                    failure: Payload::new(b"no".to_vec()),
+                    has_request: true,
+                },
+            };
+            reply_with(&node, &queue, rejected).await;
+            look.send(()).unwrap();
+            let task = assert_worker_gets_the_update(&node, &queue, &case).await;
+            let mut reply = completion(&task, false);
+            reply.commands = vec![update_accepted(), update_completed()];
+            node.complete_workflow_task(reply).await.unwrap();
+        };
+        let asked = async { tokio::join!(repeat, steps) };
+        let (answer, ()) = in_time(&case, asked).await;
+        let answer = answer.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert_update_completed(&answer.outcome.expect(&case), &case);
+    }
+}
+
 /// Reset a run to a point before its update. The new run holds the update as
 /// admitted, and an event of its history delivers it.
 async fn reset_run_with_an_update<R: RunRepository + 'static>(
@@ -1365,9 +1433,18 @@ async fn reset_run_with_an_update<R: RunRepository + 'static>(
         .await
         .unwrap();
     accept_update(node, &queue, &run).await;
+    run.run_id = reset_past_the_first_task(node, &run).await;
+    run.run_key = RunKey::derive(run.origin.namespace_id, &run.workflow_id, run.run_id);
+    (queue, run)
+}
+
+/// Reset the run to the end of its first workflow task. Returns the new run's ID.
+pub(super) async fn reset_past_the_first_task<R: RunRepository + 'static>(
+    node: &TokeiraRuntime<R>,
+    run: &StartedWorkflowTask,
+) -> RunId {
     let run_id = RunId::new();
     let reset = tokeira_kernel::ResetRequest {
-        // The first task's completion, before the update's acceptance.
         fork_event_id: 4,
         new_run_id: run_id,
         reapply_exclude_signal: false,
@@ -1383,12 +1460,10 @@ async fn reset_run_with_an_update<R: RunRepository + 'static>(
         },
         now: OffsetDateTime::now_utc(),
     };
-    Box::pin(node.reset_workflow(execution(&run), reset))
+    Box::pin(node.reset_workflow(execution(run), reset))
         .await
         .unwrap();
-    run.run_id = run_id;
-    run.run_key = RunKey::derive(run.origin.namespace_id, &run.workflow_id, run_id);
-    (queue, run)
+    run_id
 }
 
 /// A worker that completes a task without a word about an update that the task's

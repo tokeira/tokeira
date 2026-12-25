@@ -16,13 +16,13 @@ makes the query integration coherent.
   `QueueKey`. `poll_workflow_task` long-polls, prefers a sticky task matching the worker, promotes
   expired-sticky / no-preferred tasks to general. This works.
 - **Consistent queries (WFT in flight)** — `WorkflowService::poll_workflow_task_queue` →
-  `decorate_workflow_task_response` → `attach_buffered_queries` drains `BufferedQueryRegistry` queries
-  whose barrier is satisfied and attaches them to the WFT poll response's `queries` map; the worker
-  answers via `RespondWorkflowTaskCompleted.query_results`, routed back through `PendingQueryStore`.
-  This works.
+  `decorate_workflow_task_response` → `workflow_task_decorations` copies the `BufferedQueryRegistry`
+  queries whose barrier is satisfied into the WFT poll response's `queries` map; the worker answers
+  via `RespondWorkflowTaskCompleted.query_results`, which the run's lane routes back after the
+  commit. This works.
 - **Direct queries (quiescent run)** — `runtime/query.rs::query_workflow` publishes a `QueryTask` to
-  the broker (`publish_query_task` → `query_ready`) when there is no pending WFT, and
-  `release_buffered_queries` does likewise for barrier-satisfied buffered queries on quiescent runs.
+  the broker (`publish_query_task` → `query_ready`) when there is no pending WFT, and the run's lane
+  does likewise for barrier-satisfied buffered queries after a commit that leaves the run quiescent.
   `query_ready` is drained only by `poll_query_task`.
 - **`respond_query_task_completed`** + `PendingQueryStore` + `LEGACY_QUERY_ID` — the completion side
   for single (legacy) query tasks. Present and functional, but nothing currently produces a poll
@@ -100,8 +100,8 @@ The only new data shape is the query-task representation on the poll response (a
 ### 3. Completion routing (Requirement 4)
 
 On producing the query-task response, register the caller's `response_tx` in `PendingQueryStore`
-keyed by `(query_task_token, LEGACY_QUERY_ID)` — exactly as `attach_buffered_queries` does. The
-existing `respond_query_task_completed` handler resolves it. No new completion plumbing.
+keyed by `(query_task_token, LEGACY_QUERY_ID)`. The existing `respond_query_task_completed` handler
+resolves it. No new completion plumbing.
 
 ### 4. Sticky-first with fallback (Requirement 2)
 

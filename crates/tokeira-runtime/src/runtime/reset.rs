@@ -407,6 +407,9 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                         workflow.remove(participant.run_key);
                         wft.remove(participant.run_key);
                         updates.drain_for_run(participant.run_key, false);
+                        // No lane commits this close, so none settles the queries that
+                        // waited for the run's next workflow task.
+                        publisher.settle_queries(&participant, None);
                     }
                     publisher.track_published_outbound(&participant, &attempt);
                 }

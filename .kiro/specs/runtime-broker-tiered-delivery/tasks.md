@@ -42,8 +42,8 @@ ground-truthed to v1.31.0 (cite path + tag inline).
     non-sticky), no started/scheduled WFT event id.
     - _Requirements: 1.3, 3.3, 3.4_
   - [x] 3.3 Register the caller's `response_tx` in `PendingQueryStore` keyed by
-    `(query_task_token, LEGACY_QUERY_ID)`, mirroring `attach_buffered_queries`; rely on the existing
-    `respond_query_task_completed` to resolve it.
+    `(query_task_token, LEGACY_QUERY_ID)`; rely on the existing `respond_query_task_completed` to
+    resolve it.
     - _Requirements: 4.1, 4.2_
 
 - [x] 4. Sticky-first routing with normal-queue fallback

@@ -112,7 +112,7 @@
 //! - [`long_poll`] / [`history_wait`] — long-poll admission and wait primitives.
 //! - [`routing`] / [`routing_cache`] — shard-ownership-aware request forwarding.
 //! - [`namespace_cache`] — name↔id resolution and namespace metadata.
-//! - [`pending_queries`] / [`poller_registry`] — consistent-query completion and
+//! - [`pending_queries`] / [`poller_registry`] — query-task completion and
 //!   per-task-queue poller bookkeeping.
 //! - [`request_id`] — canonical request-id extraction/generation.
 //! - [`conformance`] — Tier-2 functional-conformance data models (the report shapes

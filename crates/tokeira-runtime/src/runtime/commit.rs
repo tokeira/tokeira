@@ -367,10 +367,12 @@ where
     /// Two cleanups, both keyed on the committed `new_state`:
     /// - If the run no longer has a *started* WFT pending, drop its WFT-timeout
     ///   entry so the scanner stops watching a deadline that no longer applies.
-    /// - If the run just closed, UNBLOCK any buffered queries into direct
-    ///   dispatch (a worker answers them against the closed run by replay,
-    ///   per v1.31.0's Unblocked completion state) and drop its WFT-timeout
-    ///   entry.
+    /// - If the run just closed, drop its WFT-timeout entry.
+    ///
+    /// This runs in the submitting call, which can end before the commit does, so
+    /// nothing that another caller waits for belongs here. The lane settles the queries
+    /// that waited for the run's task
+    /// ([`settle_queries`](crate::lane::DispatchPublisher::settle_queries)).
     ///
     /// Only `Applied` results carry a new state; `Duplicate`/`Conflict` leave
     /// tracking untouched because no transition landed.
@@ -391,23 +393,6 @@ where
                 self.wft_timeout_tracking.remove(run_key);
             }
             if new_state.closed_at.is_some() {
-                // Buffered queries are UNBLOCKED at close, not failed:
-                // v1.31.0 marks every unanswered buffered query Unblocked
-                // whenever the completing WFT creates no successor —
-                // explicitly including workflow close — and re-dispatches it
-                // directly so a worker answers it against the closed run by
-                // replay (handleBufferedQueries,
-                // respondworkflowtaskcompleted/api.go:1010-1029 +
-                // queryworkflow/api.go:242-260 @ v1.31.0). Sticky affinity is
-                // cleared at close, so these deliver with full history.
-                let unblocked = self.buffered_queries.drain_all(run_key);
-                if !unblocked.is_empty() {
-                    let direct = self.direct_queries();
-                    let closed = new_state.clone();
-                    let _query = self
-                        .runtime_shutdown
-                        .spawn_request(async move { direct.release(&closed, unblocked).await });
-                }
                 self.wft_timeout_tracking.remove(run_key);
             }
         }

@@ -1,0 +1,5 @@
+kind: fixed
+body: A repeated update whose first request is rejected just then is admitted as a new update, as Temporal v1.32.0 does. It used to answer NOT_FOUND.
+time: 2026-12-24T23:11:00+00:00
+custom:
+    Slice: 5d0f2c1e-7a64-4b0e-9d3c-2f1b8e6a9c47

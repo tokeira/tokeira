@@ -424,23 +424,24 @@ pub(in crate::grpc) fn dispatch(
     runtime: Arc<TokeiraRuntime<InMemoryStore>>,
     peer: Arc<PeerOfferEndpoint>,
 ) -> WorkflowTaskDispatchGrpc<InMemoryStore> {
-    let (interceptors, workflow) = edge(&runtime, Arc::new(InMemoryNamespaceCache::new()));
-    WorkflowTaskDispatchGrpc::new(runtime, interceptors, workflow).with_peer(Some(peer))
+    let namespaces = Arc::new(InMemoryNamespaceCache::new());
+    let interceptors = Arc::new(EdgeInterceptors::permissive(namespaces));
+    WorkflowTaskDispatchGrpc::new(runtime, interceptors).with_peer(Some(peer))
 }
 
 pub(in crate::grpc) fn edge(
     runtime: &Arc<TokeiraRuntime<InMemoryStore>>,
     namespaces: Arc<InMemoryNamespaceCache>,
-) -> (Arc<EdgeInterceptors>, WorkflowService) {
+) -> WorkflowService {
     let interceptors = Arc::new(EdgeInterceptors::permissive(namespaces.clone()));
-    let workflow = WorkflowService::new_with_buffered_queries_and_history_wait_registry(
+    WorkflowService::new_with_buffered_queries_and_history_wait_registry(
         Arc::new(RuntimeAdapter::new(runtime.clone())),
         Arc::new(crate::InMemoryExecutionResolver::new()),
         Arc::new(crate::EmptyVisibilityApi),
         runtime.repo().clone(),
         Arc::new(crate::InMemoryOperatorApi::new("test", "test")),
         namespaces,
-        interceptors.clone(),
+        interceptors,
         crate::PollerRegistry::default(),
         crate::PendingQueryStore::default(),
         runtime.buffered_queries(),
@@ -448,8 +449,7 @@ pub(in crate::grpc) fn edge(
         crate::LongPollGate::new(None),
         Arc::new(crate::LocalOnlyRouter),
         crate::HistoryWaitRegistry::default(),
-    );
-    (interceptors, workflow)
+    )
 }
 
 #[tokio::test]

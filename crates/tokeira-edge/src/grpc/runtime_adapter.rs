@@ -371,10 +371,6 @@ where
             .await
     }
 
-    async fn release_buffered_queries(&self, state: &tokeira_kernel::WorkflowState) {
-        self.runtime.release_buffered_queries(state).await;
-    }
-
     async fn complete_workflow_task(
         &self,
         req: WorkflowTaskCompletedRequest,
@@ -393,7 +389,7 @@ where
         req: WorkflowTaskCompletedRequest,
         deployment: tokeira_runtime::CompletionDeployment,
     ) -> Result<WorkflowMutationOutcome> {
-        self.complete_workflow_task_with_validation(req, deployment, None)
+        self.complete_workflow_task_with_validation(req, deployment, None, Default::default())
             .await
     }
 
@@ -402,6 +398,7 @@ where
         req: WorkflowTaskCompletedRequest,
         deployment: tokeira_runtime::CompletionDeployment,
         successor_error: Option<tokeira_runtime::ContinueAsNewError>,
+        answers: tokeira_runtime::QueryAnswers,
     ) -> Result<WorkflowMutationOutcome> {
         #[cfg(test)]
         let req = WorkflowTaskCompletedRequest {
@@ -411,7 +408,7 @@ where
         let started_event_id = req.token.started_event_id;
         let completed = self
             .runtime
-            .complete_workflow_task_with_validation(req, deployment, successor_error)
+            .complete_workflow_task_with_validation(req, deployment, successor_error, answers)
             .await?;
         let result = completed.commit;
         let details = match &result {
@@ -419,9 +416,6 @@ where
                 crate::workflow_service::WorkflowCompletionDetails {
                     workflow_task: completed.workflow_task,
                     activity_tasks: completed.activity_tasks,
-                    quiescent_state: (new_state.is_open()
-                        && new_state.pending_workflow_task.is_none())
-                    .then(|| new_state.clone()),
                     reset_history_event_id: if new_state.previous_started_event_id
                         < started_event_id
                     {

@@ -6,13 +6,15 @@
 //! run has advanced far enough. This avoids the older transport-level failure
 //! mode where queries could sit beside workflow tasks and observe stale state.
 //!
+//! A query stays here until its caller is answered or gone. A workflow task
+//! carries a copy of it, so a lost task or a lost reply takes no query along.
+//! The run's lane settles the run's queries after each commit
+//! (`BufferedQueryRegistry::settle`). No caller of the runtime does, since a
+//! caller can leave while the commit is still being written.
+//!
 //! The barrier-release condition: a buffered query with `required_barrier = B`
-//! is released when the transport calls `drain_satisfied(run_key, observable)`
-//! with `observable >= B`. In practice this happens after a WFT completion
-//! commits and the run's `last_event_id` advances past the barrier, and when a
-//! lost WFT is dropped without a successor. Queries whose barrier is still
-//! ahead of the observable watermark stay buffered until the next completion
-//! cycle.
+//! is released by a commit that leaves the run without a workflow task and its
+//! `last_event_id` at `B` or later.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -20,6 +22,7 @@ use std::{
     time::Instant,
 };
 
+use tokeira_kernel::WorkflowState;
 use tokeira_types::{Payloads, RunKey};
 use tokio::sync::oneshot;
 
@@ -34,6 +37,9 @@ use tokeira_observability::QueryBufferOutcomeLabel;
 /// asserts exactly one gets the buffer-full ResourceExhausted
 /// (`TestSpeculativeWorkflowTask_QueryFailureClearsWFContext`).
 const MAX_BUFFERED_QUERIES_PER_RUN: usize = 1;
+
+/// A worker's answers to the queries that its workflow task carried, by query ID.
+pub type QueryAnswers = HashMap<String, QueryResult>;
 
 /// Buffered query plus the consistency barrier it must observe before a worker
 /// is allowed to evaluate it.
@@ -115,6 +121,45 @@ impl BufferedQueryRegistry {
             .collect()
     }
 
+    /// Settle the run's queries after a commit, and return those that a worker is
+    /// to get without a workflow task.
+    ///
+    /// `answers` are the worker's, if the commit ended its task. They go to their
+    /// callers first. If no task follows, the other queries wait for nothing any
+    /// more (`handleBufferedQueries`,
+    /// service/history/api/respondworkflowtaskcompleted/api.go:768,1018-1112
+    /// @ v1.32.0). v1.32.0 does this only when a worker completes its task. Here
+    /// every commit counts, because a timeout, a termination or a reset can also
+    /// leave the run without a task.
+    ///
+    /// No worker can answer before the run has completed a workflow task
+    /// (service/history/api/queryworkflow/api.go:153-183 @ v1.32.0). Until then an
+    /// open run's queries wait for its first task. A run that closed before gets no
+    /// task any more, so its queries are dropped. That tells their callers to ask
+    /// again, and the run's state then answers them.
+    pub(crate) fn settle(
+        &self,
+        committed: &WorkflowState,
+        answers: Option<&QueryAnswers>,
+    ) -> Vec<BufferedQuery> {
+        let run_key = committed.run_key;
+        for (query_id, answer) in answers.into_iter().flatten() {
+            if let Some(query) = self.remove(run_key, query_id) {
+                let _ = query.response_tx.send(answer.clone());
+            }
+        }
+        if committed.pending_workflow_task.is_some() {
+            return Vec::new();
+        }
+        if committed.previous_started_event_id > 0 {
+            return self.drain_satisfied(run_key, committed.last_event_id);
+        }
+        if !committed.is_open() {
+            self.drain_all(run_key);
+        }
+        Vec::new()
+    }
+
     pub fn drain_satisfied(&self, run_key: RunKey, observable_barrier: i64) -> Vec<BufferedQuery> {
         let mut inner = self.inner.lock().expect("buffered query registry poisoned");
         let Some(queries) = inner.get_mut(&run_key) else {
@@ -163,17 +208,6 @@ impl BufferedQueryRegistry {
             inner.remove(&run_key);
         }
         removed
-    }
-
-    /// Whether the query is still here and its caller still waits for it.
-    pub fn is_waiting(&self, run_key: RunKey, query_id: &str) -> bool {
-        self.inner
-            .lock()
-            .expect("buffered query registry poisoned")
-            .get(&run_key)
-            .into_iter()
-            .flatten()
-            .any(|query| query.query_id == query_id && !query.response_tx.is_closed())
     }
 
     pub fn has_buffered(&self, run_key: RunKey) -> bool {

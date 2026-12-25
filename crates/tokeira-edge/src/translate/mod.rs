@@ -525,6 +525,22 @@ pub enum QueryResultDto {
     ResultTooLarge,
 }
 
+impl From<QueryResultDto> for tokeira_runtime::QueryResult {
+    fn from(result: QueryResultDto) -> Self {
+        match result {
+            QueryResultDto::Answered { result } => Self::Completed { result },
+            QueryResultDto::Failed {
+                error_message,
+                failure,
+            } => Self::Failed {
+                message: error_message,
+                failure,
+            },
+            QueryResultDto::ResultTooLarge => Self::ResultTooLarge,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProtocolMessageDto {
     pub id: String,

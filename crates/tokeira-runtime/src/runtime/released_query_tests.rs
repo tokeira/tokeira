@@ -114,11 +114,13 @@ async fn a_close_sends_a_waiting_query_to_the_runs_version() {
 }
 
 /// A node that has just restarted can't send a query on until it has read which version
-/// serves the run. If the read fails, the query's caller is told to ask again.
+/// serves the run. If the read fails, the query's caller is told to ask again. The
+/// worker whose reply ended the task doesn't wait for that read.
 #[tokio::test(start_paused = true)]
 async fn a_waiting_query_without_a_route_is_to_be_asked_again() {
     let store = Arc::new(InMemoryStore::with_shard_count(8));
     let (before, state) = run_on_the_current_version(&store, true).await;
+    let task = before.poll_now(VERSION).await.expect("the second task");
     discovery_tests::stop(&before.runtime).await;
 
     let deployments = GatedDeployments::open(store.clone());
@@ -136,7 +138,15 @@ async fn a_waiting_query_without_a_route_is_to_be_asked_again() {
         while !after.runtime.buffered_queries().has_buffered(state.run_key) {
             tokio::task::yield_now().await;
         }
-        close(&after, &state).await;
+        let mut completed = completion(&task, false);
+        run_by(&mut completed, "blue");
+        let replied = tokio::time::Instant::now();
+        after
+            .runtime
+            .complete_workflow_task(completed)
+            .await
+            .unwrap();
+        assert!(replied.elapsed() < std::time::Duration::from_secs(1));
     };
     let (answer, ()) = tokio::join!(query, end);
     let error = answer.unwrap_err();

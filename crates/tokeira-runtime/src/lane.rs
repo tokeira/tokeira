@@ -72,6 +72,7 @@ use run_queues::{LANE_BUDGET, RunQueues};
 use crate::{
     UpdateRegistry, UpdateResolution,
     broker::ReservedPoller,
+    buffered_queries::QueryAnswers,
     close_attempts::CloseAttempts,
     metrics as runtime_metrics,
     runtime::SignalWithStartResult,
@@ -157,6 +158,15 @@ pub trait DispatchPublisher: Send + Sync {
     ) -> Result<()> {
         self.publish(committed.run_key, execution_home, ops).await
     }
+
+    /// Settle the queries that wait for a workflow task of the run, now that
+    /// `committed` is its state. `answers` are the worker's, if the commit ended the
+    /// task that carried the queries.
+    ///
+    /// The lane calls this before it answers the command, so nothing here may wait:
+    /// whatever needs a read is left to a task of its own. A publisher that takes no
+    /// queries has none to settle.
+    fn settle_queries(&self, _committed: &WorkflowState, _answers: Option<&QueryAnswers>) {}
 
     /// Resolve the caller's namespace for metrics after commit. A publisher
     /// without a namespace registry cannot supply an accurate label.
@@ -777,9 +787,18 @@ pub(crate) enum WorkflowCheck {
     /// Recheck the prepared worker routing decision.
     Start(Box<crate::runtime::workflow_task::WorkflowStartCheck>),
     /// Recheck the worker before applying its commands or publishing any effects.
-    /// The original wire deployment form is kept across retries: a legacy
-    /// deployment and versioned options can translate to the same version.
-    Completion(crate::CompletionDeployment),
+    Completion {
+        /// The original wire form, kept across retries: a legacy deployment and
+        /// versioned options can translate to the same version.
+        deployment: crate::CompletionDeployment,
+        /// The lane gives these out if the commit ends the task.
+        answers: Arc<QueryAnswers>,
+    },
+    /// The answers of a completion that the run refused. They count all the same
+    /// if this command fails the task in its place
+    /// (service/history/api/respondworkflowtaskcompleted/api.go:510-513,768
+    /// @ v1.32.0).
+    RefusedCompletion(Arc<QueryAnswers>),
     /// The attempt a worker's failed-task reply names. The kernel compares it
     /// for a completion, and the task and its start for both
     /// (service/history/api/respondworkflowtaskfailed/api.go:61-69 @ v1.32.0).
@@ -836,10 +855,18 @@ fn is_workflow_task_reply(command: &Command) -> bool {
 }
 
 impl WorkflowCheck {
+    /// The worker's answers to queries that come with its reply.
+    fn query_answers(&self) -> Option<&QueryAnswers> {
+        match self {
+            Self::Completion { answers, .. } | Self::RefusedCompletion(answers) => Some(answers),
+            _ => None,
+        }
+    }
+
     fn validate(&self, loaded: &LoadedRun, command: &Command) -> Result<()> {
         match self {
             Self::Start(check) => check.validate(loaded),
-            Self::Completion(deployment) => {
+            Self::Completion { deployment, .. } => {
                 let req = completion_request(command)
                     .expect("a completion check accompanies a completion");
                 crate::runtime::workflow_task::validate_completion_version(loaded, req, *deployment)
@@ -869,6 +896,7 @@ impl WorkflowCheck {
             Self::Create(_)
             | Self::SignalRecord(_)
             | Self::Admission(_)
+            | Self::RefusedCompletion(_)
             | Self::Options {
                 inferred_at: None, ..
             } => Ok(()),
@@ -2238,6 +2266,16 @@ async fn run_activation_with_cache<K, R, P, C>(
                                 shared.schedule_watchers.closed(new_state);
                             }
                         }
+                        // A reply that leaves its task started answers nothing, and
+                        // neither does one whose write was replaced by a termination
+                        // (service/history/api/respondworkflowtaskcompleted/api.go:
+                        // 510-513,673-710,768 @ v1.32.0).
+                        let answers = message
+                            .workflow_check
+                            .as_ref()
+                            .filter(|_| closes_started_task)
+                            .and_then(WorkflowCheck::query_answers);
+                        publisher.settle_queries(new_state, answers);
                     }
                     if reserved_start_has_direct_delivery(&committed_command) {
                         // A start that reserved a waiting poller will hand the

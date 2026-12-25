@@ -250,16 +250,16 @@ process, with no client in between, so each call goes through one small function
   `RESOURCE_EXHAUSTED` answer scoped to the system only: `Internal`, `LaneOverloaded`,
   `PersistenceLimitExceeded` and `ServiceUnavailable` (`common/util.go:42-43, 169-172,
   204-209, 338-374 @ v1.32.0`).
-- **No owner, or no store.** Whatever the operation, a call that reaches no owner of the
-  workflow, or whose owner gets no answer from the store, is made again with the waits of
-  a terminate until the attempt ends. "No owner" under
+- **No owner, or a call that the store failed.** Whatever the operation, a call that
+  reaches no owner of the workflow, or that fails because the owner's call to the store
+  did, is made again with the waits of a terminate until the attempt ends. "No owner" under
   [Targets on other nodes](#targets-on-other-nodes) gives the reason. The edge tells such a
   store failure by the database error beneath it (`is_store_outage`,
   `crates/tokeira-storage/src/outage.rs`) and answers `UNAVAILABLE`
   (`EdgeError::StoreUnavailable`), as `1.32.0` answers a failed database call
-  (`common/persistence/sql/common.go:52-80, 128-137 @ v1.32.0`). A store that is only
-  busy answers `RESOURCE_EXHAUSTED`, after a wait of its own, and keeps the client's
-  retries.
+  (`common/persistence/sql/common.go:52-80, 128-137 @ v1.32.0`). A store that is busy, or
+  that the node has no connection to, answers `RESOURCE_EXHAUSTED`, after a wait of its
+  own, and keeps the client's retries.
 
 Other answers end the call immediately. The waits use the batch engine's clock
 and the [attempt deadline and retry delays](#architecture-departures).
@@ -471,13 +471,14 @@ target or setting of its own.
 
 #### Availability
 
-- **Start** gains one transaction. When DSQL doesn't answer, start answers
-  `UNAVAILABLE`: it never accepts a batch that would be lost.
-- **Describe, list and stop** need DSQL too, and answer `UNAVAILABLE` without it.
+- **Start** gains one transaction. When DSQL fails that call, start answers
+  `UNAVAILABLE`, and a node with no connection left answers `RESOURCE_EXHAUSTED` after a
+  second. SDKs retry both. Start never accepts a batch that would be lost.
+- **Describe, list and stop** need DSQL too, and answer the same without it.
 - **While DSQL is away** a Working_Node stops sending within 20 seconds of its last
   renewal. The batch goes on, from its last finished page, once DSQL answers. A target whose
-  call fails meanwhile keeps its place and is tried again within its attempt, so an outage
-  of seconds costs no target an attempt, and one of minutes only a few of its 51. A look, a
+  call fails meanwhile keeps its place and is tried again, so an outage, however long,
+  costs a target a few of its 51 attempts at most. A look, a
   takeover, and each read and write of a running batch wait five seconds for an answer and
   then count as failed. One connection that falls silent therefore delays a batch, or the
   stop of one, by seconds, although the renewals go on.
@@ -917,8 +918,9 @@ waits between them equal the reference: for terminate and cancel, a wait of 200 
 before the n-th retry, each capped at one tenth of the time left when the call began and
 at least 200 ms, and no call at or after the 30-second deadline; for any other operation,
 at most two calls 200 ms apart; any answer the client does not retry ends the attempt at
-once. (A call that reaches no owner, or whose owner gets no answer from the store, is
-retried as in [Targets on other nodes](#targets-on-other-nodes), whatever the operation.)
+once. (A call that reaches no owner, or that fails because the owner's call to the store
+did, is retried as in [Targets on other nodes](#targets-on-other-nodes), whatever the
+operation.)
 
 **Validates: Requirements 5.9**
 

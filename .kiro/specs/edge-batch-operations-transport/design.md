@@ -168,7 +168,8 @@ stateDiagram-v2
 | Batch operation already exists | `ALREADY_EXISTS` | `start_batch_operation` with existing job_id in namespace |
 | Batch operation not found | `NOT_FOUND` | describe/stop on non-existent (namespace_id, job_id) |
 | Batch operation already ended | `NOT_FOUND` | stop on a batch in a terminal state |
-| The store does not answer | `UNAVAILABLE` | any of the four handlers |
+| A call to the store fails | `UNAVAILABLE` | any of the four handlers |
+| The node has no connection to the store left | `RESOURCE_EXHAUSTED` | any of the four handlers, after a second |
 
 ### Handler Validation Errors
 

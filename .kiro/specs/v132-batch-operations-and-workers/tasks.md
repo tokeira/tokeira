@@ -536,7 +536,7 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - _Requirements: 5.11_
     - DONE. `a_change_of_one_priority_field_keeps_another_made_meanwhile` and
       `property_workflow_priority_patch_keeps_the_other_fields`.
-  - [x] 6.11 Wait for a store that doesn't answer within the attempt
+  - [x] 6.11 Repeat a call that the store failed within the attempt
     - `is_store_outage` in `crates/tokeira-storage/src/outage.rs`;
       `EdgeError::StoreUnavailable`.
     - _Requirements: 5.4, 5.9_

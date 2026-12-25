@@ -1,5 +1,5 @@
 kind: changed
-body: While the store doesn't answer, most calls fail with UNAVAILABLE and not INTERNAL, as in v1.32.0. A batch operation then waits, so a short outage fails none of its targets.
+body: When a call to the store fails, most calls answer UNAVAILABLE and not INTERNAL, as in v1.32.0. A batch operation then waits, so a short outage fails none of its targets.
 time: 2026-12-25T14:00:00+00:00
 custom:
     Slice: 3db5490e-40ad-443e-a55f-1dbf0f20638c

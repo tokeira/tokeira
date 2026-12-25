@@ -358,7 +358,10 @@ transient reason, so that a short spell of load does not mark items failed.
    is made, and one that no other batch job uses, so two batch jobs signalling the same run
    both deliver. A signal's and a reset's IDs are those `1.32.0` derives from the job ID
    (`activities.go:608-615, 698-699, 743-744 @ v1.32.0`;
-   `tests/workflow_api_batch_signal_test.go:56-85`). WHEN an attempt follows one that was
+   `tests/workflow_api_batch_signal_test.go:56-85`), with one exception. For a reset by
+   build ID of a target without a run ID, `1.32.0` puts the run of the reset point into the
+   ID (`activities.go:726, 743-744, 1181 @ v1.32.0`), and Tokeira leaves the run empty, as
+   the batch lists it. WHEN an attempt follows one that was
    carried out but whose answer was lost, or that a node made which no longer works the
    batch, THE second SHALL have the effect it has in `1.32.0`:
    - each run applies a signal once;
@@ -403,11 +406,17 @@ transient reason, so that a short spell of load does not mark items failed.
      busy workflow, ends that attempt at once. Example: a signal answered `INTERNAL`
      once and then accepted is sent twice within one attempt and counts as complete.
 
-   WHILE the store doesn't answer, whatever the operation, THE attempt SHALL go on with a
+   WHEN the store fails a call, whatever the operation, THE attempt SHALL go on with a
    terminate's waits until its 30 seconds end, as it does without an owner
    ([Requirement 17.12](#requirement-17-a-batch-survives-a-restart-and-is-visible-from-every-node)).
-   Example: DSQL drops its connections for 10 seconds. A signal batch waits, and none of its
-   workflows counts as a failure. Only when those calls are spent does the attempt fail and
+   A node that holds no connection to the store any more answers `RESOURCE_EXHAUSTED`,
+   scoped to the system, after a second
+   ([how long an operation waits](../dsql-healthy-connections/design.md)). EACH client SHALL
+   retry that answer as listed above. Example: DSQL drops its connections for 10 seconds. A
+   signal whose call broke off with its connection is sent again within the same attempt.
+   Once the node holds no connection, an attempt makes two calls and fails after about two
+   seconds. So a target uses about five of its 51 attempts, and none of the batch's
+   workflows counts as a failure. Only when an attempt's calls are spent does it fail and
    criterion 1 apply.
 10. WHERE a target names no run, each call SHALL act on the workflow's current run, open or
     closed, and SHALL look for it anew. A workflow that isn't there answers `NOT_FOUND`.
@@ -997,7 +1006,8 @@ workflows. It keeps a Batch_Record, and one node at a time works it under a leas
 
 1. WHEN `StartBatchOperation` answers success, THE batch SHALL be in the store with its
    whole request, however large a request the edge accepts. WHEN the store can't record
-   it, THE start SHALL answer `UNAVAILABLE`. The client may then start the job again: if
+   it, THE start SHALL answer `UNAVAILABLE`, or `RESOURCE_EXHAUSTED` on a node that has no
+   connection to the store left. The client may then start the job again: if
    the first call was recorded after all, the second is refused as a repeated job ID.
 2. WHEN `DescribeBatchOperation`, `ListBatchOperations` or `StopBatchOperation` reaches
    any node, THE answer SHALL come from the Batch_Record. Example: a batch started

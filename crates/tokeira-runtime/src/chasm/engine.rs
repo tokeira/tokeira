@@ -28,6 +28,7 @@ use tokeira_chasm::{
 };
 use tokeira_storage::{
     ChasmNodeRepository, CurrentRun, ExpectedVersion, NodePersistOutcome, NodeWrite,
+    PersistenceCapacityExhausted, is_store_outage,
 };
 use tokio::sync::Notify;
 
@@ -40,6 +41,23 @@ use super::{
 /// component from this single node (see the module doc); it is the empty key, so a
 /// whole-execution range scan begins at it.
 pub const ROOT_PATH: &[u8] = b"";
+
+/// Tell a store that a later call can reach from one that no repetition helps.
+///
+/// v1.32.0 passes a store failure to the caller as it is, and its store reports one as
+/// `UNAVAILABLE` (`service/history/chasm_engine.go:1293-1340` and
+/// `common/persistence/sql/common.go:52-80 @ v1.32.0`).
+fn store_error(operation: &str, error: &anyhow::Error) -> ChasmError {
+    if error.is::<PersistenceCapacityExhausted>() {
+        return ChasmError::StoreAtCapacity;
+    }
+    let message = format!("{operation}: {error}");
+    if is_store_outage(error) {
+        ChasmError::StoreUnavailable(message)
+    } else {
+        ChasmError::Internal(message)
+    }
+}
 
 /// The sink for post-commit side-effect dispatch (Requirement 7.6, 7.8). The real
 /// implementation enqueues to matching; the engine only hands it the surviving
@@ -494,7 +512,7 @@ impl ChasmEngine {
         self.repo
             .current_run(namespace_id, archetype_id, business_id)
             .await
-            .map_err(|e| ChasmError::Internal(format!("resolve current run: {e}")))
+            .map_err(|error| store_error("resolve current run", &error))
     }
 
     /// Resolve the current run for `(namespace_id, archetype_id, business_id)` into
@@ -767,7 +785,7 @@ impl ChasmEngine {
             .repo
             .load_execution(key)
             .await
-            .map_err(|e| ChasmError::Internal(format!("load execution: {e}")))?;
+            .map_err(|error| store_error("load execution", &error))?;
         let mut tree = NodeTree::new();
         let mut baseline = HashMap::with_capacity(nodes.len());
         let mut max_vt = VersionedTransition::default();
@@ -806,7 +824,7 @@ impl ChasmEngine {
         self.repo
             .persist_dirty(key, batch)
             .await
-            .map_err(|e| ChasmError::Internal(format!("persist dirty nodes: {e}")))
+            .map_err(|error| store_error("persist dirty nodes", &error))
     }
 
     /// Apply the derived effects of a committed transition (Requirement 7.6, 7.8,
@@ -1124,7 +1142,7 @@ impl ChasmEngine {
                 .repo
                 .persist_new_execution(&req.key, req.archetype_id, batch, current, expected_current)
                 .await
-                .map_err(|e| ChasmError::Internal(format!("persist new execution: {e}")))?
+                .map_err(|error| store_error("persist new execution", &error))?
             {
                 NodePersistOutcome::Applied => {}
                 NodePersistOutcome::Conflict { .. } => continue,
@@ -1280,7 +1298,7 @@ impl Engine for ChasmEngine {
         self.repo
             .delete_execution(key)
             .await
-            .map_err(|e| ChasmError::Internal(format!("delete execution: {e}")))?;
+            .map_err(|error| store_error("delete execution", &error))?;
         self.arm_timer(key, None);
         self.wake_pollers(key);
         Ok(())

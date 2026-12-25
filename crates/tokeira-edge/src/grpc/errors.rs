@@ -412,6 +412,15 @@ fn busy_workflow_resource_exhausted_status(message: String) -> Status {
     )
 }
 
+/// The answer to a worker deployment call that can succeed later, whatever kept it from
+/// succeeding now (`ErrTooManyRequests`, service/worker/workerdeployment/util.go:106 and
+/// client.go:1649-1664 @ v1.32.0).
+pub(super) fn deployment_busy_status(deployment_name: &str) -> Status {
+    busy_workflow_resource_exhausted_status(format!(
+        "too many requests issued to Worker Deployment '{deployment_name}'. Please try again later"
+    ))
+}
+
 /// Deployment, version and task queue limits all have namespace scope.
 /// service/worker/workerdeployment/client.go:383-404,1531-1534 @ v1.32.0
 pub(super) fn deployment_limit_status(message: String) -> Status {

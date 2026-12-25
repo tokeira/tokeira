@@ -775,6 +775,82 @@ async fn a_reset_batch_sends_its_options_and_one_id_for_each_target() {
     }
 }
 
+/// A reset to where the build `blue` began.
+fn reset_to_build(current_run_only: bool) -> Operation {
+    Operation::ResetOperation(batch::BatchOperationReset {
+        options: Some(ResetOptions {
+            target: Some(Target::BuildId("blue".to_owned())),
+            current_run_only,
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+fn unnamed(run: &WorkflowExecution) -> WorkflowExecution {
+    WorkflowExecution {
+        run_id: String::new(),
+        ..run.clone()
+    }
+}
+
+/// A reset by build ID finds the run of a target without a run ID once. If its answer is
+/// lost, the next attempt repeats it for that run and under the same ID, although the
+/// workflow has another current run by then
+/// (`service/worker/batcher/activities.go:718-750, 1171-1183 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_reset_by_build_id_stays_with_the_run_it_has_found() {
+    let cluster = Cluster::new();
+    let run = cluster.seed_build("blue").await;
+    let node = cluster
+        .node("node", RecordingRuntime::losing_a_reset())
+        .await;
+    node.start(listed("job", reset_to_build(false), vec![unnamed(&run)]))
+        .await
+        .expect("start");
+    node.runtime.arrived(1).await;
+    // What the call did before its answer was lost.
+    cluster.reset(&run).await;
+    node.runtime.open();
+    node.finish().await;
+    assert_eq!(node.progress("job").await, (State::Completed, 1, 1, 0));
+    let parts = ["reset", &run.workflow_id, &run.run_id];
+    let expected_id = batch_engine::deterministic_request_id("job", &parts);
+    let calls = node.runtime.calls();
+    assert_eq!(calls.len(), 2);
+    for call in calls {
+        let RecordedCall::Reset {
+            execution,
+            fork_event_id,
+            request_id,
+            ..
+        } = call
+        else {
+            panic!("expected a reset, got {call:?}");
+        };
+        let reset_run = execution.run_id.map(|run_id| run_id.0.to_string());
+        assert_eq!(reset_run.as_deref(), Some(run.run_id.as_str()));
+        assert_eq!(fork_event_id, cluster::FIRST_COMPLETION);
+        assert_eq!(request_id, expected_id);
+    }
+}
+
+/// With `current_run_only`, v1.32.0 compares the target's run ID with that of the reset
+/// point, so a target that names no run fails, also for the current run
+/// (`service/worker/batcher/activities.go:1178-1180 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_reset_for_the_current_run_alone_needs_its_run_id() {
+    let cluster = Cluster::new();
+    let named = cluster.seed_build("blue").await;
+    for (job_id, target, resets) in [("one", unnamed(&named), 0), ("two", named, 1)] {
+        let request = listed(job_id, reset_to_build(true), vec![target]);
+        let (calls, progress) = run(&cluster, RecordingRuntime::default(), request).await;
+        assert_eq!(calls.len(), resets);
+        let resets = resets as i64;
+        assert_eq!(progress, (State::Completed, 1, resets, 1 - resets));
+    }
+}
+
 /// A batch whose options every reset refuses still starts. Each workflow then fails
 /// by them, and none is reset
 /// (`service/worker/batcher/activities.go:739-750 @ v1.32.0`).

@@ -618,17 +618,22 @@ async fn namespace_cache_error_retries_at_shared_backoff_and_evaluator_rearms() 
 }
 
 #[tokio::test]
-async fn client_preflight_error_and_internal_conflict_use_shared_backoff() {
-    for internal in [false, true] {
+async fn client_preflight_error_and_internal_delivery_errors_use_shared_backoff() {
+    for internal in [
+        None,
+        Some(ChasmError::RetriesExhausted { attempts: 8 }),
+        Some(ChasmError::StoreUnavailable("load execution: gone".into())),
+        Some(ChasmError::StoreAtCapacity),
+    ] {
         let mut fixture = Fixture::new(None, false, Default::default());
         let (key, task) = fixture.ready_callback().await;
         let before = fixture.state(&key).await;
-        if internal {
+        if let Some(error) = internal {
             let outcome = fixture.deliver.internal_outcome(
                 &fixture.engine,
                 &key,
                 &before.callbacks[0],
-                Err(ChasmError::RetriesExhausted { attempts: 8 }),
+                Err(error),
             );
             fixture
                 .engine

@@ -203,7 +203,13 @@ impl WorkflowService {
             .await
     }
 
-    async fn with_run_in<'a, T: Send, F: Future<Output = Result<T, AttemptError>> + Send>(
+    /// [`Self::with_run`] with a namespace and a run ID that are already checked. It leaves
+    /// open whether this node owns the workflow.
+    pub(super) async fn with_run_in<
+        'a,
+        T: Send,
+        F: Future<Output = Result<T, AttemptError>> + Send,
+    >(
         &'a self,
         (namespace_id, namespace): (NamespaceId, &'a str),
         workflow_id: &'a str,

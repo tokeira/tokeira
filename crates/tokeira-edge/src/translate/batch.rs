@@ -790,9 +790,10 @@ fn reset_target_from_proto(
             }
             Some(ProtoResetTarget::FirstWorkflowTask(_)) => Ok(BatchResetTarget::FirstWorkflowTask),
             Some(ProtoResetTarget::LastWorkflowTask(_)) => Ok(BatchResetTarget::LastWorkflowTask),
-            Some(ProtoResetTarget::BuildId(build_id)) => {
-                Ok(BatchResetTarget::BuildId(build_id.clone()))
-            }
+            Some(ProtoResetTarget::BuildId(build_id)) => Ok(BatchResetTarget::BuildId {
+                build_id: build_id.clone(),
+                current_run_only: options.current_run_only,
+            }),
             None => Err(BatchTranslateError::MissingField("reset.options.target")),
         };
     }

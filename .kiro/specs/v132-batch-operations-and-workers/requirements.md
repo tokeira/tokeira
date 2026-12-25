@@ -358,10 +358,10 @@ transient reason, so that a short spell of load does not mark items failed.
    is made, and one that no other batch job uses, so two batch jobs signalling the same run
    both deliver. A signal's and a reset's IDs are those `1.32.0` derives from the job ID
    (`activities.go:608-615, 698-699, 743-744 @ v1.32.0`;
-   `tests/workflow_api_batch_signal_test.go:56-85`), with one exception. For a reset by
-   build ID of a target without a run ID, `1.32.0` puts the run of the reset point into the
-   ID (`activities.go:726, 743-744, 1181 @ v1.32.0`), and Tokeira leaves the run empty, as
-   the batch lists it. WHEN an attempt follows one that was
+   `tests/workflow_api_batch_signal_test.go:56-85`). A reset by build ID of a target without
+   a run ID SHALL use the run of the reset point it finds, in the ID and in every later
+   attempt that the same node makes (`activities.go:726, 743-744, 1181 @ v1.32.0`). WHEN an
+   attempt follows one that was
    carried out but whose answer was lost, or that a node made which no longer works the
    batch, THE second SHALL have the effect it has in `1.32.0`:
    - each run applies a signal once;
@@ -427,7 +427,9 @@ transient reason, so that a short spell of load does not mark items failed.
     terminated. A batch deletes a listed workflow that is closed, and its last run is gone.
     A batch resets one, and it starts again from the chosen point. WHERE a target names a
     run, the calls SHALL keep to that run. A reset by build ID SHALL look for its point on
-    the current run and then keep to the run the point is on
+    the current run and then keep to the run the point is on. WHERE the batch sets
+    `current_run_only`, such a reset SHALL fail for a point of another run than the target
+    names, and so always for a target that names none
     (`service/worker/batcher/activities.go:1156-1186 @ v1.32.0`).
 11. WHEN a batch, or a client, updates some fields of a workflow's priority, THE fields that
     the mask doesn't name SHALL keep the values they have at the moment of the change

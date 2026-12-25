@@ -1,0 +1,5 @@
+kind: fixed
+body: Every start that fails for a reason of the server's leaves one line in its log, also inside an update-with-start. Some left none and some two.
+time: 2026-12-25T18:03:00+00:00
+custom:
+    Slice: e4b26d08-5f71-4c9a-a7e3-19c0f8d3b645

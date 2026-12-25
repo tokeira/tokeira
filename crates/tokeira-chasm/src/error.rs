@@ -20,9 +20,10 @@ use thiserror::Error;
 /// pure framework and component code (`IllegalTransition`, `StaleStamp`,
 /// `StaleReference`, `Validation`), and **engine-surfaced errors** raised by the
 /// runtime engine while orchestrating a transition (`ExecutionNotFound`,
-/// `ExecutionClosed`, `BusinessIdConflict`, `RetriesExhausted`, `Internal`). The
-/// edge bridge maps each to the gRPC status the targeted release returns; see the
-/// error-mapping table in the design.
+/// `ExecutionClosed`, `BusinessIdConflict`, `RetriesExhausted`,
+/// `StoreUnavailable`, `StoreAtCapacity`, `Internal`). The edge bridge maps each
+/// to the gRPC status the targeted release returns; see the error-mapping table
+/// in the design.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ChasmError {
@@ -146,6 +147,15 @@ pub enum ChasmError {
         /// Number of attempts made before giving up.
         attempts: u32,
     },
+
+    /// The store didn't answer. That says nothing about the execution, and the same
+    /// call can succeed later. A write may or may not have been applied.
+    #[error("{0}")]
+    StoreUnavailable(String),
+
+    /// Every connection to the store was in use, so nothing was read or written.
+    #[error("every connection to the store is in use")]
+    StoreAtCapacity,
 
     /// An invariant the substrate expects to hold was violated. Indicates a bug
     /// in the substrate or its callers rather than bad input.

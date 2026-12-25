@@ -13,12 +13,12 @@
 use std::{
     collections::{HashMap, VecDeque},
     pin::Pin,
-    sync::{Arc, Mutex, Once},
+    sync::{Arc, Mutex, Once, OnceLock},
     time::Duration,
 };
 
 use tokeira_runtime::{
-    WorkflowExecutionRef,
+    BatchOperationParams, BatchResetTarget, WorkflowExecutionRef,
     record_lease::{HeldLease, answer},
 };
 use tokeira_storage::{
@@ -307,24 +307,77 @@ impl BatchJob {
         {
             return Some(ItemOutcome::Waits { retries });
         }
+        let found = OnceLock::new();
         run_item(
             &self.batch.request.operation_params,
             &self.pace,
             retries,
-            |deadline| self.send(&target, &context, deadline),
+            |deadline| self.send(&target, &context, &found, deadline),
         )
         .await
+    }
+
+    /// The run that a reset by build ID is for, if `target` names none, with the context
+    /// of a call for that run.
+    async fn find_reset_run(
+        &self,
+        target: &WorkflowExecutionRef,
+        context: &BatchDispatchContext,
+    ) -> EdgeResult<Option<(WorkflowExecutionRef, BatchDispatchContext)>> {
+        let BatchOperationParams::Reset {
+            target:
+                BatchResetTarget::BuildId {
+                    build_id,
+                    current_run_only: false,
+                },
+            ..
+        } = &self.batch.request.operation_params
+        else {
+            return Ok(None);
+        };
+        if target.run_id.is_some() {
+            return Ok(None);
+        }
+        let run_id = self
+            .service
+            .find_reset_run_batch_internal(context, &target.workflow_id, build_id)
+            .await?;
+        let run = WorkflowExecutionRef {
+            run_id: Some(run_id.0.to_string()),
+            ..target.clone()
+        };
+        let context = self.context_for(&run);
+        Ok(Some((run, context)))
     }
 
     /// Make one call for `target`, on the node that owns its workflow at this moment.
     /// Ownership may move while a target is retried, so each call looks it up. `None` if
     /// this node may not send any more, or not now.
+    ///
+    /// `found` keeps the run that a reset by build ID has found, for every later call:
+    /// v1.32.0's batcher writes it into the target, and derives the request ID from it
+    /// (`service/worker/batcher/activities.go:718-750, 1171-1183 @ v1.32.0`). If the
+    /// answer to a reset is lost, the next call then repeats that reset, and doesn't look
+    /// at the run it made.
     async fn send(
         &self,
         target: &WorkflowExecutionRef,
         context: &BatchDispatchContext,
+        found: &OnceLock<(WorkflowExecutionRef, BatchDispatchContext)>,
         deadline: Instant,
     ) -> Option<Result<(), BatchTargetError>> {
+        if found.get().is_none() {
+            match self.find_reset_run(target, context).await {
+                Ok(Some(run)) => {
+                    found.get_or_init(|| run);
+                }
+                Ok(None) => {}
+                Err(error) => return Some(Err(error.into())),
+            }
+        }
+        let (target, context) = found
+            .get()
+            .map_or((target, context), |(target, context)| (target, context));
         let route = match self.service.route_batch_target(context, target).await {
             Ok(route) => route,
             Err(error) => return Some(Err(error.into())),

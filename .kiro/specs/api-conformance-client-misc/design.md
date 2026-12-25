@@ -69,8 +69,9 @@ Behavior is grounded in:
   fallback.
 - No new data-converter behavior is implemented. The three data-converter
   methods remain upstream-authored skips.
-- No cross-run reset-point rollover is fabricated. `current_run_only` and
-  prior-run resolution remain under the existing field-support classification.
+- No cross-run reset-point rollover is fabricated. Prior-run resolution remains
+  under the existing field-support classification. `current_run_only` belongs to
+  the [batch specification](../v132-batch-operations-and-workers/requirements.md).
 - No generic Temporal persistence-manager topology is added to the conformance
   fork. One read-only adapter serves the suite's direct mutable-state assertion
   through Tokeira's existing `DescribeMutableState` response.
@@ -461,9 +462,8 @@ remain wire-default.
 `first_workflow_task_completed_id` only when the point is resettable, unexpired,
 and part of the selected current run's retained point list. It does not inspect
 `WorkflowState.build_id` and does not translate build-ID targeting into
-`FirstWorkflowTask`. Cross-run rollover and `current_run_only` remain outside
-this tier because Tokeira does not yet retain prior-run points in the current
-run's summary.
+`FirstWorkflowTask`. Cross-run rollover remains outside this tier because Tokeira
+does not yet retain prior-run points in the current run's summary.
 
 The returned event ID enters the unchanged reset transition, preserving its
 fork boundary and reapply behavior.

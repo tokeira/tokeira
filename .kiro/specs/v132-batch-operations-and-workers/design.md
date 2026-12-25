@@ -197,7 +197,8 @@ The table speaks of one run. In two cases the second call can reach another:
 
 - **A target without a run ID** means the workflow's current run, so the second call goes to
   a run that was started in between. For example, a client starts a terminated workflow
-  again, and the second call terminates the new run.
+  again, and the second call terminates the new run. A reset by build ID is the exception,
+  as the last paragraph on a target without a run ID says.
 - **A reset by query** lists the open runs first, the newest at the head, and then the
   closed ones. If a batch changes hands within its first page, the next node also lists the
   runs that the page's own resets made, and resets them. A later page also lists those of
@@ -222,6 +223,14 @@ A reset makes two calls: one finds the point and the other resets. The second lo
 current run again and checks the point there. A reset by build ID differs, because the point
 names a run: the second call keeps to that run
 (`service/worker/batcher/activities.go:718-750, 1171-1183 @ v1.32.0`).
+
+The batcher writes that run into its target, so a repeated attempt and the request ID have it
+too. In Tokeira the node that works the batch does the same. Before the first call for such a
+target it reads the run and its point from the store (`BatchJob::find_reset_run`), and sends
+the run with the target, to the workflow's owner too. Without that, the attempt after a lost
+answer would look for the point on the run that the first one made. This costs one more read
+of the run for each target that names no run. With `current_run_only` nothing is looked up:
+the owner refuses such a target after the point's own checks.
 
 `ITEM_RETRY_LIMIT = 50` carries a comment citing `service/worker/batcher/workflow.go:24,
 339-342 @ v1.32.0`, and explains that a public start never overrides it, so it is a

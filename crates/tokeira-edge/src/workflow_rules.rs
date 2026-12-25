@@ -21,7 +21,7 @@ use tokeira_types::{NamespaceId, WorkflowRuleAction, WorkflowRuleRecord, Workflo
 const MAX_RULES_PER_NAMESPACE: usize = 10;
 
 /// Failures returned by the durable workflow-rule registry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum WorkflowRuleError {
     /// The supplied id already identifies a rule in the namespace.
     AlreadyExists,
@@ -31,8 +31,10 @@ pub enum WorkflowRuleError {
     LimitExceeded,
     /// An expiration timestamp cannot be represented by the durable time type.
     InvalidExpiration,
-    /// Durable storage failed before the operation completed.
-    Storage(String),
+    /// The store failed. The cause is kept, because the answer depends on it: a database that
+    /// didn't answer makes the call `UNAVAILABLE`, as a failed read or write of the namespace
+    /// does (`common/persistence/sql/metadata.go:106,218,269 @ v1.32.0`).
+    Storage(anyhow::Error),
 }
 
 /// Durable namespace rule registry used by WorkflowService CRUD handlers.
@@ -69,7 +71,7 @@ impl WorkflowRuleStore {
             .repo
             .create_workflow_rule(namespace_id, record.clone(), MAX_RULES_PER_NAMESPACE)
             .await
-            .map_err(storage_error)?
+            .map_err(WorkflowRuleError::Storage)?
         {
             WorkflowRuleCreateResult::Created => Ok(record_to_proto(record)),
             WorkflowRuleCreateResult::AlreadyExists => Err(WorkflowRuleError::AlreadyExists),
@@ -86,7 +88,7 @@ impl WorkflowRuleStore {
         self.repo
             .get_workflow_rule(namespace_id, rule_id)
             .await
-            .map_err(storage_error)?
+            .map_err(WorkflowRuleError::Storage)?
             .map(record_to_proto)
             .ok_or(WorkflowRuleError::NotFound)
     }
@@ -101,7 +103,7 @@ impl WorkflowRuleStore {
             .repo
             .delete_workflow_rule(namespace_id, rule_id)
             .await
-            .map_err(storage_error)?
+            .map_err(WorkflowRuleError::Storage)?
         {
             WorkflowRuleDeleteResult::Deleted => Ok(()),
             WorkflowRuleDeleteResult::NotFound => Err(WorkflowRuleError::NotFound),
@@ -117,7 +119,7 @@ impl WorkflowRuleStore {
             .list_workflow_rules(namespace_id)
             .await
             .map(|rules| rules.into_iter().map(record_to_proto).collect())
-            .map_err(storage_error)
+            .map_err(WorkflowRuleError::Storage)
     }
 }
 
@@ -208,10 +210,6 @@ fn timestamp_to_offset(
     OffsetDateTime::from_unix_timestamp(timestamp.seconds)
         .map(|value| value + Duration::nanoseconds(i64::from(timestamp.nanos)))
         .map_err(|_| WorkflowRuleError::InvalidExpiration)
-}
-
-fn storage_error(error: anyhow::Error) -> WorkflowRuleError {
-    WorkflowRuleError::Storage(error.to_string())
 }
 
 #[cfg(test)]
@@ -333,7 +331,7 @@ mod tests {
                             OffsetDateTime::UNIX_EPOCH,
                         ).await;
                         if existed {
-                            prop_assert_eq!(result, Err(WorkflowRuleError::AlreadyExists));
+                            prop_assert!(matches!(result, Err(WorkflowRuleError::AlreadyExists)));
                         } else {
                             prop_assert!(result.is_ok());
                             model[namespace_index].insert(rule_id, ());
@@ -342,9 +340,9 @@ mod tests {
                         let existed = model[namespace_index].remove(&rule_id).is_some();
                         let result = store.delete(namespace_id, &rule_id).await;
                         if existed {
-                            prop_assert_eq!(result, Ok(()));
+                            prop_assert!(result.is_ok());
                         } else {
-                            prop_assert_eq!(result, Err(WorkflowRuleError::NotFound));
+                            prop_assert!(matches!(result, Err(WorkflowRuleError::NotFound)));
                         }
                     }
                     for (index, namespace_id) in namespaces.iter().copied().enumerate() {
@@ -380,30 +378,24 @@ mod tests {
                     ).await.expect("fill registry");
                 }
                 let before = store.list(namespace_id).await.expect("snapshot");
-                prop_assert_eq!(
-                    store.create(
-                        namespace_id,
-                        pause_spec("rule-0", None),
-                        String::new(),
-                        String::new(),
-                        OffsetDateTime::UNIX_EPOCH,
-                    ).await,
-                    Err(WorkflowRuleError::AlreadyExists),
-                );
-                prop_assert_eq!(
-                    store.create(
-                        namespace_id,
-                        pause_spec("over-limit", None),
-                        String::new(),
-                        String::new(),
-                        OffsetDateTime::UNIX_EPOCH,
-                    ).await,
-                    Err(WorkflowRuleError::LimitExceeded),
-                );
-                prop_assert_eq!(
-                    store.delete(namespace_id, "missing").await,
-                    Err(WorkflowRuleError::NotFound),
-                );
+                let repeated = store.create(
+                    namespace_id,
+                    pause_spec("rule-0", None),
+                    String::new(),
+                    String::new(),
+                    OffsetDateTime::UNIX_EPOCH,
+                ).await;
+                prop_assert!(matches!(repeated, Err(WorkflowRuleError::AlreadyExists)));
+                let over_limit = store.create(
+                    namespace_id,
+                    pause_spec("over-limit", None),
+                    String::new(),
+                    String::new(),
+                    OffsetDateTime::UNIX_EPOCH,
+                ).await;
+                prop_assert!(matches!(over_limit, Err(WorkflowRuleError::LimitExceeded)));
+                let missing = store.delete(namespace_id, "missing").await;
+                prop_assert!(matches!(missing, Err(WorkflowRuleError::NotFound)));
                 prop_assert_eq!(store.list(namespace_id).await.expect("after"), before);
                 Ok(())
             })?;

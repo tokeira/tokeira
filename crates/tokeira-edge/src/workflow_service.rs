@@ -4879,10 +4879,20 @@ impl WorkflowService {
         let (run_key, state) = self
             .with_batch_run(ctx, workflow_ref, RunTarget::load)
             .await?;
-        if let BatchResetTarget::BuildId(build_id) = point {
-            base.run_id = Some(state.run_id.0.to_string());
+        if let BatchResetTarget::BuildId {
+            build_id,
+            current_run_only,
+        } = point
+        {
             let now = self.clock().now();
             let event_id = resolve_build_id_reset_point(&state.auto_reset_points, build_id, now)?;
+            let run_id = Some(state.run_id.0.to_string());
+            if *current_run_only && base.run_id != run_id {
+                return Err(EdgeError::BadRequest(format!(
+                    "Reset point for {build_id} points to previous run and CurrentRunOnly is set"
+                )));
+            }
+            base.run_id = run_id;
             return Ok((event_id, base));
         }
         let history = self
@@ -4891,6 +4901,25 @@ impl WorkflowService {
             .await
             .map_err(EdgeError::from)?;
         Ok((resolve_reset_target_from_history(&history, point)?, base))
+    }
+
+    /// The run that a batch resets to `build_id` for a target that names none.
+    ///
+    /// The node that works the batch asks, and the run may be another node's, so the
+    /// answer comes from the store. The owner checks the reset point again when it resets.
+    pub(crate) async fn find_reset_run_batch_internal(
+        &self,
+        ctx: &BatchDispatchContext,
+        workflow_id: &str,
+        build_id: &str,
+    ) -> EdgeResult<RunId> {
+        let namespace = (ctx.namespace_id, ctx.namespace_name.as_str());
+        let (_, state) = self
+            .with_run_in(namespace, workflow_id, None, RunTarget::load)
+            .await?;
+        let now = self.clock().now();
+        resolve_build_id_reset_point(&state.auto_reset_points, build_id, now)?;
+        Ok(state.run_id)
     }
 
     pub(crate) fn request_schedule_refresh(&self, snapshot: &tokeira_runtime::ScheduleEntry) {
@@ -8538,6 +8567,15 @@ impl WorkflowService {
             },
         )
         .await
+        // A start that failed inside a well-formed answer failed all the same.
+        .map(|outcome| match outcome {
+            ExecuteMultiOperationOutcome::Failed(MultiOperationFailure::Start(error)) => {
+                ExecuteMultiOperationOutcome::Failed(MultiOperationFailure::Start(
+                    public_start_error(error),
+                ))
+            }
+            outcome => outcome,
+        })
         .map_err(public_start_error)
     }
 
@@ -10816,7 +10854,7 @@ impl WorkflowService {
             ActivityTokenResolutionError::NotOwner(not_owner) => {
                 EdgeError::from(anyhow::Error::from(not_owner))
             }
-            ActivityTokenResolutionError::Runtime(message) => EdgeError::Internal(message),
+            ActivityTokenResolutionError::Runtime(error) => EdgeError::from(error),
         }
     }
 
@@ -11814,13 +11852,34 @@ async fn register_poll_with_deadline(
 /// common/util.go:409-414 @ v1.32.0
 pub(crate) fn masked_internal_error(message: &str, operation: &str) -> EdgeError {
     let hash = format!("{:08x}", tokeira_runtime::fingerprint32(message.as_bytes()));
-    tracing::warn!(%message, %hash, "{operation} failed");
-    EdgeError::Internal(format!("something went wrong, please retry ({hash})"))
+    tracing::warn!(error = %message, %hash, "{operation} failed");
+    EdgeError::Internal(format!("{MASKED_ERROR}{hash})"))
 }
 
+/// How a masked error begins. One that begins so is in the log already.
+const MASKED_ERROR: &str = "something went wrong, please retry (";
+
+/// The answer to a call that failed to start a workflow, after one line in the log if the
+/// server is at fault.
+///
+/// v1.32.0 logs such a failure once, whatever the caller reads, and says nothing about a
+/// refusal of the request or of the load
+/// (common/rpc/interceptor/request_error_handler.go:55-165 @ v1.32.0).
 fn public_start_error(error: EdgeError) -> EdgeError {
     match error {
+        // Masking it again would log it twice, and would give the caller the hash of the
+        // masked text, which leads to no line that says what happened.
+        EdgeError::Internal(message) if message.starts_with(MASKED_ERROR) => {
+            EdgeError::Internal(message)
+        }
         EdgeError::Internal(message) => masked_internal_error(&message, "workflow start"),
+        error @ (EdgeError::StoreUnavailable(_)
+        | EdgeError::ServiceUnavailable(_)
+        | EdgeError::NotShardOwner { .. }
+        | EdgeError::RemoteRouteUnsupported { .. }) => {
+            tracing::warn!(%error, "workflow start failed");
+            error
+        }
         error => error,
     }
 }
@@ -11849,7 +11908,7 @@ fn workflow_rule_error_to_edge(error: WorkflowRuleError) -> EdgeError {
         WorkflowRuleError::InvalidExpiration => {
             EdgeError::BadRequest("workflow rule expiration time is invalid".to_string())
         }
-        WorkflowRuleError::Storage(message) => EdgeError::Internal(message),
+        WorkflowRuleError::Storage(error) => EdgeError::from(error),
     }
 }
 
@@ -12358,7 +12417,8 @@ pub fn not_wired_runtime() -> anyhow::Error {
 
 #[cfg(test)]
 pub(crate) use tests::{
-    schedule_test_service, started_heartbeat_activity, started_workflow_activities,
+    LogLines, Outage, schedule_test_service, started_heartbeat_activity,
+    started_workflow_activities,
 };
 
 #[cfg(test)]
@@ -12468,6 +12528,87 @@ mod tests {
         );
     }
 
+    /// The text of every line that is logged, with its fields.
+    #[derive(Clone, Default)]
+    pub(crate) struct LogLines(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl LogLines {
+        pub(crate) fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+
+        /// Collect what this thread logs, until the returned guard is dropped.
+        pub(crate) fn collect(&self) -> tracing::subscriber::DefaultGuard {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogLines {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() > tracing::Level::WARN {
+                return;
+            }
+            let mut line = String::new();
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    line.push_str(&format!("{}={value:?} ", field.name()));
+                },
+            );
+            self.0.lock().unwrap().push(line);
+        }
+    }
+
+    #[test]
+    fn a_failed_start_leaves_one_line_and_a_refused_one_leaves_none() {
+        use crate::EdgeError;
+        let lines = LogLines::default();
+        let _collecting = lines.collect();
+        for (error, text) in [
+            (EdgeError::Internal("broken record".into()), "broken record"),
+            (EdgeError::StoreUnavailable("timed out".into()), "timed out"),
+            (EdgeError::ServiceUnavailable("no home".into()), "no home"),
+            (
+                EdgeError::RemoteRouteUnsupported {
+                    target: "there:7233".into(),
+                },
+                "there:7233",
+            ),
+            (
+                EdgeError::NotShardOwner {
+                    bundle_id: tokeira_types::ShardId(4),
+                    current_epoch: tokeira_types::ShardEpoch(11),
+                    current_owner_node_id: None,
+                },
+                "4",
+            ),
+        ] {
+            let answered = super::public_start_error(error);
+            let logged = lines.take();
+            assert_eq!(logged.len(), 1, "{logged:?}");
+            assert!(logged[0].contains("workflow start failed"), "{logged:?}");
+            assert!(logged[0].contains(text), "{logged:?}");
+            // An inner step can mask an error before the call ends.
+            if let EdgeError::Internal(masked) = answered {
+                let again = super::public_start_error(EdgeError::Internal(masked.clone()));
+                assert!(matches!(again, EdgeError::Internal(text) if text == masked));
+                assert!(lines.take().is_empty());
+            }
+        }
+        for refused in [
+            EdgeError::BadRequest("invalid policy".into()),
+            EdgeError::PersistenceLimitExceeded,
+            EdgeError::StartRefusedForLoad("busy".into()),
+        ] {
+            super::public_start_error(refused);
+            assert!(lines.take().is_empty());
+        }
+    }
+
     #[test]
     fn start_owner_errors_preserve_the_routing_contract() {
         let error = || crate::EdgeError::NotShardOwner {
@@ -12531,7 +12672,12 @@ mod tests {
     };
     use tokeira_storage::{
         CommitResult, InMemoryStore, ProvenancePut, RunRepository, WorkerTaskProvenance,
-        WorkerTaskProvenanceError, WorkerTaskProvenanceStore, worker_task_token_digest,
+        WorkerTaskProvenanceError, WorkerTaskProvenanceStore,
+        test_hooks::{
+            StoreCall, StoreCompletion, StoreDecision, StoreFault, StoreHook, TaskKey, in_task,
+            repository::HookedRepository,
+        },
+        worker_task_token_digest,
     };
     use tokeira_types::{
         BuildId, DeploymentId, ExecutionRef, Memo, NamespaceId, Payload, Payloads, RequestContext,
@@ -14692,11 +14838,18 @@ mod tests {
         Ok(())
     }
 
-    // A batch terminates or resets a run while a query waits for the run's task. A
-    // worker then gets the query, as after a client's call.
-    #[tokio::test(start_paused = true)]
-    async fn a_batch_strands_no_query_of_a_run_that_it_ends() -> Result<()> {
-        for reset in [false, true] {
+    /// An open run whose query waits for its second workflow task, as a batch reaches it.
+    struct QueriedRun {
+        service: WorkflowService,
+        grpc: crate::grpc::workflow_service::WorkflowServiceGrpc,
+        completed_event_id: i64,
+        answer: tokio::sync::oneshot::Receiver<QueryResult>,
+        ctx: super::BatchDispatchContext,
+        item: tokeira_runtime::WorkflowExecutionRef,
+    }
+
+    impl QueriedRun {
+        async fn new() -> Result<Self> {
             let (service, runtime, namespace_id, workflow_id, _) = update_test_service().await?;
             let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
             let first = poll_default_task(&runtime, namespace_id).await?;
@@ -14705,18 +14858,56 @@ mod tests {
             let mut reply = wire_reply(&token, Vec::new());
             reply.get_mut().force_create_new_workflow_task = true;
             grpc.respond_workflow_task_completed(reply).await?;
-            let mut rx = waiting_query(&service, first.run_key);
-            let ctx = super::BatchDispatchContext {
-                namespace_id,
-                namespace_name: "default".into(),
-                identity: "batch".into(),
-                principal: None,
-                request_id: RequestId("item".into()),
-            };
-            let item = tokeira_runtime::WorkflowExecutionRef {
-                workflow_id: workflow_id.0,
-                run_id: None,
-            };
+            Ok(Self {
+                answer: waiting_query(&service, first.run_key),
+                service,
+                grpc,
+                completed_event_id,
+                ctx: super::BatchDispatchContext {
+                    namespace_id,
+                    namespace_name: "default".into(),
+                    identity: "batch".into(),
+                    principal: None,
+                    request_id: RequestId("item".into()),
+                },
+                item: tokeira_runtime::WorkflowExecutionRef {
+                    workflow_id: workflow_id.0,
+                    run_id: None,
+                },
+            })
+        }
+    }
+
+    // A batch deletes an open run while a query waits for the run's task. No worker can
+    // answer it any more, so its caller learns at once why.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_answers_the_query_of_a_run_that_it_deletes() -> Result<()> {
+        let run = QueriedRun::new().await?;
+        run.service
+            .delete_workflow_batch_internal(&run.ctx, &run.item, "batch".into())
+            .await?;
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(1), run.answer).await??;
+        assert!(
+            matches!(&answer, QueryResult::Failed { message, .. }
+                if message == "workflow execution was deleted"),
+            "{answer:?}"
+        );
+        Ok(())
+    }
+
+    // A batch terminates or resets a run while a query waits for the run's task. A
+    // worker then gets the query, as after a client's call.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_strands_no_query_of_a_run_that_it_ends() -> Result<()> {
+        for reset in [false, true] {
+            let QueriedRun {
+                service,
+                grpc,
+                completed_event_id,
+                answer: mut rx,
+                ctx,
+                item,
+            } = QueriedRun::new().await?;
             if reset {
                 let reset = super::BatchResetItem {
                     fork_event_id: completed_event_id,
@@ -16906,6 +17097,120 @@ mod tests {
             Some(Payloads(vec![payload(b"reported-with-failure")]))
         );
         assert!(retried.last_heartbeat_at >= heartbeated.last_heartbeat_at);
+        Ok(())
+    }
+
+    /// A database that doesn't answer: any call, or only the calls of one method.
+    #[derive(Debug, Default)]
+    pub(crate) struct Outage(std::sync::Mutex<Option<&'static str>>);
+
+    impl Outage {
+        pub(crate) fn only(&self, method: &'static str) {
+            *self.0.lock().unwrap() = Some(method);
+        }
+    }
+
+    #[async_trait]
+    impl StoreHook for Outage {
+        async fn before(&self, call: &StoreCall) -> StoreDecision {
+            if self
+                .0
+                .lock()
+                .unwrap()
+                .is_none_or(|only| only == call.method)
+            {
+                StoreDecision::Fault(StoreFault::TimeoutBeforeApply)
+            } else {
+                StoreDecision::Apply
+            }
+        }
+        fn after(&self, _: &StoreCall, _: &StoreCompletion) {}
+        fn synchronous(&self, _: &StoreCall, _: &StoreCompletion) {}
+    }
+
+    // Both kinds of call only pass on what v1.32.0's store answers
+    // (common/persistence/sql/execution.go:229 and
+    // common/persistence/sql/metadata.go:106,269 @ v1.32.0).
+    #[tokio::test]
+    async fn by_id_calls_and_rule_calls_are_unavailable_while_the_store_is_away() -> Result<()> {
+        let (mut service, _, _, workflow_id, run_id) = update_test_service().await?;
+        let store = Arc::new(HookedRepository::new(
+            Arc::new(InMemoryStore::default()),
+            Arc::new(Outage::default()),
+        ));
+        // A new runtime asks the store whether it is ready.
+        let runtime = in_task(TaskKey::root("new runtime"), async {
+            TokeiraRuntime::new(
+                store.clone(),
+                1,
+                LaneConfig::default(),
+                TimerScannerConfig::default(),
+                WorkflowTimeoutScannerConfig::default(),
+            )
+        })
+        .await;
+        service.runtime = Arc::new(RuntimeAdapter::new(Arc::new(runtime)));
+        service.workflow_rules = super::WorkflowRuleStore::new(store);
+        let headers = HeaderMap::new();
+        let namespace = || "default".to_string();
+        let rule = tokeira_proto::public::temporal::api::rules::v1::WorkflowRuleSpec {
+            id: "rule".into(),
+            ..Default::default()
+        };
+        let errors = in_task(TaskKey::root("away"), async {
+            [
+                service
+                    .record_activity_task_heartbeat_by_id(
+                        &headers,
+                        crate::translate::RecordActivityTaskHeartbeatByIdRequest {
+                            namespace: namespace(),
+                            workflow_id: workflow_id.0.clone(),
+                            run_id: Some(run_id.0.to_string()),
+                            activity_id: "activity".into(),
+                            details: None,
+                            identity: "worker".into(),
+                        },
+                    )
+                    .await
+                    .map(drop),
+                service
+                    .respond_activity_task_completed_by_id(
+                        &headers,
+                        crate::translate::RespondActivityTaskCompletedByIdRequest {
+                            namespace: namespace(),
+                            workflow_id: workflow_id.0.clone(),
+                            run_id: Some(run_id.0.to_string()),
+                            activity_id: "activity".into(),
+                            result: Payloads::default(),
+                            identity: "worker".into(),
+                        },
+                    )
+                    .await
+                    .map(drop),
+                service
+                    .create_workflow_rule(&headers, namespace(), rule, "a".into(), "b".into())
+                    .await
+                    .map(drop),
+                service
+                    .describe_workflow_rule(&headers, namespace(), "rule".into())
+                    .await
+                    .map(drop),
+                service
+                    .delete_workflow_rule(&headers, namespace(), "rule".into())
+                    .await,
+                service
+                    .list_workflow_rules(&headers, namespace())
+                    .await
+                    .map(drop),
+            ]
+        })
+        .await;
+        for (call, answer) in errors.into_iter().enumerate() {
+            assert!(
+                matches!(answer, Err(EdgeError::StoreUnavailable(_))),
+                "call {call}: {answer:?}"
+            );
+        }
         Ok(())
     }
 

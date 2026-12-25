@@ -193,9 +193,15 @@ impl DeliverCallbackExecutor {
             Ok(OutcomeApplied::Applied(_) | OutcomeApplied::NotHeld) => TaskOutcome::Completed {
                 payload: Vec::new(),
             },
-            Err(error @ ChasmError::RetriesExhausted { .. }) => {
-                self.retry_failure(engine, key, callback, &error.to_string())
-            }
+            // A store that failed says nothing about the target. Giving up here would lose
+            // the completion for good, so it is delivered again, as v1.32.0 does for
+            // `UNAVAILABLE` and `RESOURCE_EXHAUSTED`
+            // (chasm/lib/callback/invocable_internal.go:105-131 @ v1.32.0).
+            Err(
+                error @ (ChasmError::RetriesExhausted { .. }
+                | ChasmError::StoreUnavailable(_)
+                | ChasmError::StoreAtCapacity),
+            ) => self.retry_failure(engine, key, callback, &error.to_string()),
             Err(error) => {
                 non_retryable_delivery_failure(application_failure(&error.to_string(), true))
             }

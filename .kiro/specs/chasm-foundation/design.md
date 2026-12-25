@@ -1235,6 +1235,7 @@ The substrate replaces CHASM's panic-as-framework-error with explicit `Result` p
 | Stale `ComponentRef` | ref VT `Behind` live execution VT | `Err(ChasmError::StaleReference)` | `NOT_FOUND`/`FAILED_PRECONDITION` per targeted-release behaviour (resolve in tasks) |
 | Feature disabled | `activity.enableStandalone` off | request not admitted | exact status ground-truthed to `frontend.go @ v1.31.0` (resolve in tasks) |
 | Validation failure | bad task queue / id length / timeouts | `Err(ChasmError::Validation)` | `INVALID_ARGUMENT` with the targeted-release message |
+| Store failure | the database doesn't answer, or this node has no connection to spare | `Err(ChasmError::StoreUnavailable)` / `Err(ChasmError::StoreAtCapacity)`; an internal callback is delivered again later | `UNAVAILABLE` / `RESOURCE_EXHAUSTED`, scope `SYSTEM` |
 | Long-poll deadline | VT did not advance before deadline−buffer | `Ok(PollOutcome::Empty)` | empty response → SDK resubmits |
 
 No code path uses `unwrap`/`expect` outside tests; all fallible operations return `ChasmError`

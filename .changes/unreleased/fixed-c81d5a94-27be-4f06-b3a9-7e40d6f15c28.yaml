@@ -1,0 +1,5 @@
+kind: fixed
+body: A batch reset by build ID honours current_run_only. If the answer to a reset is lost, the next attempt repeats it for the same run, also when the target names no run ID.
+time: 2026-12-25T18:01:00+00:00
+custom:
+    Slice: c81d5a94-27be-4f06-b3a9-7e40d6f15c28

@@ -150,7 +150,7 @@ pub enum ActivityTaskNotFoundCause {
 /// Each variant marks a distinct point where token resolution failed against the
 /// run's current state, so callers can distinguish "never existed" from "not yet
 /// started" rather than collapsing both into a generic error.
-#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error)]
 pub enum ActivityTokenResolutionError {
     /// No run exists for the given key.
     #[error("run not found while resolving activity token: {run_key:?}")]
@@ -182,9 +182,11 @@ pub enum ActivityTokenResolutionError {
     #[error(transparent)]
     NotOwner(#[from] NotShardOwner),
 
-    /// Catch-all for lower-level runtime failures encountered during resolution.
+    /// Any other failure met on the way, such as a store that didn't answer. It keeps its
+    /// cause, because a call that failed for the store can be made again
+    /// (`common/persistence/sql/execution.go:229 @ v1.32.0` answers `UNAVAILABLE`).
     #[error("activity token resolution failed: {0}")]
-    Runtime(String),
+    Runtime(#[source] anyhow::Error),
 }
 
 /// A malformed override or mask after resolving the current pin

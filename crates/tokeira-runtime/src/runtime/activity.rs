@@ -1315,7 +1315,7 @@ where
             .repo
             .load_run(run_key)
             .await
-            .map_err(|error| ActivityTokenResolutionError::Runtime(error.to_string()))?;
+            .map_err(ActivityTokenResolutionError::Runtime)?;
         let LoadedRun::Existing(state) = loaded else {
             return Err(ActivityTokenResolutionError::RunNotFound { run_key });
         };
@@ -1324,7 +1324,7 @@ where
                 .await
                 .map_err(|error| match error.downcast::<NotShardOwner>() {
                     Ok(not_owner) => ActivityTokenResolutionError::NotOwner(not_owner),
-                    Err(error) => ActivityTokenResolutionError::Runtime(error.to_string()),
+                    Err(error) => ActivityTokenResolutionError::Runtime(error),
                 })?;
         // Every by-id verb checks that the run is running before it resolves
         // the activity id, so a closed run answers `ErrWorkflowCompleted` even

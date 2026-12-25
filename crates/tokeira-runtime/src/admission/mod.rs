@@ -349,6 +349,12 @@ impl StartLimit {
         decision
     }
 
+    /// Whether the node is unloaded enough to run without a limit. One atomic load:
+    /// batch operations ask before every attempt.
+    pub fn is_open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
+    }
+
     /// The limit in starts a second, or `None` while it is open.
     pub fn limit(&self) -> Option<f64> {
         self.lock().rule.limit
@@ -384,6 +390,12 @@ impl StartLimit {
             refilled_at: Duration::MAX,
         };
         self.open.store(false, Ordering::Release);
+    }
+
+    /// Open the limit again, for tests of what follows its state.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_for_test(&self) {
+        self.fail_open();
     }
 
     /// The starts admitted and the starts refused (or, in shadow mode, that

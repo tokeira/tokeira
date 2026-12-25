@@ -89,10 +89,15 @@ history pagination and relay-task timeouts.
   verified as a stock rejection (`tests/signal_with_start_from_workflow_test.go
   @ v1.32.0`).
 - **Schedules:** the CHASM-mode public tests pause a `PauseOnFailure` schedule
-  after cancellation or termination, and return raw catchup-window values from
-  `DescribeSchedule`. The target defaults canceled/terminated failures off and
-  describes nonpositive windows as 365 days, with positive values below ten
-  seconds clamped to ten seconds. Assign these to `v132-lifecycle-fidelity`
+  after cancellation or termination, and expect `DescribeSchedule` to resolve the
+  catchup window. The target defaults canceled/terminated failures off. Its
+  default, workflow-backed scheduler describes an unset window as 365 days and
+  raises any set window under ten seconds, zero and negative included, to ten
+  seconds (`service/worker/scheduler/workflow.go:1333-1342 @ v1.32.0`); the CHASM
+  scheduler, which those tests drive, describes a zero or negative window as
+  365 days instead (`chasm/lib/scheduler/spec_processor.go:242-249 @ v1.32.0`).
+  `v132-lifecycle-fidelity` follows the default scheduler and skips the two CHASM
+  leaves that expect 365 days. Assign these to `v132-lifecycle-fidelity`
   (`tests/schedule_test.go`, `chasm/lib/scheduler/config.go`,
   `chasm/lib/scheduler/spec_processor.go`, and
   `chasm/lib/scheduler/scheduler.go @ v1.32.0`). These assertions exercise public

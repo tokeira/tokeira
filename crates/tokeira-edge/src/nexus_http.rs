@@ -24,6 +24,7 @@ use tokeira_auth::{
 use tokeira_clock::{Clock, system_clock};
 use tokeira_proto::{
     conversions::common::payload_to_domain,
+    payload_size::GoSize,
     public::temporal::api::{
         common::v1 as common_proto, enums::v1 as enums_proto, failure::v1 as failure_proto,
         nexus::v1 as nexus_v1,
@@ -813,7 +814,9 @@ impl NexusHttpHandler {
                 return HandlerError::bad_request("invalid input")
                     .into_response(caller_failure_support);
             };
-            if payload.encoded_len() > MAX_NEXUS_PAYLOAD_BYTES {
+            // The limit applies after content headers become metadata
+            // (service/frontend/nexus_handler.go:442 @ v1.32.0).
+            if payload.go_size() > MAX_NEXUS_PAYLOAD_BYTES {
                 record_terminal(
                     &target,
                     endpoint_metric,
@@ -2214,7 +2217,7 @@ mod tests {
     use crate::namespace_cache::{InMemoryNamespaceCache, ResolvedNamespace};
 
     use super::*;
-    use tokeira_runtime::{nexus_content_type_header, parse_media_type};
+    use tokeira_runtime::{nexus_content_headers, nexus_content_type_header, parse_media_type};
 
     #[derive(Debug)]
     struct RecordingAuthorizer {
@@ -3034,6 +3037,69 @@ mod tests {
             payload.encoded_len() > MAX_NEXUS_PAYLOAD_BYTES,
             "the public Payload representation, not the raw HTTP body, owns the limit"
         );
+    }
+
+    #[tokio::test]
+    async fn start_limit_counts_an_empty_content_header() {
+        let namespaces = Arc::new(InMemoryNamespaceCache::new());
+        namespaces
+            .insert(ResolvedNamespace::default())
+            .await
+            .unwrap();
+        let broker = NexusTaskBroker::default();
+        let handler = NexusHttpHandler::new(
+            namespaces,
+            Arc::new(InMemoryNexusEndpointStore::new()),
+            broker.clone(),
+            NexusHttpWaiterRegistry::default(),
+            Arc::new(RecordingAuthorizer {
+                decision: NexusAuthorizationDecision::Allow,
+                targets: Mutex::new(Vec::new()),
+            }),
+        );
+        let mut start = start_request(
+            "/namespaces/default/task-queues/queue/nexus-services/service/operation".to_owned(),
+            Vec::new(),
+        );
+        // The transport separates content from routing headers. Even an empty
+        // first value becomes metadata (common/nexus/nexusrpc/api.go:53-62 and
+        // common/nexus/payload_serializer.go:37-39,92-97 @ v1.32.0).
+        let http = http::Request::builder()
+            .header("Content-Type", "application/x-unknown")
+            .header("Content-X", "")
+            .body(())
+            .unwrap();
+        start.content_headers = nexus_content_headers(http.headers());
+        // Go counts the value tag and zero length that prost omits.
+        let metadata_size = http_body_to_payload(&start).unwrap().encoded_len() + 2;
+        let limit = MAX_NEXUS_PAYLOAD_BYTES;
+        for size in [limit - 1, limit, limit + 1] {
+            let mut request = start.clone();
+            // Just below 2 MiB the data field has a tag and a three-byte length.
+            request.body.resize(size - metadata_size - 4, b'a');
+            let payload = http_body_to_payload(&request).unwrap();
+            assert_eq!(payload.metadata["x"], b"");
+            assert_eq!(payload.encoded_len() + 2, size);
+            assert_eq!(payload.go_size(), size);
+
+            tokio::select! {
+                biased;
+                response = handler.handle(request) => {
+                    assert!(size > limit, "refused {size} bytes");
+                    assert_eq!(response.status, 400);
+                    let failure: JsonValue = serde_json::from_slice(&response.body).unwrap();
+                    assert_eq!(failure["message"], "input exceeds size limit");
+                }
+                task = broker.poll(
+                    tokeira_types::DEFAULT_NAMESPACE_ID,
+                    TaskQueueName("queue".to_owned()),
+                    StdDuration::from_secs(1),
+                ) => {
+                    task.expect("start dispatched to worker");
+                    assert!(size <= limit, "dispatched {size} bytes");
+                }
+            }
+        }
     }
 
     // Feature: edge-nexus-http-dispatch, Property 3: current-route cancellation

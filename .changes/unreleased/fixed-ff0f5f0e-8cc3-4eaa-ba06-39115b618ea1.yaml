@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedules count missed times again when a watched workflow finishes or DescribeSchedule requests a refresh.
+time: 2026-12-18T18:04:05+00:00
+custom:
+    Slice: ff0f5f0e-8cc3-4eaa-ba06-39115b618ea1

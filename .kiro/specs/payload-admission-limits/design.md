@@ -9,7 +9,7 @@ The edge checks each payload a request carries against v1.31.0's limits, on the 
 - **Blob size limit:** `limit.blobSize.error`, 2 MiB, for one payload field. Its warn limit, `limit.blobSize.warn`, is 512 KiB.
 - **Memo size limit:** `limit.memoSize.error`, 2 MiB. Its warn limit is 2 KiB.
 - **Search attribute limits:** at most 100 keys, a value's data of at most 2 KiB, and an encoded map of at most 40 KiB (`frontend.searchAttributes*`).
-- **Encoded size:** a message's protobuf-encoded length, `prost::Message::encoded_len`, which is what Go's `Size()` returns. An absent field has size 0.
+- **Encoded size** is zero for an absent field. Payloads, memos and failures use `prost::Message::encoded_len`. The shared search attribute check measures the entire map as Go's `Size()` does, including the key and value fields of each entry in the map and in each payload's metadata. For example, an empty metadata value costs two bytes for its tag and zero length (`common/searchattribute/validator.go:203-232`, `go.mod:85 @ v1.32.0`, `common/v1/message.go-helpers.pb.go:130-132` in API v1.63.5 and `internal/impl/codec_map.go:92-112` in protobuf-go v1.36.11).
 - **Server failure:** a `Failure` with `ServerFailureInfo { non_retryable: true }` and a message (`common/failure` and `common/util.go:95-113 @ v1.31.0`).
 
 ## Bug Details
@@ -40,7 +40,7 @@ The edge never had size limits. A comment in `crates/tokeira-edge/src/grpc/workf
 
 Property 1: The limits match v1.31.0's
 
-_For any_ size and limit, a size SHALL exceed the limit exactly when it is greater than the limit, and the blob, memo and search attribute checks SHALL measure the same sizes as v1.31.0: the encoded size of the field's message, and a search attribute value's data length.
+_For any_ size and limit, a size SHALL exceed the limit exactly when it is greater than the limit, and the blob and memo checks SHALL measure the encoded size of the field's message. Search attribute checks SHALL use each value's data length and Go's map size including empty fields.
 
 **Validates: Requirements 2.3, 2.10**
 
@@ -64,7 +64,7 @@ _For any_ activity response with a result, cancellation details or heartbeat det
 - `blob_exceeds_limit(size, operation)` and `memo_exceeds_limit(size, operation)`: log a warning above the warn limit, and only then report whether the size is also above the error limit, as `CheckEventBlobSizeLimit` does (`common/util.go:578-608 @ v1.31.0`).
 - `standalone_blob_exceeds_limit(size, operation)`: the same warning, but it compares the error limit on its own, as the standalone activity validator's `validateBlobSize` does (`chasm/lib/activity/validator.go:222-247 @ v1.31.0`). With v1.31.0's values the two agree.
 - `check_blob(size, operation)` and `check_start_payloads(...)` turn these into a client call's `InvalidArgument` errors; the second checks a start's search attributes, input and memo in order.
-- `check_search_attribute_count(&SearchAttributes)` and `check_search_attribute_sizes(&SearchAttributes)`: the key count, then each value's data length and the map's encoded size, with v1.31.0's messages. They are separate so that a standalone activity's registered-key check can sit between them.
+- `check_search_attribute_count(&SearchAttributes)` and `check_search_attribute_sizes(&SearchAttributes)`: the key count, then each value's data length and the total from `go_payload_map_size`, with v1.31.0's messages. They are separate so that a standalone activity's registered-key check can sit between them.
 - `server_failure` builds a non-retryable server failure. `oversized_replacement` calls `oversized_failure` only above the blob size limit. In `tokeira_proto::failure_limits`, `truncate_failure` gets the original failure and the full warning limit. The server failure adds its own bytes to the truncated cause. `limit_activity_failure` returns the server failures for the activity response.
 
 ### Client calls (`crates/tokeira-edge/src/grpc/translate.rs` and `grpc/workflow_service.rs`)
@@ -113,7 +113,7 @@ The standalone activity calls are checked in their gRPC handlers:
 
 ### Property-Based Tests
 
-- Property 1 over generated sizes, payloads and search attribute maps, comparing with `prost` encoded lengths.
+- Property 1 over generated sizes, payloads and search attribute maps, comparing with encoded lengths and checking Go's map sizes for empty fields.
 - For Property 2, `a_truncated_failure_spends_its_budget_in_field_order` checks the longest UTF-8 prefix each field can keep across generated failures, nested causes and budgets. `an_oversized_failure_becomes_a_server_failure_with_a_truncated_cause` checks the 2 MiB threshold and the exact text retained with the full 512 KiB budget.
 - Property 3 through the engine's in-process gRPC endpoint on the in-memory store (`crates/tokeira-engine/tests/payload_admission_limits.rs`), for workflow activities: every response, by task token and by id, just under and just over the limit, at a generated distance from it.
 

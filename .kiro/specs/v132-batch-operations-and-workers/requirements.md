@@ -26,10 +26,9 @@ the six `TestWorkflowAPIBatch*ClientTestSuite` suites (new), `TestTaskQueueStats
 `TestFairnessSuite` and `TestFairnessAutoEnableSuite` (Tier 10.45).
 
 This spec is a fidelity delta on implemented features. It adds no crate, no dependency,
-no kernel transition kind, no storage schema and no configuration option. The batch
-store, the worker-heartbeat store and the task broker are process-local and
-reconstructible; every change here lands in `tokeira-edge` or in those volatile runtime
-structures.
+no kernel transition kind and no configuration option. Batches live in the store, in two
+tables of their own, so that they outlive the node that accepted them (Requirement 17).
+The worker-heartbeat store and the task broker are process-local and reconstructible.
 
 ### Sibling work this spec builds on or defers to
 
@@ -78,6 +77,15 @@ defined there. This spec adds:
   that finds no workflow task to reset to, "unable to find any scheduled or completed
   task" (`activities.go:1108-1111, 1149-1152`, raised as a non-retryable application
   error that `isRetryableTaskError` honours, `activities.go:924-930 @ v1.32.0`).
+- **Batch_Record**: a batch as the store holds it: the request that started it, which
+  never changes, and its progress, which does.
+- **Working_Node**: the one node that applies a running batch's operation to its
+  targets, for as long as it holds the batch's lease.
+- **Batch_Page**: up to 1,000 targets of a batch, listed by one call to visibility or
+  taken from the request's explicit list (`service/worker/batcher/activities.go:40
+  @ v1.32.0`).
+- **Shared_Pace**: 50 attempts a second for all the batches one node works, in force
+  while that node's start limit is set (`.kiro/specs/load-driven-admission/`).
 - **Item_Attempt_Limit**: 50 retries after the first attempt, the batcher's default
   `AttemptsOnRetryableError`, which a public start never overrides
   (`service/worker/batcher/workflow.go:24, 339-342 @ v1.32.0`).
@@ -118,6 +126,9 @@ defined there. This spec adds:
     one.
 11. A batch terminate sends the batch's `reason` to each workflow, and an options batch
     whose options the merge refuses starts and fails each workflow, as `1.32.0` does.
+12. A batch survives a restart. Every node describes, lists and stops it, another node
+    continues it when its Working_Node goes away, and a target is applied on the node
+    that owns its workflow.
 
 ## Evidence From Current Code
 
@@ -129,6 +140,7 @@ defined there. This spec adds:
 | List paging | `page_size` 0 becomes 1, so a default list returns one job | `crates/tokeira-edge/src/translate/batch.rs:386`; `crates/tokeira-runtime/src/batch.rs:309-337` | differs |
 | Item outcome | One attempt per item; every error, NOT_FOUND included, counts as a failure | `crates/tokeira-edge/src/batch_engine.rs:69-89` | differs |
 | Batch entry | Keeps `visibility_query`, `executions` (as `WorkflowExecutionRef`), `reason`, `identity` | `crates/tokeira-runtime/src/batch.rs:181-198` | matches; reused |
+| Batch durability | A batch lives in the memory of the node that accepted it; a restart loses it, and no other node can describe, list or stop it. A target on another node fails | `crates/tokeira-runtime/src/batch.rs:234-338`; `crates/tokeira-edge/src/batch_engine.rs:24-215` | differs |
 | `ListWorkers` | Live store, query filter, key-cursor paging; no system-worker classification | `crates/tokeira-edge/src/grpc/workflow_service.rs:3418-3466`; `crates/tokeira-edge/src/worker_inventory.rs:286-351` | differs |
 | `CountWorkers` | Deferred_Stub naming this spec | `crates/tokeira-edge/src/grpc/workflow_service.rs:3680-3686` | missing |
 | Worker query | Unknown field refused at parse time with `INVALID_ARGUMENT` | `crates/tokeira-edge/src/worker_inventory.rs:63-81` | differs |
@@ -186,10 +198,9 @@ they expect.
 2. WHEN a batch is an unpause-activities or update-activity-options batch, THE
    `operation_type` SHALL remain `UNPAUSE_ACTIVITY` (8) or `UPDATE_ACTIVITY_OPTIONS` (9)
    (`workflow_handler.go:7050-7055 @ v1.32.0`).
-3. THE edge SHALL never emit a Legacy_Batch_Type. Tokeira's batch store is process-local
-   and holds the runtime's own type enum, so no stored legacy value needs the dual
-   mapping `1.32.0` applies to batches recorded by older servers
-   (`workflow_handler.go:7037-7040 @ v1.32.0`).
+3. THE edge SHALL never emit a Legacy_Batch_Type. A Batch_Record holds Tokeira's own
+   operation type, so no stored legacy value needs the dual mapping `1.32.0` applies to
+   batches recorded by older servers (`workflow_handler.go:7037-7040 @ v1.32.0`).
 
 ### Requirement 2: Target selectors and start validation
 
@@ -253,10 +264,11 @@ request shape works against Tokeira and the targeted release.
     `frontend.MaxConcurrentBatchOperationPerNamespace` batches are open, 1 by default,
     with `RESOURCE_EXHAUSTED`, cause `CONCURRENT_LIMIT`, scope `NAMESPACE`, "Max
     concurrent batch operations is reached" (`workflow_handler.go:5773-5791
-    @ v1.32.0`). Tokeira configures none of `1.32.0`'s dynamic-config limits and refuses
-    work only on its own load signals (`.kiro/specs/load-driven-admission/requirements.md`,
-    introduction). Example: two terminate batches started one after the other in one
-    namespace both start on Tokeira; while the first runs, `1.32.0` refuses the second.
+    @ v1.32.0`). Tokeira refuses no batch, and no part of a batch's work, for load.
+    Each batch is paced instead, and while a node is overloaded its batches share one
+    batch's pace (Requirement 17, criteria 14–17). Example: two terminate batches started
+    one after the other in one namespace both start on Tokeira; while the first runs,
+    `1.32.0` refuses the second.
 11. WHEN `StartBatchOperation` is called, THE edge SHALL check the namespace
     name's byte length before authentication. For example, a 1,001-byte name
     yields `INVALID_ARGUMENT` with `Namespace length exceeds limit.` before
@@ -304,6 +316,13 @@ my recent batches, not one.
    (`tests/client_misc_test.go:1189-1210`).
 2. THE 1000 bound SHALL reuse the edge's existing `FRONTEND_VISIBILITY_MAX_PAGE_SIZE`
    (`crates/tokeira-edge/src/grpc/translate.rs:138`), not a new constant.
+3. THE list SHALL show running batches first, then finished ones by close time, the
+   latest first. Batches that this leaves equal SHALL follow by start time, the latest
+   first, and then by job ID
+   (`common/persistence/visibility/store/elasticsearch/visibility_store.go:103-106
+   @ v1.32.0`).
+4. WHEN a list carries a page token that no list gave, THE edge SHALL refuse it with
+   `INVALID_ARGUMENT`.
 
 ### Requirement 5: A failed item is retried before it counts
 
@@ -322,25 +341,48 @@ transient reason, so that a short spell of load does not mark items failed.
    Item_Attempt_Limit, THE item SHALL count as one failure.
 4. Tokeira's load refusals (`EdgeError::WorkflowBusy`, `WorkflowClosing`,
    `LaneOverloaded`, `ResourceExhausted`, `ConcurrentLimitExceeded`,
-   `PersistenceLimitExceeded` and `ServiceUnavailable`,
-   `crates/tokeira-edge/src/errors.rs:60-135, 272`) SHALL be Retryable_Item_Errors. A
-   refusal under load is a normal answer the batch retries; it is not a failure until the
-   Item_Attempt_Limit is spent.
-5. EACH attempt, first or retry, SHALL wait for the batch's existing per-second pacing,
+   `PersistenceLimitExceeded` and `ServiceUnavailable`) and its answer to a store that
+   fails (`StoreUnavailable`; all in `crates/tokeira-edge/src/errors.rs`) SHALL be
+   Retryable_Item_Errors. A refusal under load is a normal answer the batch retries; it is
+   not a failure until the Item_Attempt_Limit is spent.
+5. EACH attempt, first or retry, SHALL wait for the batch's pace of 50 attempts a second,
    as each `1.32.0` attempt waits on the batch rate limiter (`activities.go:962-969`).
+   The wait is part of the attempt. THE edge SHALL ignore the request's
+   `max_operations_per_second`, which nothing in `1.32.0` reads
+   (`activities.go:448-450`; `common/dynamicconfig/constants.go:3438-3442 @ v1.32.0`).
 6. THE batch's completion and failure counters SHALL count items, not attempts.
 7. `1.31.0` had the same contract with a re-queue instead of an in-place retry
    (`service/worker/batcher/activities.go:640-668 @ v1.31.0`); the observable counts are
    the same.
-8. EVERY attempt for one signal or reset Batch_Item SHALL carry the same request ID, one
-   that no other batch job uses, so a retry after an attempt whose outcome was lost does
-   not apply the signal or reset twice, and two batch jobs signalling the same run both
-   deliver (`activities.go:608-615, 698-699, 743-744 @ v1.32.0`;
-   `tests/workflow_api_batch_signal_test.go:56-85`).
+8. EVERY attempt for one Batch_Item SHALL carry the same request ID, on whichever node it
+   is made, and one that no other batch job uses, so two batch jobs signalling the same run
+   both deliver. A signal's and a reset's IDs are those `1.32.0` derives from the job ID
+   (`activities.go:608-615, 698-699, 743-744 @ v1.32.0`;
+   `tests/workflow_api_batch_signal_test.go:56-85`), with one exception. For a reset by
+   build ID of a target without a run ID, `1.32.0` puts the run of the reset point into the
+   ID (`activities.go:726, 743-744, 1181 @ v1.32.0`), and Tokeira leaves the run empty, as
+   the batch lists it. WHEN an attempt follows one that was
+   carried out but whose answer was lost, or that a node made which no longer works the
+   batch, THE second SHALL have the effect it has in `1.32.0`:
+   - each run applies a signal once;
+   - a reset is recognised as long as the run that it made is still the workflow's current
+     one (`service/history/api/resetworkflow/api.go:87-100, 125-132 @ v1.32.0`). WHERE the
+     batch was started with a query, a run that one of its own resets made is reset too if a
+     page lists it: the first page, when it is listed again, or a later one, when the run has
+     closed;
+   - a terminate, a cancel or a delete that names a run finds nothing left to do;
+   - a call that names no run reaches the workflow's current run, which may have started in
+     between. Example: a delete by workflow ID is carried out, its answer is lost, a client
+     starts the workflow again, and the second attempt deletes the new run;
+   - a change to a workflow's options or to its activities is carried out again, because
+     `1.32.0` sends it without an ID (`activities.go:753-840 @ v1.32.0`). Example: an
+     unpause is sent, its answer is lost, somebody pauses the activity again, and the
+     second attempt unpauses it.
 9. WHEN one attempt's call is refused with an answer its `1.32.0` client retries, THE
    batch SHALL retry that call inside the same attempt, as that client retries it, with fixed
-   delays and no configuration. The deadline for retries is 30 seconds. An in-flight
-   call runs to completion as described in [Architecture departures](design.md#architecture-departures)
+   delays and no configuration. The deadline for retries is 30 seconds. A call in flight
+   at the deadline is not cut short on the node that applies it, as described in
+   [Architecture departures](design.md#architecture-departures)
    (`service/worker/batcher/activities.go:45,568-573,634-635 @ v1.32.0`).
    - a terminate or cancel attempt goes through the Go SDK client
      (`activities.go:682, 687 @ v1.32.0`), which retries any `RESOURCE_EXHAUSTED` or
@@ -364,7 +406,34 @@ transient reason, so that a short spell of load does not mark items failed.
      busy workflow, ends that attempt at once. Example: a signal answered `INTERNAL`
      once and then accepted is sent twice within one attempt and counts as complete.
 
-   Only when those calls are spent does the attempt fail and criterion 1 apply.
+   WHEN the store fails a call, whatever the operation, THE attempt SHALL go on with a
+   terminate's waits until its 30 seconds end, as it does without an owner
+   ([Requirement 17.12](#requirement-17-a-batch-survives-a-restart-and-is-visible-from-every-node)).
+   A node that holds no connection to the store any more answers `RESOURCE_EXHAUSTED`,
+   scoped to the system, after a second
+   ([how long an operation waits](../dsql-healthy-connections/design.md)). EACH client SHALL
+   retry that answer as listed above. Example: DSQL drops its connections for 10 seconds. A
+   signal whose call broke off with its connection is sent again within the same attempt.
+   Once the node holds no connection, an attempt makes two calls and fails after about two
+   seconds. So a target uses about five of its 51 attempts, and none of the batch's
+   workflows counts as a failure. Only when an attempt's calls are spent does it fail and
+   criterion 1 apply.
+10. WHERE a target names no run, each call SHALL act on the workflow's current run, open or
+    closed, and SHALL look for it anew. A workflow that isn't there answers `NOT_FOUND`.
+    WHEN the run that the call found closes, and a new one has taken its place before the
+    call could change it, THE call SHALL be made on the new run
+    (`service/history/api/consistency_checker.go:187-198, 236-272 @ v1.32.0`). Examples: a
+    listed workflow continues as new while a batch terminates it, and the new run is
+    terminated. A batch deletes a listed workflow that is closed, and its last run is gone.
+    A batch resets one, and it starts again from the chosen point. WHERE a target names a
+    run, the calls SHALL keep to that run. A reset by build ID SHALL look for its point on
+    the current run and then keep to the run the point is on
+    (`service/worker/batcher/activities.go:1156-1186 @ v1.32.0`).
+11. WHEN a batch, or a client, updates some fields of a workflow's priority, THE fields that
+    the mask doesn't name SHALL keep the values they have at the moment of the change
+    (`service/history/api/updateworkflowoptions/api.go:89, 142-161, 239-262 @ v1.32.0`).
+    Example: a batch sets the priority key while a client sets the fairness key. The
+    workflow ends with both.
 
 ### Requirement 6: System workers in the registry
 
@@ -921,3 +990,138 @@ targeted release sends it, so that its history and the batch's counts read the s
    failure. Example: an options batch over three workflows with mask
    `versioning_override.pinned` starts, and `DescribeBatchOperation` reports three
    failures and no completions once it finishes.
+
+### Requirement 17: A batch survives a restart and is visible from every node
+
+**User Story:** As an operator, I want a batch I started to finish, and to be able to
+follow and stop it, whichever node I reach and whichever nodes restart meanwhile.
+
+`1.32.0` runs a batch as a workflow of its own, which gives it these properties
+(`service/frontend/workflow_handler.go:5800-5931 @ v1.32.0`). Tokeira runs no system
+workflows. It keeps a Batch_Record, and one node at a time works it under a lease.
+
+#### Acceptance Criteria
+
+**The record**
+
+1. WHEN `StartBatchOperation` answers success, THE batch SHALL be in the store with its
+   whole request, however large a request the edge accepts. WHEN the store can't record
+   it, THE start SHALL answer `UNAVAILABLE`, or `RESOURCE_EXHAUSTED` on a node that has no
+   connection to the store left. The client may then start the job again: if
+   the first call was recorded after all, the second is refused as a repeated job ID.
+2. WHEN `DescribeBatchOperation`, `ListBatchOperations` or `StopBatchOperation` reaches
+   any node, THE answer SHALL come from the Batch_Record. Example: a batch started
+   through one node is listed by another at once.
+3. WHILE a batch runs, THE describe response SHALL carry the number of targets counted
+   when it began and the counts of its finished Batch_Pages. WHEN the batch has
+   completed, `total_operation_count` SHALL be the sum of its completions and failures.
+   WHEN it was stopped, THE counts SHALL stay as they were last recorded, and WHEN it
+   failed by itself they SHALL be zero (`workflow_handler.go:6112-6199 @ v1.32.0`).
+4. WHEN a describe or a stop names a job that does not exist, THE edge SHALL answer
+   `NOT_FOUND` "workflow not found for ID: <job id>"
+   (`common/persistence/execution_manager.go:898-901 @ v1.32.0`).
+
+**Stopping**
+
+5. WHEN a running batch is stopped, THE batch SHALL be reported as `FAILED` with a close
+   time from then on (`workflow_handler.go:6036-6078, 7018-7029 @ v1.32.0`). THE
+   Working_Node SHALL begin no further attempt later than about one second after that,
+   whichever node took the stop, and whether its targets are running, being retried or
+   waiting for their pace. What is already applied stays applied.
+6. WHEN a finished batch is stopped, THE edge SHALL answer `NOT_FOUND` "workflow
+   execution already completed" (`service/history/consts/const.go:50-51 @ v1.32.0`).
+
+**Continuing**
+
+7. AT most one node SHALL work a batch at a time. The lease lasts 30 seconds by the
+   store's clock and is renewed every 10, however long a target or a page takes. THE
+   Working_Node SHALL begin no attempt in the lease's last 10 seconds by its own clock,
+   and no write by an earlier Working_Node SHALL change the Batch_Record.
+8. WHEN a Working_Node dies, THE batch SHALL be continued by another node within about 31
+   seconds of the last renewal: 30 until the lease lapses, as for a workflow, and up to one
+   until a node looks again. WHEN it shuts down in order, THE batch SHALL be continued
+   within about a second, since the lease is free and another node only has to look.
+   Neither time SHALL grow with the number of finished batches in the store, and a batch
+   whose record a node can't read SHALL NOT keep it from taking over the others.
+9. WHEN a batch is continued, it SHALL begin at the first Batch_Page that was not
+   finished. THE counts and the place of the next page SHALL be written together, and
+   only once every target of a page has ended (`recordCompletedPages`,
+   `service/worker/batcher/activities.go:146-154, 421-428 @ v1.32.0`). Targets of an
+   unfinished page are listed again, and one that was already done receives the request
+   ID it had before.
+10. WHERE a batch was started with a query, a target of the unfinished page that no
+    longer matches SHALL NOT be counted, so the total can end below the number counted
+    at the beginning. `1.32.0` does the same. Example: a node dies after terminating 300
+    of a page's 1,000 workflows; the next node lists the 700 that are still running, and
+    the batch reports 700 completions for that page. WHERE a batch was started with an
+    explicit list, every target SHALL be counted.
+11. WHEN visibility refuses the batch's query as invalid, THE batch SHALL fail. WHEN it
+    fails for any other reason, THE batch SHALL ask again after 10 seconds, and then
+    after waits 1.7 times as long each, up to 5 minutes, for as long as the batch lasts
+    (`activities.go:187-199, 475-484`; `service/worker/batcher/workflow.go:123-135
+    @ v1.32.0`).
+
+**What it does to a target**
+
+12. WHEN another node owns a target's workflow, THE Working_Node SHALL have that node
+    apply the operation. THE other node SHALL first check in the store that the batch is
+    running, is the same life of that job ID, and is worked under the lease the call
+    names. The call names the batch and the target and says nothing about the operation,
+    which comes from the store. The other node SHALL NOT check that the target belongs to
+    the batch: it trusts the Working_Node with that, as any peer of the cluster. WHILE no
+    node answers as the workflow's owner, THE attempt SHALL look for the owner again until
+    its 30 seconds end, whatever the operation, with the waits of Requirement 5.9 for a
+    terminate. It then fails with a Retryable_Item_Error. Example: a node dies, and its
+    shards belong to nobody for 30 seconds. A signal batch that meets their workflows
+    waits, and none of them counts as a failure. WHEN the other node refuses the
+    Working_Node's credential, THE attempt SHALL fail as it does for a node that is too
+    busy, without the longer wait, and the log SHALL say so once for the batch.
+13. A batch SHALL act with the authority checked when it was started, with no further
+    check. WHERE events carry principals, those of a batch SHALL name the server itself
+    (type `temporal`, name `internal`), as `1.32.0`'s batcher calls through the internal
+    frontend (`common/authorization/claim_mapper.go:73`;
+    `common/authorization/principal.go:7-8`;
+    `service/history/workflow/mutable_state_impl.go:7694-7711 @ v1.32.0`).
+
+**Pace**
+
+14. A batch SHALL apply its operation to five targets at a time and begin at most 50
+    attempts a second (`common/dynamicconfig/constants.go:3438-3447 @ v1.32.0`).
+15. WHILE a node's start limit is set, THE batches it works SHALL together begin at most
+    50 attempts a second, retries included, and SHALL take turns, one attempt each.
+    WHEN the limit reopens, each batch SHALL go on at its own pace. Example: while the
+    limit is set, two batches begin 25 attempts a second each; once it is open, 50 each.
+16. THE wait for the Shared_Pace SHALL use up none of an attempt's 30 seconds and none of
+    an item's retries, and SHALL end at once when the batch is stopped, its lease is lost
+    or the node shuts down. Example: 400 batches that share the pace each wait 8 seconds
+    between attempts, and no target fails for it.
+17. THE Shared_Pace SHALL apply when load admission is `on` and when it is `shadow`,
+    because it refuses nothing. With load admission `off` a node has no load signals and
+    each batch SHALL keep its own pace. A target that another node applies counts for the
+    Working_Node.
+
+**Going away**
+
+18. WHEN the namespace's retention has passed since a batch closed, THE batch SHALL be
+    deleted within about 10 minutes, plus one second for every 1,000 batches in the store.
+    A new job may then have its ID. `1.32.0` deletes a closed workflow at a random time in
+    the 30 minutes after its retention
+    (`service/history/workflow/task_generator.go:354-355`;
+    `common/dynamicconfig/constants.go:2216-2220 @ v1.32.0`).
+19. WHEN a namespace is deleted, its batches SHALL be deleted with it, and a running one
+    SHALL begin no further attempt later than about one second after that.
+
+**Responsiveness**
+
+20. A batch SHALL hold no lock and no database connection while it waits, and none of its
+    waits SHALL delay another batch, a client's call or a node's shutdown.
+
+**While the cluster is upgraded**
+
+21. WHILE the node that owns a target's workflow doesn't know the call of criterion 12,
+    THE target SHALL give up its place to the next target of the page and SHALL NOT use
+    up an attempt. THE Working_Node SHALL try it again when the workflow has another
+    owner, and otherwise ask that node again every 5 seconds, without a limit. The other
+    targets of the page SHALL go on meanwhile. A stop SHALL end the batch as it does at
+    any other time. Example: in a rolling upgrade that takes two hours, a batch finishes
+    after the last node has been replaced, and counts no target as a failure.

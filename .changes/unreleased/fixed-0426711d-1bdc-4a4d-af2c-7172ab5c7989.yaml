@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedules check tracked workflows before deciding overlap for new starts and avoid refreshing the running set on idle ticks.
+time: 2026-12-20T16:06:39+00:00
+custom:
+    Slice: 0426711d-1bdc-4a4d-af2c-7172ab5c7989

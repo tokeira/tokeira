@@ -31,13 +31,13 @@ impl MemoryLeases {
 
 /// A clock that follows tokio's paused time from when it was made.
 #[derive(Debug)]
-struct PausedTokioClock {
+pub(crate) struct PausedTokioClock {
     started_at: OffsetDateTime,
     started: tokio::time::Instant,
 }
 
 impl PausedTokioClock {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             started_at: OffsetDateTime::now_utc(),
             started: tokio::time::Instant::now(),

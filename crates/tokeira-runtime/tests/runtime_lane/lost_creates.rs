@@ -12,9 +12,10 @@ use tokeira_kernel::{
     WorkflowIdReusePolicy,
 };
 use tokeira_runtime::{
-    MultiOperationError, ScheduleAction, ScheduleEntry, ScheduleId, ScheduleInfo, SchedulePolicies,
-    ScheduleSpec, ScheduleState, ScheduleStore, SignalWithStartResult, StartRejectReason,
-    StartWorkflowAction, UpdateWaitPolicy, WorkflowExecutionStatus, trigger_schedule_action,
+    MultiOperationError, ScheduleAction, ScheduleEntry, ScheduleId, ScheduleInfo, SchedulePatch,
+    SchedulePolicies, ScheduleSpec, ScheduleState, ScheduleStore, SignalWithStartResult,
+    StartRejectReason, StartWorkflowAction, TriggerImmediately, UpdateWaitPolicy,
+    WorkflowExecutionStatus, schedule_workflow_id,
 };
 use tokeira_types::{ShardEpoch, WorkflowTaskToken};
 
@@ -672,11 +673,14 @@ async fn start_after_a_closed_run_is_not_refused() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn scheduled_start_follows_a_closed_winner_that_it_has_seen() -> Result<()> {
     let repo = Arc::new(ExplorationRepo::default());
-    let caller = runtime(repo.clone());
-    let loser = losing_call(
+    let caller = Arc::new(runtime(repo.clone()));
+    let mut loser = losing_call(
         WorkflowIdConflictPolicy::Fail,
         WorkflowIdReusePolicy::AllowDuplicate,
     );
+    // The action's run has its nominal second in its workflow ID.
+    let authored = loser.workflow_id.clone();
+    loser.workflow_id = schedule_workflow_id(&authored, loser.now);
     let winner = lose_to(
         &repo,
         &loser,
@@ -684,16 +688,21 @@ async fn scheduled_start_follows_a_closed_winner_that_it_has_seen() -> Result<()
         Holding::Nothing,
         Closes::BeforeTheCreate,
     );
-    let schedules = ScheduleStore::new();
+    let schedules = Arc::new(ScheduleStore::new(
+        Arc::new(repo.inner.clone()),
+        "node",
+        true,
+        caller.shutdown_handle(),
+    ));
     let schedule_id = ScheduleId("schedule".into());
-    schedules.create(ScheduleEntry {
+    let entry = ScheduleEntry {
         schedule_id: schedule_id.clone(),
         namespace_id: loser.namespace_id,
         namespace: "default".into(),
         spec: ScheduleSpec::default(),
         action: ScheduleAction {
             start_workflow: StartWorkflowAction {
-                workflow_id: loser.workflow_id.clone(),
+                workflow_id: authored,
                 workflow_type: loser.workflow_type.clone(),
                 task_queue: loser.task_queue.clone(),
                 input: Payloads::default(),
@@ -706,6 +715,7 @@ async fn scheduled_start_follows_a_closed_winner_that_it_has_seen() -> Result<()
                 search_attributes: SearchAttributes::default(),
                 search_attribute_clears: Default::default(),
                 user_metadata: None,
+                priority: None,
             },
         },
         policies: SchedulePolicies {
@@ -719,18 +729,24 @@ async fn scheduled_start_follows_a_closed_winner_that_it_has_seen() -> Result<()
         last_completion_result: None,
         continued_failure: None,
         conflict_token: Vec::new(),
-    })?;
-    trigger_schedule_action(
-        &schedules,
-        &caller,
-        loser.namespace_id,
-        &schedule_id,
-        loser.now,
-        loser.now,
-        false,
-    )
-    .await?;
-    let info = schedules.describe(loser.namespace_id, &schedule_id)?.info;
+    };
+    let trigger = SchedulePatch {
+        trigger_immediately: Some(TriggerImmediately {
+            overlap_policy: None,
+            scheduled_time: Some(loser.now),
+        }),
+        ..Default::default()
+    };
+    schedules
+        .submit_create(&caller, entry, Some(trigger), "create")
+        .await?;
+    let info = loop {
+        let entry = schedules.describe(loser.namespace_id, &schedule_id).await?;
+        if entry.info.action_count > 0 {
+            break entry.info;
+        }
+        tokio::task::yield_now().await;
+    };
     let action = info.recent_actions.last().expect("the action is recorded");
     assert_eq!(
         action.start_workflow_status,

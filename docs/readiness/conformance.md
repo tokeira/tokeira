@@ -233,6 +233,45 @@ now passes, other than the leaves the registry excludes and v1.32.0's own
 passed on the server used for the
 [advanced visibility checkpoint](#advanced-visibility-checkpoint).
 
+#### The default scheduler's answers
+
+Those runs came before schedules answered as v1.32.0's default, workflow-backed
+scheduler does. The suites ran again on 2026-12-25, three times on Linux, with
+schedules and batch operations in the store. The server was `08fbf7f53`, built with
+`--features conformance`, and the conformance fork was `0f744f789`, with the
+configuration above. Each case had the same outcome in all three runs.
+
+| Suite | Each of three runs (P / F / S) | Status |
+|---|---:|---|
+| `TestScheduleV1` | 45 / 0 / 1 | Clean |
+| `TestScheduleCHASM` | 51 / 7 / 10 | The seven expect the CHASM scheduler |
+| `TestScheduleCountsVisibility` | 0 / 1 / 0 | Expects the CHASM scheduler |
+| `TestScheduleNextActionTimeVisibility` | 0 / 1 / 0 | Expects the CHASM scheduler |
+| `TestScheduleManyCalendars` | 1 / 0 / 0 | Clean |
+| `TestScheduleFarFutureActionTimes` | 1 / 0 / 0 | Clean |
+| `TestMirroredIncludeExcludeSpec` | 1 / 0 / 0 | Clean |
+| `TestMirroredIncludeExcludeSpecOnUpdate` | 1 / 0 / 0 | Clean |
+
+The nine failures check behaviour that only the CHASM scheduler has, which v1.32.0
+turns on by an experiment that is off by default. They belong to the last group above
+and have no entry in the skip registry yet:
+
+- `TestScheduleCHASM/TestDescribeCatchupWindowAfterCreateAndUpdate/zero` and
+  `/negative` expect 365 days. The default scheduler raises the window to 10 s
+  (`service/worker/scheduler/workflow.go:1333-1342 @ v1.32.0`).
+- `TestScheduleCHASM/TestStateSizeBytesReported` expects a size, which only the CHASM
+  scheduler reports (`chasm/lib/scheduler/scheduler.go:745 @ v1.32.0`).
+- `TestScheduleCHASM/PausedBehavior/RecentActionsAdvance` and
+  `/FutureActionTimesAdvance` expect the list to move on while a schedule is paused.
+  The default scheduler's list stands still then
+  (`tests/schedule_test.go:683-689, 733-740 @ v1.32.0`).
+- `TestScheduleCHASM/TestDoubleReset_HSMCallbacks` and `TestDoubleReset_ChasmCallbacks`
+  wait for the completion callback of a run that was reset twice. The default scheduler
+  asks for a run's state when it has a start to decide
+  (`service/worker/scheduler/workflow.go:1361-1370, 1383-1386 @ v1.32.0`).
+- `TestScheduleCountsVisibility` and `TestScheduleNextActionTimeVisibility` query
+  attributes that the default scheduler doesn't publish.
+
 ### Batch operations checkpoint
 
 The batch operation suites were measured on 2026-12-12 on macOS, against engine
@@ -956,6 +995,8 @@ three runs on server `6ef121a6` and fork `af21f04b` for rows 1.3,
 2.10, 4.29, 5.30, 6.33, the batch update in 6.34, 7.36, 8.39–40, 9.43,
 10.45, 11.46–47, 11.68–71, 12.54–56, 13.61–62, 13.73, 14.63–64, 14.75
 and 15.66. The additional run on `c4d6602c` confirmed rows 5.30 and 12.54–56.
+[Three later runs](#the-default-schedulers-answers) replace the counts of rows 5.30 and
+12.56, and confirm rows 12.54–55.
 The [Nexus checkpoint](#nexus-checkpoint) supplies the results for
 2.9, the SDK suite in 2.12, 5.31–32, 7.35–38, 11.47, 12.53, 12.72, 14.65
 and 15.66–67.
@@ -983,7 +1024,7 @@ and the legacy signal suite in 2.9. Counts combine the named suites per run.
 | 12.72 | `TestCallbacksMigrationSuite` | **3 pass / 0 fail / 0 skip** | 2026-12-16 | All three migration cases pass. See the [three runs](#nexus-checkpoint). |
 | 12.58 | `TestTimeSkippingFastForwardFunctionalSuite` | **0 pass / 0 fail / 0 skip** | 2026-12-14 | Three [repeat runs](#completion-pagination-and-worker-commands-checkpoint) match the [time-skipping checkpoint](#time-skipping-checkpoint). The registry excludes all 10 tests before they start. |
 | 12.57 | `TestScheduleCHASMWorkflowPauseInteraction` + `TestScheduleV1WorkflowPauseInteraction` | **0 pass / 0 fail / 0 skip / 0 unfinished** | — | The fork excludes both entrypoints before they start under the [workflow pause policy](../../.kiro/specs/v132-lifecycle-fidelity/requirements.md#requirement-11-pause-behaviour-outside-this-campaign). Neither is among the 43 measured suites. [Checkpoint](#lifecycle-and-batch-checkpoint). |
-| 12.56 | `TestScheduleCountsVisibility` + `TestScheduleNextActionTimeVisibility` | **2 pass / 0 fail / 0 skip / 0 unfinished** | — | Both schedule visibility filters pass. |
+| 12.56 | `TestScheduleCountsVisibility` + `TestScheduleNextActionTimeVisibility` | **0 pass / 2 fail / 0 skip / 0 unfinished** | 2026-12-25 | Both query attributes that only the CHASM scheduler publishes. See the [three runs](#the-default-schedulers-answers). |
 | 12.55 | `TestScheduleFarFutureActionTimes` + `TestScheduleManyCalendars` | **2 pass / 0 fail / 0 skip / 0 unfinished** | — | The distant action and many-calendar cases both pass. |
 | 12.54 | `TestMirroredIncludeExcludeSpec` + `TestMirroredIncludeExcludeSpecOnUpdate` | **2 pass / 0 fail / 0 skip / 0 unfinished** | — | Listing matching times returns an error for mirrored calendars on create and update. |
 | 12.53 | `TestNexusStandaloneTestSuite` | **2 pass / 0 fail / 41 skip** | 2026-12-16 | List and count reject unknown namespaces. The registry accounts for 41 reported skips and 15 exclusions before startup. See the [three runs](#nexus-checkpoint). |
@@ -1013,7 +1054,7 @@ and the legacy signal suite in 2.9. Counts combine the named suites per run.
 | 6.33 | `TestStandaloneActivityTestSuite` | **173 pass / 0 fail / 4 skip / 0 unfinished** | — | All active cases pass. The four [standalone skips](#standalone-activities-checkpoint) require callbacks or operator commands. |
 | 5.32 | `TestCallbacksSuiteHSM` + `TestCallbacksSuiteCHASM` | **22 pass / 0 fail / 0 skip** | 2026-12-16 | Each mode passes 11 leaves. The registry excludes one token migration case per mode. See the [three runs](#nexus-checkpoint). |
 | 5.31 | `TestLinksTestSuite` | **12 pass / 0 fail / 0 skip** | 2026-12-16 | All seven signal-with-start cases pass, including buffered signals and backlinks after reset. See the [three runs](#nexus-checkpoint). |
-| 5.30 | `TestScheduleV1` + `TestScheduleCHASM` | **103 pass / 0 fail / 11 skip / 0 unfinished** | — | V1 has 45 passes and one skip. CHASM has 58 passes and ten skips. See the [schedule exclusions](#schedules-checkpoint). |
+| 5.30 | `TestScheduleV1` + `TestScheduleCHASM` | **96 pass / 7 fail / 11 skip / 0 unfinished** | 2026-12-25 | V1 has 45 passes and one skip. CHASM has 51 passes, ten skips and seven failures that expect the CHASM scheduler. See the [three runs](#the-default-schedulers-answers) and the [schedule exclusions](#schedules-checkpoint). |
 | 4.29 | `TestTaskQueueSuite` + `TestPollerScalingFunctionalSuite` | **11 pass / 0 fail / 4 skip** | 2026-12-16 | Seven queue tests and four poller scaling tests pass. The corpus skips four rate limit cases. The registry excludes four matching tests and two AdminService reads. |
 | 4.28 | `TestNamespaceSuite` + `TestNamespaceInterceptorTestSuite` | ✅ **CLEAN — 7 active leaf passes / 0 fail / 2 classified skips** (2× consecutive final-binary runs) | 2026-07-12 | Baseline exposed two real public gaps. `RespondWorkflowTaskCompleted` trusted the token but did not enforce equality with a non-empty request namespace; it now resolves the token's authoritative run namespace and returns v1.31.0's exact `INVALID_ARGUMENT` before consuming query results or invoking runtime mutation. `OperatorService.DeleteNamespace` was stubbed, and its owning spec incorrectly required rejection when open workflows existed and prohibited history deletion. Ground truth from `service/frontend/operator_handler.go`, `service/worker/deletenamespace/{workflow.go,activities.go,reclaimresources/workflow.go}`, `common/rpc/interceptor/namespace_validator.go`, and `common/dynamicconfig/constants.go @ v1.31.0` corrected the spec: validate name xor ID, mark `DELETED`, atomically rename to `<name>-deleted-<id-prefix>` while preserving stable ID, return immediately, asynchronously enumerate authoritative namespace runs and delete each through the existing fenced runtime/storage path, apply visibility tombstones, then remove the namespace tombstone after the explicit delay or zero default. `DescribeNamespace` by ID observes the interim deleted state; final absence now carries `NamespaceNotFoundFailure`, so SDKs reconstruct typed `serviceerror.NamespaceNotFound`. The five public deletion leaves, empty upstream TODO leaf, and interceptor leaf pass. Classified skips: `WithMissingWorkflows` directly reaches the unavailable in-process `ExecutionManager`; `Protected` requires a per-test random `[]string` dynamic-config override not representable by the conformance override protocol. Required selector/name/delay/reclaim/token properties and focused wire tests pass. No kernel change. Final combined runner tally: 9 pass / 0 fail / 2 skip including suite parents. |
 | 4.27 | `TestUserMetadataSuite` | ✅ **CLEAN — 3 active leaf passes / 0 fail / 0 skips** (2× consecutive final-binary runs) | 2026-07-12 | Baseline 0/3: Start, Signal-with-Start, and ExecuteMultiOperation all successfully created the workflow, but `DescribeWorkflowExecution.execution_config.user_metadata` was always nil. The authoritative state and start history already retained and replayed both payloads; only the read model hardcoded `None`, and its DTO incorrectly modeled metadata as one payload instead of the API's `{summary, details}` pair. Ground truth: v1.31.0 fetches the start event and copies `startEvent.UserMetadata` into `WorkflowExecutionConfig` (`service/history/api/describeworkflow/api.go:98-110`). The store-backed resolver now maps committed start metadata into the Describe DTO, and gRPC translation preserves both payloads and their metadata/data bytes. Focused payload-exact translation test passes. Both final runs reported runner tally 5 pass / 0 fail / 0 skip including the parallel-suite parents; the MultiOperation leaf remained active and passed without a harness exclusion. No kernel or Temporal-fork change. |

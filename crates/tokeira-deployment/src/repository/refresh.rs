@@ -23,6 +23,7 @@ use super::{
     config::RepositoryConfig,
     error::PublishError,
     open::{Freshness, open},
+    publish::role_expiry,
     writer::{WriteSource, writer_for},
 };
 
@@ -71,16 +72,17 @@ pub async fn refresh_freshness(
     // The snapshot must outlive the freshness window it anchors; when it
     // would not, re-sign it at the next version over the same targets.
     let snapshot = repo.snapshot();
-    let resign_snapshot = snapshot.signed.expires < timestamp_expires;
+    let role_timestamp = role_expiry(timestamp_expires)?;
+    let resign_snapshot = snapshot.signed.expires < role_timestamp;
     let (snapshot_version, snapshot_expires, resigned_snapshot) = if resign_snapshot {
         let mut fresh = snapshot.signed.clone();
         fresh.version = NonZeroU64::new(fresh.version.get().wrapping_add(1))
             .ok_or_else(|| PublishError::Other("snapshot version overflow".to_string()))?;
-        fresh.expires = now
+        let expires = now
             .checked_add(config.lifetimes.metadata())
             .map_err(|error| PublishError::Other(error.to_string()))?;
         let version = fresh.version;
-        let expires = fresh.expires;
+        fresh.expires = role_expiry(expires)?;
         let signed = SignedRole::new(
             fresh,
             &KeyHolder::Root(root.clone()),
@@ -94,7 +96,9 @@ pub async fn refresh_freshness(
         })?;
         (version, expires, Some(signed.buffer().clone()))
     } else {
-        (snapshot.signed.version, snapshot.signed.expires, None)
+        let expires = Timestamp::from_nanosecond(snapshot.signed.expires.as_nanosecond())
+            .map_err(|error| PublishError::Other(error.to_string()))?;
+        (snapshot.signed.version, expires, None)
     };
 
     // The fresh statement: its own version advances; the snapshot is
@@ -104,7 +108,7 @@ pub async fn refresh_freshness(
         "1.0.0".to_string(),
         NonZeroU64::new(repo.timestamp().signed.version.get().wrapping_add(1))
             .ok_or_else(|| PublishError::Other("timestamp version overflow".to_string()))?,
-        timestamp_expires,
+        role_timestamp,
     );
     let meta = match &resigned_snapshot {
         Some(bytes) => Metafile {

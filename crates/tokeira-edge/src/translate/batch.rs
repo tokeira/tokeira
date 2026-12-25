@@ -1,8 +1,8 @@
 //! Translation for Temporal batch operation transport messages.
 //!
-//! Batch operation execution stays in the edge layer, but the stored operation
-//! shape is runtime-owned. These functions keep generated protobuf details out
-//! of the runtime store.
+//! A batch is stored as the public request that started it, and translated again by
+//! each node that works or describes it. A translation has to stay able to read every
+//! request that an earlier one accepted.
 
 use proto_batch::{
     batch_operation_reset_activities::Activity as BatchResetActivity,
@@ -49,7 +49,6 @@ pub struct StartBatchOperationRequest {
     pub reason: String,
     pub visibility_query: Option<String>,
     pub executions: Option<Vec<WorkflowExecutionRef>>,
-    pub max_operations_per_second: f32,
     pub operation_type: BatchOperationType,
     pub operation_params: BatchOperationParams,
 }
@@ -148,8 +147,9 @@ fn refuse(text: impl Into<String>) -> BatchTranslateError {
 /// follows operation validation so a second selector wins over the syntax error
 /// (service/worker/batcher/workflow.go:178-332 and
 /// service/frontend/workflow_handler.go:5745-5791 @ v1.32.0).
-/// The batch API is enabled by default. Tokeira uses load admission in place
-/// of a configured limit on open batches per namespace.
+/// The batch API is enabled by default. v1.32.0 also lets a namespace have one open
+/// batch at a time (`common/dynamicconfig/constants.go:1120-1124`). Tokeira has no
+/// such limit: batches share one pace while their node is overloaded.
 #[allow(deprecated)]
 pub(crate) fn validate_start_batch_request(
     req: &workflowservice::StartBatchOperationRequest,
@@ -284,6 +284,10 @@ pub(crate) fn validate_start_batch_request(
     Ok(())
 }
 
+/// Translate a batch's start.
+///
+/// `max_operations_per_second` has no effect: v1.32.0 reads its rate from
+/// configuration alone (`service/worker/batcher/activities.go:448-450 @ v1.32.0`).
 #[allow(deprecated)]
 pub fn start_batch_request_to_edge(
     req: workflowservice::StartBatchOperationRequest,
@@ -450,29 +454,7 @@ pub fn start_batch_request_to_edge(
                 merge: update.merge_fault,
             };
             let versioning_override = kernel_override_change(update.versioning_override);
-            let priority = match update.priority {
-                crate::translate::PriorityChange::Unchanged => {
-                    tokeira_runtime::BatchPriorityChange::Unchanged
-                }
-                crate::translate::PriorityChange::Replace(priority) => {
-                    tokeira_runtime::BatchPriorityChange::Replace(priority.map(|priority| {
-                        tokeira_kernel::Priority {
-                            priority_key: priority.priority_key,
-                            fairness_key: priority.fairness_key,
-                            fairness_weight: priority.fairness_weight,
-                        }
-                    }))
-                }
-                crate::translate::PriorityChange::Patch {
-                    priority_key,
-                    fairness_key,
-                    fairness_weight,
-                } => tokeira_runtime::BatchPriorityChange::Patch {
-                    priority_key,
-                    fairness_key,
-                    fairness_weight,
-                },
-            };
+            let priority = crate::translate::to_internal::priority_change_to_kernel(update.priority);
             (
                 BatchOperationType::UpdateWorkflowExecutionOptions,
                 BatchOperationParams::UpdateWorkflowExecutionOptions {
@@ -615,17 +597,28 @@ pub fn start_batch_request_to_edge(
         reason: req.reason,
         visibility_query,
         executions,
-        max_operations_per_second: req.max_operations_per_second,
         operation_type,
         operation_params,
     })
 }
 
+/// The check that a stop and a describe share
+/// (`service/frontend/workflow_handler.go:6050-6052, 6094-6096`,
+/// `service/frontend/errors.go @ v1.32.0`). Only an empty value is missing: any other
+/// text is looked up. Admission has refused an empty namespace by then.
+fn require_job(job_id: &str) -> Result<(), BatchTranslateError> {
+    if job_id.is_empty() {
+        return Err(refuse("JobId is not set on request."));
+    }
+    Ok(())
+}
+
 pub fn stop_batch_request_to_edge(
     req: workflowservice::StopBatchOperationRequest,
 ) -> Result<StopBatchOperationRequest, BatchTranslateError> {
-    if req.job_id.trim().is_empty() {
-        return Err(BatchTranslateError::MissingField("job_id"));
+    require_job(&req.job_id)?;
+    if req.reason.is_empty() {
+        return Err(refuse("Reason is not set on request."));
     }
     Ok(StopBatchOperationRequest {
         namespace: req.namespace,
@@ -638,9 +631,7 @@ pub fn stop_batch_request_to_edge(
 pub fn describe_batch_request_to_edge(
     req: workflowservice::DescribeBatchOperationRequest,
 ) -> Result<DescribeBatchOperationRequest, BatchTranslateError> {
-    if req.job_id.trim().is_empty() {
-        return Err(BatchTranslateError::MissingField("job_id"));
-    }
+    require_job(&req.job_id)?;
     Ok(DescribeBatchOperationRequest {
         namespace: req.namespace,
         job_id: JobId(req.job_id),
@@ -711,8 +702,8 @@ pub fn list_batch_response_to_proto(
 /// The wire type of a batch. Every workflow operation reports its
 /// `*_WORKFLOW` value (service/frontend/workflow_handler.go:7035-7068
 /// @ v1.32.0). The deprecated values 1-6 are never emitted: they exist in
-/// v1.32.0 only to read batches recorded by older servers, and Tokeira's batch
-/// store is process-local, so no such batch exists.
+/// v1.32.0 only to read batches recorded by older servers, and Tokeira never
+/// recorded one with them.
 pub fn batch_operation_type_to_proto(value: BatchOperationType) -> enums::BatchOperationType {
     match value {
         BatchOperationType::Terminate => enums::BatchOperationType::TerminateWorkflow,
@@ -1503,68 +1494,24 @@ mod tests {
         }
     }
 
-    fn store_with_jobs(count: usize) -> tokeira_runtime::BatchOperationStore {
-        let store = tokeira_runtime::BatchOperationStore::new();
-        for index in 0..count {
-            store
-                .create(tokeira_runtime::BatchOperationEntry {
-                    job_id: JobId(format!("job-{index:04}")),
-                    namespace_id: tokeira_types::NamespaceId(Uuid::nil()),
-                    operation_type: BatchOperationType::Cancel,
-                    operation_params: BatchOperationParams::Cancel {
-                        identity: String::new(),
-                    },
-                    state: BatchOperationState::Completed,
-                    start_time: OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(index as i64),
-                    close_time: None,
-                    counters: Default::default(),
-                    visibility_query: None,
-                    executions: None,
-                    reason: "reason".to_owned(),
-                    identity: String::new(),
-                    max_operations_per_second: 0.0,
-                    cancellation_token: Default::default(),
-                    stop_reason: None,
-                    stop_identity: None,
-                })
-                .expect("create");
-        }
-        store
-    }
-
     // Feature: v132-batch-operations-and-workers, Property 4: a default list returns every job up to the cap
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
+        // The pages themselves are checked with the store, in `batch_engine/tests.rs`.
         #[test]
-        fn property_a_default_list_returns_every_job_up_to_the_cap(
-            count in prop_oneof![0usize..20, 995usize..1010],
+        fn property_a_page_size_out_of_range_means_a_full_page(
             page_size in prop_oneof![Just(0i32), Just(-1), Just(i32::MIN), Just(i32::MAX), 1i32..1500],
+            token in proptest::collection::vec(any::<u8>(), 0..20),
         ) {
-            let store = store_with_jobs(count);
-            let request = |token: Vec<u8>| {
-                list_batch_request_to_edge(workflowservice::ListBatchOperationsRequest {
-                    namespace: "default".to_owned(),
-                    page_size,
-                    next_page_token: token,
-                })
-                .expect("translated")
-            };
+            let translated = list_batch_request_to_edge(workflowservice::ListBatchOperationsRequest {
+                namespace: "default".to_owned(),
+                page_size,
+                next_page_token: token.clone(),
+            })
+            .expect("translated");
             let effective = if (1..=1000).contains(&page_size) { page_size as usize } else { 1000 };
-            let first = request(Vec::new());
-            prop_assert_eq!(first.page_size, effective);
-            let namespace_id = tokeira_types::NamespaceId(Uuid::nil());
-            let (page, mut next) = store.list(namespace_id, first.page_size, &first.next_page_token);
-            prop_assert_eq!(page.len(), count.min(effective));
-            let mut seen: Vec<_> = page.into_iter().map(|info| info.job_id).collect();
-            while let Some(token) = next {
-                let following = request(token);
-                let (page, token) = store.list(namespace_id, following.page_size, &following.next_page_token);
-                seen.extend(page.into_iter().map(|info| info.job_id));
-                next = token;
-            }
-            seen.sort();
-            seen.dedup();
-            prop_assert_eq!(seen.len(), count);
+            prop_assert_eq!(translated.page_size, effective);
+            prop_assert_eq!(translated.next_page_token, token);
         }
     }
 

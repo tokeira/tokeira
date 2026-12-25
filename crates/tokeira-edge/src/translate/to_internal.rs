@@ -6,7 +6,7 @@
 use anyhow::Result;
 use time::OffsetDateTime;
 use tokeira_kernel::{
-    ResetRequest, SignalRequest, SignalWithStartRequest, StartRequest,
+    FieldChange, PriorityPatch, ResetRequest, SignalRequest, SignalWithStartRequest, StartRequest,
     WorkflowTaskCompletedRequest,
     state::{VersioningOverride as KernelVersioningOverride, WorkerDeploymentVersionRef},
 };
@@ -21,7 +21,7 @@ use crate::{
     translate::{
         CompletionCallback as EdgeCompletionCallback, Link as EdgeLink, LinkWorkflowEventReference,
         OnConflictOptions as EdgeOnConflictOptions, PollWorkflowTaskQueueRequest,
-        Priority as EdgePriority, ResetWorkflowExecutionRequest,
+        Priority as EdgePriority, PriorityChange, ResetWorkflowExecutionRequest,
         RespondWorkflowTaskCompletedRequest, SignalWorkflowExecutionRequest,
         StartWorkflowExecutionRequest, UserMetadata as EdgeUserMetadata, VersioningOverride,
     },
@@ -353,6 +353,27 @@ fn priority_to_kernel(priority: EdgePriority) -> tokeira_kernel::state::Priority
         priority_key: priority.priority_key,
         fairness_key: priority.fairness_key,
         fairness_weight: priority.fairness_weight,
+    }
+}
+
+/// The part of an options update's Priority that its mask selects. The run merges
+/// it, because only the run knows what the other fields hold by then.
+pub(crate) fn priority_change_to_kernel(change: PriorityChange) -> FieldChange<PriorityPatch> {
+    match change {
+        PriorityChange::Unchanged => FieldChange::Unchanged,
+        PriorityChange::Replace(None) => FieldChange::Clear,
+        PriorityChange::Replace(Some(priority)) => {
+            FieldChange::Set(priority_to_kernel(priority).into())
+        }
+        PriorityChange::Patch {
+            priority_key,
+            fairness_key,
+            fairness_weight,
+        } => FieldChange::Set(PriorityPatch {
+            priority_key,
+            fairness_key,
+            fairness_weight,
+        }),
     }
 }
 

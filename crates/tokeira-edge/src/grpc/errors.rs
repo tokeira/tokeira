@@ -126,8 +126,11 @@ impl From<EdgeError> for Status {
             EdgeError::BatchOperationAlreadyExists { namespace, job_id } => {
                 Status::already_exists(format!("{namespace}/{job_id}"))
             }
-            EdgeError::BatchOperationNotFound { namespace, job_id } => {
-                Status::not_found(format!("{namespace}/{job_id}"))
+            // A batch is a workflow in v1.32.0, and this is what looking for one that
+            // isn't there answers
+            // (common/persistence/execution_manager.go:898-901 @ v1.32.0).
+            EdgeError::BatchOperationNotFound { job_id, .. } => {
+                Status::not_found(format!("workflow not found for ID: {job_id}"))
             }
             // The shape of `ErrNamespaceCountLimitServerBusy`
             // (`common/rpc/interceptor/concurrent_request_limit.go @ v1.32.0`, the same at
@@ -142,7 +145,9 @@ impl From<EdgeError> for Status {
             EdgeError::RemoteRouteUnsupported { target } => Status::unavailable(format!(
                 "request routed to remote target `{target}` but forwarding is not wired yet"
             )),
-            EdgeError::ServiceUnavailable(message) => Status::unavailable(message),
+            EdgeError::ServiceUnavailable(message) | EdgeError::StoreUnavailable(message) => {
+                Status::unavailable(message)
+            }
             EdgeError::NotShardOwner {
                 bundle_id,
                 current_epoch,

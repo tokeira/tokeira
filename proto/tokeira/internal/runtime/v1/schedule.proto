@@ -1,0 +1,46 @@
+syntax = "proto3";
+package tokeira.internal.runtime.v1;
+
+// Has the node that owns a workflow's home start, cancel or terminate the workflow for a
+// schedule. The call names what the schedule has decided and carries none of its content:
+// the receiver reads the schedule from the store and builds the request from that. It
+// writes nothing to the schedule, which only the node that drives it may do.
+service ScheduleDelivery {
+  rpc SendScheduleAction(SendScheduleActionRequest) returns (SendScheduleActionResponse);
+}
+
+message SendScheduleActionRequest {
+  bytes namespace_id = 1;
+  string schedule_id = 2;
+  // A deleted schedule that was created again has another key.
+  bytes schedule_key = 3;
+  // The request ID of a start, or of a cancel or terminate, that the schedule has in
+  // flight. The workflow gets the same one, however often the call is repeated.
+  string request_id = 4;
+  // The home that the caller takes the receiver for the owner of.
+  uint32 home = 5;
+  // Which of the schedule's running workflows a cancel or terminate is meant for. Absent
+  // for a start.
+  optional bytes target_run_id = 6;
+}
+
+enum ScheduleActionOutcome {
+  SCHEDULE_ACTION_OUTCOME_UNSPECIFIED = 0;
+  // Done, by this call or by an earlier one with the same request ID.
+  SCHEDULE_ACTION_OUTCOME_DONE = 1;
+  // Another attempt would be refused too.
+  SCHEDULE_ACTION_OUTCOME_REFUSED = 2;
+  // Another attempt can succeed. The receiver may not own the home. It never passes the
+  // call on.
+  SCHEDULE_ACTION_OUTCOME_RETRY = 3;
+  // The schedule no longer has this in flight, or it no longer exists.
+  SCHEDULE_ACTION_OUTCOME_GONE = 4;
+}
+
+message SendScheduleActionResponse {
+  ScheduleActionOutcome outcome = 1;
+  // The run that was started. Present exactly for a start that is DONE.
+  optional bytes run_id = 2;
+  // Why, with REFUSED and RETRY.
+  string reason = 3;
+}

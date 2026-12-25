@@ -1,0 +1,5 @@
+kind: fixed
+body: A schedule whose spec carries its own time zone data takes its times from that data. Before, the server checked and returned the data and went by the zone name.
+time: 2026-12-24T12:05:25+00:00
+custom:
+    Slice: 7ffd506e-82ee-4af9-860c-76daead8cc94

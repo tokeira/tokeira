@@ -1379,6 +1379,36 @@ proptest! {
 }
 
 #[tokio::test]
+async fn keyword_list_membership_agrees_for_workflows_and_schedules() {
+    let store = seeded_store(&[]).await;
+    let sink = VisibilitySink::new(store.clone());
+    let row = Row {
+        keyword: None,
+        list: Some(vec!["b", "c"]),
+        int: None,
+        closed: None,
+    };
+    let attrs = attributes(&row);
+    sink.apply(&record(1, attrs.clone(), Some(&row)), 0)
+        .await
+        .unwrap();
+    let query = "CustomKeywordListField IN ('a', 'c')";
+    assert_eq!(
+        listed(&store, query).await,
+        BTreeSet::from([RunKey(Uuid::from_u128(1))])
+    );
+    assert!(
+        crate::filter::compile_schedule_filter(query)
+            .unwrap()
+            .matches(&crate::filter::ScheduleFilterTarget {
+                schedule_id: "schedule",
+                paused: false,
+                search_attributes: &attrs,
+            })
+    );
+}
+
+#[tokio::test]
 async fn negation_never_returns_a_run_without_the_field() {
     let store = seeded_store(&[]).await;
     let sink = VisibilitySink::new(store.clone());

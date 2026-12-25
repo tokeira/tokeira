@@ -11,7 +11,7 @@ This is Feature 6 from the umbrella spec `edge-complete-implementation`. It has 
 3. **Operational** (Phase 3): `patch_schedule` (trigger immediately, pause, unpause, backfill), `list_schedules` (paginated listing), `list_schedule_matching_times` (compute future action times from a spec).
 4. **Integration** (Phase 4): Wire `cron_schedule` field on `WorkflowExecutionStartedEventAttributes` for schedule-triggered workflows, and ensure schedule-triggered starts flow through the existing `StartWorkflowExecution` path.
 
-The schedule store is in-memory for MVP — a `DashMap<(NamespaceId, ScheduleId), ScheduleEntry>` with conflict tokens for optimistic concurrency (same pattern as `VersioningRuleStore`). Durable persistence is deferred to the DSQL storage spec.
+Schedules are durable: each is one row in the store, with a conflict token for optimistic concurrency, and any node can serve and drive it. `v132-lifecycle-fidelity` Requirement 31 states what holds through failures and restarts.
 
 The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer concerns. Schedule-triggered workflow starts use the existing `StartWorkflowExecution` path.
 
@@ -20,7 +20,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 - **Edge_Layer**: The `tokeira-edge` crate providing gRPC transport between SDK clients and the Tokeira runtime.
 - **Runtime**: The `tokeira-runtime` crate that orchestrates kernel transitions, storage, and task dispatch.
 - **Kernel**: The pure state-machine in `tokeira-kernel` that computes all workflow state transitions with zero I/O.
-- **ScheduleStore**: The in-memory store (in `tokeira-runtime`) that persists schedule entries per (namespace, schedule_id) with conflict tokens for optimistic concurrency.
+- **ScheduleStore**: The part of `tokeira-runtime` that serves and drives the stored schedules, one row per (namespace, schedule_id), with conflict tokens for optimistic concurrency.
 - **ScheduleId**: A string identifier for a schedule, unique within a namespace.
 - **ScheduleEntry**: The full stored state of a schedule: spec, action, policies, state, info, memo, and search attributes.
 - **ScheduleSpec**: The proto `temporal.api.schedule.v1.ScheduleSpec` describing when actions fire — composed of structured calendars, intervals, cron strings, exclusions, start/end times, jitter, and timezone.
@@ -42,7 +42,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 
 ## Phase 1: Schedule Storage and CRUD
 
-### Requirement 1: ScheduleStore — In-Memory Schedule Storage
+### Requirement 1: ScheduleStore — Schedule Storage
 
 **User Story:** As a Tokeira developer, I want to store schedule entries per (namespace, schedule_id), so that schedule CRUD operations have a backing store.
 
@@ -63,7 +63,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 #### Acceptance Criteria
 
 1. WHEN the `create_schedule` endpoint is called with a valid namespace, schedule_id, request_id, and schedule definition, THE handler SHALL store the schedule entry and return a conflict token. The request checks that come before translation, and their order, are those of `v132-lifecycle-fidelity` Requirement 13.
-2. WHEN the `create_schedule` endpoint is called with a schedule_id that already exists in the namespace, THE handler SHALL return `ALREADY_EXISTS`.
+2. WHEN the `create_schedule` endpoint is called with a schedule_id that already exists in the namespace, THE handler SHALL return `ALREADY_EXISTS`. A repeated request, here and in Requirements 4 and 5, is answered as `v132-lifecycle-fidelity` Requirement 31.9 states.
 3. WHEN the request includes an `initial_patch`, THE handler SHALL apply the patch to the newly created schedule before returning (e.g., trigger immediately on creation).
 4. WHEN the request includes `memo` and `search_attributes`, THE handler SHALL store them alongside the schedule entry.
 5. THE handler SHALL initialize `ScheduleInfo` with zero action counts, empty recent actions, and a `create_time` set to the current timestamp.
@@ -130,13 +130,13 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 9. WHEN the spec has a `timezone_name` set, THE computation SHALL interpret calendar specs in that timezone.
 10. FOR ALL valid ScheduleSpec values, computing matching times for a range and then computing for a sub-range SHALL return a subset of the original result (monotonicity property).
 
-### Requirement 7: Schedule Execution Engine — Background Ticker
+### Requirement 7: Schedule Execution Engine — Background Driver
 
 **User Story:** As a Tokeira operator, I want schedules to automatically trigger workflow starts at the configured times, so that recurring workflows execute without manual intervention.
 
 #### Acceptance Criteria
 
-1. THE ScheduleExecutionEngine SHALL periodically evaluate all active (non-paused, non-deleted) schedules to determine if any actions are due.
+1. THE ScheduleExecutionEngine SHALL look once a second for the schedules that are due, and evaluate each of them.
 2. WHEN an action time has passed and is within the schedule's catchup window, THE engine SHALL trigger the action.
 3. WHEN an action time has passed and is outside the catchup window, THE engine SHALL skip the action and increment `ScheduleInfo.missed_catchup_window`.
 4. WHEN the OverlapPolicy is `SKIP` and a previous action is still running, THE engine SHALL skip the new action and increment `ScheduleInfo.overlap_skipped`.
@@ -166,9 +166,9 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 
 1. WHEN `SchedulePolicies.pause_on_failure` is true and a schedule-triggered workflow reaches a terminal failed state (after all retries are exhausted), THE engine SHALL set `ScheduleState.paused` to true and update `ScheduleState.notes` with a message indicating the failure.
 2. WHEN `SchedulePolicies.pause_on_failure` is false, THE engine SHALL NOT pause the schedule regardless of workflow outcomes.
-3. THE ScheduleExecutionEngine SHALL periodically reconcile `ScheduleInfo.running_workflows` by querying the runtime for workflow execution status, removing entries that have reached a terminal state (completed, failed, terminated, cancelled, timed out).
+3. WHEN a schedule decides about a start, WHEN a describe finds that a running workflow has ended, and once a second WHILE a start waits for a running workflow, THE ScheduleExecutionEngine SHALL query the runtime for the status of the workflows in `ScheduleInfo.running_workflows` that matter for it, removing entries that have reached a terminal state (completed, failed, terminated, cancelled, timed out).
 4. WHEN a running workflow reaches a terminal state, THE engine SHALL update `ScheduleInfo.running_workflows` to remove it, and drain any buffered actions that were waiting for the workflow to complete.
-5. THE reconciliation interval SHALL be configurable (default: same as tick interval) and SHALL NOT block the main evaluation loop.
+5. These queries SHALL NOT hold up any other schedule.
 
 ---
 

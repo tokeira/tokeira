@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule creates and updates check search attributes for the schedule and its action before payload sizes, and every search attribute size check counts empty fields as Go does.
+time: 2026-12-18T00:33:23+00:00
+custom:
+    Slice: b10dc88a-3bd0-4659-8d7f-56c046d9a4a2

@@ -1,45 +1,54 @@
-//! Batch operation execution loop.
+//! Batch operations: applying one operation to many workflows.
 //!
-//! A batch is finite work started by an edge request. The runtime owns the
-//! persisted progress state, while this edge task owns visibility discovery and
-//! the pre-validated dispatch context needed to mutate matching workflows.
+//! A batch is a record in the store ([`tokeira_storage::BatchOperationRepository`]).
+//! One node at a time works it, under a lease, and any node can start, stop, describe
+//! and list it.
+//!
+//! - `host` is a node's part: it starts batches, takes over those whose node
+//!   stopped, and deletes old ones.
+//! - `job` works one batch, page by page.
+//! - `pace` says when an attempt may begin.
+//! - `list` orders a namespace's batches.
+//! - This file applies one target.
 //!
 //! Each target is one item. An item is applied in attempts, as v1.32.0's
 //! batcher applies a task (`service/worker/batcher/activities.go:886-930
-//! @ v1.32.0`): every attempt waits for the batch's pacing, then calls the edge;
+//! @ v1.32.0`): every attempt waits for the batch's pace, then calls the edge;
 //! a call refused for load is retried inside the attempt with the timings of
 //! the client v1.32.0 would have used; an attempt that still fails with a
 //! retryable error is repeated in place, up to `ITEM_RETRY_LIMIT` times. The
 //! item counts once, complete or failed, whatever the number of attempts. Every
-//! attempt sends the same request ID, so a retried signal or reset whose
-//! earlier outcome was lost is deduplicated by the run it targets: a signal
-//! reuses the dispatch context and with it the job's one request ID, and a
-//! reset derives its ID from the job and the item
-//! ([`deterministic_request_id`]), which every attempt computes alike.
+//! attempt sends the same request ID, also after another node has taken the batch
+//! over; `target_request_id` says what a repeated call does.
 //!
 //! The timings below are v1.32.0's fixed defaults, not configuration: a public
 //! `StartBatchOperation` cannot change any of them.
 
-use std::{
-    future::Future,
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
-};
+use std::{future::Future, time::Duration};
 
 use tokeira_runtime::{
-    BatchOperationParams, BatchOperationState, BatchOperationStore, BatchProgressCounters,
-    BatchResetTarget, JobId, WorkflowExecutionRef,
+    BatchOperationParams, BatchOperationType, BatchResetTarget, WorkflowExecutionRef,
 };
-use tokeira_types::NamespaceId;
-use tokio_util::sync::CancellationToken;
+use tokeira_types::RequestId;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+mod host;
+mod job;
+mod list;
+mod pace;
+#[cfg(test)]
+mod tests;
+
+pub use host::{BatchHost, BatchTargetError, BatchTargetForwarder, ForwardedBatchTarget};
+pub(crate) use host::{BatchStopOutcome, LoadedBatch, store_error};
+use pace::BatchPace;
 
 use crate::{
     errors::{EdgeError, EdgeResult},
-    translate::ListWorkflowExecutionsResponse,
+    translate::batch::StartBatchOperationRequest,
     workflow_service::{BatchDispatchContext, BatchResetItem, WorkflowService},
 };
-
-const DEFAULT_RATE_LIMIT: f32 = 50.0;
 
 /// Retries of one item after its first attempt: the batcher's
 /// `defaultAttemptsOnRetryableError`, which a public start never overrides
@@ -48,8 +57,9 @@ const DEFAULT_RATE_LIMIT: f32 = 50.0;
 /// attempts, `activities.go:125, 909 @ v1.32.0`).
 pub(crate) const ITEM_RETRY_LIMIT: u32 = 50;
 
-/// The bound on one attempt, pacing wait included: `defaultTaskTimeout`
-/// (`service/worker/batcher/activities.go:45, 564-575, 634 @ v1.32.0`).
+/// The bound on one attempt, the wait for the batch's own pace included:
+/// `defaultTaskTimeout` (`service/worker/batcher/activities.go:45, 564-575, 634
+/// @ v1.32.0`).
 pub(crate) const ITEM_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The first wait of both clients: the Go SDK's
@@ -162,13 +172,16 @@ impl BatchClient {
     /// client retries `INTERNAL`, `UNAVAILABLE` and a `RESOURCE_EXHAUSTED`
     /// answer scoped to the system (`IsServiceClientTransientError`,
     /// `common/util.go:204-209, 338-374 @ v1.32.0`); a refusal scoped to the
-    /// namespace, such as a busy workflow, reaches the batcher at once.
+    /// namespace, such as a busy workflow, reaches the batcher at once. Both
+    /// retry a call that nothing answered ([`EdgeError::is_passing_outage`]).
     pub(crate) fn retries(self, error: &EdgeError) -> bool {
         match error {
             EdgeError::LaneOverloaded(_)
             | EdgeError::PersistenceLimitExceeded
             | EdgeError::ServiceUnavailable(_)
-            | EdgeError::RemoteRouteUnsupported { .. } => true,
+            | EdgeError::StoreUnavailable(_)
+            | EdgeError::RemoteRouteUnsupported { .. }
+            | EdgeError::NotShardOwner { .. } => true,
             EdgeError::ForwardedStatus(status) => match status.code() {
                 tonic::Code::Unavailable => true,
                 tonic::Code::Internal => self == Self::Frontend,
@@ -185,41 +198,34 @@ impl BatchClient {
     }
 }
 
-/// The time source an item's waits read. Production reads tokio's clock, the
-/// one the batch's pacing has always slept on; tests script it.
-pub(crate) trait BatchClock {
-    /// Time since an arbitrary fixed origin.
-    fn now(&self) -> Duration;
-    /// Wait for `duration`.
-    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send;
-}
-
-/// [`BatchClock`] over tokio's clock.
-#[derive(Debug)]
-pub(crate) struct TokioBatchClock {
-    origin: tokio::time::Instant,
-}
-
-impl Default for TokioBatchClock {
-    fn default() -> Self {
-        Self {
-            origin: tokio::time::Instant::now(),
-        }
-    }
-}
-
-impl BatchClock for TokioBatchClock {
-    fn now(&self) -> Duration {
-        self.origin.elapsed()
-    }
-
-    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
-        tokio::time::sleep(duration)
+impl EdgeError {
+    /// Whether nothing answered for a batch's target: its shard has no owner, its owner
+    /// can't be reached, or the database didn't answer.
+    ///
+    /// When a node dies, its shards belong to nobody until their leases lapse, 30 seconds
+    /// after the last renewal, and a database that changes over is away for seconds. The
+    /// frontend client's one retry would spend all 51 attempts in about 10 seconds, and
+    /// every workflow that the outage touches would count as a failure. So an attempt goes
+    /// on asking, with the SDK's waits, whatever the operation. v1.32.0 also gives such a
+    /// call longer: its history client, its frontend and the batcher's client each repeat
+    /// it (`common/util.go:42-53, 338-374 @ v1.32.0`).
+    pub(crate) fn is_passing_outage(&self) -> bool {
+        matches!(
+            self,
+            EdgeError::RemoteRouteUnsupported { .. }
+                | EdgeError::NotShardOwner { .. }
+                | EdgeError::StoreUnavailable(_)
+        )
     }
 }
 
 /// Make one attempt's call, retrying a load refusal as `client` would, until
 /// the call succeeds, fails otherwise, or the next wait would reach `deadline`.
+/// `None` if the batch ended here first. A node that doesn't know the call ends the
+/// attempt at once.
+///
+/// `call` answers `None` if it sent nothing, because the lease no longer allowed it. It
+/// is then made again as soon as the lease does.
 ///
 /// The SDK waits 200 ms × 2ⁿ before its n-th retry, never longer than one tenth
 /// of the time the call had left when it began nor shorter than 200 ms, and
@@ -233,182 +239,193 @@ impl BatchClock for TokioBatchClock {
 /// since it moves retries in time and changes no outcome. A call already in
 /// flight at the deadline is never cut short: an edge call commits or refuses
 /// as a whole.
-pub(crate) async fn call_with_client_retry<C, F, Fut>(
+///
+/// `call` receives the attempt's deadline, for a call that leaves this node.
+async fn call_with_client_retry<F, Fut>(
     client: BatchClient,
-    deadline: Duration,
-    clock: &C,
+    mut deadline: Instant,
+    pace: &BatchPace,
     mut call: F,
-) -> EdgeResult<()>
+) -> Option<Result<(), BatchTargetError>>
 where
-    C: BatchClock,
-    F: FnMut() -> Fut,
-    Fut: Future<Output = EdgeResult<()>>,
+    F: FnMut(Instant) -> Fut,
+    Fut: Future<Output = Option<Result<(), BatchTargetError>>>,
 {
-    let longest_wait =
-        (deadline.saturating_sub(clock.now()) / 10).max(CLIENT_RETRY_INITIAL_INTERVAL);
+    let longest_wait = (deadline.saturating_duration_since(Instant::now()) / 10)
+        .max(CLIENT_RETRY_INITIAL_INTERVAL);
     let mut retries: u32 = 0;
     loop {
-        let result = call().await;
-        match &result {
-            Err(error) if client.retries(error) => {}
-            _ => return result,
+        let asked = Instant::now();
+        if !pace.wait_to_send().await {
+            return None;
         }
-        retries += 1;
-        let wait = match client {
-            BatchClient::Sdk => CLIENT_RETRY_INITIAL_INTERVAL
-                .saturating_mul(2u32.saturating_pow(retries))
-                .min(longest_wait),
-            BatchClient::Frontend if retries < FRONTEND_CLIENT_MAX_ATTEMPTS => {
-                CLIENT_RETRY_INITIAL_INTERVAL
-            }
-            BatchClient::Frontend => return result,
+        // A node that may not send for a while, because its lease was not renewed in
+        // time, holds that against no target.
+        deadline += asked.elapsed();
+        let Some(result) = call(deadline).await else {
+            continue;
         };
-        if clock.now().saturating_add(wait) >= deadline {
-            return result;
+        let passing = match &result {
+            Err(BatchTargetError::Failed(error)) if client.retries(error) => {
+                error.is_passing_outage()
+            }
+            _ => return Some(result),
+        };
+        retries += 1;
+        let wait = if passing || client == BatchClient::Sdk {
+            CLIENT_RETRY_INITIAL_INTERVAL
+                .saturating_mul(2u32.saturating_pow(retries))
+                .min(longest_wait)
+        } else if retries < FRONTEND_CLIENT_MAX_ATTEMPTS {
+            CLIENT_RETRY_INITIAL_INTERVAL
+        } else {
+            return Some(result);
+        };
+        if Instant::now() + wait >= deadline {
+            return Some(result);
         }
-        clock.sleep(wait).await;
+        pace.unless_ended(tokio::time::sleep(wait)).await?;
     }
 }
 
-/// How one item ended.
+/// How one item ended, or why it hasn't yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ItemOutcome {
     Complete,
     Failed,
+    /// The node that owns the target's workflow doesn't know the call. The item gives up
+    /// its place and is looked at again later, with the `retries` it had used before.
+    Waits {
+        retries: u32,
+    },
 }
 
 /// Apply one item in attempts until it completes, fails without retry, spends
-/// [`ITEM_RETRY_LIMIT`], or the batch is stopped while it is retrying.
+/// [`ITEM_RETRY_LIMIT`] or has to wait for another node. `retries` are those it used
+/// before such a wait. `None` if this node had to let go of the batch first. The item
+/// then counts for nothing here, and a node that takes the batch over begins it again.
 ///
-/// Each attempt waits for `pacing` inside its own [`ITEM_ATTEMPT_TIMEOUT`], as
-/// v1.32.0's attempt waits on the batch rate limiter inside its bounded context
-/// (`service/worker/batcher/activities.go:634, 962-969 @ v1.32.0`). A batch
-/// stopped mid-item ends that item as a failure, as v1.32.0 stops retrying
-/// once its context is done (`activities.go:909`).
-pub(crate) async fn run_item<C, F, Fut>(
+/// Each attempt waits for the batch's own pace inside its [`ITEM_ATTEMPT_TIMEOUT`],
+/// as v1.32.0's attempt waits on the batch rate limiter inside its bounded context
+/// (`service/worker/batcher/activities.go:634, 962-969 @ v1.32.0`). The wait for
+/// the pace that a node's batches share comes before it.
+async fn run_item<F, Fut>(
     params: &BatchOperationParams,
-    clock: &C,
-    pacing: Duration,
-    cancellation_token: &CancellationToken,
+    pace: &BatchPace,
+    mut retries: u32,
     mut attempt: F,
-) -> ItemOutcome
+) -> Option<ItemOutcome>
 where
-    C: BatchClock,
-    F: FnMut() -> Fut,
-    Fut: Future<Output = EdgeResult<()>>,
+    F: FnMut(Instant) -> Fut,
+    Fut: Future<Output = Option<Result<(), BatchTargetError>>>,
 {
     let client = BatchClient::for_params(params);
-    let mut retries: u32 = 0;
     loop {
-        let deadline = clock.now().saturating_add(ITEM_ATTEMPT_TIMEOUT);
-        clock.sleep(pacing).await;
-        let result = call_with_client_retry(client, deadline, clock, &mut attempt).await;
-        match classify(&result, params) {
-            AttemptVerdict::Complete => return ItemOutcome::Complete,
-            AttemptVerdict::Retryable
-                if retries < ITEM_RETRY_LIMIT && !cancellation_token.is_cancelled() =>
-            {
-                retries += 1;
-            }
-            AttemptVerdict::Retryable | AttemptVerdict::NonRetryable => {
-                return ItemOutcome::Failed;
-            }
+        if !pace.wait_to_begin().await {
+            return None;
         }
-    }
-}
-
-pub async fn run_batch_operation(
-    store: Arc<BatchOperationStore>,
-    service: WorkflowService,
-    dispatch_ctx: BatchDispatchContext,
-    namespace_id: NamespaceId,
-    job_id: JobId,
-    cancellation_token: CancellationToken,
-) {
-    let clock = service.clock().clone();
-    let result = run_batch_operation_inner(
-        store.clone(),
-        service,
-        dispatch_ctx,
-        namespace_id,
-        job_id.clone(),
-        cancellation_token,
-    )
-    .await;
-
-    let state = if result.is_ok() {
-        BatchOperationState::Completed
-    } else {
-        BatchOperationState::Failed
-    };
-    let _ = store.set_state(namespace_id, &job_id, state, Some(clock.now()));
-}
-
-async fn run_batch_operation_inner(
-    store: Arc<BatchOperationStore>,
-    service: WorkflowService,
-    dispatch_ctx: BatchDispatchContext,
-    namespace_id: NamespaceId,
-    job_id: JobId,
-    cancellation_token: CancellationToken,
-) -> EdgeResult<()> {
-    let entry = store
-        .entry(namespace_id, &job_id)
-        .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-    let workflows = discover_workflows(&service, &dispatch_ctx, &entry).await?;
-    entry
-        .counters
-        .total
-        .store(workflows.len() as u64, Ordering::Relaxed);
-
-    let pacing = compute_sleep_duration(entry.max_operations_per_second);
-    let (service, dispatch_ctx, job_id, entry) = (&service, &dispatch_ctx, &job_id, &entry);
-    run_items(
-        workflows,
-        &entry.operation_params,
-        &TokioBatchClock::default(),
-        pacing,
-        &cancellation_token,
-        &entry.counters,
-        move |workflow_ref: WorkflowExecutionRef| async move {
-            apply_operation(service, dispatch_ctx, job_id, &workflow_ref, entry).await
-        },
-    )
-    .await;
-
-    Ok(())
-}
-
-/// Apply every item in order and count each once. Items not reached before the
-/// batch is stopped are not counted.
-pub(crate) async fn run_items<C, T, F, Fut>(
-    items: Vec<T>,
-    params: &BatchOperationParams,
-    clock: &C,
-    pacing: Duration,
-    cancellation_token: &CancellationToken,
-    counters: &BatchProgressCounters,
-    mut apply: F,
-) where
-    C: BatchClock,
-    T: Clone,
-    F: FnMut(T) -> Fut,
-    Fut: Future<Output = EdgeResult<()>>,
-{
-    for item in items {
-        if cancellation_token.is_cancelled() {
-            break;
+        let deadline = Instant::now() + ITEM_ATTEMPT_TIMEOUT;
+        if !pace.wait_for_own_turn().await {
+            return None;
         }
-        let outcome = run_item(params, clock, pacing, cancellation_token, || {
-            apply(item.clone())
-        })
-        .await;
-        let counter = match outcome {
-            ItemOutcome::Complete => &counters.complete,
-            ItemOutcome::Failed => &counters.failure,
+        let result = match call_with_client_retry(client, deadline, pace, &mut attempt).await? {
+            Ok(()) => Ok(()),
+            Err(BatchTargetError::Failed(error)) => Err(error),
+            Err(BatchTargetError::UnknownCall) => return Some(ItemOutcome::Waits { retries }),
+            // The owner is known and didn't act, as one that is too busy.
+            Err(error @ BatchTargetError::CredentialRefused(_)) => {
+                Err(EdgeError::ServiceUnavailable(error.to_string()))
+            }
         };
-        counter.fetch_add(1, Ordering::Relaxed);
+        match classify(&result, params) {
+            AttemptVerdict::Complete => return Some(ItemOutcome::Complete),
+            AttemptVerdict::Retryable if retries < ITEM_RETRY_LIMIT => retries += 1,
+            AttemptVerdict::Retryable | AttemptVerdict::NonRetryable => {
+                return Some(ItemOutcome::Failed);
+            }
+        }
     }
+}
+
+/// The request ID that every attempt at `target` shares.
+///
+/// The batcher derives those of a signal and a reset from the job ID
+/// (`service/worker/batcher/activities.go:698-699, 740-744 @ v1.32.0`), and Tokeira
+/// derives the same ones. It gives the other operations none. A call to the edge needs
+/// one here, so they get one that only this life of the job has, and a new job with an
+/// old ID shares none.
+///
+/// A call is repeated when the answer to the first was lost, or when another node works
+/// its page again. What the second does is what it does in v1.32.0:
+///
+/// - Each run applies a signal once. A terminate, a cancel or a delete finds nothing left
+///   to do.
+/// - A reset is recognised only while the run that it made is the workflow's current one
+///   (`service/history/api/resetworkflow/api.go:87-100, 125-132 @ v1.32.0`). A reset by
+///   query can also list the runs that its own resets made. Their IDs are new, so they are
+///   reset too.
+/// - A change to a workflow's options or to its activities is carried out again, whatever
+///   its ID (`activities.go:753-840 @ v1.32.0`).
+/// - A target without a run ID is the current run, so the second call reaches one that
+///   started in between.
+fn target_request_id(
+    request: &StartBatchOperationRequest,
+    incarnation: Uuid,
+    target: &WorkflowExecutionRef,
+) -> RequestId {
+    let workflow = target.workflow_id.as_str();
+    let run = target.run_id.as_deref().unwrap_or_default();
+    let incarnation = incarnation.hyphenated().to_string();
+    let job = request.job_id.0.as_str();
+    let own = |operation| deterministic_request_id(&incarnation, &[operation, workflow, run]);
+    RequestId(match &request.operation_params {
+        BatchOperationParams::Signal { signal_name, .. } => {
+            deterministic_request_id(job, &["signal", workflow, run, signal_name])
+        }
+        BatchOperationParams::Reset { .. } => {
+            deterministic_request_id(job, &["reset", workflow, run])
+        }
+        BatchOperationParams::Terminate { .. } => own("terminate"),
+        BatchOperationParams::Cancel { .. } => own("cancel"),
+        BatchOperationParams::Delete { .. } => own("delete"),
+        BatchOperationParams::UpdateWorkflowExecutionOptions { .. } => own("update_options"),
+        BatchOperationParams::UnpauseActivity { .. } => own("unpause_activity"),
+        BatchOperationParams::ResetActivity { .. } => own("reset_activity"),
+        BatchOperationParams::UpdateActivityOptions { .. } => own("update_activity_options"),
+    })
+}
+
+/// The visibility query that finds a batch's targets. `None` for a batch that lists
+/// them.
+///
+/// The batcher adds a filter to the caller's query, so that an operation on open
+/// workflows never lists closed ones; a deletion and a reset take both
+/// (`adjustQueryBatchTypeEnum`, `service/worker/batcher/activities.go:41, 530-549`).
+/// An unpause by activity type first narrows it to the workflows with such an
+/// activity paused (`buildUnpauseActivityVisibilityQuery`,
+/// `service/frontend/workflow_handler.go:5850-5861, 5933-5966 @ v1.32.0`). Describe
+/// still shows the query that the caller gave.
+fn target_query(request: &StartBatchOperationRequest) -> Option<String> {
+    let query = request.visibility_query.as_deref()?;
+    let narrowed = match &request.operation_params {
+        BatchOperationParams::UnpauseActivity {
+            target: tokeira_kernel::ActivityControlTarget::Type(activity_type),
+            ..
+        } => {
+            let paused = quoted(&format!("property:activityType={activity_type}"));
+            format!("TemporalPauseInfo = {paused} AND ({query})")
+        }
+        _ => query.to_owned(),
+    };
+    Some(match request.operation_type {
+        BatchOperationType::Delete | BatchOperationType::Reset => narrowed,
+        _ => format!("({narrowed}) AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')"),
+    })
+}
+
+/// `text` as a string of the query language.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\\', r"\\").replace('\'', r"\'"))
 }
 
 /// Derive the request id of one batch call from the job id and the fields
@@ -498,46 +515,14 @@ fn sha1(message: &[u8]) -> [u8; 20] {
     digest
 }
 
-async fn discover_workflows(
-    service: &WorkflowService,
-    dispatch_ctx: &BatchDispatchContext,
-    entry: &tokeira_runtime::BatchOperationEntry,
-) -> EdgeResult<Vec<WorkflowExecutionRef>> {
-    if let Some(executions) = &entry.executions {
-        return Ok(executions.clone());
-    }
-
-    let query = entry.visibility_query.clone().unwrap_or_default();
-    let mut next_page_token = None;
-    let mut workflows = Vec::new();
-    loop {
-        let page: ListWorkflowExecutionsResponse = service
-            .list_workflows_batch_internal(dispatch_ctx, Some(query.clone()), next_page_token)
-            .await?;
-        workflows.extend(
-            page.executions
-                .into_iter()
-                .map(|execution| WorkflowExecutionRef {
-                    workflow_id: execution.workflow_id,
-                    run_id: Some(execution.run_id.0.to_string()),
-                }),
-        );
-        match page.next_page_token {
-            Some(token) if !token.is_empty() => next_page_token = Some(token),
-            _ => break,
-        }
-    }
-    Ok(workflows)
-}
-
+/// Apply a batch's operation to `target` on this node, which has to own the workflow.
 async fn apply_operation(
     service: &WorkflowService,
     ctx: &BatchDispatchContext,
-    job_id: &JobId,
+    request: &StartBatchOperationRequest,
     workflow_ref: &WorkflowExecutionRef,
-    entry: &tokeira_runtime::BatchOperationEntry,
 ) -> EdgeResult<()> {
-    match &entry.operation_params {
+    match &request.operation_params {
         BatchOperationParams::Terminate { details, identity } => {
             service
                 .terminate_workflow_batch_internal(
@@ -545,7 +530,7 @@ async fn apply_operation(
                     workflow_ref,
                     details.clone(),
                     identity.clone(),
-                    entry.reason.clone(),
+                    request.reason.clone(),
                 )
                 .await
         }
@@ -578,7 +563,7 @@ async fn apply_operation(
             reapply_exclusions,
             identity: _,
         } => {
-            let fork_event_id = service
+            let (fork_event_id, base) = service
                 .resolve_reset_target_batch_internal(ctx, workflow_ref, target)
                 .await?;
             // The batcher resolves the target before the reset RPC checks
@@ -588,26 +573,13 @@ async fn apply_operation(
             let reapply_exclusions = reapply_exclusions
                 .as_ref()
                 .map_err(|message| EdgeError::Internal(message.clone()))?;
-            // The batcher resets with an id derived from the job and the
-            // listed execution, so a repeated reset of the same item
-            // deduplicates against the first instead of resetting again
-            // (`service/worker/batcher/activities.go:740-744 @ v1.32.0`).
-            let request_id = deterministic_request_id(
-                &job_id.0,
-                &[
-                    "reset",
-                    &workflow_ref.workflow_id,
-                    workflow_ref.run_id.as_deref().unwrap_or_default(),
-                ],
-            );
             service
                 .reset_workflow_batch_internal(
                     ctx,
-                    workflow_ref,
+                    &base,
                     BatchResetItem {
                         fork_event_id,
                         reason: reason.clone(),
-                        request_id,
                         reapply_exclusions: *reapply_exclusions,
                         post_reset_overrides: post_reset_overrides
                             .as_deref()
@@ -658,6 +630,7 @@ async fn apply_operation(
             restore_original_options,
             ..
         } => {
+            let now = service.clock().now();
             service
                 .reset_activity_batch_internal(
                     ctx,
@@ -668,8 +641,8 @@ async fn apply_operation(
                         keep_paused: *keep_paused,
                         jitter: *jitter,
                         restore_original_options: *restore_original_options,
-                        request: crate::workflow_service::batch_request_context(ctx),
-                        now: service.clock().now(),
+                        request: ctx.request(now),
+                        now,
                     },
                 )
                 .await
@@ -680,15 +653,6 @@ async fn apply_operation(
                 .await
         }
     }
-}
-
-pub fn compute_sleep_duration(max_ops_per_second: f32) -> tokio::time::Duration {
-    let rate = if max_ops_per_second > 0.0 {
-        max_ops_per_second
-    } else {
-        DEFAULT_RATE_LIMIT
-    };
-    tokio::time::Duration::from_secs_f64(1.0 / f64::from(rate))
 }
 
 pub(crate) fn is_reset_target_event(kind: &tokeira_kernel::HistoryEventKind) -> bool {
@@ -736,420 +700,5 @@ pub(crate) fn resolve_reset_target_from_history(
         BatchResetTarget::BuildId(_) => Err(EdgeError::BadRequest(
             "batch reset BuildId target is not supported yet".to_string(),
         )),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicU64, AtomicUsize},
-    };
-
-    use proptest::prelude::*;
-    use tokeira_runtime::BatchOptionsFaults;
-
-    use super::*;
-
-    #[derive(Debug, Default)]
-    struct ScriptedClock {
-        now: Mutex<Duration>,
-        waits: Mutex<Vec<Duration>>,
-    }
-
-    impl BatchClock for ScriptedClock {
-        fn now(&self) -> Duration {
-            *self.now.lock().expect("clock lock")
-        }
-
-        fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
-            *self.now.lock().expect("clock lock") += duration;
-            self.waits.lock().expect("clock lock").push(duration);
-            std::future::ready(())
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Outcome {
-        Ok,
-        NotFound,
-        Busy,
-        Overloaded,
-        Internal,
-        Other,
-        PinnedAbsent,
-    }
-
-    fn answer(outcome: Outcome) -> EdgeResult<()> {
-        match outcome {
-            Outcome::Ok => Ok(()),
-            Outcome::NotFound => Err(EdgeError::WorkflowNotFound {
-                namespace: "default".to_owned(),
-                workflow_id: "wf".to_owned(),
-            }),
-            Outcome::Busy => Err(EdgeError::WorkflowBusy),
-            Outcome::Overloaded => Err(EdgeError::LaneOverloaded("lane full".to_owned())),
-            Outcome::Internal => Err(EdgeError::Internal("store failed".to_owned())),
-            Outcome::Other => Err(EdgeError::BadRequest(
-                "error applying update_options: versioning_override fields must be updated together"
-                    .to_owned(),
-            )),
-            Outcome::PinnedAbsent => Err(EdgeError::BadRequest(
-                "Pinned version 'd:b' is not present in task queue 'q' of type 'Workflow'"
-                    .to_owned(),
-            )),
-        }
-    }
-
-    fn signal() -> BatchOperationParams {
-        BatchOperationParams::Signal {
-            signal_name: "s".to_owned(),
-            input: None,
-            identity: "op".to_owned(),
-        }
-    }
-
-    fn update_options() -> BatchOperationParams {
-        BatchOperationParams::UpdateWorkflowExecutionOptions {
-            identity: "op".to_owned(),
-            versioning_override: tokeira_kernel::VersioningOverrideChange::Unchanged,
-            priority: tokeira_runtime::BatchPriorityChange::Unchanged,
-            faults: BatchOptionsFaults::default(),
-        }
-    }
-
-    fn block_on<F: Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("runtime")
-            .block_on(future)
-    }
-
-    #[test]
-    fn classify_follows_the_batcher() {
-        let reset_by_type = BatchOperationParams::Reset {
-            identity: "op".to_owned(),
-            target: BatchResetTarget::LastWorkflowTask,
-            reason: "r".to_owned(),
-            post_reset_overrides: Ok(Vec::new()),
-            reapply_exclusions: Ok(Default::default()),
-        };
-        let no_task = Err(EdgeError::BadRequest(NO_WORKFLOW_TASK_FOUND.to_owned()));
-        assert_eq!(
-            classify(&no_task, &reset_by_type),
-            AttemptVerdict::NonRetryable
-        );
-        assert_eq!(classify(&no_task, &signal()), AttemptVerdict::Retryable);
-        let pinned = answer(Outcome::PinnedAbsent);
-        assert_eq!(
-            classify(&pinned, &update_options()),
-            AttemptVerdict::NonRetryable
-        );
-        assert_eq!(classify(&pinned, &signal()), AttemptVerdict::Retryable);
-        assert_eq!(
-            classify(&answer(Outcome::NotFound), &signal()),
-            AttemptVerdict::Complete
-        );
-        assert_eq!(
-            classify(&Err(EdgeError::NotFound("closed".to_owned())), &signal()),
-            AttemptVerdict::Complete
-        );
-        assert_eq!(
-            classify(
-                &Err(EdgeError::NamespaceNotFound("gone".to_owned())),
-                &signal()
-            ),
-            AttemptVerdict::Retryable
-        );
-        assert_eq!(
-            classify(&answer(Outcome::Other), &update_options()),
-            AttemptVerdict::Retryable
-        );
-    }
-
-    /// A terminate refused as busy for five seconds succeeds within one
-    /// attempt: the SDK waits 400 ms, 800 ms, 1.6 s, then its longest wait of
-    /// one tenth of the 30 s it began with.
-    #[test]
-    fn a_busy_terminate_is_retried_inside_one_attempt() {
-        let clock = ScriptedClock::default();
-        let calls = AtomicUsize::new(0);
-        let result = block_on(call_with_client_retry(
-            BatchClient::Sdk,
-            ITEM_ATTEMPT_TIMEOUT,
-            &clock,
-            || {
-                calls.fetch_add(1, Ordering::Relaxed);
-                let busy = clock.now() < Duration::from_secs(5);
-                std::future::ready(if busy {
-                    Err(EdgeError::WorkflowBusy)
-                } else {
-                    Ok(())
-                })
-            },
-        ));
-        assert!(result.is_ok());
-        assert_eq!(calls.load(Ordering::Relaxed), 5);
-        assert_eq!(
-            *clock.waits.lock().expect("clock lock"),
-            [400, 800, 1600, 3000].map(Duration::from_millis)
-        );
-    }
-
-    /// An `INTERNAL` answer is retried by the frontend client and not by the
-    /// SDK, which v1.32.0's `InternalErrorDifferentiation` capability switches
-    /// off.
-    #[test]
-    fn only_the_frontend_client_retries_an_internal_answer() {
-        for (client, expected_calls) in [(BatchClient::Frontend, 2), (BatchClient::Sdk, 1)] {
-            let clock = ScriptedClock::default();
-            let calls = AtomicUsize::new(0);
-            let result = block_on(call_with_client_retry(
-                client,
-                ITEM_ATTEMPT_TIMEOUT,
-                &clock,
-                || {
-                    let call = calls.fetch_add(1, Ordering::Relaxed);
-                    std::future::ready(if call == 0 {
-                        answer(Outcome::Internal)
-                    } else {
-                        Ok(())
-                    })
-                },
-            ));
-            assert_eq!(calls.load(Ordering::Relaxed), expected_calls, "{client:?}");
-            assert_eq!(
-                result.is_ok(),
-                client == BatchClient::Frontend,
-                "{client:?}"
-            );
-        }
-    }
-
-    /// The model of both clients, written from the v1.32.0 and SDK sources:
-    /// the instants of each call and the outcome the attempt ends with.
-    fn reference_client(
-        client: BatchClient,
-        start: Duration,
-        deadline: Duration,
-        script: &[Outcome],
-    ) -> (Vec<Duration>, Outcome) {
-        let longest = (deadline.saturating_sub(start) / 10).max(Duration::from_millis(200));
-        let mut now = start;
-        let mut calls = Vec::new();
-        for (index, outcome) in script
-            .iter()
-            .copied()
-            .chain(std::iter::repeat(Outcome::Ok))
-            .enumerate()
-        {
-            calls.push(now);
-            let retried = match outcome {
-                Outcome::Overloaded => true,
-                Outcome::Busy => client == BatchClient::Sdk,
-                Outcome::Internal => client == BatchClient::Frontend,
-                _ => false,
-            };
-            if !retried {
-                return (calls, outcome);
-            }
-            let retry = index as u32 + 1;
-            let wait = match client {
-                BatchClient::Sdk => Duration::from_millis(200)
-                    .saturating_mul(2u32.saturating_pow(retry))
-                    .min(longest),
-                BatchClient::Frontend if retry < 2 => Duration::from_millis(200),
-                BatchClient::Frontend => return (calls, outcome),
-            };
-            if now + wait >= deadline {
-                return (calls, outcome);
-            }
-            now += wait;
-        }
-        unreachable!("the script ends in success")
-    }
-
-    fn arb_call_outcome() -> impl Strategy<Value = Outcome> {
-        prop_oneof![
-            4 => Just(Outcome::Busy),
-            4 => Just(Outcome::Overloaded),
-            2 => Just(Outcome::Internal),
-            1 => Just(Outcome::Other),
-            1 => Just(Outcome::Ok),
-        ]
-    }
-
-    // Feature: v132-batch-operations-and-workers, Property 5a: retries inside an attempt follow the client timings
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
-        #[test]
-        fn property_retries_inside_an_attempt_follow_the_client_timings(
-            sdk in any::<bool>(),
-            start_ms in 0u64..40_000,
-            pacing_ms in 0u64..2_000,
-            script in proptest::collection::vec(arb_call_outcome(), 0..40),
-        ) {
-            let client = if sdk { BatchClient::Sdk } else { BatchClient::Frontend };
-            let clock = ScriptedClock::default();
-            *clock.now.lock().expect("clock lock") = Duration::from_millis(start_ms);
-            let deadline = clock.now() + ITEM_ATTEMPT_TIMEOUT;
-            block_on(clock.sleep(Duration::from_millis(pacing_ms)));
-            let call_start = clock.now();
-            let instants = Mutex::new(Vec::new());
-            let index = AtomicUsize::new(0);
-            let result = block_on(call_with_client_retry(client, deadline, &clock, || {
-                instants.lock().expect("lock").push(clock.now());
-                let next = index.fetch_add(1, Ordering::Relaxed);
-                std::future::ready(answer(script.get(next).copied().unwrap_or(Outcome::Ok)))
-            }));
-            let (expected_calls, expected_outcome) =
-                reference_client(client, call_start, deadline, &script);
-            let instants = instants.into_inner().expect("lock");
-            prop_assert_eq!(&instants, &expected_calls);
-            prop_assert!(instants.iter().all(|instant| *instant < deadline));
-            prop_assert_eq!(result.is_ok(), expected_outcome == Outcome::Ok);
-        }
-    }
-
-    /// One item's attempt outcomes: a prefix, then one outcome repeated.
-    #[derive(Clone, Debug)]
-    struct ItemScript {
-        prefix: Vec<Outcome>,
-        rest: Outcome,
-    }
-
-    impl ItemScript {
-        fn attempt(&self, index: usize) -> Outcome {
-            self.prefix.get(index).copied().unwrap_or(self.rest)
-        }
-    }
-
-    fn arb_attempt_outcome() -> impl Strategy<Value = Outcome> {
-        prop_oneof![
-            Just(Outcome::Ok),
-            Just(Outcome::NotFound),
-            Just(Outcome::Busy),
-            Just(Outcome::Other),
-            Just(Outcome::PinnedAbsent),
-        ]
-    }
-
-    fn arb_item() -> impl Strategy<Value = ItemScript> {
-        (
-            proptest::collection::vec(arb_attempt_outcome(), 0..6),
-            arb_attempt_outcome(),
-        )
-            .prop_map(|(prefix, rest)| ItemScript { prefix, rest })
-    }
-
-    /// The counts v1.32.0's batcher reaches for the same attempt outcomes,
-    /// with the batch stopped as call `stop_after` returns.
-    fn reference_counts(
-        items: &[ItemScript],
-        options: bool,
-        stop_after: Option<usize>,
-    ) -> (u64, u64) {
-        let (mut complete, mut failure, mut calls, mut stopped) = (0, 0, 0usize, false);
-        for item in items {
-            if stopped {
-                break;
-            }
-            let mut attempt = 0;
-            loop {
-                let outcome = item.attempt(attempt);
-                calls += 1;
-                stopped |= stop_after == Some(calls);
-                let retryable = match outcome {
-                    Outcome::Ok | Outcome::NotFound => {
-                        complete += 1;
-                        break;
-                    }
-                    Outcome::PinnedAbsent => !options,
-                    _ => true,
-                };
-                if retryable && attempt < 50 && !stopped {
-                    attempt += 1;
-                } else {
-                    failure += 1;
-                    break;
-                }
-            }
-        }
-        (complete, failure)
-    }
-
-    // Feature: v132-batch-operations-and-workers, Property 5: item counts follow the attempt outcomes
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
-        #[test]
-        fn property_item_counts_follow_the_attempt_outcomes(
-            items in proptest::collection::vec(arb_item(), 0..8),
-            options in any::<bool>(),
-            stop_after in proptest::option::of(1usize..300),
-        ) {
-            let params = if options { update_options() } else { signal() };
-            let clock = ScriptedClock::default();
-            let token = CancellationToken::new();
-            let counters = BatchProgressCounters {
-                total: AtomicU64::new(items.len() as u64),
-                ..Default::default()
-            };
-            let calls = AtomicUsize::new(0);
-            let attempts: Vec<AtomicUsize> = items.iter().map(|_| AtomicUsize::new(0)).collect();
-            block_on(run_items(
-                (0..items.len()).collect(),
-                &params,
-                &clock,
-                Duration::from_millis(20),
-                &token,
-                &counters,
-                |index: usize| {
-                    let attempt = attempts[index].fetch_add(1, Ordering::Relaxed);
-                    let call = calls.fetch_add(1, Ordering::Relaxed) + 1;
-                    if stop_after == Some(call) {
-                        token.cancel();
-                    }
-                    std::future::ready(answer(items[index].attempt(attempt)))
-                },
-            ));
-            let complete = counters.complete.load(Ordering::Relaxed);
-            let failure = counters.failure.load(Ordering::Relaxed);
-            prop_assert_eq!((complete, failure), reference_counts(&items, options, stop_after));
-            prop_assert!(complete + failure <= items.len() as u64);
-            if stop_after.is_none_or(|stop| stop > calls.load(Ordering::Relaxed)) {
-                prop_assert_eq!(complete + failure, items.len() as u64);
-            }
-            prop_assert!(attempts.iter().all(|attempt| attempt.load(Ordering::Relaxed) <= 51));
-            // Every attempt is paced.
-            prop_assert_eq!(
-                clock.waits.lock().expect("clock lock").len(),
-                calls.load(Ordering::Relaxed)
-            );
-        }
-    }
-
-    /// An options batch whose merge refuses spends every attempt on each item
-    /// and counts each item once as a failure.
-    #[test]
-    fn an_options_batch_the_merge_refuses_fails_each_item_after_51_attempts() {
-        let clock = ScriptedClock::default();
-        let token = CancellationToken::new();
-        let counters = BatchProgressCounters::default();
-        let calls = AtomicUsize::new(0);
-        block_on(run_items(
-            vec![(); 3],
-            &update_options(),
-            &clock,
-            Duration::ZERO,
-            &token,
-            &counters,
-            |()| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                std::future::ready(answer(Outcome::Other))
-            },
-        ));
-        assert_eq!(calls.load(Ordering::Relaxed), 3 * 51);
-        assert_eq!(counters.failure.load(Ordering::Relaxed), 3);
-        assert_eq!(counters.complete.load(Ordering::Relaxed), 0);
     }
 }

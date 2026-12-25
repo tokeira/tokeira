@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule calendars and cron strings accept named months and weekdays, Sunday as 7, time zones and phased intervals, and return the compiled spec on describe and list.
+time: 2026-12-18T02:28:39+00:00
+custom:
+    Slice: 0eff0373-96e4-4f9a-99d2-5af064bfd670

@@ -48,6 +48,7 @@ use tokeira_proto::{
         payloads_from_domain, search_attributes_without_nil_from_domain,
     },
     enums::WorkflowExecutionStatus,
+    payload_size::GoSize,
     public::temporal::api::failure::v1 as failure_proto,
     workflowservice,
 };
@@ -711,6 +712,7 @@ fn expected_code(err: &EdgeError) -> Code {
         EdgeError::TooManyLongPolls => Code::ResourceExhausted,
         EdgeError::RemoteRouteUnsupported { .. } => Code::Unavailable,
         EdgeError::ServiceUnavailable(_) => Code::Unavailable,
+        EdgeError::StoreUnavailable(_) => Code::Unavailable,
         EdgeError::NotShardOwner { .. } => Code::Unavailable,
         EdgeError::FailedPrecondition(_) => Code::FailedPrecondition,
         EdgeError::ForwardedStatus(status) => status.code(),
@@ -1615,6 +1617,7 @@ fn arb_edge_error() -> impl Strategy<Value = EdgeError> {
         any::<bool>().prop_map(|_| EdgeError::TooManyLongPolls),
         arb_small_string().prop_map(EdgeError::StartRefusedForLoad),
         arb_small_string().prop_map(|target| EdgeError::RemoteRouteUnsupported { target }),
+        arb_small_string().prop_map(EdgeError::StoreUnavailable),
         arb_small_string().prop_map(EdgeError::Internal),
     ]
 }
@@ -1974,8 +1977,7 @@ proptest! {
                 ),
                 ..Default::default()
             };
-        let request_bytes =
-            prost::Message::encoded_len(proto.request.as_ref().unwrap()) as u64;
+        let request_bytes = proto.request.as_ref().unwrap().go_size() as u64;
         let roundtrip =
             update_request_to_edge(proto).unwrap();
         prop_assert_eq!(roundtrip, UpdateWorkflowExecutionRequest { request_bytes, ..edge });

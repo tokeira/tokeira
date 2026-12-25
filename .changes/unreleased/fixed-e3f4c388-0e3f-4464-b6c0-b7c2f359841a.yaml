@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedules take pending triggers and backfills before the last full update, then use the resulting action and limits for times due at that wake.
+time: 2026-12-19T16:58:41+00:00
+custom:
+    Slice: e3f4c388-0e3f-4464-b6c0-b7c2f359841a

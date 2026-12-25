@@ -13,6 +13,7 @@
 use std::{sync::Arc, time::Instant};
 
 pub mod aws_http;
+pub mod batch_operation;
 pub mod chasm_node;
 pub mod codec;
 pub mod config;
@@ -26,6 +27,8 @@ pub(crate) mod key_codec;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod large_value_tests;
 pub(crate) mod ledger;
+#[cfg(test)]
+pub(crate) mod look_plan_tests;
 pub mod migration;
 pub mod namespace;
 pub mod operation;
@@ -35,8 +38,10 @@ pub mod projection_log;
 #[cfg(any(test, feature = "dsql-integration"))]
 pub mod query_plan_for_tests;
 pub(crate) mod quota;
+mod record_write;
 pub mod reservoir;
 pub mod run_repository;
+pub mod schedule;
 pub mod schema_compatibility;
 #[cfg(any(test, feature = "dsql-integration"))]
 pub mod schema_state_for_tests;
@@ -48,6 +53,7 @@ pub mod worker_deployment_repository;
 pub mod worker_task_provenance;
 
 pub use aws_http::offline_ddb_client;
+pub use batch_operation::*;
 pub use chasm_node::*;
 pub use config::*;
 pub use connection::*;
@@ -59,6 +65,7 @@ pub use operation::{OperationOutcome, in_operation};
 pub use projection_log::*;
 pub use reservoir::*;
 pub use run_repository::*;
+pub use schedule::*;
 pub use schema_compatibility::*;
 pub use task_queue_config::*;
 pub use validation::*;

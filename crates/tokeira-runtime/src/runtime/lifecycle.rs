@@ -1919,15 +1919,17 @@ where
         self.nexus_task_broker.remove_run(run_key).await;
     }
 
-    /// Apply the selected options under the run fence. The optional implied
-    /// pin is validated even when the mask leaves the override unchanged.
+    /// Apply the selected options under the run fence, so that a priority patch
+    /// keeps what another client has just changed in the fields it leaves out.
+    /// The optional implied pin is validated even when the mask leaves the
+    /// override unchanged.
     /// `reactivation` comes from the requested override. An implied pin
     /// supplies its own observation each time the run is reloaded.
     pub async fn update_workflow_execution_options(
         &self,
         execution: ExecutionRef,
         versioning_override: VersioningOverrideChange,
-        priority: FieldChange<tokeira_kernel::Priority>,
+        priority: FieldChange<tokeira_kernel::PriorityPatch>,
         request: RequestContext,
         implied_pin: Option<ImpliedPin>,
         reactivation: VersionReactivation,
@@ -2871,7 +2873,10 @@ fn apply_client_cron_start_backoff(request: &mut StartRequest) -> Result<()> {
             "CronSchedule and WorkflowStartDelay may not be used together."
         ));
     }
-    request.workflow_start_delay = Some(cron_initial_backoff(cron_schedule, request.now)?);
+    // Admission already checked the expression. The last reachable match
+    // can pass before history starts the run. In that case history uses
+    // zero backoff (common/util.go:576, common/backoff/cron.go:56-72 @ v1.32.0).
+    request.workflow_start_delay = cron_initial_backoff(cron_schedule, request.now).ok();
     Ok(())
 }
 

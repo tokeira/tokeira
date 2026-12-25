@@ -15,6 +15,7 @@ use metrics_util::debugging::DebuggingRecorder;
 use proptest::prelude::*;
 use prost::Message as _;
 use std::sync::atomic::Ordering;
+use time::macros::datetime;
 use tokeira_kernel::{
     BasicKernel, HistoryEvent, Kernel, Link, OfferedBuild, ReplayContext, RetryState,
     StartWorkflowTaskRequest, VersioningBehavior, VersioningOverride, WorkerDeploymentVersionRef,
@@ -502,6 +503,179 @@ async fn release_delay(
         )
         .await
         .unwrap();
+}
+
+async fn cron_runtime(now: OffsetDateTime) -> TokeiraRuntime<InMemoryStore> {
+    let clock: Arc<dyn Clock> = Arc::new(crate::test_clock::TestClock::new());
+    tokio::time::advance((now - clock.now()).try_into().unwrap()).await;
+    let store = Arc::new(InMemoryStore::default().with_clock(clock.clone()));
+    timer_deadline_tests::fixture_on(store, clock).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn leap_day_cron_delays_both_client_starts_until_the_same_instant() {
+    for signal in [false, true] {
+        let runtime = cron_runtime(datetime!(2026-03-01 00:00:00.500 UTC)).await;
+        let mut start = request(vec![1]);
+        start.now = runtime.clock.now();
+        start.request.received_at = start.now;
+        start.cron_schedule = Some("0 0 29 FEB *".into());
+        start.client_cron_schedule = start.cron_schedule.clone();
+        if signal {
+            runtime
+                .signal_with_start_workflow(repair_tests::signal_start(start.clone()))
+                .await
+                .unwrap();
+        } else {
+            runtime.start_workflow(start.clone()).await.unwrap();
+        }
+        let history = runtime
+            .repo
+            .read_history(start.run_key, 0, 64)
+            .await
+            .unwrap();
+        let HistoryEventKind::WorkflowExecutionStartedV2 {
+            workflow_start_delay,
+            cron_schedule,
+            ..
+        } = &history[0].kind
+        else {
+            panic!("start")
+        };
+        assert_eq!(cron_schedule, &start.cron_schedule);
+        assert_eq!(
+            start.now + workflow_start_delay.unwrap(),
+            datetime!(2028-02-29 00:00:00.500 UTC)
+        );
+        assert!(
+            !history
+                .iter()
+                .any(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskScheduled { .. }))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_starts_immediately_when_the_next_leap_day_is_out_of_reach() {
+    let runtime = cron_runtime(datetime!(2096-02-29 00:00 UTC)).await;
+    let mut start = request(vec![1]);
+    start.now = runtime.clock.now();
+    start.request.received_at = start.now;
+    start.cron_schedule = Some("0 0 29 FEB *".into());
+    start.client_cron_schedule = start.cron_schedule.clone();
+    runtime.start_workflow(start.clone()).await.unwrap();
+    let history = runtime
+        .repo
+        .read_history(start.run_key, 0, 64)
+        .await
+        .unwrap();
+    assert!(matches!(
+        &history[0].kind,
+        HistoryEventKind::WorkflowExecutionStartedV2 {
+            workflow_start_delay: None, cron_schedule, ..
+        } if cron_schedule == &start.cron_schedule
+    ));
+    assert!(
+        history
+            .iter()
+            .any(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskScheduled { .. }))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn leap_day_cron_completion_links_the_next_run_two_years_away() {
+    let runtime = cron_runtime(datetime!(2030-03-01 00:00:00.100 UTC)).await;
+    let mut start = request(vec![1]);
+    start.now = datetime!(2028-02-29 00:00 UTC);
+    start.request.received_at = start.now;
+    start.cron_schedule = Some("0 0 29 2 *".into());
+    runtime.start_workflow(start.clone()).await.unwrap();
+    start.now = runtime.clock.now() - Duration::milliseconds(100);
+    let mut close = start_task(&runtime, &start).await;
+    close.commands = vec![WorkflowCommand::CompleteWorkflow {
+        result: Payloads::default(),
+    }];
+    runtime.complete_workflow_task(close).await.unwrap();
+    let history = runtime
+        .repo
+        .read_history(start.run_key, 0, 64)
+        .await
+        .unwrap();
+    let (next, event) = successor(&runtime, &start).await.unwrap();
+    assert!(
+        matches!(history.last().unwrap().kind, HistoryEventKind::WorkflowExecutionCompleted { new_execution_run_id: Some(id), .. } if id == next.run_id)
+    );
+    assert!(matches!(
+        event.kind,
+        HistoryEventKind::WorkflowExecutionStartedV2 {
+            initiator: Some(tokeira_kernel::ContinueAsNewInitiator::CronSchedule),
+            ..
+        }
+    ));
+    assert_eq!(
+        next.started_at + next.workflow_start_delay.unwrap(),
+        datetime!(2032-02-29 00:00:00.100 UTC)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn leap_day_cron_ends_at_the_century_gap_on_completion_failure_or_timeout() {
+    for outcome in ["complete", "fail", "timeout"] {
+        let runtime = cron_runtime(datetime!(2096-02-29 00:00 UTC)).await;
+        let mut start = request(vec![1]);
+        start.now = runtime.clock.now();
+        start.request.received_at = start.now;
+        start.cron_schedule = Some("0 0 29 2 *".into());
+        start.retry_policy.as_mut().unwrap().maximum_attempts = 1;
+        start.workflow_run_timeout = Some(Duration::seconds(10));
+        runtime.start_workflow(start.clone()).await.unwrap();
+        if outcome == "timeout" {
+            timeout_at(
+                &runtime,
+                &start,
+                start.now + Duration::seconds(10),
+                WorkflowTimeoutViolation::RunTimeout,
+            )
+            .await;
+        } else {
+            let mut close = start_task(&runtime, &start).await;
+            if outcome == "complete" {
+                close.commands = vec![WorkflowCommand::CompleteWorkflow {
+                    result: Payloads::default(),
+                }];
+            }
+            runtime.complete_workflow_task(close).await.unwrap();
+        }
+        let history = runtime
+            .repo
+            .read_history(start.run_key, 0, 64)
+            .await
+            .unwrap();
+        assert!(matches!(
+            (outcome, &history.last().unwrap().kind),
+            (
+                "complete",
+                HistoryEventKind::WorkflowExecutionCompleted {
+                    new_execution_run_id: None,
+                    ..
+                }
+            ) | (
+                "fail",
+                HistoryEventKind::WorkflowExecutionFailed {
+                    new_execution_run_id: None,
+                    retry_state: RetryState::MaximumAttemptsReached,
+                    ..
+                }
+            ) | (
+                "timeout",
+                HistoryEventKind::WorkflowExecutionTimedOut {
+                    new_execution_run_id: None,
+                    ..
+                }
+            )
+        ));
+        assert!(successor(&runtime, &start).await.is_none());
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2378,10 +2552,9 @@ async fn implied_pin_checks_the_filled_version_before_the_mask() {
                     .update_workflow_execution_options(
                         execution_of(&start),
                         VersioningOverrideChange::Unchanged,
-                        FieldChange::Set(tokeira_kernel::Priority {
-                            priority_key: 1,
-                            fairness_key: String::new(),
-                            fairness_weight: 0.0,
+                        FieldChange::Set(tokeira_kernel::PriorityPatch {
+                            priority_key: Some(1),
+                            ..Default::default()
                         }),
                         RequestContext {
                             request_id: RequestId("priority-only".into()),
@@ -2606,10 +2779,9 @@ async fn priority_update_after_concurrent_clear_does_not_reactivate_the_old_pin(
     let update = runtime.update_workflow_execution_options(
         execution_of(&start),
         VersioningOverrideChange::Unchanged,
-        FieldChange::Set(tokeira_kernel::Priority {
-            priority_key: 2,
-            fairness_key: String::new(),
-            fairness_weight: 0.0,
+        FieldChange::Set(tokeira_kernel::PriorityPatch {
+            priority_key: Some(2),
+            ..Default::default()
         }),
         RequestContext {
             request_id: RequestId("priority".into()),

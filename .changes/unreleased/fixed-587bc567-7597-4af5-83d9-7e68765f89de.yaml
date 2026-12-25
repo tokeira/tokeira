@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeSchedule and ListSchedules keep showing missed and unprocessed times before a search limit or the end of the calendar.
+time: 2026-12-18T18:04:05+00:00
+custom:
+    Slice: 587bc567-7597-4af5-83d9-7e68765f89de

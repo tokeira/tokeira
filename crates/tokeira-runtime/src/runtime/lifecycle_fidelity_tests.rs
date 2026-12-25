@@ -1316,11 +1316,14 @@ async fn continue_as_new(
 
 fn change_priority(priority_key: i32, now: OffsetDateTime) -> Command {
     Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
-        priority: FieldChange::Set(Priority {
-            priority_key,
-            fairness_key: String::new(),
-            fairness_weight: 0.0,
-        }),
+        priority: FieldChange::Set(
+            Priority {
+                priority_key,
+                fairness_key: String::new(),
+                fairness_weight: 0.0,
+            }
+            .into(),
+        ),
         versioning_override: VersioningOverrideChange::Unchanged,
         completion_callbacks: FieldChange::Unchanged,
         attached_completion_callbacks: Vec::new(),

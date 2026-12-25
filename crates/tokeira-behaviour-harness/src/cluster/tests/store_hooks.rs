@@ -179,6 +179,8 @@ fn every_example_preserves_responses_and_records_repeatable_store_keys() {
                             | "WorkerTaskProvenanceStore"
                             | "ChasmNodeRepository"
                             | "WorkerComputeRepository"
+                            | "BatchOperationRepository"
+                            | "ScheduleRepository"
                             | "VisibilityStore"
                             | "ProjectionSink"
                             | "NamespaceRepository"
@@ -289,7 +291,7 @@ fn ordinary_commit_faults_retry_or_return_error_without_duplicate_history() {
             } else {
                 assert_eq!(
                     result.outcome.unwrap_err().code,
-                    tonic::Code::Internal as i32
+                    tonic::Code::Unavailable as i32
                 );
                 if fault == StoreFault::TimeoutBeforeApply {
                     assert!(completion.applied_runs.is_empty());
@@ -350,9 +352,14 @@ fn read_timeout_and_invalid_fault_return_errors_without_writes() {
             let failed = cluster.history("default", "run", "", 2).await.unwrap();
             assert!(hook.fault.lock().unwrap().is_none());
             assert!(failed.events.is_empty());
+            let expected = if fault == StoreFault::TimeoutBeforeApply {
+                tonic::Code::Unavailable
+            } else {
+                tonic::Code::Internal
+            };
             assert_eq!(
                 failed.pages[0].outcome.as_ref().unwrap_err().code,
-                tonic::Code::Internal as i32
+                expected as i32
             );
             let records = hook.records();
             let (_, completion) = records
@@ -438,7 +445,7 @@ fn pair_faults_preserve_atomicity_and_lost_reply_applies_both_runs_once() {
             } else {
                 assert_eq!(
                     result.outcome.unwrap_err().code,
-                    tonic::Code::Internal as i32
+                    tonic::Code::Unavailable as i32
                 );
                 if fault == StoreFault::TimeoutBeforeApply {
                     assert!(completion.applied_runs.is_empty());

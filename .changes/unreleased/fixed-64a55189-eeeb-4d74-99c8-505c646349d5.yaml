@@ -1,0 +1,5 @@
+kind: fixed
+body: A schedule's conflict token no longer moves when its workflows start or finish, so an update with the token describe returned succeeds while they run.
+time: 2026-12-17T20:34:26+00:00
+custom:
+    Slice: 64a55189-eeeb-4d74-99c8-505c646349d5

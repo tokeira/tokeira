@@ -10,7 +10,6 @@ use std::sync::{
 use super::*;
 use bytes::Bytes;
 use http_body_util::Full;
-use time::OffsetDateTime;
 use tokeira_auth::{
     AuthPrincipal, Authorizer, AuthzDecision, AuthzError, CallTarget, ClaimMapper, Claims,
     DefaultAuthorizer, GrantRules, JwksKeyProvider, JwtAuthenticator, JwtIssuerProfile,
@@ -532,16 +531,18 @@ struct NamespaceState {
 }
 
 async fn namespace_state(service: &WorkflowService, store: &InMemoryStore) -> NamespaceState {
-    let (schedules, _) = service
-        .schedule_store()
-        .list(
-            DEFAULT_NAMESPACE_ID,
-            1_000,
-            &[],
-            None,
-            OffsetDateTime::UNIX_EPOCH,
-        )
+    let schedule_store = service.schedule_store();
+    // A pass that a call has caused may still be under way.
+    schedule_store.settle().await;
+    let (page, _) = schedule_store
+        .list_page(DEFAULT_NAMESPACE_ID, 1_000, &[], None)
+        .await
         .unwrap();
+    let mut schedules = Vec::new();
+    for listed in page {
+        let schedule = schedule_store.describe(DEFAULT_NAMESPACE_ID, &listed.schedule_id);
+        schedules.push(schedule.await.unwrap());
+    }
     let mut task_queue_configs = service
         .task_queue_config_store()
         .list(&DEFAULT_NAMESPACE_ID)
@@ -558,12 +559,13 @@ async fn namespace_state(service: &WorkflowService, store: &InMemoryStore) -> Na
     }
 }
 
-fn every_minute() -> schedule::Schedule {
+/// Nothing it starts can change the namespace during a test.
+fn every_fifty_years() -> schedule::Schedule {
     schedule::Schedule {
         spec: Some(schedule::ScheduleSpec {
             interval: vec![schedule::IntervalSpec {
                 interval: Some(prost_types::Duration {
-                    seconds: 60,
+                    seconds: 50 * 365 * 86_400,
                     nanos: 0,
                 }),
                 phase: None,
@@ -671,7 +673,7 @@ impl Call {
                     workflowservice::CreateScheduleRequest {
                         namespace: namespace(),
                         schedule_id: "created".into(),
-                        schedule: Some(every_minute()),
+                        schedule: Some(every_fifty_years()),
                         identity: identity(),
                         request_id: "create-schedule".into(),
                         ..Default::default()
@@ -695,7 +697,7 @@ impl Call {
                     workflowservice::UpdateScheduleRequest {
                         namespace: namespace(),
                         schedule_id: "seeded".into(),
-                        schedule: Some(every_minute()),
+                        schedule: Some(every_fifty_years()),
                         identity: identity(),
                         request_id: "update-schedule".into(),
                         ..Default::default()
@@ -980,7 +982,7 @@ async fn namespace_store_calls_are_authorized_before_they_act() {
     grpc.create_schedule(Request::new(workflowservice::CreateScheduleRequest {
         namespace: NAMESPACE.into(),
         schedule_id: "seeded".into(),
-        schedule: Some(every_minute()),
+        schedule: Some(every_fifty_years()),
         request_id: "seed-schedule".into(),
         ..Default::default()
     }))
@@ -1192,7 +1194,7 @@ async fn namespace_store_calls_check_the_namespace_after_authorization() {
             "Only StartWorkflow action is supported for schedules",
         ),
         (
-            Some(every_minute()),
+            Some(every_fifty_years()),
             Code::FailedPrecondition,
             "memo updates are not supported on workflow-backed schedules",
         ),

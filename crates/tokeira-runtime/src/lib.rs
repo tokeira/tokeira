@@ -62,6 +62,7 @@ pub mod publisher;
 mod purge;
 pub mod query;
 pub mod query_consistency_model;
+pub mod record_lease;
 pub mod recovery;
 pub mod retry;
 mod run_growth;

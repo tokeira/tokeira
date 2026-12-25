@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule size checks count cron strings, calendars and empty map entries as the default scheduler encodes them, so 1,000 daily cron strings fit as they do there.
+time: 2026-12-17T23:33:05+00:00
+custom:
+    Slice: 247a0b7c-88bd-4c1e-af7a-c5a2cc199489

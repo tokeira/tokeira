@@ -288,6 +288,55 @@ pub struct MemoPatch(pub BTreeMap<String, FieldChange<Payload>>);
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SearchAttributesPatch(pub BTreeMap<String, FieldChange<SearchAttrValue>>);
 
+/// The Priority fields that an options update selects.
+///
+/// The transition merges them into the Priority of the run that it changes, as
+/// v1.32.0 merges them into the state it holds the lease for
+/// (`service/history/api/updateworkflowoptions/api.go:89, 142-161, 239-262 @ v1.32.0`).
+/// A caller that merged them into a state it had read before would undo another
+/// client's change to a field that this update doesn't name.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PriorityPatch {
+    /// The new priority key. `None` keeps the run's.
+    pub priority_key: Option<i32>,
+    /// The new fairness key. `None` keeps the run's.
+    pub fairness_key: Option<String>,
+    /// The new fairness weight. `None` keeps the run's.
+    pub fairness_weight: Option<f32>,
+}
+
+impl PriorityPatch {
+    /// The merged Priority. A run without one has zero in every field that the
+    /// patch leaves out, so an empty patch still gives it an empty Priority.
+    pub(crate) fn applied_to(self, current: Option<&Priority>) -> Priority {
+        Priority {
+            priority_key: self
+                .priority_key
+                .or(current.map(|current| current.priority_key))
+                .unwrap_or_default(),
+            fairness_key: self
+                .fairness_key
+                .or_else(|| current.map(|current| current.fairness_key.clone()))
+                .unwrap_or_default(),
+            fairness_weight: self
+                .fairness_weight
+                .or(current.map(|current| current.fairness_weight))
+                .unwrap_or_default(),
+        }
+    }
+}
+
+impl From<Priority> for PriorityPatch {
+    /// A patch that replaces the whole Priority.
+    fn from(priority: Priority) -> Self {
+        Self {
+            priority_key: Some(priority.priority_key),
+            fairness_key: Some(priority.fairness_key),
+            fairness_weight: Some(priority.fairness_weight),
+        }
+    }
+}
+
 /// Reason a workflow task was rejected by the server.
 ///
 /// The kernel records this in the `WorkflowTaskFailed` history
@@ -1093,20 +1142,12 @@ impl ActivityPriorityPatch {
                 fairness_key,
                 fairness_weight,
             } => {
-                let priority = priority.get_or_insert_with(|| Priority {
-                    priority_key: 0,
-                    fairness_key: String::new(),
-                    fairness_weight: 0.0,
-                });
-                if let Some(value) = priority_key {
-                    priority.priority_key = *value;
-                }
-                if let Some(value) = fairness_key {
-                    priority.fairness_key.clone_from(value);
-                }
-                if let Some(value) = fairness_weight {
-                    priority.fairness_weight = *value;
-                }
+                let patch = PriorityPatch {
+                    priority_key: *priority_key,
+                    fairness_key: fairness_key.clone(),
+                    fairness_weight: *fairness_weight,
+                };
+                *priority = Some(patch.applied_to(priority.as_ref()));
             }
         }
     }
@@ -1365,7 +1406,7 @@ pub struct UpdateExecutionOptionsRequest {
     pub now: OffsetDateTime,
     /// Workflow Priority patch selected by the request field mask.
     #[serde(default)]
-    pub priority: FieldChange<Priority>,
+    pub priority: FieldChange<PriorityPatch>,
     /// Maximum total callback registrations after append-only attachments.
     ///
     /// The caller resolves this configuration before entering the pure kernel.

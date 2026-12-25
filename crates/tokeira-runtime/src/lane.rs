@@ -328,6 +328,7 @@ impl std::fmt::Debug for LaneItem {
 /// await.
 struct LaneShared {
     state: Mutex<LaneState>,
+    schedule_watchers: crate::schedule::ScheduleWatchers,
     shard_owner: Arc<RwLock<ShardOwner>>,
 }
 
@@ -346,8 +347,13 @@ impl std::fmt::Debug for LaneShared {
 }
 
 impl LaneShared {
-    fn new(config: &LaneConfig, shard_owner: Arc<RwLock<ShardOwner>>) -> Self {
+    fn new(
+        config: &LaneConfig,
+        shard_owner: Arc<RwLock<ShardOwner>>,
+        schedule_watchers: crate::schedule::ScheduleWatchers,
+    ) -> Self {
         Self {
+            schedule_watchers,
             state: Mutex::new(LaneState {
                 queues: RunQueues::new(LANE_BUDGET),
                 cache: LaneCache::new(config),
@@ -1334,6 +1340,7 @@ where
         wft_timeout_tracking,
         nexus_timeout_tracking,
         update_registry,
+        Default::default(),
         close_attempt_tracking,
         config,
         clock,
@@ -1357,6 +1364,7 @@ pub(crate) fn spawn_lane_owned<K, R, P>(
     wft_timeout_tracking: crate::wft_timeout::WftTimeoutTrackingState,
     nexus_timeout_tracking: crate::nexus::NexusTimeoutTrackingState,
     update_registry: UpdateRegistry,
+    schedule_watchers: crate::schedule::ScheduleWatchers,
     close_attempt_tracking: CloseAttempts,
     config: LaneConfig,
     clock: Arc<dyn Clock>,
@@ -1373,7 +1381,11 @@ where
     // wake covers any number of runs that became ready since the last look.
     let (wake, wake_rx) = mpsc::channel::<()>(1);
     let max_occ_retries = config.max_occ_retries;
-    let shared = Arc::new(LaneShared::new(&config, shard_owner.clone()));
+    let shared = Arc::new(LaneShared::new(
+        &config,
+        shard_owner.clone(),
+        schedule_watchers,
+    ));
     let context = Arc::new(LaneContext {
         lane_id,
         kernel,
@@ -1700,7 +1712,7 @@ where
     R: RunRepository + Clone + 'static,
     P: DispatchPublisher + Clone + 'static,
 {
-    let shared = LaneShared::new(config, shard_owner.clone());
+    let shared = LaneShared::new(config, shard_owner.clone(), Default::default());
     {
         let mut state = shared.lock();
         let mut message = Some(first_message);
@@ -2245,10 +2257,14 @@ async fn run_activation_with_cache<K, R, P, C>(
                                     broker.remove_run(message.run_key).await;
                                 }
                             }
-                            update_registry.drain_for_run(
-                                message.run_key,
-                                close_continues_into_successor(&history_events),
-                            );
+                            let continuing = close_continues_into_successor(&history_events);
+                            update_registry.drain_for_run(message.run_key, continuing);
+                            // A successor still holds the schedule slot. Only the
+                            // committed end of the chain can wake a waiting start
+                            // (service/worker/scheduler/activities.go:316-365 @ v1.32.0).
+                            if !continuing {
+                                shared.schedule_watchers.closed(new_state);
+                            }
                         }
                         // A reply that leaves its task started answers nothing, and
                         // neither does one whose write was replaced by a termination
@@ -5721,7 +5737,11 @@ mod tests {
         LaneHandle {
             lane_id: 0,
             max_occ_retries: LaneConfig::default().max_occ_retries,
-            shared: Arc::new(LaneShared::new(&LaneConfig::default(), test_shard_owner())),
+            shared: Arc::new(LaneShared::new(
+                &LaneConfig::default(),
+                test_shard_owner(),
+                Default::default(),
+            )),
             wake,
             identity_requests: Arc::default(),
             identities: Arc::new(tokeira_types::RandomIdentities),

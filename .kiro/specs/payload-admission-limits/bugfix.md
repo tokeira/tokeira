@@ -51,7 +51,7 @@ Before checking size, RespondActivityTaskFailed by token rejects a non-applicati
 
 2.9 WHEN StartActivityExecution's input is over the blob size limit THEN the system SHALL reject the call with `InvalidArgument` "input exceeds length limit", before its search attributes. WHEN a RequestCancelActivityExecution or TerminateActivityExecution reason is longer than the blob size limit THEN the system SHALL reject the call with `InvalidArgument` "reason exceeds length limit" (`chasm/lib/activity/validator.go:344-353, 402-412, 475-485 @ v1.31.0`).
 
-2.10 Sizes SHALL be measured as v1.31.0 measures them: the protobuf-encoded size of the field's message (`Payloads`, `Memo`, `Failure`, `SearchAttributes`), except that a search attribute value is the length of its payload's data. A size SHALL exceed a limit only when it is greater than the limit.
+2.10 THE system SHALL measure payloads, memos and failures by the encoded length of the field's message. For a search attribute, THE system SHALL measure the value by its payload data length and the total by Go's size of the search attribute map, counting both fields of every entry even for empty keys, empty payloads and empty metadata values (`common/searchattribute/validator.go:203-232 @ v1.32.0`). A size SHALL exceed a limit only when it is greater than the limit.
 
 2.11 The checks SHALL apply alike to workflow activities and standalone activities, and above the warn limit the system SHALL only log.
 

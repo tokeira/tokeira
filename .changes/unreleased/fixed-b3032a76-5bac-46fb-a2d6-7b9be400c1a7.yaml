@@ -1,0 +1,5 @@
+kind: fixed
+body: ListSchedules gives a page size that is unset, below one or above 1,000 the maximum of 1,000 schedules.
+time: 2026-12-17T20:34:27+00:00
+custom:
+    Slice: b3032a76-5bac-46fb-a2d6-7b9be400c1a7

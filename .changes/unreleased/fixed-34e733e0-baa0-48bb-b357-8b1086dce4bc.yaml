@@ -1,0 +1,5 @@
+kind: fixed
+body: Payload, memo and failure size checks count empty map keys and values, including those in nested messages.
+time: 2026-12-18T18:04:05+00:00
+custom:
+    Slice: 34e733e0-baa0-48bb-b357-8b1086dce4bc

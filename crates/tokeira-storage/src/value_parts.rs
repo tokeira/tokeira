@@ -162,6 +162,31 @@ pub fn join(
     Ok(joined)
 }
 
+/// The parts of a value that has none of its bytes in a row of its own, numbered from
+/// 1. An empty value has no part.
+pub(crate) fn numbered_parts(value: &[u8]) -> impl Iterator<Item = (i32, &[u8])> {
+    (1..).zip(value.chunks(PART_BYTES))
+}
+
+/// Rebuild a value from the `count` parts [`numbered_parts`] cut it into, in
+/// part-number order. `value` names the value in the error.
+pub(crate) fn join_parts(
+    value: impl FnOnce() -> String,
+    count: u32,
+    parts: &[(i32, Vec<u8>)],
+) -> Result<Vec<u8>, ValuePartsError> {
+    let complete = usize::try_from(count).is_ok_and(|count| count == parts.len())
+        && (1..).zip(parts).all(|(number, part)| part.0 == number);
+    if !complete {
+        return Err(ValuePartsError {
+            value: value(),
+            defect: format!("it has {} of its {count} parts", parts.len()),
+        });
+    }
+    let bytes = parts.iter().flat_map(|part| part.1.iter().copied());
+    Ok(bytes.collect())
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;

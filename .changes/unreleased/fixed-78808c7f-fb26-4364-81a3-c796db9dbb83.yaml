@@ -1,0 +1,5 @@
+kind: fixed
+body: A schedule with limited actions shows no more future action times than it has actions left.
+time: 2026-12-17T20:34:30+00:00
+custom:
+    Slice: 78808c7f-fb26-4364-81a3-c796db9dbb83

@@ -1,0 +1,5 @@
+kind: fixed
+body: An update that a reset carried over is rejected when the worker ignores it, as any other update is, and its caller no longer waits in vain.
+time: 2026-12-24T00:00:00+00:00
+custom:
+    Slice: 3be67735-8461-4d64-9169-54b9d7e69a82

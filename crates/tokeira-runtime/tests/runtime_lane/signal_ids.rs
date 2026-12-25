@@ -15,7 +15,9 @@ use tokeira_kernel::{
     SignalWithStartRequest, UpdateExecutionOptionsRequest, VersioningOverrideChange,
     WorkflowIdReusePolicy,
 };
-use tokeira_runtime::{KernelRejected, SignalWithStartResult};
+use tokeira_runtime::{
+    CurrentRunChanged, DeleteWorkflowRequest, KernelRejected, SignalWithStartResult,
+};
 
 /// How the signal reaches the run.
 #[derive(Clone, Copy, Debug)]
@@ -323,7 +325,7 @@ fn calls(repo: &ExplorationRepo) -> Vec<&'static str> {
 /// commit that the store answered as a duplicate. The lane reads no history and no
 /// request record, before or after them.
 fn check(calls: &[&'static str]) -> Vec<&'static str> {
-    let is_ours = |call: &&str| !matches!(*call, "commit" | "load_run");
+    let is_ours = |call: &&str| !matches!(*call, "commit" | "load_run" | "resolve_execution");
     let from = 1 + calls
         .iter()
         .position(|call| *call == "commit")
@@ -475,6 +477,84 @@ async fn run_that_closes_between_the_submissions_refuses_the_signal() -> Result<
         assert!(repo.read_race.lock().expect("poisoned").is_none());
         assert_eq!(signals(&store, key).await?, 0, "{route:?}");
         assert!(!existing(&store, key).await?.is_open(), "{route:?}");
+    }
+    Ok(())
+}
+
+/// A run can be deleted while it is asked for the signal, before or after the purge
+/// has removed the rest of its rows. The call answers as for a run that is gone, and
+/// a signal-with-start then meets the policies again and starts a run
+/// (`common/persistence/execution_manager.go:474-481`;
+/// `service/history/api/signalwithstartworkflow/api.go:35-52 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn run_deleted_during_the_check_is_not_found() -> Result<()> {
+    for before in [
+        "lookup_request_dedupe",
+        "history_event_sequence",
+        "read_history_batch",
+        "read_history",
+    ] {
+        for purge_inline in [false, true] {
+            for route in ROUTES {
+                // Only a closed run whose record another run took over is read
+                // from its start, and a signal-with-start never asks a closed run.
+                let taken_over = before == "read_history";
+                if taken_over && matches!(route, Route::SignalWithStart) {
+                    continue;
+                }
+                let case = format!("{before} purge={purge_inline} {route:?}");
+                let (repo, store, call, key) = setup(Held::Start).await?;
+                let run_id = existing(&store, key).await?.run_id;
+                if taken_over {
+                    close(&store, key, call.now).await?;
+                    let later = RunId::new();
+                    commit_winner(store.clone(), call.clone(), later, None, Holding::Start).await?;
+                }
+                let (racing, now) = (store.clone(), call.now);
+                repo.race_read(before, async move {
+                    let other = runtime(Arc::new(ExplorationRepo {
+                        inner: racing,
+                        ..Default::default()
+                    }));
+                    // Deleting a closed run submits nothing that would wait for this
+                    // node to take its shard.
+                    other.ready().await?;
+                    let request = DeleteWorkflowRequest {
+                        request: context("delete", now),
+                        now,
+                        purge_inline,
+                    };
+                    Box::pin(other.delete_workflow(key, request)).await?;
+                    Ok(())
+                });
+                let caller = runtime(repo.clone());
+                let error = match route {
+                    Route::Signal => send_id(&caller, &call, Some(run_id), ID).await.err(),
+                    Route::SignalWithStart => send(&caller, &call, route, key).await.err(),
+                }
+                .unwrap_or_else(|| panic!("{case}: the run is gone"));
+                assert!(repo.read_race.lock().expect("poisoned").is_none(), "{case}");
+                match route {
+                    Route::Signal => assert!(
+                        matches!(
+                            error.downcast_ref::<KernelRejected>(),
+                            Some(KernelRejected(tokeira_kernel::Reject::MissingRun))
+                        ),
+                        "{case}: {error:#}"
+                    ),
+                    // The edge repeats the call on this answer.
+                    Route::SignalWithStart => {
+                        assert!(error.is::<CurrentRunChanged>(), "{case}: {error:#}");
+                        let again =
+                            Box::pin(caller.signal_with_start_workflow(call.clone())).await?;
+                        assert!(
+                            matches!(again, SignalWithStartResult::Started { .. }),
+                            "{case}: {again:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

@@ -6,6 +6,7 @@
 
 mod controller;
 pub(super) mod live;
+mod reply_movement;
 
 use std::{
     collections::BTreeSet,
@@ -28,7 +29,9 @@ use tokeira_proto::{
         workflow_service_client::WorkflowServiceClient,
     },
 };
-use tokeira_runtime::{ActivityOfferError, ActivityOfferOutcome, UnpauseActivitiesRequest};
+use tokeira_runtime::{
+    ActivityOfferError, ActivityOfferOutcome, StartedWorkflowTask, UnpauseActivitiesRequest,
+};
 use tokeira_storage::{ActivityIncarnation, InMemoryStore, LeaseRepository, RunRepository};
 use tokeira_types::{
     ActivityTaskToken, Payload, Payloads, QueueKey, RequestContext, RetryPolicy, ShardEpoch,
@@ -91,6 +94,36 @@ fn fresh_request(now: time::OffsetDateTime) -> RequestContext {
     RequestContext {
         request_id: tokeira_types::RequestId(uuid::Uuid::new_v4().to_string()),
         ..RequestContext::unattributed(now)
+    }
+}
+
+fn completion(
+    task: StartedWorkflowTask,
+    commands: Vec<WorkflowCommand>,
+    now: time::OffsetDateTime,
+) -> WorkflowTaskCompletedRequest {
+    WorkflowTaskCompletedRequest {
+        token: task.token,
+        client_discards_speculative_with_events: false,
+        identity: task.worker_identity,
+        sdk_metadata: None,
+        metering_metadata: None,
+        worker_version: None,
+        versioning_behavior: VersioningBehavior::Unspecified,
+        deployment_version: None,
+        worker_deployment_name: None,
+        sticky: None,
+        commands,
+        command_annotations: Default::default(),
+        command_sizes: Vec::new(),
+        heartbeat: Default::default(),
+        force_new_workflow_task: false,
+        eager_activities: Default::default(),
+        inline_workflow_task: None,
+        limits: Default::default(),
+        delivered_update_ids: Vec::new(),
+        request: fresh_request(now),
+        now,
     }
 }
 
@@ -212,19 +245,9 @@ impl<R: RunRepository + LeaseRepository + 'static> Cluster<R> {
             .await
             .expect("poll fixture workflow")
             .expect("fixture workflow task");
-        let now = self.clock.now();
-        let completion = WorkflowTaskCompletedRequest {
-            token: first.token.clone(),
-            client_discards_speculative_with_events: false,
-            identity: first.worker_identity,
-            sdk_metadata: None,
-            metering_metadata: None,
-            worker_version: None,
-            versioning_behavior: VersioningBehavior::Unspecified,
-            deployment_version: None,
-            worker_deployment_name: None,
-            sticky: None,
-            commands: vec![WorkflowCommand::ScheduleActivity {
+        let completion = completion(
+            first,
+            vec![WorkflowCommand::ScheduleActivity {
                 activity_id: "activity".into(),
                 activity_type: "delivery".into(),
                 task_queue: self.queue.task_queue.clone(),
@@ -248,17 +271,8 @@ impl<R: RunRepository + LeaseRepository + 'static> Cluster<R> {
                 heartbeat_timeout: None,
                 priority: None,
             }],
-            command_annotations: Default::default(),
-            command_sizes: Vec::new(),
-            heartbeat: Default::default(),
-            force_new_workflow_task: false,
-            eager_activities: Default::default(),
-            inline_workflow_task: None,
-            limits: Default::default(),
-            delivered_update_ids: Vec::new(),
-            request: fresh_request(now),
-            now,
-        };
+            self.clock.now(),
+        );
         let result = owner
             .runtime
             .complete_workflow_task_with_result(completion)

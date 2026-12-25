@@ -8,15 +8,20 @@
 //! starts and updates (`startworkflow/api.go:338-359`).
 
 use super::{
-    lost_creates::{ID, as_start, commit, start_task},
+    lost_creates::{ID, as_start, commit, complete_task, start_task},
     signal_ids::{Held, Route, context, send, setup, signals},
     *,
 };
 use tokeira_kernel::{
-    CallbackSpec, CallbackState, CallbackTrigger, CancelRequest, CompletionCallback,
-    OnConflictOptions, PauseWorkflowRequest, SignalWithStartRequest, UnpauseWorkflowRequest,
+    ActivityControlTarget, ActivityPriorityPatch, CallbackSpec, CallbackState, CallbackTrigger,
+    CancelRequest, CompletionCallback, FieldChange, OnConflictOptions, PauseActivityRequest,
+    PauseWorkflowRequest, SignalWithStartRequest, UnpauseWorkflowRequest,
 };
-use tokeira_runtime::KernelRejected;
+use tokeira_runtime::{
+    KernelRejected, ResetActivitiesRequest, UnpauseActivitiesRequest,
+    UpdateActivitiesOptionsRequest,
+};
+use tokeira_types::TaskQueueName;
 
 /// The request that comes after the ID was used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,6 +254,113 @@ async fn one_id_pauses_and_unpauses_a_run_again_and_again() -> Result<()> {
         assert_eq!(made(&store, key, Later::Pause).await?, round);
         make(&caller, &call, Later::Unpause, ID).await?;
         assert_eq!(made(&store, key, Later::Unpause).await?, round);
+    }
+    Ok(())
+}
+
+/// Let a worker schedule the activity `activity` in the run.
+pub(super) async fn schedule_activity(
+    store: &InMemoryStore,
+    key: RunKey,
+    now: OffsetDateTime,
+) -> Result<()> {
+    let run = store.load_run(key).await?;
+    let task = start_task(&run, now);
+    let run = commit(store, run, task).await?;
+    let schedule = WorkflowCommand::ScheduleActivity {
+        activity_id: "activity".into(),
+        activity_type: "activity-type".into(),
+        task_queue: TaskQueueName("activities".into()),
+        input: Payloads::default(),
+        header: None,
+        request_eager_execution: false,
+        use_workflow_build_id: false,
+        retry_policy: None,
+        deployment: None,
+        build_id: None,
+        schedule_to_close_timeout: Some(Duration::minutes(5)),
+        schedule_to_start_timeout: None,
+        start_to_close_timeout: None,
+        heartbeat_timeout: None,
+        priority: None,
+    };
+    let done = complete_task(&run, vec![schedule], now);
+    commit(store, run, done).await?;
+    Ok(())
+}
+
+/// Every options update, unpause and reset of an activity is carried out, also with an
+/// ID that the run or an earlier call used, and a signal can still take that ID
+/// (`updateactivityoptions/api.go:56-90`, `unpauseactivity/api.go:26-46`,
+/// `resetactivity/api.go:31-81 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn one_id_controls_an_activity_again_and_again() -> Result<()> {
+    for held in [Held::Start, Held::Nothing] {
+        let (repo, store, call, key) = setup(held).await?;
+        schedule_activity(&store, key, call.now).await?;
+        let caller = runtime(repo);
+        let (request, now) = (context(ID, call.now), call.now);
+        let target = ActivityControlTarget::Id("activity".into());
+        for round in 1..=2 {
+            let timeout = Some(Duration::minutes(round));
+            let options = UpdateActivitiesOptionsRequest {
+                target: target.clone(),
+                task_queue: FieldChange::Unchanged,
+                schedule_to_close_timeout: FieldChange::Unchanged,
+                schedule_to_start_timeout: FieldChange::Unchanged,
+                start_to_close_timeout: FieldChange::Set(timeout),
+                heartbeat_timeout: FieldChange::Unchanged,
+                retry_policy: Default::default(),
+                priority: ActivityPriorityPatch::Unchanged,
+                restore_original_options: false,
+                request: request.clone(),
+                now,
+            };
+            caller.update_activity_options(key, options).await?;
+            let updated = existing(&store, key).await?.activities["activity"].clone();
+            assert_eq!(updated.start_to_close_timeout, timeout, "{held:?}");
+
+            let pause = PauseActivityRequest {
+                pause_request_id: ID.into(),
+                target: target.clone(),
+                identity: "client".into(),
+                reason: "hold".into(),
+                rule_id: None,
+                request: request.clone(),
+                now,
+            };
+            caller.pause_activities(key, pause).await?;
+            let unpause = UnpauseActivitiesRequest {
+                target: target.clone(),
+                reset_attempts: false,
+                reset_heartbeat: false,
+                jitter: None,
+                request: request.clone(),
+                now,
+            };
+            caller.unpause_activities(key, unpause).await?;
+            let unpaused = existing(&store, key).await?.activities["activity"].clone();
+            assert_eq!(unpaused.pause_info, None, "{held:?} round {round}");
+
+            let reset = ResetActivitiesRequest {
+                target: target.clone(),
+                reset_heartbeat: false,
+                keep_paused: false,
+                jitter: None,
+                restore_original_options: false,
+                request: request.clone(),
+                now,
+            };
+            caller.reset_activities(key, reset).await?;
+            let reset = existing(&store, key).await?.activities["activity"].clone();
+            assert!(reset.stamp > unpaused.stamp, "{held:?} round {round}");
+        }
+        assert_eq!(
+            send(&caller, &call, Route::Signal, key).await?,
+            Some(true),
+            "{held:?}"
+        );
+        assert_eq!(signals(&store, key).await?, 1, "{held:?}");
     }
     Ok(())
 }

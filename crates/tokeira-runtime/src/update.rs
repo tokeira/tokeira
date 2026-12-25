@@ -9,10 +9,18 @@
 //! caller's connection lifetime, not durable state, determines how long
 //! the entry lives. When a run closes, `drain_for_run` aborts each waiter
 //! per v1.31.0's abort matrix (closing / continuing / accepted-closed)
-//! to all waiting callers so they don't hang indefinitely.
+//! to all waiting callers so they don't hang indefinitely. When a run's shard
+//! leaves this node, `clear_shard` answers them, because the next owner decides
+//! the update.
+//!
+//! An update the run took under an earlier owner has no entry here. The first
+//! caller to wait for it makes one from the run's state (`join`), so that every
+//! wait ends in the same ways and none reads the store to learn of a change. A
+//! workflow task start also makes one for each update that the task's history
+//! delivers (`send_by_event`).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -21,7 +29,9 @@ use tokeira_kernel::{
     UpdateProtocolBody, WorkflowCommand,
     limits::{self, UpdateLimits},
 };
-use tokeira_types::{ExecutionRef, LogicalTaskSeq, Payload, Payloads, RunKey, WorkflowTaskToken};
+use tokeira_types::{
+    ExecutionRef, LogicalTaskSeq, Payload, Payloads, RunKey, ShardId, WorkflowTaskToken,
+};
 use tokio::sync::oneshot;
 
 /// An update limit: v1.31.0's value, which only the Temporal functional
@@ -186,6 +196,14 @@ pub(crate) enum UpdateResolution {
     /// (`rejectUnprocessedUpdates`, workflow_task_completed_handler.go:213-262
     /// @ v1.31.0).
     RejectedUnprocessed,
+    /// This node let go of the update while the caller waited: the run's shard
+    /// left, or the call that was to admit the update failed. The caller of an
+    /// accepted update gets that stage, which history keeps. Any other caller
+    /// gets a retryable error, and its retry admits the update at the run's
+    /// owner (service/history/workflow/update/update.go:166-240 @ v1.32.0).
+    Cleared {
+        accepted: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -194,8 +212,93 @@ pub(crate) struct UpdateWaiter {
     pub tx: oneshot::Sender<UpdateResolution>,
 }
 
+/// One caller's end of its wait for an update.
+///
+/// Dropping it takes the caller off the update's entry. A wait can end in many
+/// ways, also with the caller's connection, and an entry made from the run's
+/// state may only last as long as someone waits on it.
+#[derive(Debug)]
+pub(crate) struct UpdateWait {
+    registry: UpdateRegistry,
+    run_key: RunKey,
+    update_id: String,
+    pub rx: oneshot::Receiver<UpdateResolution>,
+}
+
+impl Drop for UpdateWait {
+    fn drop(&mut self) {
+        self.rx.close();
+        self.registry.clear_waiter(self.run_key, &self.update_id);
+    }
+}
+
+/// The hold that an update command has on the entry registered for it, until its
+/// lane knows whether the run has the update.
+///
+/// Dropping it gives the entry up and tells the callers who attached in the
+/// meantime to ask again. It travels with the command, because the call that
+/// sent the command can end at any time: before the command reaches the lane,
+/// that ends the hold too, and after it the lane alone decides. An entry left
+/// behind would keep every later caller waiting for an update that no one admits.
+///
+/// v1.32.0 needs no such hold. It creates and admits an update under one hold of
+/// the workflow's lock, so no one can attach in between
+/// (service/history/api/updateworkflow/api.go:161-166 @ v1.32.0).
+#[derive(Debug)]
+pub(crate) struct Admission {
+    registry: UpdateRegistry,
+    run_key: RunKey,
+    update_id: String,
+    /// The entry's `admitted_seq`. The entry can go with its shard, and a retry
+    /// can make another under the same id, which isn't this command's.
+    admitted_seq: u64,
+    kept: bool,
+}
+
+impl Admission {
+    /// Leave the entry in place, for the run has the update now. The worker gets
+    /// the request from it, whether or not anyone still waits.
+    pub(crate) fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
+        let key = (self.run_key, std::mem::take(&mut self.update_id));
+        let mut inner = self.registry.inner.lock().expect("inner lock poisoned");
+        let given_up = match inner.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry)
+                if entry.get().admitted_seq == self.admitted_seq =>
+            {
+                entry.remove()
+            }
+            _ => return,
+        };
+        drop(inner);
+        self.registry.answer_cleared(given_up);
+    }
+}
+
+/// Whether a command was refused because the run already has the update, admitted
+/// or accepted. Its caller attaches to that update
+/// (`FindOrCreate`, service/history/workflow/update/registry.go:226-237 @ v1.32.0).
+pub(crate) fn is_duplicate_update(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::KernelRejected>(),
+        Some(crate::KernelRejected(
+            tokeira_kernel::Reject::DuplicateUpdateId(_)
+        ))
+    )
+}
+
 #[derive(Debug)]
 pub(crate) struct UpdateRegistryEntry {
+    /// The run's execution home, whose departure ends the entry.
+    home: ShardId,
     /// The request as admitted. The worker's message carries it whole, and
     /// the accepted event records it, so the worker and a replay see one
     /// request (`Update.Admit`, `Update.Send` and `onAcceptanceMsg`,
@@ -203,7 +306,13 @@ pub(crate) struct UpdateRegistryEntry {
     /// @ v1.32.0`). A later caller that names the same id attaches a waiter
     /// and leaves this request as it is, as v1.32.0's `Admit` returns early
     /// for an update it already holds (`update.go:320-326 @ v1.32.0`).
-    pub request: AdmittedUpdateRequest,
+    ///
+    /// `None` in an entry made from the run's state, which doesn't keep the
+    /// request. Such an update needs none: it is accepted, or its admitted
+    /// event delivers it (service/history/workflow/update/registry.go:189-218
+    /// @ v1.32.0). So no message to a worker comes from the entry, and it
+    /// doesn't count as a held request.
+    pub request: Option<AdmittedUpdateRequest>,
     pub waiters: Vec<UpdateWaiter>,
     /// A committed send survives worker failures and timeouts. Only a
     /// server abort returns a durable admission to the unsent state
@@ -236,6 +345,22 @@ pub(crate) struct UpdateRegistryEntry {
     pub admitted_seq: u64,
 }
 
+impl UpdateRegistryEntry {
+    /// An entry for an update that the run's state holds, without its request.
+    fn from_state(home: ShardId, accepted: bool, admitted_seq: u64) -> Self {
+        Self {
+            home,
+            request: None,
+            waiters: Vec::new(),
+            accepted,
+            sent: false,
+            delivery: None,
+            request_bytes: 0,
+            admitted_seq,
+        }
+    }
+}
+
 /// In-memory registry of waiting update callers.
 #[derive(Clone, Default, Debug)]
 pub struct UpdateRegistry {
@@ -257,40 +382,160 @@ impl UpdateRegistry {
     /// the update to the kernel) and `false` when it attached to an
     /// in-flight update — v1.31.0's `FindOrCreate` dedupe: every caller
     /// sharing an update id shares one update and one outcome
-    /// (registry.go:398-452 @ v1.31.0).
+    /// (registry.go:398-452 @ v1.31.0). `home` is the run's execution home.
+    ///
+    /// The entry stays when the admission fails, and the caller must then
+    /// [`abandon`](Self::abandon) it. That is enough for a run that the same
+    /// commit creates, to whose update no one else can attach.
+    /// [`Self::register_admission`] is for every other run.
     pub(crate) fn register(
         &self,
+        home: ShardId,
         run_key: RunKey,
         request: AdmittedUpdateRequest,
         request_bytes: u64,
         wait_policy: UpdateWaitPolicy,
         tx: oneshot::Sender<UpdateResolution>,
     ) -> bool {
+        self.find_or_create(home, run_key, request, request_bytes, wait_policy, tx)
+            .is_some()
+    }
+
+    /// [`Self::register`] for an update of a run that others can call. The hold
+    /// on a new entry goes with the command that is to admit the update.
+    pub(crate) fn register_admission(
+        &self,
+        home: ShardId,
+        run_key: RunKey,
+        request: AdmittedUpdateRequest,
+        request_bytes: u64,
+        wait_policy: UpdateWaitPolicy,
+        tx: oneshot::Sender<UpdateResolution>,
+    ) -> Option<Admission> {
+        let update_id = request.update_id.clone();
+        self.find_or_create(home, run_key, request, request_bytes, wait_policy, tx)
+            .map(|admitted_seq| Admission {
+                registry: self.clone(),
+                run_key,
+                update_id,
+                admitted_seq,
+                kept: false,
+            })
+    }
+
+    /// The `admitted_seq` of the entry, if this call made it.
+    fn find_or_create(
+        &self,
+        home: ShardId,
+        run_key: RunKey,
+        request: AdmittedUpdateRequest,
+        request_bytes: u64,
+        wait_policy: UpdateWaitPolicy,
+        tx: oneshot::Sender<UpdateResolution>,
+    ) -> Option<u64> {
+        let waiter = UpdateWaiter { wait_policy, tx };
         let mut inner = self.inner.lock().expect("inner lock poisoned");
         match inner.entry((run_key, request.update_id.clone())) {
             std::collections::hash_map::Entry::Occupied(mut occupied) => {
-                occupied
-                    .get_mut()
-                    .waiters
-                    .push(UpdateWaiter { wait_policy, tx });
-                false
+                let entry = occupied.get_mut();
+                entry.waiters.push(waiter);
+                // A caller registers because the run doesn't know the update.
+                // An entry made from the run's state just before is out of
+                // date then, and attaching to it would admit nothing. The
+                // caller brings the request, and the kernel decides.
+                let outdated = entry.request.is_none() && !entry.accepted;
+                outdated.then(|| {
+                    entry.request = Some(request);
+                    entry.request_bytes = request_bytes;
+                    entry.sent = false;
+                    entry.admitted_seq = self.next_admitted_seq();
+                    entry.admitted_seq
+                })
             }
             std::collections::hash_map::Entry::Vacant(vacant) => {
-                let admitted_seq = self
-                    .next_seq
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let admitted_seq = self.next_admitted_seq();
                 vacant.insert(UpdateRegistryEntry {
-                    request,
-                    waiters: vec![UpdateWaiter { wait_policy, tx }],
+                    home,
+                    request: Some(request),
+                    waiters: vec![waiter],
                     accepted: false,
                     sent: false,
                     delivery: None,
                     request_bytes,
                     admitted_seq,
                 });
-                true
+                Some(admitted_seq)
             }
         }
+    }
+
+    fn next_admitted_seq(&self) -> u64 {
+        self.next_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Open one caller's wait for an update: the end that an entry answers, and
+    /// the end that the caller waits on.
+    pub(crate) fn open_wait(
+        &self,
+        run_key: RunKey,
+        update_id: &str,
+    ) -> (oneshot::Sender<UpdateResolution>, UpdateWait) {
+        let (tx, rx) = oneshot::channel();
+        let wait = UpdateWait {
+            registry: self.clone(),
+            run_key,
+            update_id: update_id.to_owned(),
+            rx,
+        };
+        (tx, wait)
+    }
+
+    /// Attach a caller to the entry of an update that the run's state holds,
+    /// `accepted` or still admitted, and make the entry when there is none.
+    ///
+    /// v1.32.0 makes one for each such update when it loads the run
+    /// (service/history/workflow/update/registry.go:189-218 @ v1.32.0). Here
+    /// the entry is made for the caller, who alone needs it. The state may have
+    /// moved on since it was read, so the caller reads it again once it is
+    /// attached. The caller also holds the shard-owner lock, or the shard could
+    /// leave first and nothing would clear the entry.
+    pub(crate) fn join(
+        &self,
+        home: ShardId,
+        run_key: RunKey,
+        update_id: &str,
+        accepted: bool,
+        wait_policy: UpdateWaitPolicy,
+        tx: oneshot::Sender<UpdateResolution>,
+    ) {
+        let mut inner = self.inner.lock().expect("inner lock poisoned");
+        let entry = inner
+            .entry((run_key, update_id.to_owned()))
+            .or_insert_with(|| {
+                UpdateRegistryEntry::from_state(home, accepted, self.next_admitted_seq())
+            });
+        entry.accepted |= accepted;
+        entry.waiters.push(UpdateWaiter { wait_policy, tx });
+    }
+
+    /// Record that the run has accepted the update, for an entry made just
+    /// before the acceptance was committed: the lane told only the entries that
+    /// were there. Returns `false` when the update has no entry any more.
+    pub(crate) fn mark_accepted(&self, run_key: RunKey, update_id: &str) -> bool {
+        let mut inner = self.inner.lock().expect("inner lock poisoned");
+        let entry = inner.get_mut(&(run_key, update_id.to_owned()));
+        entry.map(|entry| entry.accepted = true).is_some()
+    }
+
+    /// Whether the update's entry was made from the run's state, so that only
+    /// the state's own changes end it.
+    pub(crate) fn made_from_state(&self, run_key: RunKey, update_id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("inner lock poisoned")
+            .get(&(run_key, update_id.to_owned()))
+            .is_some_and(|entry| entry.request.is_none())
     }
 
     /// The request sizes of the updates of `admitted`, a run's admitted and
@@ -316,15 +561,20 @@ impl UpdateRegistry {
 
     /// Drop waiters whose callers have gone away (their receiver was
     /// dropped, e.g. a soft-timeout return). Other callers sharing the
-    /// update keep waiting.
+    /// update keep waiting. An entry made from the run's state goes with its
+    /// last waiter. One that holds a request stays, because the worker still
+    /// needs the request, and so does one whose update a worker was sent, because
+    /// the worker's completion decides that update.
     pub(crate) fn clear_waiter(&self, run_key: RunKey, update_id: &str) {
-        if let Some(entry) = self
-            .inner
-            .lock()
-            .expect("inner lock poisoned")
-            .get_mut(&(run_key, update_id.to_string()))
+        let mut inner = self.inner.lock().expect("inner lock poisoned");
+        if let std::collections::hash_map::Entry::Occupied(mut occupied) =
+            inner.entry((run_key, update_id.to_string()))
         {
+            let entry = occupied.get_mut();
             entry.waiters.retain(|waiter| !waiter.tx.is_closed());
+            if entry.request.is_none() && !entry.sent && entry.waiters.is_empty() {
+                occupied.remove();
+            }
         }
     }
 
@@ -354,17 +604,20 @@ impl UpdateRegistry {
     /// a rejected completion aborts both (service/history/api/respondworkflowtaskfailed/api.go:110-139,
     /// service/history/timer_queue_active_task_executor.go:428-442 and
     /// service/history/api/respondworkflowtaskcompleted/api.go:486-515,782-792 @ v1.32.0).
+    ///
+    /// Returns whether the commit started a task. If so, the caller follows with
+    /// [`Self::send_by_event`], which needs the run's home to be held.
     pub(crate) fn commit_workflow_task(
         &self,
         state: &tokeira_kernel::WorkflowState,
         command: &tokeira_kernel::Command,
         prepared: Option<&[AdmittedUpdateRequest]>,
         heartbeat_timed_out: bool,
-    ) {
+    ) -> bool {
         let heartbeat = match command {
             tokeira_kernel::Command::WorkflowTaskCompletionFailed(_) => {
                 self.abort_sent_for_wft_failure(state.run_key);
-                return;
+                return false;
             }
             tokeira_kernel::Command::WorkflowTaskStarted(_) => false,
             // A start that hands its first task to a waiting poll starts that task in
@@ -413,25 +666,56 @@ impl UpdateRegistry {
                     );
                 }
                 if state.closed_at.is_some() {
-                    return;
+                    return false;
                 }
                 if !request.force_new_workflow_task {
                     self.reject_unprocessed(state.run_key);
                 }
                 request.force_new_workflow_task
             }
-            _ => return,
+            _ => return false,
         };
-        if let Some(task) = &state.pending_workflow_task
-            && let Some(started) = task.started_event_id
-        {
+        let started = state
+            .pending_workflow_task
+            .as_ref()
+            .and_then(|task| Some((task.logical_seq, task.started_event_id?, task.attempt)));
+        if let Some(task) = started {
             self.commit_task_start(
                 state.run_key,
-                (task.logical_seq, started, task.attempt),
+                task,
                 &state.admitted_updates,
                 prepared,
                 heartbeat,
             );
+        }
+        started.is_some()
+    }
+
+    /// Count each update of `by_event`, the run's history-admitted updates, as
+    /// sent with the task that has just started: the task's history delivers it.
+    /// A completion that ignores it then rejects it, as it does an update that a
+    /// message carried.
+    ///
+    /// v1.32.0 keeps such an update in its registry from the load of the run on,
+    /// and marks it sent at the next task start although it makes no message for
+    /// it (service/history/workflow/update/registry.go:189-204,
+    /// service/history/workflow/update/update.go:563-591 @ v1.32.0). Here the
+    /// entry is made at that start. The caller holds the shard-owner lock, as for
+    /// [`Self::join`].
+    pub(crate) fn send_by_event(
+        &self,
+        home: ShardId,
+        run_key: RunKey,
+        by_event: &BTreeSet<String>,
+    ) {
+        let mut inner = self.inner.lock().expect("inner lock poisoned");
+        for update_id in by_event {
+            inner
+                .entry((run_key, update_id.clone()))
+                .or_insert_with(|| {
+                    UpdateRegistryEntry::from_state(home, false, self.next_admitted_seq())
+                })
+                .sent = true;
         }
     }
 
@@ -448,6 +732,7 @@ impl UpdateRegistry {
         let WorkflowCommand::ProtocolMessage {
             body:
                 UpdateProtocolBody::Accepted { update_id, .. }
+                | UpdateProtocolBody::AcceptedWithoutMessageId { update_id, .. }
                 | UpdateProtocolBody::Completed { update_id, .. }
                 | UpdateProtocolBody::CompletedWithEmptyOutcome { update_id, .. }
                 | UpdateProtocolBody::ResponseWithoutOutcome { update_id, .. }
@@ -496,9 +781,11 @@ impl UpdateRegistry {
             let eligible = !entry.accepted
                 && admitted.contains(id)
                 && !(heartbeat && entry.sent)
-                && selected
-                    .as_ref()
-                    .is_none_or(|requests| requests.get(id.as_str()) == Some(&&entry.request));
+                && entry.request.as_ref().is_some_and(|request| {
+                    selected
+                        .as_ref()
+                        .is_none_or(|requests| requests.get(id.as_str()) == Some(&request))
+                });
             entry.delivery = eligible.then_some(task);
             entry.sent |= eligible;
         }
@@ -530,9 +817,9 @@ impl UpdateRegistry {
                         .delivery
                         .is_some_and(|actual| task.is_none_or(|expected| expected == actual))
             })
-            .map(|(_, entry)| {
+            .filter_map(|(_, entry)| {
                 entry.delivery = None;
-                (entry.admitted_seq, entry.request.clone())
+                Some((entry.admitted_seq, entry.request.clone()?))
             })
             .collect();
         // v1.31.0 delivers updates to the worker in admission order
@@ -553,7 +840,7 @@ impl UpdateRegistry {
         entries.sort_by_key(|(_, entry)| entry.admitted_seq);
         entries
             .into_iter()
-            .map(|(_, entry)| entry.request.clone())
+            .filter_map(|(_, entry)| entry.request.clone())
             .collect()
     }
 
@@ -705,11 +992,12 @@ impl UpdateRegistry {
         notified
     }
 
-    pub(crate) fn remove(&self, run_key: RunKey, update_id: &str) {
-        self.inner
-            .lock()
-            .expect("inner lock poisoned")
-            .remove(&(run_key, update_id.to_string()));
+    /// Give up the entry of an update that was to be admitted with its run's
+    /// start, when that start failed. An update of an existing run has an
+    /// [`Admission`], which gives up the entry also when the caller has gone.
+    pub(crate) fn abandon(&self, run_key: RunKey, update_id: &str) {
+        let waiters = self.take_entry_waiters(run_key, update_id);
+        self.resolve_waiters(waiters, UpdateResolution::Cleared { accepted: false });
     }
 
     /// Detach all waiters together so resolving a rejection cannot race a
@@ -775,6 +1063,37 @@ impl UpdateRegistry {
         count
     }
 
+    /// Forget the updates of every run at `home`, and answer their callers at
+    /// once, because the shard leaves this node or is taken anew.
+    ///
+    /// Another owner may decide these updates in the meantime. An entry kept
+    /// across its turn would still call the update sent and undecided, so the
+    /// next completion here would tell the caller that an update already
+    /// applied was rejected. v1.32.0 clears the registry of each run when its
+    /// shard unloads (service/history/shard/context_impl.go:1486-1488,
+    /// service/history/workflow/context.go:145-157,
+    /// service/history/workflow/update/registry.go:360-365 @ v1.32.0).
+    pub(crate) fn clear_shard(&self, home: ShardId) {
+        let cleared: Vec<_> = self
+            .inner
+            .lock()
+            .expect("inner lock poisoned")
+            .extract_if(|_, entry| entry.home == home)
+            .collect();
+        for (_, entry) in cleared {
+            self.answer_cleared(entry);
+        }
+    }
+
+    /// Answer the callers of an entry that this node has let go of. An update can
+    /// be accepted although a command to admit it failed: another owner took it.
+    fn answer_cleared(&self, entry: UpdateRegistryEntry) {
+        let resolution = UpdateResolution::Cleared {
+            accepted: entry.accepted,
+        };
+        self.resolve_waiters(entry.waiters, resolution);
+    }
+
     /// The admitted request the registry holds for an update, left in place.
     pub fn peek_update_info(
         &self,
@@ -785,10 +1104,22 @@ impl UpdateRegistry {
             .lock()
             .expect("inner lock poisoned")
             .get(&(run_key, update_id.to_string()))
-            .map(|entry| entry.request.clone())
+            .and_then(|entry| entry.request.clone())
     }
 
+    /// Whether this node holds the request of the update, without which an
+    /// admitted update can't reach the worker.
     pub fn contains_registered_update(&self, run_key: RunKey, update_id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("inner lock poisoned")
+            .get(&(run_key, update_id.to_string()))
+            .is_some_and(|entry| entry.request.is_some())
+    }
+
+    /// Whether the update has an entry of either kind.
+    #[cfg(test)]
+    pub(crate) fn contains(&self, run_key: RunKey, update_id: &str) -> bool {
         self.inner
             .lock()
             .expect("inner lock poisoned")
@@ -796,11 +1127,25 @@ impl UpdateRegistry {
     }
 
     #[cfg(test)]
-    pub(crate) fn contains(&self, run_key: RunKey, update_id: &str) -> bool {
+    pub(crate) fn is_accepted(&self, run_key: RunKey, update_id: &str) -> bool {
         self.inner
             .lock()
             .expect("inner lock poisoned")
-            .contains_key(&(run_key, update_id.to_string()))
+            .get(&(run_key, update_id.to_string()))
+            .is_some_and(|entry| entry.accepted)
+    }
+
+    /// How many callers still listen for the update's outcome.
+    #[cfg(test)]
+    pub(crate) fn waiting_callers(&self, run_key: RunKey, update_id: &str) -> usize {
+        self.inner
+            .lock()
+            .expect("inner lock poisoned")
+            .get(&(run_key, update_id.to_string()))
+            .map_or(0, |entry| {
+                let waiters = entry.waiters.iter();
+                waiters.filter(|waiter| !waiter.tx.is_closed()).count()
+            })
     }
 }
 
@@ -841,6 +1186,7 @@ mod tests {
         let run = RunKey::new();
         let (tx, _rx) = oneshot::channel();
         registry.register(
+            ShardId(0),
             run,
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "first".into(),
@@ -857,6 +1203,7 @@ mod tests {
         let prepared = registry.snapshot_pending_updates(run);
         let (tx, _rx) = oneshot::channel();
         registry.register(
+            ShardId(0),
             run,
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "second".into(),
@@ -908,6 +1255,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
 
         registry.register(
+            ShardId(0),
             run_key,
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "update-1".into(),
@@ -950,6 +1298,7 @@ mod tests {
         let (tx, _rx) = oneshot::channel();
 
         registry.register(
+            ShardId(0),
             run_key,
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "update-1".into(),
@@ -998,6 +1347,7 @@ mod tests {
         let (tx2, rx2) = oneshot::channel();
 
         registry.register(
+            ShardId(0),
             run_key,
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "update-1".into(),
@@ -1012,6 +1362,7 @@ mod tests {
             tx1,
         );
         registry.register(
+            ShardId(0),
             run_key,
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "update-2".into(),
@@ -1303,6 +1654,7 @@ mod tests {
                     let uid = format!("upd-{i}");
                     let (tx, rx) = oneshot::channel();
                     registry.register(
+                        ShardId(0),
                         run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.clone(), update_name: format!("name-{i}"), input: Some(Payloads::default()), header: None, identity: format!("worker-{i}"), ..Default::default() },
                         0,
                         UpdateWaitPolicy::Completed,
@@ -1511,6 +1863,7 @@ mod tests {
                     let uid = format!("upd-{i}");
                     let (tx, rx) = oneshot::channel();
                     registry.register(
+                        ShardId(0),
                         run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.clone(), update_name: format!("name-{i}"), input: Some(Payloads::default()), header: None, identity: format!("worker-{i}"), ..Default::default() },
                         0,
                         UpdateWaitPolicy::Completed,
@@ -1578,6 +1931,7 @@ mod tests {
                     let uid = format!("upd-{i}");
                     let (tx, rx) = oneshot::channel();
                     registry.register(
+                        ShardId(0),
                         run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.clone(), update_name: format!("name-{i}"), input: Some(Payloads::default()), header: None, identity: format!("worker-{i}"), ..Default::default() },
                         0,
                         UpdateWaitPolicy::Completed,
@@ -1614,7 +1968,7 @@ mod tests {
     // Feature: runtime-update-lifecycle
     // **Validates: Requirements 2.3**
     //
-    // After completion, rejection, remove (timeout), or
+    // After completion, rejection, a failed admission, or
     // drain (run close), the registry is empty for that
     // entry.
     proptest! {
@@ -1631,6 +1985,7 @@ mod tests {
             let uid = "cleanup-test";
             let (tx, rx) = oneshot::channel();
             registry.register(
+                ShardId(0),
                 run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.into(), update_name: "name".into(), input: Some(Payloads::default()), header: None, identity: "worker".into(), ..Default::default() },
                 0,
                 UpdateWaitPolicy::Completed,
@@ -1677,12 +2032,15 @@ mod tests {
                     prop_assert!(is_rejected);
                 }
                 2 => {
-                    // Timeout (remove)
-                    registry.remove(run_key, uid);
-                    // rx should error (sender dropped)
-                    prop_assert!(
-                        rx.blocking_recv().is_err()
+                    // Failed admission
+                    registry.abandon(run_key, uid);
+                    let got =
+                        rx.blocking_recv().unwrap();
+                    let is_cleared = matches!(
+                        got,
+                        UpdateResolution::Cleared { accepted: false }
                     );
+                    prop_assert!(is_cleared);
                 }
                 _ => {
                     // Run close (drain)
@@ -1755,6 +2113,125 @@ mod tests {
                     failure,
                 })
             );
+        }
+    }
+
+    // An entry made from the run's state never reaches a worker and is no held
+    // request, and it lasts until its last caller stops waiting.
+    #[tokio::test]
+    async fn an_entry_made_from_the_runs_state_only_serves_its_callers() {
+        let registry = UpdateRegistry::new();
+        let (home, run_key) = (ShardId(0), RunKey::new());
+        let admitted = HashSet::from(["update".to_string()]);
+        let mut waits = Vec::new();
+        for _ in 0..2 {
+            let (tx, wait) = registry.open_wait(run_key, "update");
+            registry.join(
+                home,
+                run_key,
+                "update",
+                false,
+                UpdateWaitPolicy::Completed,
+                tx,
+            );
+            waits.push(wait);
+        }
+        assert!(registry.made_from_state(run_key, "update"));
+        assert!(!registry.contains_registered_update(run_key, "update"));
+        assert_eq!(registry.held_request_bytes(run_key, &admitted, ""), 0);
+        assert!(registry.snapshot_pending_updates(run_key).is_empty());
+        registry.commit_task_start(run_key, (LogicalTaskSeq(1), 3, 1), &admitted, None, false);
+        assert!(registry.drain_pending_updates(run_key, None).is_empty());
+        assert!(registry.sent_update_ids(run_key).is_empty());
+
+        waits.pop();
+        assert!(registry.contains(run_key, "update"));
+        assert!(registry.mark_accepted(run_key, "update"));
+        registry.clear_shard(home);
+        let answer = (&mut waits[0].rx).await.unwrap();
+        assert!(
+            matches!(answer, UpdateResolution::Cleared { accepted: true }),
+            "{answer:?}"
+        );
+        assert!(!registry.mark_accepted(run_key, "update"));
+
+        let (tx, wait) = registry.open_wait(run_key, "update");
+        registry.join(
+            home,
+            run_key,
+            "update",
+            true,
+            UpdateWaitPolicy::Completed,
+            tx,
+        );
+        drop(wait);
+        assert!(!registry.contains(run_key, "update"));
+    }
+
+    // A command that fails after its entry has gone with the shard leaves alone the
+    // entry that a retry has made under the same id since.
+    #[test]
+    fn a_failed_admission_gives_up_only_its_own_entry() {
+        let registry = UpdateRegistry::new();
+        let (home, run_key) = (ShardId(0), RunKey::new());
+        let admit = || {
+            let request = AdmittedUpdateRequest::new(
+                "update".to_string(),
+                "handler".to_string(),
+                Payloads::default(),
+            );
+            let (tx, rx) = oneshot::channel();
+            let policy = UpdateWaitPolicy::Completed;
+            let admission = registry.register_admission(home, run_key, request, 0, policy, tx);
+            (admission.expect("a new entry"), rx)
+        };
+        let (first, _) = admit();
+        registry.clear_shard(home);
+        let (second, mut waiting) = admit();
+        drop(first);
+        assert!(registry.contains_registered_update(run_key, "update"));
+        assert!(waiting.try_recv().is_err());
+        drop(second);
+        assert!(!registry.contains(run_key, "update"));
+        let answer = waiting.try_recv().unwrap();
+        assert!(
+            matches!(answer, UpdateResolution::Cleared { accepted: false }),
+            "{answer:?}"
+        );
+    }
+
+    // A caller that is to admit an update isn't kept from it by an entry made
+    // from an older state of the run, unless the run has accepted the update.
+    #[test]
+    fn a_new_admission_takes_over_an_outdated_entry() {
+        for accepted in [false, true] {
+            let registry = UpdateRegistry::new();
+            let (home, run_key) = (ShardId(0), RunKey::new());
+            let (tx, _earlier) = registry.open_wait(run_key, "update");
+            registry.join(
+                home,
+                run_key,
+                "update",
+                accepted,
+                UpdateWaitPolicy::Completed,
+                tx,
+            );
+            let request = AdmittedUpdateRequest::new(
+                "update".to_string(),
+                "handler".to_string(),
+                Payloads::default(),
+            );
+            let (tx, _admitting) = registry.open_wait(run_key, "update");
+            let admits =
+                registry.register(home, run_key, request, 7, UpdateWaitPolicy::Completed, tx);
+            assert_eq!(admits, !accepted);
+            assert_eq!(
+                registry.contains_registered_update(run_key, "update"),
+                !accepted
+            );
+            let admitted = HashSet::from(["update".to_string()]);
+            let held = registry.held_request_bytes(run_key, &admitted, "");
+            assert_eq!(held, if accepted { 0 } else { 7 });
         }
     }
 

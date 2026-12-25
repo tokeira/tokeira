@@ -9,9 +9,10 @@
 //! The barrier-release condition: a buffered query with `required_barrier = B`
 //! is released when the transport calls `drain_satisfied(run_key, observable)`
 //! with `observable >= B`. In practice this happens after a WFT completion
-//! commits and the run's `last_event_id` advances past the barrier. Queries
-//! whose barrier is still ahead of the observable watermark stay buffered
-//! until the next completion cycle.
+//! commits and the run's `last_event_id` advances past the barrier, and when a
+//! lost WFT is dropped without a successor. Queries whose barrier is still
+//! ahead of the observable watermark stay buffered until the next completion
+//! cycle.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -162,6 +163,17 @@ impl BufferedQueryRegistry {
             inner.remove(&run_key);
         }
         removed
+    }
+
+    /// Whether the query is still here and its caller still waits for it.
+    pub fn is_waiting(&self, run_key: RunKey, query_id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("buffered query registry poisoned")
+            .get(&run_key)
+            .into_iter()
+            .flatten()
+            .any(|query| query.query_id == query_id && !query.response_tx.is_closed())
     }
 
     pub fn has_buffered(&self, run_key: RunKey) -> bool {

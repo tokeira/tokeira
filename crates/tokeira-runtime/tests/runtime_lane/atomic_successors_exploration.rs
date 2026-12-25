@@ -43,6 +43,8 @@ use tracing::instrument::WithSubscriber;
 
 use super::{applied_state, queue, retryable_app_failure, start_request};
 
+#[path = "deleted_runs.rs"]
+mod deleted_runs;
 #[path = "lost_creates.rs"]
 mod lost_creates;
 #[path = "replacements.rs"]
@@ -381,7 +383,10 @@ impl std::fmt::Debug for CreateRace {
 
 /// Another caller's writes just before the store answers one read.
 struct ReadRace {
-    before: &'static str,
+    /// The method that reads, or `None` for all of them.
+    before: Option<&'static str>,
+    /// How many such reads go by first.
+    after: usize,
     then: Step,
 }
 
@@ -389,6 +394,7 @@ impl std::fmt::Debug for ReadRace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReadRace")
             .field("before", &self.before)
+            .field("after", &self.after)
             .finish_non_exhaustive()
     }
 }
@@ -408,6 +414,10 @@ struct ExplorationRepo {
     /// The reads of runs, histories and request records, and the commits, in order.
     calls: Mutex<Vec<&'static str>>,
     read_race: Mutex<Option<ReadRace>>,
+    /// Held while the writes of [`Self::race_any_read`] run. The runtime reads in the
+    /// background too, so such a read can start them; the call's own reads then wait
+    /// and never see them half done.
+    reads: tokio::sync::Mutex<()>,
     /// The next commit is applied and its answer lost.
     lose_answer: AtomicBool,
 }
@@ -420,24 +430,43 @@ impl ExplorationRepo {
         then: impl Future<Output = Result<()>> + Send + 'static,
     ) {
         *self.read_race.lock().expect("read-race lock poisoned") = Some(ReadRace {
-            before,
+            before: Some(before),
+            after: 0,
+            then: Box::pin(then),
+        });
+    }
+
+    /// Run `then` just before the store answers the read that follows `after`
+    /// others, whatever it reads.
+    fn race_any_read(&self, after: usize, then: impl Future<Output = Result<()>> + Send + 'static) {
+        *self.read_race.lock().expect("read-race lock poisoned") = Some(ReadRace {
+            before: None,
+            after,
             then: Box::pin(then),
         });
     }
 
     async fn reading(&self, method: &'static str) -> Result<()> {
+        let alone = self.reads.lock().await;
         self.calls
             .lock()
             .expect("call log lock poisoned")
             .push(method);
         let race = {
             let mut race = self.read_race.lock().expect("read-race lock poisoned");
-            if race.as_ref().is_some_and(|race| race.before == method) {
-                race.take()
-            } else {
-                None
+            match race.as_mut() {
+                Some(next) if next.before.is_some_and(|before| before != method) => None,
+                Some(next) if next.after > 0 => {
+                    next.after -= 1;
+                    None
+                }
+                _ => race.take(),
             }
         };
+        // The writes of a race before one named read may read this store themselves.
+        if race.as_ref().is_none_or(|race| race.before.is_some()) {
+            drop(alone);
+        }
         match race {
             Some(race) => race.then.await,
             None => Ok(()),
@@ -844,6 +873,7 @@ impl RunRepository for ExplorationRepo {
     }
 
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
+        self.reading("resolve_execution").await?;
         self.inner.resolve_execution(execution).await
     }
 
@@ -914,6 +944,7 @@ impl RunRepository for ExplorationRepo {
         run_key: RunKey,
         event_id: i64,
     ) -> Result<Option<HistoryEvent>> {
+        self.reading("read_history_event").await?;
         self.inner.read_history_event(run_key, event_id).await
     }
 

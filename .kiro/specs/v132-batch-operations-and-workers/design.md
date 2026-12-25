@@ -45,7 +45,8 @@ choices affect the following answers and timings.
   to finish. The caller needs the result of the fenced transition to distinguish
   a committed effect from a refusal before deciding to retry the item. A call to
   another node ends at the deadline, because that node may never answer. The next
-  attempt carries the same request ID, so it applies nothing twice.
+  attempt carries the same request ID, and "A repeated call" below says what it does
+  if the first one was carried out.
 - **Retry delays.** Temporal uses the Go SDK for terminate and cancel
   (`service/worker/batcher/activities.go:681-688 @ v1.32.0`). The SDK varies the
   delay by up to 20% in either direction (`internal/common/retry/interceptor.go:32,92,122-128`
@@ -173,9 +174,24 @@ Every attempt for one item reuses one request ID, on every node that makes one
 ID, `reset`, the workflow ID and the run ID, as the batcher derives them
 (`service/worker/batcher/activities.go:605-615, 698-699, 740-744 @ v1.32.0`). The other
 operations carry no ID in `1.32.0`. Tokeira derives one for them from the batch's
-incarnation instead of its job ID. A page that is worked again after a restart then
-applies nothing twice, while a new job that reuses a deleted job's ID still applies its
-operation.
+incarnation instead of its job ID, so a new job that reuses a deleted job's ID shares
+none with it.
+
+**A repeated call.** A call is made again when the answer to the first was lost, or when
+another node works its page again. What the run then does depends on the operation:
+
+| Operation | The second call |
+|---|---|
+| signal, reset | is applied once, because the run knows the request ID |
+| terminate, cancel, delete | finds the run closed, asked to cancel, or gone, and changes nothing |
+| update of a workflow's options | sets the same options, and writes no event if they are still set |
+| update of activity options | sets the same options again |
+| unpause of activities | unpauses those that somebody paused in between |
+| reset of activities | puts them back to their first attempt again |
+
+The last four are carried out whatever their request ID, as in `1.32.0`, whose batcher
+sends them without one (`service/worker/batcher/activities.go:753-840 @ v1.32.0`).
+
 `ITEM_RETRY_LIMIT = 50` carries a comment citing `service/worker/batcher/workflow.go:24,
 339-342 @ v1.32.0`, and explains that a public start never overrides it, so it is a
 ground-truth constant, not configuration.
@@ -257,8 +273,8 @@ the record even if it doesn't know yet.
 
 A machine that is suspended may not count the time it slept, and then sends on for a
 moment after it wakes. The owner of a workflow refuses a call that names the old lease.
-A target that both nodes send gets the same request ID from both, or is already closed
-or changed as asked, so its run applies the operation once.
+A target that both nodes send gets the same request ID from both, and the second call does
+what a repeated call does.
 
 Beside the renewals the node reads the row once a second. If the batch was stopped or
 deleted, or is no longer its own, everything it does for the batch ends. A stop that

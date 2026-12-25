@@ -26,7 +26,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicI64, AtomicU8, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -36,8 +36,9 @@ use time::OffsetDateTime;
 use tokeira_auth::{AuthPrincipal, Claims};
 use tokeira_clock::Clock;
 use tokeira_edge::{
-    Action, EdgeContext, EdgeError, EdgeInterceptors, EdgeResult, InMemoryNamespaceCache,
-    NamespaceCache, ResolvedNamespace, RoutingCache, WorkflowService,
+    Action, CacheBackedRouter, EdgeContext, EdgeError, EdgeInterceptors, EdgeResult, EdgeRouter,
+    InMemoryNamespaceCache, NamespaceCache, ResolvedNamespace, RouteTarget, RoutingCache,
+    WorkflowService,
     grpc::{
         runtime_adapter::RuntimeAdapter,
         version_pollers::RemotePollRecords,
@@ -63,9 +64,9 @@ use tokeira_runtime::{
 };
 use tokeira_storage::{InMemoryStore, RunRepository};
 use tokeira_types::{
-    BundleOwner, IncarnationId, NodeEndpoint, PlacementConfig, QueueKey, RoutingSnapshot, RunKey,
-    ShardEpoch, ShardId, TaskKind, bundle_for_partition, execution_home_bundle,
-    workflow_queue_partition,
+    BundleOwner, IncarnationId, NamespaceId, NodeEndpoint, PlacementConfig, QueueKey,
+    RoutingSnapshot, RunKey, ShardEpoch, ShardId, TaskKind, bundle_for_partition,
+    execution_home_bundle, workflow_queue_partition,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -121,6 +122,36 @@ impl Authenticator for WorkerPolicy {
             return Err(EdgeError::Unauthorized("wrong namespace".into()));
         }
         Ok(None)
+    }
+}
+
+/// Routes worker replies as production does once [`Node::route_replies`] names
+/// the node; until then every call stays on the node it reached. Polls always
+/// stay, so a test chooses the node that parks them.
+#[derive(Debug, Default)]
+struct ReplyRouter(OnceLock<CacheBackedRouter>);
+#[async_trait]
+impl EdgeRouter for ReplyRouter {
+    fn routes_locally(&self) -> bool {
+        self.0.get().is_none()
+    }
+    async fn route_workflow(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &str,
+    ) -> EdgeResult<RouteTarget> {
+        match self.0.get() {
+            Some(router) => router.route_workflow(namespace_id, workflow_id).await,
+            None => Ok(RouteTarget::Local),
+        }
+    }
+    async fn route_task_queue(
+        &self,
+        _: NamespaceId,
+        _: &str,
+        _: TaskKind,
+    ) -> EdgeResult<RouteTarget> {
+        Ok(RouteTarget::Local)
     }
 }
 
@@ -408,6 +439,7 @@ pub(super) struct Node<R: RunRepository + 'static> {
     pub(super) start_faults: Arc<Faults>,
     pub(super) starts: Arc<Mutex<Vec<wire::StartActivityTaskRequest>>>,
     pub(super) activity_receipts: mpsc::UnboundedReceiver<ActivityReceipt>,
+    replies: Arc<ReplyRouter>,
 }
 impl<R: RunRepository + 'static> fmt::Debug for Node<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -533,6 +565,7 @@ async fn node_with_activity<R: RunRepository + 'static>(
         EdgeInterceptors::configured(namespaces.clone(), policy.clone(), false)
             .with_clock(runtime.clock().clone()),
     );
+    let replies = Arc::new(ReplyRouter::default());
     let workflow = WorkflowService::new_with_buffered_queries_and_history_wait_registry(
         Arc::new(RuntimeAdapter::new(runtime.clone())),
         Arc::new(tokeira_edge::InMemoryExecutionResolver::new()),
@@ -546,7 +579,7 @@ async fn node_with_activity<R: RunRepository + 'static>(
         runtime.buffered_queries(),
         runtime.broker(),
         tokeira_edge::LongPollGate::new(None),
-        Arc::new(tokeira_edge::LocalOnlyRouter),
+        replies.clone(),
         tokeira_edge::HistoryWaitRegistry::default(),
     )
     .with_peer_poll_records(Some(Arc::new(poll_records)));
@@ -631,9 +664,20 @@ async fn node_with_activity<R: RunRepository + 'static>(
         cancel,
         server,
         receipts: receive,
+        replies,
     }
 }
 impl<R: RunRepository + 'static> Node<R> {
+    /// Send worker replies for runs of other nodes to their owners, as the node
+    /// at `index` of the placements that [`route`] installs.
+    pub(super) fn route_replies(&self, index: usize) {
+        let node_id = IncarnationId(uuid::Uuid::from_u128(index as u128 + 1));
+        self.replies
+            .0
+            .set(CacheBackedRouter::new(self.cache.clone(), node_id))
+            .expect("the node is named once");
+    }
+
     pub(super) async fn activity_receipt(&mut self) -> ActivityReceipt {
         tokio::time::timeout(Duration::from_secs(3), self.activity_receipts.recv())
             .await

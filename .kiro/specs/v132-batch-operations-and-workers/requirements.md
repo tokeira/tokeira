@@ -355,12 +355,15 @@ transient reason, so that a short spell of load does not mark items failed.
    (`service/worker/batcher/activities.go:640-668 @ v1.31.0`); the observable counts are
    the same.
 8. EVERY attempt for one Batch_Item SHALL carry the same request ID, on whichever node it
-   is made, and one that no other batch job uses. A retry after an attempt whose outcome
-   was lost then applies nothing twice, and two batch jobs signalling the same run both
-   deliver. A signal's and a reset's IDs are those `1.32.0` derives from the job ID
+   is made, and one that no other batch job uses, so two batch jobs signalling the same run
+   both deliver. A signal's and a reset's IDs are those `1.32.0` derives from the job ID
    (`activities.go:608-615, 698-699, 743-744 @ v1.32.0`;
-   `tests/workflow_api_batch_signal_test.go:56-85`). `1.32.0` gives the other operations
-   none.
+   `tests/workflow_api_batch_signal_test.go:56-85`). WHEN an attempt follows one that was
+   carried out but whose answer was lost, a signal or a reset SHALL be applied once, and a
+   terminate, a cancel or a delete finds nothing left to do. A change to a workflow's
+   options or to its activities SHALL be carried out again, as `1.32.0` does, which sends
+   it without an ID (`activities.go:753-840 @ v1.32.0`). Example: an unpause is sent, its
+   answer is lost, somebody pauses the activity again, and the second attempt unpauses it.
 9. WHEN one attempt's call is refused with an answer its `1.32.0` client retries, THE
    batch SHALL retry that call inside the same attempt, as that client retries it, with fixed
    delays and no configuration. The deadline for retries is 30 seconds. A call in flight

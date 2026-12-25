@@ -671,7 +671,7 @@ All new endpoints follow the existing `EdgeError` pattern:
 | Delete target absent before admission | `WorkflowNotFound` | `NOT_FOUND` |
 | Delete target disappears after edge resolution | runtime `WorkflowDeletionNotFound`, mapped with the original request identity | `NOT_FOUND` |
 | Delete storage sequence conflict | `DeleteRunResult::Conflict`; runtime reloads and retries the same run, then `Internal` on exhaustion | `INTERNAL` only if retries exhaust |
-| Delete loses shard ownership | `NotShardOwner` | `ABORTED` |
+| Delete loses shard ownership | `NotShardOwner` | `UNAVAILABLE` |
 | Synchronous visibility tombstone apply fails | `Internal`; durable tombstone remains in the projection log for replay | `INTERNAL` |
 | Namespace already exists | New: `NamespaceAlreadyExists(String)` | `ALREADY_EXISTS` |
 | Invalid namespace name | `BadRequest` | `INVALID_ARGUMENT` |

@@ -2,21 +2,32 @@
 //!
 //! When the broker dispatches a task it embeds a token containing the run key,
 //! sequence, attempt, and shard epoch. The worker echoes this token back on
-//! completion. The server validates every field to prevent stale completions
-//! caused by retries, failover, or delayed network delivery.
+//! completion. The run's stored state decides whether the token still names its
+//! current, started task, so a completion delayed past a retry, a timeout or
+//! another answer is refused.
+//!
+//! The shard epoch takes no part in that decision. The run's shard can move to
+//! another node while a worker holds the task, and v1.32.0 accepts the reply
+//! there. An epoch newer than the one a node holds its lease at only shows that
+//! node that it no longer owns the shard, as the shard clock in v1.32.0's tokens
+//! does (service/history/api/consistency_checker.go:201-226 @ v1.32.0). It then
+//! asks the worker to send the reply again. 0.9.1 reads the field too: both
+//! releases serve one store during an upgrade, and each gets the tokens the
+//! other issued.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{LogicalTaskSeq, RunKey, ShardEpoch};
 
 /// Opaque token that binds a workflow task to a specific
-/// run, sequence, attempt, and shard epoch.
+/// run, sequence, started event, and attempt.
 ///
 /// Workflow-task tokens carry enough information for the
-/// server to reject stale completions after retries,
-/// failover, or delayed network delivery. When a worker
-/// completes a workflow task it echoes this token back; the
-/// runtime validates every field before accepting the result.
+/// server to reject stale completions after retries or
+/// delayed network delivery. When a worker completes a
+/// workflow task, or reports that it failed, it echoes this
+/// token back; the reply is accepted only for the run's
+/// started task of this sequence, started event, and attempt.
 ///
 /// See `docs/architecture/010-history-as-authority.md` for
 /// the fencing model that relies on these tokens.
@@ -33,14 +44,14 @@ pub struct WorkflowTaskToken {
     /// One-based attempt counter for this task. Incremented
     /// on each retry of the same logical task.
     pub attempt: u32,
-    /// Shard epoch at the time the task was dispatched. A
-    /// completion carrying a stale epoch is rejected after
-    /// shard failover.
+    /// Shard epoch at the time the task was dispatched. It never
+    /// decides whether the token still names its task (see the
+    /// module documentation).
     pub shard_epoch: ShardEpoch,
 }
 
 /// Opaque token that binds an activity task to a specific
-/// run, activity, attempt, and shard epoch.
+/// run, activity, scheduled event, and attempt.
 ///
 /// Analogous to [`WorkflowTaskToken`] but for activity tasks.
 /// The runtime validates this token when an activity reports
@@ -56,7 +67,9 @@ pub struct ActivityTaskToken {
     pub schedule_event_id: i64,
     /// One-based attempt counter. Incremented on each retry.
     pub attempt: u32,
-    /// Shard epoch at the time the task was dispatched.
+    /// Shard epoch at the time the task was dispatched. It never
+    /// decides whether the token still names its task (see the
+    /// module documentation).
     pub shard_epoch: ShardEpoch,
 }
 

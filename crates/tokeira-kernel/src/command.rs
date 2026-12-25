@@ -178,6 +178,23 @@ pub enum Command {
         /// Runtime observation time for the fenced transition.
         now: OffsetDateTime,
     },
+    /// Forget a speculative workflow task that a worker got from an owner of the
+    /// run which has since gone, and record nothing.
+    ///
+    /// v1.32.0 keeps a speculative task only in memory, so the next owner has no
+    /// task for the worker's completion and answers not found
+    /// (`service/history/api/respondworkflowtaskcompleted/api.go:201-212 @
+    /// v1.32.0`). The run's state here keeps the task, and a completion that the
+    /// kernel can take is taken. One that it refuses must not fail the task,
+    /// because that would record a task which v1.32.0 no longer knows. Only the
+    /// runtime can tell which owner handed the task out, so it sends this command
+    /// after such a refusal.
+    ForgetLostWorkflowTask {
+        /// The completion's token, which must still name the run's started task.
+        token: WorkflowTaskToken,
+        /// Runtime observation time for the fenced transition.
+        now: OffsetDateTime,
+    },
 }
 
 /// Source-event fields needed on external resolution history, hydrated by runtime
@@ -1028,7 +1045,7 @@ pub struct UpdateActivityOptionsRequest {
     /// Concrete retry eligibility times computed by the runtime for scheduled
     /// matches whose timers must be regenerated.
     pub reschedule_at: BTreeMap<String, OffsetDateTime>,
-    /// Caller-supplied request context for dedupe and tracing.
+    /// Caller-supplied request context for tracing. Its request ID is not recorded.
     pub request: RequestContext,
     /// Wall-clock time the command was accepted.
     pub now: OffsetDateTime,
@@ -1278,7 +1295,7 @@ pub struct PauseActivityRequest {
     pub identity: String,
     /// Human-readable reason for the pause.
     pub reason: String,
-    /// Caller-supplied request context for dedupe and tracing.
+    /// Caller-supplied request context for tracing. Its request ID is not recorded.
     pub request: RequestContext,
     /// Wall-clock time the command was accepted.
     pub now: OffsetDateTime,
@@ -1299,7 +1316,7 @@ pub struct UnpauseActivityRequest {
     /// Runtime-selected time at which scheduled matches become eligible for
     /// dispatch. Supplying the concrete time keeps jitter outside the kernel.
     pub dispatch_at: OffsetDateTime,
-    /// Caller-supplied request context for dedupe and tracing.
+    /// Caller-supplied request context for tracing. Its request ID is not recorded.
     pub request: RequestContext,
     /// Wall-clock time the command was accepted.
     pub now: OffsetDateTime,
@@ -1322,7 +1339,7 @@ pub struct ResetActivityRequest {
     pub original_options: BTreeMap<String, ActivityOriginalOptions>,
     /// Whether every selected activity must restore the options above.
     pub restore_original_options: bool,
-    /// Caller-supplied request context for dedupe and tracing.
+    /// Caller-supplied request context for tracing. Its request ID is not recorded.
     pub request: RequestContext,
     /// Wall-clock time the command was accepted.
     pub now: OffsetDateTime,
@@ -2577,6 +2594,20 @@ pub enum UpdateProtocolBody {
         identity: String,
         /// As [`Self::Completed`]'s `meta_update_id`.
         meta_update_id: Option<String>,
+    },
+    /// An acceptance with no `accepted_request_message_id`. The kernel makes the
+    /// checks that an [`Self::Accepted`] gets, then fails the workflow task,
+    /// because v1.32.0 checks that ID last (`validateAcceptanceMsg`,
+    /// `service/history/workflow/update/validation.go:73-79 @ v1.32.0`). The
+    /// accepted event names the message by the update's ID, so the kernel has no
+    /// other use for the worker's.
+    AcceptedWithoutMessageId {
+        update_id: String,
+        /// Whether the owner's update registry holds the request, or the
+        /// acceptance echoed it.
+        has_request: bool,
+        /// As [`Self::Accepted`]'s `sequencing_event_id`.
+        sequencing_event_id: i64,
     },
 }
 

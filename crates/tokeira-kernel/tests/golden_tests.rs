@@ -3033,7 +3033,7 @@ fn update_activity_options_happy_path() {
         )
         .unwrap();
     assert!(transition.history_events.is_empty());
-    assert_eq!(transition.request_dedupe_ops.len(), 1);
+    assert!(transition.request_dedupe_ops.is_empty());
     assert!(
         matches!(&transition.activity_ops[0], ActivityOp::Upsert(ActivityState { stamp: 1, task_queue, .. }) if *task_queue == TaskQueueName("activity-updated".into()))
     );
@@ -3714,7 +3714,7 @@ mod activity_controls {
                     }
                 };
                 let applied = kernel().apply(LoadedRun::Existing(state),command).unwrap();
-                if step <= 2 { prop_assert!(applied.request_dedupe_ops.is_empty()); }
+                prop_assert!(applied.request_dedupe_ops.is_empty());
                 state = applied.next_state;
                 let activity = &state.activities["a"];
                 prop_assert_eq!(activity.pause_info.is_some(),owner.is_some());

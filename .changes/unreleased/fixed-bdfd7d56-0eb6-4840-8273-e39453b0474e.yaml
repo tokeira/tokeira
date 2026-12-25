@@ -1,0 +1,5 @@
+kind: fixed
+body: The result or heartbeat of a task that was running when its shard moved to another node is accepted there, once and from any node, as in v1.32.0.
+time: 2026-12-22T00:00:00+00:00
+custom:
+    Slice: bdfd7d56-0eb6-4840-8273-e39453b0474e

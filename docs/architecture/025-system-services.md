@@ -104,7 +104,9 @@ The row also says how the time zone data in use reads the clock, so a release wi
 
 A batch operation is one record: a row in DSQL with the request that started it, its counts and the place where its next page of targets begins (`crates/tokeira-storage/src/batch_operation.rs`). Every node can start, stop, describe and list batches, because each of these reads or writes that row.
 
-One node at a time works a batch, under a lease of 30 seconds that it renews every 10 (`crates/tokeira-edge/src/batch_engine/`). It lists up to 1,000 matching runs, applies the operation to each as an ordinary fenced transition, on the node that owns the run, and then records the page in one write. If the node dies, another one finds the lapsed lease within a second and lists that page again. Every target keeps its request ID, so nothing is applied twice.
+One node at a time works a batch, under a lease of 30 seconds that it renews every 10 (`crates/tokeira-edge/src/batch_engine/`). It lists up to 1,000 matching runs, applies the operation to each as an ordinary fenced transition, on the node that owns the run, and then records the page in one write. If the node dies, another one finds the lapsed lease within a second and lists that page again.
+
+A target of that page may then get the operation a second time, with the request ID it had before. A signal or a reset is applied once, because the run knows the ID, and a terminate, a cancel or a delete finds nothing left to do. A change to a workflow's options or to its activities is carried out again, as Temporal does. The options end up the same, but an activity that somebody paused in between is unpaused, and one that was reset goes back to its first attempt again.
 
 A batch starts at most 50 attempts a second. While a node is overloaded, all the batches it works share that one pace. A finished batch is deleted after its namespace's retention. The [batch specification](../../.kiro/specs/v132-batch-operations-and-workers/design.md#durable-batches-requirement-17) has the details. The compatibility matrix records batch operations as experimental.
 

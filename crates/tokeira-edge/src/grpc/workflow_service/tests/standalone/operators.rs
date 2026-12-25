@@ -172,7 +172,9 @@ async fn restore_activity_options_repeated_request_id_uses_current_selection() -
             .insert("x-request-id", "restore-all".parse().unwrap());
         request
     };
-    for (activity, seconds, commits) in [("activity-2", 10, 1), ("activity-1", 1, 0)] {
+    // Each call is carried out, also with the ID of an earlier one
+    // (service/history/api/updateactivityoptions/api.go:56-90 @ v1.32.0).
+    for (activity, seconds) in [("activity-2", 10), ("activity-1", 1)] {
         let LoadedRun::Existing(before) = runtime.repo().load_run(token.run_key).await? else {
             unreachable!()
         };
@@ -182,7 +184,7 @@ async fn restore_activity_options_repeated_request_id_uses_current_selection() -
         let LoadedRun::Existing(after) = runtime.repo().load_run(token.run_key).await? else {
             unreachable!()
         };
-        assert_eq!(after.transition_seq.0, before.transition_seq.0 + commits);
+        assert_eq!(after.transition_seq.0, before.transition_seq.0 + 1);
         runtime
             .complete_activity_task_by_id(
                 token.run_key,

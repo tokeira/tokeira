@@ -1116,9 +1116,10 @@ where
     ) -> Result<Option<MultiOperationResult>> {
         let mut request = request.clone();
         prepare_start_request(&mut request, false)?;
-        let (wait_tx, wait_rx) = oneshot::channel();
         let update_id = update.update_id.as_str();
+        let (wait_tx, wait) = self.update_registry.open_wait(request.run_key, update_id);
         self.update_registry.register(
+            self.home_for_identity(request.namespace_id, &request.workflow_id),
             request.run_key,
             update.clone(),
             update_request_bytes,
@@ -1157,19 +1158,19 @@ where
                 commit_result: CommitResult::CurrentExecutionConflict { .. },
                 ..
             }) => {
-                self.update_registry.remove(request.run_key, update_id);
+                self.update_registry.abandon(request.run_key, update_id);
                 return Ok(None);
             }
             Ok(StartCommitOutcome {
                 commit_result: CommitResult::Conflict { reason },
                 ..
             }) => {
-                self.update_registry.remove(request.run_key, update_id);
+                self.update_registry.abandon(request.run_key, update_id);
                 tracing::warn!(%reason, "update-with-start start conflicted");
                 return Ok(None);
             }
             Err(error) => {
-                self.update_registry.remove(request.run_key, update_id);
+                self.update_registry.abandon(request.run_key, update_id);
                 return Err(error);
             }
         }
@@ -1185,7 +1186,7 @@ where
                 update_id.to_string(),
                 wait_policy,
                 update_timeout,
-                wait_rx,
+                wait,
             )
             .await
             .map_err(|source| MultiOperationError::UpdateFailed {
@@ -1592,11 +1593,12 @@ where
         reservation: Option<SubmitReservation>,
         outbound: Option<OutboundSubmission>,
     ) -> Result<CommitResult> {
+        // The caller found the run, so it has just been deleted if it is gone.
         let run_key = self
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
         // A claim the caller took for a run key that no longer resolves here
         // would admit this signal against another run's queue: give it back and
         // claim for the run this resolution names.
@@ -1633,12 +1635,7 @@ where
             // keep the close bouncing forever
             // (`IsWorkflowCloseAttempted() && HasStartedWorkflowTask()` →
             // ErrWorkflowClosing, signal_workflow_util.go:63-70 @ v1.31.0).
-            if self
-                .close_attempt_tracking
-                .lock()
-                .expect("close-attempt tracking lock")
-                .contains(&run_key)
-            {
+            if self.close_attempt_tracking.contains(run_key) {
                 match self.repo.load_run(run_key).await? {
                     LoadedRun::Existing(state) if state.status.is_open() => {
                         // v1.31.0 checks the count before closing
@@ -1663,13 +1660,9 @@ where
                         }
                     }
                     // The run closed (or vanished) without another successful WFT
-                    // completion — drop the stale bit so the set stays bounded.
-                    _ => {
-                        self.close_attempt_tracking
-                            .lock()
-                            .expect("close-attempt tracking lock")
-                            .remove(&run_key);
-                    }
+                    // completion — drop the stale mark so that their number
+                    // stays bounded.
+                    _ => self.close_attempt_tracking.remove(run_key),
                 }
             }
             let result = self
@@ -1714,7 +1707,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
         self.submit(
             run_key,
             Command::ResetSticky(tokeira_kernel::ResetStickyRequest {
@@ -1734,7 +1727,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or(crate::ExecutionNotFound)?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
         self.submit(run_key, Command::Terminate(request)).await
     }
 
@@ -1910,10 +1903,7 @@ where
         self.update_registry.drain_for_run(run_key, false);
         self.buffered_queries
             .fail_run_queries(run_key, "workflow execution was deleted");
-        self.close_attempt_tracking
-            .lock()
-            .expect("close-attempt tracking lock")
-            .remove(&run_key);
+        self.close_attempt_tracking.remove(run_key);
         self.broker.remove_run(run_key).await;
         self.activity_broker.remove_run(run_key).await;
         self.nexus_task_broker.remove_run(run_key).await;
@@ -1936,7 +1926,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
         let update = UpdateExecutionOptionsRequest {
             versioning_override,
             completion_callbacks: FieldChange::Unchanged,
@@ -2068,7 +2058,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or(crate::ExecutionNotFound)?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
         self.submit(run_key, Command::Cancel(request)).await
     }
 
@@ -2082,7 +2072,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
         self.submit(run_key, Command::PauseWorkflow(request)).await
     }
 
@@ -2098,7 +2088,7 @@ where
             .repo
             .resolve_execution(&execution)
             .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
+            .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
         self.submit(run_key, Command::UnpauseWorkflow(request))
             .await
     }
@@ -2129,7 +2119,7 @@ where
         Option<tokeira_kernel::ActivityOriginalOptions>,
     )> {
         let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
-            return Err(anyhow!("run not found while updating activity options"));
+            return Err(crate::KernelRejected(tokeira_kernel::Reject::MissingRun).into());
         };
         let original_options = if request.restore_original_options {
             self.original_activity_options(run_key, &state, &request.target)
@@ -2207,8 +2197,8 @@ where
             .await?;
 
         // A selected activity can finish before the lane applies the
-        // command. Return the last one actually restored in ID order.
-        // Duplicate commits have no image, so use the resolved selection.
+        // command. Return the last one actually restored in ID order. Only an
+        // applied command has an image to tell.
         let restored = original_options
             .into_iter()
             .rev()
@@ -2252,7 +2242,7 @@ where
     ) -> Result<CommitResult> {
         let original_options = if request.restore_original_options {
             let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
-                return Err(anyhow!("run not found while resetting activities"));
+                return Err(crate::KernelRejected(tokeira_kernel::Reject::MissingRun).into());
             };
             self.original_activity_options(run_key, &state, &request.target)
                 .await?
@@ -2292,11 +2282,16 @@ where
             // Read the schedule event by its id, with the one lookup that
             // returns only the batch holding it (`history-pagination` criterion
             // 2.8; `activity-inputs-from-history` criterion 2.3).
-            let scheduled = self
-                .repo
-                .read_history_event(run_key, activity.schedule_event_id)
-                .await?
-                .ok_or_else(|| anyhow!("activity schedule event not found"))?;
+            let event_id = activity.schedule_event_id;
+            let Some(scheduled) = self.repo.read_history_event(run_key, event_id).await? else {
+                // The run may have been deleted since `state` was read.
+                return Err(crate::signal_limits::missing_event(
+                    self.repo.as_ref(),
+                    run_key,
+                    event_id,
+                )
+                .await);
+            };
             let HistoryEventKind::ActivityTaskScheduled {
                 task_queue,
                 retry_policy,
@@ -2359,7 +2354,13 @@ where
         // again, even if the pointer stayed put. Only a refused command can
         // safely re-enter resolution (service/history/api/signalwithstartworkflow/api.go:35-52,78-85
         // and service/history/api/multioperation/api.go:189-232 @ v1.32.0).
-        if !refused_by_closed_run(error) {
+        // A run deleted before the submission took no command either, and the
+        // policies then see what is left of the workflow.
+        let deleted = matches!(
+            error.downcast_ref::<crate::KernelRejected>(),
+            Some(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))
+        );
+        if !deleted && !refused_by_closed_run(error) {
             return Ok(false);
         }
         self.confirm_start_target(namespace_id, workflow_id, selected)
@@ -2658,10 +2659,10 @@ pub(crate) async fn run_records_request<R: RunRepository>(
 /// `service/history/workflow/mutable_state_impl.go:2584-2601, 5640-5643,
 /// 5717-5721, 5897-5917 @ v1.32.0`). A signal's request ID is not among them:
 /// Tokeira keeps signal IDs in the same map for Describe, so entries of the
-/// signaled event type are passed over. A signal that reused an attached ID
-/// has replaced that entry, and the start is then not deduplicated. An update
-/// that reused the start's own ID has replaced the start's entry, so that ID
-/// then answers `Some(false)`, as v1.32.0's does.
+/// signaled event type are passed over, and a signal that reused an attached or
+/// update ID has left that entry alone. An update that reused the start's own ID
+/// has replaced the start's entry, so that ID then answers `Some(false)`, as
+/// v1.32.0's does.
 ///
 /// `dedupe_run` is signal-with-start's, and names the run that call is itself
 /// creating. v1.32.0's signal-with-start signals a running workflow and

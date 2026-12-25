@@ -4780,6 +4780,18 @@ pub(super) fn update_message_body(
                     request,
                 )
             });
+            // An acceptance that names no request message reaches the run, which
+            // fails the workflow task after its other checks
+            // (`update/validation.go:73-79 @ v1.32.0`).
+            if acceptance.accepted_request_message_id.is_empty() {
+                return Ok(
+                    tokeira_kernel::UpdateProtocolBody::AcceptedWithoutMessageId {
+                        update_id: protocol_instance_id,
+                        has_request: accepted_request.is_some(),
+                        sequencing_event_id: acceptance.accepted_request_sequencing_event_id,
+                    },
+                );
+            }
             Ok(tokeira_kernel::UpdateProtocolBody::Accepted {
                 accepted_request,
                 update_id: protocol_instance_id,

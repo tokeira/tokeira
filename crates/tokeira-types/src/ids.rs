@@ -290,8 +290,8 @@ pub struct PlacementConfig {
 /// Fence token for a shard or bundle lease.
 ///
 /// The important property is **monotonicity**, not global
-/// uniqueness. When a lane acquires a shard it bumps the epoch;
-/// any in-flight operation carrying a stale epoch is rejected.
+/// uniqueness. When a node acquires a shard it bumps the epoch;
+/// any write still fenced at an earlier epoch is rejected.
 /// See `docs/architecture/010-history-as-authority.md` for the
 /// fencing model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

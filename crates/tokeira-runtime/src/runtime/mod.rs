@@ -51,6 +51,7 @@ use crate::{
     },
     broker::{InMemoryActivityBroker, InMemoryBroker, WorkflowPollResult},
     buffered_queries::{BufferedQuery, BufferedQueryRegistry},
+    close_attempts::CloseAttempts,
     deployment_registry::DeploymentRegistry,
     drain::RuntimeDrain,
     errors::{
@@ -85,7 +86,7 @@ use crate::{
     },
     update::{
         AdmittedUpdateRequest, UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome,
-        UpdateRegistry, UpdateResolution, UpdateTransportResolution, UpdateWaitPolicy,
+        UpdateRegistry, UpdateResolution, UpdateTransportResolution, UpdateWait, UpdateWaitPolicy,
     },
     wft_timeout::{WftTimeoutScannerConfig, WftTimeoutTrackingState, run_wft_timeout_scanner},
     worker_registry::WorkerRegistry,
@@ -154,7 +155,11 @@ mod ramp;
 #[cfg(test)]
 mod ramp_tests;
 #[cfg(test)]
+mod released_query_tests;
+#[cfg(test)]
 pub(crate) mod repair_tests;
+#[cfg(test)]
+mod reply_after_move_tests;
 mod reset;
 mod routing_change;
 #[cfg(test)]
@@ -324,15 +329,12 @@ pub struct TokeiraRuntime<R> {
     /// Runtime-local Nexus timeout tracking.
     nexus_timeout_tracking: NexusTimeoutTrackingState,
     /// Runs whose worker attempted to close past buffered events (an
-    /// `UnhandledCommand`-rejected close). While set AND a started WFT is in
-    /// flight, new signals are rejected with `WorkflowClosing` — the
-    /// in-memory mirror of v1.31.0's volatile
-    /// `MutableStateImpl.workflowCloseAttempted` (mutable_state_impl.go:191,
-    /// set at workflow_task_state_machine.go:924-928; checked by
-    /// signal_workflow_util.go:63-70). The lane clears it whenever a started
-    /// task closes and sets it again only for an UnhandledCommand failure
-    /// (workflow_task_state_machine.go:1094-1108 @ v1.31.0).
-    close_attempt_tracking: Arc<std::sync::Mutex<std::collections::HashSet<RunKey>>>,
+    /// `UnhandledCommand`-rejected close). The lane clears a run's mark
+    /// whenever a started task closes and sets it again only for an
+    /// UnhandledCommand failure
+    /// (service/history/workflow/workflow_task_state_machine.go:963, 1146
+    /// @ v1.32.0).
+    close_attempt_tracking: CloseAttempts,
     /// Runtime-local index of `BackingOff` completion callbacks to re-fire.
     completion_callback_tracking: CompletionCallbackTrackingState,
     /// In-memory Nexus worker-task broker.
@@ -999,8 +1001,7 @@ where
         let wft_timeout_tracking = WftTimeoutTrackingState::default();
         #[cfg(feature = "test-support")]
         let wft_timeout_tracking = wft_timeout_tracking.with_hint_gate(hint_gate.clone());
-        let close_attempt_tracking =
-            Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let close_attempt_tracking = CloseAttempts::default();
         let activity_tracking =
             ActivityTrackingState::default().with_metric_namespaces(namespace_resolver.clone());
         let nexus_timeout_tracking = NexusTimeoutTrackingState::default();
@@ -1944,25 +1945,26 @@ where
         )
     }
 
-    /// Reject a workflow-task completion whose token was minted under a
-    /// superseded shard epoch.
+    /// Refuse a worker's workflow-task reply as [`NotShardOwner`] while this
+    /// node doesn't hold the run's home, so the worker sends it again.
     ///
-    /// A worker may have polled a task while this node owned the shard, then
-    /// completed it after ownership moved (or this node's lease was fenced).
-    /// Comparing the token's epoch against the current local epoch ensures a
-    /// stale worker's completion can't be admitted on a shard we no longer own;
-    /// the authoritative fence is still the storage commit, this is the cheap
-    /// front-line check.
-    pub(super) async fn validate_workflow_task_token(
-        &self,
-        token: &WorkflowTaskToken,
-    ) -> Result<()> {
+    /// This is only an early check. The epoch in a token never decides a reply:
+    /// a home moves while workers hold tasks, and v1.32.0 accepts the reply from
+    /// whichever node owns the shard then. The run's stored task decides whether
+    /// the token still names it (service/history/api/respondworkflowtaskcompleted/api.go:202-212,
+    /// service/history/api/respondworkflowtaskfailed/api.go:61-69 @ v1.32.0),
+    /// and the commit is fenced by the home's lease at the epoch this node
+    /// holds now, never by the token's. A newer epoch in the token shows only
+    /// that this node isn't the owner ([`Self::ensure_home_answers`]).
+    ///
+    /// It comes before the task is judged, because only the owner answers for
+    /// a task. A node whose lease was taken without its knowing can pass it.
+    /// The lane then refuses only on the stored state, read after the reply
+    /// arrived, where a workflow task that has ended never runs again: each
+    /// retry has its own sequence.
+    pub(super) async fn ensure_reply_home_held(&self, token: &WorkflowTaskToken) -> Result<()> {
         let shard_id = self.shard_id_for(token.run_key).await?;
-        let current_epoch = self.epoch_for_completion_home(shard_id)?;
-        if token.shard_epoch != current_epoch {
-            return Err(NotShardOwner::local(shard_id, current_epoch).into());
-        }
-        Ok(())
+        self.ensure_home_answers(shard_id, token.shard_epoch)
     }
 
     /// Route `run_key` to its owning lane.
@@ -2414,7 +2416,7 @@ pub struct UpdateActivitiesOptionsRequest {
     pub priority: tokeira_kernel::ActivityPriorityPatch,
     /// Whether every selected activity restores its first-schedule options.
     pub restore_original_options: bool,
-    /// Caller context used for request dedupe.
+    /// Caller context. Its request id is not recorded, so every call is carried out.
     pub request: RequestContext,
     /// Admission time supplied to the deterministic transition.
     pub now: OffsetDateTime,
@@ -2431,7 +2433,7 @@ pub struct UnpauseActivitiesRequest {
     pub reset_heartbeat: bool,
     /// Maximum random delay before a scheduled activity becomes eligible.
     pub jitter: Option<Duration>,
-    /// Caller context used for request dedupe.
+    /// Caller context. Its request id is not recorded, so every call is carried out.
     pub request: RequestContext,
     /// Admission time supplied to the deterministic transition.
     pub now: OffsetDateTime,
@@ -2450,7 +2452,7 @@ pub struct ResetActivitiesRequest {
     pub jitter: Option<Duration>,
     /// Whether options are restored from the first schedule event.
     pub restore_original_options: bool,
-    /// Caller context used for request dedupe.
+    /// Caller context. Its request id is not recorded, so every call is carried out.
     pub request: RequestContext,
     /// Admission time supplied to the deterministic transition.
     pub now: OffsetDateTime,

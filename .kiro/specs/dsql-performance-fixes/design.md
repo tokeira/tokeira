@@ -140,9 +140,7 @@ let (execution_home_bundle, commit_epoch) = {
         owner.shard_count(),
     );
     let Some(local_epoch) = owner.epoch_of(bundle_id) else {
-        return Ok(CommitResult::Conflict {
-            reason: format!("not owner of execution-home shard {bundle_id:?}"),
-        });
+        return Err(NotShardOwner::local(bundle_id, ShardEpoch::ZERO).into());
     };
     let epoch = if !runtime_config.controller_managed_placement {
         ShardEpoch::ZERO

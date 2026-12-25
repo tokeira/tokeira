@@ -712,7 +712,7 @@ fn expected_code(err: &EdgeError) -> Code {
         EdgeError::TooManyLongPolls => Code::ResourceExhausted,
         EdgeError::RemoteRouteUnsupported { .. } => Code::Unavailable,
         EdgeError::ServiceUnavailable(_) => Code::Unavailable,
-        EdgeError::NotShardOwner { .. } => Code::Aborted,
+        EdgeError::NotShardOwner { .. } => Code::Unavailable,
         EdgeError::FailedPrecondition(_) => Code::FailedPrecondition,
         EdgeError::ForwardedStatus(status) => status.code(),
         EdgeError::Internal(_) => Code::Internal,

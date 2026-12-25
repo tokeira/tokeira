@@ -38,9 +38,7 @@ use super::{
     WorkflowExecution, WorkflowExecutionStatus, forward::Sent, schedule_workflow_id,
     scheduled_workflow_search_attributes,
 };
-use crate::{
-    ExecutionNotFound, KernelRejected, StartWorkflowResult, TokeiraRuntime, record_lease::HeldLease,
-};
+use crate::{KernelRejected, StartWorkflowResult, TokeiraRuntime, record_lease::HeldLease};
 
 /// The longest that one attempt at a start, cancel or terminate may take.
 pub const SCHEDULE_ATTEMPT_LIMIT: StdDuration = ATTEMPT_LIMIT.unsigned_abs();
@@ -189,8 +187,9 @@ pub(super) struct Refused(pub(super) String);
 /// `IsServiceTransientError`, common/util.go:302-321 @ v1.32.0). A home that
 /// has no owner yet, or whose owner can't be reached, is like a timeout.
 pub(super) fn retryable(error: &anyhow::Error) -> bool {
-    // A refusal by the kernel is a verdict on the run or on the request.
-    !error.is::<Refused>() && !error.is::<KernelRejected>() && !error.is::<ExecutionNotFound>()
+    // A refusal by the kernel is a verdict on the run or on the request, also
+    // when there is no such run.
+    !error.is::<Refused>() && !error.is::<KernelRejected>()
 }
 
 /// Draw a request ID for something a schedule sends.

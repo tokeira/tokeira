@@ -50,6 +50,10 @@ pub(crate) enum RecordedCall {
         request_id: String,
         reapply_exclusions: ResetReapplyExclusions,
     },
+    /// A change to a workflow's options or to its activities.
+    Change {
+        run_key: RunKey,
+    },
 }
 
 pub(crate) struct RecordingRuntime {
@@ -60,6 +64,8 @@ pub(crate) struct RecordingRuntime {
     takes: Duration,
     /// Signals refused as busy before one is accepted.
     busy_signals: AtomicUsize,
+    /// Every run is deleted once the batch has found it.
+    deletes_runs: bool,
 }
 
 impl Default for RecordingRuntime {
@@ -69,6 +75,7 @@ impl Default for RecordingRuntime {
             gate: Semaphore::new(OPEN),
             takes: Duration::ZERO,
             busy_signals: AtomicUsize::new(0),
+            deletes_runs: false,
         }
     }
 }
@@ -95,6 +102,13 @@ impl RecordingRuntime {
     pub(crate) fn busy_for(signals: usize) -> Self {
         Self {
             busy_signals: AtomicUsize::new(signals),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn deleting_runs() -> Self {
+        Self {
+            deletes_runs: true,
             ..Self::default()
         }
     }
@@ -126,6 +140,18 @@ impl RecordingRuntime {
         if !self.takes.is_zero() {
             tokio::time::sleep(self.takes).await;
         }
+    }
+
+    fn check_run(&self) -> Result<()> {
+        if self.deletes_runs {
+            return Err(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::MissingRun).into());
+        }
+        Ok(())
+    }
+
+    fn answer(&self) -> Result<WorkflowMutationOutcome> {
+        self.check_run()?;
+        Ok(outcome())
     }
 }
 
@@ -175,7 +201,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
         if refuse {
             return Err(anyhow::Error::new(tokeira_runtime::WorkflowBusy));
         }
-        Ok(outcome())
+        self.answer()
     }
 
     async fn poll_workflow_task(
@@ -245,7 +271,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
             reason: req.reason,
         })
         .await;
-        Ok(outcome())
+        self.answer()
     }
 
     async fn delete_workflow(
@@ -309,7 +335,50 @@ impl WorkflowRuntimeApi for RecordingRuntime {
             reason: req.reason,
         })
         .await;
-        Ok(outcome())
+        self.answer()
+    }
+
+    async fn update_workflow_execution_options(
+        &self,
+        run_key: RunKey,
+        _versioning_override: tokeira_kernel::VersioningOverrideChange,
+        _priority: tokeira_kernel::FieldChange<tokeira_kernel::Priority>,
+        _request: RequestContext,
+        _implied_pin: Option<tokeira_runtime::ImpliedPin>,
+        _reactivation: tokeira_runtime::VersionReactivation,
+    ) -> Result<WorkflowMutationOutcome> {
+        self.record(RecordedCall::Change { run_key }).await;
+        self.answer()
+    }
+
+    async fn update_activity_options(
+        &self,
+        run_key: RunKey,
+        _req: tokeira_runtime::UpdateActivitiesOptionsRequest,
+    ) -> Result<(
+        WorkflowMutationOutcome,
+        Option<tokeira_kernel::ActivityOriginalOptions>,
+    )> {
+        self.record(RecordedCall::Change { run_key }).await;
+        Ok((self.answer()?, None))
+    }
+
+    async fn unpause_activities(
+        &self,
+        run_key: RunKey,
+        _req: tokeira_runtime::UnpauseActivitiesRequest,
+    ) -> Result<WorkflowMutationOutcome> {
+        self.record(RecordedCall::Change { run_key }).await;
+        self.answer()
+    }
+
+    async fn reset_activities(
+        &self,
+        run_key: RunKey,
+        _req: tokeira_runtime::ResetActivitiesRequest,
+    ) -> Result<WorkflowMutationOutcome> {
+        self.record(RecordedCall::Change { run_key }).await;
+        self.answer()
     }
 
     async fn pause_workflow(
@@ -347,6 +416,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
             },
         })
         .await;
+        self.check_run()?;
         Ok(ResetWorkflowResult {
             successor_run_key: RunKey::new(),
             successor_run_id: RunId::new(),

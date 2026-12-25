@@ -503,11 +503,13 @@ be describable when backlinks are enabled, so that `1.32.0` link semantics hold.
 Signal request ids share the run's one `request_id_infos` map with the ids of starts
 and updates, and start deduplication passes over them (Requirement 21.1). `1.32.0`
 keeps two maps, which describe merges
-(`service/history/api/describeworkflow/api.go:173-182, 295-310 @ v1.32.0`). Describe
-answers the same from either, since the merge also reports the signal for an id that
-both maps hold. One case differs. When a signal repeats the id of an attached start or
-an update, the one map keeps only the signal's entry, so a later start with that id
-meets the policies, where `1.32.0` answers it from the run. Only a conformance build
+(`service/history/api/describeworkflow/api.go:173-182, 295-310 @ v1.32.0`). When a
+signal and an attached start or an update of the run have the same id, whichever came
+first, the one map keeps the entry of the start or the update. A later start with that id
+is then answered from the run, as in `1.32.0`. Describe reports that entry, where
+`1.32.0` reports the signal's. When a signal has the id of the start that made the run,
+the map keeps the signal's entry, which describe reports as `1.32.0` does, and the run's
+first event answers for the start. Only a conformance build
 can turn the Backlinks_Override on, and it is off by default
 (`common/dynamicconfig/constants.go:3224-3231 @ v1.32.0`), so no production run stores
 a signal's entry.
@@ -1484,6 +1486,27 @@ that replay, reset and history readers see the update that ran.
     (`service/history/workflow/update/update.go:522-546, 711-718, 818-824 @ v1.32.0`).
     For example, a worker accepts `u1`, and its next task rejects `u1`: that task fails,
     and `u1` still waits for its completion.
+15. WHEN a completion names an update again after one of its messages has rejected the
+    update, THE workflow task SHALL fail in the same way, with the later message's type
+    and the state `ProvisionallyCompleted`. AFTER the command that closes the workflow,
+    an acceptance or a response only aborts its update, so it SHALL NOT fail the task for
+    the update's state, and a rejection of an update that such a message has aborted SHALL
+    fail the task with the state `ProvisionallyAborted`
+    (`service/history/workflow/update/update.go:522-546, 617-619, 716-718, 779-781`;
+    `service/history/workflow/update/abort_reason.go:52-68 @ v1.32.0`). For example, a
+    completion that closes the workflow and then holds an acceptance and a rejection of
+    `u1` fails, and the workflow stays open.
+16. WHEN a worker accepts an update without naming the message it answers (an empty
+    `accepted_request_message_id`), THE workflow task SHALL fail with
+    `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE` and the message `invalid *update.Acceptance:
+    accepted_request_message_id is not set`, and the update SHALL stay as it was. THE
+    update's state and the sequencing event id SHALL be checked first, so an acceptance
+    that the state doesn't allow is refused for that state. AFTER the command that closes the
+    workflow, such an acceptance aborts its update like any other
+    (`service/history/workflow/update/update.go:522-546, 617-622`;
+    `service/history/workflow/update/validation.go:73-79 @ v1.32.0`). For example, a
+    worker accepts `u1` with an empty message id: its task fails, history records no
+    acceptance, and the next task delivers `u1` again.
 
 ### Requirement 21: Start deduplication against the run's request ids
 
@@ -1593,7 +1616,9 @@ reused id never starts a second run.
    `service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:333-343`;
    `service/history/api/create_workflow_util.go:76-77`;
    `service/history/workflow/mutable_state_impl.go:2511-2530, 2550-2566 @ v1.32.0`). So
-   a reset run doesn't hold the ids of the signals that it copied.
+   a reset run, open or closed, doesn't hold the ids of the signals that its reset copied
+   or applied again (`service/history/workflow/mutable_state_rebuilder.go:517-522`;
+   `service/history/ndc/workflow_resetter.go:954-969 @ v1.32.0`).
    For example, a client starts a workflow with request id `r1` and signals it twice
    with `r1`: the run's history holds one signal. This holds for
    `SignalWorkflowExecution`, for the signal of a signal-with-start on both endpoints,
@@ -1602,7 +1627,14 @@ reused id never starts a second run.
    with success. A signal with an empty request id is never a repeat. THE answer SHALL
    take at most 21 reads for a run with 51,200 events, the most that a run can have. The
    exception is a repeat sent to a closed run whose id a later run of the workflow has
-   used: it reads the closed run's history.
+   used: it reads the closed run's history. IF the run is deleted before the answer is
+   found, THEN the call SHALL answer as for a run that isn't there: `NOT_FOUND` for a
+   signal, and the policies again for a signal-with-start
+   (`common/persistence/execution_manager.go:474-481 @ v1.32.0`). The same SHALL hold for
+   a cancellation, a termination, a pause, an unpause, an options update, a query, an
+   update and its poll, a sticky reset and the calls on an activity, whichever of its reads
+   the run is deleted before. An item of a batch that meets such a run SHALL count as complete, after
+   one attempt (`service/worker/batcher/activities.go:962-984 @ v1.32.0`).
 8. WHEN a cancellation, a pause, an unpause or a start that attaches to a running
    workflow carries a request id that the run holds for a request of another kind, such
    as a signal, THE run SHALL carry it out. The run's own state alone SHALL decide what
@@ -1642,6 +1674,17 @@ reused id never starts a second run.
    (`service/history/api/startworkflow/api.go:728-730, 761-782 @ v1.32.0`). For example,
    a start with `USE_EXISTING` and `ALLOW_DUPLICATE` finds the workflow running, and the
    workflow completes before the start's id is attached: the start starts a new run.
+10. WHEN a call updates an activity's options, pauses, unpauses or resets it, THE run
+    SHALL keep no record of the call's request id, and the activity's own state SHALL
+    decide what the call does. An options update and a reset are carried out each time. An
+    unpause changes only a paused activity. A pause of a paused activity changes nothing IF
+    it has the id of that pause, and fails otherwise
+    (`service/history/api/updateactivityoptions/api.go:56-90`;
+    `service/history/api/unpauseactivity/api.go:26-46, 103-124`;
+    `service/history/api/resetactivity/api.go:31-81`;
+    `service/history/workflow/activity.go:260-275 @ v1.32.0`). For example, a client that
+    uses one id for all its calls resets an activity twice, and then signals the workflow
+    with that id: both resets are carried out and the signal is delivered.
 
 ### Requirement 22: Reserved per-namespace task queues on the activity surfaces
 

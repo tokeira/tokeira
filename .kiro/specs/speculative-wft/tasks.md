@@ -97,6 +97,12 @@ postcard-persisted enum/event variants — `cargo test --workspace` in every bar
 - [x] R.4 RejectUnprocessed **(DONE 87d2ce05 — runtime stamps delivered_update_ids pre-commit; kernel prunes them from admitted_updates before the K7 follow-up decision; runtime resolves waiters with RejectedUnprocessed (unprocessedUpdateFailure authored at the edge); admission-order drain via admitted_seq)**: after a successful non-heartbeat completion, auto-reject Sent-state
   updates with the exact `unprocessedUpdateFailure`; no redelivery; a second update admitted
   mid-WFT gets its own fresh speculative WFT. (Req 9)
+- [x] R.5 Updates that history delivers **(DONE — `UpdateRegistry::send_by_event` marks them sent at
+  the task's start; `an_ignored_update_from_the_history_is_rejected`,
+  `a_processed_update_from_the_history_leaves_no_entry`,
+  `a_task_started_while_the_home_leaves_makes_no_entry` and
+  `callbacks_for_an_update_from_the_history_are_attached_with_its_acceptance`)**: a completion that
+  ignores an update from an admitted event rejects it, with or without a waiting call. (Req 9.3)
 
 ## Phase E — Edge
 
@@ -241,7 +247,7 @@ postcard-persisted enum/event variants — `cargo test --workspace` in every bar
     { "id": 1, "tasks": ["K.1"] },
     { "id": 2, "tasks": ["K.2", "K.5", "K.6"] },
     { "id": 3, "tasks": ["K.3", "K.4", "K.7"] },
-    { "id": 4, "tasks": ["R.1", "R.2", "R.3", "R.4"] },
+    { "id": 4, "tasks": ["R.1", "R.2", "R.3", "R.4", "R.5"] },
     { "id": 5, "tasks": ["E.1", "E.2", "E.3"] },
     { "id": 6, "tasks": ["M.1", "M.2", "T.1", "T.2"] },
     { "id": 7, "tasks": ["C.1"] },

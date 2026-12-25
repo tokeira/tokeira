@@ -112,9 +112,9 @@ The transition carries the `TransitionSeq` that was current when the kernel bega
 
 `request_dedupe_ops` is part of the authoritative write set. The request ID is intentionally carried beside history rather than being treated as an edge-only concern. A durable execution platform must survive retries and partial failures without "maybe applied" ambiguity. Persisting request identity in the same fenced commit as the history batch is how Tokeira keeps that story honest.
 
-Any command that originates from an external API call should carry a `RequestContext` with a `request_id`. This includes `Start`, `Signal`, `Update`, `Cancel`, `Terminate`, `UpdateExecutionOptions`, `PauseWorkflow`, `UnpauseWorkflow`, and `Reset`. The kernel emits a `RequestDedupeOp` for `Start`, `Signal`, `Update`, `Terminate`, `Reset`, and a `Cancel` that another run sent.
+Any command that originates from an external API call should carry a `RequestContext` with a `request_id`. This includes `Start`, `Signal`, `Update`, `Cancel`, `Terminate`, `UpdateExecutionOptions`, `PauseWorkflow`, `UnpauseWorkflow`, `Reset`, and the four activity commands. The kernel emits a `RequestDedupeOp` for `Start`, `Signal`, `Update`, `Terminate`, `Reset`, and a `Cancel` that another run sent.
 
-A record says which request ID was used, not which kind of request used it. A client's `Cancel`, a pause, an unpause, and an options update therefore have none, or an earlier signal with the same ID would answer them as repeats. The run's state answers them instead: whether a cancellation was requested, which request paused the workflow, whether it is paused, and which start and update IDs the run records. A signal without a request ID has no record either, and is never a repeat.
+A record says which request ID was used, not which kind of request used it. A client's `Cancel`, a pause, an unpause, and an options update therefore have none, or an earlier signal with the same ID would answer them as repeats. The run's state answers them instead: whether a cancellation was requested, which request paused the workflow, whether it is paused, and which start and update IDs the run records. The activity commands have no record either: a paused activity keeps the ID of its pause, and every options update, unpause, and reset is carried out. A signal without a request ID has no record either, and is never a repeat.
 
 All remaining commands are internal runtime machinery and do not carry request dedup: `WorkflowTaskStarted`, `WorkflowTaskCompleted`, `WorkflowTaskFailed`, `WorkflowTaskTimedOut`, `ActivityResolved`, `TimerDue`, `ChildStartConfirmed`, `ChildResolved`, `ExternalSignalResolved`, `ExternalCancelResolved`, `NexusOperationResolved`, and `WorkflowExecutionTimedOut`. These are not retryable external requests; they are derived from already-committed state or internal runtime events.
 
@@ -339,6 +339,7 @@ The full command set is:
 | `WorkflowTaskCompleted` | Worker via runtime | Yes | No |
 | `WorkflowTaskFailed` | Runtime (non-determinism, bad commands) | Yes | No |
 | `WorkflowTaskTimedOut` | Runtime (start-to-close timeout) | Yes | No |
+| `ForgetLostWorkflowTask` | Runtime (speculative task that an earlier owner of the run handed out) | Yes | No |
 | `ActivityResolved` | Worker via runtime | Yes | No |
 | `TimerDue` | Timer scanner | Yes | No |
 | `ChildStartConfirmed` | Runtime (child run created) | Yes | No |
@@ -350,10 +351,10 @@ The full command set is:
 | `UpdateExecutionOptions` | External caller or operator | Yes | No |
 | `PauseWorkflow` | External caller or operator | Yes | No |
 | `UnpauseWorkflow` | External caller or operator | Yes | No |
-| `UpdateActivityOptions` | External caller or operator | Yes | Yes |
-| `PauseActivity` | External caller or operator | Yes | Yes |
-| `UnpauseActivity` | External caller or operator | Yes | Yes |
-| `ResetActivity` | External caller or operator | Yes | Yes |
+| `UpdateActivityOptions` | External caller or operator | Yes | No |
+| `PauseActivity` | External caller or operator | Yes | No |
+| `UnpauseActivity` | External caller or operator | Yes | No |
+| `ResetActivity` | External caller or operator | Yes | No |
 | `Reset` | Operator (eventually) | Yes | Yes |
 
 `ContinueAsNew` is not a top-level kernel command. It is expressed exclusively as a workflow command within `WorkflowTaskCompleted` (see dedicated section below).
@@ -420,6 +421,7 @@ An update admitted with no pending WFT gets a **speculative** task (spec `specul
 
 - **Reserved ids:** a speculative task holds the next two ids — `last_event_id + 1` for its `WorkflowTaskScheduled` and `+ 2` for its `WorkflowTaskStarted` — from the moment it is scheduled; a transient task holds its ids once started. The worker receives them in the poll response, and the update request it carries points at the reserved Scheduled id. No other event may take them while the task claims them; the transition check refuses a transition that would.
 - **Drop or materialize:** a completion carrying only update rejections drops the task — no events, `ResetHistoryEventId` rewinds the SDK (`skipWorkflowTaskCompletedEvent`, `workflow_task_state_machine.go:676-748`) — unless events are buffered or events landed since the last completed task beyond the client's discard window. Any other completion writes Scheduled and Started at the reserved ids, then `WorkflowTaskCompleted` (`:750-819`). Failure, both timeouts, force-close and the buffered-event limit write them first too.
+- **After a restart:** the run's state keeps the task, where v1.32.0 keeps it only in memory and answers not found to its completion (`respondworkflowtaskcompleted/api.go:201-212 @ v1.32.0`). A completion that the kernel can take is taken. When it refuses one, and this node didn't hand the task out, the runtime sends `ForgetLostWorkflowTask`: the task goes, no event is written, and the worker gets not found instead of a failed task. If the run holds an update that no worker has had, a new speculative task follows. If none follows, the runtime sends the queries that waited for the task to a worker. The kernel refuses the command while the run buffers events or is moving to another version, since v1.32.0 has stored the task by then (`mutable_state_impl.go:7832-7844 @ v1.32.0`), and the task fails as any other.
 - **Conversion:** an externally-originated event recorded while the task is *scheduled* converts it first — its Scheduled event takes the reserved id, with the task's own schedule time, then the event follows (`convertSpeculativeWorkflowTaskToNormal`, `workflow_task_state_machine.go:1466-1537 @ v1.31.0`). One recorded while the task is *started* buffers, and the task is written when it closes.
 
 Tokeira keeps v1.31.0's history here, not its mechanism. v1.31.0 converts a speculative task at every transaction close, before the request's buffered events are flushed (`closeTransactionHandleSpeculativeWorkflowTask`, `mutable_state_impl.go:7238-7251`). Tokeira numbers events as they are appended, so a scheduled task converts at append time instead. A started task stays speculative until it closes, because the runtime picks a task's timeout tracking when it starts it — a precise in-memory timer for a speculative task, the durable sweep for a normal one — and converting mid-flight would leave a started task nothing times out. The final history is the same.
@@ -586,7 +588,7 @@ This command is issued by the runtime when a started workflow task exceeds its s
 | `CancelNexusOperation` | See dedicated section. | No |
 | `ProtocolMessage` | See dedicated section. | No |
 | `UpdateCompleted` | Emit `WorkflowExecutionUpdateCompleted`, remove from pending updates. | No |
-| `UpdateRejected` | Emit `WorkflowExecutionUpdateRejected`, remove from pending updates. | No |
+| `UpdateRejected` | Remove the update. No event is written. | No |
 
 **Rationale:** `WorkflowTaskCompleted` is the most complex command because it is the only path through which workflow code can express intent. The sequential application with early termination on close ensures the kernel never processes commands against a run already closed within the same transition.
 
@@ -692,11 +694,10 @@ This command allows updating workflow execution options on a running workflow, s
 
 **Behavior:**
 
-1. Emit `RequestDedupeOp` for the request ID.
-2. Apply `FieldChange` updates to the activity task queue and timeout fields.
-3. Increment the activity's `stamp`.
-4. Emit `ActivityOp::Upsert`.
-5. Emit no history event and do not schedule a WFT.
+1. Apply `FieldChange` updates to the activity task queue and timeout fields.
+2. Increment the activity's `stamp`.
+3. Emit `ActivityOp::Upsert`.
+4. Emit no history event and no `RequestDedupeOp`, and do not schedule a WFT.
 
 ### `PauseActivity`
 
@@ -704,11 +705,11 @@ This command allows updating workflow execution options on a running workflow, s
 
 **Behavior:**
 
-1. Emit `RequestDedupeOp` for the request ID.
-2. Set `pause_info` on the activity using the provided identity, reason, and time.
-3. Increment the activity's `stamp`.
+1. If the activity is already paused, do nothing when its pause has the same request ID, and reject with `ActivityAlreadyPaused` otherwise.
+2. Set `pause_info` on the activity using the provided identity, reason, and time, and keep the request ID with it.
+3. Increment the activity's `stamp`, unless a worker holds an attempt.
 4. Emit `ActivityOp::Upsert`.
-5. Emit no history event and do not schedule a WFT.
+5. Emit no history event and no `RequestDedupeOp`, and do not schedule a WFT.
 
 ### `UnpauseActivity`
 
@@ -716,12 +717,11 @@ This command allows updating workflow execution options on a running workflow, s
 
 **Behavior:**
 
-1. Reject with `ActivityNotPaused` if the activity is not paused.
-2. Emit `RequestDedupeOp` for the request ID.
-3. Clear the activity's `pause_info`.
-4. Increment the activity's `stamp`.
-5. Emit `ActivityOp::Upsert`.
-6. If the workflow itself is not paused, emit `DispatchOp::EnqueueActivityTask`. If the workflow is paused, defer redispatch until `UnpauseWorkflow`.
+1. If the activity is not paused, leave it as it is.
+2. Clear the activity's `pause_info`.
+3. Increment the activity's `stamp`.
+4. Emit `ActivityOp::Upsert`, and no `RequestDedupeOp`.
+5. If the workflow itself is not paused, emit `DispatchOp::EnqueueActivityTask`. If the workflow is paused, defer redispatch until `UnpauseWorkflow`.
 
 ### `ResetActivity`
 
@@ -729,12 +729,11 @@ This command allows updating workflow execution options on a running workflow, s
 
 **Behavior:**
 
-1. Emit `RequestDedupeOp` for the request ID.
-2. Reset the activity attempt counter to `1`.
-3. With `reset_heartbeat`, clear a scheduled activity's heartbeat details and last heartbeat time at once. A started activity keeps both and is flagged `reset_heartbeats`, so the running worker can keep heartbeating; retry preparation clears them (`ResetActivity`, `UpdateActivityInfoForRetries`, `service/history/workflow/activity.go @ v1.31.0`).
-4. Increment the activity's `stamp`.
-5. Emit `ActivityOp::Upsert`.
-6. If the workflow itself is not paused, emit `DispatchOp::EnqueueActivityTask`. If the workflow is paused, defer redispatch until `UnpauseWorkflow`.
+1. Reset the activity attempt counter to `1`.
+2. With `reset_heartbeat`, clear a scheduled activity's heartbeat details and last heartbeat time at once. A started activity keeps both and is flagged `reset_heartbeats`, so the running worker can keep heartbeating; retry preparation clears them (`ResetActivity`, `UpdateActivityInfoForRetries`, `service/history/workflow/activity.go @ v1.31.0`).
+3. Increment the activity's `stamp`.
+4. Emit `ActivityOp::Upsert`, and no `RequestDedupeOp`.
+5. If the workflow itself is not paused, emit `DispatchOp::EnqueueActivityTask`. If the workflow is paused, defer redispatch until `UnpauseWorkflow`.
 
 ### `ChildStartConfirmed`
 
@@ -905,13 +904,16 @@ event is buffered in this task: then only the event is recorded.
 
 ### `ProtocolMessage` (workflow command)
 
-ProtocolMessage is the carrier mechanism for update events within a WFT completion. It controls where update acceptance, completion, and rejection events appear in history relative to other workflow commands in the same transition.[^update]
+ProtocolMessage is the carrier mechanism for update messages within a WFT completion. It controls where update acceptance and completion events appear in history relative to other workflow commands in the same transition.[^update] A rejection writes no event.
 
-The worker sends `ProtocolMessage` commands interleaved with other workflow commands (ScheduleActivity, StartTimer, etc.). Each ProtocolMessage carries an `UpdateProtocolBody` that determines what event to emit:
+The worker sends `ProtocolMessage` commands interleaved with other workflow commands (ScheduleActivity, StartTimer, etc.). Each ProtocolMessage carries an `UpdateProtocolBody` that determines what happens:
 
-- `UpdateProtocolBody::Accepted { update_id, accepted_request, sequencing_event_id }` — emit `WorkflowExecutionUpdateAccepted` carrying the admitted request (none when a `WorkflowExecutionUpdateAdmitted` event of the run carries the update), add `PendingUpdate` to state. Reject with `DuplicateUpdateId` if the update_id is already pending.
-- `UpdateProtocolBody::Completed { update_id, result, failure, identity, meta_update_id }` — emit `WorkflowExecutionUpdateCompleted` carrying the worker's identity, remove from pending. Reject with `BadUpdateMessage` when the response has no meta or `meta_update_id` is not the update's id. Reject with `UnknownUpdate` if not found.
-- `UpdateProtocolBody::Rejected { update_id, failure }` — emit `WorkflowExecutionUpdateRejected`, remove from pending. Reject with `UnknownUpdate` if not found.
+- `UpdateProtocolBody::Accepted { update_id, accepted_request, sequencing_event_id }` — emit `WorkflowExecutionUpdateAccepted` carrying the admitted request (none when a `WorkflowExecutionUpdateAdmitted` event of the run carries the update), add `PendingUpdate` to state.
+- `UpdateProtocolBody::AcceptedWithoutMessageId { update_id, has_request, sequencing_event_id }` — an acceptance that doesn't name the message it answers. Always reject, once the update's state would have allowed an acceptance.
+- `UpdateProtocolBody::Completed { update_id, result, failure, identity, meta_update_id }` — emit `WorkflowExecutionUpdateCompleted` carrying the worker's identity, remove from pending. Reject also when the response has no meta or `meta_update_id` is not the update's id.
+- `UpdateProtocolBody::Rejected { update_id, failure, has_request }` — remove from the admitted updates, and emit nothing.
+
+A message for an update that the run doesn't know, or in a state that doesn't allow it, is rejected with `BadUpdateMessage`, which names the update and its state. An update that an earlier message of the same completion rejected counts as completed for the messages after it.
 
 Since the kernel processes workflow commands sequentially, the position of the ProtocolMessage in the command list directly determines where the update event lands in the event sequence. No buffering or reordering is needed.
 
@@ -992,7 +994,7 @@ The kernel's `Reject` error type is a precise, enumerated set of rejection reaso
 - `WorkflowPaused`: update rejected while workflow status is paused. (Feature 11)
 - `AlreadyPaused`: duplicate pause request with a different request ID. (Feature 11)
 - `NotPaused`: unpause request against a non-paused workflow. (Feature 11)
-- `ActivityNotPaused(String)`: unpause request against an activity that is not paused. (Feature 11)
+- `ActivityAlreadyPaused`: pause request against an activity that another request paused. (Feature 11)
 - `HistoryIntegrity(String)`: a computed transition broke a history-integrity rule (contiguous ids, a started task's frozen history, a task's reserved ids); nothing commits and the caller receives an internal error. See [Event ID](#event-id).
 
 ### Future additions

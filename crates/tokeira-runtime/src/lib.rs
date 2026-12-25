@@ -33,6 +33,7 @@ pub mod chasm;
 #[cfg(test)]
 mod child_start;
 mod circuit_breaker;
+mod close_attempts;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 mod deadline_wake;

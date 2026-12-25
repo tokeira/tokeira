@@ -18,8 +18,8 @@
 //! the client v1.32.0 would have used; an attempt that still fails with a
 //! retryable error is repeated in place, up to `ITEM_RETRY_LIMIT` times. The
 //! item counts once, complete or failed, whatever the number of attempts. Every
-//! attempt sends the same request ID (`target_request_id`), also after another
-//! node has taken the batch over, so the run that an item targets applies it once.
+//! attempt sends the same request ID, also after another node has taken the batch
+//! over; `target_request_id` says what a repeated call does.
 //!
 //! The timings below are v1.32.0's fixed defaults, not configuration: a public
 //! `StartBatchOperation` cannot change any of them.
@@ -346,9 +346,15 @@ where
 ///
 /// The batcher derives those of a signal and a reset from the job ID
 /// (`service/worker/batcher/activities.go:698-699, 740-744 @ v1.32.0`), and Tokeira
-/// derives the same ones. It gives the other operations none, so that one repeated
-/// after a restart is applied again. Tokeira gives them one that only this life of
-/// the job has, so that a new job with an old ID still applies its operation.
+/// derives the same ones. It gives the other operations none. A call to the edge needs
+/// one here, so they get one that only this life of the job has, and a new job with an
+/// old ID shares none.
+///
+/// A call is repeated when the answer to the first was lost, or when another node works
+/// its page again. The run knows the ID of a signal or a reset, and applies it once. A
+/// terminate, a cancel or a delete finds nothing left to do. A change to a workflow's
+/// options or to its activities is carried out again, whatever its ID, as in v1.32.0
+/// (`activities.go:753-840 @ v1.32.0`).
 fn target_request_id(
     request: &StartBatchOperationRequest,
     incarnation: Uuid,

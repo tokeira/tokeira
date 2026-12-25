@@ -217,15 +217,15 @@ Implementation sketch:
 4. `self.submit(run_key, command).await` — routes through lane, kernel applies, storage commits.
 5. Match on `CommitResult`:
    - `Applied { new_state }` → extract `accepted_event_id` from `new_state.pending_updates[&update_id]`.
-   - `Duplicate` → remove pre-registered entry (if any) via `self.update_registry.remove(run_key, &update_id)`, return `UpdateOutcome::Accepted { accepted_event_id: 0 }` immediately. Do NOT wait for completion — the bare `Duplicate` carries no state, so the runtime cannot know whether the original update is still pending or already terminal.
-   - `Conflict` / error → remove pre-registered entry (if any) via `self.update_registry.remove(run_key, &update_id)`, return error to caller.
+   - `Duplicate` → the lane has given up the pre-registered entry (if any), which tells any caller that attached to it to ask again (`api-conformance-update-lifecycle` criterion 2.8); return `UpdateOutcome::Accepted { accepted_event_id: 0 }` immediately. Do NOT wait for completion — the bare `Duplicate` carries no state, so the runtime cannot know whether the original update is still pending or already terminal.
+   - `Conflict` / error → the entry has gone in the same way, return error to caller. Only a refusal because the run already has the update keeps it, and the caller waits there.
 6. If `wait_policy == Accepted`, return `UpdateOutcome::Accepted { accepted_event_id }`.
 7. `tokio::time::timeout(timeout, complete_rx).await` (the channel was created in step 3):
    - `Ok(Ok(Completed { result }))` → return `UpdateOutcome::Completed { accepted_event_id, result }`.
    - `Ok(Ok(Rejected { failure }))` → return `UpdateOutcome::Rejected { accepted_event_id, failure }`.
    - `Ok(Ok(RunClosed))` → return error indicating run closed.
    - `Ok(Err(_))` → channel closed unexpectedly, return error.
-   - `Err(_)` → timeout expired, `self.update_registry.remove(run_key, &update_id)`, return timeout error with accepted_event_id context.
+   - `Err(_)` → timeout expired; the caller is taken off the entry, and gets the stage the update has reached (`api-conformance-update-lifecycle` criterion 2.5).
 
 ### Lane Activation Changes
 

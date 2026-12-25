@@ -7855,9 +7855,9 @@ mod tests {
         let refused = stack.service.call(start("after-the-deadline")).await;
         stack.background_cancel.cancel();
         let status = refused.expect_err("the owner admitted a write after its lease deadline");
-        assert_eq!(status.code(), tonic::Code::Aborted, "{status:?}");
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
         assert!(
-            status.message().contains("not shard owner"),
+            status.metadata().contains_key("tokeira-bundle-id"),
             "the refusal names the lapsed ownership: {status:?}"
         );
     }

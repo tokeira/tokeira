@@ -847,6 +847,53 @@ async fn a_missing_workflow_counts_as_done() {
     assert_eq!(progress, (State::Completed, 1, 1, 0));
 }
 
+/// So does one whose run is deleted after the batch has found it, and it isn't tried
+/// again (`service/worker/batcher/activities.go:962-984 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_workflow_that_is_deleted_meanwhile_counts_as_done() {
+    use batch::{
+        batch_operation_reset_activities::Activity as Reset,
+        batch_operation_unpause_activities::Activity as Unpause,
+        batch_operation_update_activity_options::Activity as Update,
+    };
+    let clears_the_override = batch::BatchOperationUpdateWorkflowExecutionOptions {
+        workflow_execution_options: Some(workflow::WorkflowExecutionOptions::default()),
+        update_mask: Some(prost_types::FieldMask {
+            paths: vec!["versioning_override".to_owned()],
+        }),
+        ..Default::default()
+    };
+    let operations = [
+        Operation::TerminationOperation(batch::BatchOperationTermination::default()),
+        cancel(),
+        signal(),
+        reset(vec![], vec![]),
+        Operation::UpdateWorkflowOptionsOperation(clears_the_override),
+        Operation::UnpauseActivitiesOperation(batch::BatchOperationUnpauseActivities {
+            activity: Some(Unpause::MatchAll(true)),
+            ..Default::default()
+        }),
+        Operation::ResetActivitiesOperation(batch::BatchOperationResetActivities {
+            activity: Some(Reset::MatchAll(true)),
+            restore_original_options: true,
+            ..Default::default()
+        }),
+        Operation::UpdateActivityOptionsOperation(batch::BatchOperationUpdateActivityOptions {
+            activity: Some(Update::MatchAll(true)),
+            restore_original: true,
+            ..Default::default()
+        }),
+    ];
+    for operation in operations {
+        let cluster = Cluster::new();
+        let targets = cluster.seed("wf", 1, true).await;
+        let request = listed("job", operation.clone(), targets);
+        let (calls, progress) = run(&cluster, RecordingRuntime::deleting_runs(), request).await;
+        assert_eq!(calls.len(), 1, "{operation:?}");
+        assert_eq!(progress, (State::Completed, 1, 1, 0), "{operation:?}");
+    }
+}
+
 /// A signal refused as busy is retried in place, every attempt with the job's one
 /// request ID, and the target counts once
 /// (`service/worker/batcher/activities.go:605-615, 886-930 @ v1.32.0`).

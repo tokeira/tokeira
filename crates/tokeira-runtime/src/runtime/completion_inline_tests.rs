@@ -89,7 +89,11 @@ pub(super) fn completion(
     }
 }
 
-async fn admit(runtime: &TokeiraRuntime<InMemoryStore>, task: &StartedWorkflowTask, id: &str) {
+pub(super) async fn admit(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    task: &StartedWorkflowTask,
+    id: &str,
+) {
     runtime
         .update_workflow(
             ExecutionRef {

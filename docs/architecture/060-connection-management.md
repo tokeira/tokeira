@@ -17,7 +17,7 @@ Aurora DSQL connection management is a correctness and operability boundary. Tok
 
 Tokeira therefore treats the DSQL reservoir as the sole owner of physical database connections. There is no sqlx `PgPool` in the runtime path.
 
-The design goal is simple: an operation either gets an already-safe connection or receives storage backpressure within a second. A request never triggers a connection-open cascade.
+The design goal is simple: an operation gets an already-safe connection at once while the node has a free one, and otherwise waits its turn for one. Storage backpressure is the answer in two cases: when the node cannot connect, within about two seconds, and, rarely, when an operation's connection was retired just as its turn came and no other was free within a second. A request never triggers a connection-open cascade.
 
 ## Reservoir Ownership
 
@@ -93,11 +93,24 @@ A connection DSQL or the network has closed must not reach a caller, and a calle
 
 ## Admission Path
 
-Every storage operation is first admitted by its class (`ClassAdmission`), then checks a connection out of the reservoir. Any class takes any free connection, while `commit` and `control` each keep a reserve of `max(1, recent peak)` over the last minute, so a burst of reads or projection work cannot take the connections commits need, and no class waits beside a connection another class is not using. Waiters are woken in arrival order, control first, then commit, then the rest. An operation holds at most one admission at a time: one that took a second while holding the first could wait forever on itself, so an operation that runs several statements runs them on the connection it holds.
+Every storage operation is first admitted by its class (`ClassAdmission`), then checks a connection out of the reservoir.
 
-Checkout takes the ready connection returned most recently at once, or waits up to one second (`CHECKOUT_WAIT`) for one to be returned or created. If none arrives, the admission is dropped and `ReservoirError::Empty` is returned. Checkout itself never connects or calls DynamoDB, and its wait is cancel-safe: a request dropped while it waits takes no connection off the ready stack. Taking the most recent connection keeps a small working set busy, with sqlx's prepared statements warm on it, while the rest stay idle and cost nothing; handed out oldest first, thousands of connections would take turns, and most requests would land on one that had not prepared their statement.
+**One pool.** A node's connections are one pool, and none is kept for a class. DSQL bills for what a connection does, not for being open, so a connection kept back would save nothing. An operation of any class takes a free connection at once, and no operation waits while the node holds a free one.
 
-Admissions never outnumber the connections the node holds, so after admission only a connection between retirement and its replacement can be missing: a returned connection arrives within microseconds and a replacement within one connect. One second covers that gap with room to spare and stays far below the deadlines clients set on their calls. The storage layer does not see a request's deadline, so the wait is fixed rather than deadline-aware.
+**Turns.** When every connection is in use, the operations of each class wait in a line, in arrival order, and the classes take turns at each connection that frees: `control`, `commit`, `read`, `projection`, `maintenance`, and round again. A class with no one waiting is passed over. `projection` is also passed over in every second round while another class waits: no client waits for it, and what it has not applied yet is safe in its log. So a flood of one class slows the others and never shuts one out. While every class waits, nine freed connections give two turns each to `control`, `commit`, `read` and `maintenance`, and one to `projection`. An operation that is nth in `control`'s line has its turn by the time 4n + ⌈n/2⌉ connections have freed.
+
+**How long an operation waits.** An operation waits for its turn until its caller gives up, with two exceptions:
+
+- A lease renewal, the owner claim, and the first steps of an embedded engine's start each lose more by giving up early than by waiting, so each states a deadline and waits until then, however few connections the node holds. A shard is given up when its lease ends, not because a renewal waited.
+- On a node that holds fewer than its five starting connections, any other operation gives up after one second (`CHECKOUT_WAIT`). Such a node cannot connect, and its callers are better answered.
+
+Shutting a node's connections down ends every wait at once. That is the last step of a stop ([Shutdown](#shutdown)), and it also happens when a start is refused. Before it, a stopping node finishes the requests it has admitted, and their operations wait as described above.
+
+**One admission for each operation.** An operation that took a second admission while holding the first could wait forever on itself, so an operation that runs several statements runs them on the connection it holds. Builds with debug assertions panic when an operation asks for a second one, so a test finds it.
+
+**Checkout.** An admitted operation takes the ready connection returned most recently at once, or waits for one to be returned or created: until its deadline if it stated one, and otherwise up to one second. If none arrives, the admission is dropped and `ReservoirError::Empty` is returned. Checkout itself never connects or calls DynamoDB, and its wait is cancel-safe: a request dropped while it waits takes no connection off the ready stack. Taking the most recent connection keeps a small working set busy, with sqlx's prepared statements warm on it, while the rest stay idle and cost nothing; handed out oldest first, thousands of connections would take turns, and most requests would land on one that had not prepared their statement.
+
+An operation is admitted only while the node holds a connection for it, and a connection counts as held only once it is open. A connection can still be retired between an admission and its checkout, and the admitted operation then waits for the next: a returned connection arrives within microseconds and a replacement within one connect. One second covers that gap with room to spare and stays far below the deadlines clients set on their calls. The storage layer does not see a client's deadline, so a client's call waits a fixed time here.
 
 An admission travels with its connection. When an operation finishes, its admission is released only once the connection is back on the ready stack or retired. If the admission came back first, the next caller of that class could be admitted while the connection it needs is still on its way back, and find the reservoir empty.
 
@@ -105,11 +118,13 @@ An empty reservoir reaches the client as `RESOURCE_EXHAUSTED`, with cause `RESOU
 
 The classes match the runtime `DbClass` enum:
 
-- `control`
-- `commit`
-- `read`
-- `projection`
-- `maintenance`
+- `control`: keeping what the node owns, such as shard leases and the owner claim.
+- `commit`: what a client waits to have written, such as a run's transition, an activity's visibility row, a deletion or a registration.
+- `read`: what a client waits to read, such as a run, its history, a list or a count.
+- `projection`: the projectors, and the scan that repairs missed visibility rows.
+- `maintenance`: work of the node's own, such as recovering a shard, delivering a closed run's effects to other runs, and deleting what has expired.
+
+A call that a client waits for takes only `read` and `commit`. Visibility rows are written by both sides, an activity's by the call that changed it and a workflow's by a projector, so the visibility store comes in two forms over the same rows: the clients' store takes `read` and `commit`, and the writer's store takes `projection`. Applies of runs that share rollup counters take turns at a lock, and an apply takes that lock only once it has its connection, so a client waits there for one transaction of the writer's at most, never for the writer's turn.
 
 ## Broken Connections
 
@@ -135,7 +150,15 @@ The ledger starts at nine tenths of DSQL's published rate and burst: 90 connecti
 
 **The count.** The ledger reads the cluster's connection limit from Service Quotas about every ten minutes: the cluster's own value if one is set, otherwise the account's value for the Region. Until a read succeeds it uses DSQL's published 10,000, and after a failed read it keeps the last value it read. The fleet ceiling is nine tenths of the limit; the rest is left for connections the ledger does not book, such as schema commands. Every refresh interval, `max(1 s, nodes ÷ 200 s)`, a node reads every item in one `BatchGetItem` and renews its entry with its allocation, the connections it holds and has in use, its callers waiting, its recent peak and its process maximum. Its allocation then moves as [Fleet Capacity](#fleet-capacity) describes. An entry written by an earlier release, without a process maximum, counts as a node its process does not bound. An entry not renewed for `max(30 s, 3 refreshes)` has lapsed, and the first node that reads it releases its allocation, once.
 
-**Out of reach.** A node that cannot reach the table, after the SDK's own retries, admits through a process-local limiter at its share of the fleet's pace, within its last allocation, and charges the rate item for what it opened once the table answers. `tokeira_dsql_connection_ledger_unreachable` reads one meanwhile. A node that has never read the table starts and opens no connection until the table answers, and warns once, naming the table.
+**Out of reach.** A node that cannot reach the table, after the SDK's own retries, admits through a process-local limiter at its share of the fleet's pace, within its last allocation, and charges the rate item for what it opened once the table answers. `tokeira_dsql_connection_ledger_unreachable` reads one meanwhile. A write that the table refuses because another node is being taken out of the same item is sent again, up to five times in all, with short random pauses, before it counts as a failure. A node that has never read the table starts and opens no connection until the table answers, and warns once, naming the table.
+
+**A wrong count.** Two rare faults leave connections allocated to no node. A process can be killed between allocating connections and recording them in its entry: a running node then loses what it was adding, and a starting node its whole fair share, which for a sole node is the whole ceiling. Or the answer to an update is lost, and the SDK sends the update again though it had applied. A release sent twice errs the other way, and the fleet may go above its ceiling. The engine doesn't correct the count itself. The fault shows when `tokeira_dsql_node_connection_allocation` stays below `tokeira_dsql_node_connection_fair_share` on a node, though the allocations of all nodes come to less than `tokeira_dsql_fleet_connection_ceiling`. Deleting the count item corrects it, best while no node starts or stops:
+
+```bash
+aws dynamodb delete-item --table-name <table> --key '{"pk": {"S": "dsql_connect_count#<endpoint>"}}'
+```
+
+The next refresh creates the item again from the nodes' entries, with the ceiling at nine tenths of the limit. No connection in use is closed.
 
 The acquisition order is:
 
@@ -220,7 +243,8 @@ Connection metrics use existing `tokeira_dsql_pool_*` names where a signal alrea
 - `tokeira_dsql_pool_connections_retired_total`, by `reason` = `expired` (replaced by rotation), `guard_window` (reached the hand-out age), `broken`, `budget_cap` (above the node's limit, or trimmed to keep a place for rotation), `dead_idle`, `unsettled` or `shutdown`
 - `tokeira_dsql_pool_connections_returned_total`
 - `tokeira_dsql_reservoir_live_connections`
-- `tokeira_dsql_pool_class_budget_total` (the connections held in reserve for the class), `tokeira_dsql_pool_class_in_use` and `tokeira_dsql_pool_class_waiters`, by `class`
+- `tokeira_dsql_pool_class_in_use` and `tokeira_dsql_pool_class_waiters`, by `class`. A class has waiters only while every connection the node holds is in use, and the shipped alert `DsqlClassBudgetSaturation` fires when a class has had some at every observation for five minutes
+- `tokeira_dsql_pool_class_budget_total`, by `class`: the connections the class may use, which is every connection the node holds, so it reads the same for each class
 - `tokeira_dsql_class_permit_wait_duration_seconds`
 - `tokeira_dsql_connection_error_total`, whose `refused` kind counts connects DSQL refused
 
@@ -245,4 +269,15 @@ What a connection is used for is counted in round trips. `tokeira_dsql_operation
 
 ## Shutdown
 
-The reservoir aborts its background tasks on drop. It also exposes explicit shutdown paths through `Reservoir::shutdown`, `DsqlConnectionDirector::shutdown`, and `DsqlStore::shutdown` so embedding code can stop refilling before it drops the store. A stopped node's entry stays in the ledger until it lapses, `max(30 s, 3 refreshes)` later, and the next node to read it releases its allocation to the fleet.
+`tokeirad` stops its parts one after another, so that each still has what it needs:
+
+1. The server finishes the requests it has admitted.
+2. Background work is cancelled.
+3. A node without a controller releases its owner claim, over one of its connections, so that the next node can start at once.
+4. The node shuts its connections down. Every operation still waiting for one ends, and new ones are refused. Idle connections close at once, and one in use closes when its operation ends. The node then leaves the ledger, and the fleet can use its allocation at once.
+
+The last step also runs when the server ended by itself, when the node lost its claim, and when a start is refused. It gives the ledger's table five seconds, and asks again when another node's write gets in the way. If the table doesn't answer in that time or refuses, or the process is killed, the node's entry stays until it lapses, `max(30 s, 3 refreshes)` after its last renewal, and the next node to read it releases its allocation to the fleet. Unless the process was killed, the node logs a warning that its entry stayed.
+
+With polling workers a stop can take longer than the 30 seconds after which ECS and Kubernetes kill a process by default, because the first step waits for open long polls, which last up to 60 seconds: set `stopTimeout` in the ECS task definition, or `terminationGracePeriodSeconds` in the Kubernetes pod, to 120 seconds, which leaves a minute for the other steps.
+
+Embedding code shuts connections down through `DsqlConnectionDirector::shutdown` or `DsqlStore::shutdown`. An embedded engine's director first waits, up to its deadline, for the connections in use to come back. Dropping a reservoir closes its idle connections and aborts its background tasks, and leaves the entry to lapse.

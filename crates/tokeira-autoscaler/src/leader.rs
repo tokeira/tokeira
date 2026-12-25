@@ -121,6 +121,8 @@ impl AutoscalerLeader {
                 self.node_id.clone(),
                 epoch,
                 self.node_endpoint.clone(),
+                // The leader keeps no end of its lease to state.
+                None,
             )
             .await?;
         match outcome {
@@ -176,6 +178,7 @@ mod tests {
                 "other-owner".to_owned(),
                 ShardEpoch(99),
                 "127.0.0.1:2".to_owned(),
+                None,
             )
             .await
             .expect("external renewal attempt succeeds");

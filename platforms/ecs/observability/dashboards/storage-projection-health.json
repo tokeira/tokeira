@@ -733,7 +733,7 @@
         "x": 0,
         "y": 41
       },
-      "description": "Logical admission state by DbClass. Waiters indicate class-level saturation before physical pool exhaustion.",
+      "description": "Connections in use and operations waiting, by class of work. Every class may use every connection the nodes hold, so each class's total is the same. Waiters mean that every connection the node holds is in use.",
       "options": {
         "tooltip": {
           "mode": "multi",

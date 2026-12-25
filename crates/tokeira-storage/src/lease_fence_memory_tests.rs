@@ -198,7 +198,8 @@ async fn an_unrenewed_lease_lapses_after_its_duration() {
                 HOME,
                 OWNERS[0].to_owned(),
                 epoch,
-                "127.0.0.1:7233".to_owned()
+                "127.0.0.1:7233".to_owned(),
+                None
             )
             .await
             .unwrap(),

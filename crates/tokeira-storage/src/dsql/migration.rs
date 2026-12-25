@@ -497,10 +497,10 @@ impl MigrationRunner {
             .iter()
             .filter(|migration| migration.version <= target)
         {
-            // The single admitted Control connection deliberately performs
-            // renewal and migration work sequentially. This preserves the
-            // embedded class budget while ensuring each potentially blocking
-            // DSQL async-index wait begins with a fresh schema lease.
+            // The one connection this operation was admitted for renews the lease
+            // and migrates in turn. A second one, taken while it holds the first,
+            // could wait forever on itself. Each DSQL async-index wait, which may
+            // block for long, begins with a fresh schema lease.
             renew_migration_lease(connection, leases, migration_lease, migration_gate).await?;
             ensure_migration_fence(connection, migration_lease).await?;
             let observed = read_applied_migrations(connection).await?;

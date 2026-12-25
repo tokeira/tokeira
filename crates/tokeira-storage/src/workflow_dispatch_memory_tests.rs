@@ -429,7 +429,7 @@ proptest::proptest! {
                 assert_eq!(store.row(key).await.unwrap().is_some(), !delete);
             }
             if loss == 0 {
-                assert_eq!(store.renew_bundle(home, "old".into(), epoch, "endpoint".into()).await.unwrap(), LeaseOutcome::Renewed { epoch });
+                assert_eq!(store.renew_bundle(home, "old".into(), epoch, "endpoint".into(), None).await.unwrap(), LeaseOutcome::Renewed { epoch });
             } else {
                 store.relinquish_bundle(home, "old".into(), epoch).await.unwrap();
                 if loss == 2 {

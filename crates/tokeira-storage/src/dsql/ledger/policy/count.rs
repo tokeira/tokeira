@@ -208,9 +208,10 @@ impl LimitInUse {
     }
 }
 
-/// The update creating a missing count item, from the limit in use and the
-/// allocations the live entries hold. It applies only while the item is
-/// still missing, so two nodes creating it at once create it once.
+/// The update creating a missing count item, from the limit in use and the sum
+/// of every entry's allocation, lapsed entries included, because a sweep adds
+/// theirs to `unallocated`. It applies only while the item is still missing, so
+/// two nodes creating it at once create it once.
 pub(crate) fn plan_create(
     limit: u32,
     source: LimitSource,

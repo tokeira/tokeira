@@ -278,9 +278,9 @@ where
     /// The runs of different rollup stripes are applied concurrently, at most one run
     /// of a stripe at a time (criterion 2.10). Their rows and counter rows are
     /// disjoint, so their applies never conflict, while two runs of one stripe would
-    /// contend on its counter rows. Each stripe's runs go in page order, on this task,
-    /// and the store bounds how many applies hold a connection at once: on DSQL, the
-    /// projection class's.
+    /// contend on its counter rows. Each stripe's runs go in page order, on this task.
+    /// On DSQL each apply waits for its connections in the projectors' line, so a page
+    /// takes no more of them than its turns give it.
     async fn apply_page(
         &self,
         images: &[ProjectionRecord],

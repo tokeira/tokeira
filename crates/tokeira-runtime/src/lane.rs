@@ -4188,6 +4188,7 @@ mod tests {
             _owner: String,
             _epoch: ShardEpoch,
             _node_endpoint: String,
+            _deadline: Option<tokio::time::Instant>,
         ) -> Result<LeaseOutcome> {
             Ok(LeaseOutcome::Renewed {
                 epoch: ShardEpoch::ZERO,

@@ -3111,12 +3111,20 @@ pub trait LeaseRepository: Send + Sync {
     ) -> Result<LeaseOutcome>;
     /// Renew an existing lease for `bundle` at the
     /// given `epoch`. Fails if the epoch is stale.
+    ///
+    /// `deadline` is when the lease the caller holds ends. A backend that
+    /// shares a pool of connections waits for one until then, because giving
+    /// up earlier would lose the shard while there was still time to keep it.
+    /// `None` states no deadline, and the renewal then gives up as soon as the
+    /// backend's other operations would. A backend without connections has
+    /// nothing to wait for and ignores it.
     async fn renew_bundle(
         &self,
         bundle: ShardId,
         owner: String,
         epoch: ShardEpoch,
         node_endpoint: String,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<LeaseOutcome>;
 
     /// List all bundle leases known to the repository.
@@ -3176,23 +3184,33 @@ pub enum LeaseOutcome {
     },
 }
 
-/// Database work classes used by the connection director to separate admission
-/// budgets, keeping maintenance from consuming control-plane capacity.
+/// What a storage operation is for, which decides whose turn it is when every
+/// connection the node holds is in use.
 ///
-/// Priority order (highest first): `Control` >
-/// `Commit` > `Read` > `Projection` > `Maintenance`.
+/// No connection belongs to a class: an operation of any class takes a free
+/// connection at once. Only when none is free do operations wait, each in its
+/// class's line, and the classes then take turns at each connection that frees,
+/// in the order below. `Projection` sits out every second round while others
+/// wait.
+///
+/// A call that a client waits for takes only `Read` and `Commit`.
+///
 /// See [060-connection-management](../../docs/architecture/060-connection-management.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DbClass {
-    /// Shard lease and cluster-control operations.
+    /// Keeping what this node owns: shard leases and the owner claim, which end
+    /// if their renewal waits too long, and the cluster's generation and schema.
     Control,
-    /// State-transition commits (OCC fenced writes).
+    /// Writes that a client waits for: a run's transition, an activity's
+    /// visibility row, a deletion, a registration.
     Commit,
-    /// Read-path queries (load run, read history).
+    /// Reads that a client waits for: a run, its history, a list or a count.
     Read,
-    /// Projection sink writes.
+    /// The projectors and the scan that repairs missed visibility rows. No client
+    /// waits for them, and what they have not applied yet stays in their log.
     Projection,
-    /// Background housekeeping (archival, cleanup).
+    /// Work of the node's own: recovering a shard, delivering a closed run's
+    /// effects to other runs, and deleting what has expired.
     Maintenance,
 }
 
@@ -3974,9 +3992,10 @@ where
         owner: String,
         epoch: ShardEpoch,
         node_endpoint: String,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<LeaseOutcome> {
         (**self)
-            .renew_bundle(bundle, owner, epoch, node_endpoint)
+            .renew_bundle(bundle, owner, epoch, node_endpoint, deadline)
             .await
     }
 

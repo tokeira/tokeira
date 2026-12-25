@@ -59,7 +59,7 @@ impl Live {
     ) -> Result<(
         ServerStack,
         Option<EngineSnapshotPolicy>,
-        Option<node_claim::NodeClaim>,
+        Option<NodeStorage>,
     )> {
         build_and_serve(
             SocketAddr::from(([127, 0, 0, 1], grpc)),
@@ -159,7 +159,7 @@ async fn a_schema_at_the_target_starts_and_serves() {
     let (
         (server_task, bound_addr, shutdown_tx, background_cancel, _logs, _recorder),
         _snapshot,
-        node_claim,
+        storage,
     ) = live
         .start(free_port(), free_port())
         .await
@@ -177,12 +177,11 @@ async fn a_schema_at_the_target_starts_and_serves() {
         .await
         .expect("the server task joins")
         .expect("the node shuts down cleanly");
-    if let Some(claim) = node_claim {
-        claim
-            .shut_down()
-            .await
-            .expect("the node releases its single-node claim");
-    }
+    storage
+        .expect("a DSQL node has storage to give back")
+        .shut_down()
+        .await
+        .expect("the node releases its single-node claim");
 }
 
 /// A schema one version past what the release reads is refused with the

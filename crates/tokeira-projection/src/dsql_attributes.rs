@@ -469,7 +469,7 @@ impl DsqlVisibilityStore {
         for table in [ATTR_CELL_TABLE, ATTR_VALUE_TABLE] {
             loop {
                 let (chunk, more) = retry_conflicts(Some(CLEANUP_CONFLICT_ATTEMPTS), || async {
-                    let mut permit = self.director.acquire(DbClass::Projection).await?;
+                    let mut permit = self.writing().await?;
                     let mut tx = permit.begin().await?;
                     let result = delete_below_chunk(
                         &mut tx,

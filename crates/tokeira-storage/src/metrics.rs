@@ -380,17 +380,21 @@ pub fn record_dsql_connection_probe(endpoint: &str, outcome: &'static str) {
         .increment(1);
 }
 
-/// One class's admission: the connections held in reserve for it, those it
-/// has in use, and its callers waiting, recorded together on one label set.
-/// The reserve keeps the gauge name `tokeira_dsql_pool_class_budget_total`,
-/// which dashboards already read.
+/// One class's admission: the connections it may use, those it has in use, and
+/// its callers waiting, recorded together on one label set.
+///
+/// A class may use every connection the node holds, so `held` is the same for
+/// each class. It keeps the gauge name `tokeira_dsql_pool_class_budget_total`,
+/// which dashboards already read. A class's use divided by it stays low while
+/// several classes share a full pool, so only `waiters` says that a class
+/// waits.
 pub fn record_dsql_pool_class_admission(
     class: DbClassLabel,
-    reserve: usize,
+    held: usize,
     in_use: usize,
     waiters: usize,
 ) {
-    gauge!(DSQL_POOL_CLASS_BUDGET_TOTAL, "class" => class.as_str()).set(reserve as f64);
+    gauge!(DSQL_POOL_CLASS_BUDGET_TOTAL, "class" => class.as_str()).set(held as f64);
     gauge!(DSQL_POOL_CLASS_IN_USE, "class" => class.as_str()).set(in_use as f64);
     gauge!(DSQL_POOL_CLASS_WAITERS, "class" => class.as_str()).set(waiters as f64);
 }

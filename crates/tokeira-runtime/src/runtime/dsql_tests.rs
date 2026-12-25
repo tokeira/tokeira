@@ -12,7 +12,7 @@ use std::path::Path;
 use tokeira_kernel::{BasicKernel, Kernel, TerminateRequest};
 use tokeira_storage::{
     DeleteRunRequest, LeaseOutcome, ProjectionImageKey, ProjectionLog, WriteFence,
-    dsql::{DsqlPoolConfig, DsqlStore, MigrationConfig, ReservoirConfig},
+    dsql::{DsqlConnectionDirector, DsqlPoolConfig, DsqlStore, MigrationConfig, ReservoirConfig},
 };
 use tokeira_types::WorkflowId;
 
@@ -669,9 +669,15 @@ fn workflow_dispatch_live_fenced_repair_final_gate() {
             let lease_change = async {
                 if loss == 0 || loss == 3 {
                     assert_eq!(
-                        repo.renew_bundle(home, "repair-gate-old".into(), epoch, "endpoint".into())
-                            .await
-                            .unwrap(),
+                        repo.renew_bundle(
+                            home,
+                            "repair-gate-old".into(),
+                            epoch,
+                            "endpoint".into(),
+                            None,
+                        )
+                        .await
+                        .unwrap(),
                         LeaseOutcome::Renewed { epoch }
                     );
                 } else {
@@ -1020,6 +1026,31 @@ async fn child_release_parent_intents(
     }
 }
 
+/// Look ten times a second, until `stop`, for an operation that waits beside a free
+/// connection. A connection that has just opened may show one for a moment, so this
+/// fails only if two looks in a row do.
+async fn watch_for_waits_beside_a_free_connection(
+    director: Arc<DsqlConnectionDirector>,
+    stop: CancellationToken,
+) -> Result<()> {
+    let mut looks = tokio::time::interval(std::time::Duration::from_millis(100));
+    let (mut looked, mut in_a_row, mut most_in_a_row) = (0, 0, 0);
+    while stop.run_until_cancelled(looks.tick()).await.is_some() {
+        looked += 1;
+        if director.waits_beside_a_free_connection_for_tests() {
+            in_a_row += 1;
+            most_in_a_row = most_in_a_row.max(in_a_row);
+        } else {
+            in_a_row = 0;
+        }
+    }
+    anyhow::ensure!(
+        most_in_a_row < 2,
+        "operations waited beside a free connection in {most_in_a_row} of {looked} looks in a row"
+    );
+    Ok(())
+}
+
 // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement.
 #[tokio::test]
 #[ignore = "requires an ephemeral Aurora DSQL database"]
@@ -1094,6 +1125,11 @@ async fn child_fan_out_live_starts_every_child() -> Result<()> {
     }
     .await;
     let measurement = FanOutMeasurement::new(None);
+    let measured = CancellationToken::new();
+    let waits = tokio::spawn(watch_for_waits_beside_a_free_connection(
+        director.clone(),
+        measured.clone(),
+    ));
     let runtime = TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
         repo.clone(),
         1,
@@ -1132,6 +1168,8 @@ async fn child_fan_out_live_starts_every_child() -> Result<()> {
             },
         )
         .await;
+    measured.cancel();
+    let waits = waits.await.map_err(Into::into).and_then(|waits| waits);
     runtime.runtime_shutdown.begin_shutdown();
     for id in &homes {
         runtime.relinquish_shard(*id).await;
@@ -1158,6 +1196,7 @@ async fn child_fan_out_live_starts_every_child() -> Result<()> {
     }
     .await;
     let closed = director.shutdown().await;
+    let result = finish_cleanup(result, waits, "watch over the waits for a connection");
     let result = finish_cleanup(result, stopped.map_err(Into::into), "runtime shutdown");
     let result = finish_cleanup(result, cleanup, "fixture cleanup");
     finish_cleanup(result, closed, "connection shutdown")

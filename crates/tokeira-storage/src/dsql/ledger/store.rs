@@ -25,18 +25,23 @@ use std::{
         Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use aws_sdk_dynamodb::{
     Client,
     error::{DisplayErrorContext, SdkError},
-    operation::{transact_write_items::TransactWriteItemsError, update_item::UpdateItemError},
+    operation::{
+        transact_write_items::TransactWriteItemsError,
+        update_item::{UpdateItemError, UpdateItemOutput, builders::UpdateItemFluentBuilder},
+    },
     types::{
         AttributeValue, KeysAndAttributes, ReturnValue, ReturnValuesOnConditionCheckFailure,
         TransactWriteItem, Update as DynamoDbUpdate,
     },
 };
+use rand::Rng;
 
 use super::{
     item::{Check, Effect, Field, Item, Update},
@@ -61,6 +66,14 @@ const ENTRY_PREFIX: &str = "n_";
 /// `BatchGetItem` may leave keys unprocessed under load; each is asked again
 /// this many times at most before the read counts as failed.
 const BATCH_READ_ATTEMPTS: u32 = 5;
+/// How often an update is sent while transactions on its item refuse it, and
+/// the longest pause after the first refusal, which [`back_off`] doubles. The
+/// pauses come to 300 ms at most, and a transaction takes milliseconds, so an
+/// update outlasts many that follow each other.
+pub(super) const CONFLICT_ATTEMPTS: u32 = 5;
+const CONFLICT_PAUSE: Duration = Duration::from_millis(20);
+/// The code of a cancelled transaction's reason when a condition failed.
+const CONDITION_FAILED: &str = "ConditionalCheckFailed";
 
 /// Every ledger item for one endpoint, as one read found them. A missing item
 /// reads as an item with no attributes.
@@ -96,6 +109,27 @@ impl Snapshot {
 pub(crate) struct Written<F: Field> {
     pub(crate) applied: bool,
     pub(crate) item: Item<F>,
+}
+
+/// What a sweep did. Only [`Swept::Applied`] changed anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Swept {
+    /// The entry is removed and its allocation released.
+    Applied,
+    /// The entry isn't the one the sweep names, so the same sweep can never
+    /// apply: this is the expiry it has now, or nothing if it is gone.
+    Changed(Option<i64>),
+    /// Another write to either item raced the sweep, or the count item is
+    /// missing. The same sweep may apply later.
+    Refused,
+}
+
+/// Wait for a random part of `longest`, and double it for the next refusal, so
+/// that nodes whose writes refused each other part.
+pub(super) async fn back_off(longest: &mut Duration) {
+    let pause = rand::thread_rng().gen_range(Duration::ZERO..=*longest);
+    *longest *= 2;
+    tokio::time::sleep(pause).await;
 }
 
 /// A store operation that did not complete: the store could not be reached,
@@ -144,9 +178,9 @@ pub(crate) trait LedgerStore: fmt::Debug + Send + Sync {
     /// Apply a change to the entry's shard item; report whether it applied.
     async fn update_entry(&self, change: EntryUpdate) -> Result<bool, LedgerStoreError>;
 
-    /// Remove a lapsed entry and release its allocation, both or neither;
-    /// report whether they applied.
-    async fn sweep(&self, sweep: &Sweep) -> Result<bool, LedgerStoreError>;
+    /// Remove an entry that lapsed or whose node leaves, and release its
+    /// allocation, both or neither.
+    async fn sweep(&self, sweep: &Sweep) -> Result<Swept, LedgerStoreError>;
 }
 
 /// The ledger held in this process: the store of an engine that owns its
@@ -175,6 +209,13 @@ impl InProcessLedgerStore {
     #[cfg(test)]
     pub(crate) fn set_failing(&self, failing: bool) {
         self.failing.store(failing, Ordering::Release);
+    }
+
+    /// Delete the count item, as an operator may.
+    #[cfg(test)]
+    pub(crate) fn delete_count(&self) {
+        self.with("a deletion", |state| state.count = CountItem::default())
+            .expect("the store isn't failing");
     }
 
     /// Run `operation` on the items, unless the store is failing.
@@ -237,18 +278,20 @@ impl LedgerStore for InProcessLedgerStore {
         })
     }
 
-    async fn sweep(&self, sweep: &Sweep) -> Result<bool, LedgerStoreError> {
+    async fn sweep(&self, sweep: &Sweep) -> Result<Swept, LedgerStoreError> {
         self.with("a sweep", |state| {
             // Both halves' conditions must hold before either applies, as in
             // a transaction.
-            let release = plan_release(sweep.release);
             let shard = &state.shards[sweep.shard as usize];
             let mut removed = shard.clone();
-            if !release.holds(&state.count) || !sweep.remove.apply(&mut removed) {
-                return false;
+            if !sweep.remove.apply(&mut removed) {
+                return Swept::Changed(expiry_in(shard, sweep));
+            }
+            if !plan_release(sweep.release).apply(&mut state.count) {
+                return Swept::Refused;
             }
             state.shards[sweep.shard as usize] = removed;
-            release.apply(&mut state.count)
+            Swept::Applied
         })
     }
 }
@@ -260,6 +303,10 @@ impl LedgerStore for InProcessLedgerStore {
 /// `BatchGetItem` of every item; a sweep is one `TransactWriteItems` of two
 /// updates. Reads are strongly consistent, so a view a node has just read is
 /// the item as stored.
+///
+/// An update that meets a sweep's transaction is refused and sent again here,
+/// because the SDK doesn't: the table answers, so the ledger must not take it
+/// as out of reach.
 #[derive(Clone, Debug)]
 pub(crate) struct DynamoDbLedgerStore {
     client: Client,
@@ -298,7 +345,7 @@ impl DynamoDbLedgerStore {
     ) -> Result<Written<F>, LedgerStoreError> {
         let rendered = Rendered::update(update)
             .ok_or_else(|| self.error("an update", "the update changes nothing"))?;
-        let result = self
+        let request = self
             .client
             .update_item()
             .table_name(&self.table)
@@ -308,10 +355,8 @@ impl DynamoDbLedgerStore {
             .set_expression_attribute_names(Some(rendered.names.names))
             .set_expression_attribute_values(rendered.names.values.non_empty())
             .return_values(ReturnValue::AllNew)
-            .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
-            .send()
-            .await;
-        let (applied, attributes) = match result {
+            .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld);
+        let (applied, attributes) = match send_past_transactions(request).await {
             Ok(output) => (true, output.attributes),
             Err(error) => match condition_failure(&error) {
                 Some(stored) => (false, stored),
@@ -430,7 +475,7 @@ impl LedgerStore for DynamoDbLedgerStore {
     async fn update_entry(&self, change: EntryUpdate) -> Result<bool, LedgerStoreError> {
         let key = &self.shard_keys[shard_of(change.node()) as usize];
         let entry = EntryExpression::new(change);
-        let result = self
+        let request = self
             .client
             .update_item()
             .table_name(&self.table)
@@ -438,17 +483,15 @@ impl LedgerStore for DynamoDbLedgerStore {
             .update_expression(entry.update)
             .condition_expression(entry.condition)
             .set_expression_attribute_names(Some(entry.names.names))
-            .set_expression_attribute_values(entry.names.values.non_empty())
-            .send()
-            .await;
-        match result {
+            .set_expression_attribute_values(entry.names.values.non_empty());
+        match send_past_transactions(request).await {
             Ok(_) => Ok(true),
             Err(error) if condition_failure(&error).is_some() => Ok(false),
             Err(error) => Err(self.error("an entry update", DisplayErrorContext(error))),
         }
     }
 
-    async fn sweep(&self, sweep: &Sweep) -> Result<bool, LedgerStoreError> {
+    async fn sweep(&self, sweep: &Sweep) -> Result<Swept, LedgerStoreError> {
         let entry = EntryExpression::new(sweep.remove);
         let remove = DynamoDbUpdate::builder()
             .table_name(&self.table)
@@ -457,6 +500,7 @@ impl LedgerStore for DynamoDbLedgerStore {
             .condition_expression(entry.condition)
             .set_expression_attribute_names(Some(entry.names.names))
             .set_expression_attribute_values(entry.names.values.non_empty())
+            .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
             .build()
             .map_err(|error| self.error("a sweep", error))?;
         let release = Rendered::update(&plan_release(sweep.release))
@@ -477,21 +521,58 @@ impl LedgerStore for DynamoDbLedgerStore {
             .transact_items(TransactWriteItem::builder().update(release).build())
             .send()
             .await;
-        match result {
-            Ok(_) => Ok(true),
-            // A condition failed, or another write to either item raced this
-            // one: the lapse is left to the next refresh that reads it.
-            Err(error)
-                if matches!(
-                    error.as_service_error(),
-                    Some(TransactWriteItemsError::TransactionCanceledException(_))
-                ) =>
-            {
-                Ok(false)
-            }
-            Err(error) => Err(self.error("a sweep", DisplayErrorContext(error))),
+        let error = match result {
+            Ok(_) => return Ok(Swept::Applied),
+            Err(error) => error,
+        };
+        let Some(TransactWriteItemsError::TransactionCanceledException(cancelled)) =
+            error.as_service_error()
+        else {
+            return Err(self.error("a sweep", DisplayErrorContext(error)));
+        };
+        // A cancelled transaction gives one reason for each of its updates, in
+        // their order, so the entry's comes first. A failed condition brings the
+        // item as stored, and no item when there is none.
+        match cancelled.cancellation_reasons().first() {
+            Some(reason) if reason.code() == Some(CONDITION_FAILED) => parse_shard(reason.item())
+                .map(|shard| Swept::Changed(expiry_in(&shard, sweep)))
+                .map_err(|reason| self.error("a sweep", reason)),
+            _ => Ok(Swept::Refused),
         }
     }
+}
+
+/// The expiry that the entry `sweep` names has in its `shard`, if it is there.
+fn expiry_in(shard: &ShardItem, sweep: &Sweep) -> Option<i64> {
+    shard
+        .entries
+        .get(&sweep.remove.node())
+        .map(|entry| entry.expires_us)
+}
+
+/// Send an update, and again while a transaction on its item refuses it. The
+/// refused try changed nothing, so the next one here can't apply the update a
+/// second time.
+///
+/// That says nothing about a try whose answer is lost. The SDK sends such a try
+/// again itself, and an addition that had already applied then applies twice.
+async fn send_past_transactions(
+    request: UpdateItemFluentBuilder,
+) -> Result<UpdateItemOutput, Box<SdkError<UpdateItemError>>> {
+    let mut longest = CONFLICT_PAUSE;
+    for _ in 1..CONFLICT_ATTEMPTS {
+        match request.clone().send().await {
+            Err(error)
+                if error
+                    .as_service_error()
+                    .is_some_and(UpdateItemError::is_transaction_conflict_exception) =>
+            {
+                back_off(&mut longest).await;
+            }
+            answer => return answer.map_err(Box::new),
+        }
+    }
+    request.send().await.map_err(Box::new)
 }
 
 /// The item a failed condition returned, when that is why `error` failed.

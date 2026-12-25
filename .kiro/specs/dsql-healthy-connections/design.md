@@ -203,12 +203,14 @@ impl Ledger {
     pub(crate) fn view(&self) -> watch::Receiver<LedgerView>;
     /// Book one new connection, waiting at most the priority's lead (1 s for `Needed`, 100 ms otherwise).
     pub(crate) async fn admit(&self, priority: Priority) -> Result<Admission, NotAdmitted>;
-    /// Allocate `wanted` more connections, up to what the policy allows now.
+    /// Allocate `wanted` more connections, up to what the policy allows now. Runs to its end once asked,
+    /// even if the caller is cut.
     pub(crate) async fn grow(&self, wanted: u32, waiting: bool) -> u32;
     /// Report this node's use, for its entry: held, in use, callers waiting, recent peak.
     pub(crate) fn report_use(&self, use_: NodeUse);
-    /// Remove this node's entry and release its allocation, when the process stops.
-    pub(crate) async fn leave(&self);
+    /// Remove this node's entry and release its allocation, when the process stops. Returns whether the
+    /// entry is gone.
+    pub(crate) async fn leave(&self) -> Result<bool, LedgerStoreError>;
 }
 
 impl Admission {
@@ -246,7 +248,20 @@ A release on each retirement would undo what the refresh decides: a node below i
 to it at the next refresh.
 
 When the process stops, `leave()` removes the node's entry and releases its allocation in one transaction,
-as a lapse sweep does, so the fleet need not wait for the entry to lapse.
+as a lapse sweep does, so the fleet need not wait for the entry to lapse. It first waits for the answers to
+the node's own writes under way, so that it returns all that the node allocated. A node that left never
+registers again and allocates nothing more, whatever its refresh loop still does.
+
+The table's answer to a departure decides what follows:
+
+| Answer | What `leave()` does |
+| --- | --- |
+| Applied, or the entry is gone because another node swept it | It is done. |
+| The entry has another expiry, from a renewal whose answer was lost | Asks again at once, with that expiry. |
+| Another write to either item got in the way, as those of nodes that stop together do | Asks again after a random pause, up to six times in all. The longest pause doubles each time. |
+
+A fleet node gives it 5 s in all, since an entry that stays behind lapses by itself, and logs one warning if
+the entry stays.
 
 **Which store an engine uses** (Requirements 5.2, 5.3):
 
@@ -506,9 +521,28 @@ just lapsed. Should that write keep the expiry, a sweep planned from an earlier 
 the same connections would be released twice. `spec/tla/51_connection_allocation.tla` checks this and keeps
 the counterexample.
 
-A node allocates before it writes its entry, when it registers and when it grows. A process that stops in
-between leaves connections allocated but unused until the ceiling's recovery covers them, never counted twice
-(Decision 6).
+A node allocates before it writes its entry, when it registers and when it grows. A node that stops ends both
+writes first. Two rare faults still leave `unallocated` wrong (Decision 6):
+
+- **A process is killed between the two writes.** What it had just allocated is in no entry, so no node can use
+  it and no sweep returns it. For a running node that is what it was adding. For a starting node it is its
+  whole fair share, and in a fleet of one that is the whole ceiling: the next node then finds nothing
+  unallocated and opens no connection. A node whose entry lapsed and was swept while it was stalled loses in
+  the same way what it allocates before it finds the entry gone.
+- **An answer is lost.** The SDK then sends the update again. If the first one had applied, an addition
+  applies twice, or its condition now fails and the node takes it as refused. Connections allocated this way
+  are lost in the same way. A release that applies twice makes `unallocated` too high, and the fleet may go
+  above its ceiling by as much.
+
+Nothing in the engine corrects this. The ceiling's recovery doesn't, because every change of the ceiling moves
+`ceiling` and `unallocated` by the same amount. The fault shows when `unallocated` and the allocations of all
+entries don't come to the ceiling. An operator corrects it by deleting the count item: the next refresh creates
+it again from the entries (see *Data Models*), with the ceiling at its target. No connection in use is closed.
+It is best done while no node starts or stops, because an allocation under way at that moment is missed.
+
+The table refuses an update that meets a sweep's transaction on the same item, and the SDK doesn't send it
+again. The store does: it sends the update up to five times in all, with growing random pauses that come to
+300 ms at most. The table has answered, so this is not a store failure.
 
 **When the store is out of reach** (Requirement 6). After a store failure, past the SDK's retries:
 
@@ -856,7 +890,7 @@ impl DsqlConnectionDirector {
     | --- | --- | --- |
     | A shard lease's renewal | The end of the lease it holds | The shard is kept until its lease ends, not for about 8 s |
     | The owner claim's renewal | 10 s, or the claim's admission deadline if that is sooner | One attempt waits in line for up to 10 s, where it would fail each second and be tried again 2 s later. The claim is still lost 40 s after it was last confirmed |
-    | The owner claim's release, at a stop | 10 s | A stop with no connection to be had takes up to 9 s longer. A release that gets through lets the next process start at once; otherwise that process waits for the claim to expire |
+    | The owner claim's release, at a stop | 10 s | A stop with no connection to be had takes up to 9 s longer, and up to 9 s more if it comes while a renewal waits for one, because that wait ends first. A release that gets through lets the next process start at once; otherwise that process waits for the claim to expire |
     | The owner claim's acquisition, at a start | 30 s for each attempt | A start waits for a connection, where it would fail after 1 s |
     | The embedded engine's schema step and its claim's acquisition | The host's startup deadline | A start waits as long as the host allows, where it would fail after 1 s |
     | A shard's acquisition or release, reading or advancing the generation, listing leases, `tokeirad`'s schema check | None | None: it gives up after 1 s |
@@ -1025,6 +1059,7 @@ arrival time during a rolling upgrade.
 
 **Count item**, `dsql_connect_count#{endpoint}`. It has no TTL: losing it would forget the allocations. A
 node that finds it missing creates it with `unallocated = ceiling − Σ allocations`, from the entries it read.
+A lapsed entry counts like any other: the sweep that removes it returns its allocation.
 
 | Attribute | Type | Meaning |
 | --- | --- | --- |
@@ -1184,8 +1219,8 @@ differ by however many the first received alone.
 
 *For any* sequence of growths, releases, lapses and ceiling changes:
 
-- `unallocated` SHALL equal the ceiling less the sum of the live allocations, less any allocation lost to a
-  process that stopped between allocating and recording its allocation;
+- `unallocated` SHALL equal the ceiling less the sum of the entries' allocations, less any allocation lost to
+  a process that ended between allocating and recording its allocation;
 - no node SHALL hold more than its allocation;
 - while `unallocated ≥ 0`, the sum of held connections SHALL NOT exceed the ceiling.
 
@@ -1389,6 +1424,8 @@ are open: ready, in use, being pinged or being settled.
 | Store never read at startup | The node starts, opens nothing and keeps trying | One warning naming the table; the warmup warning gives the connections held |
 | Failed condition on a ledger item | The returned item corrects the node's view; retried up to 4 times | Nothing, unless contention persists (debug log) |
 | `TransactionCanceledException` while sweeping a lapse | Left to the next refresh | Nothing |
+| `TransactionCanceledException` while a node leaves | As the reason for the entry says (see *The ledger*): done, or asked again up to six times | One warning if the entry stays |
+| `TransactionConflictException` on an update | Sent again, up to five times in all; then a store failure | Nothing, unless every try is refused |
 | DSQL `53400` | Fleet pause, unless one is under way; the level may rise, at most once a second | Refusal counter; pause counter; one log line on a level change |
 | DSQL `53300` | Fleet pause, unless one is under way; the ceiling may fall | Refusal counter; one log line on a ceiling change |
 | Connect timeout, DNS lookup failure or other error before DSQL answers | The attempt fails; its place in the live count is freed. Never reported as a refusal | Existing refill error metrics |
@@ -1497,10 +1534,12 @@ are open: ready, in use, being pinged or being settled.
    or another dependency. The proposal is to amend 4.5 to "where the engine can read it".
 5. **One reservoir replaces two.** This is a larger change than the requirements force. It is proposed
    because every new behaviour (rotation, liveness, settling, demand) is needed on both paths.
-6. **Allocations count what was allocated, not the connections held.** They are exact while `unallocated` is
-   not negative. A process that dies between allocating and recording its allocation loses that allocation
-   until the ceiling's own recovery covers it. The loss is at most one growth step per such crash, and it errs
-   safe.
+6. **Allocations count what was allocated, not the connections held.** The count is exact as long as every
+   allocation reaches its node's entry and every answer arrives. A process killed between allocating and
+   recording loses what it was allocating, up to a starting node's whole fair share. That errs safe for the
+   cluster's limit, but the fleet can't use those connections. A lost answer can lose connections too, or give
+   the fleet too many. The ceiling's recovery returns nothing, because it moves the ceiling and `unallocated`
+   alike. An operator corrects the count by deleting the count item (see *Allocations*).
 7. **sqlx's statement cache stays at its default of 100 per connection.** The engine has about 320 distinct
    statements, so even a busy connection prepares some again. A cache that holds all of them costs memory
    on every connection, which the process limits then trade against the connection count. The live tests
@@ -1546,10 +1585,11 @@ are open: ready, in use, being pinged or being settled.
     each attribute instead of five, even at the head of the line. Recommended as written.
 12. **A `control` operation that has a deadline waits until it, and one without gives up after a second on a node
     that holds fewer than five connections.** Shards are then kept while DSQL refuses connections. The cost is a
-    stop up to 9 s longer when no connection can be had for the owner claim's release, and a start that waits
-    for its deadline rather than failing at once. The alternative is that every `control` operation waits
-    without limit; then a controller's request to move a shard, and an embedded engine's stop, could hang on a
-    node that cannot connect. Recommended as written.
+    stop up to 9 s longer when no connection can be had for the owner claim's release, up to 9 s more when the
+    stop comes while a renewal of the claim waits for one, and a start that waits for its deadline rather than
+    failing at once. The alternative is that every `control` operation waits without limit; then a controller's
+    request to move a shard, and an embedded engine's stop, could hang on a node that cannot connect.
+    Recommended as written.
 13. **The class alert fires on waiters.** `DsqlClassBudgetSaturation` keeps its name, so silences and links to it
     keep working, and fires when a class has had waiters for five minutes. A node that is busy but keeps up can
     have waiters that long, so the alert is a warning. The alternative is to drop it and rely on

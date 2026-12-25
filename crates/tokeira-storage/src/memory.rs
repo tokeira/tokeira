@@ -3640,6 +3640,7 @@ impl LeaseRepository for InMemoryStore {
         owner: String,
         epoch: ShardEpoch,
         node_endpoint: String,
+        _deadline: Option<tokio::time::Instant>,
     ) -> Result<LeaseOutcome> {
         // A stalled renewal waits before it reaches the store, as a statement
         // that can't reach DSQL does, and runs as if it arrived when it goes
@@ -4287,6 +4288,7 @@ mod tests {
                 "owner".to_owned(),
                 epoch,
                 "127.0.0.1:9000".to_owned(),
+                None,
             )
             .await
             .unwrap();

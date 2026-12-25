@@ -3,8 +3,8 @@
 #![allow(clippy::unwrap_used)]
 
 //! Different runs on one lane commit to Aurora DSQL concurrently, and never
-//! more at once than the `Commit` class has permits. Runs on an operator-owned
-//! ephemeral cluster; no connection occurs unless
+//! more at once than the node holds connections, any of which a commit may use.
+//! Runs on an operator-owned ephemeral cluster; no connection occurs unless
 //! `TOKEIRA_DSQL_TEST_DATABASE_URL` is set. The test migrates the database and
 //! prepares eight homes, so it belongs on a database of its own
 //! (`docs/testing/dsql-live-suites.md`).
@@ -388,7 +388,7 @@ async fn check_histories(repo: &DsqlRunRepository, runs: &BTreeMap<usize, RunKey
 
 /// `3 * N` runs share one lane on a fenced, controller-placed node. Every
 /// submit is answered, every history is whole and ordered, same-lane commits
-/// overlap, and no more of them overlap than the `Commit` class has permits.
+/// overlap, and no more of them overlap than the node holds connections.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dsql_lane_concurrent_commits_stay_within_commit_permits() -> Result<()> {
     let Ok(url) = std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL") else {

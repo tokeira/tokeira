@@ -517,6 +517,8 @@ which may push `unallocated` negative, and the table above then evens the fleet 
 entry after that, the next try allocates only what it holds beyond what it has allocated already. It allocates
 everything again if the count may have got that back: `ceiling_at_us` has moved, as it does with a correction
 and a new count item, or so much time has passed that an entry whose answer was lost can have been swept.
+Until it has an entry again, the view offers the node what it last reported to hold. It keeps those
+connections and never has more, so it adds none to the fleet's total.
 
 The expiry check makes the release happen once only if every write of an entry sets a new expiry, a release
 included. A refresh releases before it renews, so a node resuming from a stall may lower an entry that has
@@ -629,19 +631,26 @@ The table refuses an update that meets a sweep's transaction on the same item, a
 again. The store does: it sends the update up to five times in all, with growing random pauses that come to
 300 ms at most. The table has answered, so this is not a store failure.
 
-**When a call hangs.** The SDK limits the connect to 3.1 seconds. Once a request is sent, neither the SDK nor
-the ledger limits the wait for its answer. A refresh makes its calls one after the other, so one that hangs, to
-the count item for instance, holds up the renewal too.
+**When a call hangs.** The SDK limits only the connect, to 3.1 seconds. Once a request is sent, it waits for the
+answer without a limit. So the store gives each operation 3 seconds (`CALL_LIMIT`), every try of the SDK and its
+own included, and then takes it as a store failure. A write that is given up may still apply. That is a lost
+answer, as above.
 
-- **Until its entry lapses**, 30 seconds or more, only its allocation stands still. The node serves with the
-  connections it holds.
-- **Then another node returns its allocation**, as if it had stopped. The waiting node goes on serving and holds
-  its connections, so the fleet may go above its ceiling by as many. It logs nothing, and its gauge doesn't show
-  it, because no call has failed yet.
-- **It ends with the call.** If the other end is gone, the operating system gives the connection up, after about
-  15 minutes with Linux's defaults, and the SDK tries again on a new one. An endpoint that takes the request and
-  never answers can hold it for longer. The node then finds its renewal refused and allocates again for what it
-  holds.
+A refresh makes its calls one after the other, so a call that hangs holds up the renewal of the node's entry.
+Between two renewals four calls can hang: the write that raises the ceiling again, the charge of the rate item,
+the count's new limit after a quota read, and the next refresh's first write to the count. The quota read has 2
+seconds of its own, and a call that is answered takes milliseconds. With the refresh interval, that leaves time
+to renew:
+
+| Nodes | Longest time between two renewals | The entry stands for |
+| --- | --- | --- |
+| Up to 200 | 4 × 3 s + 2 s + 1 s = 15 s | 30 s |
+| 2,000 | 4 × 3 s + 2 s + 10 s = 24 s | 30 s |
+| 10,000 | 4 × 3 s + 2 s + 50 s = 64 s | 150 s |
+
+A refresh that gets no answer to its read renews nothing. The table is then out of reach, and the entry lapses if
+that lasts. If other nodes still reach the table, one of them returns the node's allocation while the node holds its
+connections. The fleet may then go above its ceiling by as many, until the node has registered again.
 
 **When the store is out of reach** (Requirement 6). After a store failure, past the SDK's retries:
 
@@ -649,9 +658,13 @@ the count item for instance, holds up the renewal too.
   rate and burst from its last view, and opens connections only within its last allocation, so the fleet
   count stays exact.
 - It pauses and probes locally after a refusal.
+- The limiter lasts as long as the outage. While only some writes fail, each refresh still reads the table, and
+  the node takes over another node's pause and a higher level. Its own bucket isn't filled again, and its own
+  refusals stay.
 - A node that has never read the fleet opens nothing, and warns once.
-- When the store answers again, the node charges the rate item for what it opened, with one busy update that
-  adds that many intervals. Then it books from the ledger again.
+- Each refresh that can read the table charges the rate item for what the node opened since the last charge, with
+  one busy update that adds that many intervals. It does so after the renewal, because the rate item may be what
+  fails. The node books from the ledger again after a refresh in which every call succeeds.
 - A gauge reads one while the store is out of reach.
 - The node logs one warning when an outage begins, and one line with the connections it charged when it ends.
   An outage ends with a refresh in which nothing fails. So it is one outage while only some writes fail,
@@ -1206,6 +1219,7 @@ large the fleet. Each node reads all 66 items in one `BatchGetItem` per refresh.
 | `PUBLISHED_LIMIT`, `PUBLISHED_RATE`, `PUBLISHED_BURST` | 10,000; 100/s; 1,000 | DSQL's quotas page |
 | `QUOTA_READ_INTERVAL` | 10 min ± 10% | A raised quota takes effect within minutes; the API's rate is never approached |
 | `QUOTA_CALL_TIMEOUT` | 2 s | A read answers in a few hundred milliseconds; bounds what an endpoint out of reach adds to a start |
+| `CALL_LIMIT` | 3 s | Four calls that hang leave time to renew the entry (see *When a call hangs*); enough for the SDK's three tries |
 | `CEILING_RECOVERY`, `LEVEL_RECOVERY` | 60 s | Long enough that a recurring cause shows again before the next step |
 | `LEVEL_RAISE_SPACING` | 1 s | The refusals of one storm arrive together and count once |
 | `CEILING_STEP` | 1/20 of the limit | Back to nine tenths in ten minutes after a drop to half |
@@ -1531,7 +1545,7 @@ SHALL apply, whatever allocations and releases come between them, and the count 
 | A retired setting is set | Accepted and ignored | One warning naming the key |
 | `GetServiceQuota` denied, throttled, failing or not answering within `QUOTA_CALL_TIMEOUT` | Last value kept, or 10,000 before any read | One warning per run of failures; gauge label `source` |
 | Per-cluster read: `NoSuchResourceException` | The account's value applies | Label `source=account` |
-| Store failure, after SDK retries | Out-of-reach mode (Requirement 6). If only writes to the count item fail, the node still renews its entry | One warning per outage; `tokeira_dsql_connection_ledger_unreachable` = 1 |
+| Store failure, after SDK retries, or no answer within `CALL_LIMIT` | Out-of-reach mode (Requirement 6). If only writes to the count item or the rate item fail, the node still renews its entry | One warning per outage; `tokeira_dsql_connection_ledger_unreachable` = 1 |
 | Store never read at startup | The node starts, opens nothing and keeps trying | One warning naming the table; the warmup warning gives the connections held |
 | Failed condition on a ledger item | The returned item corrects the node's view; retried up to 4 times | Nothing, unless contention persists (debug log) |
 | `TransactionCanceledException` while sweeping a lapse | Left to the next refresh | Nothing |

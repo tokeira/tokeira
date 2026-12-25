@@ -30,7 +30,9 @@
 //! While the store is out of reach, a node that has read the fleet books from
 //! a process-local ledger at its share of the fleet's pace and within its
 //! last allocation, and charges the fleet's rate item for what it opened once
-//! the store answers. A node that has never read the fleet opens nothing.
+//! the store answers. It stays out of reach until a refresh in which every call
+//! succeeds, so also while it answers reads and fails some writes. A node that
+//! has never read the fleet opens nothing.
 
 pub(crate) mod clock;
 pub(crate) mod item;
@@ -233,14 +235,10 @@ struct State {
     /// Set while the count and the entries this node reads don't add up.
     miscount: Option<Miscount>,
     read_once: bool,
-    /// Set while the store is out of reach.
+    /// Set while the store is out of reach: from the first call that failed
+    /// until a refresh in which every call succeeds.
     local: Option<LocalLedger>,
     unread_warned: bool,
-    /// Set from the warning that the store is out of reach until a refresh in
-    /// which nothing failed: the connections charged to the fleet since. While
-    /// only some writes fail, each refresh ends `local` with its read and begins
-    /// it again with the first failed write, and that is one outage to an operator.
-    outage: Option<u32>,
     /// The connections the count item has allocated to this node.
     allocation: u32,
     /// The part of the allocation the policy asked back and the node has not
@@ -282,8 +280,18 @@ impl State {
         Fleet::from_item(&self.count, &maxima)
     }
 
+    /// What the node may hold now: its allocation, less what it is to release.
+    ///
+    /// A node without an entry has no allocation. It keeps the connections it
+    /// holds, as it last reported them, and never has more until it is registered
+    /// again. The fleet's total can't grow by that: these connections are open
+    /// already, and registering allocates for them, however few are unallocated.
     fn offered(&self) -> u32 {
-        self.allocation.saturating_sub(self.release)
+        if self.registered {
+            self.allocation.saturating_sub(self.release)
+        } else {
+            self.usage.held
+        }
     }
 
     fn fleet_held(&self, mine: u32) -> u32 {
@@ -428,7 +436,6 @@ impl Ledger {
             read_once: false,
             local: None,
             unread_warned: false,
-            outage: None,
             allocation: 0,
             release: 0,
             registered: false,
@@ -674,8 +681,9 @@ impl Shared {
     }
 
     /// The store failed past the SDK's retries. A node that has read the fleet
-    /// books from a process-local ledger until the store answers again; one
-    /// that never has opens nothing, and warns once, naming the table.
+    /// books from a process-local ledger until a refresh in which every call
+    /// succeeds; one that never has opens nothing, and warns once, naming the
+    /// table.
     fn lose_store(&self, error: &dyn fmt::Display) {
         let mut state = self.lock();
         if !state.read_once {
@@ -696,11 +704,7 @@ impl Shared {
         if state.local.is_none() {
             let nodes = state.nodes();
             let allocation = state.offered();
-            state.local = Some(LocalLedger::new(&state.rate, nodes, allocation));
-            if state.outage.is_some() {
-                return;
-            }
-            state.outage = Some(0);
+            state.local = Some(LocalLedger::new(&state.rate, nodes));
             tracing::warn!(
                 endpoint = %self.endpoint,
                 location = self.store.location(),
@@ -877,7 +881,7 @@ impl Shared {
     /// Book from the process-local ledger, while the store is out of reach.
     fn admit_local(&self, priority: Priority, now: i64) -> Result<Granted, NotAdmitted> {
         let mut state = self.lock();
-        let held = state.usage.held;
+        let (held, allocation) = (state.usage.held, state.offered());
         let nodes = state.nodes();
         let Some(local) = state.local.as_mut() else {
             // The store never answered: nothing to keep to.
@@ -887,7 +891,7 @@ impl Shared {
                 now,
             ));
         };
-        match local.admit(priority, self.node, now, held) {
+        match local.admit(priority, self.node, now, held, allocation) {
             LocalAdmission::Granted {
                 scheduled_us,
                 probe_until_us,
@@ -1083,21 +1087,9 @@ impl Shared {
             }
         };
         let now = self.clock.now_us();
-        let mut rate = snapshot.rate.clone();
-        let booked = self.lock().local.as_ref().map(LocalLedger::booked);
-        if let Some(booked) = booked {
-            match self.charge(rate, booked, now).await {
-                Ok(charged) => rate = charged,
-                Err(error) => {
-                    self.lose_store(&error);
-                    self.publish();
-                    return;
-                }
-            }
-        }
         {
             let mut state = self.lock();
-            state.rate = rate;
+            state.rate = snapshot.rate.clone();
             state.count = snapshot.count.clone();
             state.others = snapshot
                 .entries()
@@ -1105,65 +1097,69 @@ impl Shared {
                 .copied()
                 .collect();
             state.read_once = true;
-            state.local = None;
-            if let Some(charged) = &mut state.outage {
-                *charged = charged.saturating_add(booked.unwrap_or(0));
+            let nodes = state.nodes();
+            if let Some(local) = &mut state.local {
+                local.keep_up(&snapshot.rate, nodes);
             }
         }
-        match self.settle(&snapshot, now).await {
-            Ok(()) => self.note_outage_over(),
+        let settled = self.settle(&snapshot, now).await;
+        // Charged at each refresh, and not only at the end: a long outage's
+        // connections charged at once would stop the whole fleet for as long as
+        // its pace takes to pay for them. And only after `settle`, which renews
+        // the entry: the rate item may be what fails.
+        let charged = self.charge().await;
+        match settled.and(charged) {
+            Ok(()) => self.end_outage(),
             Err(error) => self.lose_store(&error),
         }
         self.publish();
     }
 
-    /// Log the end of an outage after a refresh in which nothing failed, unless
-    /// an admission has lost the store again meanwhile.
-    fn note_outage_over(&self) {
-        let charged = {
-            let mut state = self.lock();
-            if state.local.is_some() {
-                return;
-            }
-            state.outage.take()
+    /// Return to the fleet's ledger if the store was out of reach, after a
+    /// refresh in which every call succeeded.
+    fn end_outage(&self) {
+        let Some(local) = self.lock().local.take() else {
+            return;
         };
-        if let Some(charged) = charged {
-            tracing::info!(
-                endpoint = %self.endpoint,
-                location = self.store.location(),
-                charged,
-                "the DSQL connection ledger in {} answers again; this node charged the fleet's \
-                 pace for the {} connections it opened meanwhile",
-                self.store.location(),
-                charged
-            );
-        }
+        let charged = local.charged();
+        tracing::info!(
+            endpoint = %self.endpoint,
+            location = self.store.location(),
+            charged,
+            "the DSQL connection ledger in {} answers again; this node charged the fleet's pace \
+             for the {} connections it opened meanwhile",
+            self.store.location(),
+            charged
+        );
     }
 
-    /// Charge the rate item for `booked` connections opened while it was out
-    /// of reach. The charge adds to the arrival time, so it applies unless
-    /// the arrival time crossed `now` in between; each failed condition
-    /// replans from the stored item.
-    async fn charge(
-        &self,
-        mut seen: RateItem,
-        booked: u32,
-        now: i64,
-    ) -> Result<RateItem, LedgerStoreError> {
+    /// Charge the rate item for the connections booked locally since the last
+    /// charge. The charge adds to the arrival time, so it applies unless the
+    /// arrival time crossed `now` in between; each failed condition replans from
+    /// the stored item.
+    async fn charge(&self) -> Result<(), LedgerStoreError> {
+        let (mut seen, booked) = {
+            let state = self.lock();
+            let booked = state.local.as_ref().map_or(0, LocalLedger::uncharged);
+            (state.rate.clone(), booked)
+        };
         if booked == 0 {
-            return Ok(seen);
+            return Ok(());
         }
+        let now = self.clock.now_us();
         for _ in 0..ADMISSION_ATTEMPTS {
-            let written = self
-                .store
-                .update_rate(&plan_charge(&seen, booked, now))
-                .await?;
-            seen = written.item;
+            let update = plan_charge(&seen, booked, now);
+            let written = self.store.update_rate(&update).await?;
+            self.adopt_rate(&written.item);
             if written.applied {
+                if let Some(local) = self.lock().local.as_mut() {
+                    local.charge(booked);
+                }
                 break;
             }
+            seen = written.item;
         }
-        Ok(seen)
+        Ok(())
     }
 
     /// Apply the policy after a read: bring the count and the allocations in
@@ -1186,10 +1182,10 @@ impl Shared {
         // up until the next try. If it applied and only its answer was lost, the
         // count holds the returned connections a second time until `correct` takes
         // them back.
-        self.renew(now).await?;
+        self.renew().await?;
         // A refused renewal means the entry lapsed and its allocation was
-        // released: register again before the view is published, so the reservoir is
-        // never offered an allocation of nothing for the connections it holds.
+        // released. Register again at once: until then the node can only keep
+        // what it holds.
         self.register().await?;
         allocated?;
         self.recover(now).await
@@ -1242,7 +1238,7 @@ impl Shared {
             self.correct(snapshot).await?;
         }
         self.register().await?;
-        self.release_unused(now).await?;
+        self.release_unused().await?;
         self.decide(now).await
     }
 
@@ -1279,12 +1275,17 @@ impl Shared {
         Ok(())
     }
 
-    fn entry(&self, state: &State, allocation: u32, expires_us: i64) -> NodeEntry {
+    /// This node's entry with `allocation`, to be written now.
+    ///
+    /// Its expiry counts from now, never from the time the refresh began. The
+    /// calls before this one may have taken long: an entry could then have lapsed
+    /// before it was written, or put an older expiry over a newer one.
+    fn entry(&self, state: &State, allocation: u32) -> NodeEntry {
         NodeEntry {
             node: self.node,
             allocation,
             usage: state.usage,
-            expires_us,
+            expires_us: self.clock.now_us() + lapse_us(state.nodes()),
         }
     }
 
@@ -1296,10 +1297,6 @@ impl Shared {
     /// leaves connections allocated but unused, never counted twice. If the entry
     /// can't be written, the next try allocates only what the node holds beyond
     /// that, while the count still has it as allocated.
-    ///
-    /// It reads the clock itself. A node mostly registers again after a stall in
-    /// the middle of a refresh, and an entry that counted from the time the
-    /// refresh began would have lapsed before it was written.
     async fn register(&self) -> Result<(), LedgerStoreError> {
         let (mut allocation, short) = {
             let now = self.clock.now_us();
@@ -1322,18 +1319,22 @@ impl Shared {
         if short > 0 {
             let written = self.store.update_count(&plan_register(short)).await?;
             let mut state = self.lock();
-            if written.applied {
-                allocation += short;
+            // Both tell whether the count may have got the connections back. A
+            // later try that only adds to them leaves both, so that the first
+            // ones stay covered.
+            if written.applied && allocation == 0 {
                 state.allocated_under_us = written.item.get(CountField::CeilingAt);
                 state.changed_at_us = self.clock.now_us();
             }
+            // Refused only when the count item is gone. A new one starts from the
+            // sum of the entries, so the entry says what the node holds.
+            allocation += short;
             state.count = written.item;
         }
-        let (entry, expires) = {
+        let entry = {
             let mut state = self.lock();
             state.allocation = allocation;
-            let expires = self.clock.now_us() + lapse_us(state.nodes());
-            (self.entry(&state, state.allocation, expires), expires)
+            self.entry(&state, allocation)
         };
         // Refused only when the entry already exists, which this node's own
         // earlier registration explains; the renewal below then applies.
@@ -1342,25 +1343,24 @@ impl Shared {
             .await?;
         let mut state = self.lock();
         state.registered = true;
-        state.expires_us = expires;
+        state.expires_us = entry.expires_us;
         Ok(())
     }
 
     /// Renew this node's entry with its allocation and use. A refused renewal
     /// means the entry lapsed and was swept: the next refresh registers again.
-    async fn renew(&self, now: i64) -> Result<(), LedgerStoreError> {
-        let (entry, expires) = {
+    async fn renew(&self) -> Result<(), LedgerStoreError> {
+        let entry = {
             let state = self.lock();
             if !state.registered {
                 return Ok(());
             }
-            let expires = now + lapse_us(state.nodes());
-            (self.entry(&state, state.allocation, expires), expires)
+            self.entry(&state, state.allocation)
         };
         let renewed = self.store.update_entry(EntryUpdate::Renew(entry)).await?;
         let mut state = self.lock();
         if renewed {
-            state.expires_us = expires;
+            state.expires_us = entry.expires_us;
         } else {
             let held = state.usage.held;
             state.registered = false;
@@ -1380,20 +1380,20 @@ impl Shared {
     /// Release what the policy asked back at an earlier refresh, as far as
     /// the node no longer holds it. The reservoir has seen the lowered allocation
     /// since, so every connection it opens or is opening counts in `held`.
-    async fn release_unused(&self, now: i64) -> Result<(), LedgerStoreError> {
+    async fn release_unused(&self) -> Result<(), LedgerStoreError> {
         let count = {
             let state = self.lock();
             state
                 .release
                 .min(state.allocation.saturating_sub(state.usage.held))
         };
-        self.release(count, now).await
+        self.release(count).await
     }
 
     /// Release `count` connections of the allocation. The entry is written
     /// first, so a node that stops in between leaves connections allocated but
     /// unused, never counted twice.
-    async fn release(&self, count: u32, now: i64) -> Result<(), LedgerStoreError> {
+    async fn release(&self, count: u32) -> Result<(), LedgerStoreError> {
         if count == 0 {
             return Ok(());
         }
@@ -1403,28 +1403,24 @@ impl Shared {
         // leave such a sweep standing, and the sweep and this release would
         // both return `count` to `unallocated`. A new expiry cancels it
         // (`spec/tla/51_connection_allocation.tla`).
-        let (entry, expires) = {
+        let entry = {
             let state = self.lock();
             if !state.registered {
                 return Ok(());
             }
-            let expires = now + lapse_us(state.nodes());
-            (
-                self.entry(&state, state.allocation - count, expires),
-                expires,
-            )
+            self.entry(&state, state.allocation - count)
         };
         if !self.store.update_entry(EntryUpdate::Renew(entry)).await? {
             return Ok(());
         }
-        self.lock().expires_us = expires;
+        self.lock().expires_us = entry.expires_us;
         let written = self.store.update_count(&plan_release(count)).await?;
         let mut state = self.lock();
         state.count = written.item;
         if written.applied {
             state.allocation -= count;
             state.release = state.release.saturating_sub(count);
-            state.changed_at_us = now;
+            state.changed_at_us = self.clock.now_us();
         }
         Ok(())
     }
@@ -1620,7 +1616,7 @@ impl Shared {
         };
         let outcome = async {
             let allocated = if count > 0 && self.allocate(count, now).await? {
-                self.renew(now).await?;
+                self.renew().await?;
                 count
             } else {
                 0

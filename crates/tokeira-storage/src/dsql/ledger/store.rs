@@ -72,6 +72,21 @@ const BATCH_READ_ATTEMPTS: u32 = 5;
 /// update outlasts many that follow each other.
 pub(super) const CONFLICT_ATTEMPTS: u32 = 5;
 const CONFLICT_PAUSE: Duration = Duration::from_millis(20);
+/// The longest a node waits for one operation of the table, every try included.
+/// The SDK limits only the connect, to 3.1 s: it waits without end for the
+/// answer to a request it has sent.
+///
+/// A refresh makes its calls one after the other, so a call that hangs holds up
+/// the renewal of the node's entry, which lapses after 30 s. Between two
+/// renewals four calls can hang: the recovery's write, the charge of the rate
+/// item, the count's new limit after a quota read, and the next refresh's first
+/// write to the count. With the quota read itself (2 s) and the refresh interval
+/// that is 15 s in a small fleet, and 24 s in one of 2,000 nodes, which refresh
+/// every 10 s. In a larger one the lapse grows faster than the interval.
+///
+/// 3 s also leaves the SDK its three tries, whose pauses come to 1.5 s on
+/// average.
+pub(super) const CALL_LIMIT: Duration = Duration::from_secs(3);
 /// The code of a cancelled transaction's reason when a condition failed.
 const CONDITION_FAILED: &str = "ConditionalCheckFailed";
 
@@ -338,6 +353,20 @@ impl DynamoDbLedgerStore {
         AttributeValue::S(value.to_owned())
     }
 
+    /// Wait for an answer of the table, for [`CALL_LIMIT`] at most.
+    ///
+    /// A write that is given up may still apply. To the ledger that is a write
+    /// whose answer was lost.
+    async fn answer<T>(
+        &self,
+        operation: &'static str,
+        call: impl Future<Output = T>,
+    ) -> Result<T, LedgerStoreError> {
+        tokio::time::timeout(CALL_LIMIT, call)
+            .await
+            .map_err(|_| self.error(operation, format!("no answer within {CALL_LIMIT:?}")))
+    }
+
     async fn update<F: Field>(
         &self,
         key: &str,
@@ -356,7 +385,8 @@ impl DynamoDbLedgerStore {
             .set_expression_attribute_values(rendered.names.values.non_empty())
             .return_values(ReturnValue::AllNew)
             .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld);
-        let (applied, attributes) = match send_past_transactions(request).await {
+        let answer = self.answer("an update", send_past_transactions(request));
+        let (applied, attributes) = match answer.await? {
             Ok(output) => (true, output.attributes),
             Err(error) => match condition_failure(&error) {
                 Some(stored) => (false, stored),
@@ -432,7 +462,7 @@ impl LedgerStore for DynamoDbLedgerStore {
             .chain(&self.shard_keys)
             .map(|key| HashMap::from([(KEY.to_owned(), Self::key(key))]))
             .collect();
-        let found = self.batch_read(keys).await?;
+        let found = self.answer("a read", self.batch_read(keys)).await??;
         let parse = |reason| self.error("a read", reason);
         Ok(Snapshot {
             rate: parse_item(found.get(&self.rate_key)).map_err(parse)?,
@@ -446,14 +476,15 @@ impl LedgerStore for DynamoDbLedgerStore {
     }
 
     async fn read_rate(&self) -> Result<RateItem, LedgerStoreError> {
-        let output = self
+        let request = self
             .client
             .get_item()
             .table_name(&self.table)
             .key(KEY, Self::key(&self.rate_key))
-            .consistent_read(true)
-            .send()
-            .await
+            .consistent_read(true);
+        let output = self
+            .answer("a read", request.send())
+            .await?
             .map_err(|error| self.error("a read", DisplayErrorContext(error)))?;
         parse_item(output.item.as_ref()).map_err(|reason| self.error("a read", reason))
     }
@@ -484,7 +515,8 @@ impl LedgerStore for DynamoDbLedgerStore {
             .condition_expression(entry.condition)
             .set_expression_attribute_names(Some(entry.names.names))
             .set_expression_attribute_values(entry.names.values.non_empty());
-        match send_past_transactions(request).await {
+        let answer = self.answer("an entry update", send_past_transactions(request));
+        match answer.await? {
             Ok(_) => Ok(true),
             Err(error) if condition_failure(&error).is_some() => Ok(false),
             Err(error) => Err(self.error("an entry update", DisplayErrorContext(error))),
@@ -514,14 +546,12 @@ impl LedgerStore for DynamoDbLedgerStore {
             .set_expression_attribute_values(release.names.values.non_empty())
             .build()
             .map_err(|error| self.error("a sweep", error))?;
-        let result = self
+        let request = self
             .client
             .transact_write_items()
             .transact_items(TransactWriteItem::builder().update(remove).build())
-            .transact_items(TransactWriteItem::builder().update(release).build())
-            .send()
-            .await;
-        let error = match result {
+            .transact_items(TransactWriteItem::builder().update(release).build());
+        let error = match self.answer("a sweep", request.send()).await? {
             Ok(_) => return Ok(Swept::Applied),
             Err(error) => error,
         };

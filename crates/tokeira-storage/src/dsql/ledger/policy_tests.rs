@@ -1408,7 +1408,7 @@ proptest! {
         held in 0_u32..200,
         events in vec((0_i64..50_000, priority(), 0_u8..30), 1..300),
     ) {
-        let mut local = LocalLedger::new(&seen, nodes, allocation);
+        let mut local = LocalLedger::new(&seen, nodes);
         let share = Pace::of(&seen, nodes);
         let mut held = held;
         let mut now = T0;
@@ -1425,10 +1425,15 @@ proptest! {
                 }
                 continue;
             }
+            // The reads may go on while other calls fail. They refill nothing.
+            if kind == 1 {
+                local.keep_up(&seen, nodes);
+                continue;
+            }
             if let Some(until) = probe.take() {
                 local.probe_result(node(0), until, ProbeOutcome::Connected, now);
             }
-            match local.admit(priority, node(0), now, held) {
+            match local.admit(priority, node(0), now, held, allocation) {
                 LocalAdmission::Granted { scheduled_us, probe_until_us } => {
                     prop_assert!(held < allocation, "opened past its last allocation");
                     prop_assert!(paused_until(local.item(), scheduled_us).is_none());
@@ -1449,7 +1454,9 @@ proptest! {
         }
         prop_assert!(probes <= pauses, "{probes} probes for {pauses} pauses");
         within_pace(&mut times, share.interval_us, i64::from(share.burst))?;
-        prop_assert_eq!(local.booked(), granted);
+        prop_assert_eq!((local.uncharged(), local.charged()), (granted, 0));
+        local.charge(granted);
+        prop_assert_eq!((local.uncharged(), local.charged()), (0, granted));
         // Once the store answers, the fleet's item pays for every booking.
         let mut fleet = seen.clone();
         let arrival = fleet.get(RateField::Arrival).max(now);
@@ -1460,8 +1467,11 @@ proptest! {
         );
         // A node that never read the fleet has allocated nothing, so it opens
         // nothing.
-        let mut unread = LocalLedger::new(&RateItem::default(), 1, 0);
-        prop_assert_eq!(unread.admit(Priority::Needed, node(0), T0, 0), LocalAdmission::Full);
+        let mut unread = LocalLedger::new(&RateItem::default(), 1);
+        prop_assert_eq!(
+            unread.admit(Priority::Needed, node(0), T0, 0, 0),
+            LocalAdmission::Full
+        );
     }
 
     // Feature: dsql-healthy-connections, Property 29: A wrong count is corrected once
@@ -1803,4 +1813,40 @@ fn a_level_that_has_just_fallen_does_not_lapse_the_front() {
     let later = now + 800 * MS;
     let plan = plan_admission(&item, in_line(Priority::Refill, 1, later, 2));
     assert!(matches!(plan, AdmissionPlan::Skip(_)), "{plan:?}");
+}
+
+/// While only writes fail, a node still reads the fleet's item at each refresh,
+/// and no node can write there how its probe ended.
+#[test]
+fn out_of_reach_a_node_heeds_its_own_refusals_and_the_fleets() {
+    let quiet = RateItem::default();
+    let mut refused = RateItem::default();
+    let refusal = plan_refusal(&refused, Refusal::Rate, T0).unwrap();
+    assert!(refusal.apply(&mut refused));
+
+    let mut own = LocalLedger::new(&quiet, 4);
+    own.refused(Refusal::Rate, T0);
+    own.keep_up(&quiet, 4);
+    let mut others = LocalLedger::new(&quiet, 4);
+    others.keep_up(&refused, 4);
+    for local in [&mut own, &mut others] {
+        assert_eq!(level_of(local.item()), 1);
+        let until_us = T0 + PAUSE_FIRST_US;
+        let hold = Hold::Paused;
+        assert_eq!(
+            local.admit(Priority::Needed, node(0), T0, 0, 1),
+            LocalAdmission::Wait { until_us, hold }
+        );
+        let probe = local.admit(Priority::Needed, node(0), until_us, 0, 1);
+        let LocalAdmission::Granted {
+            probe_until_us: Some(probe_until_us),
+            ..
+        } = probe
+        else {
+            panic!("{probe:?}")
+        };
+        local.probe_result(node(0), probe_until_us, ProbeOutcome::Connected, until_us);
+        local.keep_up(&refused, 4);
+        assert_eq!(local.item().get(RateField::PauseUntil), 0);
+    }
 }

@@ -36,7 +36,7 @@ use crate::dsql::ledger::{
 };
 
 /// The writes that move connections between the count and the entries, and the
-/// one to the rate item, which only [`Link::fail`] touches.
+/// one to the rate item, which can fail or be held before it applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Write {
     Rate,
@@ -306,6 +306,9 @@ impl LedgerStore for Link {
     ) -> Result<Written<RateField>, LedgerStoreError> {
         if self.fails(Write::Rate) || self.away.load(Ordering::Acquire) {
             return Err(self.failure().await);
+        }
+        if self.awaited(Write::Rate) == Some(Fault::HeldBefore) {
+            self.hold().await;
         }
         self.store.update_rate(update).await
     }
@@ -976,6 +979,35 @@ async fn no_entry_lapses_while_the_rate_item_takes_no_writes() {
     assert!(ledger.view().borrow().reachable);
     let rate = store.read_rate().await.unwrap();
     assert!(rate.get(RateField::Arrival) > clock.now_us() - 1_000_000);
+}
+
+/// The node opens a second connection while the charge for the first is on its
+/// way.
+#[tokio::test(start_paused = true)]
+async fn an_outage_ends_only_once_every_connection_is_charged() {
+    let clock = clock();
+    let store = Arc::new(InProcessLedgerStore::default());
+    let link = Link::new(&store);
+    let ledger = start(link.clone(), Arc::clone(&clock)).await;
+    let open = async || {
+        let admission = ledger.admit(Priority::Needed).await.unwrap();
+        admission.succeeded().await;
+    };
+    link.fail(&[Write::Rate]);
+    open().await;
+    link.fail(&[]);
+    link.befall(Write::Rate, Fault::HeldBefore);
+    link.until_held().await;
+    open().await;
+    link.go_on();
+    sleep(Duration::from_millis(1)).await;
+    assert!(!ledger.view().borrow().reachable);
+
+    let first_charged = clock.now_us();
+    after_refreshes(1).await;
+    assert!(ledger.view().borrow().reachable);
+    let rate = store.read_rate().await.unwrap();
+    assert!(rate.get(RateField::Arrival) > first_charged + 500_000);
 }
 
 /// The first node of a hundred reads the store at each refresh, and then fails to

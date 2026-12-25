@@ -31,8 +31,8 @@
 //! a process-local ledger at its share of the fleet's pace and within its
 //! last allocation, and charges the fleet's rate item for what it opened once
 //! the store answers. It stays out of reach until a refresh in which every call
-//! succeeds, so also while it answers reads and fails some writes. A node that
-//! has never read the fleet opens nothing.
+//! succeeds and nothing is left to charge, so also while it answers reads and
+//! fails some writes. A node that has never read the fleet opens nothing.
 
 pub(crate) mod clock;
 pub(crate) mod item;
@@ -236,7 +236,7 @@ struct State {
     miscount: Option<Miscount>,
     read_once: bool,
     /// Set while the store is out of reach: from the first call that failed
-    /// until a refresh in which every call succeeds.
+    /// until a refresh in which every call succeeds and nothing is left to charge.
     local: Option<LocalLedger>,
     unread_warned: bool,
     /// The connections the count item has allocated to this node.
@@ -681,9 +681,8 @@ impl Shared {
     }
 
     /// The store failed past the SDK's retries. A node that has read the fleet
-    /// books from a process-local ledger until a refresh in which every call
-    /// succeeds; one that never has opens nothing, and warns once, naming the
-    /// table.
+    /// books from a process-local ledger until [`Self::end_outage`]; one that
+    /// never has opens nothing, and warns once, naming the table.
     fn lose_store(&self, error: &dyn fmt::Display) {
         let mut state = self.lock();
         if !state.read_once {
@@ -1117,8 +1116,14 @@ impl Shared {
 
     /// Return to the fleet's ledger if the store was out of reach, after a
     /// refresh in which every call succeeded.
+    ///
+    /// Not while a connection is left uncharged, because it was booked after
+    /// [`Self::charge`] looked or because every try met an item that another node
+    /// had just changed. The local ledger is all that knows of it, and the next
+    /// refresh charges it.
     fn end_outage(&self) {
-        let Some(local) = self.lock().local.take() else {
+        let charged = |local: &mut LocalLedger| local.uncharged() == 0;
+        let Some(local) = self.lock().local.take_if(charged) else {
             return;
         };
         let charged = local.charged();

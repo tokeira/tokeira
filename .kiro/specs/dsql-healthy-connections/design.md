@@ -664,7 +664,8 @@ connections. The fleet may then go above its ceiling by as many, until the node 
 - A node that has never read the fleet opens nothing, and warns once.
 - Each refresh that can read the table charges the rate item for what the node opened since the last charge, with
   one busy update that adds that many intervals. It does so after the renewal, because the rate item may be what
-  fails. The node books from the ledger again after a refresh in which every call succeeds.
+  fails. The node books from the ledger again after a refresh in which every call succeeds and nothing is left to
+  charge.
 - A gauge reads one while the store is out of reach.
 - The node logs one warning when an outage begins, and one line with the connections it charged when it ends.
   An outage ends with a refresh in which nothing fails. So it is one outage while only some writes fail,
@@ -1219,7 +1220,7 @@ large the fleet. Each node reads all 66 items in one `BatchGetItem` per refresh.
 | `PUBLISHED_LIMIT`, `PUBLISHED_RATE`, `PUBLISHED_BURST` | 10,000; 100/s; 1,000 | DSQL's quotas page |
 | `QUOTA_READ_INTERVAL` | 10 min ± 10% | A raised quota takes effect within minutes; the API's rate is never approached |
 | `QUOTA_CALL_TIMEOUT` | 2 s | A read answers in a few hundred milliseconds; bounds what an endpoint out of reach adds to a start |
-| `CALL_LIMIT` | 3 s | Four calls that hang leave time to renew the entry (see *When a call hangs*); enough for the SDK's three tries |
+| `CALL_LIMIT` | 3 s | Four calls that hang leave time to renew the entry (see *When a call hangs*); usually enough for the SDK's three tries, but a connect that hangs takes all of it |
 | `CEILING_RECOVERY`, `LEVEL_RECOVERY` | 60 s | Long enough that a recurring cause shows again before the next step |
 | `LEVEL_RAISE_SPACING` | 1 s | The refusals of one storm arrive together and count once |
 | `CEILING_STEP` | 1/20 of the limit | Back to nine tenths in ten minutes after a drop to half |

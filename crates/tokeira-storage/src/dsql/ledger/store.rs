@@ -84,8 +84,8 @@ const CONFLICT_PAUSE: Duration = Duration::from_millis(20);
 /// that is 15 s in a small fleet, and 24 s in one of 2,000 nodes, which refresh
 /// every 10 s. In a larger one the lapse grows faster than the interval.
 ///
-/// 3 s also leaves the SDK its three tries, whose pauses come to 1.5 s on
-/// average.
+/// 3 s is usually enough for the SDK's three tries, whose pauses come to 1.5 s
+/// on average. A connect that hangs takes all of it.
 pub(super) const CALL_LIMIT: Duration = Duration::from_secs(3);
 /// The code of a cancelled transaction's reason when a condition failed.
 const CONDITION_FAILED: &str = "ConditionalCheckFailed";

@@ -744,9 +744,9 @@ pub(crate) fn plan_sweeps<'a>(
 ///
 /// - After [`STEADY_LOOKS`] between which every node wrote its entry and none
 ///   changed its allocation. A node writes its entry after each move, with the
-///   new allocation, and writes nothing while one of its writes is on its way.
-///   So at the middle look no node was between two writes, except as below, and
-///   the difference seen then is an error.
+///   new allocation, and writes nothing until its last write is answered or
+///   given up. So at the middle look no node was between two writes, except as
+///   below, and the difference seen then is an error.
 /// - When allocations never rest that long, after [`MOVING_LOOKS`] in a row that
 ///   find connections missing. A node that was between two writes since the
 ///   first look has lapsed by then, and is swept before the correction.

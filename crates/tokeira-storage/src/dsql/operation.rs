@@ -25,9 +25,19 @@
 //!   caller giving up never costs a connection.
 //! - **It succeeded.** Nothing is marked.
 //!
-//! The marks land after the operation's permit dropped, so the connection may
-//! already be back in the ready stack; that is why checkout and the scanner
-//! look at the flags, not only the return path. A caller that takes the
+//! An operation that is dropped marks its connections before its permits drop.
+//! The return path then sees the mark and gives the connection to the settler
+//! together with its class admission, which is released once the connection is
+//! settled. That matters because the server may still be busy with the
+//! statement, and for longer than a checkout waits. Were the admission released
+//! first, the next operation would be admitted on a connection that isn't there,
+//! and refused although the pool is only busy.
+//!
+//! The marks of an operation that failed land after its permit dropped, so the
+//! connection may already be back in the ready stack; that is why checkout and
+//! the scanner look at the flags, not only the return path. An operation awaits
+//! each of its statements, so the server is done with them by then, and settling
+//! takes two round trips. A caller that takes the
 //! connection in that window is safe: sqlx flushes a queued `ROLLBACK` and
 //! reads owed replies before its first statement, and the settler's own
 //! `ROLLBACK` outside a transaction only warns. An operation that held more
@@ -197,7 +207,12 @@ where
         };
         OPERATION
             .scope(scope, async move {
-                let outcome = operation.await;
+                // Locals drop in the reverse of this order. If this future is
+                // dropped, the connections are marked before the operation's
+                // permits give them back.
+                let mut operation = operation;
+                let unfinished = unfinished;
+                let outcome = (&mut operation).await;
                 unfinished.finish(&outcome);
                 outcome
             })
@@ -456,6 +471,33 @@ mod tests {
         assert!(!flags.is_broken());
         flags.settled();
         assert!(!flags.is_unsettled());
+    }
+
+    /// Notes, as it is dropped, whether its connection was marked by then: the
+    /// moment at which a permit gives its connection back.
+    struct Permit(ConnectionFlags, std::sync::mpsc::Sender<bool>);
+
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            self.1.send(self.0.is_unsettled()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_operation_marks_all_its_connections_before_it_gives_one_back() {
+        let (given_back, marked) = std::sync::mpsc::channel();
+        let mut operation = Box::pin(in_operation(debug_span!("dsql.test"), async move {
+            let _permits = [(); 2].map(|()| {
+                let flags = ConnectionFlags::default();
+                note_checkout(&flags);
+                Permit(flags, given_back.clone())
+            });
+            std::future::pending::<anyhow::Result<()>>().await
+        }));
+        let running = tokio::time::timeout(std::time::Duration::ZERO, &mut operation).await;
+        assert!(running.is_err());
+        drop(operation);
+        assert_eq!(marked.iter().collect::<Vec<_>>(), [true, true]);
     }
 
     #[test]

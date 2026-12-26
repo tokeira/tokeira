@@ -1204,7 +1204,8 @@ signals from the whole surviving chain, so that reset semantics match `1.32.0`.
    `reapply-me`.
 4. WHEN `StartBatchOperation` carries a reset operation with `post_reset_operations`,
    THE operations SHALL go with each workflow's reset, which checks them against that
-   workflow's base run and applies them to its new run as a direct reset does, writing a
+   workflow's base run and applies their versioning override and priority to its new run
+   as a direct reset does, writing a
    `WorkflowExecutionOptionsUpdated` event (`service/worker/batcher/activities.go:739-750
    @ v1.32.0`, `:509-519 @ v1.31.0`; `tests/workflow_reset_test.go:318-437 @ v1.32.0`).
    An operation that every reset would refuse (an unsupported variant, a malformed mask

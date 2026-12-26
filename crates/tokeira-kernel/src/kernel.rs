@@ -2138,10 +2138,28 @@ impl BasicKernel {
                 return Err(Reject::CompletionCallbackLimitExceeded { limit, existing });
             }
         }
-        let versioning_override =
+        let mut versioning_override =
             resolve_versioning_override_change(&state, req.versioning_override)?;
-        let priority = resolve_priority_change(&state, req.priority);
+        let mut priority = resolve_priority_change(&state, req.priority);
         let priority_changed = !matches!(priority, FieldChange::Unchanged);
+        let options_changed =
+            priority_changed || !matches!(versioning_override, FieldChange::Unchanged);
+        if options_changed {
+            // An event that changes one option names the other too, with the value that the
+            // run keeps. Without an override it says so, and without a priority it names
+            // none. An event that only attaches a start to the run names neither
+            // (service/history/api/updateworkflowoptions/api.go:163-167 and
+            // service/history/api/startworkflow/api.go:731-741 @ v1.32.0).
+            if matches!(versioning_override, FieldChange::Unchanged) {
+                versioning_override = match state.versioning_override() {
+                    Some(current) => FieldChange::Set(current.clone()),
+                    None => FieldChange::Clear,
+                };
+            }
+            if let (FieldChange::Unchanged, Some(current)) = (&priority, &state.priority) {
+                priority = FieldChange::Set(current.clone());
+            }
+        }
         let mut completion_callbacks = req.completion_callbacks;
         if let FieldChange::Set(callbacks) = &mut completion_callbacks {
             stamp_callback_registration_times(callbacks, req.now);
@@ -2153,8 +2171,7 @@ impl BasicKernel {
         // options equal current state (`updateworkflowoptions/api.go @
         // v1.31.0`). Attached conflict-policy data shares this command, so the
         // fast path is valid only when every other mutation channel is empty.
-        if matches!(versioning_override, FieldChange::Unchanged)
-            && matches!(priority, FieldChange::Unchanged)
+        if !options_changed
             && matches!(completion_callbacks, FieldChange::Unchanged)
             && attached_completion_callbacks.is_empty()
             && req.attached_links.is_empty()
@@ -2185,12 +2202,10 @@ impl BasicKernel {
             record_attachment_id(&mut builder.state, attached_request_id, options_event_id);
         }
 
-        // Even a priority-only merge applies the merged override (or
-        // explicitly unsets it). A UseExisting attachment alone does neither
-        // (service/history/api/updateworkflowoptions/api.go:158-167 and
-        // service/history/workflow/mutable_state_impl.go:5885-5892,6086 @ v1.32.0).
-        let refresh_activities =
-            priority_changed || !matches!(versioning_override, FieldChange::Unchanged);
+        // The run takes what the event names, as replay does. An equal override
+        // changes no route, so the waiting workflow task stays where it is, but
+        // the waiting activities are always dispatched again
+        // (service/history/workflow/mutable_state_impl.go:5885-5892,6038-6086 @ v1.32.0).
         let routing_changed = match versioning_override {
             FieldChange::Set(value) => builder.state.set_versioning_override(Some(value)),
             FieldChange::Clear => builder.state.set_versioning_override(None),
@@ -2204,7 +2219,7 @@ impl BasicKernel {
         if priority_changed || routing_changed {
             builder.redispatch_pending_workflow_task_for_options(routing_changed);
         }
-        if refresh_activities {
+        if options_changed {
             builder.redispatch_pending_activities(Duration::ZERO);
         }
 
@@ -11707,6 +11722,14 @@ impl TransitionBuilder {
 /// `MergeAndApply` authors no options-updated event when the merged value equals
 /// mutable state (`service/history/api/updateworkflowoptions/api.go:142-161
 /// @ v1.32.0`).
+///
+/// `Clear` comes from a mask that names `priority` without a value, and removes the
+/// priority. That is a deliberate difference. v1.32.0 answers that the run has none, but
+/// applies only a priority that is set, so it dispatches with the old one and records the
+/// change again each time (`service/history/workflow/mutable_state_impl.go:5939 @ v1.32.0`).
+/// The cost is that the event can't say so: its absent priority means "Ignored if nil"
+/// (`temporal/api/history/v1/message.proto`), so a reader of the history alone sees no
+/// change.
 fn resolve_priority_change(
     state: &WorkflowState,
     change: FieldChange<PriorityPatch>,
@@ -11727,21 +11750,27 @@ fn resolve_priority_change(
 }
 
 /// Resolve a versioning change against the authoritative state loaded for this
-/// transition and reduce value-equivalent changes to an event-free no-op.
+/// transition. An equal value is no change, except in the two forms that write an
+/// event whatever the run has.
 fn resolve_versioning_override_change(
     state: &WorkflowState,
     change: VersioningOverrideChange,
 ) -> Result<FieldChange<VersioningOverride>, Reject> {
+    let implied_pin = || -> Result<VersioningOverride, Reject> {
+        let version = implied_pinned_version(state)?
+            .cloned()
+            .ok_or(Reject::MissingPinnedVersion)?;
+        Ok(VersioningOverride::Pinned { version })
+    };
     let requested = match change {
         VersioningOverrideChange::Unchanged => return Ok(FieldChange::Unchanged),
-        VersioningOverrideChange::Set(value) => Some(value),
-        VersioningOverrideChange::Clear => None,
-        VersioningOverrideChange::SetImpliedPinned => {
-            let version = implied_pinned_version(state)?
-                .cloned()
-                .ok_or(Reject::MissingPinnedVersion)?;
-            Some(VersioningOverride::Pinned { version })
+        VersioningOverrideChange::SetAndRecord(value) => return Ok(FieldChange::Set(value)),
+        VersioningOverrideChange::SetImpliedPinnedAndRecord => {
+            return Ok(FieldChange::Set(implied_pin()?));
         }
+        VersioningOverrideChange::Set(value) => Some(value),
+        VersioningOverrideChange::SetImpliedPinned => Some(implied_pin()?),
+        VersioningOverrideChange::Clear => None,
     };
 
     if state.versioning_override() == requested.as_ref() {

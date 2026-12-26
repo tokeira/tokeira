@@ -2584,15 +2584,16 @@ at a run that loads absent instead of failing the reset; any other load error st
 fails it (`workflow_resetter.go:802-812 @ v1.32.0`). The walk needs no storage change.
 
 A batch reset carries `post_reset_operations` in `BatchOperationParams::Reset` as
-`BatchPostResetOverride` values (the kernel override change plus whether its pinned
-version needs a task-queue membership check, which the kernel override cannot tell
-from the deprecated deployment form). The batch translation and the direct reset share
-`post_reset_versioning_overrides` (`crates/tokeira-edge/src/grpc/translate.rs`), and
-each workflow's reset and the direct reset share `resolve_post_reset_overrides`
+`PostResetUpdate` values: what the mask selects (`PostResetOptions`, the kernel's changes
+of the override and the priority), the override of the request, and whether its version
+needs a task-queue membership check, which the kernel override cannot tell from the
+deprecated deployment form. The batch translation and the direct reset share
+`post_reset_updates` (`crates/tokeira-edge/src/grpc/translate.rs`), and each workflow's
+reset and the direct reset share `reset_run`
 (`crates/tokeira-edge/src/workflow_service.rs`), which checks the overrides against the
-base run and returns the pinned versions to reactivate after the reset commits. The
+base run and reactivates their versions after the reset commits. The
 translation runs once, when the batch starts; an operation it refuses is kept in
-`post_reset_overrides` as `Err(message)`, so the batch starts and each workflow's
+`post_reset_updates` as `Err(message)`, so the batch starts and each workflow's
 reset fails with `InvalidArgument(message)` and counts as failed, as each reset the
 batcher sends fails (`activities.go:739-750 @ v1.32.0`).
 
@@ -2747,7 +2748,7 @@ starts at the original failure, so its twentieth cause can still keep text
 | Stored schedule (`tokeira_storage::schedule`) | `tokeira_schedule` (V140, its indexes V141 and V143): `schedule_key`, `version`, `conflict_token`, `wake_bucket`, `wake_at`, the lease, `asked_node`, `asked_at`, and three documents at layout 1; `tokeira_schedule_value` (V142): the values over 64 KiB, in parts | Requirement 31.12–30.18 |
 | Pause gate (edge consult site) | production `false`; conformance override `frontend.WorkflowPauseEnabled` | `constants.go:3634-3638` |
 | Backlinks policy (config) | conformance override `history.enableCHASMSignalBacklinks`, default `false` | `constants.go:3224-3231` |
-| Batch reset operation (`BatchOperationParams::Reset`) | `+ post_reset_overrides: Result<Vec<BatchPostResetOverride>, String>`, `+ reapply_exclusions: Result<ResetReapplyExclusions, String>` | `BatchOperationReset.post_reset_operations`, `options.reset_reapply_type`, `options.reset_reapply_exclude_types`, `reset_reapply_type` |
+| Batch reset operation (`BatchOperationParams::Reset`) | `+ post_reset_updates: Result<Vec<PostResetUpdate>, String>`, `+ reapply_exclusions: Result<ResetReapplyExclusions, String>` | `BatchOperationReset.post_reset_operations`, `options.reset_reapply_type`, `options.reset_reapply_exclude_types`, `reset_reapply_type` |
 
 ## Replay signatures (2026-09-15, engine `d019b605`, fork `4d71235ef`)
 

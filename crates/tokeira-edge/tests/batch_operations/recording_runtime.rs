@@ -46,7 +46,7 @@ pub(crate) enum RecordedCall {
         execution: ExecutionRef,
         fork_event_id: i64,
         reason: String,
-        post_reset_versioning_overrides: Vec<tokeira_kernel::VersioningOverrideChange>,
+        post_reset_options: Vec<tokeira_kernel::PostResetOptions>,
         request_id: String,
         reapply_exclusions: ResetReapplyExclusions,
     },
@@ -419,7 +419,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
             execution,
             fork_event_id: req.fork_event_id,
             reason: req.reason,
-            post_reset_versioning_overrides: req.post_reset_versioning_overrides,
+            post_reset_options: req.post_reset_options,
             request_id: req.request.request_id.0,
             reapply_exclusions: ResetReapplyExclusions {
                 signal: req.reapply_exclude_signal,

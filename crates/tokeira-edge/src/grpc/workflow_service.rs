@@ -5475,6 +5475,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::UpdateWorkflowExecutionOptionsResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let namespace = request.get_ref().namespace.clone();
+        let requested_override = translate::requested_versioning_override(request.get_ref());
         let edge_req = self
             .translated(
                 &headers,
@@ -5489,7 +5490,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .update_workflow_execution_options(&headers, edge_req)
             .await?;
         Ok(Response::new(
-            translate::update_workflow_execution_options_response_to_proto(edge_resp),
+            translate::update_workflow_execution_options_response_to_proto(
+                edge_resp,
+                requested_override,
+            ),
         ))
     }
     async fn pause_activity(

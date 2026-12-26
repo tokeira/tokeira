@@ -592,7 +592,7 @@ async fn reset_publication_wakes_preserved_timer() {
                     reapply_exclude_update: false,
                     reapply_exclude_nexus: false,
                     reapply_exclude_all: false,
-                    post_reset_versioning_overrides: Vec::new(),
+                    post_reset_options: Vec::new(),
                     expected_current_run_key: None,
                     reason: "reset".into(),
                     request: RequestContext::unattributed(runtime.clock.now()),

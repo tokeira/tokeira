@@ -17,11 +17,13 @@ use std::{collections::BTreeSet, sync::atomic::Ordering, time::Duration};
 
 use prost::Message as _;
 use tokeira_edge::{ResolvedNamespace, batch_engine, operator_service::NamespaceDeletionApi as _};
-use tokeira_kernel::{VersioningOverride, VersioningOverrideChange};
+use tokeira_kernel::{
+    FieldChange, PostResetOptions, PriorityPatch, VersioningOverride, VersioningOverrideChange,
+};
 use tokeira_proto::{
     public::temporal::api::{
         batch::v1 as batch,
-        common::v1::{ResetOptions, WorkflowExecution, reset_options::Target},
+        common::v1::{Priority, ResetOptions, WorkflowExecution, reset_options::Target},
         enums::v1::{BatchOperationState as State, ResetReapplyExcludeType},
         workflow::v1 as workflow,
     },
@@ -688,6 +690,11 @@ fn update_options(
             r#override: Some(version_override),
             ..Default::default()
         }),
+        priority: Some(Priority {
+            priority_key: 2,
+            fairness_key: "tenant".to_owned(),
+            fairness_weight: 1.5,
+        }),
         ..Default::default()
     };
     workflow::PostResetOperation {
@@ -696,7 +703,7 @@ fn update_options(
                 workflow::post_reset_operation::UpdateWorkflowOptions {
                     workflow_execution_options: Some(options),
                     update_mask: Some(prost_types::FieldMask {
-                        paths: vec!["versioning_override".to_owned()],
+                        paths: vec!["versioning_override".to_owned(), "priority".to_owned()],
                     }),
                 },
             ),
@@ -747,7 +754,7 @@ async fn a_reset_batch_sends_its_options_and_one_id_for_each_target() {
         let RecordedCall::Reset {
             fork_event_id,
             reason,
-            post_reset_versioning_overrides,
+            post_reset_options,
             request_id,
             reapply_exclusions,
             ..
@@ -758,10 +765,15 @@ async fn a_reset_batch_sends_its_options_and_one_id_for_each_target() {
         assert!(fork_event_id > 0);
         assert_eq!(reason, "cleanup after deploy");
         assert_eq!(
-            post_reset_versioning_overrides,
-            [VersioningOverrideChange::Set(
-                VersioningOverride::AutoUpgrade
-            )]
+            post_reset_options,
+            [PostResetOptions {
+                versioning_override: VersioningOverrideChange::Set(VersioningOverride::AutoUpgrade),
+                priority: FieldChange::Set(PriorityPatch {
+                    priority_key: Some(2),
+                    fairness_key: Some("tenant".to_owned()),
+                    fairness_weight: Some(1.5),
+                }),
+            }]
         );
         assert_eq!(request_id, expected_id);
         assert_eq!(

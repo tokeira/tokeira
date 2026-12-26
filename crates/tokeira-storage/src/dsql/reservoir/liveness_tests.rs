@@ -30,7 +30,7 @@ fn runtime() -> tokio::runtime::Runtime {
 
 /// An idle reservoir holding one connection for each `(age, idle)`, added in
 /// order, so the last is on top. Returns each connection's id and server side.
-async fn holding(
+pub(super) async fn holding(
     server: &FakeServer,
     connections: &[(StdDuration, StdDuration)],
 ) -> (Reservoir, Vec<(u64, Arc<Wire>)>) {
@@ -410,4 +410,186 @@ async fn a_settle_that_hangs_closes_the_connection_at_its_timeout() {
     }
     assert!(started.elapsed() >= SETTLE_TIMEOUT - StdDuration::from_millis(50));
     assert!(wire.in_transaction(), "the server never saw the rollback");
+}
+
+/// The server takes three seconds over a statement whose caller gave up, while
+/// every other connection is in use.
+#[tokio::test]
+async fn a_given_up_connection_is_free_only_once_it_is_settled() {
+    let server = FakeServer::start().await;
+    let fresh = (StdDuration::ZERO, StdDuration::ZERO);
+    let (reservoir, wires) = holding(&server, &[fresh; MIN_TARGET]).await;
+    let on_top = Arc::clone(&wires[MIN_TARGET - 1].1);
+    on_top.hold_at_query(1);
+    let director = Arc::new(DsqlConnectionDirector::start(reservoir).unwrap());
+    let acquire = || ConnectionDirector::acquire(&*director, DbClass::Read);
+    let given_up = tokio::spawn({
+        let director = Arc::clone(&director);
+        in_operation(debug_span!("dsql.test"), async move {
+            transaction(&director).await
+        })
+    });
+    on_top.reply_held().await;
+    let mut in_use = Vec::new();
+    for _ in 1..MIN_TARGET {
+        in_use.push(acquire().await.unwrap());
+    }
+    let next = tokio::spawn({
+        let director = Arc::clone(&director);
+        async move { ConnectionDirector::acquire(&*director, DbClass::Read).await }
+    });
+    while director.reservoir_for_tests().demand().waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    tokio::time::pause();
+    given_up.abort();
+    assert!(given_up.await.unwrap_err().is_cancelled());
+    for _ in 0..3 {
+        tokio::time::advance(CHECKOUT_WAIT).await;
+    }
+    assert!(!next.is_finished(), "{:?}", next.await);
+
+    tokio::time::resume();
+    on_top.release();
+    in_use.push(next.await.unwrap().unwrap());
+    // Every place is there again, and none twice.
+    let one_more = tokio::time::timeout(StdDuration::ZERO, acquire()).await;
+    assert!(one_more.is_err());
+    drop(in_use);
+    let reservoir = director.reservoir_for_tests();
+    assert_eq!(
+        (reservoir.ready_count(), reservoir.held()),
+        (MIN_TARGET, MIN_TARGET)
+    );
+}
+
+/// What ends the ping of a checkout before the server answers it.
+#[derive(Clone, Copy, Debug)]
+enum PingCutShort {
+    ByTheCaller,
+    ByItsDeadline,
+}
+
+/// The server takes three seconds over the ping, while every other connection
+/// is in use.
+#[tokio::test]
+async fn a_connection_whose_ping_was_cut_short_is_free_only_once_it_is_settled() {
+    for cut_short in [PingCutShort::ByTheCaller, PingCutShort::ByItsDeadline] {
+        let server = FakeServer::start().await;
+        let idle = (CHECKOUT_PING_IDLE, CHECKOUT_PING_IDLE);
+        let fresh = (StdDuration::ZERO, StdDuration::ZERO);
+        let mut connections = [fresh; MIN_TARGET];
+        connections[MIN_TARGET - 1] = idle;
+        let (reservoir, wires) = holding(&server, &connections).await;
+        let on_top = Arc::clone(&wires[MIN_TARGET - 1].1);
+        on_top.hold();
+        let director = Arc::new(DsqlConnectionDirector::start(reservoir).unwrap());
+        let acquire = || ConnectionDirector::acquire(&*director, DbClass::Read);
+        let within = match cut_short {
+            PingCutShort::ByTheCaller => SETTLE_TIMEOUT,
+            PingCutShort::ByItsDeadline => PING_TIMEOUT / 2,
+        };
+        let pinging = tokio::spawn({
+            let director = Arc::clone(&director);
+            let deadline = tokio::time::Instant::now() + within;
+            async move { director.acquire_control(deadline).await }
+        });
+        on_top.reply_held().await;
+        let mut in_use = Vec::new();
+        for _ in 1..MIN_TARGET {
+            in_use.push(acquire().await.unwrap());
+        }
+        let next = tokio::spawn({
+            let director = Arc::clone(&director);
+            async move { ConnectionDirector::acquire(&*director, DbClass::Read).await }
+        });
+        while director.reservoir_for_tests().demand().waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        tokio::time::pause();
+        match cut_short {
+            PingCutShort::ByTheCaller => {
+                pinging.abort();
+                assert!(pinging.await.unwrap_err().is_cancelled());
+            }
+            PingCutShort::ByItsDeadline => assert!(pinging.await.unwrap().is_err()),
+        }
+        for _ in 0..3 {
+            tokio::time::advance(CHECKOUT_WAIT).await;
+        }
+        assert!(!next.is_finished(), "{cut_short:?}: {:?}", next.await);
+
+        tokio::time::resume();
+        on_top.release();
+        in_use.push(next.await.unwrap().unwrap());
+        // Every place is there again, and none twice.
+        let one_more = tokio::time::timeout(StdDuration::ZERO, acquire()).await;
+        assert!(one_more.is_err(), "{cut_short:?}");
+        drop(in_use);
+        let reservoir = director.reservoir_for_tests();
+        assert_eq!(
+            (reservoir.ready_count(), reservoir.held()),
+            (MIN_TARGET, MIN_TARGET),
+            "{cut_short:?}"
+        );
+    }
+}
+
+/// Where the connection of an operation is when its caller gives up after the
+/// last reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Whereabouts {
+    WithTheOperation,
+    InTheStack,
+    WithAnotherCaller,
+}
+
+/// Nothing is owed on the connection by then. It is settled all the same, once.
+#[tokio::test]
+async fn an_operation_given_up_after_its_last_reply_costs_no_place() {
+    for connection in [
+        Whereabouts::WithTheOperation,
+        Whereabouts::InTheStack,
+        Whereabouts::WithAnotherCaller,
+    ] {
+        let server = FakeServer::start().await;
+        let (reservoir, wires) = holding(&server, &[(StdDuration::ZERO, StdDuration::ZERO)]).await;
+        let director = Arc::new(DsqlConnectionDirector::start(reservoir).unwrap());
+        let acquire = || ConnectionDirector::acquire(&*director, DbClass::Read);
+        let (replied, reply) = tokio::sync::oneshot::channel();
+        let given_up = tokio::spawn({
+            let director = Arc::clone(&director);
+            in_operation(debug_span!("dsql.test"), async move {
+                let mut permit = ConnectionDirector::acquire(&*director, DbClass::Read).await?;
+                sqlx::raw_sql("SELECT 1")
+                    .execute(permit.connection()?)
+                    .await?;
+                let _held = (connection == Whereabouts::WithTheOperation).then_some(permit);
+                let _ = replied.send(());
+                std::future::pending::<anyhow::Result<()>>().await
+            })
+        });
+        reply.await.unwrap();
+        let other = match connection {
+            Whereabouts::WithAnotherCaller => Some(acquire().await.unwrap()),
+            Whereabouts::WithTheOperation | Whereabouts::InTheStack => None,
+        };
+        given_up.abort();
+        assert!(given_up.await.unwrap_err().is_cancelled());
+        drop(other);
+
+        let next = acquire().await.unwrap();
+        assert_eq!(wires[0].1.rollbacks(), 1, "{connection:?}");
+        let one_more = tokio::time::timeout(StdDuration::ZERO, acquire()).await;
+        assert!(one_more.is_err(), "{connection:?}");
+        drop(next);
+        let reservoir = director.reservoir_for_tests();
+        assert_eq!(
+            (reservoir.ready_count(), reservoir.held()),
+            (1, 1),
+            "{connection:?}"
+        );
+    }
 }

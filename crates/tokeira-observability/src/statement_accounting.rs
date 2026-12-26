@@ -90,8 +90,8 @@ where
     StatementAccounting.with_filter(accounted_filter())
 }
 
-/// Run one DSQL operation's future in its `dsql.<operation>` span, boxing the
-/// future first.
+/// Run one DSQL operation's future in its `dsql.<operation>` span, or none, when
+/// the method's own span already names the operation, boxing the future first.
 ///
 /// A repository method names its operation with this rather than
 /// `#[instrument]`. `#[instrument]` on an async fn keeps its body's future

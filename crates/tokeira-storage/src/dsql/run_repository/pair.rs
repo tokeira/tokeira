@@ -121,7 +121,7 @@ impl DsqlRunRepository {
         // the traced body and the transaction executor behind allocation
         // boundaries, so constructing/polling them does not stack their owned
         // transitions in this future or in the runtime awaiting the pair.
-        Box::pin(async move {
+        let commit = Box::pin(async move {
             validate_transition_pair(run_key, &closing, successor_run_key, &successor)?;
             let home = tokeira_types::execution_home_bundle(
                 closing.next_state.namespace_id.0.as_bytes(),
@@ -149,8 +149,8 @@ impl DsqlRunRepository {
                 prior_derived: None,
             }))
             .await
-        })
-        .instrument(span)
+        });
+        in_operation(span, commit)
     }
 }
 

@@ -79,6 +79,19 @@ macro_rules! record_dsql_commit_operation {
     }};
 }
 
+// `record_dsql_operation!` for a method that callers reach directly, not through
+// an `in_operation` around it: the body runs in the operation's scope, so its
+// connection is settled if the call is dropped or fails, and retired if it broke.
+// The method's own `#[instrument]` span names the operation, so the scope opens
+// no second one.
+macro_rules! record_scoped_dsql_operation {
+    ($repo:expr, $operation:expr, $shard_id:expr, $body:block) => {
+        record_dsql_operation!($repo, $operation, $shard_id, {
+            $crate::dsql::in_operation(tracing::Span::none(), async $body).await
+        })
+    };
+}
+
 mod activity;
 mod activity_dispatch;
 #[cfg(all(test, feature = "dsql-integration"))]

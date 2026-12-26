@@ -58,7 +58,7 @@ impl Fixture {
         complete_next_task(
             &self.runtime,
             self.key.0,
-            &waiting.action.start_workflow.task_queue,
+            &start_of(&waiting).task_queue,
             |_| tokeira_kernel::WorkflowCommand::FailWorkflow {
                 failure: failure_payload("finished"),
             },
@@ -749,7 +749,7 @@ async fn overlap_follows_a_continuation_and_leaves_a_reused_id_alone() {
     let first = f.read();
     let targets = &first.info.running_workflows;
     let original = &targets[0];
-    let queue = &first.action.start_workflow.task_queue;
+    let queue = &start_of(&first).task_queue;
     continue_scheduled_run(&f.runtime, f.key.0, queue).await;
     let request = || {
         let id = new_request_id(f.runtime.identities().as_ref());
@@ -800,7 +800,7 @@ async fn overlap_follows_a_continuation_and_leaves_a_reused_id_alone() {
 async fn a_waiting_start_wakes_on_the_last_run_without_a_tick() {
     let f = Fixture::waiting().await;
     let waiting = f.read();
-    let queue = &waiting.action.start_workflow.task_queue;
+    let queue = &start_of(&waiting).task_queue;
     continue_scheduled_run(&f.runtime, f.key.0, queue).await;
     assert_eq!(f.read().info.action_count, 1);
     f.close_and_expect_release(Duration::ZERO).await;
@@ -839,7 +839,7 @@ async fn a_notification_that_finds_the_chain_open_renews_the_watch() {
         .poll_workflow_task(
             tokeira_types::QueueKey {
                 namespace_id: f.key.0,
-                task_queue: waiting.action.start_workflow.task_queue.clone(),
+                task_queue: start_of(&waiting).task_queue.clone(),
                 task_kind: tokeira_types::TaskKind::Workflow,
                 deployment: None,
                 build_id: None,
@@ -989,12 +989,7 @@ async fn terminate_other_observes_a_close_before_the_watch_is_armed() {
     let f = Fixture::new(10, OverlapPolicy::TerminateOther);
     f.tick(10).await;
     f.store.settle().await;
-    continue_scheduled_run(
-        &f.runtime,
-        f.key.0,
-        &f.read().action.start_workflow.task_queue,
-    )
-    .await;
+    continue_scheduled_run(&f.runtime, f.key.0, &start_of(&f.read()).task_queue).await;
     f.tick(10).await;
     f.store.settle().await;
     let info = f.read().info;

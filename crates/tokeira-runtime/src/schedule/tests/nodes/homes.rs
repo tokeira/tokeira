@@ -227,7 +227,7 @@ async fn two_actions(
     let homes = Homes::new(ways, |entry| {
         entry.policies.overlap_policy = policy;
         entry.last_completion_result = Some(Payloads(vec![Payload::new("last result")]));
-        let action = &mut entry.action.start_workflow;
+        let action = start_of_mut(entry);
         action.input = Payloads(vec![Payload::new("input")]);
         (action.memo.0).insert("memo".into(), Payload::new("memo"));
         action.priority = Some(tokeira_kernel::Priority {

@@ -1007,7 +1007,7 @@ fn schedule_and_multi_operation_starts_validate_and_cap() {
                     }
                 );
             } else {
-                let action = action.unwrap().start_workflow;
+                let action = action.unwrap().start_workflow.unwrap();
                 let multi = multi.unwrap().start;
                 assert_eq!(
                     [

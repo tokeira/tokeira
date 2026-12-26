@@ -1348,7 +1348,31 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - DONE. `a_started_run_carries_the_schedulers_identity_and_priority` checks
       history. `a_schedules_priority_is_described_and_reaches_its_runs` checks
       create, update, describe and an invalid priority over gRPC.
-    - _Requirements: 31.7_
+    - DONE. `a_versioning_override_is_described_as_it_came_and_no_run_starts_with_it`
+      sends five overrides over gRPC, among them an empty one and the deprecated
+      fields. It describes, lists and triggers the schedule after a restart too, and
+      then removes the override with an update.
+    - DONE. Property 51 is `prop_describe_returns_the_action_as_it_was_sent`.
+      `an_action_is_described_as_it_was_sent` describes two actions over gRPC, from the
+      update that waits, from the record and after a restart.
+      `only_what_the_start_does_not_give_back_is_kept_beside_it` checks that the usual
+      action adds nothing to the record.
+      `describe_schedule_distinguishes_its_attributes_from_the_start_action` and
+      `an_attribute_that_decodes_to_nothing_is_described` check the search attributes.
+    - DONE. `a_scheduled_retry_policy_is_filled_in_and_then_checked` checks each rule and
+      their order. `an_invalid_retry_policy_is_described_and_starts_nothing` sends 13
+      policies over gRPC, eight of them with an interval whose seconds and nanoseconds have
+      different signs. `an_invalid_retry_policy_refuses_each_start_and_is_never_retried`
+      checks that a refusal is final.
+    - DONE. `a_schedule_is_created_without_a_spec_or_an_action` creates four schedules over
+      gRPC, and describes and lists each before and after a restart.
+      `a_schedule_starts_nothing_until_an_update_brings_an_action` triggers one, backfills
+      it and lets two of its times pass, and then adds the action.
+      `a_trigger_without_an_action_is_dropped_unless_an_update_brings_one_in_time` checks a
+      wake that finds both a trigger and the update.
+      `the_rest_of_a_backfill_starts_once_an_update_brings_the_action` backfills twelve
+      times, of which the first wake drops ten.
+    - _Requirements: 31.7, 31.35, 31.36_
   - [x] 40.4 Accept the initial patch with the create, and recognize repeats
     - DONE. `no_observer_sees_a_new_schedule_without_its_initial_patch` checks
       the single step. `repeated_schedule_requests_succeed_and_change_nothing`
@@ -1378,6 +1402,10 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       inbox and listing with literal bytes. `a_document_of_a_newer_release_is_told_from_a_damaged_one`,
       `the_variants_keep_their_places`, `the_wake_buckets_keep_their_schedules` and
       `a_node_keeps_its_number` pin the rest of the format.
+      `what_only_describe_shows_follows_the_bytes_of_its_document` pins the second
+      layout, and with the test above how a document of the first one reads.
+      `a_missing_action_keeps_its_bytes_and_the_first_layout` pins the form of a schedule
+      without an action.
       `the_longest_ids_fit_every_key` computes the size of every key and index entry. Property 45 is `a_stored_schedule_reads_back_as_written`.
     - _Requirements: 31.12_
   - [x] 41.2 Store large values once, beside the row

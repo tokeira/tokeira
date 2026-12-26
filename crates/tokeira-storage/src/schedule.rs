@@ -25,6 +25,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 use tokeira_types::NamespaceId;
@@ -66,10 +67,17 @@ pub const UNREADABLE_SCHEDULE_WAIT: Duration = Duration::MINUTE;
 /// The most schedules that one read of a list returns.
 pub const SCHEDULE_LIST_LIMIT: usize = 50;
 
-/// The first byte of each document. A new layout takes a new number.
-const RECORD_LAYOUT: u8 = 1;
-const INBOX_LAYOUT: u8 = 1;
+/// The first byte of a listing. A new layout takes a new number.
 const LISTING_LAYOUT: u8 = 1;
+
+/// The first byte of a record, and of an inbox, whose definition has nothing that only
+/// describe shows.
+const PLAIN_LAYOUT: u8 = 1;
+
+/// The first byte of one whose definition has [`ScheduleDefinition::described`], which follows
+/// everything that the first layout has. Only that brings this layout, so a definition without
+/// it keeps the bytes of the first layout, and those read as having none.
+const DESCRIBED_LAYOUT: u8 = 2;
 
 /// Names a schedule. The caller chose the schedule ID.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -587,13 +595,12 @@ impl ScheduleRow {
     }
 
     fn requests(&self) -> Result<AcceptedRequests> {
-        let inbox: ScheduleInbox = decode_document(INBOX_LAYOUT, &self.documents.inbox)?;
-        Ok(inbox.requests)
+        Ok(decode_inbox(&self.documents.inbox)?.requests)
     }
 
     /// The values that the stored record names.
     fn record_values(&self) -> Result<BTreeSet<Uuid>> {
-        let record: ScheduleRecord = decode_document(RECORD_LAYOUT, &self.documents.record)?;
+        let record = decode_record(&self.documents.record)?;
         let values = record.values();
         Ok(values
             .filter_map(|value| Some(value.outside()?.id))
@@ -602,8 +609,8 @@ impl ScheduleRow {
 
     fn decode(self, name: &ScheduleName) -> Result<StoredSchedule> {
         let documents = &self.documents;
-        let mut record: ScheduleRecord = decode_document(RECORD_LAYOUT, &documents.record)?;
-        let mut inbox: ScheduleInbox = decode_document(INBOX_LAYOUT, &documents.inbox)?;
+        let mut record = decode_record(&documents.record)?;
+        let mut inbox = decode_inbox(&documents.inbox)?;
         let mut listing = decode_listing(&documents.listing)?;
         fill_values(record.values_mut(), &self.values)?;
         fill_values(inbox.values_mut(), &self.values)?;
@@ -623,8 +630,54 @@ pub(crate) fn decode_listing(bytes: &[u8]) -> Result<ScheduleListing> {
     decode_document(LISTING_LAYOUT, bytes)
 }
 
+fn encode_record(record: &ScheduleRecord) -> Result<Vec<u8>> {
+    encode_with_described(record, Some(&record.definition))
+}
+
+fn decode_record(bytes: &[u8]) -> Result<ScheduleRecord> {
+    let (mut record, described): (ScheduleRecord, _) = decode_with_described(bytes)?;
+    record.definition.described = described;
+    Ok(record)
+}
+
 fn encode_inbox(inbox: &ScheduleInbox) -> Result<Vec<u8>> {
-    encode_document(INBOX_LAYOUT, inbox)
+    let update = inbox.replacement();
+    encode_with_described(inbox, update.map(|update| &update.definition))
+}
+
+fn decode_inbox(bytes: &[u8]) -> Result<ScheduleInbox> {
+    let (mut inbox, described): (ScheduleInbox, _) = decode_with_described(bytes)?;
+    if described.is_some() {
+        inbox
+            .replaced_definition_mut()
+            .context("a stored inbox has parts of an action and no update")?
+            .described = described;
+    }
+    Ok(inbox)
+}
+
+/// Encode the document that has `definition`, and after it the parts of the action that only
+/// describe shows, if there are any.
+fn encode_with_described(
+    document: &impl Serialize,
+    definition: Option<&ScheduleDefinition>,
+) -> Result<Vec<u8>> {
+    match definition.and_then(|definition| definition.described.as_ref()) {
+        None => encode_document(PLAIN_LAYOUT, document),
+        Some(described) => encode_document(DESCRIBED_LAYOUT, &(document, described)),
+    }
+}
+
+/// Decode what [`encode_with_described`] wrote. A document of the first layout has no such
+/// parts.
+fn decode_with_described<T: DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<(T, Option<LargeValue<Vec<u8>>>)> {
+    if bytes.first() == Some(&PLAIN_LAYOUT) {
+        return Ok((decode_document(PLAIN_LAYOUT, bytes)?, None));
+    }
+    let (document, described) = decode_document(DESCRIBED_LAYOUT, bytes)?;
+    Ok((document, Some(described)))
 }
 
 /// Create a schedule where `row` is, if anything is there.
@@ -665,7 +718,7 @@ pub(crate) fn decide_create<'a>(
     record.last_processed = store_time;
     let write = RowWrite {
         head: head.clone(),
-        record: Some(encode_document(RECORD_LAYOUT, &record)?),
+        record: Some(encode_record(&record)?),
         inbox: Some(encode_inbox(&new.inbox)?),
         listing: Some(encode_document(LISTING_LAYOUT, &new.listing)?),
         values: ValueWrite::only(all_values(&new.record, &new.inbox, &new.listing)),
@@ -863,7 +916,7 @@ pub(crate) fn decide_commit<'a>(
     };
     let write = RowWrite {
         head: head.clone(),
-        record: Some(encode_document(RECORD_LAYOUT, &schedule.record)?),
+        record: Some(encode_record(&schedule.record)?),
         inbox: Some(encode_inbox(&schedule.inbox)?),
         listing: Some(encode_document(LISTING_LAYOUT, &schedule.listing)?),
         values: ValueWrite::only(all_values(

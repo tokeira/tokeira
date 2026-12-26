@@ -701,7 +701,7 @@ async fn scheduled_start_follows_a_closed_winner_that_it_has_seen() -> Result<()
         namespace: "default".into(),
         spec: ScheduleSpec::default(),
         action: ScheduleAction {
-            start_workflow: StartWorkflowAction {
+            start_workflow: Some(StartWorkflowAction {
                 workflow_id: authored,
                 workflow_type: loser.workflow_type.clone(),
                 task_queue: loser.task_queue.clone(),
@@ -716,7 +716,8 @@ async fn scheduled_start_follows_a_closed_winner_that_it_has_seen() -> Result<()
                 search_attribute_clears: Default::default(),
                 user_metadata: None,
                 priority: None,
-            },
+            }),
+            described: None,
         },
         policies: SchedulePolicies {
             keep_original_workflow_id: true,

@@ -2391,6 +2391,25 @@ gives `NewerLayoutError`, never part of a schedule. The search state is one opti
 unit, because part of it could run a time twice or skip one. `ScheduleRecord::updates`
 rises with every full update and says which definition an answer was searched for.
 
+*What only describe shows.* Describe returns an action as it was sent, and what a start
+uses doesn't give back all of it. The rest is the versioning override, a task queue's normal
+name and any kind but the normal one, the reuse policy, a memo entry without a value, a
+search attribute that was spelled in another way, a timeout whose nanoseconds hold a second
+or more, a retry policy that the start's form changes, such as one with an initial interval
+of zero or an interval whose seconds and nanoseconds have different signs, and which fields
+were sent empty.
+These parts are kept as one encoded `NewWorkflowExecutionInfo` that has nothing else
+(`ScheduleDefinition::described`). It is beside the start's own fields and not one of them,
+so no start can carry it. A record with such parts, and an inbox with an update that has
+them, use layout 2: all of layout 1, and then the parts. Every other record and inbox uses
+layout 1, and one of that layout reads as having none.
+
+*No action.* A schedule without an action stores one whose fields are all empty
+(`StartWorkflowAction::absent`), and its listing has an empty workflow type. The empty type
+tells such an action from any other, because no create or update may leave the type of an
+action empty. Both servers accept an empty workflow ID, so that can't tell it. No layout
+changes for this.
+
 *Who may write.* Every write names what it expects: `schedule_key`, which is new for
 each create, and then the version it read, the lease it holds, or both. The rules are
 functions from a row to a decision (`decide_create`, `decide_commit` and the others in
@@ -2461,19 +2480,19 @@ that an index only has a copy of are no part of its key.
 `the_longest_ids_fit_every_key` computes the size of each key from the migrations and
 fails if one is larger than those.
 
-*Large values.* Eight parts of a schedule are limited only by the request that brought
-them: the spec, the action, the notes, the memo, the definition a list shows, a pending
-update, the last result and the last failure. One of up to 64 KiB is in its document, and
-every write of the document writes it again. One of more than 64 KiB is stored apart, in
-`tokeira_schedule_value`, in parts that fit a DSQL value, and the document names it. Its
-ID is taken from a hash of its bytes, so the memo that the record and the listing both
-name is stored once, and the IDs alone tell a commit which values it must write. The
-transaction that writes the row adds the values it names and removes those that nothing
-names any more. A request leaves the record as it is, so it reads there what the record
-still names. If only a commit removed values, a node without background work would add one
-with every update and remove none, until not even a delete fitted one transaction. The
-largest create has about 8 MiB in three documents and their values,
-and one transaction holds 9 MiB of values (`crates/tokeira-storage/src/write_budget.rs`).
+*Large values.* Nine parts of a schedule are limited only by the request that brought
+them: the spec, the action, what only describe shows of it, the notes, the memo, the
+definition a list shows, a pending update, the last result and the last failure. One of up
+to 64 KiB is in its document, and every write of the document writes it again. One of more
+than 64 KiB is stored apart, in `tokeira_schedule_value`, in parts that fit a DSQL value,
+and the document names it. Its ID is taken from a hash of its bytes, so the memo that the
+record and the listing both name is stored once, and the IDs alone tell a commit which
+values it must write. The transaction that writes the row adds the values it names and
+removes those that nothing names any more. A request leaves the record as it is, so it
+reads there what the record still names. If only a commit removed values, a node without
+background work would add one with every update and remove none, until not even a delete
+fitted one transaction. The largest create has about 8 MiB in three documents and their
+values, and one transaction holds 9 MiB of values (`crates/tokeira-storage/src/write_budget.rs`).
 
 *After a delete.* The row becomes a marker: the inbox with its request IDs, no record and
 no listing, no lease, and `wake_at` ten minutes ahead. The look for due work finds it then,
@@ -3425,6 +3444,14 @@ search in the zone always moves forward. More changes in it that leave the offse
 don't alter what the search finds.
 
 **Validates: Requirements 27.12, 31.30, 31.31, 31.34**
+
+### Property 51: Describe returns the action as it was sent
+
+*For any* action that a create or an update accepts, with fields left out, sent empty or
+sent with values that no start would accept, describe returns the message that was sent,
+except for what criterion 35 of requirement 31 fills in.
+
+**Validates: Requirement 31.35**
 
 ## Error Handling
 

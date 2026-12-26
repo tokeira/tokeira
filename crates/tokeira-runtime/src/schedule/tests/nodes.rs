@@ -810,7 +810,7 @@ async fn a_pause_or_an_unpause_after_a_waiting_update_holds() {
             let other = cluster.idle_node("other");
             let mut replacement = cluster.describe().await;
             replacement.state.paused = !paused;
-            replacement.action.start_workflow.workflow_type = WorkflowType("new".into());
+            start_of_mut(&mut replacement).workflow_type = WorkflowType("new".into());
             let updated = cluster
                 .change(&other.schedules, update(&replacement, "updated"), "update")
                 .await;
@@ -832,7 +832,7 @@ async fn a_pause_or_an_unpause_after_a_waiting_update_holds() {
                 let seen = seen.expect("describe");
                 assert_eq!(seen.state.paused, paused);
                 assert_eq!(seen.state.notes, "last");
-                assert_eq!(seen.action.start_workflow.workflow_type.0, "new");
+                assert_eq!(start_of(&seen).workflow_type.0, "new");
                 assert_eq!(seen.conflict_token, waiting.conflict_token);
                 let page = on.schedules.list_page(namespace, 10, &[], None).await;
                 assert_eq!(page.expect("list").0[0].paused, paused);
@@ -1130,7 +1130,7 @@ async fn an_update_that_comes_between_a_decision_and_its_commit_follows_it() {
         owner.drive(&cluster);
         owner.hook.arrived.notified().await;
         let mut replacement = cluster.describe().await;
-        replacement.action.start_workflow.workflow_type = WorkflowType("new".into());
+        start_of_mut(&mut replacement).workflow_type = WorkflowType("new".into());
         let accepted = cluster
             .change(&cluster.front, update(&replacement, "new"), "update")
             .await;
@@ -1142,7 +1142,7 @@ async fn an_update_that_comes_between_a_decision_and_its_commit_follows_it() {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].workflow_type.0, "type");
         let entry = cluster.describe().await;
-        assert_eq!(entry.action.start_workflow.workflow_type.0, "new");
+        assert_eq!(start_of(&entry).workflow_type.0, "new");
         assert_eq!(entry.state.notes, "new");
         assert_eq!(entry.conflict_token, updated.conflict_token);
         assert_eq!(entry.info.action_count, 1);

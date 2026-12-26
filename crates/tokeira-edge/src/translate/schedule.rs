@@ -3,11 +3,13 @@
 //! Schedule transport has a deliberately lossy boundary: Temporal accepts
 //! several authoring forms (`CalendarSpec`, cron strings, timezone data) while
 //! the runtime stores one normalized form. These helpers make that normalization
-//! explicit and keep unsupported schedule-action fields from leaking into the
-//! runtime with surprising defaults.
+//! explicit. The action is the opposite: describe returns it as it was sent, so
+//! what a start has no use for is kept beside it.
 
 mod calendar;
 mod duration;
+
+use std::collections::BTreeMap;
 
 use tokeira_kernel::deadline_after;
 
@@ -18,8 +20,8 @@ use tokeira_proto::{
     conversions::common::{
         headers_from_domain, headers_to_domain, is_temporal_nil_payload, memo_from_domain,
         memo_to_domain, payload_from_domain, payload_to_domain, payloads_from_domain,
-        payloads_to_domain, search_attributes_from_domain, search_attributes_to_domain,
-        search_attributes_without_nil_from_domain, task_queue_from_domain, to_proto_duration,
+        payloads_to_domain, search_attr_value_for_write, search_attributes_from_domain,
+        search_attributes_to_domain, search_attributes_without_nil_from_domain, to_proto_duration,
         to_proto_timestamp,
     },
     enums,
@@ -32,7 +34,7 @@ use tokeira_proto::{
         sdk::v1 as sdk,
         workflow::v1 as workflow,
     },
-    workflowservice,
+    taskqueue, workflowservice,
 };
 use tokeira_runtime::schedule::{
     self as domain, SCHEDULE_DESCRIBE_ACTION_COUNT, SCHEDULE_LIST_ACTION_COUNT,
@@ -677,11 +679,7 @@ pub(crate) async fn admit_update_schedule_request(
 /// An invalid schedule attribute takes precedence even over a missing
 /// action at the size check (service/frontend/workflow_handler.go:4664-4696 @ v1.32.0).
 fn validate_update_payload(request: &workflowservice::UpdateScheduleRequest) -> Result<(), Status> {
-    let Some(start) = start_workflow_action(request.schedule.as_ref()) else {
-        return Err(Status::invalid_argument(
-            "Only StartWorkflow action is supported for schedules",
-        ));
-    };
+    let start = updated_action(request.schedule.as_ref())?;
     let payload_size = request
         .memo
         .as_ref()
@@ -702,6 +700,18 @@ fn validate_update_payload(request: &workflowservice::UpdateScheduleRequest) -> 
         return Err(Status::invalid_argument(BLOB_SIZE_EXCEEDS_LIMIT));
     }
     check_schedule_text(&request.schedule_id, &request.request_id, Some(start))
+}
+
+/// The action that an update has to bring, although a create may leave it out. A schedule that
+/// has one therefore keeps one (`validateSchedulePayloadSize`,
+/// `service/frontend/workflow_handler.go:6878-6891`, which only `UpdateSchedule` (`:4676`) and
+/// the CHASM create (`:3554`) call `@ v1.32.0`).
+fn updated_action(
+    schedule: Option<&proto_schedule::Schedule>,
+) -> Result<&workflow::NewWorkflowExecutionInfo, Status> {
+    start_workflow_action(schedule).ok_or_else(|| {
+        Status::invalid_argument("Only StartWorkflow action is supported for schedules")
+    })
 }
 
 /// Refuse a time zone v1.32.0 cannot load, with its text, as it compiles
@@ -1062,9 +1072,9 @@ pub(crate) fn create_schedule_with_attributes(
         return Err(Status::invalid_argument("schedule_id must not be empty"));
     }
 
-    let schedule = request
-        .schedule
-        .ok_or_else(|| Status::invalid_argument("schedule is required"))?;
+    // A missing schedule is an empty one
+    // (service/frontend/workflow_handler.go:3851-3853 @ v1.32.0).
+    let schedule = request.schedule.unwrap_or_default();
     let schedule_id = domain::ScheduleId(request.schedule_id);
     let (start, attributes) = attributes.map(|a| (a.start, a.schedule)).unzip();
     let (spec, action, policies, state) = schedule_to_domain(schedule, start)?;
@@ -1136,9 +1146,8 @@ pub(crate) fn update_schedule_with_attributes(
         return Err(Status::invalid_argument("schedule_id must not be empty"));
     }
 
-    let schedule = request
-        .schedule
-        .ok_or_else(|| Status::invalid_argument("schedule is required"))?;
+    updated_action(request.schedule.as_ref())?;
+    let schedule = request.schedule.unwrap_or_default();
     let schedule_id = domain::ScheduleId(request.schedule_id);
     let (start, attributes) = attributes.map(|a| (a.start, a.schedule)).unzip();
     let (spec, action, policies, state) = schedule_to_domain(schedule, start)?;
@@ -1240,9 +1249,11 @@ pub fn list_schedules_response_to_proto(
                 info: Some(proto_schedule::ScheduleListInfo {
                     state_size_bytes: 0,
                     spec: Some(schedule_spec_to_proto_without_timezone_data(&listed.spec)),
-                    workflow_type: Some(common::WorkflowType {
-                        name: listed.workflow_type.0,
-                    }),
+                    workflow_type: listed
+                        .workflow_type
+                        .map(|workflow_type| common::WorkflowType {
+                            name: workflow_type.0,
+                        }),
                     notes: listed.notes,
                     paused: listed.paused,
                     recent_actions: listed
@@ -1312,14 +1323,11 @@ fn schedule_to_domain(
     ),
     Status,
 > {
-    let spec = schedule
-        .spec
-        .ok_or_else(|| Status::invalid_argument("schedule.spec is required"))
-        .and_then(schedule_spec_to_domain)?;
-    let action = schedule
-        .action
-        .ok_or_else(|| Status::invalid_argument("schedule.action is required"))
-        .and_then(|action| schedule_action_with_attributes(action, start_attributes))?;
+    // A missing part is an empty one (`ensureFields`,
+    // service/worker/scheduler/workflow.go:397-425 @ v1.32.0).
+    let spec = schedule_spec_to_domain(schedule.spec.unwrap_or_default())?;
+    let action = schedule.action.unwrap_or_default();
+    let action = schedule_action_with_attributes(action, start_attributes)?;
     let policies = schedule
         .policies
         .map(schedule_policies_to_domain)
@@ -1417,7 +1425,8 @@ fn schedule_spec_to_proto_inner(
     spec
 }
 
-/// Translate an action outside request admission, without a namespace registry.
+/// Translate an action outside request admission, without a namespace registry. An action that
+/// has no workflow to start is valid here, as it is for a create.
 pub fn schedule_action_to_domain(
     action: proto_schedule::ScheduleAction,
 ) -> Result<domain::ScheduleAction, Status> {
@@ -1429,9 +1438,7 @@ fn schedule_action_with_attributes(
     attributes: Option<SearchAttributes>,
 ) -> Result<domain::ScheduleAction, Status> {
     let Some(schedule_action::Action::StartWorkflow(start)) = action.action else {
-        return Err(Status::invalid_argument(
-            "schedule action must start workflow",
-        ));
+        return Ok(domain::ScheduleAction::default());
     };
     crate::grpc::translate::validate_start_durations(
         start.workflow_execution_timeout.as_ref(),
@@ -1440,16 +1447,15 @@ fn schedule_action_with_attributes(
         None,
     )
     .map_err(|error| Status::invalid_argument(error.to_string()))?;
-    if start.versioning_override.is_some() {
-        return Err(Status::invalid_argument(
-            "schedule action versioning_override is not supported",
-        ));
-    }
+    // The store tells a missing action by an empty type.
     let workflow_type = start
         .workflow_type
+        .as_ref()
+        .filter(|workflow_type| !workflow_type.name.is_empty())
         .ok_or_else(|| Status::invalid_argument("workflow_type is required"))?;
     let task_queue = start
         .task_queue
+        .as_ref()
         .ok_or_else(|| Status::invalid_argument("task_queue is required"))?;
     // Temporal reserves these queues for its per-namespace system workers and
     // rejects a user Schedule action targeting one
@@ -1461,64 +1467,189 @@ fn schedule_action_with_attributes(
             task_queue.name
         )));
     }
-    Ok(domain::ScheduleAction {
-        start_workflow: domain::StartWorkflowAction {
-            workflow_id: WorkflowId(start.workflow_id),
-            workflow_type: WorkflowType(workflow_type.name),
-            task_queue: TaskQueueName(task_queue.name),
-            input: start
-                .input
-                .as_ref()
-                .map(payloads_to_domain)
-                .unwrap_or_default(),
-            header: start.header.as_ref().map(headers_to_domain),
-            workflow_execution_timeout: crate::grpc::translate::proto_duration_to_time(
-                start.workflow_execution_timeout.as_ref(),
-            ),
-            workflow_run_timeout: crate::grpc::translate::proto_duration_to_time(
-                start.workflow_run_timeout.as_ref(),
-            ),
-            workflow_task_timeout: crate::grpc::translate::proto_duration_to_time(
-                start.workflow_task_timeout.as_ref(),
-            ),
-            retry_policy: start.retry_policy.as_ref().map(retry_policy_to_domain),
-            memo: start.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
-            // Describe returns the original clears alongside the typed values.
-            // They have no entry in the admitted map
-            // (service/frontend/workflow_handler.go:4564-4586 @ v1.32.0).
-            search_attribute_clears: start
-                .search_attributes
-                .iter()
-                .flat_map(|attrs| &attrs.indexed_fields)
-                .filter(|(_, value)| is_temporal_nil_payload(value))
-                .map(|(name, value)| (name.clone(), payload_to_domain(value)))
-                .collect(),
-            search_attributes: translated_attributes(attributes, start.search_attributes.as_ref())?,
-            user_metadata: start.user_metadata.as_ref().map(|metadata| {
-                tokeira_kernel::UserMetadata {
-                    summary: metadata.summary.as_ref().map(payload_to_domain),
-                    details: metadata.details.as_ref().map(payload_to_domain),
-                }
+    let start_workflow = domain::StartWorkflowAction {
+        workflow_id: WorkflowId(start.workflow_id.clone()),
+        workflow_type: WorkflowType(workflow_type.name.clone()),
+        task_queue: TaskQueueName(task_queue.name.clone()),
+        input: start
+            .input
+            .as_ref()
+            .map(payloads_to_domain)
+            .unwrap_or_default(),
+        header: start.header.as_ref().map(headers_to_domain),
+        workflow_execution_timeout: crate::grpc::translate::proto_duration_to_time(
+            start.workflow_execution_timeout.as_ref(),
+        ),
+        workflow_run_timeout: crate::grpc::translate::proto_duration_to_time(
+            start.workflow_run_timeout.as_ref(),
+        ),
+        workflow_task_timeout: crate::grpc::translate::proto_duration_to_time(
+            start.workflow_task_timeout.as_ref(),
+        ),
+        // Admission doesn't look at it either. Each start fills in what it leaves out and then
+        // checks it, so keep what no start would accept
+        // (service/frontend/workflow_handler.go:625,3929-3984 @ v1.32.0).
+        retry_policy: start.retry_policy.as_ref().map(retry_policy_to_domain),
+        memo: start.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
+        // Describe returns the original clears alongside the typed values.
+        // They have no entry in the admitted map
+        // (service/frontend/workflow_handler.go:4564-4586 @ v1.32.0).
+        search_attribute_clears: start
+            .search_attributes
+            .iter()
+            .flat_map(|attrs| &attrs.indexed_fields)
+            .filter(|(_, value)| is_temporal_nil_payload(value))
+            .map(|(name, value)| (name.clone(), payload_to_domain(value)))
+            .collect(),
+        search_attributes: translated_attributes(attributes, start.search_attributes.as_ref())?,
+        user_metadata: start
+            .user_metadata
+            .as_ref()
+            .map(|metadata| tokeira_kernel::UserMetadata {
+                summary: metadata.summary.as_ref().map(payload_to_domain),
+                details: metadata.details.as_ref().map(payload_to_domain),
             }),
-            // Admission doesn't look at it. An invalid one fails each start
-            // (service/frontend/workflow_handler.go:3911-3960 @ v1.32.0).
-            priority: start
-                .priority
-                .as_ref()
-                .map(crate::grpc::translate::priority_to_kernel),
-        },
+        // Admission doesn't look at it. An invalid one fails each start
+        // (service/frontend/workflow_handler.go:3911-3960 @ v1.32.0).
+        priority: start
+            .priority
+            .as_ref()
+            .map(crate::grpc::translate::priority_to_kernel),
+    };
+    let described = prost::Message::encode_to_vec(&beside_the_start(&start, &start_workflow));
+    Ok(domain::ScheduleAction {
+        start_workflow: Some(start_workflow),
+        described: Some(described).filter(|parts| !parts.is_empty()),
     })
 }
 
+/// The parts of `sent` that `start` doesn't give back, and nothing else, for describe to
+/// return. A message without such parts gives an empty one.
+///
+/// Create and update keep the message as it came. They fill in the kind of a queue without
+/// one, cap the three timeouts, and refuse what they don't allow, but judge neither the retry
+/// policy nor the override (service/frontend/workflow_handler.go:3929-3984,4562-4570 and
+/// common/tqid/task_queue_validator.go:87-125 @ v1.32.0).
+fn beside_the_start(
+    sent: &workflow::NewWorkflowExecutionInfo,
+    start: &domain::StartWorkflowAction,
+) -> workflow::NewWorkflowExecutionInfo {
+    let policy = start.retry_policy.as_ref().map(retry_policy_from_domain);
+    // Nanoseconds can hold a second or more, and the start has only the sum. A capped timeout
+    // has no part here, because describe shows the cap.
+    let timeout = |sent: Option<ProtoDuration>, start: Option<Duration>| {
+        sent.filter(|sent| {
+            let capped = proto_duration_to_time(Some(sent)) != start;
+            !capped && start.map(to_proto_duration) != Some(*sent)
+        })
+    };
+    workflow::NewWorkflowExecutionInfo {
+        workflow_execution_timeout: timeout(
+            sent.workflow_execution_timeout,
+            start.workflow_execution_timeout,
+        ),
+        workflow_run_timeout: timeout(sent.workflow_run_timeout, start.workflow_run_timeout),
+        workflow_task_timeout: timeout(sent.workflow_task_timeout, start.workflow_task_timeout),
+        task_queue: sent.task_queue.as_ref().and_then(|queue| {
+            let usual = queue.kind == enums::TaskQueueKind::Unspecified as i32
+                || queue.kind == enums::TaskQueueKind::Normal as i32;
+            (!usual || !queue.normal_name.is_empty()).then(|| taskqueue::TaskQueue {
+                name: String::new(),
+                ..queue.clone()
+            })
+        }),
+        workflow_id_reuse_policy: sent.workflow_id_reuse_policy,
+        input: sent
+            .input
+            .as_ref()
+            .filter(|input| input.payloads.is_empty())
+            .cloned(),
+        memo: sent.memo.as_ref().and_then(|memo| {
+            let fields = fields_beside(&memo.fields, |_, value| {
+                is_temporal_nil_payload(value).then(|| value.clone())
+            })?;
+            Some(common::Memo { fields })
+        }),
+        search_attributes: sent.search_attributes.as_ref().and_then(|attributes| {
+            let indexed_fields = fields_beside(&attributes.indexed_fields, |name, value| {
+                let Some(typed) = start.search_attributes.0.get(name) else {
+                    // The start keeps a clear such as `null`, and nothing of a value that only
+                    // decodes to one, such as ` null`.
+                    let kept = start.search_attribute_clears.contains_key(name);
+                    return (!kept).then(|| value.clone());
+                };
+                let mut typed = search_attr_value_for_write(typed);
+                // Describe names the type of a value without one, whichever of the two it
+                // returns (service/frontend/workflow_handler.go:4595-4626 @ v1.32.0).
+                if !value.metadata.contains_key("type") {
+                    typed.metadata.remove("type");
+                }
+                (*value != typed).then(|| value.clone())
+            })?;
+            Some(common::SearchAttributes { indexed_fields })
+        }),
+        // The start has the error types in full, and they can be long.
+        retry_policy: sent
+            .retry_policy
+            .as_ref()
+            .filter(|sent| policy.as_ref() != Some(*sent))
+            .map(|sent| common::RetryPolicy {
+                non_retryable_error_types: Vec::new(),
+                ..sent.clone()
+            }),
+        versioning_override: sent.versioning_override.clone(),
+        ..Default::default()
+    }
+}
+
+/// The entries of a map that `beside` picks out. A map that was sent empty has none and is
+/// still there, unlike one that was left out.
+fn fields_beside(
+    sent: &BTreeMap<String, common::Payload>,
+    beside: impl Fn(&str, &common::Payload) -> Option<common::Payload>,
+) -> Option<BTreeMap<String, common::Payload>> {
+    let picked: BTreeMap<_, _> = sent
+        .iter()
+        .filter_map(|(name, value)| Some((name.clone(), beside(name, value)?)))
+        .collect();
+    (sent.is_empty() || !picked.is_empty()).then_some(picked)
+}
+
+/// Lay what [`fields_beside`] picked over the entries that the start gives back.
+fn with_fields_beside(
+    mut fields: BTreeMap<String, common::Payload>,
+    beside: Option<BTreeMap<String, common::Payload>>,
+) -> Option<BTreeMap<String, common::Payload>> {
+    let sent = beside.is_some() || !fields.is_empty();
+    fields.extend(beside.unwrap_or_default());
+    sent.then_some(fields)
+}
+
+/// Admission encoded these parts, so they decode. If they ever didn't, a schedule that
+/// describes without them is of more use than none.
+fn described_parts(bytes: &[u8]) -> workflow::NewWorkflowExecutionInfo {
+    prost::Message::decode(bytes)
+        .inspect_err(|error| {
+            tracing::error!(%error, "the described parts of a schedule's action can't be read");
+        })
+        .unwrap_or_default()
+}
+
 pub fn schedule_action_to_proto(action: &domain::ScheduleAction) -> proto_schedule::ScheduleAction {
-    let start = &action.start_workflow;
-    let mut attributes = search_attributes_without_nil_from_domain(&start.search_attributes);
-    attributes.indexed_fields.extend(
+    let Some(start) = &action.start_workflow else {
+        return proto_schedule::ScheduleAction::default();
+    };
+    let beside = action.described.as_deref().map(described_parts);
+    let beside = beside.unwrap_or_default();
+    let mut attributes =
+        search_attributes_without_nil_from_domain(&start.search_attributes).indexed_fields;
+    attributes.extend(
         start
             .search_attribute_clears
             .iter()
             .map(|(name, value)| (name.clone(), payload_from_domain(value))),
     );
+    let queue = beside.task_queue.unwrap_or_default();
     proto_schedule::ScheduleAction {
         action: Some(schedule_action::Action::StartWorkflow(
             workflow::NewWorkflowExecutionInfo {
@@ -1526,17 +1657,50 @@ pub fn schedule_action_to_proto(action: &domain::ScheduleAction) -> proto_schedu
                 workflow_type: Some(common::WorkflowType {
                     name: start.workflow_type.0.clone(),
                 }),
-                task_queue: Some(task_queue_from_domain(&start.task_queue)),
-                input: Some(payloads_from_domain(&start.input)),
+                task_queue: Some(taskqueue::TaskQueue {
+                    name: start.task_queue.0.clone(),
+                    kind: if queue.kind == enums::TaskQueueKind::Unspecified as i32 {
+                        enums::TaskQueueKind::Normal as i32
+                    } else {
+                        queue.kind
+                    },
+                    normal_name: queue.normal_name,
+                }),
+                input: beside.input.or_else(|| {
+                    (!start.input.0.is_empty()).then(|| payloads_from_domain(&start.input))
+                }),
                 header: start.header.as_ref().map(headers_from_domain),
-                workflow_execution_timeout: start.workflow_execution_timeout.map(to_proto_duration),
-                workflow_run_timeout: start.workflow_run_timeout.map(to_proto_duration),
-                workflow_task_timeout: start.workflow_task_timeout.map(to_proto_duration),
-                workflow_id_reuse_policy: enums::WorkflowIdReusePolicy::AllowDuplicate as i32,
-                retry_policy: start.retry_policy.as_ref().map(retry_policy_from_domain),
+                workflow_execution_timeout: beside
+                    .workflow_execution_timeout
+                    .or_else(|| start.workflow_execution_timeout.map(to_proto_duration)),
+                workflow_run_timeout: beside
+                    .workflow_run_timeout
+                    .or_else(|| start.workflow_run_timeout.map(to_proto_duration)),
+                workflow_task_timeout: beside
+                    .workflow_task_timeout
+                    .or_else(|| start.workflow_task_timeout.map(to_proto_duration)),
+                workflow_id_reuse_policy: beside.workflow_id_reuse_policy,
+                retry_policy: start
+                    .retry_policy
+                    .as_ref()
+                    .map(|policy| match beside.retry_policy {
+                        None => retry_policy_from_domain(policy),
+                        Some(sent) => common::RetryPolicy {
+                            non_retryable_error_types: policy.non_retryable_error_types.clone(),
+                            ..sent
+                        },
+                    }),
                 cron_schedule: String::new(),
-                memo: Some(memo_from_domain(&start.memo)),
-                search_attributes: Some(attributes),
+                memo: with_fields_beside(
+                    memo_from_domain(&start.memo).fields,
+                    beside.memo.map(|memo| memo.fields),
+                )
+                .map(|fields| common::Memo { fields }),
+                search_attributes: with_fields_beside(
+                    attributes,
+                    beside.search_attributes.map(|attrs| attrs.indexed_fields),
+                )
+                .map(|indexed_fields| common::SearchAttributes { indexed_fields }),
                 user_metadata: start
                     .user_metadata
                     .as_ref()
@@ -1544,7 +1708,7 @@ pub fn schedule_action_to_proto(action: &domain::ScheduleAction) -> proto_schedu
                         summary: metadata.summary.as_ref().map(payload_from_domain),
                         details: metadata.details.as_ref().map(payload_from_domain),
                     }),
-                versioning_override: None,
+                versioning_override: beside.versioning_override,
                 priority: start
                     .priority
                     .as_ref()
@@ -1799,32 +1963,40 @@ fn proto_timestamp_to_time(value: Option<&Timestamp>) -> Option<OffsetDateTime> 
     })
 }
 
-fn retry_policy_to_domain(value: &common::RetryPolicy) -> RetryPolicy {
-    RetryPolicy {
-        initial_interval: crate::grpc::translate::proto_duration_value(
-            value.initial_interval.as_ref(),
-        )
-        .unwrap_or(Duration::ZERO),
-        // Schedule create/update does not default the action. Retain zero so
-        // firing can apply workflow defaults without changing the stored action
-        // (service/frontend/workflow_handler.go:3812-3861,4528-4532;
-        // service/worker/scheduler/activities.go:67-74 @ v1.31.0).
-        backoff_coefficient: if value.backoff_coefficient >= 0.0 {
-            value.backoff_coefficient
-        } else {
-            1.0
-        },
-        maximum_interval: crate::grpc::translate::proto_duration_value(
-            value.maximum_interval.as_ref(),
-        ),
-        maximum_attempts: value.maximum_attempts.max(0) as u32,
-        non_retryable_error_types: value.non_retryable_error_types.clone(),
+/// The policy that each start fills in and checks.
+///
+/// No start accepts an interval whose seconds and nanoseconds have different signs, whatever
+/// they add up to. Only a policy that allows a single attempt isn't checked, and what adds up
+/// to nothing is filled in before the check. Here an interval is one number, so such an
+/// interval becomes a negative one, which the same check refuses. Describe returns what was
+/// sent, which is one of the parts [`beside_the_start`]
+/// (common/primitives/timestamp/duration.go:67-80 and common/retrypolicy/retry_policy.go:84-122
+/// @ v1.32.0).
+fn retry_policy_to_domain(sent: &common::RetryPolicy) -> RetryPolicy {
+    let mut policy = crate::grpc::translate::retry_policy_to_domain(sent);
+    let refuse = |sent: Option<&ProtoDuration>, interval: &mut Duration| {
+        let apart = sent.is_some_and(|sent| {
+            sent.seconds > 0 && sent.nanos < 0 || sent.seconds < 0 && sent.nanos > 0
+        });
+        if apart && interval.is_positive() {
+            *interval = -*interval;
+        }
+    };
+    if sent.maximum_attempts != 1 {
+        refuse(sent.initial_interval.as_ref(), &mut policy.initial_interval);
+        if let Some(maximum) = &mut policy.maximum_interval {
+            refuse(sent.maximum_interval.as_ref(), maximum);
+        }
     }
+    policy
 }
 
+/// The usual policy leaves the initial interval out, so a zero that was sent is one of the
+/// parts [`beside_the_start`].
 fn retry_policy_from_domain(value: &RetryPolicy) -> common::RetryPolicy {
     common::RetryPolicy {
-        initial_interval: Some(to_proto_duration(value.initial_interval)),
+        initial_interval: (!value.initial_interval.is_zero())
+            .then(|| to_proto_duration(value.initial_interval)),
         backoff_coefficient: value.backoff_coefficient,
         maximum_interval: value.maximum_interval.map(to_proto_duration),
         maximum_attempts: value.maximum_attempts as i32,
@@ -1834,13 +2006,13 @@ fn retry_policy_from_domain(value: &RetryPolicy) -> common::RetryPolicy {
 
 #[cfg(test)]
 mod tests {
+    mod action;
     mod parser;
 
     use super::*;
     use tokeira_projection::{
         InMemoryVisibilityStore, SearchAttrType, VisibilityQueryService, VisibilityStore,
     };
-    use tokeira_proto::taskqueue;
 
     #[test]
     fn describe_reports_an_update_time_only_after_an_update() {
@@ -1991,24 +2163,26 @@ mod tests {
     }
 
     #[test]
-    fn missing_spec_rejected() {
-        let err = create_schedule_request_to_edge(
-            workflowservice::CreateScheduleRequest {
-                namespace: "default".to_string(),
-                schedule_id: "s1".to_string(),
-                schedule: Some(proto_schedule::Schedule {
-                    action: Some(minimal_action()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            tokeira_types::DEFAULT_NAMESPACE_ID,
-            time::OffsetDateTime::now_utc(),
-        )
-        .expect_err("missing spec should be invalid");
+    fn only_a_create_may_leave_the_action_out() {
+        let namespace = tokeira_types::DEFAULT_NAMESPACE_ID;
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut create = create_request("s1");
+        create.schedule = None;
+        let (_, _, entry, _) = create_schedule_request_to_edge(create, namespace, now)
+            .expect("a missing schedule is an empty one");
+        assert_eq!(entry.spec, domain::ScheduleSpec::default());
+        assert_eq!(entry.action, domain::ScheduleAction::default());
 
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(err.message().contains("schedule.spec"));
+        let mut update = update_request();
+        update.schedule = None;
+        let updated = update_schedule_request_to_edge(update, namespace, now);
+        assert_eq!(
+            refusal(updated.map(|_| ())),
+            (
+                tonic::Code::InvalidArgument,
+                "Only StartWorkflow action is supported for schedules".to_owned()
+            )
+        );
     }
 
     #[test]
@@ -3952,7 +4126,7 @@ mod tests {
                 Some(attrs),
             )
             .unwrap();
-            let action = replacement.action.start_workflow;
+            let action = replacement.action.start_workflow.unwrap();
             assert_eq!(replacement.search_attributes, admitted.schedule, "{data}");
             assert_eq!(action.search_attributes, admitted.schedule, "{data}");
             assert_eq!(

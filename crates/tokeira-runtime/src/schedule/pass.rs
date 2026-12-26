@@ -331,6 +331,14 @@ impl ScheduleEntry {
     // frees the slot it was chosen for.
     pub(super) fn decide(&mut self, identities: &dyn IdentitySource) -> bool {
         debug_assert!(!self.has_decided(), "the last decision is unfinished");
+        if self.action.start_workflow.is_none() {
+            // Without an action nothing can start. What was admitted is dropped, not kept for
+            // an action that a later update brings, and counts neither as started nor as
+            // skipped (service/worker/scheduler/workflow.go:1390-1394 @ v1.32.0).
+            self.info.buffered_actions.clear();
+            self.info.buffer_size = 0;
+            return false;
+        }
         let running = !self.info.running_workflows.is_empty();
         let mut overlapping = Vec::new();
         let mut tracked = None;

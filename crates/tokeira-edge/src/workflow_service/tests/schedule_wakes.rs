@@ -6,13 +6,26 @@ use std::sync::Arc;
 use time::{Duration, OffsetDateTime};
 use tokeira_clock::Clock;
 use tokeira_proto::{
-    enums::ScheduleOverlapPolicy,
-    public::temporal::api::schedule::v1::{
-        Schedule, SchedulePatch, ScheduleState, TriggerImmediatelyRequest, schedule_action,
+    common::{Memo, Payload, Payloads, RetryPolicy, SearchAttributes},
+    enums::{ScheduleOverlapPolicy, TaskQueueKind, VersioningBehavior, WorkflowIdReusePolicy},
+    public::temporal::api::{
+        deployment::v1 as deployment,
+        schedule::v1::{
+            BackfillRequest, Schedule, ScheduleAction, ScheduleInfo, ScheduleListInfo,
+            SchedulePatch, ScheduleSpec, ScheduleState, TriggerImmediatelyRequest, schedule_action,
+        },
+        workflow::v1::{
+            NewWorkflowExecutionInfo, VersioningOverride,
+            versioning_override::{
+                OneTimeOverride, Override, PinnedOverride, PinnedOverrideBehavior,
+            },
+        },
     },
+    taskqueue::TaskQueue,
     workflowservice::{
         CreateScheduleRequest, DeleteScheduleRequest, DescribeScheduleRequest,
-        PatchScheduleRequest, UpdateScheduleRequest, workflow_service_server::WorkflowService as _,
+        ListSchedulesRequest, PatchScheduleRequest, UpdateScheduleRequest,
+        workflow_service_server::WorkflowService as _,
     },
 };
 use tokeira_runtime::{
@@ -27,9 +40,12 @@ use tokeira_types::{DEFAULT_NAMESPACE_ID, RequestContext, ShardId};
 use tonic::{Code, Request, service::Routes};
 
 use super::retry_defaults_tests::{TestClock, fixture, runtime_over, schedule};
-use crate::grpc::{
-    schedule_delivery::{ScheduleDeliveryGrpc, tests as delivery},
-    workflow_service::WorkflowServiceGrpc,
+use crate::{
+    grpc::{
+        schedule_delivery::{ScheduleDeliveryGrpc, tests as delivery},
+        workflow_service::WorkflowServiceGrpc,
+    },
+    workflow_service::WorkflowService,
 };
 
 const ID: &str = "jittered";
@@ -37,6 +53,7 @@ const EPOCH: i64 = 1_700_000_000;
 
 struct Scheduler {
     grpc: WorkflowServiceGrpc,
+    service: WorkflowService,
     runtime: Arc<TokeiraRuntime<InMemoryStore>>,
     store: Arc<ScheduleStore>,
     clock: Arc<TestClock>,
@@ -79,17 +96,17 @@ impl Scheduler {
         Self::with(definition(limited)).await
     }
 
-    async fn with(schedule: Schedule) -> Self {
+    async fn with(schedule: impl Into<Option<Schedule>>) -> Self {
         let (service, runtime, clock) = fixture().await;
         clock.advance(EPOCH * 1000);
         let last_tick = clock.now();
         let store = service.schedule_store();
-        let grpc = WorkflowServiceGrpc::new(service);
+        let grpc = WorkflowServiceGrpc::new(service.clone());
         grpc.create_schedule(Request::new(CreateScheduleRequest {
             namespace: "default".into(),
             schedule_id: ID.into(),
             request_id: "create".into(),
-            schedule: Some(schedule),
+            schedule: schedule.into(),
             ..Default::default()
         }))
         .await
@@ -98,6 +115,7 @@ impl Scheduler {
         store.settle().await;
         Self {
             grpc,
+            service,
             runtime,
             store,
             clock,
@@ -510,12 +528,10 @@ impl Scheduler {
         let described = self.describe().await.info.unwrap().future_action_times;
         let page = self
             .grpc
-            .list_schedules(Request::new(
-                tokeira_proto::workflowservice::ListSchedulesRequest {
-                    namespace: "default".into(),
-                    ..Default::default()
-                },
-            ))
+            .list_schedules(Request::new(ListSchedulesRequest {
+                namespace: "default".into(),
+                ..Default::default()
+            }))
             .await
             .unwrap()
             .into_inner();
@@ -645,7 +661,7 @@ async fn an_update_returns_before_its_due_starts_and_supplies_their_definition()
     }
     started.notified().await;
     let changed = scheduler.entry().await;
-    assert_eq!(changed.action.start_workflow.workflow_id.0, "replacement");
+    assert_eq!(workflow_id(&changed), "replacement");
     assert_eq!(changed.state.remaining_actions, 4);
     assert_eq!(changed.info.action_count, 0);
     release.notify_one();
@@ -960,8 +976,12 @@ fn later(token: &[u8], changes: u64) -> Vec<u8> {
     (number + changes).to_be_bytes().to_vec()
 }
 
+fn workflow_id(entry: &ScheduleEntry) -> &str {
+    &entry.action.start_workflow.as_ref().unwrap().workflow_id.0
+}
+
 fn assert_replaced(entry: &ScheduleEntry, id: &str) {
-    assert_eq!(entry.action.start_workflow.workflow_id.0, id);
+    assert_eq!(workflow_id(entry), id);
     assert!(!entry.state.paused);
     assert_replaced_actions(entry, id);
 }
@@ -1036,7 +1056,7 @@ async fn the_last_of_a_pause_and_a_replacement_decides() {
             let shown = s.entry().await;
             assert_eq!(shown.conflict_token, later(&published, 2));
             assert_eq!(shown.state.paused, !pause_first);
-            assert_eq!(shown.action.start_workflow.workflow_id.0, "updated");
+            assert_eq!(workflow_id(&shown), "updated");
             release.notify_one();
             s.settle_starts().await;
             let entry = s.entry().await;
@@ -1066,7 +1086,7 @@ async fn a_second_replacement_needs_the_token_of_the_first_and_only_it_applies()
         .unwrap();
     let shown = s.entry().await;
     assert_eq!(shown.conflict_token, later(&token, 1));
-    assert_eq!(shown.action.start_workflow.workflow_id.0, "first");
+    assert_eq!(workflow_id(&shown), "first");
     let error = s
         .update("wrong", token.clone(), ScheduleOverlapPolicy::Skip)
         .await
@@ -1347,4 +1367,462 @@ async fn a_schedules_priority_is_described_and_reaches_its_runs() {
     };
     assert_eq!(priority.as_ref().unwrap().priority_key, 1);
     assert_eq!(priority.as_ref().unwrap().fairness_key, "tenant");
+}
+
+/// A paused schedule, which starts a workflow only when it is told to.
+fn acting(change: impl FnOnce(&mut NewWorkflowExecutionInfo)) -> Schedule {
+    let mut schedule = definition(false);
+    schedule.state.as_mut().unwrap().paused = true;
+    change(action_of(&mut schedule));
+    schedule
+}
+
+fn action_of(schedule: &mut Schedule) -> &mut NewWorkflowExecutionInfo {
+    let Some(schedule_action::Action::StartWorkflow(action)) =
+        schedule.action.as_mut().unwrap().action.as_mut()
+    else {
+        panic!("missing workflow")
+    };
+    action
+}
+
+fn overriding(versioning_override: Option<VersioningOverride>) -> Schedule {
+    acting(|action| action.versioning_override = versioning_override)
+}
+
+impl Scheduler {
+    async fn described_action(&self) -> NewWorkflowExecutionInfo {
+        action_of(&mut self.describe().await.schedule.unwrap()).clone()
+    }
+
+    async fn described_override(&self) -> Option<VersioningOverride> {
+        self.described_action().await.versioning_override
+    }
+
+    async fn replace(&self, request_id: &str, schedule: Schedule) {
+        self.try_replace(request_id, Some(schedule)).await.unwrap();
+    }
+
+    async fn try_replace(
+        &self,
+        request_id: &str,
+        schedule: Option<Schedule>,
+    ) -> Result<(), tonic::Status> {
+        let request = UpdateScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: ID.into(),
+            request_id: request_id.into(),
+            schedule,
+            ..Default::default()
+        };
+        let updated = self.grpc.update_schedule(Request::new(request)).await;
+        updated.map(|_| ())
+    }
+
+    /// What a list shows of the only schedule.
+    async fn listed(&self) -> ScheduleListInfo {
+        let request = ListSchedulesRequest {
+            namespace: "default".into(),
+            ..Default::default()
+        };
+        let page = self.grpc.list_schedules(Request::new(request)).await;
+        let mut schedules = page.unwrap().into_inner().schedules;
+        assert_eq!(schedules.len(), 1);
+        schedules.remove(0).info.unwrap()
+    }
+
+    async fn override_with(&self, request_id: &str, sent: Option<VersioningOverride>) {
+        self.replace(request_id, overriding(sent)).await;
+    }
+
+    /// The same node after a restart. It knows of a schedule only what is stored.
+    fn restarted(&self) -> Self {
+        let store = Arc::new(ScheduleStore::new(
+            self.runtime.repo(),
+            "restarted",
+            true,
+            RuntimeShutdownHandle::new(),
+        ));
+        let mut service = self.service.clone();
+        service.schedule_store = store.clone();
+        Self {
+            grpc: WorkflowServiceGrpc::new(service.clone()),
+            service,
+            runtime: self.runtime.clone(),
+            store,
+            clock: self.clock.clone(),
+            last_tick: self.last_tick,
+        }
+    }
+}
+
+// Create and update fill in one thing, the kind of a queue without one. Describe returns the
+// rest as it came, and tells what was left out from what was sent empty
+// (common/tqid/task_queue_validator.go:87-98, service/frontend/workflow_handler.go:3929-3984
+// and service/worker/scheduler/workflow.go:1152-1163 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn an_action_is_described_as_it_was_sent() {
+    let bare = acting(|_| {});
+    let odd = acting(|action| {
+        action.task_queue = Some(TaskQueue {
+            name: "queue".into(),
+            kind: TaskQueueKind::Sticky as i32,
+            normal_name: "normal".into(),
+        });
+        action.workflow_run_timeout = Some(prost_types::Duration {
+            seconds: 1,
+            nanos: 1_500_000_000,
+        });
+        action.workflow_id_reuse_policy = WorkflowIdReusePolicy::AllowDuplicate as i32;
+        action.input = Some(Payloads::default());
+        action.memo = Some(Memo {
+            fields: [("cleared".to_owned(), Payload::default())].into(),
+        });
+        action.search_attributes = Some(SearchAttributes::default());
+        action.retry_policy = Some(RetryPolicy {
+            initial_interval: Some(prost_types::Duration::default()),
+            backoff_coefficient: -1.5,
+            maximum_attempts: -2,
+            ..Default::default()
+        });
+    });
+    let kept = |schedule: &Schedule| {
+        let mut action = action_of(&mut schedule.clone()).clone();
+        let queue = action.task_queue.as_mut().unwrap();
+        if queue.kind == 0 {
+            queue.kind = TaskQueueKind::Normal as i32;
+        }
+        action
+    };
+    let scheduler = Scheduler::with(odd.clone()).await;
+    assert_eq!(scheduler.described_action().await, kept(&odd));
+    for (request_id, sent) in [("bare", &bare), ("odd", &odd)] {
+        scheduler.replace(request_id, sent.clone()).await;
+        // First from the update that waits, then from the record it went into.
+        assert_eq!(scheduler.described_action().await, kept(sent));
+        scheduler.settle_starts().await;
+        assert_eq!(scheduler.described_action().await, kept(sent));
+        let restarted = scheduler.restarted();
+        assert_eq!(restarted.described_action().await, kept(sent));
+        // An action with nothing unusual adds nothing to what is stored.
+        let stored = scheduler.record().await.definition.described;
+        assert_eq!(stored.is_some(), request_id == "odd");
+    }
+}
+
+// Create fills in a missing schedule and a missing spec, and checks an action only if there is
+// one. Describe shows an empty message for each, and a list leaves the workflow type out
+// (service/frontend/workflow_handler.go:3851-3862,3933-3935,6925-6927 and
+// service/worker/scheduler/workflow.go:397-425,1196-1221 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn a_schedule_is_created_without_a_spec_or_an_action() {
+    let empty = Some(ScheduleAction::default());
+    for sent in [
+        None,
+        Some(Schedule::default()),
+        Some(Schedule {
+            action: empty.clone(),
+            ..Default::default()
+        }),
+        Some(Schedule {
+            action: None,
+            ..definition(false)
+        }),
+    ] {
+        let spec = sent.as_ref().and_then(|schedule| schedule.spec.clone());
+        let scheduler = Scheduler::with(sent).await;
+        for scheduler in [scheduler.restarted(), scheduler] {
+            let described = scheduler.describe().await;
+            let schedule = described.schedule.unwrap();
+            assert_eq!(schedule.action, empty);
+            assert_eq!(schedule.spec, Some(spec.clone().unwrap_or_default()));
+            let times = described.info.unwrap().future_action_times;
+            assert_eq!(times.is_empty(), spec.is_none());
+            let listed = scheduler.listed().await;
+            assert_eq!(listed.workflow_type, None);
+            assert_eq!(listed.future_action_times.is_empty(), spec.is_none());
+        }
+    }
+}
+
+fn triggering(policy: ScheduleOverlapPolicy) -> SchedulePatch {
+    SchedulePatch {
+        trigger_immediately: Some(TriggerImmediatelyRequest {
+            overlap_policy: policy as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+async fn assert_nothing_started(scheduler: &Scheduler, token: &[u8]) {
+    let described = scheduler.describe().await;
+    assert_eq!(described.conflict_token, token);
+    let state = described.schedule.unwrap().state.unwrap();
+    assert_eq!(state.remaining_actions, 5);
+    let info = described.info.unwrap();
+    assert_eq!(info.future_action_times.len(), 5);
+    let expected = ScheduleInfo {
+        create_time: info.create_time,
+        future_action_times: info.future_action_times.clone(),
+        ..Default::default()
+    };
+    assert_eq!(info, expected);
+    let record = scheduler.record().await;
+    assert!(record.buffered_actions.is_empty() && record.backfills.is_empty());
+}
+
+// Whatever is due, triggered or backfilled goes into the buffer. Without an action a wake then
+// empties the buffer and counts nothing. Only a create may leave the action out, so an update
+// always brings one, and the times after it start as usual
+// (service/worker/scheduler/workflow.go:1390-1394 and
+// service/frontend/workflow_handler.go:4676-4681,6878-6891 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn a_schedule_starts_nothing_until_an_update_brings_an_action() {
+    let mut complete = definition(true);
+    complete.spec.as_mut().unwrap().jitter = None;
+    complete.state.as_mut().unwrap().remaining_actions = 5;
+    let actionless = Schedule {
+        action: None,
+        ..complete.clone()
+    };
+    let mut scheduler = Scheduler::with(actionless.clone()).await;
+    let token = scheduler.describe().await.conflict_token;
+    let at = |seconds| {
+        Some(prost_types::Timestamp {
+            seconds: EPOCH + seconds,
+            nanos: 0,
+        })
+    };
+    // Twenty times, of which one wake takes ten.
+    let backfill = BackfillRequest {
+        start_time: at(-600),
+        end_time: at(0),
+        overlap_policy: ScheduleOverlapPolicy::AllowAll as i32,
+    };
+    scheduler
+        .patch(SchedulePatch {
+            backfill_request: vec![backfill],
+            ..triggering(ScheduleOverlapPolicy::Unspecified)
+        })
+        .await;
+    // The times 10 and 40 seconds after the create pass.
+    scheduler.through(45).await;
+    scheduler
+        .patch(triggering(ScheduleOverlapPolicy::AllowAll))
+        .await;
+    scheduler.settle_starts().await;
+    assert_nothing_started(&scheduler, &token).await;
+
+    for (request_id, sent) in [("nothing", None), ("no action", Some(actionless))] {
+        let error = scheduler.try_replace(request_id, sent).await.unwrap_err();
+        assert_eq!(
+            (error.code(), error.message()),
+            (
+                Code::InvalidArgument,
+                "Only StartWorkflow action is supported for schedules"
+            )
+        );
+    }
+    let mut scheduler = scheduler.restarted();
+    assert_nothing_started(&scheduler, &token).await;
+
+    scheduler.replace("action", complete.clone()).await;
+    scheduler.settle_starts().await;
+    assert_eq!(scheduler.entry().await.info.action_count, 0);
+    scheduler.through(71).await;
+    let info = scheduler.entry().await.info;
+    assert_eq!(info.action_count, 1);
+    let first = info.recent_actions[0].schedule_time;
+    assert_eq!(first.unix_timestamp(), EPOCH + 70);
+    let workflow_type = action_of(&mut complete).workflow_type.clone();
+    assert_eq!(scheduler.listed().await.workflow_type, workflow_type);
+
+    // An update may leave the spec out. Then only a trigger starts anything.
+    complete.spec = None;
+    scheduler.replace("no spec", complete).await;
+    scheduler.through(140).await;
+    let described = scheduler.describe().await;
+    assert_eq!(
+        described.schedule.unwrap().spec,
+        Some(ScheduleSpec::default())
+    );
+    assert_eq!(described.info.unwrap().action_count, 1);
+    scheduler
+        .patch(triggering(ScheduleOverlapPolicy::AllowAll))
+        .await;
+    scheduler.settle_starts().await;
+    assert_eq!(scheduler.entry().await.info.action_count, 2);
+}
+
+// Neither create nor update judges the retry policy. Every start fills in what it leaves out
+// and then checks it, unless it allows a single attempt
+// (service/frontend/workflow_handler.go:3929-3984 and
+// common/retrypolicy/retry_policy.go:63-140 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn an_invalid_retry_policy_is_described_and_starts_nothing() {
+    let policy = |backoff_coefficient, maximum_attempts| RetryPolicy {
+        backoff_coefficient,
+        maximum_attempts,
+        ..Default::default()
+    };
+    // Seconds and nanoseconds with different signs are wrong whatever they add up to, except to
+    // nothing, which is filled in first.
+    let apart = |seconds, nanos, maximum_attempts| {
+        let interval = Some(prost_types::Duration { seconds, nanos });
+        [
+            RetryPolicy {
+                initial_interval: interval,
+                ..policy(1.0, maximum_attempts)
+            },
+            RetryPolicy {
+                maximum_interval: interval,
+                ..policy(1.0, maximum_attempts)
+            },
+        ]
+    };
+    let [first, longest] = apart(500, -1, 0);
+    let [first_back, longest_back] = apart(-1, 2_000_000_000, 0);
+    let [first_nothing, longest_nothing] = apart(1, -1_000_000_000, 0);
+    let [first_once, longest_once] = apart(500, -1, 1);
+    let scheduler = Scheduler::with(acting(|_| {})).await;
+    let mut started = 0;
+    for (number, (sent, starts)) in [
+        (policy(-1.0, 0), false),
+        (policy(0.5, 0), false),
+        (policy(0.0, -1), false),
+        (policy(-1.0, 1), true),
+        (policy(0.0, 0), true),
+        (first, false),
+        (longest, false),
+        (first_back, false),
+        (longest_back, false),
+        (first_nothing, true),
+        (longest_nothing, true),
+        (first_once, true),
+        (longest_once, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut schedule = acting(|action| action.retry_policy = Some(sent.clone()));
+        schedule.policies.get_or_insert_default().overlap_policy =
+            ScheduleOverlapPolicy::AllowAll as i32;
+        scheduler.replace(&number.to_string(), schedule).await;
+        scheduler.settle_starts().await;
+        assert_eq!(
+            scheduler.described_action().await.retry_policy,
+            Some(sent.clone())
+        );
+        // Each run has its nominal second in its ID.
+        scheduler.clock.advance(1000);
+        scheduler
+            .patch(SchedulePatch {
+                trigger_immediately: Some(TriggerImmediatelyRequest::default()),
+                ..Default::default()
+            })
+            .await;
+        scheduler.settle_starts().await;
+        started += i64::from(starts);
+        assert_eq!(
+            scheduler.entry().await.info.action_count,
+            started,
+            "{sent:?}"
+        );
+    }
+}
+
+// Nothing judges the override, so describe returns each one as it came, also those that no
+// start would accept. Neither a list nor the start request has it
+// (service/frontend/workflow_handler.go:3929-3984,4562-4570 and
+// service/worker/scheduler/workflow.go:995-1010,1152-1159,1196-1221,1514-1533 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+#[allow(deprecated)] // Clients can still send the older fields.
+async fn a_versioning_override_is_described_as_it_came_and_no_run_starts_with_it() {
+    const BUILD: &str = "build-of-the-override";
+    let version = || {
+        Some(deployment::WorkerDeploymentVersion {
+            deployment_name: "workers".into(),
+            build_id: BUILD.into(),
+        })
+    };
+    let modern = |sent| VersioningOverride {
+        r#override: Some(sent),
+        ..Default::default()
+    };
+    let one_time = modern(Override::OneTime(OneTimeOverride {
+        target_deployment_version: version(),
+    }));
+    let updates = [
+        modern(Override::AutoUpgrade(true)),
+        VersioningOverride::default(),
+        VersioningOverride {
+            behavior: VersioningBehavior::Pinned as i32,
+            deployment: Some(deployment::Deployment {
+                series_name: "workers".into(),
+                build_id: BUILD.into(),
+            }),
+            pinned_version: format!("workers.{BUILD}"),
+            r#override: None,
+        },
+        one_time.clone(),
+    ];
+    let pinned = modern(Override::Pinned(PinnedOverride {
+        behavior: PinnedOverrideBehavior::Pinned as i32,
+        version: version(),
+    }));
+    let scheduler = Scheduler::with(overriding(Some(pinned.clone()))).await;
+    assert_eq!(scheduler.described_override().await, Some(pinned));
+    for (number, sent) in updates.into_iter().enumerate() {
+        scheduler
+            .override_with(&number.to_string(), Some(sent.clone()))
+            .await;
+        // First from the update that waits, then from the record it went into.
+        assert_eq!(scheduler.described_override().await, Some(sent.clone()));
+        scheduler.settle_starts().await;
+        assert_eq!(scheduler.described_override().await, Some(sent));
+    }
+
+    let scheduler = scheduler.restarted();
+    assert_eq!(scheduler.described_override().await, Some(one_time.clone()));
+    let page = scheduler
+        .grpc
+        .list_schedules(Request::new(ListSchedulesRequest {
+            namespace: "default".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(page.schedules.len(), 1);
+    let listed = prost::Message::encode_to_vec(&page);
+    assert!(!listed.windows(BUILD.len()).any(|at| at == BUILD.as_bytes()));
+
+    scheduler
+        .patch(SchedulePatch {
+            trigger_immediately: Some(TriggerImmediatelyRequest::default()),
+            ..Default::default()
+        })
+        .await;
+    scheduler.settle_starts().await;
+    let run = scheduler.entry().await.info.running_workflows[0].run_key;
+    let history =
+        tokeira_storage::RunRepository::read_history(scheduler.runtime.repo().as_ref(), run, 0, 1)
+            .await
+            .unwrap();
+    let tokeira_kernel::HistoryEventKind::WorkflowExecutionStartedV2 {
+        versioning_info, ..
+    } = &history[0].kind
+    else {
+        panic!("the first event starts the run")
+    };
+    assert_eq!(*versioning_info, None);
+    assert_eq!(scheduler.described_override().await, Some(one_time));
+
+    // An update replaces the whole action, so one without an override removes it.
+    scheduler.override_with("none", None).await;
+    assert_eq!(scheduler.described_override().await, None);
+    scheduler.settle_starts().await;
+    assert_eq!(scheduler.described_override().await, None);
+    assert_eq!(scheduler.record().await.definition.described, None);
 }

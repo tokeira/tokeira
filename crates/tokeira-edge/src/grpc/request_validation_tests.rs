@@ -2407,6 +2407,8 @@ fn update_workflow_execution_options_checks_the_priority_whatever_the_mask_names
     ))
     .unwrap();
     assert_eq!(translated.merge_fault, None);
+    // The form of the override decides whether an equal one is recorded, not the paths
+    // that select it (service/history/api/updateworkflowoptions/api.go:158 @ v1.32.0).
     assert!(matches!(
         translated.versioning_override,
         VersioningOverrideChange::Set(_)
@@ -2865,8 +2867,24 @@ fn a_versioning_override_is_read_as_v1_32_0_validates_it() {
             unchecked_pin("d", "b"),
         ),
         (
-            "the deployment before the pinned version",
+            "the pinned version over the deployment",
+            deprecated(PINNED, Some(("d", "b")), "e.c"),
+            unchecked_pin("e", "c"),
+        ),
+        (
+            "a pinned version over the deployment that can't be stored",
+            deprecated(PINNED, Some(("d", "b")), "e.c\0"),
+            fault("DeploymentVersion must not contain the NUL character (U+0000)."),
+        ),
+        // Tokeira's own: v1.32.0 stores a pin with no version for these two.
+        (
+            "the deployment without a readable pinned version",
             deprecated(PINNED, Some(("d", "b")), "not a version"),
+            unchecked_pin("d", "b"),
+        ),
+        (
+            "the deployment over unversioned",
+            deprecated(PINNED, Some(("d", "b")), "__unversioned__"),
             unchecked_pin("d", "b"),
         ),
         (

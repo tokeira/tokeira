@@ -269,6 +269,26 @@ pub enum VersioningOverrideChange {
     SetImpliedPinned,
     /// Remove the current override.
     Clear,
+    /// As [`Self::Set`], and recorded even if the run already has this override.
+    ///
+    /// A client can send an override in the older fields `behavior`, `deployment` and
+    /// `pinned_version`. v1.32.0 compares it as it was sent with the stored one, which
+    /// never has these fields, so the two always differ
+    /// (service/history/api/updateworkflowoptions/api.go:158 and
+    /// service/history/workflow/mutable_state_impl.go:5969-6035 @ v1.32.0).
+    SetAndRecord(VersioningOverride),
+    /// As [`Self::SetImpliedPinned`], and recorded as [`Self::SetAndRecord`] is.
+    SetImpliedPinnedAndRecord,
+}
+
+/// One change of the options that a reset gives its new run
+/// (service/history/ndc/workflow_resetter.go:1393-1406 @ v1.32.0).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PostResetOptions {
+    /// The change of the versioning override.
+    pub versioning_override: VersioningOverrideChange,
+    /// The Priority fields to change. The new run merges them into its own.
+    pub priority: FieldChange<PriorityPatch>,
 }
 
 /// Per-key patch applied to a workflow memo by a completed workflow task.
@@ -1012,9 +1032,9 @@ pub struct ResetRequest {
     /// (service/history/ndc/workflow_resetter.go:179-203,730-734,1038-1102,1380-1391 @ v1.32.0).
     #[serde(default)]
     pub reapply_exclude_all: bool,
-    /// Ordered versioning changes applied to the successor before its fresh WFT.
+    /// Ordered changes of the successor's options, applied before its fresh WFT.
     #[serde(default)]
-    pub post_reset_versioning_overrides: Vec<VersioningOverrideChange>,
+    pub post_reset_options: Vec<PostResetOptions>,
     /// The run the workflow's current pointer named when the runtime admitted
     /// the reset, open or closed, or `None` when there was no pointer.
     ///

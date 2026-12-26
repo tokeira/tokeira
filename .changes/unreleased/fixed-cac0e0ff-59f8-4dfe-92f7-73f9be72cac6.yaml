@@ -1,0 +1,5 @@
+kind: fixed
+body: An older-style versioning override whose pinned version and deployment differ now pins to the pinned version, as in v1.32.0.
+time: 2026-12-26T14:00:00+00:00
+custom:
+    Slice: cac0e0ff-59f8-4dfe-92f7-73f9be72cac6

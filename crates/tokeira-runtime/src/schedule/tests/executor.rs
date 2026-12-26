@@ -872,7 +872,7 @@ async fn a_notification_that_finds_the_chain_open_renews_the_watch() {
                 reapply_exclude_update: false,
                 reapply_exclude_nexus: false,
                 reapply_exclude_all: false,
-                post_reset_versioning_overrides: Vec::new(),
+                post_reset_options: Vec::new(),
                 expected_current_run_key: None,
                 reason: "reset".into(),
                 request: RequestContext::unattributed(now),

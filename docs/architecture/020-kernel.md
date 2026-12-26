@@ -656,7 +656,7 @@ This command allows updating workflow execution options on a running workflow, s
 **Behavior:**
 
 1. If the command attaches a start's request ID that the run already records for a start or an update, do nothing. Emit no `RequestDedupeOp`.
-2. Emit `WorkflowExecutionOptionsUpdated` event carrying versioning override and/or completion callbacks.
+2. If the options change, emit a `WorkflowExecutionOptionsUpdated` event that names the versioning override and the priority the run has afterwards. An attached start emits one with its completion callbacks and neither option. An equal value emits nothing, unless the client sent the override in its older fields.
 3. Update the relevant fields on `WorkflowState`.
 
 **Rationale:** This is a server-side mutation that does not come from workflow code. It allows operators to modify execution behavior without a WFT round-trip.

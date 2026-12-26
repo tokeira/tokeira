@@ -62,6 +62,9 @@ mod time_skipping;
 #[path = "update_outcomes.rs"]
 mod update_outcomes;
 
+#[path = "workflow_options.rs"]
+mod workflow_options;
+
 const TIME_SKIPPING: &str = "The Time-Skipping feature is not enabled for namespace.";
 const QUEUE: &str = "validation";
 #[cfg(feature = "test-support")]

@@ -16,10 +16,10 @@ use tokeira_kernel::{
     NexusOperationResolvedRequest, NexusOperationRetryRequest, NexusResolution, NexusTimeoutType,
     OfferedBuild, OperationIncarnation, OperationKey, OperationKind, ParentClosePolicy,
     PauseActivityRequest, PauseInfo, PauseWorkflowRequest, PendingExternalCancel,
-    PendingExternalSignal, PendingNexusOperation, PendingUpdate, PendingWorkflowTask, Reject,
-    ReplayContext, ResetActivityRequest, ResetRequest, RetryState, SearchAttributesPatch,
-    SignalRequest, SignalWithStartRequest, StartDeploymentTransitionRequest, StartRequest,
-    StartWorkflowTaskRequest, TerminateOnWorkflowTaskFailedRequest, TerminateRequest,
+    PendingExternalSignal, PendingNexusOperation, PendingUpdate, PendingWorkflowTask,
+    PriorityPatch, Reject, ReplayContext, ResetActivityRequest, ResetRequest, RetryState,
+    SearchAttributesPatch, SignalRequest, SignalWithStartRequest, StartDeploymentTransitionRequest,
+    StartRequest, StartWorkflowTaskRequest, TerminateOnWorkflowTaskFailedRequest, TerminateRequest,
     TimerDueRequest, TimerState, Transition, UnpauseActivityRequest, UnpauseWorkflowRequest,
     UpdateActivityOptionsRequest, UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest,
     VersionTarget, VersioningBehavior, VersioningOverride, VersioningOverrideChange,
@@ -888,7 +888,7 @@ fn make_reset_request() -> ResetRequest {
         reapply_exclude_update: false,
         reapply_exclude_nexus: false,
         reapply_exclude_all: false,
-        post_reset_versioning_overrides: Vec::new(),
+        post_reset_options: Vec::new(),
         expected_current_run_key: None,
         reason: "operator reset".into(),
         request: request_context("reset-req"),
@@ -11587,6 +11587,251 @@ fn update_execution_options_equal_value_is_an_explicit_noop() {
 
     assert!(transition.is_noop());
     assert_eq!(transition.next_state, before);
+}
+
+fn options_update(
+    versioning_override: VersioningOverrideChange,
+    priority_key: Option<i32>,
+) -> Command {
+    Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
+        versioning_override,
+        completion_callbacks: FieldChange::Unchanged,
+        attached_completion_callbacks: Vec::new(),
+        attached_links: Vec::new(),
+        attached_request_id: None,
+        request: request_context("options"),
+        now: now(),
+        priority: priority_key.map_or(FieldChange::Unchanged, |key| {
+            FieldChange::Set(PriorityPatch {
+                priority_key: Some(key),
+                ..PriorityPatch::default()
+            })
+        }),
+        completion_callback_limit: None,
+    })
+}
+
+fn build_of_deployment(build_id: &str) -> WorkerDeploymentVersionRef {
+    WorkerDeploymentVersionRef {
+        deployment_name: "deployment".into(),
+        build_id: build_id.into(),
+    }
+}
+
+/// The event of each update names the override and the priority that apply after it, and
+/// replay of those events gives the live run's options
+/// (service/history/api/updateworkflowoptions/api.go:163-167 @ v1.32.0).
+#[test]
+fn an_options_event_names_both_options_and_replay_keeps_them() {
+    let pinned = VersioningOverride::Pinned {
+        version: build_of_deployment("b1"),
+    };
+    let priority = |priority_key| tokeira_kernel::Priority {
+        priority_key,
+        fairness_key: String::new(),
+        fairness_weight: 0.0,
+    };
+    let start = make_start_request();
+    let started = kernel()
+        .apply(LoadedRun::Absent, Command::Start(start.clone()))
+        .unwrap();
+    let mut history = started.history_events.to_vec();
+    let mut state = started.next_state;
+    for (update, named_override, named_priority) in [
+        // No override to name, so the event says that there is none.
+        (
+            options_update(VersioningOverrideChange::Unchanged, Some(2)),
+            FieldChange::Clear,
+            FieldChange::Set(priority(2)),
+        ),
+        (
+            options_update(VersioningOverrideChange::Set(pinned.clone()), None),
+            FieldChange::Set(pinned.clone()),
+            FieldChange::Set(priority(2)),
+        ),
+        (
+            options_update(VersioningOverrideChange::Unchanged, Some(3)),
+            FieldChange::Set(pinned.clone()),
+            FieldChange::Set(priority(3)),
+        ),
+        (
+            options_update(VersioningOverrideChange::SetAndRecord(pinned.clone()), None),
+            FieldChange::Set(pinned.clone()),
+            FieldChange::Set(priority(3)),
+        ),
+        (
+            options_update(VersioningOverrideChange::Clear, None),
+            FieldChange::Clear,
+            FieldChange::Set(priority(3)),
+        ),
+    ] {
+        let updated = kernel()
+            .apply(LoadedRun::Existing(state), update.clone())
+            .unwrap();
+        let [event] = updated.history_events.as_slice() else {
+            panic!("{update:?} writes one event: {:?}", updated.history_events);
+        };
+        let HistoryEventKind::WorkflowExecutionOptionsUpdated {
+            versioning_override,
+            priority,
+            ..
+        } = &event.kind
+        else {
+            panic!("{update:?} wrote {:?}", event.kind);
+        };
+        assert_eq!(versioning_override, &named_override, "{update:?}");
+        assert_eq!(priority, &named_priority, "{update:?}");
+        history.extend(updated.history_events.iter().cloned());
+        state = updated.next_state;
+
+        let replayed = kernel()
+            .replay_history_prefix(replay_context_from_start(&start), &history)
+            .unwrap();
+        assert_eq!(replayed.versioning_info, state.versioning_info);
+        assert_eq!(
+            replayed.worker_deployment_name,
+            state.worker_deployment_name
+        );
+        assert_eq!(replayed.priority, state.priority);
+    }
+}
+
+/// A start gives its waiting task an exact route. An event that names the run's own
+/// override again leaves that route, and a move to the same build releases it.
+#[test]
+fn naming_an_equal_override_keeps_the_route_of_the_start() {
+    let pinned = VersioningOverride::Pinned {
+        version: build_of_deployment("b1"),
+    };
+    let routed = |override_: Option<VersioningOverride>| {
+        let mut state = make_open_state_with_pending_wft();
+        state.set_versioning_override(override_);
+        state.deployment = Some(tokeira_types::DeploymentId("deployment".into()));
+        state.build_id = Some(tokeira_types::BuildId("b1".into()));
+        state
+    };
+    for (state, update, delivered) in [
+        (
+            routed(Some(pinned.clone())),
+            options_update(VersioningOverrideChange::Unchanged, Some(2)),
+            true,
+        ),
+        (
+            routed(None),
+            options_update(VersioningOverrideChange::Unchanged, Some(2)),
+            true,
+        ),
+        (
+            routed(Some(pinned.clone())),
+            options_update(VersioningOverrideChange::SetAndRecord(pinned.clone()), None),
+            false,
+        ),
+    ] {
+        let updated = kernel()
+            .apply(LoadedRun::Existing(state.clone()), update.clone())
+            .unwrap();
+        assert_eq!(updated.history_events.len(), 1, "{update:?}");
+        assert_eq!(updated.next_state.deployment, state.deployment);
+        assert_eq!(updated.next_state.build_id, state.build_id);
+        assert_eq!(
+            updated.dispatch_ops.len(),
+            usize::from(delivered),
+            "{update:?}"
+        );
+        for op in &updated.dispatch_ops {
+            let DispatchOp::EnqueueWorkflowTask { queue, .. } = op else {
+                panic!("{update:?} dispatched {op:?}");
+            };
+            assert_eq!(queue.deployment, state.deployment, "{update:?}");
+            assert_eq!(queue.build_id, state.build_id, "{update:?}");
+        }
+    }
+
+    let moved = kernel()
+        .apply(
+            LoadedRun::Existing(routed(Some(pinned))),
+            options_update(
+                VersioningOverrideChange::Set(VersioningOverride::OneTime {
+                    target: build_of_deployment("b1"),
+                }),
+                None,
+            ),
+        )
+        .unwrap();
+    assert_eq!(moved.next_state.deployment, None);
+    assert_eq!(moved.next_state.build_id, None);
+}
+
+/// The new run takes the options of each update that the reset brings, the priority too,
+/// in request order (service/history/ndc/workflow_resetter.go:1380-1406 @ v1.32.0).
+#[test]
+fn a_reset_applies_every_option_that_it_brings() {
+    let state = make_open_state_with_started_wft();
+    let options = |versioning_override, priority_key| tokeira_kernel::PostResetOptions {
+        versioning_override,
+        priority: FieldChange::Set(PriorityPatch {
+            priority_key: Some(priority_key),
+            ..PriorityPatch::default()
+        }),
+    };
+    let mut request = make_reset_request();
+    request.fork_event_id = state.last_event_id + 1;
+    request.new_run_id = state.run_id;
+    request.post_reset_options = vec![
+        options(VersioningOverrideChange::Unchanged, 2),
+        options(
+            VersioningOverrideChange::Set(VersioningOverride::AutoUpgrade),
+            3,
+        ),
+    ];
+    let reset = BasicKernel
+        .prepare_reset_fork(
+            state,
+            tokeira_kernel::ResetFork {
+                base_run_id: RunId::new(),
+                request,
+                reapply: Vec::new(),
+                workflow_task_failure: payload("fork"),
+                activity_failures: Default::default(),
+                history_size_bytes: 0,
+                advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+            },
+        )
+        .unwrap();
+    let named = reset
+        .history_events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            HistoryEventKind::WorkflowExecutionOptionsUpdated {
+                versioning_override,
+                priority: FieldChange::Set(priority),
+                ..
+            } => Some((versioning_override.clone(), priority.priority_key)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        named,
+        [
+            (FieldChange::Clear, 2),
+            (FieldChange::Set(VersioningOverride::AutoUpgrade), 3),
+        ]
+    );
+    assert_eq!(
+        reset
+            .next_state
+            .priority
+            .map(|priority| priority.priority_key),
+        Some(3)
+    );
+    assert_eq!(
+        reset
+            .next_state
+            .versioning_info
+            .unwrap()
+            .versioning_override,
+        Some(VersioningOverride::AutoUpgrade)
+    );
 }
 
 #[test]

@@ -2341,7 +2341,7 @@ fn check_refused_reset_leaves_all_participants_unchanged(
                     reapply_exclude_update: false,
                     reapply_exclude_nexus: false,
                     reapply_exclude_all: false,
-                    post_reset_versioning_overrides: Vec::new(),
+                    post_reset_options: Vec::new(),
                     expected_current_run_key: None,
                     reason: "exploration".into(),
                     request: RequestContext::unattributed(fixture.source.now),
@@ -2948,7 +2948,7 @@ proptest! {
             let reset = tokeira_kernel::ResetRequest {
                 fork_event_id: 4, new_run_id: RunId(uuid::Uuid::from_u128(u128::from(seed) * 8 + 4)),
                 reapply_exclude_signal: false, reapply_exclude_update: false, reapply_exclude_nexus: false, reapply_exclude_all: false,
-                post_reset_versioning_overrides: Vec::new(), expected_current_run_key: None,
+                post_reset_options:Vec::new(), expected_current_run_key: None,
                 reason: "reset".into(), request: context, now: OffsetDateTime::now_utc(),
             };
             fixture.repo.lose_publication_reply.store(lost_reply, Ordering::SeqCst);
@@ -2989,7 +2989,7 @@ proptest! {
             context.request_id.0 = format!("reset-child-{seed}");
             let reset = tokeira_kernel::ResetRequest {
                 fork_event_id, new_run_id: RunId::new(), reapply_exclude_signal: false, reapply_exclude_update: false, reapply_exclude_nexus: false, reapply_exclude_all: false,
-                post_reset_versioning_overrides: Vec::new(), expected_current_run_key: None,
+                post_reset_options:Vec::new(), expected_current_run_key: None,
                 reason: "reset child lineage".into(), request: context, now: OffsetDateTime::now_utc(),
             };
             let execution = ExecutionRef { namespace_id: fixture.source.namespace_id, workflow_id: fixture.source.workflow_id.clone(), run_id: Some(fixture.source.run_id) };

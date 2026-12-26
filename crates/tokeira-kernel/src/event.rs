@@ -727,16 +727,24 @@ pub enum HistoryEventKind {
     },
     /// Execution-level options (versioning, callbacks) were
     /// updated by an operator or API call.
+    ///
+    /// An options update names both the override and the priority that the run has after it,
+    /// also the one it didn't change. A start that attaches to the run leaves both
+    /// `Unchanged` (service/history/api/updateworkflowoptions/api.go:163-167 and
+    /// service/history/api/startworkflow/api.go:731-741 @ v1.32.0). Events that Tokeira
+    /// 0.9.1 wrote name only what changed.
     WorkflowExecutionOptionsUpdated {
         /// Client/operator identity that requested the options mutation.
         #[serde(default)]
         identity: String,
+        /// The run's override after the event, or `Clear` if it has none.
         versioning_override: FieldChange<VersioningOverride>,
         completion_callbacks: FieldChange<Vec<CompletionCallback>>,
         attached_completion_callbacks: Vec<CompletionCallback>,
         attached_links: Vec<Link>,
         attached_request_id: Option<String>,
-        /// Workflow Priority mutation applied by this event.
+        /// The run's Priority after the event. `Unchanged` if the run has none, and `Clear`
+        /// if the update removed it.
         #[serde(default)]
         priority: FieldChange<Priority>,
     },

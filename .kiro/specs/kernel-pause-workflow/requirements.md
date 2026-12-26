@@ -39,7 +39,7 @@ Complete the pause/unpause workflow feature across the Tokeira stack. The kernel
 1. WHEN a `PauseWorkflow` command is applied to a workflow that is already paused and the request ID matches the stored pause request ID, THE Kernel SHALL return a no-op transition (no new events, no state change) with success status.
 2. WHEN a `PauseWorkflow` command is applied to a workflow that is already paused and the request ID differs from the stored pause request ID, THE Kernel SHALL return `Reject::AlreadyPaused`.
 3. WHEN an `UnpauseWorkflow` command is applied to a workflow that is not paused, THE Kernel SHALL return `Reject::NotPaused`.
-4. THE Edge SHALL map `Reject::AlreadyPaused` and `Reject::NotPaused` to gRPC `FAILED_PRECONDITION`.
+4. THE Edge SHALL map `Reject::AlreadyPaused` and `Reject::NotPaused` to gRPC `FAILED_PRECONDITION`, with the texts `workflow is already paused.` and `workflow is not paused.` (`service/history/api/pauseworkflow/api.go:69`, `service/history/api/unpauseworkflow/api.go:61 @ v1.32.0`).
 5. THE internal `PauseInfo` SHALL retain the pause request ID for idempotency checks even though the proto pause info response does not expose request ID.
 
 ### Requirement 3: Edge gRPC Handlers

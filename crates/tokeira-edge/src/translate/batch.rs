@@ -18,7 +18,7 @@ use tokeira_proto::{
 };
 use tokeira_runtime::{
     BatchOperationInfo, BatchOperationParams, BatchOperationSnapshot, BatchOperationState,
-    BatchOperationType, BatchPostResetOverride, BatchResetTarget, JobId, WorkflowExecutionRef,
+    BatchOperationType, BatchResetTarget, JobId, WorkflowExecutionRef,
 };
 
 use crate::grpc::translate::{
@@ -379,21 +379,8 @@ pub fn start_batch_request_to_edge(
             // reset (`service/worker/batcher/activities.go:739-750 @ v1.32.0`).
             // Tokeira translates them once here and keeps a refusal for each
             // workflow to report.
-            let post_reset_overrides =
-                crate::grpc::translate::post_reset_versioning_overrides(op.post_reset_operations)
-                    .map(|changes| {
-                        changes
-                            .into_iter()
-                            .map(|change| BatchPostResetOverride {
-                                checks_membership: matches!(
-                                    &change,
-                                    crate::translate::VersioningOverrideChange::Set(override_)
-                                        if override_.checks_membership()
-                                ),
-                                change: kernel_override_change(change),
-                            })
-                            .collect()
-                    })
+            let post_reset_updates =
+                crate::grpc::translate::post_reset_updates(op.post_reset_operations)
                     .map_err(|error| match error {
                         ProtoConversionError::InvalidArgument(message) => message,
                         other => other.to_string(),
@@ -420,7 +407,7 @@ pub fn start_batch_request_to_edge(
                     identity: op.identity,
                     target,
                     reason: req.reason.clone(),
-                    post_reset_overrides,
+                    post_reset_updates,
                     reapply_exclusions,
                 },
             )
@@ -453,7 +440,10 @@ pub fn start_batch_request_to_edge(
                     .and_then(|value| crate::translate::to_internal::versioning_override_to_kernel(value).membership_version().cloned()),
                 merge: update.merge_fault,
             };
-            let versioning_override = kernel_override_change(update.versioning_override);
+            let versioning_override =
+                crate::translate::to_internal::versioning_override_change_to_kernel(
+                    &update.versioning_override,
+                );
             let priority = crate::translate::to_internal::priority_change_to_kernel(update.priority);
             (
                 BatchOperationType::UpdateWorkflowExecutionOptions,
@@ -751,27 +741,6 @@ fn batch_info_to_proto(value: BatchOperationInfo) -> proto_batch::BatchOperation
         close_time: value
             .close_time
             .map(tokeira_proto::conversions::common::to_proto_timestamp),
-    }
-}
-
-fn kernel_override_change(
-    change: crate::translate::VersioningOverrideChange,
-) -> tokeira_kernel::VersioningOverrideChange {
-    match change {
-        crate::translate::VersioningOverrideChange::Unchanged => {
-            tokeira_kernel::VersioningOverrideChange::Unchanged
-        }
-        crate::translate::VersioningOverrideChange::Set(override_) => {
-            tokeira_kernel::VersioningOverrideChange::Set(
-                crate::translate::to_internal::versioning_override_to_kernel(&override_),
-            )
-        }
-        crate::translate::VersioningOverrideChange::Clear => {
-            tokeira_kernel::VersioningOverrideChange::Clear
-        }
-        crate::translate::VersioningOverrideChange::SetImpliedPinned => {
-            tokeira_kernel::VersioningOverrideChange::SetImpliedPinned
-        }
     }
 }
 
@@ -1595,23 +1564,27 @@ mod tests {
         ));
         let translated = start_batch_request_to_edge(request).expect("valid batch reset");
         let BatchOperationParams::Reset {
-            post_reset_overrides,
-            ..
+            post_reset_updates, ..
         } = translated.operation_params
         else {
             panic!("a reset batch");
         };
+        let pinned = tokeira_kernel::VersioningOverride::Pinned {
+            version: tokeira_kernel::WorkerDeploymentVersionRef {
+                deployment_name: "deployment".to_string(),
+                build_id: "build".to_string(),
+            },
+        };
         assert_eq!(
-            post_reset_overrides,
-            Ok(vec![BatchPostResetOverride {
-                change: tokeira_kernel::VersioningOverrideChange::Set(
-                    tokeira_kernel::VersioningOverride::Pinned {
-                        version: tokeira_kernel::WorkerDeploymentVersionRef {
-                            deployment_name: "deployment".to_string(),
-                            build_id: "build".to_string(),
-                        },
-                    },
-                ),
+            post_reset_updates,
+            Ok(vec![tokeira_runtime::PostResetUpdate {
+                options: tokeira_kernel::PostResetOptions {
+                    versioning_override: tokeira_kernel::VersioningOverrideChange::Set(
+                        pinned.clone()
+                    ),
+                    ..Default::default()
+                },
+                requested_override: Some(pinned),
                 checks_membership: true,
             }])
         );
@@ -1621,14 +1594,13 @@ mod tests {
         let started = start_batch_request_to_edge(batch_reset_request(None))
             .expect("a refused operation still starts the batch");
         let BatchOperationParams::Reset {
-            post_reset_overrides,
-            ..
+            post_reset_updates, ..
         } = started.operation_params
         else {
             panic!("a reset batch");
         };
         assert_eq!(
-            post_reset_overrides,
+            post_reset_updates,
             Err("must provide version if override is pinned.".to_string())
         );
     }

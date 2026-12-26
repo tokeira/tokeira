@@ -1,0 +1,5 @@
+kind: changed
+body: The history event of a workflow options update now names both the versioning override and the priority that hold after it, as in v1.32.0.
+time: 2026-12-26T09:00:00+00:00
+custom:
+    Slice: 163a00b7-678e-4a39-9c8a-14aee3be1526

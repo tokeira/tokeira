@@ -2043,7 +2043,14 @@ where
         if let Some(fault) = &pin.merge_fault {
             return Err(crate::InvalidWorkflowOptions(fault.clone()).into());
         }
-        if update.versioning_override == VersioningOverrideChange::SetImpliedPinned {
+        let set: Option<fn(_) -> _> = match update.versioning_override {
+            VersioningOverrideChange::SetImpliedPinned => Some(VersioningOverrideChange::Set),
+            VersioningOverrideChange::SetImpliedPinnedAndRecord => {
+                Some(VersioningOverrideChange::SetAndRecord)
+            }
+            _ => None,
+        };
+        if let Some(set) = set {
             let version = version.clone();
             // Only PINNED supplies a target, even though both forms
             // require membership (common/worker_versioning/worker_versioning.go:654-689,821-829 @ v1.32.0).
@@ -2055,7 +2062,7 @@ where
                     behavior: pin.behavior,
                 }
             };
-            update.versioning_override = VersioningOverrideChange::Set(value);
+            update.versioning_override = set(value);
         }
         Ok((update, state.transition_seq, reactivation))
     }

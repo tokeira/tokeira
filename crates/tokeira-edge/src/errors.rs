@@ -614,6 +614,19 @@ impl From<anyhow::Error> for EdgeError {
         {
             return Self::FailedPrecondition("activity is already paused".into());
         }
+        // The workflow's two texts end in a full stop, the activity's doesn't
+        // (service/history/api/pauseworkflow/api.go:69 and
+        // service/history/api/unpauseworkflow/api.go:61 @ v1.32.0).
+        if let Some(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::AlreadyPaused)) =
+            value.downcast_ref::<tokeira_runtime::KernelRejected>()
+        {
+            return Self::FailedPrecondition("workflow is already paused.".into());
+        }
+        if let Some(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::NotPaused)) =
+            value.downcast_ref::<tokeira_runtime::KernelRejected>()
+        {
+            return Self::FailedPrecondition("workflow is not paused.".into());
+        }
         if let Some(tokeira_runtime::KernelRejected(
             error @ tokeira_kernel::Reject::InconsistentResetChild(_),
         )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
@@ -877,17 +890,8 @@ impl From<anyhow::Error> for EdgeError {
                 {
                     return Self::ServiceUnavailable(failed.to_string());
                 }
-                // Kernel rejections surface as stringified anyhow errors
-                // (`kernel rejected command: <Display of Reject>`) because the
-                // lane boundary does not preserve the typed `Reject`. Pause and
-                // unpause precondition failures must map to FAILED_PRECONDITION
-                // rather than the default INTERNAL classification.
                 let message = value.to_string();
-                if message.contains("workflow is already paused")
-                    || message.contains("workflow is not paused")
-                {
-                    Self::FailedPrecondition(message)
-                } else if tokeira_storage::is_store_outage(&value) {
+                if tokeira_storage::is_store_outage(&value) {
                     Self::StoreUnavailable(message)
                 } else {
                     Self::Internal(message)

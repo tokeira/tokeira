@@ -1,0 +1,5 @@
+kind: fixed
+body: A reset, alone or in a batch, now applies the priority that its options bring to the new run. It was dropped before.
+time: 2026-12-26T09:00:00+00:00
+custom:
+    Slice: 8c1d2d5a-492b-4757-91e7-c96e94398d57

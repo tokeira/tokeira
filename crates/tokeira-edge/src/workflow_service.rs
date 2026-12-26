@@ -3321,7 +3321,10 @@ impl WorkflowService {
                     &req.namespace,
                     "PollNexusTaskQueue",
                     &client_name,
-                    is_internal_nexus_task_queue(&req.task_queue),
+                    // Only a worker's own command queue is internal, by the kind the
+                    // poll names and never by the queue's name
+                    // (`common/primitives/task_queues.go:25-38 @ v1.32.0`).
+                    req.is_worker_commands,
                 );
                 ensure_local(
                     self.router
@@ -3527,7 +3530,7 @@ impl WorkflowService {
                     &req.namespace,
                     "RespondNexusTaskCompleted",
                     &client_name,
-                    is_internal_nexus_task_queue(&token.task_queue),
+                    NEXUS_REPLY_IS_INTERNAL,
                 );
                 let correlation =
                     self.nexus_broker
@@ -3807,7 +3810,7 @@ impl WorkflowService {
                     &req.namespace,
                     "RespondNexusTaskFailed",
                     &client_name,
-                    is_internal_nexus_task_queue(&token.task_queue),
+                    NEXUS_REPLY_IS_INTERNAL,
                 );
                 let correlation =
                     self.nexus_broker
@@ -12107,12 +12110,11 @@ fn nexus_client_name(headers: &HeaderMap) -> String {
         .to_owned()
 }
 
-fn is_internal_nexus_task_queue(task_queue: &str) -> bool {
-    // Temporal deliberately avoids task-queue metric breakdown for its
-    // per-worker system queues because that label would be unbounded
-    // (`service/matching/handler.go:159-176 @ v1.31.0`).
-    task_queue.starts_with("/temporal-sys/")
-}
+/// Whether a worker's Nexus reply counts as one from an internal queue. The task
+/// token would have to name the queue's kind, and Tokeira's doesn't. A token
+/// without a kind counts as one from a normal queue
+/// (`service/frontend/workflow_handler.go:6427-6430,6484-6487 @ v1.32.0`).
+const NEXUS_REPLY_IS_INTERNAL: bool = false;
 
 /// The namespace a translated command names, with the action it needs there.
 fn command_target(command: &tokeira_kernel::WorkflowCommand) -> Option<(&str, Action)> {

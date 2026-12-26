@@ -240,7 +240,8 @@ pub trait Engine: Send + Sync {
 
     /// Monotonic long-poll: resolve when the component VT advances past
     /// `req.since`, or return [`PollOutcome::Empty`] on deadline (Requirement 6.5,
-    /// 6.6).
+    /// 6.6). A missing execution, and one deleted during the wait, is
+    /// [`ChasmError::ExecutionNotFound`] at once.
     async fn poll_component(&self, req: PollRequest) -> Result<PollOutcome, ChasmError>;
 
     /// Range-delete the execution's node subtree (Requirement 6.1).

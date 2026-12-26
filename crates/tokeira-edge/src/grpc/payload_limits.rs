@@ -21,7 +21,9 @@ use tokeira_proto::{
     conversions::ProtoConversionError,
     failure_limits,
     payload_size::{GoSize, go_payload_map_size},
-    public::temporal::api::{common::v1 as proto_common, failure::v1 as failure_proto},
+    public::temporal::api::{
+        common::v1 as proto_common, failure::v1 as failure_proto, sdk::v1::UserMetadata,
+    },
 };
 use tracing::warn;
 
@@ -132,6 +134,25 @@ pub(crate) fn standalone_blob_exceeds_limit(size: usize, operation: &str) -> boo
         );
     }
     size > blob_size_limit_error()
+}
+
+/// The limits on a standalone activity's user metadata, for a client's start and
+/// a component's. Each applies to the encoded Payload, including its metadata,
+/// and independently of the input's limit (`chasm/lib/activity/validator.go:416-432`,
+/// `common/dynamicconfig/constants.go:3550-3559 @ v1.32.0`).
+pub(crate) fn check_activity_user_metadata(metadata: &UserMetadata) -> Result<(), String> {
+    for (field, payload, limit) in [
+        ("summary", metadata.summary.as_ref(), 400),
+        ("details", metadata.details.as_ref(), 20_000),
+    ] {
+        let size = encoded_size(payload);
+        if size > limit {
+            return Err(format!(
+                "user_metadata.{field} exceeds size limit. Length={size} Limit={limit}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether a memo of `size` bytes exceeds the memo size limit.

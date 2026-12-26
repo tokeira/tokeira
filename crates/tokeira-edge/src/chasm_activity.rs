@@ -46,6 +46,7 @@ use tokeira_chasm_activity::{
     validate_and_normalize,
 };
 use tokeira_proto::{
+    common::{Payload, Payloads},
     enums::TimeoutType,
     failure::{Failure, failure::FailureInfo},
 };
@@ -951,7 +952,7 @@ impl ActivityBridge {
                 since,
             })
             .await
-            .map_err(map_chasm_err)?
+            .map_err(|error| map_activity_not_found(error, &key))?
         {
             PollOutcome::Advanced(read) => {
                 let description =
@@ -990,18 +991,18 @@ impl ActivityBridge {
         }
     }
 
-    /// Request cancellation of an activity (Requirement 11.8), mirroring v1.31.0's
-    /// `handleCancellationRequested` (`chasm/lib/activity/activity.go:395-440`):
-    /// - already `CANCEL_REQUESTED`: a different `request_id` is `FailedPrecondition`
-    ///   ("cancellation already requested with request ID `<id>`"); the same id is an
-    ///   idempotent no-op.
-    /// - otherwise mark cancel-requested (storing request_id/reason); and if the
-    ///   activity was still `SCHEDULED` (no worker holds it), cancel it immediately
-    ///   (Scheduled → CancelRequested → Canceled).
+    /// Request cancellation of an activity (Requirement 11.8), deciding as
+    /// `handleCancellationRequested` does
+    /// (`chasm/lib/activity/activity.go:947-999 @ v1.32.0`):
     ///
-    /// The status read and the transition are two commits, not one: a benign
-    /// TOCTOU window the single-client conformance path never exercises. The
-    /// dedup/immediate-cancel decision is correctness-critical and cited above.
+    /// - The request the activity already recorded succeeds again, whatever the
+    ///   activity's status is by now. A client repeats a call whose answer it never
+    ///   got, and the activity can close in between.
+    /// - Any other request is `FailedPrecondition` on a closed activity, and on one
+    ///   whose cancellation was requested before. An empty `request_id` names no
+    ///   request, so it is never taken for a repeat of one with an ID.
+    /// - Otherwise the request is recorded. An activity that no worker holds closes
+    ///   in the same commit, with the request's reason as the canceled details.
     pub async fn request_cancel(
         &self,
         key: ExecutionKey,
@@ -1009,43 +1010,58 @@ impl ActivityBridge {
         request_id: String,
         reason: String,
     ) -> EdgeResult<()> {
-        self.ensure_enabled()?;
-        let description = self.describe(key.clone()).await?;
-        if description.status == ActivityStatus::CancelRequested {
-            if description.cancel_request_id != request_id {
-                return Err(EdgeError::FailedPrecondition(format!(
+        self.client_command(&key, |activity, ctx| {
+            let state = activity
+                .activity_state()
+                .ok_or(ChasmError::ExecutionNotFound)?;
+            let status = state.status();
+            let requested = status == ActivityStatus::CancelRequested;
+            // Release 0.9.1 recorded the request and closed the activity in two
+            // commits. If the second one failed, no worker can pick the activity up
+            // any more, and the client's repeat is what closes it.
+            let half_canceled = requested && state.started_time_nanos == 0;
+            // That release also recorded requests without an ID. No client can name
+            // such a request again, so any later one stands for it.
+            let nameless = requested && state.cancel_request_id.is_empty();
+            if nameless || (!request_id.is_empty() && state.cancel_request_id == request_id) {
+                if !half_canceled {
+                    return Ok(None);
+                }
+            } else if status.is_terminal() {
+                // The variants carry the names that v1.32.0's enum prints.
+                return Err(ChasmError::FailedPrecondition(format!(
+                    "activity is in terminal state {status:?}"
+                )));
+            } else if requested {
+                return Err(ChasmError::FailedPrecondition(format!(
                     "cancellation already requested with request ID {}",
-                    description.cancel_request_id
+                    state.cancel_request_id
                 )));
             }
-            return Ok(());
-        }
-        let was_scheduled = description.status == ActivityStatus::Scheduled;
-        self.apply_event(
-            key.clone(),
-            ActivityEvent::CancelRequested {
-                identity,
-                request_id,
-                reason,
-            },
-        )
-        .await?;
-        if was_scheduled {
-            self.apply_event(
-                key,
-                ActivityEvent::Canceled {
-                    details: Vec::new(),
+            activity.apply(
+                ActivityEvent::CancelRequested {
+                    identity: identity.clone(),
+                    request_id: request_id.clone(),
+                    reason: reason.clone(),
                 },
-            )
-            .await?;
-        }
+                ctx,
+            )?;
+            if status == ActivityStatus::Scheduled || half_canceled {
+                let details = text_details(&reason);
+                activity.apply(ActivityEvent::Canceled { details }, ctx)?;
+            }
+            Ok(Some(()))
+        })
+        .await?;
         Ok(())
     }
 
-    /// Terminate an activity (Requirement 11.8), mirroring v1.31.0's `Terminate`
-    /// (`chasm/lib/activity/activity.go:359-381`): an already-`TERMINATED` activity
-    /// with a different `request_id` is `FailedPrecondition` ("already terminated
-    /// with request ID `<id>`"); the same id is an idempotent no-op.
+    /// Terminate an activity (Requirement 11.8), deciding as `Terminate` does
+    /// (`chasm/lib/activity/activity.go:694-720 @ v1.32.0`): the request that
+    /// terminated the activity succeeds again, and any other request on a closed
+    /// activity is `FailedPrecondition`. Only a termination is compared by its ID.
+    /// An activity closed in another way gives the state machine's own refusal
+    /// (`chasm/statemachine.go:14,71 @ v1.32.0`).
     pub async fn terminate(
         &self,
         key: ExecutionKey,
@@ -1053,26 +1069,50 @@ impl ActivityBridge {
         request_id: String,
         identity: String,
     ) -> EdgeResult<()> {
-        self.ensure_enabled()?;
-        let description = self.describe(key.clone()).await?;
-        if description.status == ActivityStatus::Terminated {
-            if description.terminate_request_id != request_id {
-                return Err(EdgeError::FailedPrecondition(format!(
-                    "already terminated with request ID {}",
-                    description.terminate_request_id
-                )));
-            }
-            return Ok(());
+        let terminated = self
+            .client_command(&key, |activity, ctx| {
+                let state = activity
+                    .activity_state()
+                    .ok_or(ChasmError::ExecutionNotFound)?;
+                let status = state.status();
+                if status == ActivityStatus::Terminated {
+                    if state.terminate_request_id == request_id {
+                        return Ok(None);
+                    }
+                    return Err(ChasmError::FailedPrecondition(format!(
+                        "already terminated with request ID {}",
+                        state.terminate_request_id
+                    )));
+                }
+                if status.is_terminal() {
+                    return Err(ChasmError::FailedPrecondition(format!(
+                        "invalid transition from {status:?}"
+                    )));
+                }
+                let labels = (state.task_queue.clone(), state.activity_type.clone());
+                activity.apply(
+                    ActivityEvent::Terminated {
+                        reason: reason.clone(),
+                        identity: identity.clone(),
+                        request_id: request_id.clone(),
+                    },
+                    ctx,
+                )?;
+                Ok(Some(labels))
+            })
+            .await?;
+        self.record_terminated(&key, terminated).await;
+        Ok(())
+    }
+
+    /// Count a committed termination, given the activity's task queue and type.
+    async fn record_terminated(&self, key: &ExecutionKey, terminated: Option<(String, String)>) {
+        if let Some((queue, activity)) = terminated
+            && let Some(namespace) = self.metric_namespace(key).await
+        {
+            tokeira_runtime::ActivityMetrics::standalone(&namespace, &queue, &activity)
+                .terminated();
         }
-        self.apply_event(
-            key,
-            ActivityEvent::Terminated {
-                reason,
-                identity,
-                request_id,
-            },
-        )
-        .await
     }
 
     /// Resolve the current run for `activity_id` in `namespace_id` — the run a bare-id
@@ -1093,16 +1133,47 @@ impl ActivityBridge {
             .map(|current| current.run_id))
     }
 
-    /// Delete an activity execution's node subtree (Requirement 11.8).
+    /// Delete an activity execution's node subtree (Requirement 11.8). A missing
+    /// activity is `NotFound`. An open one is terminated first, so whoever waits for
+    /// it gets its outcome or `NotFound` (`chasm/lib/activity/handler.go:296-317`,
+    /// `service/history/chasm_engine.go:583-611 @ v1.32.0`).
+    ///
+    /// v1.32.0 commits the termination together with a task that deletes later.
+    /// Here they are two commits. If the second one fails, so does the call, and its
+    /// repeat finds a closed activity and deletes it.
     pub async fn delete(&self, key: ExecutionKey) -> EdgeResult<()> {
-        self.ensure_enabled()?;
-        // A missing activity is a NotFound, not a silent no-op: confirm the activity
-        // exists before deleting so DeleteActivityExecution mirrors v1.31.0
-        // (`chasm/lib/activity/frontend.go @ v1.31.0`).
-        self.engine
-            .read_component(&key)
-            .await
-            .map_err(|e| map_activity_not_found(e, &key))?;
+        // The commit also makes the first attempt at each completion callback before
+        // it returns. A callback that would need a second attempt is lost with the
+        // activity, as it is when v1.32.0's delete task runs before the retry. A
+        // repeated delete doesn't wait for the first one's attempts, so a callback
+        // that was never tried can go with the activity too.
+        let terminated = self
+            .client_command(&key, |activity, ctx| {
+                let state = activity
+                    .activity_state()
+                    .ok_or(ChasmError::ExecutionNotFound)?;
+                if state.status().is_terminal() {
+                    return Ok(None);
+                }
+                let labels = (state.task_queue.clone(), state.activity_type.clone());
+                activity.apply(
+                    ActivityEvent::Terminated {
+                        reason: "Delete activity execution".to_owned(),
+                        identity: String::new(),
+                        request_id: String::new(),
+                    },
+                    ctx,
+                )?;
+                Ok(Some(labels))
+            })
+            .await?;
+        if terminated.is_some() {
+            self.record_terminated(&key, terminated).await;
+            // The commit woke the calls that poll this activity. Let them begin to read
+            // its outcome before the delete begins. A poll that still comes too late
+            // gets `NotFound` at once, as it does when v1.32.0's delete task wins.
+            tokio::task::yield_now().await;
+        }
         self.engine
             .delete_execution(&key)
             .await
@@ -1787,6 +1858,35 @@ impl ActivityBridge {
         }
     }
 
+    /// Decide a client's command on the live state and apply it in one fenced
+    /// commit. `None` answers the call without a commit.
+    async fn client_command<R>(
+        &self,
+        key: &ExecutionKey,
+        decide: impl Fn(
+            &mut ActivityExecution,
+            &mut dyn tokeira_chasm::MutableContext,
+        ) -> Result<Option<R>, ChasmError>,
+    ) -> EdgeResult<Option<R>> {
+        self.ensure_enabled()?;
+        let reference = self.activity_ref(key.clone());
+        let typed = TypedEngine::<ActivityExecution>::new(self.engine.clone());
+        let mut result = typed.update_if(&reference, &decide).await;
+        if matches!(result, Err(ChasmError::ExecutionClosed)) {
+            // The activity closed after the read, and the engine refuses the write
+            // before it compares versions. The closed state holds the answer, and it
+            // no longer changes, so deciding once more is enough.
+            result = typed.update_if(&reference, &decide).await;
+        }
+        let applied = result.map_err(|error| map_activity_not_found(error, key))?;
+        Ok(applied.map(|(returned, committed)| {
+            if committed.closed {
+                self.forget_dispatch(key);
+            }
+            returned
+        }))
+    }
+
     /// Drive one activity event through a fenced transition.
     async fn apply_event(&self, key: ExecutionKey, event: ActivityEvent) -> EdgeResult<()> {
         self.ensure_enabled()?;
@@ -1794,22 +1894,12 @@ impl ActivityBridge {
         let typed = TypedEngine::<ActivityExecution>::new(self.engine.clone());
         // `update` reads the live state by execution key; the closure is the only
         // place the event is applied, and it may re-run on a fenced conflict.
-        let (termination, committed) = typed
+        let ((), committed) = typed
             .update(&reference, move |activity, ctx| {
-                activity.apply(event.clone(), ctx)?;
-                Ok(activity
-                    .activity_state()
-                    .filter(|_| matches!(event, ActivityEvent::Terminated { .. }))
-                    .map(|state| (state.task_queue.clone(), state.activity_type.clone())))
+                activity.apply(event.clone(), ctx)
             })
             .await
             .map_err(map_chasm_err)?;
-        if let Some((queue, activity)) = termination
-            && let Some(namespace) = self.metric_namespace(&reference.execution_key).await
-        {
-            tokeira_runtime::ActivityMetrics::standalone(&namespace, &queue, &activity)
-                .terminated();
-        }
         if committed.closed {
             self.forget_dispatch(&reference.execution_key);
         }
@@ -2210,6 +2300,34 @@ fn description_from(
         last_attempt_complete_time_nanos: state.last_attempt_complete_time_nanos,
         current_retry_interval_nanos: state.current_retry_interval_nanos,
     })
+}
+
+/// Encode a client's text as the one payload that `payload.EncodeString` makes
+/// (`common/payload/payload.go:20-24 @ v1.32.0`), so an SDK decodes it as a string.
+/// Go's JSON also escapes the characters that serde_json leaves alone below
+/// (`encoding/json/encode.go` in Go 1.26.8), and the outcome must be the same bytes.
+/// Empty text still gives a payload.
+fn text_details(text: &str) -> Vec<u8> {
+    let mut data = serde_json::Value::from(text).to_string();
+    for (plain, escaped) in [
+        ('&', "\\u0026"),
+        ('<', "\\u003c"),
+        ('>', "\\u003e"),
+        ('\u{2028}', "\\u2028"),
+        ('\u{2029}', "\\u2029"),
+    ] {
+        if data.contains(plain) {
+            data = data.replace(plain, escaped);
+        }
+    }
+    Payloads {
+        payloads: vec![Payload {
+            metadata: [("encoding".to_owned(), b"json/plain".to_vec())].into(),
+            data: data.into_bytes(),
+            ..Default::default()
+        }],
+    }
+    .encode_to_vec()
 }
 
 /// Both by-ID and polled tokens refer to the activity by business ID. CHASM
@@ -3481,8 +3599,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_while_scheduled_is_immediate() {
         // A cancel on a still-SCHEDULED activity (no worker holds it) drives it
-        // straight to CANCELED (`handleCancellationRequested` immediate-cancel,
-        // activity.go:413-430 @ v1.31.0; standalone_activity_test.go:1627).
+        // straight to CANCELED (chasm/lib/activity/activity.go:979-997 @ v1.32.0).
         let bridge = bridge(true);
         let req = start_request();
         let key = key_of(&req);
@@ -3505,9 +3622,9 @@ mod tests {
     #[tokio::test]
     async fn cancel_request_id_dedup() {
         // Repeated cancel: same request_id is an idempotent no-op; a different one is
-        // FailedPrecondition (activity.go:402-409 @ v1.31.0;
-        // standalone_activity_test.go:1345). Poll to Started so the first cancel marks
-        // CANCEL_REQUESTED rather than cancelling immediately.
+        // FailedPrecondition (chasm/lib/activity/activity.go:954-967 @ v1.32.0). Poll to
+        // Started so the first cancel marks CANCEL_REQUESTED rather than cancelling
+        // immediately.
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
@@ -3556,8 +3673,7 @@ mod tests {
     #[tokio::test]
     async fn terminate_request_id_dedup() {
         // Repeated terminate: same request_id is an idempotent no-op; a different one
-        // is FailedPrecondition (activity.go:359-370 @ v1.31.0;
-        // standalone_activity_test.go:1983).
+        // is FailedPrecondition (chasm/lib/activity/activity.go:698-709 @ v1.32.0).
         let bridge = bridge(true);
         let req = start_request();
         let key = key_of(&req);

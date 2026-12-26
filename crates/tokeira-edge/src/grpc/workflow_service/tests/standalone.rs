@@ -1,5 +1,6 @@
 //! Standalone wire contracts under a fixed CHASM clock, including delayed pickup and retry.
 
+mod cancellation;
 mod current_run;
 mod operators;
 mod shared_poll;

@@ -86,18 +86,20 @@ async fn component_started_activity_is_listed_by_attribute_and_describes_metadat
         )]
         .into(),
     };
+    // Both at their limits, 400 and 20,000 encoded bytes
+    // (chasm/lib/activity/validator.go:416-432 @ v1.32.0).
     let metadata = UserMetadata {
         summary: Some(Payload {
-            data: b"component activity".to_vec(),
+            data: vec![b'x'; 397],
             ..Default::default()
         }),
-        // One byte over `limit.userMetadataDetailsSize`'s default, which v1.31.0
-        // defines but never reads (`common/dynamicconfig/constants.go:3171-3175`).
         details: Some(Payload {
-            data: vec![b'x'; 20_001],
+            data: vec![b'x'; 19_996],
             ..Default::default()
         }),
     };
+    assert_eq!(metadata.summary.as_ref().unwrap().encoded_len(), 400);
+    assert_eq!(metadata.details.as_ref().unwrap().encoded_len(), 20_000);
     let request = StartActivityTask {
         activity_id: "child".into(),
         activity_type: "ChildActivity".into(),

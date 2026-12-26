@@ -443,6 +443,17 @@ activity. ActivityId=a1 ActivityType=t1".
    start SHALL answer `INVALID_ARGUMENT` "completion callbacks are not enabled for
    this namespace" (`frontend.go:417-419`) instead of dropping them. The check runs
    after the checks of criteria 3 and 4 (`frontend.go:406-419`).
+6. WHEN a component of the engine starts an activity, THE limits, texts and order of
+   criteria 3 and 4 SHALL apply as for a client, because `1.32.0` checks both kinds
+   of start with the same function. A start over a limit SHALL fail for good: the
+   component gets the text of criterion 3 as a failure that isn't retried.
+   - Example: a component starts `child` with a summary of 401 encoded bytes. No
+     activity `child` exists afterwards, and the component gets
+     "user_metadata.summary exceeds size limit. Length=401 Limit=400".
+   - Exception: Tokeira `0.9.1` didn't check these starts, and an engine that takes
+     over a component repeats its pending starts. WHEN the current run of the activity
+     is the one that this start created, THE repeated start SHALL leave it alone, and
+     the component SHALL get the activity's own outcome.
 
 ### Requirement 5: Operator RPCs refuse a standalone activity
 
@@ -955,10 +966,12 @@ and the links contributed by each request, so I can trace related work.
    - Example: with `chasm.maxLinksPerComponent = 2`, creating an activity with
      three links returns "cannot attach more than 2 links to an activity (0 links already attached)".
 
-### Requirement 18: Standalone worker replies by ID and cancellation
+### Requirement 18: Standalone worker replies by ID, cancellation, termination and deletion
 
 **User Story:** As a worker, I want a reply addressed by activity id to apply to the
-current attempt and a stale worker token to remain fenced.
+current attempt and a stale worker token to remain fenced. As a client, I want to
+repeat a cancel or terminate call whose answer I lost, and to learn whether the
+activity did what I asked.
 
 #### Acceptance Criteria
 
@@ -991,6 +1004,71 @@ current attempt and a stale worker token to remain fenced.
    `service/history/consts/const.go:49 @ v1.32.0`).
    - Example: a worker polls and immediately reports cancellation. The attempt
      remains started and can still complete.
+4. WHEN `RequestCancelActivityExecution` or `TerminateActivityExecution` carries no
+   `request_id`, THE server SHALL make a new one for that call and keep it with the
+   activity. Two calls without an ID are therefore two requests
+   (`chasm/lib/activity/validator.go:450,685,812-821 @ v1.32.0`). Both calls SHALL
+   check the activity ID, the request ID, the identity, the run ID and the reason, in
+   this order (`validator.go:434-479,669-714 @ v1.32.0`).
+   - Example: two cancel calls without an ID reach a running activity. The second
+     gets "cancellation already requested with request ID <the first call's ID>".
+5. WHEN a cancel request arrives, THE server SHALL give the first answer that fits
+   (`chasm/lib/activity/activity.go:954-967 @ v1.32.0`):
+   1. The activity has recorded a cancel request with this ID: success, and nothing
+      changes. This holds after the activity has closed, in any status.
+   2. The activity is closed: `FAILED_PRECONDITION` "activity is in terminal state
+      <status>". The status is one of `Completed`, `Failed`, `Canceled`, `Terminated`
+      and `TimedOut` (`activity_state.pb.go:121-153 @ v1.32.0`).
+   3. The activity has recorded a cancel request with another ID:
+      `FAILED_PRECONDITION` "cancellation already requested with request ID <id>".
+   4. Otherwise the activity records the request and its ID.
+   - Example: a client cancels `ship` with ID `a`, the worker acknowledges, and the
+     client repeats the call because it lost the answer. ID `a` succeeds. ID `b` gets
+     "activity is in terminal state Canceled".
+6. WHEN no worker holds the activity at a cancel request, THE activity SHALL close as
+   canceled in the same transition, with one detail: the request's reason as a JSON
+   string, in a payload with encoding `json/plain`. An empty reason gives `""`.
+   Describe, Poll, the completion that a waiting Nexus operation gets and the outcome
+   that a component gets SHALL carry this detail
+   (`chasm/lib/activity/activity.go:979-997`, `chasm/lib/activity/statemachine.go:355-383`,
+   `common/payload/payload.go:20-24 @ v1.32.0`).
+   - Example: a client cancels `ship` before a worker takes it, with the reason
+     `wrong order`. The outcome is "Activity canceled" with the detail
+     `"wrong order"`.
+7. WHEN a terminate request arrives at a terminated activity, THE server SHALL answer
+   success for the ID that terminated it, and otherwise `FAILED_PRECONDITION`
+   "already terminated with request ID <id>". WHEN the activity is closed in another
+   way, THE answer SHALL be `FAILED_PRECONDITION` "invalid transition from <status>"
+   (`chasm/lib/activity/activity.go:694-720`, `chasm/statemachine.go:14,71 @ v1.32.0`).
+   - Example: terminating a completed activity gets "invalid transition from
+     Completed", and the result stays.
+8. WHEN an activity closes while a cancel or terminate request is being decided, THE
+   request SHALL get the answer for the closed activity.
+9. WHERE Tokeira `0.9.1` stored a cancel request and stopped before it closed the
+   activity, no worker can take the activity any more. WHEN the same request is
+   repeated, THE server SHALL close the activity as criterion 6 says. `0.9.1` also
+   stored cancel requests without an ID. While such an activity isn't closed, THE
+   server SHALL take any cancel request for a repeat of the stored one. An activity
+   that `0.9.1` canceled without a worker SHALL keep its outcome without a detail.
+10. WHEN `DeleteActivityExecution` names an activity that is not closed, THE server
+    SHALL terminate it before it deletes it, with the reason "Delete activity
+    execution", no identity and no request ID, and count one termination. THE server
+    SHALL make one attempt to deliver this outcome to each Nexus operation and
+    component that waits for the activity, and then delete it. A closed activity is
+    only deleted, so a delete that is repeated while the first one still delivers can
+    lose a callback that was never tried
+    (`chasm/lib/activity/handler.go:296-317`,
+    `service/history/chasm_engine.go:583-624`,
+    `chasm/lib/activity/statemachine.go:296-319 @ v1.32.0`).
+    - Example: a caller polls `ship` for its outcome and an operator deletes `ship`.
+      The caller gets a terminated failure with the message "Delete activity
+      execution", or `NOT_FOUND` if it reads `ship` too late.
+11. WHEN an activity is deleted while a call waits for it to change on the same
+    server, THE call SHALL end at once: with the outcome if it reads the activity
+    before it is gone, and otherwise with `NOT_FOUND`
+    (`service/history/chasm_engine.go:707-746 @ v1.32.0`). A call that waits on
+    another server gets an answer without an outcome at its deadline, and `NOT_FOUND`
+    when it is repeated.
 
 ### Requirement 19: Standalone activity metrics
 

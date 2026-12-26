@@ -286,11 +286,12 @@ pub struct ActivityState {
     /// when no heartbeat details were captured.
     #[prost(bytes = "vec", tag = "25")]
     pub last_heartbeat_details: Vec<u8>,
-    /// The `request_id` of the cancel request that drove the activity into
-    /// `CANCEL_REQUESTED` (`ActivityCancelState.request_id`, `activity.go:290 @
-    /// v1.31.0`). A second `RequestCancelActivityExecution` with a different
-    /// request_id is `FailedPrecondition`; the same id is an idempotent no-op
-    /// (`activity.go:402-409`). Empty until a cancel is requested.
+    /// The `request_id` of the cancel request that the activity recorded
+    /// (`ActivityCancelState.request_id`). It is kept when the activity closes, so
+    /// the same request still succeeds then, where any other is
+    /// `FailedPrecondition` (`chasm/lib/activity/activity.go:947-967 @ v1.32.0`).
+    /// Empty until a cancel is requested, and after one that release 0.9.1 took
+    /// without an id.
     #[prost(string, tag = "26")]
     pub cancel_request_id: String,
     /// The cancel request's reason, echoed on `info.canceled_reason`
@@ -342,7 +343,10 @@ pub struct ActivityState {
     /// `CanceledFailureInfo.identity` (`statemachine.go @ v1.31.0`).
     #[prost(string, tag = "34")]
     pub cancel_identity: String,
-    /// Encoded `Payloads` supplied when the worker acknowledged cancellation.
+    /// Encoded `Payloads` of the canceled outcome: what the worker sent with its
+    /// acknowledgement, or the cancel request's reason where the request itself
+    /// closed the activity (`chasm/lib/activity/activity.go:979-997 @ v1.32.0`).
+    /// Release 0.9.1 left them empty in the second case.
     #[prost(bytes = "vec", tag = "35")]
     pub canceled_details: Vec<u8>,
     /// Identity of the client that terminated the activity, surfaced through the

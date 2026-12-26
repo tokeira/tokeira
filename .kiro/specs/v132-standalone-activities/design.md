@@ -342,6 +342,30 @@ The property test and the three verification tasks of
 - For by-ID replies use the current attempt. Preserve the attempt fence on
   polled tokens and allow completion before pickup only by ID. Validate the
   cancel request before accepting a cancellation. See Requirement 18.
+- Decide a cancel or terminate request inside the fenced update, from the state that
+  the update would change. An activity can close between the read and the write.
+  The engine then refuses the write, and the bridge decides once more on the closed
+  state. See Requirements 18.5–18.8.
+- Record a cancel request and, where no worker holds the activity, its close in one
+  update. The details are an encoded `Payloads`, as for a worker's cancellation, so
+  Describe, Poll and both kinds of completion need no second path. The payload is
+  written as Go's `encoding/json` writes a string: `<`, `>`, `&`, U+2028 and U+2029
+  are escaped. See Requirement 18.6.
+- Delete an open activity in two commits: the termination, then the removal. The first
+  attempt at each completion callback belongs to the first commit, so it is made before
+  the activity goes. A callback that would need a second attempt is lost, as it is when
+  `1.32.0` deletes before the retry. If the removal fails, so does the call, and its
+  repeat deletes the closed activity. The call takes one commit longer than the
+  delete of a closed activity, and waits for the first attempt at each callback, as a
+  terminate does. The attempts run one after another, and each request has 10 seconds
+  (`chasm/lib/callback/config.go:23-27 @ v1.32.0`). An address that doesn't answer
+  therefore holds the call for up to 10 seconds a callback. If its caller gives up
+  first, the activity stays closed, and the repeated call only deletes it, with the
+  callbacks that weren't tried yet. Neither time grows with stored data, and no other
+  execution waits. See Requirements 18.10 and 18.11.
+- Check a component's user metadata in the executor that starts the activity, after
+  decoding and before the search attributes. A refusal is permanent unless the
+  current run is the one that this start created. See Requirement 4.6.
 - Emit metrics once for the committed transition. A separate change to the
   conformance fork maps the real counter deltas and timer observations with
   their tags. The test overrides for link count and queue breakdown do not
@@ -385,6 +409,7 @@ A repeated scan of the same deadline adds nothing
 |---|---|---|
 | `tokeira_chasm_activity::ActivityState` | `#[prost(int64, optional, tag = "41")] start_delay_nanos`; optional tags 42–44 `sdk_name`, `sdk_version`, `retry_state`; `#[prost(bytes = "vec", optional, tag = "45")] attempt_failure_payload` | Additive prost fields; old rows decode as absent, and a record with no attempt failure reads its last failure from `failure_payload` as before |
 | `tokeira_chasm_activity::ActivityState` | Protobuf fields 46 (heartbeat total) and 47 (request id and repeated encoded links) | Absent fields read as zero and no links. Readers unaware of these fields skip them and drop them on rewrite. |
+| `tokeira_chasm_activity::ActivityState` | No new field for cancellation. Fields 26 (request id), 27 (reason) and 34 (identity) are as `0.9.1` writes them. Field 35 (canceled details) holds the reason where no worker held the activity. `0.9.1` leaves it empty there. | `0.9.1` reads field 35 as an encoded `Payloads` in every case, so it shows the reason too. |
 | Kernel activity record (`ActivityPauseInfo`) | `pause_request_id: String`, `#[serde(skip)]` | Positional layout unchanged; stored in a new state-extension section with a frozen payload layout; a run without the section reads `""` |
 | Edge and kernel `PauseActivityRequest` | `pause_request_id: String` | In-memory types only |
 | `ActivityExecutionSummary` | `execution_time: Option<OffsetDateTime>` | In-memory type only |

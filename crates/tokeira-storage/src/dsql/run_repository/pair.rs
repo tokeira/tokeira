@@ -118,10 +118,11 @@ impl DsqlRunRepository {
         );
         // This function must remain synchronous: an async function captures both
         // inline transitions before executing its first allocation. Keep both
-        // the traced body and the transaction executor behind allocation
-        // boundaries, so constructing/polling them does not stack their owned
-        // transitions in this future or in the runtime awaiting the pair.
-        let commit = Box::pin(async move {
+        // the traced body, which `measure_commit` boxes, and the transaction
+        // executor behind allocation boundaries, so constructing/polling them
+        // does not stack their owned transitions in this future or in the
+        // runtime awaiting the pair.
+        let commit = measure_commit(&self.signals, async move {
             validate_transition_pair(run_key, &closing, successor_run_key, &successor)?;
             let home = tokeira_types::execution_home_bundle(
                 closing.next_state.namespace_id.0.as_bytes(),

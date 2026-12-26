@@ -75,8 +75,8 @@ No Temporal behaviour is involved.
   an apply does it. This design decides the class each operation takes and the order in which an apply takes its
   locks and its connection (component 5).
 - **[load-driven-admission](../load-driven-admission/requirements.md)** reads the wait for a connection permit.
-  Class admission records every class's wait into the one measurement it reads. The start limit's rule is that
-  spec's to set (component 5).
+  Class admission records the waits of `commit` and `read` alone into the one measurement it reads, those given
+  up and those still going on included. The start limit's rule is that spec's to set (component 5).
 
 ### New dependencies
 
@@ -1020,16 +1020,16 @@ impl DsqlConnectionDirector {
   runs alone, assigns itself every shard. It renews one owner claim every 20 s, in `control`. With no other
   `control` operation ahead of it, that renewal has a connection by the time five have freed, so the turns
   cannot cost the process its claim. Losing the claim stops the whole process.
-- **The permit wait under one pool.** `ClassAdmission` records each admission's wait into `permit_wait` for
-  load-driven admission, near-zero waits included. With no reserves, an operation waits only when every
-  connection the node holds is in use. A rising permit wait therefore means the node's pool is spent and the
-  ledger has not yet given it more: the fleet has no room, the ledger is paused, or the node is at its process
-  limits.
-  - Every class records into that one measurement. While the pool is spent, a backlog of `projection` raises
-    it most, because `projection` waits longest, and the start limit can then refuse clients' starts for a wait
-    that no start shares: a start takes only `read` and `commit` connections (12.16).
-  - The limit's rule has a draft of its own. It must count only the waits that a client's start would share.
-    One pool lands first, because the waits the rule is set against are the waits under these turns.
+- **The permit wait under one pool.** `ClassAdmission` records the wait of each `commit` and each `read` into
+  `permit_wait` for load-driven admission, near-zero waits included. With no reserves, an operation waits only
+  when every connection the node holds is in use. A rising permit wait therefore means the node's pool is spent
+  and the ledger has not yet given it more: the fleet has no room, the ledger is paused, or the node is at its
+  process limits.
+  - A wait that is given up counts with the time it lasted, and one that still goes on counts with its time so
+    far. A pool that gives nobody a connection is seen that way.
+  - The other three classes record nothing there. A start takes only `read` and `commit` connections (12.16),
+    so a wait of `projection`, which waits longest while the pool is spent, says nothing about a start and
+    refuses none. The class metrics show those waits.
 - **One admission for each operation** (12.13). An operation that took a second admission while holding the
   first could wait forever on itself, so an operation that runs several statements runs them on the connection
   it holds. `acquire` checks it: in builds with debug assertions, which the tests are, it panics when the
@@ -1688,8 +1688,8 @@ SHALL apply, whatever allocations and releases come between them, and the count 
 
    - The gain is modest: 11 to 20% more for commits and reads, and about a tenth more shards.
    - The cost falls on visibility: under a flood of every class it catches up at about half the pace that equal
-     turns give it. While the start limit counts every class's wait, those longer waits can also make it refuse
-     starts.
+     turns give it. The start limit counts only the waits of `commit` and `read`, so those longer waits refuse
+     no start.
    - Recommended as written. Equal turns are a sound choice if visibility's lag matters more.
 9. **`control` takes one turn a round, not strict priority.** A renewal then waits for up to 4n + ⌈n/2⌉ freed
    connections instead of n, and a node keeps about 3.2 shards for each connection it frees a second. With

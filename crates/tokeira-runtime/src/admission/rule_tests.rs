@@ -1,21 +1,26 @@
-use std::{
-    collections::{BTreeMap, VecDeque},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 
 use metrics::with_local_recorder;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use proptest::prelude::*;
+use tokeira_observability::LatencyHistogram;
 
-use super::{Decision, SignalReading, StartCall, StartLimit, StartRefusedForLoad, burst};
+use super::{
+    Decision, SignalReading, StartCall, StartLimit, StartRefusedForLoad, burst,
+    signals::{ACTIVATION_WAIT, COMMIT_TIME, PERMIT_WAIT},
+    signals_tests::healthy_seconds,
+};
 use crate::metrics::{ADMISSION_STARTS_REFUSED_TOTAL, ADMISSION_STARTS_WOULD_REFUSE_TOTAL};
 
-pub(super) const SIGNALS: [&str; 4] = [
+const SIGNALS: [&str; 5] = [
     "scheduling_delay",
+    "activation_wait",
     "commit_time",
     "permit_wait",
     "commit_failures",
 ];
+
+type Readings = [SignalReading; SIGNALS.len()];
 
 fn within_target() -> impl Strategy<Value = (Option<f64>, f64)> {
     prop_oneof![
@@ -28,68 +33,78 @@ fn above_target() -> impl Strategy<Value = (Option<f64>, f64)> {
     (0.001f64..1.0, 1.001f64..10.0).prop_map(|(target, factor)| (Some(target * factor), target))
 }
 
-fn readings_from(pairs: [(Option<f64>, f64); 4]) -> [SignalReading; 4] {
-    let mut index = 0;
-    pairs.map(|(value, target)| {
-        let signal = SIGNALS[index];
-        index += 1;
-        SignalReading {
-            signal,
-            value,
-            target,
-        }
+/// The scheduling delay can have any value: it has no target.
+fn any_delay() -> impl Strategy<Value = Option<f64>> {
+    prop::option::of(0.0f64..10.0)
+}
+
+/// The scheduling delay's reading, and those of the load signals from their
+/// values and targets.
+fn readings_from(delay: Option<f64>, load: [(Option<f64>, f64); SIGNALS.len() - 1]) -> Readings {
+    let [slot, commit, connection, failures] = load.map(|(value, target)| (value, Some(target)));
+    let mut names = SIGNALS.into_iter();
+    [(delay, None), slot, commit, connection, failures].map(|(value, target)| SignalReading {
+        signal: names.next().expect("a name for each"),
+        value,
+        target,
     })
 }
 
-pub(super) fn healthy_readings() -> impl Strategy<Value = [SignalReading; 4]> {
-    prop::array::uniform4(within_target()).prop_map(readings_from)
+fn healthy_readings() -> impl Strategy<Value = Readings> {
+    (any_delay(), prop::array::uniform4(within_target()))
+        .prop_map(|(delay, load)| readings_from(delay, load))
 }
 
-pub(super) fn overloaded_readings() -> impl Strategy<Value = [SignalReading; 4]> {
+fn overloaded_readings() -> impl Strategy<Value = Readings> {
     (
+        any_delay(),
         prop::array::uniform4(prop_oneof![within_target(), above_target()]),
-        0usize..4,
+        0..SIGNALS.len() - 1,
         above_target(),
     )
-        .prop_map(|(mut pairs, over, reading)| {
-            pairs[over] = reading;
-            readings_from(pairs)
+        .prop_map(|(delay, mut load, over, reading)| {
+            load[over] = reading;
+            readings_from(delay, load)
         })
 }
 
-pub(super) fn any_readings() -> impl Strategy<Value = [SignalReading; 4]> {
+fn any_readings() -> impl Strategy<Value = Readings> {
     prop_oneof![healthy_readings(), overloaded_readings()]
 }
 
 fn overloaded(readings: &[SignalReading]) -> bool {
     readings
         .iter()
-        .any(|reading| reading.value.is_some_and(|value| value > reading.target))
+        .any(|reading| match (reading.value, reading.target) {
+            (Some(value), Some(target)) => value > target,
+            _ => false,
+        })
 }
 
-/// Mostly a second apart, sometimes at the same instant, sometimes late.
+/// Mostly a second apart, sometimes a moment after the last or late.
 fn tick_gap_ms() -> impl Strategy<Value = u64> {
     prop_oneof![
-        1 => Just(0u64),
-        16 => 800u64..=1_200,
-        2 => 5_000u64..=8_400,
+        1 => 0u64..=999,
+        16 => 1_000u64..=1_200,
+        3 => 1_200u64..=5_000,
     ]
 }
 
+/// Often around ten a second, where a limit starts to be worth setting.
 fn admitted() -> impl Strategy<Value = u64> {
-    prop_oneof![0u64..=5, 0u64..=30_000]
+    prop_oneof![0u64..=5, 5u64..=40, 0u64..=30_000]
 }
 
 #[derive(Clone, Debug)]
 struct TickInput {
     gap_ms: u64,
-    readings: [SignalReading; 4],
+    readings: Readings,
     admitted: u64,
     refused: u64,
 }
 
 fn tick_input(
-    readings: impl Strategy<Value = [SignalReading; 4]>,
+    readings: impl Strategy<Value = Readings>,
     refused: impl Strategy<Value = u64>,
 ) -> impl Strategy<Value = TickInput> {
     (tick_gap_ms(), readings, admitted(), refused).prop_map(
@@ -102,54 +117,109 @@ fn tick_input(
     )
 }
 
-/// Runs of quiet, overloaded, binding and mixed ticks, so sets, cuts, raises
-/// and the 60-tick reopen all occur.
+/// Runs of quiet, overloaded, binding and mixed ticks, so confirms, sets, cuts,
+/// raises and the 60-tick reopen all occur. Overloaded runs are often of 1 to 8
+/// ticks, on both sides of the five that set a limit.
 fn tick_sequence() -> impl Strategy<Value = Vec<TickInput>> {
     let quiet = prop_oneof![1usize..=70, 58usize..=70].prop_flat_map(|length| {
         prop::collection::vec(tick_input(healthy_readings(), Just(0u64)), length)
     });
-    let overloaded = prop::collection::vec(tick_input(overloaded_readings(), 0u64..=3), 1..=20);
-    let binding = prop::collection::vec(tick_input(healthy_readings(), 1u64..=3), 1..=40);
-    let mixed = prop::collection::vec(tick_input(any_readings(), 0u64..=3), 1..=40);
-    prop::collection::vec(prop_oneof![quiet, overloaded, binding, mixed], 1..=8)
-        .prop_map(|segments| segments.into_iter().flatten().collect())
+    let overloaded = prop_oneof![1usize..=8, 1usize..=30].prop_flat_map(|length| {
+        prop::collection::vec(tick_input(overloaded_readings(), 0u64..=3), length)
+    });
+    let binding = prop::collection::vec(tick_input(healthy_readings(), 1u64..=3), 1..=70);
+    let mixed = prop::collection::vec(tick_input(any_readings(), 0u64..=3), 1..=20);
+    prop::collection::vec(
+        prop_oneof![1 => quiet, 2 => overloaded, 1 => binding, 1 => mixed],
+        1..=8,
+    )
+    .prop_map(|segments| segments.into_iter().flatten().collect())
 }
 
-/// The rule table, written apart from the implementation, with time in whole
-/// milliseconds.
+/// One tick as an observer sees it: its starts, how long it took, and whether
+/// it was overloaded.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    admitted: u64,
+    length_ms: u64,
+    overloaded: bool,
+}
+
+/// Every tick so far, in order. The rates and runs that the rule must follow
+/// are worked out from it anew each time, in whole milliseconds.
+#[derive(Debug, Default)]
+struct Record {
+    ticks: Vec<Seen>,
+    now_ms: u64,
+}
+
+impl Record {
+    fn tick(&mut self, tick: &TickInput) {
+        self.now_ms += tick.gap_ms;
+        self.ticks.push(Seen {
+            admitted: tick.admitted,
+            length_ms: tick.gap_ms.max(1_000),
+            overloaded: overloaded(&tick.readings),
+        });
+    }
+
+    fn now(&self) -> Duration {
+        Duration::from_millis(self.now_ms)
+    }
+
+    fn window(&self) -> &[Seen] {
+        &self.ticks[self.ticks.len().saturating_sub(3)..]
+    }
+
+    fn admitted_rate(&self) -> f64 {
+        let starts: u64 = self.window().iter().map(|tick| tick.admitted).sum();
+        let took: u64 = self.window().iter().map(|tick| tick.length_ms).sum();
+        starts as f64 * 1_000.0 / took as f64
+    }
+
+    fn busiest_rate(&self) -> f64 {
+        self.window()
+            .iter()
+            .map(|tick| tick.admitted as f64 * 1_000.0 / tick.length_ms as f64)
+            .fold(0.0, f64::max)
+    }
+
+    /// How many of the latest ticks in a row were `overloaded`, or healthy.
+    fn run(&self, overloaded: bool) -> usize {
+        self.ticks
+            .iter()
+            .rev()
+            .take_while(|tick| tick.overloaded == overloaded)
+            .count()
+    }
+}
+
+/// The rule table, written apart from the implementation.
 #[derive(Debug, Default)]
 struct Model {
     limit: Option<f64>,
     last_cut_ms: u64,
     limit_at_last_cut: f64,
     quiet: u32,
-    admitted: VecDeque<u64>,
 }
 
 impl Model {
-    fn tick(
-        &mut self,
-        now_ms: u64,
-        readings: &[SignalReading],
-        admitted: u64,
-        refused: u64,
-    ) -> Decision {
-        self.admitted.push_back(admitted);
-        if self.admitted.len() > 3 {
-            self.admitted.pop_front();
-        }
-        let rate = self.admitted.iter().sum::<u64>() as f64 / 3.0;
+    fn tick(&mut self, record: &Record, refused: u64) -> Decision {
+        let overloaded = record.run(true) > 0;
+        let since_cut = record.now_ms - self.last_cut_ms;
         match self.limit {
-            None if overloaded(readings) => {
-                self.set(now_ms, f64::max(1.0, 0.9 * rate));
+            None if !overloaded => Decision::Open,
+            None if record.run(true) <= 4 => Decision::Confirm,
+            None if record.admitted_rate() < 10.0 => Decision::FewStarts,
+            None => {
+                self.set(record.now_ms, f64::max(10.0, 0.9 * record.busiest_rate()));
                 Decision::Set
             }
-            None => Decision::Open,
-            Some(limit) if overloaded(readings) => {
+            Some(limit) if overloaded => {
                 self.quiet = 0;
-                let cut = f64::max(1.0, f64::max(0.5 * limit, 0.9 * rate));
-                if now_ms - self.last_cut_ms >= 6_000 && cut < limit {
-                    self.set(now_ms, cut);
+                let cut = f64::max(0.5 * limit, 0.9 * record.admitted_rate()).max(10.0);
+                if since_cut >= 6_000 && cut < limit {
+                    self.set(record.now_ms, cut);
                     Decision::Cut
                 } else {
                     Decision::Hold
@@ -157,7 +227,7 @@ impl Model {
             }
             Some(limit) if refused >= 1 => {
                 self.quiet = 0;
-                let ramp = (now_ms - self.last_cut_ms).min(30_000) as f64 / 30_000.0;
+                let ramp = since_cut.min(30_000) as f64 / 30_000.0;
                 let step = self.limit_at_last_cut * (0.005 + 0.045 * ramp);
                 self.limit = Some(limit + f64::max(1.0, step));
                 Decision::Raise
@@ -183,50 +253,67 @@ impl Model {
     }
 }
 
-/// The model computes the ramp in milliseconds and the rule in `Duration`
-/// seconds, so a raised limit can differ in its last bits.
+fn same(actual: f64, expected: f64) -> bool {
+    (actual - expected).abs() <= 1e-9 * expected.max(1.0)
+}
+
+/// The model computes in milliseconds and the rule in `Duration` seconds, so a
+/// limit can differ in its last bits.
 fn same_limit(actual: Option<f64>, expected: Option<f64>) -> bool {
     match (actual, expected) {
         (None, None) => true,
-        (Some(actual), Some(expected)) => (actual - expected).abs() <= 1e-9 * expected.max(1.0),
+        (Some(actual), Some(expected)) => same(actual, expected),
         _ => false,
     }
 }
 
 #[derive(Clone, Debug)]
 pub(super) enum Event {
-    Admit {
-        gap: Duration,
-        call: StartCall,
-    },
-    Tick {
-        gap: Duration,
-        readings: [SignalReading; 4],
-    },
+    Admit { gap: Duration, call: StartCall },
+    Tick { gap: Duration, readings: Readings },
 }
 
-pub(super) fn start_call() -> impl Strategy<Value = StartCall> {
+fn start_call() -> impl Strategy<Value = StartCall> {
     prop::sample::select(StartCall::ALL.to_vec())
 }
 
 /// Starts a few milliseconds apart between ticks about a second apart, so a
-/// set limit is often binding.
+/// set limit is often binding. The readings come in runs, so that limits are
+/// set and an overload begins and ends.
 pub(super) fn events() -> impl Strategy<Value = Vec<Event>> {
-    let admit = (0u64..=20_000, start_call()).prop_map(|(micros, call)| Event::Admit {
-        gap: Duration::from_micros(micros),
-        call,
-    });
-    let tick = (tick_gap_ms(), any_readings()).prop_map(|(gap_ms, readings)| Event::Tick {
-        gap: Duration::from_millis(gap_ms),
-        readings,
-    });
-    prop::collection::vec(prop_oneof![12 => admit, 1 => tick], 0..=600)
+    let admit = (0u64..=20_000, start_call())
+        .prop_map(|(micros, call)| Event::Admit {
+            gap: Duration::from_micros(micros),
+            call,
+        })
+        .boxed();
+    let stretch = |readings: BoxedStrategy<Readings>, ticks: std::ops::RangeInclusive<usize>| {
+        let tick = (tick_gap_ms(), readings).prop_map(|(gap_ms, readings)| Event::Tick {
+            gap: Duration::from_millis(gap_ms),
+            readings,
+        });
+        let starts = prop::collection::vec(admit.clone(), 0..=30);
+        prop::collection::vec((starts, tick), ticks).prop_map(|ticks| {
+            ticks
+                .into_iter()
+                .flat_map(|(starts, tick)| starts.into_iter().chain([tick]))
+                .collect::<Vec<_>>()
+        })
+    };
+    let stretches = prop_oneof![
+        3 => stretch(overloaded_readings().boxed(), 1..=12),
+        2 => stretch(healthy_readings().boxed(), 1..=20),
+        1 => stretch(healthy_readings().boxed(), 60..=64),
+        1 => stretch(any_readings().boxed(), 1..=12),
+    ];
+    prop::collection::vec(stretches, 0..=5)
+        .prop_map(|stretches| stretches.into_iter().flatten().collect())
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Outcome {
+enum Outcome {
     Admit(StartCall, Result<(), StartRefusedForLoad>),
-    Tick(Decision, Option<f64>),
+    Tick(Decision, Option<f64>, bool),
 }
 
 fn run(limit: &StartLimit, events: &[Event]) -> Vec<Outcome> {
@@ -240,7 +327,8 @@ fn run(limit: &StartLimit, events: &[Event]) -> Vec<Outcome> {
             }
             Event::Tick { gap, readings } => {
                 now += *gap;
-                Outcome::Tick(limit.tick_at(now, readings), limit.limit())
+                let decision = limit.tick_at(now, readings);
+                Outcome::Tick(decision, limit.limit(), limit.is_overloaded())
             }
         })
         .collect()
@@ -268,6 +356,24 @@ fn counters_by_call(recorder: &DebuggingRecorder, name: &str) -> BTreeMap<String
         .collect()
 }
 
+/// Starts with no more than ten in any one second, as close together as that
+/// allows wherever a gap is zero.
+fn at_most_ten_a_second() -> impl Strategy<Value = Vec<Duration>> {
+    let gap = prop_oneof![4 => Just(0u64), 1 => 0u64..=400_000];
+    prop::collection::vec(gap, 1..=400).prop_map(|gaps| {
+        let mut starts: Vec<Duration> = Vec::with_capacity(gaps.len());
+        let mut last = Duration::ZERO;
+        for gap in gaps {
+            last += Duration::from_micros(gap);
+            if let Some(tenth_before) = starts.len().checked_sub(10) {
+                last = last.max(starts[tenth_before] + Duration::from_secs(1));
+            }
+            starts.push(last);
+        }
+        starts
+    })
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -275,14 +381,13 @@ proptest! {
     #[test]
     fn the_rule_matches_its_reference_model(ticks in tick_sequence()) {
         let limit = StartLimit::new(true);
+        let mut record = Record::default();
         let mut model = Model::default();
-        let mut now_ms = 0u64;
         for tick in &ticks {
-            now_ms += tick.gap_ms;
+            record.tick(tick);
             limit.add_counts_for_test(tick.admitted, tick.refused);
-            let decision = limit.tick_at(Duration::from_millis(now_ms), &tick.readings);
-            let expected = model.tick(now_ms, &tick.readings, tick.admitted, tick.refused);
-            prop_assert_eq!(decision, expected);
+            let decision = limit.tick_at(record.now(), &tick.readings);
+            prop_assert_eq!(decision, model.tick(&record, tick.refused));
             prop_assert!(
                 same_limit(limit.limit(), model.limit),
                 "limit {:?}, model {:?}",
@@ -296,26 +401,37 @@ proptest! {
     #[test]
     fn the_rules_safety_bounds_hold(ticks in tick_sequence()) {
         let limit = StartLimit::new(true);
-        let mut now = Duration::ZERO;
+        let mut record = Record::default();
         let mut last_cut: Option<Duration> = None;
         for tick in &ticks {
-            now += Duration::from_millis(tick.gap_ms);
+            record.tick(tick);
             limit.add_counts_for_test(tick.admitted, tick.refused);
+            let now = record.now();
             let before = limit.limit();
             let decision = limit.tick_at(now, &tick.readings);
             let after = limit.limit();
             let overloaded = overloaded(&tick.readings);
             if let Some(after) = after {
-                prop_assert!(after >= 1.0, "limit {after} below the floor");
+                prop_assert!(after >= 10.0, "limit {after} below ten starts a second");
             }
             match decision {
                 Decision::Open => {
                     prop_assert!(before.is_none() && after.is_none() && !overloaded);
                 }
-                Decision::Set => prop_assert!(before.is_none() && after.is_some()),
+                Decision::Confirm | Decision::FewStarts => {
+                    prop_assert!(before.is_none() && after.is_none() && overloaded);
+                }
+                Decision::Set => {
+                    prop_assert!(before.is_none() && overloaded);
+                    prop_assert!(record.run(true) >= 5, "set after {} ticks", record.run(true));
+                    prop_assert!(record.admitted_rate() >= 10.0 - 1e-9);
+                    let expected = f64::max(10.0, 0.9 * record.busiest_rate());
+                    prop_assert!(same(after.expect("set"), expected), "{after:?} not {expected}");
+                }
                 Decision::Cut => {
                     let (before, after) = (before.expect("cut a set limit"), after.expect("cut"));
                     let since = now - last_cut.expect("a cut follows a set");
+                    prop_assert!(overloaded);
                     prop_assert!(since >= Duration::from_secs(6), "cut {since:?} after the last");
                     prop_assert!(after < before, "cut {before} to {after}");
                     prop_assert!(after >= 0.5 * before, "cut {before} to {after}");
@@ -325,17 +441,33 @@ proptest! {
                     prop_assert!(!overloaded && tick.refused >= 1);
                     prop_assert!(after > before);
                 }
-                Decision::Reopen => prop_assert!(before.is_some() && after.is_none()),
-            }
-            if overloaded {
-                prop_assert!(
-                    !matches!(decision, Decision::Open | Decision::Raise | Decision::Reopen),
-                    "{decision:?} on an overloaded tick"
-                );
+                Decision::Reopen => {
+                    prop_assert!(before.is_some() && after.is_none() && !overloaded);
+                }
             }
             if matches!(decision, Decision::Set | Decision::Cut) {
                 last_cut = Some(now);
             }
+        }
+    }
+
+    // Feature: load-driven-admission, Property 15: The overloaded state follows the ticks
+    #[test]
+    fn the_overloaded_state_follows_the_ticks(refuse in any::<bool>(), ticks in tick_sequence()) {
+        let limit = StartLimit::new(refuse);
+        let mut record = Record::default();
+        let mut expected = false;
+        for tick in &ticks {
+            record.tick(tick);
+            limit.add_counts_for_test(tick.admitted, tick.refused);
+            limit.tick_at(record.now(), &tick.readings);
+            if record.run(true) == 5 {
+                expected = true;
+            } else if limit.limit().is_none() && record.run(false) >= 60 {
+                expected = false;
+            }
+            prop_assert_eq!(limit.is_overloaded(), expected);
+            prop_assert!(expected || limit.limit().is_none());
         }
     }
 
@@ -350,36 +482,20 @@ proptest! {
     ) {
         let limit = StartLimit::new(refuse);
         let mut now = Duration::ZERO;
-        let mut admitted = 0u64;
-        for (index, group) in groups.iter().enumerate() {
+        for group in &groups {
             for (gap_ms, call) in group {
                 now += Duration::from_millis(*gap_ms);
                 prop_assert_eq!(limit.admit_at(now, *call), Ok(()));
-                admitted += 1;
             }
-            // Every start counts as admitted: an overloaded tick after them
-            // sets the limit from all of them.
-            let last = index + 1 == groups.len();
-            let readings = if last {
-                [SignalReading { signal: SIGNALS[0], value: Some(1.0), target: 0.5 }]
-            } else {
-                [SignalReading { signal: SIGNALS[0], value: Some(0.5), target: 1.0 }]
-            };
-            let decision = limit.tick_at(now, &readings);
-            if last {
-                prop_assert_eq!(decision, Decision::Set);
-                let expected = f64::max(1.0, 0.9 * admitted as f64 / 3.0);
-                prop_assert!(same_limit(limit.limit(), Some(expected)));
-            } else {
-                prop_assert_eq!(decision, Decision::Open);
-            }
+            prop_assert_eq!(limit.counts_since_tick_for_test(), (group.len() as u64, 0));
+            prop_assert_eq!(limit.tick_at(now, &healthy_reading()), Decision::Open);
         }
     }
 
-    // Feature: load-driven-admission, Property 4: The bucket admits at the limit, with a tenth-of-a-second burst
+    // Feature: load-driven-admission, Property 4: The bucket admits at the limit, with a bounded burst
     #[test]
     fn the_bucket_admits_no_more_than_the_limit_and_its_burst(
-        rate in 1.0f64..5_000.0,
+        rate in 10.0f64..5_000.0,
         interval_ms in 50u64..=2_000,
         offsets in prop::collection::vec(
             prop_oneof![0.0f64..=1.0, (0u32..=10).prop_map(|tenth| f64::from(tenth) / 10.0)],
@@ -400,16 +516,17 @@ proptest! {
         // long: each call returns as it is made.
         let admitted = times.iter().filter(|now| limit.admit_at(**now, call).is_ok()).count();
         let span = times.last().map_or(0.0, |last| (*last - set_at).as_secs_f64());
+        let burst = f64::max(10.0, 0.1 * rate);
         prop_assert!(
-            admitted as f64 <= rate * span + burst(rate) + 1e-9,
+            admitted as f64 <= rate * span + burst + 1e-6,
             "{admitted} admitted at {rate}/s over {span}s"
         );
     }
 
-    // Feature: load-driven-admission, Property 4: The bucket admits at the limit, with a tenth-of-a-second burst
+    // Feature: load-driven-admission, Property 4: The bucket admits at the limit, with a bounded burst
     #[test]
     fn starts_faster_than_the_limit_are_admitted_at_the_limit(
-        rate in 1.0f64..5_000.0,
+        rate in 10.0f64..5_000.0,
         interval_ms in 50u64..=2_000,
         factor in 0.25f64..0.999,
         call in start_call(),
@@ -418,17 +535,7 @@ proptest! {
         let limit = StartLimit::new(true);
         limit.set_for_test(set_at, rate);
         let interval = Duration::from_millis(interval_ms).as_secs_f64();
-        let burst = burst(rate);
-        // Starts arrive faster than the limit throughout. A bucket that holds
-        // two or more tokens never discards one under such a stream. One that
-        // holds fewer can discard part of a token's refill on each start it
-        // admits, so its stream is made dense enough that all of those parts
-        // add up to less than one token.
-        let gap = if burst >= 2.0 {
-            factor / rate
-        } else {
-            factor / (rate * (rate * interval + burst + 1.0))
-        };
+        let gap = factor / rate;
         let starts = (interval / gap).floor() as u64 + 1;
         let mut admitted = 0u64;
         let mut last = set_at;
@@ -443,6 +550,69 @@ proptest! {
             admitted as f64 >= (rate * span).floor() - 1.0,
             "{admitted} admitted at {rate}/s over {span}s"
         );
+    }
+
+    // Feature: load-driven-admission, Property 14: Ten starts a second are never refused
+    #[test]
+    fn ten_starts_a_second_are_never_refused(
+        already_set in prop::option::of(10.0f64..300.0),
+        starts in at_most_ten_a_second(),
+        ticks in prop::collection::vec((tick_gap_ms(), prop_oneof![
+            4 => overloaded_readings(),
+            1 => healthy_readings(),
+        ]), 1..=80),
+    ) {
+        let limit = StartLimit::new(true);
+        if let Some(rate) = already_set {
+            limit.set_for_test(Duration::ZERO, rate);
+        }
+        let mut ticks = ticks.iter().scan(Duration::ZERO, |now, (gap_ms, readings)| {
+            *now += Duration::from_millis(*gap_ms);
+            Some((*now, readings))
+        }).peekable();
+        for start in starts {
+            while let Some((at, readings)) = ticks.next_if(|(at, _)| *at <= start) {
+                limit.tick_at(at, readings);
+            }
+            let answer = limit.admit_at(start, StartCall::StartWorkflowExecution);
+            prop_assert_eq!(answer, Ok(()), "at {:?} with limit {:?}", start, limit.limit());
+        }
+    }
+
+    // Feature: load-driven-admission, Property 22: Late ticks don't stop the cut
+    #[test]
+    fn late_ticks_dont_stop_the_cut(
+        rate in 10.5f64..500.0,
+        gaps_ms in prop::collection::vec(1_000u64..=5_000, 8..=25),
+    ) {
+        let limit = StartLimit::new(true);
+        let mut now = Duration::ZERO;
+        let mut arrived = 0u64;
+        let mut last_cut = Duration::ZERO;
+        for gap_ms in gaps_ms {
+            now += Duration::from_millis(gap_ms);
+            loop {
+                let next = Duration::from_secs_f64(arrived as f64 / rate);
+                if next >= now {
+                    break;
+                }
+                let _ = limit.admit_at(next, StartCall::StartWorkflowExecution);
+                arrived += 1;
+            }
+            let before = limit.limit();
+            let decision = limit.tick_at(now, &overloaded_reading());
+            if let Some(before) = before
+                && before > 30.0
+                && now - last_cut >= Duration::from_secs(6)
+            {
+                let after = limit.limit().expect("overloaded ticks open no limit");
+                prop_assert!(after < before, "{before} stayed at {now:?}");
+            }
+            if matches!(decision, Decision::Set | Decision::Cut) {
+                last_cut = now;
+            }
+        }
+        prop_assert!(limit.limit().is_some(), "{rate} starts a second set no limit");
     }
 
     // Feature: load-driven-admission, Property 5: Shadow mode decides as on and refuses nothing
@@ -506,100 +676,215 @@ fn labels_are_distinct() {
     assert_eq!(decisions.len(), Decision::ALL.len());
 }
 
-fn overloaded_reading() -> [SignalReading; 1] {
+pub(super) fn overloaded_reading() -> [SignalReading; 1] {
     [SignalReading {
-        signal: SIGNALS[0],
+        signal: ACTIVATION_WAIT.name,
         value: Some(1.0),
-        target: 0.5,
+        target: Some(0.5),
     }]
+}
+
+fn healthy_reading() -> [SignalReading; 1] {
+    [SignalReading {
+        signal: ACTIVATION_WAIT.name,
+        value: Some(0.5),
+        target: Some(1.0),
+    }]
+}
+
+/// Overloaded ticks of the given starts and lengths in milliseconds, from an
+/// open limit. Returns the last decision and when it was.
+fn overloaded_ticks(limit: &StartLimit, ticks: &[(u64, u64)]) -> (Decision, Duration) {
+    let mut now = Duration::ZERO;
+    let mut last = Decision::Open;
+    for (starts, length_ms) in ticks {
+        now += Duration::from_millis(*length_ms);
+        limit.add_counts_for_test(*starts, 0);
+        last = limit.tick_at(now, &overloaded_reading());
+    }
+    (last, now)
+}
+
+#[test]
+fn a_first_limit_starts_from_the_busiest_tick() {
+    let limit = StartLimit::new(true);
+    let second = 1_000;
+    let quiet = (0, second);
+    let ticks = [quiet, quiet, quiet, quiet, (300, second)];
+    assert_eq!(overloaded_ticks(&limit, &ticks).0, Decision::Set);
+    assert!(same_limit(limit.limit(), Some(270.0)));
+
+    let limit = StartLimit::new(true);
+    let ticks = [quiet, quiet, quiet, quiet, (300, 1_500)];
+    assert_eq!(overloaded_ticks(&limit, &ticks).0, Decision::Set);
+    assert!(same_limit(limit.limit(), Some(180.0)));
+}
+
+#[test]
+fn a_cut_counts_starts_by_the_time_that_passed() {
+    let limit = StartLimit::new(true);
+    limit.set_for_test(Duration::ZERO, 100.0);
+    // 450 starts in 4.5 s are 100 a second. Counted as three seconds' they
+    // would be 150, and the limit would never be cut.
+    let ticks = [(0, 1_500), (150, 1_500), (150, 1_500), (150, 1_500)];
+    assert_eq!(overloaded_ticks(&limit, &ticks).0, Decision::Cut);
+    assert!(same_limit(limit.limit(), Some(90.0)));
+}
+
+#[test]
+fn four_overloaded_ticks_in_a_row_set_no_limit() {
+    let limit = StartLimit::new(true);
+    let mut now = Duration::ZERO;
+    for _ in 0..3 {
+        for tick in 1..=5 {
+            now += Duration::from_secs(1);
+            limit.add_counts_for_test(5_000, 0);
+            let decision = if tick == 5 {
+                limit.tick_at(now, &healthy_reading())
+            } else {
+                limit.tick_at(now, &overloaded_reading())
+            };
+            let expected = if tick == 5 {
+                Decision::Open
+            } else {
+                Decision::Confirm
+            };
+            assert_eq!(decision, expected);
+            assert!(!limit.is_overloaded());
+        }
+    }
+    assert_eq!(limit.limit(), None);
+}
+
+#[test]
+fn an_overload_with_few_starts_sets_no_limit_until_more_arrive() {
+    let limit = StartLimit::new(true);
+    let few = (4, 1_000);
+    let (decision, now) = overloaded_ticks(&limit, &[few; 20]);
+    assert_eq!(decision, Decision::FewStarts);
+    assert_eq!(limit.limit(), None);
+    assert!(limit.is_overloaded());
+
+    limit.add_counts_for_test(400, 0);
+    let now = now + Duration::from_secs(1);
+    assert_eq!(limit.tick_at(now, &overloaded_reading()), Decision::Set);
+    assert!(same_limit(limit.limit(), Some(360.0)));
 }
 
 #[test]
 fn a_set_limit_starts_with_a_full_bucket() {
     let limit = StartLimit::new(true);
-    let now = Duration::from_secs(3);
-    limit.add_counts_for_test(333, 0);
-    assert_eq!(limit.tick_at(now, &overloaded_reading()), Decision::Set);
-    // 0.9 × 333 / 3 s ≈ 100 a second: a burst of 10.
-    let set = limit.limit().expect("set");
-    assert!((set - 99.9).abs() < 1e-9, "{set}");
-    for _ in 0..9 {
-        assert_eq!(
-            limit.admit_at(now, StartCall::StartWorkflowExecution),
-            Ok(())
-        );
+    let (decision, now) = overloaded_ticks(&limit, &[(200, 1_000); 5]);
+    assert_eq!(decision, Decision::Set);
+    // 0.9 × 200 a second, whose tenth of a second is a burst of 18.
+    assert!(same_limit(limit.limit(), Some(180.0)));
+    let call = StartCall::StartWorkflowExecution;
+    for _ in 0..18 {
+        assert_eq!(limit.admit_at(now, call), Ok(()));
     }
-    assert_eq!(
-        limit.admit_at(now, StartCall::StartWorkflowExecution),
-        Err(StartRefusedForLoad)
-    );
+    assert_eq!(limit.admit_at(now, call), Err(StartRefusedForLoad));
 }
 
 #[test]
 fn a_cut_clips_the_bucket_to_the_new_burst() {
     let limit = StartLimit::new(true);
     let set_at = Duration::from_secs(10);
-    limit.set_for_test(set_at, 100.0);
+    limit.set_for_test(set_at, 300.0);
     let cut_at = set_at + Duration::from_secs(6);
-    // A quiet window: the cut takes the deepest step, to 50 a second.
+    // A quiet window: the cut takes the deepest step, to 150 a second.
     assert_eq!(limit.tick_at(cut_at, &overloaded_reading()), Decision::Cut);
-    assert_eq!(limit.limit(), Some(50.0));
-    let admitted = (0..10)
-        .filter(|_| {
-            limit
-                .admit_at(cut_at, StartCall::StartActivityExecution)
-                .is_ok()
-        })
+    assert_eq!(limit.limit(), Some(150.0));
+    let call = StartCall::StartActivityExecution;
+    let admitted = (0..30)
+        .filter(|_| limit.admit_at(cut_at, call).is_ok())
         .count();
-    assert_eq!(admitted, 5);
+    assert_eq!(admitted, 15);
 }
 
 #[test]
-fn a_limit_at_its_floor_admits_one_start_a_second() {
+fn the_lowest_limit_admits_ten_at_once_and_ten_a_second() {
     let limit = StartLimit::new(true);
     let set_at = Duration::from_secs(1);
-    limit.set_for_test(set_at, 1.0);
+    limit.set_for_test(set_at, 10.0);
     let call = StartCall::SignalWithStartWorkflowExecution;
-    assert_eq!(limit.admit_at(set_at, call), Ok(()));
+    for _ in 0..10 {
+        assert_eq!(limit.admit_at(set_at, call), Ok(()));
+    }
+    assert_eq!(limit.admit_at(set_at, call), Err(StartRefusedForLoad));
+    let tenth = Duration::from_millis(100);
+    assert_eq!(limit.admit_at(set_at + tenth, call), Ok(()));
     assert_eq!(
-        limit.admit_at(set_at + Duration::from_millis(500), call),
+        limit.admit_at(set_at + tenth, call),
         Err(StartRefusedForLoad)
     );
-    assert_eq!(
-        limit.admit_at(set_at + Duration::from_secs(1), call),
-        Ok(())
-    );
+    assert_eq!(burst(10.0), 10.0);
 }
 
 #[test]
 fn a_shadow_limit_counts_would_be_refusals_as_binding() {
     let limit = StartLimit::new(false);
     let set_at = Duration::from_secs(1);
-    limit.set_for_test(set_at, 1.0);
-    let call = StartCall::ExecuteMultiOperation;
-    assert_eq!(limit.admit_at(set_at, call), Ok(()));
-    assert_eq!(limit.admit_at(set_at, call), Ok(()));
-    let healthy = [SignalReading {
-        signal: SIGNALS[0],
-        value: Some(0.5),
-        target: 1.0,
-    }];
-    assert_eq!(
-        limit.tick_at(set_at + Duration::from_secs(1), &healthy),
-        Decision::Raise
-    );
+    limit.set_for_test(set_at, 10.0);
+    for _ in 0..11 {
+        assert_eq!(
+            limit.admit_at(set_at, StartCall::ExecuteMultiOperation),
+            Ok(())
+        );
+    }
+    let next = set_at + Duration::from_secs(1);
+    assert_eq!(limit.tick_at(next, &healthy_reading()), Decision::Raise);
 }
 
 #[test]
-fn failing_open_opens_a_set_limit() {
+fn failing_open_opens_the_limit_and_ends_the_overload() {
+    for starts in [0, 500] {
+        let limit = StartLimit::new(true);
+        let (_, now) = overloaded_ticks(&limit, &[(starts, 1_000); 5]);
+        assert_eq!(limit.limit().is_some(), starts > 0);
+        assert!(limit.is_overloaded());
+        limit.fail_open();
+        assert_eq!(limit.limit(), None);
+        assert!(!limit.is_overloaded());
+        for _ in 0..100 {
+            assert_eq!(
+                limit.admit_at(now, StartCall::StartWorkflowExecution),
+                Ok(())
+            );
+        }
+    }
+}
+
+/// The recorded engine finished 100 workflows a second. Second by second, its
+/// readings never count as an overload.
+#[test]
+fn the_recorded_healthy_engine_refuses_nothing() {
     let limit = StartLimit::new(true);
-    limit.set_for_test(Duration::from_secs(1), 1.0);
-    limit.fail_open();
-    assert_eq!(limit.limit(), None);
-    for _ in 0..100 {
-        assert_eq!(
-            limit.admit_at(Duration::from_secs(1), StartCall::StartWorkflowExecution),
-            Ok(())
-        );
+    let mut now = Duration::ZERO;
+    let mut lowest = [None::<Duration>; 2];
+    let seconds = healthy_seconds();
+    assert!(seconds.len() > 40, "{} seconds", seconds.len());
+    for values in seconds {
+        now += Duration::from_secs(1);
+        let mut readings = Vec::new();
+        for ((spec, value), lowest) in [COMMIT_TIME, PERMIT_WAIT]
+            .iter()
+            .zip(values)
+            .zip(&mut lowest)
+        {
+            *lowest = [*lowest, value].into_iter().flatten().min();
+            readings.push(SignalReading {
+                signal: spec.name,
+                value: value.map(|value| LatencyHistogram::bucket_end(value).as_secs_f64()),
+                target: Some(spec.target(*lowest).as_secs_f64()),
+            });
+        }
+        for _ in 0..100 {
+            assert_eq!(
+                limit.admit_at(now, StartCall::StartWorkflowExecution),
+                Ok(())
+            );
+        }
+        assert_eq!(limit.tick_at(now, &readings), Decision::Open);
+        assert!(!limit.is_overloaded());
     }
 }

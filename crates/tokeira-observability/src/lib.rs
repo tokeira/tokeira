@@ -32,6 +32,7 @@ pub mod statement_accounting;
 pub mod testing;
 pub mod tracing;
 pub mod validation;
+pub mod work_times;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -73,6 +74,7 @@ pub use tracing::{
     ChannelTraceContext, ErrorBiasedSamplingReason, install_tracing_subscriber,
     mark_error_biased_sample,
 };
+pub use work_times::{WorkTimer, WorkTimes};
 
 /// Errors returned by the shared observability layer.
 ///

@@ -143,6 +143,9 @@ pub struct InMemoryStore {
     /// see one switch; [`InMemoryStore::with_own_renewal_stall`] gives a handle
     /// its own, so a harness can cut one node of several off.
     renewal_stall: Arc<watch::Sender<bool>>,
+    /// Whether a commit of one run waits, as if the database didn't answer.
+    /// Clones share it; see [`InMemoryStore::stall_commits`].
+    commit_stall: Arc<watch::Sender<bool>>,
     /// The memory store has no commit budget, so it reports no ceiling unless
     /// a test asks for one with
     /// [`InMemoryStore::with_commit_concurrency_ceiling`].
@@ -718,6 +721,7 @@ impl InMemoryStore {
             clock: system_clock(),
             identities: Arc::new(tokeira_types::RandomIdentities),
             renewal_stall: Arc::new(watch::Sender::new(false)),
+            commit_stall: Arc::new(watch::Sender::new(false)),
             commit_concurrency_ceiling: None,
         }
     }
@@ -793,6 +797,19 @@ impl InMemoryStore {
     /// another owner took the lease over meanwhile.
     pub fn resume_lease_renewals(&self) {
         self.renewal_stall.send_replace(false);
+    }
+
+    /// Make every commit of one run wait until
+    /// [`InMemoryStore::resume_commits`], as if the database didn't answer.
+    /// Reads go on. Tests use it to fill an engine's activation slots, which
+    /// commits hold.
+    pub fn stall_commits(&self) {
+        self.commit_stall.send_replace(true);
+    }
+
+    /// Let the commits [`InMemoryStore::stall_commits`] holds go on.
+    pub fn resume_commits(&self) {
+        self.commit_stall.send_replace(false);
     }
 
     /// Make the covered bulk writes (`bounded-bulk-writes`) fail after
@@ -984,6 +1001,7 @@ impl InMemoryStore {
             clock: system_clock(),
             identities: Arc::new(tokeira_types::RandomIdentities),
             renewal_stall: Arc::new(watch::Sender::new(false)),
+            commit_stall: Arc::new(watch::Sender::new(false)),
             commit_concurrency_ceiling: None,
         })
     }

@@ -7,7 +7,10 @@
 //! trait in terms of runs, history, leases, dispatch, and sweep entries.
 
 use crate::dsql::in_operation;
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -103,6 +106,8 @@ mod bulk_write;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod bulk_write_tests;
 mod commit;
+#[cfg(test)]
+mod commit_signal_tests;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod contract_tests;
 #[cfg(test)]
@@ -527,7 +532,6 @@ impl DsqlRunRepository {
         ) {
             metrics::record_commit_transition_duration(None, outcome, duration);
         }
-        self.record_commit_signal(operation, outcome, duration);
         if let Some(shard_id) = shard_id {
             metrics::record_dsql_shard_operation(shard_id.0, operation);
             metrics::record_dsql_shard_duration(shard_id.0, duration);
@@ -551,38 +555,37 @@ impl DsqlRunRepository {
     }
 }
 
-impl DsqlRunRepository {
-    /// Record one commit for the engine's start admission.
-    ///
-    /// Only `commit_transition` is recorded. Every DSQL commit passes through
-    /// it once, including a bundle commit, which wraps it under
-    /// `commit_transition_for_bundle`; recording both would count a bundle
-    /// commit twice. Only the `error` outcome is a failure: a serialization
-    /// conflict is contention on one key and a lost lease fence is ownership
-    /// moving, and neither says the engine is overloaded.
-    fn record_commit_signal(
-        &self,
-        operation: &'static str,
-        outcome: &'static str,
-        duration: std::time::Duration,
-    ) {
-        if operation != "commit_transition" {
-            return;
+/// Run `commit`, one durable commit, and measure it for the engine's start
+/// admission: its time from here to its outcome, while it is under way too, and
+/// then the outcome.
+///
+/// Work that a client's start or a run waits for commits in one of six places:
+/// one run's transition, a closing run with its successor, a closing run with a
+/// reservation for its successor, the publication of a run written in parts, and
+/// the creation and the change of a standalone activity. Each passes here once,
+/// at the place that opens the transaction, so a commit that another method
+/// wraps counts once too.
+///
+/// Only the `error` outcome is a failure. A serialization conflict is contention
+/// on one key and a lost lease fence is ownership moving; neither says that the
+/// engine is overloaded. A commit whose caller gives it up leaves its time and
+/// no outcome, because nobody learnt one.
+pub(super) fn measure_commit<T: Send>(
+    signals: &crate::StorageSignals,
+    commit: impl Future<Output = Result<T>> + Send,
+) -> impl Future<Output = Result<T>> + Send {
+    // On the heap: a commit's state is large, and an `async` block would hold
+    // it twice, as the value it captured and as the future it awaits.
+    let commit = Box::pin(commit);
+    async move {
+        let timer = signals.commit_time.begin();
+        let result = commit.await;
+        drop(timer);
+        signals.commits.fetch_add(1, Ordering::Relaxed);
+        if classify_outcome(&result) == "error" {
+            signals.failed_commits.fetch_add(1, Ordering::Relaxed);
         }
-        self.signals.commit_time.record(duration);
-        self.signals
-            .commits
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if outcome == "error" {
-            self.signals
-                .failed_commits
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn signals(&self) -> &Arc<crate::StorageSignals> {
-        &self.signals
+        result
     }
 }
 
@@ -682,9 +685,13 @@ impl RunRepository for DsqlRunRepository {
         start: Box<tokeira_kernel::StartRequest>,
         fence: crate::WriteFence,
     ) -> anyhow::Result<crate::CommitResult> {
-        in_operation(tracing::debug_span!("dsql.commit_successor_fallback"), async move {
-            Box::pin(self.do_commit_successor_fallback(run, closing, start, fence)).await
-        })
+        in_operation(
+            tracing::debug_span!("dsql.commit_successor_fallback"),
+            measure_commit(
+                &self.signals,
+                self.do_commit_successor_fallback(run, closing, start, fence),
+            ),
+        )
         .await
     }
 
@@ -716,7 +723,7 @@ impl RunRepository for DsqlRunRepository {
     ) -> Result<crate::PublicationResult> {
         in_operation(
             tracing::debug_span!("dsql.publish_prepared_run"),
-            async move { Box::pin(self.do_publish_preparation(token, fence)).await },
+            measure_commit(&self.signals, self.do_publish_preparation(token, fence)),
         )
         .await
     }
@@ -1685,7 +1692,7 @@ mod tests {
         borrow::Cow,
         error::Error,
         fmt,
-        sync::{Arc, Mutex},
+        sync::{Arc, Mutex, atomic::Ordering},
     };
 
     use anyhow::{Result, anyhow, bail};
@@ -1706,7 +1713,8 @@ mod tests {
         ActivityDispatchRow, DsqlConnectionAcquirer, DsqlRunRepository, RenewDecision,
         activity_dispatch_from_row, classify_connection_error, classify_outcome,
         collect_dispatchable_workflow_tasks, decide_renew, dispatchable_workflow_task,
-        epoch_from_sql, epoch_to_sql, extract_sqlstate, interpret_acquire, partition_for,
+        epoch_from_sql, epoch_to_sql, extract_sqlstate, interpret_acquire, measure_commit,
+        partition_for,
     };
     use crate::{
         BacklogPayload, CurrentExecutionConflictPolicy, DbClass, LeaseOutcome, LeaseRepository,
@@ -2171,58 +2179,50 @@ mod tests {
         assert_eq!(classify_outcome(&serialization_error), "conflict");
     }
 
-    #[test]
-    fn commit_signals_count_failures_only_for_the_error_outcome() {
-        let repository = DsqlRunRepository::new_with_acquirer(
-            Arc::new(RecordingAcquirer::default()),
-            4,
-            16,
-            CurrentExecutionConflictPolicy::Reject,
-            Duration::seconds(30),
-        )
-        .unwrap();
-        let elapsed = std::time::Duration::from_millis(5);
-        let record = |result: Result<crate::CommitResult>| {
-            repository.record_commit_operation_result("commit_transition", None, elapsed, &result);
-        };
-        record(Ok(crate::CommitResult::Duplicate));
-        record(Ok(crate::CommitResult::Conflict {
-            reason: "occ".to_owned(),
-        }));
-        record(Err(sqlx::Error::Database(Box::new(TestDatabaseError {
-            message: "test database error",
-            code: Some("40001"),
-        }))
-        .into()));
-        record(Err(crate::LeaseFenceLost {
-            home: tokeira_types::ShardId(1),
-            epoch: ShardEpoch(2),
-            found: None,
+    #[tokio::test]
+    async fn commit_signals_count_failures_only_for_the_error_outcome() {
+        let outcomes: [(Result<crate::CommitResult>, u64); 5] = [
+            (Ok(crate::CommitResult::Duplicate), 0),
+            (
+                Ok(crate::CommitResult::Conflict {
+                    reason: "occ".to_owned(),
+                }),
+                0,
+            ),
+            (
+                Err(sqlx::Error::Database(Box::new(TestDatabaseError {
+                    message: "test database error",
+                    code: Some("40001"),
+                }))
+                .into()),
+                0,
+            ),
+            (
+                Err(crate::LeaseFenceLost {
+                    home: tokeira_types::ShardId(1),
+                    epoch: ShardEpoch(2),
+                    found: None,
+                }
+                .into()),
+                0,
+            ),
+            (Err(anyhow!("connection reset")), 1),
+        ];
+        for (outcome, failed) in outcomes {
+            let signals = crate::StorageSignals::default();
+            let what = format!("{outcome:?}");
+            let answer = measure_commit(&signals, std::future::ready(outcome)).await;
+            assert_eq!(format!("{answer:?}"), what);
+            let mut counts = [0; tokeira_observability::LatencyHistogram::BUCKETS];
+            signals.commit_time.drain_into(&mut counts);
+            assert_eq!(tokeira_observability::LatencyHistogram::samples(&counts), 1);
+            assert_eq!(signals.commits.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                signals.failed_commits.load(Ordering::Relaxed),
+                failed,
+                "{what}"
+            );
         }
-        .into()));
-        record(Err(anyhow!("connection reset")));
-        // A bundle commit wraps `commit_transition`, which records it once.
-        repository.record_commit_operation_result(
-            "commit_transition_for_bundle",
-            None,
-            elapsed,
-            &Err(anyhow!("connection reset")),
-        );
-
-        let signals = repository.signals();
-        let mut counts = [0; tokeira_observability::LatencyHistogram::BUCKETS];
-        signals.commit_time.drain_into(&mut counts);
-        assert_eq!(tokeira_observability::LatencyHistogram::samples(&counts), 5);
-        assert_eq!(
-            signals.commits.load(std::sync::atomic::Ordering::Relaxed),
-            5
-        );
-        assert_eq!(
-            signals
-                .failed_commits
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
     }
 
     #[test]

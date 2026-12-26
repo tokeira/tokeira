@@ -1,0 +1,5 @@
+kind: fixed
+body: Describing a schedule returns its action as it was sent, down to fields left out or empty. An invalid retry policy makes each start fail, as in v1.32.0.
+time: 2026-12-26T13:20:00+00:00
+custom:
+    Slice: adb9fe12-e008-4d78-b088-a52312d59b5f

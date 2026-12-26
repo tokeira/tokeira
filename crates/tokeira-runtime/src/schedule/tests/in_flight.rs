@@ -198,7 +198,7 @@ async fn a_start_whose_reply_is_lost_is_found_again_and_makes_one_run() {
 #[tokio::test(start_paused = true)]
 async fn a_manual_start_whose_run_already_continued_and_closed_is_not_repeated() {
     let f = Fixture::new(3600, OverlapPolicy::Skip, |_| {});
-    let queue = f.read().action.start_workflow.task_queue;
+    let queue = start_of(&f.read()).task_queue.clone();
     f.fault([Some(LoseReply)]);
     let pending = f
         .submit(ScheduleChange::Patch(trigger()), "trigger")
@@ -328,7 +328,7 @@ async fn a_failed_stop_is_sent_again_and_the_waiting_start_follows_the_close() {
         if policy == OverlapPolicy::CancelOther {
             assert!(f.runs().await[0].cancel_requested);
             assert_eq!(f.read().info.buffer_size, 1);
-            let queue = f.read().action.start_workflow.task_queue;
+            let queue = start_of(&f.read()).task_queue.clone();
             let (started, release) = f.store.hold_next_start();
             complete_next_task(&f.runtime, f.key.0, &queue, |_| {
                 WorkflowCommand::CompleteWorkflow {
@@ -371,13 +371,13 @@ async fn a_terminate_whose_reply_is_lost_is_not_reported_as_a_failure() {
 #[tokio::test(start_paused = true)]
 async fn changes_received_during_a_retry_leave_the_start_as_it_was_decided() {
     let f = Fixture::new(10, OverlapPolicy::Skip, |_| {});
-    let original = f.read().action.start_workflow.workflow_type;
+    let original = start_of(&f.read()).workflow_type.clone();
     f.fault([Some(Refuse)]);
     f.tick(10).await;
     f.attempted(1).await;
     let mut replacement = f.read();
     replacement.conflict_token = Vec::new();
-    replacement.action.start_workflow.workflow_type = WorkflowType("replacement".into());
+    start_of_mut(&mut replacement).workflow_type = WorkflowType("replacement".into());
     drop(
         f.submit(
             ScheduleChange::Update {
@@ -401,7 +401,7 @@ async fn changes_received_during_a_retry_leave_the_start_as_it_was_decided() {
     // A reader sees both at once, the pause after the update. The start doesn't.
     let waiting = f.read();
     assert!(waiting.state.paused);
-    assert_eq!(waiting.action.start_workflow.workflow_type.0, "replacement");
+    assert_eq!(start_of(&waiting).workflow_type.0, "replacement");
     f.settle().await;
     let runs = f.runs().await;
     assert_eq!(runs.len(), 1);
@@ -409,7 +409,7 @@ async fn changes_received_during_a_retry_leave_the_start_as_it_was_decided() {
     let entry = f.read();
     assert_eq!(entry.info.action_count, 1);
     assert!(entry.state.paused);
-    assert_eq!(entry.action.start_workflow.workflow_type.0, "replacement");
+    assert_eq!(start_of(&entry).workflow_type.0, "replacement");
     f.stop().await;
 }
 
@@ -508,7 +508,7 @@ async fn a_started_run_carries_the_schedulers_identity_and_priority() {
         fairness_weight: 2.0,
     };
     let f = Fixture::new(10, OverlapPolicy::Skip, |entry| {
-        entry.action.start_workflow.priority = Some(urgent.clone());
+        start_of_mut(entry).priority = Some(urgent.clone());
     });
     f.tick(10).await;
     f.settle().await;
@@ -529,7 +529,7 @@ async fn a_started_run_carries_the_schedulers_identity_and_priority() {
 #[tokio::test(start_paused = true)]
 async fn an_invalid_priority_refuses_each_start_and_is_never_retried() {
     let f = Fixture::new(10, OverlapPolicy::Skip, |entry| {
-        entry.action.start_workflow.priority = Some(tokeira_kernel::Priority {
+        start_of_mut(entry).priority = Some(tokeira_kernel::Priority {
             priority_key: -1,
             fairness_key: String::new(),
             fairness_weight: 0.0,
@@ -544,6 +544,103 @@ async fn an_invalid_priority_refuses_each_start_and_is_never_retried() {
     }
     assert_eq!(f.read().info.action_count, 0);
     assert!(f.attempts().0.is_empty());
+    f.stop().await;
+}
+
+// service/frontend/workflow_handler.go:625 @ v1.32.0
+#[tokio::test(start_paused = true)]
+async fn an_invalid_retry_policy_refuses_each_start_and_is_never_retried() {
+    let f = Fixture::new(10, OverlapPolicy::Skip, |entry| {
+        start_of_mut(entry).retry_policy = Some(tokeira_types::RetryPolicy {
+            initial_interval: Duration::ZERO,
+            backoff_coefficient: 0.5,
+            maximum_interval: None,
+            maximum_attempts: 0,
+            non_retryable_error_types: Vec::new(),
+        });
+    });
+    for remaining in [19, 18] {
+        f.tick(10).await;
+        let sent = f.clock.now();
+        f.settle().await;
+        assert_eq!(f.clock.now(), sent);
+        assert_eq!(f.read().state.remaining_actions, remaining);
+    }
+    assert_eq!(f.read().info.action_count, 0);
+    assert!(f.attempts().0.is_empty());
+    f.stop().await;
+}
+
+// A wake applies what it finds, the patch and then the update, before it looks at the action
+// (service/worker/scheduler/workflow.go:312-335,1088-1099,1390-1394 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn a_trigger_without_an_action_is_dropped_unless_an_update_brings_one_in_time() {
+    let mut action = ScheduleAction::default();
+    let f = Fixture::new(10, OverlapPolicy::Skip, |entry| {
+        std::mem::swap(&mut entry.action, &mut action);
+    });
+    f.patch(trigger(), "alone").await;
+    f.tick(10).await;
+    f.settle().await;
+    let entry = f.read();
+    assert_eq!(entry.info.buffered_actions, []);
+    assert_eq!(
+        (entry.info.action_count, entry.info.overlap_skipped),
+        (0, 0)
+    );
+    assert_eq!(entry.state.remaining_actions, 20);
+
+    drop(f.submit(ScheduleChange::Patch(trigger()), "with").unwrap());
+    let mut replacement = f.read();
+    replacement.conflict_token = Vec::new();
+    replacement.action = action;
+    let update = ScheduleChange::Update {
+        replacement: Box::new(replacement),
+        replace_attributes: false,
+    };
+    drop(f.submit(update, "update").unwrap());
+    f.settle().await;
+    let entry = f.read();
+    assert_eq!(entry.info.action_count, 1);
+    assert_eq!(entry.state.remaining_actions, 20);
+    assert_eq!(f.runs().await.len(), 1);
+    f.stop().await;
+}
+
+// A wake takes ten times of a backfill and leaves the rest for later wakes, whether or not
+// there is an action (service/worker/scheduler/workflow.go:363-368,847-872,1390-1394 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn the_rest_of_a_backfill_starts_once_an_update_brings_the_action() {
+    let mut action = ScheduleAction::default();
+    let f = Fixture::new(10, OverlapPolicy::AllowAll, |entry| {
+        std::mem::swap(&mut entry.action, &mut action);
+    });
+    let end = f.clock.now() - Duration::SECOND;
+    let twelve_times = SchedulePatch {
+        backfill_request: vec![BackfillRequest {
+            start_time: end - Duration::minutes(2),
+            end_time: end,
+            overlap_policy: None,
+        }],
+        ..Default::default()
+    };
+    f.patch(twelve_times, "backfill").await;
+    let mut replacement = f.read();
+    assert_eq!(replacement.info.action_count, 0);
+    assert_eq!(replacement.info.backfills.len(), 1);
+
+    replacement.conflict_token = Vec::new();
+    replacement.action = action;
+    let update = ScheduleChange::Update {
+        replacement: Box::new(replacement),
+        replace_attributes: false,
+    };
+    drop(f.submit(update, "update").unwrap());
+    f.settle().await;
+    let entry = f.read();
+    assert_eq!(entry.info.action_count, 2);
+    assert!(entry.info.backfills.is_empty());
+    assert_eq!(f.runs().await.len(), 2);
     f.stop().await;
 }
 
@@ -874,7 +971,7 @@ async fn an_outage_is_walked_once_and_never_by_the_driver() {
     });
     let mut other = f.read();
     other.schedule_id = ScheduleId("other".into());
-    other.action.start_workflow.workflow_id = WorkflowId("other".into());
+    start_of_mut(&mut other).workflow_id = WorkflowId("other".into());
     other.info = ScheduleInfo::new(f.clock.now() + Duration::seconds(3570));
     let (_, other_id) = keys(&other);
     f.store.create(other).unwrap();

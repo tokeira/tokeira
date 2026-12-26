@@ -69,7 +69,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 5. THE handler SHALL initialize `ScheduleInfo` with zero action counts, empty recent actions, and a `create_time` set to the current timestamp.
 6. THE handler SHALL initialize `ScheduleState` from the provided schedule state (or defaults: not paused, no limited actions).
 7. WHEN the schedule_id is empty, THE handler SHALL return `INVALID_ARGUMENT`.
-8. WHEN the schedule definition is missing (no spec or no action), THE handler SHALL return `INVALID_ARGUMENT`.
+8. WHEN the request has no schedule, no spec or no action, THE handler SHALL create the schedule with an empty one, as v1.32.0 does (`service/frontend/workflow_handler.go:3851-3862,3933-3935,6925-6927` and `service/worker/scheduler/workflow.go:397-425 @ v1.32.0`). `v132-lifecycle-fidelity` Requirement 31.36 says what a schedule without an action does.
 
 ### Requirement 3: describe_schedule Handler
 
@@ -98,6 +98,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 4. WHEN the schedule does not exist, THE handler SHALL return `NOT_FOUND`.
 5. WHEN the request includes `search_attributes`, THE handler SHALL update the stored search attributes.
 6. THE handler SHALL update `ScheduleInfo.update_time` to the current timestamp.
+7. WHEN the request has no spec, THE handler SHALL replace the spec with an empty one. WHEN it has no action, THE handler SHALL return `INVALID_ARGUMENT`, although a create without one is accepted (`service/frontend/workflow_handler.go:4676-4681,6886-6889,6925-6927 @ v1.32.0`).
 
 ### Requirement 5: delete_schedule Handler
 
@@ -243,7 +244,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 3. THE engine SHALL add the started workflow to `ScheduleInfo.running_workflows`.
 4. WHEN a schedule-triggered start fails (e.g., due to workflow ID conflict with `REJECT_DUPLICATE` policy), THE engine SHALL record the failure in `ScheduleInfo.recent_actions` with the appropriate status and continue evaluating the schedule for future actions.
 
-> **NOTE:** The execution engine lives in `tokeira-runtime` and calls `TokeiraRuntime::start_workflow_with_policy()` directly. It does NOT call through the edge gRPC handler (which would create a crate cycle). Versioning rule evaluation (assignment rules) is performed by the engine before calling `start_workflow_with_policy()` using the same `VersioningRuleStore::evaluate_assignment()` function that the edge layer uses. This ensures schedule-triggered starts get the same versioning behavior without requiring the edge crate. Schedules do not support pinned versioning overrides — schedule actions always use assignment rule evaluation (equivalent to `AutoUpgrade` behavior).
+> **NOTE:** The execution engine lives in `tokeira-runtime` and calls `TokeiraRuntime::start_workflow_with_policy()` directly. It does NOT call through the edge gRPC handler (which would create a crate cycle). Versioning rule evaluation (assignment rules) is performed by the engine before calling `start_workflow_with_policy()` using the same `VersioningRuleStore::evaluate_assignment()` function that the edge layer uses. This ensures schedule-triggered starts get the same versioning behavior without requiring the edge crate. The `versioning_override` of a schedule's action never reaches the start, so its runs are routed as if there were none (`service/worker/scheduler/workflow.go:1514-1533 @ v1.32.0`).
 
 ### Requirement 15: Proto Translation for Schedule Types
 
@@ -252,7 +253,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 #### Acceptance Criteria
 
 1. THE Edge_Layer SHALL provide translation functions between proto `Schedule`, `ScheduleSpec`, `ScheduleAction`, `SchedulePolicies`, `ScheduleState`, `ScheduleInfo`, `SchedulePatch`, `ScheduleListEntry`, and their internal domain representations.
-2. THE translation functions SHALL preserve all proto fields that have corresponding internal domain fields. The following fields are intentionally not round-tripped and are documented as lossy: `ScheduleSpec.timezone_data` (dropped on describe/list per proto documentation), original `CalendarSpec`/`cron_string` (compiled to `StructuredCalendarSpec` on ingest), and `NewWorkflowExecutionInfo` fields not modeled internally (headers, user_metadata — documented as unsupported in UNSUPPORTED_FIELDS.md). `NewWorkflowExecutionInfo.versioning_override` is intentionally not supported: schedules always use assignment rule evaluation (equivalent to `AutoUpgrade`); pinned versioning overrides on schedule actions are rejected with `INVALID_ARGUMENT`.
+2. THE translation functions SHALL preserve all proto fields that have corresponding internal domain fields. Two fields are intentionally not round-tripped, as in v1.32.0: a list drops `ScheduleSpec.timezone_data`, and the original `CalendarSpec` and `cron_string` are compiled to `StructuredCalendarSpec` on ingest (`service/worker/scheduler/workflow.go:1201-1203` and `service/frontend/workflow_handler.go:6935-6942 @ v1.32.0`). The translation SHALL accept any `versioning_override` and any `retry_policy` of a `NewWorkflowExecutionInfo` without checking it, and describe SHALL return the action as it was sent, except for a task queue's default kind, a search attribute's type and the longest timeout of 100 years (`service/frontend/workflow_handler.go:3929-3984,4562-4626` and `common/tqid/task_queue_validator.go:87-98 @ v1.32.0`).
 3. WHEN a proto field contains an invalid value (e.g., negative interval duration), THE translation function SHALL return a descriptive error rather than silently defaulting.
 4. THE translation functions SHALL handle `CalendarSpec` and `cron_string` compilation into `StructuredCalendarSpec` on the create/update path.
 5. THE translation functions SHALL handle `ScheduleListInfo` construction from full schedule data for the list endpoint (dropping `timezone_data` from the spec copy per proto documentation).

@@ -2564,7 +2564,18 @@ driver was stopped from midnight until noon.
    `priority`. Create and update SHALL accept any priority and describe SHALL
    return it. An invalid one makes each start fail without a retry
    (`service/worker/scheduler/workflow.go:1522,1532,1575-1577` and
-   `service/frontend/workflow_handler.go:678,3929-3979 @ v1.32.0`).
+   `service/frontend/workflow_handler.go:678,3929-3979 @ v1.32.0`). The same holds
+   for its `retry_policy`: each start fills in what it leaves out and then checks it,
+   unless it allows a single attempt. For example, a backoff of 0.5 makes each start
+   fail (`service/frontend/workflow_handler.go:625` and
+   `common/retrypolicy/retry_policy.go:80-140 @ v1.32.0`). The action's
+   `versioning_override` SHALL not reach the start. Create and update SHALL accept
+   any override, and describe SHALL return it as it was sent, with its deprecated
+   fields too. A list SHALL not show it, and an update without one SHALL remove it.
+   For example, a schedule whose action pins a version is described with that pin,
+   and its runs are routed as if there were none
+   (`service/worker/scheduler/workflow.go:995-1010,1152-1159,1196-1221,1514-1533`
+   and `service/frontend/workflow_handler.go:3929-3984,4562-4570 @ v1.32.0`).
 8. WHEN `CreateSchedule` carries an initial patch, THE scheduler SHALL add the
    schedule and accept the patch in one step. For example, a schedule created
    with a pause never starts an action before the pause applies
@@ -2761,6 +2772,30 @@ driver was stopped from midnight until noon.
     about them. For example, a spec names `Europe/London` and carries the data of
     `America/New_York`. Its 09:00 is nine o'clock in New York
     (`service/worker/scheduler/spec.go:272-275 @ v1.32.0`).
+35. WHEN a schedule is described, its action SHALL come back as the create or the update
+    sent it, and what was left out SHALL stay apart from what was sent empty. Three things
+    are filled in or changed: a task queue without a kind gets the normal one, a search
+    attribute without a type gets the type it is registered with, and a timeout of more
+    than 100 years becomes 100 years. For example, an action without a memo or a
+    reuse policy is described without them, and a sticky queue with its normal name comes
+    back as such (`common/tqid/task_queue_validator.go:87-125`,
+    `service/frontend/workflow_handler.go:3929-3984,4562-4626` and
+    `service/worker/scheduler/workflow.go:1152-1163 @ v1.32.0`).
+36. A create SHALL be accepted without a spec, without an action or without both. A
+    schedule without a spec has no times, and starts only what a client triggers. WHILE a
+    schedule has no action, each wake SHALL drop what is due or triggered and the times that
+    it takes from a backfill, and SHALL count none of it as started or skipped and charge
+    none of it to a limit on actions. It takes at most ten times from the backfills, and the
+    rest waits for later wakes. A time that comes after its catchup window still counts as
+    missed. Describe SHALL show an empty spec or action, and a list SHALL leave the workflow
+    type out. An update SHALL bring an action, as criterion 13.8 says. What a wake finds
+    together with that update, what is left of a backfill then, and what comes due later,
+    SHALL start as usual. What an earlier wake dropped SHALL not. For example, a schedule is
+    created without an action and triggered at 09:00. An update brings the action at 09:10,
+    and the next time is 10:00. The first run starts at 10:00
+    (`service/frontend/workflow_handler.go:3851-3862,3933-3935,6925-6927` and
+    `service/worker/scheduler/workflow.go:312-335,363-368,397-425,847-872,1196-1221,1390-1394
+    @ v1.32.0`).
 
 ## Iteration and Feedback Notes
 

@@ -503,7 +503,7 @@ async fn a_start_due_during_dispatch_uses_the_state_of_the_shared_wake() {
                     .unwrap();
                 tokio::time::advance(StdDuration::from_millis(100)).await;
                 let mut replacement = read();
-                replacement.action.start_workflow.workflow_id = WorkflowId("replacement".into());
+                start_of_mut(&mut replacement).workflow_id = WorkflowId("replacement".into());
                 replacement.state.limited_actions = true;
                 replacement.state.remaining_actions = 1;
                 store.replace(replacement, false, clock.now()).unwrap();
@@ -1178,7 +1178,7 @@ async fn a_schedule_held_in_a_start_holds_up_no_other() {
         entry.namespace_id = namespace_id;
         entry.info = ScheduleInfo::new(clock.now());
         entry.spec.intervals[0].interval = Duration::seconds(10);
-        entry.action.start_workflow.workflow_id = WorkflowId(id.into());
+        start_of_mut(&mut entry).workflow_id = WorkflowId(id.into());
         store.create(entry).unwrap();
     }
     let counts = || {

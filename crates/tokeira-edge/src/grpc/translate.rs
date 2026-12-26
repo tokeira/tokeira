@@ -1107,8 +1107,9 @@ fn activity_retry_classification(failure: &failure_proto::Failure) -> ActivityFa
 // attempt count here would hide errors from that merge. Keep the
 // int32 bits for the round trip through the unsigned domain field
 // (service/history/api/updateactivityoptions/api.go:186-212,288-291,
-// common/retrypolicy/retry_policy.go:109-128 @ v1.32.0).
-fn retry_policy_to_domain(value: &proto_common::RetryPolicy) -> RetryPolicy {
+// common/retrypolicy/retry_policy.go:109-128 @ v1.32.0). A schedule's
+// action isn't validated either, and describe returns it as it was sent.
+pub(crate) fn retry_policy_to_domain(value: &proto_common::RetryPolicy) -> RetryPolicy {
     RetryPolicy {
         initial_interval: proto_duration_value(value.initial_interval.as_ref()).unwrap_or_default(),
         maximum_interval: proto_duration_value(value.maximum_interval.as_ref()),

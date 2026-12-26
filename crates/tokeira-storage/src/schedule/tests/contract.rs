@@ -664,23 +664,30 @@ async fn value_contract(backend: &dyn Backend) {
     assert_eq!(schedule.record.memo.get(), schedule.listing.memo.get());
 
     // A pending update adds its values. The commit that applies it removes the old ones.
-    let next = definition(spec(), PART_BYTES, "");
+    let mut next = definition(spec(), PART_BYTES, "");
+    next.described = described(INLINE_VALUE_BYTES);
     schedule.inbox.accept_replacement(ScheduleReplacement {
         definition: next.clone(),
         search_attributes: None,
     });
     let accepted = repository.accept_schedule_change(&schedule, None).await;
     schedule.head = accepted.unwrap().applied().unwrap().head;
-    assert_eq!(backend.parts(key).await, 6);
+    assert_eq!(backend.parts(key).await, 7);
     let mut stored = load(backend, &name).await;
     let pending = stored.inbox.replacement().unwrap().definition.clone();
     assert_eq!(pending.action.get(), next.action.get());
+    let expected = vec![9; INLINE_VALUE_BYTES];
+    let check_described = |definition: &ScheduleDefinition| {
+        let described = definition.described.as_ref();
+        assert_eq!(described.unwrap().get().unwrap()[..], expected);
+    };
+    check_described(&pending);
     stored.record.definition = pending;
     stored.record.applied = stored.inbox.applied();
     stored.inbox.remove_applied(&stored.record.applied);
     let committed = commit(backend, &stored, &claimed, KEEP).await;
     stored.head = committed.applied().unwrap();
-    assert_eq!(backend.parts(key).await, 3);
+    assert_eq!(backend.parts(key).await, 4);
 
     // A commit that changes no value writes none and needs none at hand.
     let listed = repository
@@ -693,9 +700,10 @@ async fn value_contract(backend: &dyn Backend) {
     stored.record.counts.actions += 1;
     let committed = commit(backend, &stored, &claimed, KEEP).await;
     assert!(committed.applied().is_some());
-    assert_eq!(backend.parts(key).await, 3);
+    assert_eq!(backend.parts(key).await, 4);
     let read = load(backend, &name).await;
     assert_eq!(read.listing.memo.get(), new.listing.memo.get());
+    check_described(&read.record.definition);
 
     let deleted = repository.delete_schedule(&name, None).await;
     assert!(deleted.unwrap().applied().is_some());
@@ -1057,15 +1065,15 @@ async fn longest_id_contract(backend: &dyn Backend) {
 async fn largest_contract(backend: &dyn Backend) {
     let repository = backend.repository();
     let name = new_name("s");
-    let new = largest_schedule(name.clone(), largest_definition(0, true));
+    let new = largest_schedule(name.clone(), largest_definition(0, Rest::Notes));
     let created = repository.create_schedule(&new, Some("a")).await;
     assert!(matches!(created.unwrap(), ScheduleCreate::Created { .. }));
     let mut schedule = load_exact(backend, &name).await;
     assert_eq!(schedule.inbox, new.inbox);
     let claimed = claim_of(&schedule);
-    for in_notes in [true, false] {
+    for rest in [Rest::Notes, Rest::Described, Rest::Spec] {
         schedule.inbox.accept_replacement(ScheduleReplacement {
-            definition: largest_definition(1, in_notes),
+            definition: largest_definition(1, rest),
             search_attributes: None,
         });
         let accepted = repository.accept_schedule_change(&schedule, None).await;

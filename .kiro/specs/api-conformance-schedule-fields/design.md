@@ -8,8 +8,8 @@ Schedules exist but some transport fields are normalized or dropped. This design
 
 - Depends on `api-conformance-start-fields` for scheduled workflow start metadata policy.
 - Depends on `api-conformance-signal-headers` for shared header/link handling.
-- Depends on `api-conformance-start-fields` versioning override support; this spec threads the schedule-authored value into that start path.
-- Accepted metadata must not fail later during firing.
+- The versioning override is stored and described, and is no part of the start path (`service/worker/scheduler/workflow.go:1514-1533 @ v1.32.0`). The same holds for the other parts of the action that a start doesn't use.
+- Accepted headers and user metadata must not fail later during firing. An invalid retry policy does (`service/frontend/workflow_handler.go:625 @ v1.32.0`).
 
 ## Authored Versus Normalized Storage
 
@@ -45,9 +45,9 @@ For any accepted schedule spec, create followed by describe/list returns an equi
 
 ### Property 2: Metadata Firing Fidelity
 
-Schedule action header, user metadata, and versioning override stored at create/update are passed unchanged to the internal workflow start when the schedule fires.
+Schedule action header and user metadata stored at create/update are passed unchanged to the internal workflow start when the schedule fires. The versioning override is described unchanged and is not passed. The rest of the action is described as criterion 2.5 says, and a start with an invalid retry policy fails.
 
-**Validates:** Requirements 2.1, 2.2, 2.3, 2.4.
+**Validates:** Requirements 2.1-2.6.
 
 ### Property 3: Lifecycle Preservation
 
@@ -66,6 +66,6 @@ Field conformance changes do not break duplicate, not-found, pagination, count, 
 ## Testing Strategy
 
 - Golden tests for create-describe-list round trips.
-- Property tests for patch/update preserving unselected fields.
+- Tests that an update replaces the whole definition and that a patch leaves the rest of it alone.
 - Tests that action metadata survives persistence and is passed to start on firing.
 - Existing schedule lifecycle regression tests remain required.

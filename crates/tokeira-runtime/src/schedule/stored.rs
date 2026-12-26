@@ -36,8 +36,8 @@ pub struct ListedSchedule {
     pub schedule_id: ScheduleId,
     /// Without its zone file, and with at most ten calendars, exclusions and intervals.
     pub spec: ScheduleSpec,
-    /// The type of the workflows it starts.
-    pub workflow_type: WorkflowType,
+    /// The type of the workflows it starts, unless it has no action.
+    pub workflow_type: Option<WorkflowType>,
     /// Its notes.
     pub notes: String,
     /// Whether it is paused, counting a pause that has been accepted and not applied.
@@ -59,7 +59,7 @@ impl ScheduleEntry {
         ListedSchedule {
             schedule_id: self.schedule_id.clone(),
             spec: listed_spec(&self.spec),
-            workflow_type: self.action.start_workflow.workflow_type.clone(),
+            workflow_type: self.workflow_type().cloned(),
             notes: self.state.notes.clone(),
             paused: self.state.paused,
             recent_actions: self.listed_actions().to_vec(),
@@ -67,6 +67,11 @@ impl ScheduleEntry {
             memo: self.memo.clone(),
             search_attributes: self.search_attributes.clone(),
         }
+    }
+
+    fn workflow_type(&self) -> Option<&WorkflowType> {
+        let start = self.action.start_workflow.as_ref();
+        start.map(|start| &start.workflow_type)
     }
 
     fn listed_actions(&self) -> &[ScheduleActionResult] {
@@ -115,7 +120,7 @@ impl ListedSchedule {
         Self {
             schedule_id: ScheduleId(schedule_id),
             spec: spec.into(),
-            workflow_type: workflow_type.clone(),
+            workflow_type: (!workflow_type.0.is_empty()).then(|| workflow_type.clone()),
             notes: notes.clone(),
             paused,
             recent_actions: recent_actions.iter().map(Into::into).collect(),
@@ -256,7 +261,7 @@ pub(super) fn record_of(
         create_time,
         update_time,
     } = info;
-    // Only an update changes these two.
+    // Only an update changes the spec, the action and what is described of it.
     let same = before.filter(|before| before.updates == *updates);
     stored::ScheduleRecord {
         namespace: namespace.clone(),
@@ -266,11 +271,15 @@ pub(super) fn record_of(
                 |before| before.definition.spec.clone(),
             ),
             action: same.map_or_else(
-                || LargeValue::new((&entry.action.start_workflow).into()),
+                || LargeValue::new(stored_action(&entry.action)),
                 |before| before.definition.action.clone(),
             ),
             policies: (&entry.policies).into(),
             state: state_of(&entry.state, before.map(|before| &before.definition.state)),
+            described: same.map_or_else(
+                || entry.action.described.clone().map(LargeValue::new),
+                |before| before.definition.described.clone(),
+            ),
         },
         memo: large(memo, before.map(|before| &before.memo)),
         search_attributes: search_attributes.clone(),
@@ -321,8 +330,9 @@ pub(super) fn listing_of(
         future_action_times,
         definition: before.map_or_else(
             || {
+                let workflow_type = entry.workflow_type().cloned();
                 LargeValue::new(stored::ListedDefinition {
-                    workflow_type: entry.action.start_workflow.workflow_type.clone(),
+                    workflow_type: workflow_type.unwrap_or_else(|| WorkflowType(String::new())),
                     notes: entry.state.notes.clone(),
                     spec: (&listed_spec(&entry.spec)).into(),
                 })
@@ -349,12 +359,18 @@ pub(super) fn replacement_of(
     stored::ScheduleReplacement {
         definition: stored::ScheduleDefinition {
             spec: LargeValue::new((&update.spec).into()),
-            action: LargeValue::new((&update.action.start_workflow).into()),
+            action: LargeValue::new(stored_action(&update.action)),
             policies: (&update.policies).into(),
             state: state_of(&update.state, None),
+            described: update.action.described.clone().map(LargeValue::new),
         },
         search_attributes: replace_attributes.then(|| update.search_attributes.clone()),
     }
+}
+
+fn stored_action(action: &ScheduleAction) -> stored::StartWorkflowAction {
+    let start = action.start_workflow.as_ref();
+    start.map_or_else(stored::StartWorkflowAction::absent, Into::into)
 }
 
 /// The four parts of a definition.
@@ -371,6 +387,7 @@ pub(super) fn definition_of(
         action,
         policies,
         state,
+        described,
     } = definition;
     let stored::ScheduleState {
         notes,
@@ -378,10 +395,12 @@ pub(super) fn definition_of(
         limited_actions,
         remaining_actions,
     } = state;
+    let action = value(action);
     (
         value(spec).into(),
         ScheduleAction {
-            start_workflow: value(action).into(),
+            start_workflow: (!action.is_absent()).then(|| action.into()),
+            described: described.as_ref().map(|v| value(v).clone()),
         },
         policies.into(),
         ScheduleState {

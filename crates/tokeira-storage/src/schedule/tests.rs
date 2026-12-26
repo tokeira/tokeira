@@ -96,7 +96,12 @@ fn definition(spec: ScheduleSpec, input: usize, notes: &str) -> ScheduleDefiniti
             limited_actions: false,
             remaining_actions: 0,
         },
+        described: None,
     }
+}
+
+fn described(bytes: usize) -> Option<LargeValue<Vec<u8>>> {
+    Some(LargeValue::new(vec![9; bytes]))
 }
 
 fn record(definition: ScheduleDefinition, memo: LargeValue<Memo>) -> ScheduleRecord {
@@ -197,7 +202,8 @@ fn action_result(workflow_id: String) -> ScheduleActionResult {
     }
 }
 
-/// A record in which every field has a value.
+/// A record in which every field has a value but the parts that only describe shows, which
+/// give a record another layout.
 fn full_record() -> ScheduleRecord {
     let mut action = action(1);
     action.header = Some(Headers(BTreeMap::from([("h".to_owned(), payload(1))])));
@@ -251,6 +257,7 @@ fn full_record() -> ScheduleRecord {
                 limited_actions: true,
                 remaining_actions: 9,
             },
+            described: None,
         },
         memo: LargeValue::new(Memo(BTreeMap::from([("m".to_owned(), payload(1))]))),
         search_attributes: SearchAttributes(BTreeMap::from([(
@@ -367,7 +374,7 @@ fn hex(bytes: &[u8]) -> String {
 fn the_documents_keep_their_bytes() {
     let (record, inbox, listing) = (full_record(), full_inbox(), full_listing());
     let documents = [
-        encode_document(RECORD_LAYOUT, &record).unwrap(),
+        encode_record(&record).unwrap(),
         encode_inbox(&inbox).unwrap(),
         encode_document(LISTING_LAYOUT, &listing).unwrap(),
     ];
@@ -377,11 +384,51 @@ fn the_documents_keep_their_bytes() {
         include_str!("tests/listing-1.hex").trim_end(),
     ];
     assert_eq!(documents.each_ref().map(|bytes| hex(bytes)), fixtures);
-    let read: ScheduleRecord = decode_document(RECORD_LAYOUT, &documents[0]).unwrap();
-    assert_eq!(read, record);
-    let read: ScheduleInbox = decode_document(INBOX_LAYOUT, &documents[1]).unwrap();
-    assert_eq!(read, inbox);
+    assert_eq!(decode_record(&documents[0]).unwrap(), record);
+    assert_eq!(decode_inbox(&documents[1]).unwrap(), inbox);
     assert_eq!(decode_listing(&documents[2]).unwrap(), listing);
+}
+
+// The second layout is the first with these parts after it, so the bytes above are all of a
+// document without any, and one of the first layout reads as such.
+#[test]
+fn what_only_describe_shows_follows_the_bytes_of_its_document() {
+    let (mut record, mut inbox) = (full_record(), full_inbox());
+    record.definition.described = described(3);
+    let update = inbox.replaced_definition_mut().expect("an update waits");
+    update.described = described(3);
+    let documents = [
+        encode_record(&record).unwrap(),
+        encode_inbox(&inbox).unwrap(),
+    ];
+    let fixtures = [
+        include_str!("tests/record-1.hex").trim_end(),
+        include_str!("tests/inbox-1.hex").trim_end(),
+    ];
+    // It is inside the document, and has three bytes.
+    let expected = fixtures.map(|first| format!("02{}0003090909", &first[2..]));
+    assert_eq!(documents.each_ref().map(|bytes| hex(bytes)), expected);
+    assert_eq!(decode_record(&documents[0]).unwrap(), record);
+    assert_eq!(decode_inbox(&documents[1]).unwrap(), inbox);
+
+    // Nothing but an update brings an inbox an action.
+    let empty = ScheduleInbox::new("create");
+    let pair = (&empty, described(3).unwrap());
+    let error = decode_inbox(&encode_document(DESCRIBED_LAYOUT, &pair).unwrap()).unwrap_err();
+    assert!(!error.is::<NewerLayoutError>());
+}
+
+// It has the fields of any other action, so it needs no layout of its own.
+#[test]
+fn a_missing_action_keeps_its_bytes_and_the_first_layout() {
+    let absent = StartWorkflowAction::absent();
+    assert_eq!(postcard::to_allocvec(&absent).unwrap(), [0; 14]);
+    assert!(absent.is_absent() && !action(0).is_absent());
+    let mut record = full_record();
+    record.definition.action = LargeValue::new(absent);
+    let bytes = encode_record(&record).unwrap();
+    assert_eq!(bytes[0], 1);
+    assert_eq!(decode_record(&bytes).unwrap(), record);
 }
 
 #[test]
@@ -429,22 +476,28 @@ fn the_variants_keep_their_places() {
 
 #[test]
 fn a_document_of_a_newer_release_is_told_from_a_damaged_one() {
-    let bytes = encode_inbox(&full_inbox()).unwrap();
-    let mut newer = bytes.clone();
-    newer[0] = INBOX_LAYOUT + 1;
-    let error = decode_document::<ScheduleInbox>(INBOX_LAYOUT, &newer).unwrap_err();
-    assert_eq!(
-        error.downcast_ref(),
-        Some(&NewerLayoutError {
-            found: INBOX_LAYOUT + 1,
-            known: INBOX_LAYOUT,
-        })
-    );
-    let mut longer = bytes.clone();
-    longer.push(0);
-    for damaged in [&[][..], &[0][..], &bytes[..bytes.len() - 1], &longer[..]] {
-        let error = decode_document::<ScheduleInbox>(INBOX_LAYOUT, damaged).unwrap_err();
-        assert!(!error.is::<NewerLayoutError>());
+    let plain = full_inbox();
+    let mut with_described = plain.clone();
+    let update = with_described.replaced_definition_mut();
+    update.expect("an update waits").described = described(3);
+    for inbox in [plain, with_described] {
+        let bytes = encode_inbox(&inbox).unwrap();
+        let mut newer = bytes.clone();
+        newer[0] = DESCRIBED_LAYOUT + 1;
+        let error = decode_inbox(&newer).unwrap_err();
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&NewerLayoutError {
+                found: DESCRIBED_LAYOUT + 1,
+                known: DESCRIBED_LAYOUT,
+            })
+        );
+        let mut longer = bytes.clone();
+        longer.push(0);
+        for damaged in [&[][..], &[0][..], &bytes[..bytes.len() - 1], &longer[..]] {
+            let error = decode_inbox(damaged).unwrap_err();
+            assert!(!error.is::<NewerLayoutError>());
+        }
     }
 }
 
@@ -599,9 +652,9 @@ fn the_inbox_counts_what_it_has_no_room_for() {
 #[test]
 fn an_inbox_shows_a_pause_only_after_the_last_update() {
     let mut inbox = ScheduleInbox::new("");
-    accept(&mut inbox, &[Change::Replace, Change::Pause(true)]);
+    accept(&mut inbox, &[Change::Replace(None), Change::Pause(true)]);
     assert!(inbox.pause().is_some_and(|pause| pause.paused));
-    accept(&mut inbox, &[Change::Replace]);
+    accept(&mut inbox, &[Change::Replace(None)]);
     assert_eq!(inbox.pause(), None);
     accept(&mut inbox, &[Change::Pause(false)]);
     assert!(inbox.pause().is_some_and(|pause| !pause.paused));
@@ -665,7 +718,8 @@ enum Change {
     Trigger,
     Backfill,
     Pause(bool),
-    Replace,
+    /// With the size of what only describe shows of the action, if there is any.
+    Replace(Option<usize>),
     Refresh,
 }
 
@@ -674,7 +728,7 @@ fn changes() -> impl Strategy<Value = Vec<Change>> {
         Just(Change::Trigger),
         Just(Change::Backfill),
         any::<bool>().prop_map(Change::Pause),
-        Just(Change::Replace),
+        prop::option::of(0..150_000usize).prop_map(Change::Replace),
         Just(Change::Refresh),
     ];
     prop::collection::vec(change, 0..8)
@@ -689,8 +743,11 @@ fn accept(inbox: &mut ScheduleInbox, changes: &[Change]) {
                 paused: *paused,
                 note: String::new(),
             }),
-            Change::Replace => inbox.accept_replacement(ScheduleReplacement {
-                definition: definition(ScheduleSpec::default(), 0, ""),
+            Change::Replace(bytes) => inbox.accept_replacement(ScheduleReplacement {
+                definition: ScheduleDefinition {
+                    described: bytes.and_then(described),
+                    ..definition(ScheduleSpec::default(), 0, "")
+                },
                 search_attributes: None,
             }),
             Change::Refresh => inbox.request_refresh(),
@@ -792,6 +849,7 @@ proptest! {
     #[test]
     fn a_stored_schedule_reads_back_as_written(
         (input, notes, memo_bytes) in (0..150_000usize, 0..150_000usize, 0..150_000usize),
+        described_bytes in prop::option::of(0..150_000usize),
         (last_processed, update_time) in (time(), prop::option::of(time())),
         due_before_change in occurrences(),
         search in prop::option::of(search_state()),
@@ -799,7 +857,10 @@ proptest! {
         (through, pause_changes, dropped) in any::<(u64, u64, u64)>(),
         changes in changes(),
     ) {
-        let definition = definition(spec(), input, &"n".repeat(notes));
+        let definition = ScheduleDefinition {
+            described: described_bytes.and_then(described),
+            ..definition(spec(), input, &"n".repeat(notes))
+        };
         let memo = memo(memo_bytes);
         let record = ScheduleRecord {
             last_processed,
@@ -827,7 +888,7 @@ proptest! {
             head: head(),
             deleted: false,
             documents: ScheduleDocuments {
-                record: encode_document(RECORD_LAYOUT, &record).unwrap(),
+                record: encode_record(&record).unwrap(),
                 inbox: encode_inbox(&inbox).unwrap(),
                 listing: encode_document(LISTING_LAYOUT, &listing).unwrap(),
             },
@@ -842,6 +903,12 @@ proptest! {
         prop_assert_eq!(read.record.memo.get(), record.memo.get());
         prop_assert_eq!(read.record.definition.action.get(), record.definition.action.get());
         prop_assert_eq!(read.listing.definition.get(), listing.definition.get());
+        let value = |definition: &ScheduleDefinition| {
+            definition.described.as_ref().map(|value| value.get().cloned())
+        };
+        prop_assert_eq!(value(&read.record.definition), value(&record.definition));
+        let update = |inbox: &ScheduleInbox| inbox.replacement().map(|new| value(&new.definition));
+        prop_assert_eq!(update(&read.inbox), update(&inbox));
         prop_assert_eq!((read.record, read.inbox, read.listing), (record, inbox, listing));
     }
 }
@@ -903,11 +970,11 @@ proptest! {
     #[test]
     fn the_largest_schedule_fits_its_row_and_each_write_a_transaction(
         split in 0..=REQUEST_BYTES,
-        in_notes in any::<bool>(),
+        rest in prop_oneof![Just(Rest::Notes), Just(Rest::Spec), Just(Rest::Described)],
         new_split in 0..=REQUEST_BYTES,
     ) {
         let name = ScheduleName { namespace_id: NamespaceId(Uuid::nil()), schedule_id: "s".into() };
-        let new = largest_schedule(name, largest_definition(split, in_notes));
+        let new = largest_schedule(name, largest_definition(split, rest));
         let mut stored = BTreeSet::new();
         let Decision::Write(write, _) = decide_create(&new, None, None, CREATED).unwrap() else {
             panic!("nothing is there");
@@ -925,7 +992,7 @@ proptest! {
         // Another one replaces that before anybody has applied it.
         for split in [new_split, REQUEST_BYTES - new_split] {
             schedule.inbox.accept_replacement(ScheduleReplacement {
-                definition: largest_definition(split, in_notes),
+                definition: largest_definition(split, rest),
                 search_attributes: Some(schedule.record.search_attributes.clone()),
             });
             let held = row(&schedule);
@@ -949,23 +1016,40 @@ proptest! {
     }
 }
 
-/// A definition as large as a request may be, with `input` bytes in its input and the rest
-/// in its notes or its spec.
-fn largest_definition(input: usize, in_notes: bool) -> ScheduleDefinition {
-    let (mut spec, rest) = (spec(), "c".repeat(REQUEST_BYTES - input));
-    if in_notes {
-        return definition(spec, input, &rest);
+/// Where the largest definition has what is not in its input.
+#[derive(Clone, Copy, Debug)]
+enum Rest {
+    Notes,
+    Spec,
+    Described,
+}
+
+/// v1.32.0 lets search attributes take 40 KiB together
+/// (`frontend.searchAttributesTotalSizeLimit`, `common/dynamicconfig/constants.go @ v1.32.0`).
+const ATTRIBUTES_BYTES: usize = 40 * 1024;
+
+/// A definition as large as a request may be, with `input` bytes in its input.
+fn largest_definition(input: usize, rest: Rest) -> ScheduleDefinition {
+    let left = REQUEST_BYTES - input;
+    match rest {
+        Rest::Notes => definition(spec(), input, &"c".repeat(left)),
+        Rest::Spec => {
+            let mut spec = spec();
+            spec.structured_calendars[0].comment = "c".repeat(left);
+            definition(spec, input, "")
+        }
+        // The action's search attributes can be in here a second time, as they were spelled.
+        Rest::Described => ScheduleDefinition {
+            described: described(left + ATTRIBUTES_BYTES),
+            ..definition(spec(), input, "")
+        },
     }
-    spec.structured_calendars[0].comment = rest;
-    definition(spec, input, "")
 }
 
 /// A schedule with `definition` in which everything else is as large as it can be.
 fn largest_schedule(name: ScheduleName, definition: ScheduleDefinition) -> NewSchedule {
     let id = "i".repeat(ID_BYTES);
-    // v1.32.0 lets a schedule's search attributes take 40 KiB together
-    // (`frontend.searchAttributesTotalSizeLimit`, `common/dynamicconfig/constants.go @ v1.32.0`).
-    let text = SearchAttrValue::Keyword("k".repeat(40 * 1024));
+    let text = SearchAttrValue::Keyword("k".repeat(ATTRIBUTES_BYTES));
     let attributes = SearchAttributes(BTreeMap::from([("A".into(), text)]));
     let memo = memo(REQUEST_BYTES);
     let mut listing = listing(&definition, memo.clone());
@@ -1048,7 +1132,7 @@ fn row(schedule: &StoredSchedule) -> ScheduleRow {
         head: schedule.head.clone(),
         deleted: false,
         documents: ScheduleDocuments {
-            record: encode_document(RECORD_LAYOUT, &schedule.record).unwrap(),
+            record: encode_record(&schedule.record).unwrap(),
             inbox: encode_inbox(&schedule.inbox).unwrap(),
             listing: encode_document(LISTING_LAYOUT, &schedule.listing).unwrap(),
         },

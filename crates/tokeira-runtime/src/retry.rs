@@ -101,10 +101,58 @@ pub fn workflow_retry_policy_with_defaults(mut policy: RetryPolicy) -> RetryPoli
             policy
                 .initial_interval
                 .saturating_mul(100)
-                .min(Duration::seconds(3_153_600_000)),
+                .min(LONGEST_INTERVAL),
         );
     }
     policy
+}
+
+/// The longest interval that admission keeps, 100 years
+/// (common/primitives/timestamp/duration.go:10-12,82-85 @ v1.32.0).
+const LONGEST_INTERVAL: Duration = Duration::seconds(3_153_600_000);
+
+/// The policy that a schedule's run starts with, or why nothing starts with it.
+///
+/// Create and update keep a schedule's policy unjudged, so each start fills in what it leaves
+/// out and then checks it, in this order. A policy that allows one attempt never retries, and
+/// is taken as it is (chasm/lib/workflow/validator.go:87-95 and
+/// common/retrypolicy/retry_policy.go:80-140 @ v1.32.0).
+pub(crate) fn scheduled_retry_policy(policy: RetryPolicy) -> Result<RetryPolicy, String> {
+    let mut policy = workflow_retry_policy_with_defaults(policy);
+    if policy.maximum_attempts == 1 {
+        return Ok(policy);
+    }
+    // An interval whose parts had different signs comes here as a negative one.
+    let checked = |name: &str, interval: Duration| {
+        if interval.is_negative() {
+            return Err(format!(
+                "invalid {name} set on retry policy: it is negative, or its seconds and \
+                 nanoseconds have different signs"
+            ));
+        }
+        Ok(interval.min(LONGEST_INTERVAL))
+    };
+    policy.initial_interval = checked("InitialInterval", policy.initial_interval)?;
+    if policy.backoff_coefficient < 1.0 {
+        return Err("BackoffCoefficient cannot be less than 1 on retry policy.".into());
+    }
+    policy.maximum_interval = policy
+        .maximum_interval
+        .map(|interval| checked("MaximumInterval", interval))
+        .transpose()?;
+    // The defaults have made it positive, unless it is negative and refused above.
+    if policy
+        .maximum_interval
+        .is_some_and(|maximum| maximum < policy.initial_interval)
+    {
+        return Err("MaximumInterval cannot be less than InitialInterval on retry policy.".into());
+    }
+    // A schedule keeps the 32 bits of a negative count.
+    if policy.maximum_attempts > i32::MAX as u32 {
+        return Err("MaximumAttempts cannot be negative on retry policy.".into());
+    }
+    tokeira_kernel::validate_retry_timeout_types(&policy.non_retryable_error_types)?;
+    Ok(policy)
 }
 
 /// Why a retry chain ended, mirroring the v1.31.0 `RetryState` derivation in
@@ -275,6 +323,53 @@ mod duration_tests {
                 16_677_181_699_666_568,
             ]
         );
+    }
+
+    // common/retrypolicy/retry_policy.go:80-140 @ v1.32.0
+    #[test]
+    fn a_scheduled_retry_policy_is_filled_in_and_then_checked() {
+        let seconds = Duration::seconds;
+        let policy =
+            |initial, backoff_coefficient, maximum: Option<i64>, attempts: i32| RetryPolicy {
+                initial_interval: seconds(initial),
+                backoff_coefficient,
+                maximum_interval: maximum.map(seconds),
+                maximum_attempts: attempts as u32,
+                non_retryable_error_types: Vec::new(),
+            };
+        let century = LONGEST_INTERVAL.whole_seconds();
+        for (sent, kept) in [
+            (policy(0, 0.0, None, 0), policy(1, 2.0, Some(100), 0)),
+            (policy(3, 1.0, Some(3), 5), policy(3, 1.0, Some(3), 5)),
+            (
+                policy(century + 1, 1.0, Some(century + 2), 0),
+                policy(century, 1.0, Some(century), 0),
+            ),
+            // One attempt never retries, so nothing about it is judged or capped.
+            (
+                policy(century + 1, -1.0, Some(-1), 1),
+                policy(century + 1, -1.0, Some(-1), 1),
+            ),
+        ] {
+            assert_eq!(scheduled_retry_policy(sent), Ok(kept));
+        }
+        // Each is wrong in this and in everything that is checked after it.
+        for (sent, reason) in [
+            (policy(-1, 0.5, Some(-2), -1), "InitialInterval"),
+            (policy(5, 0.5, Some(-2), -1), "BackoffCoefficient"),
+            (policy(5, 1.0, Some(-2), -1), "MaximumInterval set"),
+            (policy(5, 1.0, Some(2), -1), "MaximumInterval cannot"),
+            (policy(5, 1.0, None, -1), "MaximumAttempts"),
+            (policy(5, 1.0, None, i32::MIN), "MaximumAttempts"),
+        ] {
+            let error = scheduled_retry_policy(sent).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+        let mut typed = policy(0, 0.0, None, 0);
+        typed.non_retryable_error_types = vec!["TemporalTimeout:Never".into()];
+        assert!(scheduled_retry_policy(typed.clone()).is_err());
+        typed.non_retryable_error_types = vec!["TemporalTimeout:Heartbeat".into()];
+        assert!(scheduled_retry_policy(typed).is_ok());
     }
 
     #[test]

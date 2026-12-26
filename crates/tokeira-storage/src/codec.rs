@@ -1492,7 +1492,8 @@ pub(crate) fn encode_document<T: Serialize>(layout: u8, value: &T) -> Result<Vec
     Ok(bytes)
 }
 
-/// Decode a document that [`encode_document`] wrote with `layout`, the only one so far.
+/// Decode a document that [`encode_document`] wrote with `layout`, the newest one that the
+/// caller reads. If it reads an older one too, it looks for that number first.
 pub(crate) fn decode_document<T: DeserializeOwned>(layout: u8, bytes: &[u8]) -> Result<T> {
     match bytes.split_first() {
         Some((found, document)) if *found == layout => {

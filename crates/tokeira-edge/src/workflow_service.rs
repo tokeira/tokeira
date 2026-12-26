@@ -4990,7 +4990,8 @@ impl WorkflowService {
             .map_err(|error| EdgeError::BadRequest(error.to_string()))
     }
 
-    /// An authored clear has no stored value from which to infer a type.
+    /// An authored clear has no stored value from which to infer a type, and
+    /// a value that is kept as it was sent may have come without one.
     /// DescribeSchedule fills in missing types on the response only, using
     /// the current definitions and preserving any type the caller supplied
     /// (service/frontend/workflow_handler.go:4510-4514,4573-4586,4612-4617

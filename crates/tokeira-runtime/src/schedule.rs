@@ -297,9 +297,24 @@ pub struct IntervalSpec {
     pub phase: Option<Duration>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScheduleAction {
-    pub start_workflow: StartWorkflowAction,
+    /// The workflow to start. A create may leave it out, and then nothing starts until an
+    /// update, which has to bring one, does
+    /// (service/worker/scheduler/workflow.go:1390-1394 and
+    /// service/frontend/workflow_handler.go:3933-3935,6886-6889 @ v1.32.0).
+    pub start_workflow: Option<StartWorkflowAction>,
+    /// The parts of the caller's message that `start_workflow` doesn't give back, an encoded
+    /// `temporal.api.workflow.v1.NewWorkflowExecutionInfo` that has nothing else. `None` if it
+    /// gives back everything, as it does for most.
+    ///
+    /// The scheduler keeps the message, and describe returns it, down to what was sent empty
+    /// and not left out (service/worker/scheduler/workflow.go:1152-1163 @ v1.32.0). No start
+    /// uses these parts. Among them is the versioning override, which the scheduler leaves out
+    /// of the start request and nobody checks, so it can be one that no start would accept
+    /// (service/worker/scheduler/workflow.go:1514-1533 and
+    /// service/frontend/workflow_handler.go:3929-3984 @ v1.32.0).
+    pub described: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1602,7 +1617,7 @@ mod tests {
                 ..Default::default()
             },
             action: ScheduleAction {
-                start_workflow: StartWorkflowAction {
+                start_workflow: Some(StartWorkflowAction {
                     workflow_id: WorkflowId("wf".to_string()),
                     workflow_type: WorkflowType("type".to_string()),
                     task_queue: TaskQueueName("q".to_string()),
@@ -1617,7 +1632,8 @@ mod tests {
                     search_attribute_clears: Default::default(),
                     user_metadata: None,
                     priority: None,
-                },
+                }),
+                described: None,
             },
             policies: SchedulePolicies::default(),
             state: ScheduleState::default(),
@@ -1628,6 +1644,14 @@ mod tests {
             continued_failure: None,
             conflict_token: Vec::new(),
         }
+    }
+
+    fn start_of(entry: &ScheduleEntry) -> &StartWorkflowAction {
+        entry.action.start_workflow.as_ref().expect("an action")
+    }
+
+    fn start_of_mut(entry: &mut ScheduleEntry) -> &mut StartWorkflowAction {
+        entry.action.start_workflow.as_mut().expect("an action")
     }
 
     #[test]
@@ -3201,7 +3225,7 @@ mod tests {
         entry.policies.pause_on_failure = true;
         let namespace_id = entry.namespace_id;
         let schedule_id = entry.schedule_id.clone();
-        let task_queue = entry.action.start_workflow.task_queue.clone();
+        let task_queue = start_of(&entry).task_queue.clone();
         store.create(entry).expect("create");
         let runtime = make_runtime(Arc::new(InMemoryStore::default()));
 

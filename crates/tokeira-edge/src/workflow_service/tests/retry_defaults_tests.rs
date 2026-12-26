@@ -737,7 +737,8 @@ async fn check_scheduled_timeouts(execution: i64, run: Option<i64>, expected_run
             .await
             .unwrap()
             .action
-            .start_workflow;
+            .start_workflow
+            .unwrap();
         assert_eq!(
             stored.workflow_execution_timeout,
             Some(Duration::seconds(execution))
@@ -839,7 +840,7 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
         // Only a full update sets this time. Neither trigger path moves
         // it (service/worker/scheduler/workflow.go:465-518,1027 @ v1.32.0).
         assert_eq!(entry.info.update_time, update_time);
-        let stored = entry.action.start_workflow.retry_policy;
+        let stored = entry.action.start_workflow.unwrap().retry_policy;
         assert_eq!(
             stored.as_ref().map(|p| p.backoff_coefficient),
             policy.as_ref().map(|p| p.backoff_coefficient)

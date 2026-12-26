@@ -382,12 +382,11 @@ absent when the last field is removed
 `common/persistence/visibility/visibility_manager_impl.go:286-303` and
 `service/frontend/workflow_handler.go:3895-3902,4417-4426,4556-4560,5117,5128-5131,5219-5237,6984-6994 @ v1.32.0`).
 
-**Intentionally lossy fields (documented in UNSUPPORTED_FIELDS.md):**
-- `ScheduleSpec.timezone_data` — dropped on describe/list per proto documentation
+**Intentionally lossy fields, as in v1.32.0:**
+- `ScheduleSpec.timezone_data` — dropped on list
 - `CalendarSpec` / `cron_string` — compiled to `StructuredCalendarSpec` on ingest; originals not stored
-- `NewWorkflowExecutionInfo.header` — not modeled internally
-- `NewWorkflowExecutionInfo.user_metadata` — not modeled internally
-- `NewWorkflowExecutionInfo.versioning_override` — not supported; schedules always use assignment rule evaluation (equivalent to `AutoUpgrade`). If a schedule action carries a pinned override, `create_schedule` / `update_schedule` SHALL reject with `INVALID_ARGUMENT`.
+
+Describe returns the action's `NewWorkflowExecutionInfo` as it was sent, except that a queue gets its default kind, a search attribute its type, and a timeout is at most 100 years. What the start's fields don't give back is stored beside them, as one encoded message of the same type. Examples are the versioning override, the task queue's normal name, the reuse policy, and which fields were sent empty. `create_schedule` and `update_schedule` don't check the override, and the start a schedule makes leaves it out (`service/worker/scheduler/workflow.go:1152-1163,1514-1533 @ v1.32.0`).
 
 ### Integration: cron_schedule Field
 
@@ -572,7 +571,8 @@ Each property test is tagged: `// Feature: edge-schedule-transport, Property N: 
 | `test_create_initializes_info` | 2.5 | Create schedule, verify zero counters and create_time |
 | `test_create_default_state` | 2.6 | Create without explicit state, verify defaults |
 | `test_empty_schedule_id_rejected` | 2.7 | Empty schedule_id returns INVALID_ARGUMENT |
-| `test_missing_spec_rejected` | 2.8 | Missing spec returns INVALID_ARGUMENT |
+| `a_schedule_is_created_without_a_spec_or_an_action` | 2.8 | A missing schedule, spec or action is described as an empty one |
+| `only_a_create_may_leave_the_action_out` | 2.8, 4.7 | An update without an action returns INVALID_ARGUMENT |
 | `test_describe_includes_future_times` | 3.3 | Describe returns computed future_action_times |
 | `test_update_sets_update_time` | 4.6 | Update sets ScheduleInfo.update_time |
 | `test_delete_stops_engine_evaluation` | 5.3 | Delete schedule, verify engine skips it |

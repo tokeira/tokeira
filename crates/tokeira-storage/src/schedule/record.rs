@@ -126,6 +126,35 @@ pub struct StartWorkflowAction {
     pub priority: Option<Priority>,
 }
 
+impl StartWorkflowAction {
+    /// What a schedule without an action has in place of one. Every field is empty.
+    pub fn absent() -> Self {
+        Self {
+            workflow_id: WorkflowId(String::new()),
+            workflow_type: WorkflowType(String::new()),
+            task_queue: TaskQueueName::default(),
+            input: Payloads::default(),
+            header: None,
+            workflow_execution_timeout: None,
+            workflow_run_timeout: None,
+            workflow_task_timeout: None,
+            retry_policy: None,
+            memo: Memo::default(),
+            search_attributes: SearchAttributes::default(),
+            search_attribute_clears: BTreeMap::new(),
+            user_metadata: None,
+            priority: None,
+        }
+    }
+
+    /// Whether this is [`Self::absent`]. The workflow type tells it, because no create or
+    /// update may leave that empty, unlike the workflow ID
+    /// (`service/frontend/workflow_handler.go:3937-3943 @ v1.32.0`).
+    pub fn is_absent(&self) -> bool {
+        self.workflow_type.0.is_empty()
+    }
+}
+
 /// What happens when an action comes due while an earlier run is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverlapPolicy {
@@ -174,12 +203,21 @@ pub struct ScheduleState {
 pub struct ScheduleDefinition {
     /// When it fires.
     pub spec: LargeValue<ScheduleSpec>,
-    /// What it starts.
+    /// What it starts, or [`StartWorkflowAction::absent`]. Only a create may leave the action
+    /// out.
     pub action: LargeValue<StartWorkflowAction>,
     /// How.
     pub policies: SchedulePolicies,
     /// Its state.
     pub state: ScheduleState,
+    /// The parts of its action that no start uses and only describe shows, as the caller sent
+    /// them: an encoded `temporal.api.workflow.v1.NewWorkflowExecutionInfo` that has nothing
+    /// else. Most schedules have none.
+    ///
+    /// Serde leaves it out, because a record and an inbox have it after everything else, in
+    /// a layout of its own. `encode_record` and `encode_inbox` put it there.
+    #[serde(skip)]
+    pub described: Option<LargeValue<Vec<u8>>>,
 }
 
 /// One time of a schedule, before and after its jitter.
@@ -590,6 +628,13 @@ impl ScheduleInbox {
             .map(|(_, replacement)| replacement)
     }
 
+    /// What the last full update defines.
+    pub(super) fn replaced_definition_mut(&mut self) -> Option<&mut ScheduleDefinition> {
+        self.replacement
+            .as_mut()
+            .map(|(_, replacement)| &mut replacement.definition)
+    }
+
     /// Whether someone asked for the runs to be looked at again.
     pub fn refresh_requested(&self) -> bool {
         self.refresh.is_some()
@@ -688,7 +733,7 @@ impl ScheduleInbox {
 /// What a list shows of a definition. It changes only with one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListedDefinition {
-    /// The type of the workflows it starts.
+    /// The type of the workflows it starts. Empty if it has no action.
     pub workflow_type: WorkflowType,
     /// Its notes.
     pub notes: String,
@@ -718,18 +763,28 @@ pub struct ScheduleListing {
 // doesn't compile until that value is listed.
 
 impl ScheduleDefinition {
-    fn values(&self) -> [&dyn StoredValue; 3] {
+    fn values(&self) -> impl Iterator<Item = &dyn StoredValue> {
         let Self {
             spec,
             action,
             policies: _,
             state,
+            described,
         } = self;
-        [spec, action, &state.notes]
+        let values: [&dyn StoredValue; 3] = [spec, action, &state.notes];
+        let described = described.as_ref();
+        values
+            .into_iter()
+            .chain(described.map(|value| value as &dyn StoredValue))
     }
 
-    fn values_mut(&mut self) -> [&mut dyn StoredValue; 3] {
-        [&mut self.spec, &mut self.action, &mut self.state.notes]
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut dyn StoredValue> {
+        let described = self.described.as_mut();
+        let values: [&mut dyn StoredValue; 3] =
+            [&mut self.spec, &mut self.action, &mut self.state.notes];
+        values
+            .into_iter()
+            .chain(described.map(|value| value as &mut dyn StoredValue))
     }
 }
 
@@ -760,7 +815,7 @@ impl ScheduleRecord {
         } = self;
         let result = last_completion_result.as_ref();
         let failure = continued_failure.as_ref();
-        let definition = definition.values().into_iter();
+        let definition = definition.values();
         definition
             .chain([memo as &dyn StoredValue])
             .chain(result.map(|value| value as &dyn StoredValue))
@@ -770,7 +825,7 @@ impl ScheduleRecord {
     pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut dyn StoredValue> {
         let result = self.last_completion_result.as_mut();
         let failure = self.continued_failure.as_mut();
-        let definition = self.definition.values_mut().into_iter();
+        let definition = self.definition.values_mut();
         definition
             .chain([&mut self.memo as &mut dyn StoredValue])
             .chain(result.map(|value| value as &mut dyn StoredValue))

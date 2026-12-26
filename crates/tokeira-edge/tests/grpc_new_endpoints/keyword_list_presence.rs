@@ -205,11 +205,21 @@ async fn continue_as_new_and_successor_preserve_the_command_lists() {
 #[tokio::test]
 async fn describe_schedule_distinguishes_its_attributes_from_the_start_action() {
     let grpc = grpc_with_registered_attributes().await;
-    let mut action_attributes = lists().unwrap();
-    let typed_clear = typed("null", "INDEXED_VALUE_TYPE_KEYWORD");
-    action_attributes
-        .indexed_fields
-        .insert("CustomKeyword".into(), typed_clear.clone());
+    let action_attributes = attributes(&[
+        ("CustomList", typed("[[]]", "KeywordList")),
+        ("SpacedList", typed("[ ]", "KeywordList")),
+        ("ClearedList", json("[]")),
+        ("CustomKeyword", typed("null", "INDEXED_VALUE_TYPE_KEYWORD")),
+        ("CustomInt", json(" 7")),
+    ]);
+    // The action's come back as they were sent, and one without a type gets it.
+    let described = attributes(&[
+        ("CustomList", typed("[[]]", "KeywordList")),
+        ("SpacedList", typed("[ ]", "KeywordList")),
+        ("ClearedList", typed("[]", "KeywordList")),
+        ("CustomKeyword", typed("null", "INDEXED_VALUE_TYPE_KEYWORD")),
+        ("CustomInt", typed(" 7", "Int")),
+    ]);
     let schedule = Schedule {
         spec: Some(Default::default()),
         action: Some(ScheduleAction {
@@ -217,7 +227,7 @@ async fn describe_schedule_distinguishes_its_attributes_from_the_start_action() 
                 workflow_id: "scheduled".into(),
                 workflow_type: start_request("scheduled").workflow_type,
                 task_queue: queue(),
-                search_attributes: Some(action_attributes),
+                search_attributes: action_attributes,
                 ..Default::default()
             })),
         }),
@@ -243,9 +253,5 @@ async fn describe_schedule_distinguishes_its_attributes_from_the_start_action() 
         .into_inner();
     assert_lists(response.search_attributes);
     let Action::StartWorkflow(action) = response.schedule.unwrap().action.unwrap().action.unwrap();
-    let mut authored = action.search_attributes.unwrap();
-    let clear = authored.indexed_fields.remove("ClearedList").unwrap();
-    assert_eq!(clear, typed("[]", "KeywordList"));
-    assert_eq!(authored.indexed_fields["CustomKeyword"], typed_clear);
-    assert_lists(Some(authored));
+    assert_eq!(action.search_attributes, described);
 }

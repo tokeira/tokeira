@@ -35,10 +35,13 @@ use tokeira_types::{
 
 use super::{
     BufferedAction, OverlapPolicy, ScheduleActionResult, ScheduleEntry, ScheduleStore,
-    WorkflowExecution, WorkflowExecutionStatus, forward::Sent, schedule_workflow_id,
-    scheduled_workflow_search_attributes,
+    StartWorkflowAction, WorkflowExecution, WorkflowExecutionStatus, forward::Sent,
+    schedule_workflow_id, scheduled_workflow_search_attributes,
 };
-use crate::{KernelRejected, StartWorkflowResult, TokeiraRuntime, record_lease::HeldLease};
+use crate::{
+    KernelRejected, StartWorkflowResult, TokeiraRuntime, record_lease::HeldLease,
+    retry::scheduled_retry_policy,
+};
 
 /// The longest that one attempt at a start, cancel or terminate may take.
 pub const SCHEDULE_ATTEMPT_LIMIT: StdDuration = ATTEMPT_LIMIT.unsigned_abs();
@@ -77,10 +80,17 @@ pub(super) struct DecidedStart {
 impl DecidedStart {
     /// The workflow ID that the start gives its run, and so where the run has
     /// its home.
-    pub(super) fn workflow_id(&self, definition: &ScheduleEntry) -> WorkflowId {
-        let base = &definition.action.start_workflow.workflow_id;
-        schedule_workflow_id(base, self.action.nominal_time)
+    pub(super) fn workflow_id(&self, definition: &ScheduleEntry) -> Result<WorkflowId, Refused> {
+        let base = &action_of(definition)?.workflow_id;
+        Ok(schedule_workflow_id(base, self.action.nominal_time))
     }
+}
+
+/// What a decided start starts. A schedule without an action decides none
+/// ([`ScheduleEntry::decide`]), so a missing one is no more than a refusal.
+fn action_of(definition: &ScheduleEntry) -> Result<&StartWorkflowAction, Refused> {
+    let action = definition.action.start_workflow.as_ref();
+    action.ok_or_else(|| Refused("the schedule has no action".into()))
 }
 
 /// A cancel or terminate of the running workflows that has not finished.
@@ -276,18 +286,7 @@ impl ScheduleStore {
         }
         let clock = runtime.clock();
         self.acquire_start_permit(definition.namespace_id).await;
-        // The frontend checks the priority of every start and the scheduler
-        // passes it on unchecked, so an invalid one fails each start and
-        // never a create or an update
-        // (service/frontend/workflow_handler.go:678 and
-        // service/worker/scheduler/workflow.go:1532 @ v1.32.0).
-        if let Some(Err(reason)) = definition
-            .action
-            .start_workflow
-            .priority
-            .as_ref()
-            .map(tokeira_kernel::Priority::validate)
-        {
+        if let Err(reason) = check_start(definition) {
             log_refused(definition, start, &reason);
             return Some(StartOutcome::Refused);
         }
@@ -417,7 +416,7 @@ impl ScheduleStore {
         if sent && let Some(run) = recorded_run(runtime, definition, start).await? {
             return Ok(Some(run));
         }
-        let workflow_id = start.workflow_id(definition);
+        let workflow_id = start.workflow_id(definition)?;
         let request_id = &start.request_id;
         let sent = self.send_elsewhere(runtime, definition, request_id, &workflow_id, None, limit);
         match sent.await? {
@@ -464,7 +463,7 @@ pub(super) async fn start_here<R: RunRepository + 'static>(
     definition: &ScheduleEntry,
     start: &DecidedStart,
 ) -> anyhow::Result<WorkflowExecution> {
-    let request = start_request(runtime, definition, start);
+    let request = start_request(runtime, definition, start)?;
     let workflow_id = request.workflow_id.clone();
     let run = match runtime.start_workflow_with_policy(request).await {
         Ok(
@@ -529,7 +528,7 @@ pub(super) async fn recorded_run<R: RunRepository + 'static>(
 ) -> anyhow::Result<Option<WorkflowExecution>> {
     let execution = ExecutionRef {
         namespace_id: definition.namespace_id,
-        workflow_id: start.workflow_id(definition),
+        workflow_id: start.workflow_id(definition)?,
         run_id: None,
     };
     let record = runtime
@@ -544,15 +543,31 @@ pub(super) async fn recorded_run<R: RunRepository + 'static>(
     }))
 }
 
+/// What the frontend checks of a start and not of a create or an update. The scheduler passes
+/// both on unchecked, so an invalid one fails each start, before anything is sent
+/// (service/frontend/workflow_handler.go:625,678 and
+/// service/worker/scheduler/workflow.go:1514-1533 @ v1.32.0).
+fn check_start(definition: &ScheduleEntry) -> Result<(), Refused> {
+    let action = action_of(definition)?;
+    if let Some(policy) = &action.retry_policy {
+        scheduled_retry_policy(policy.clone()).map_err(Refused)?;
+    }
+    if let Some(priority) = &action.priority {
+        let valid = priority.validate();
+        valid.map_err(|reason| Refused(reason.into()))?;
+    }
+    Ok(())
+}
+
 fn start_request<R: RunRepository + 'static>(
     runtime: &TokeiraRuntime<R>,
     definition: &ScheduleEntry,
     start: &DecidedStart,
-) -> StartRequest {
-    let action = &definition.action.start_workflow;
+) -> Result<StartRequest, Refused> {
+    let action = action_of(definition)?;
     let nominal_time = start.action.nominal_time;
     let namespace_id = definition.namespace_id;
-    let workflow_id = start.workflow_id(definition);
+    let workflow_id = start.workflow_id(definition)?;
     let run_id = start.run_id;
     // Only explicitly overlapping requests discard the chain result
     // (service/worker/scheduler/workflow.go:1499-1504 @ v1.32.0).
@@ -562,8 +577,14 @@ fn start_request<R: RunRepository + 'static>(
             action.workflow_execution_timeout,
             action.workflow_run_timeout,
         );
+    let retry_policy = action
+        .retry_policy
+        .clone()
+        .map(scheduled_retry_policy)
+        .transpose()
+        .map_err(Refused)?;
     let now = runtime.clock().now();
-    StartRequest {
+    Ok(StartRequest {
         advice_policy: crate::runtime::continue_as_new_advice_policy(),
         run_key: RunKey::derive(namespace_id, &workflow_id, run_id),
         namespace_id,
@@ -584,10 +605,7 @@ fn start_request<R: RunRepository + 'static>(
         workflow_task_timeout: action
             .workflow_task_timeout
             .unwrap_or(Duration::seconds(10)),
-        retry_policy: action
-            .retry_policy
-            .clone()
-            .map(crate::retry::workflow_retry_policy_with_defaults),
+        retry_policy,
         conflict_policy: WorkflowIdConflictPolicy::Fail,
         reuse_policy: if start.action.manual {
             WorkflowIdReusePolicy::AllowDuplicate
@@ -598,6 +616,8 @@ fn start_request<R: RunRepository + 'static>(
         initiator: None,
         deployment: None,
         build_id: None,
+        // The action's own override stays behind, so its run is routed as if there were none
+        // (service/worker/scheduler/workflow.go:1514-1533 @ v1.32.0).
         versioning_override: None,
         workflow_start_delay: None,
         completion_callbacks: Vec::new(),
@@ -629,7 +649,7 @@ fn start_request<R: RunRepository + 'static>(
         eager_execution_accepted: false,
         reserved_poller_identity: None,
         inherited_versioning_info: None,
-    }
+    })
 }
 
 /// Ask one run's chain to stop, once.

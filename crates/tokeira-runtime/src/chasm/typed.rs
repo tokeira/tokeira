@@ -912,6 +912,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_poll_learns_at_once_that_its_execution_was_deleted() {
+        let fx = fixture();
+        let since = TypedEngine::<Counter>::new(fx.engine.clone())
+            .start(
+                key(),
+                CounterData::default(),
+                None,
+                BusinessIdPolicy::default(),
+            )
+            .await
+            .unwrap()
+            .reference
+            .execution_versioned_transition;
+        let poll = || fx.engine.poll_component(PollRequest { key: key(), since });
+        // The poll waits before the delete begins.
+        let target = key();
+        let (waiting, deleted) = tokio::join!(poll(), fx.engine.delete_execution(&target));
+        deleted.unwrap();
+        assert!(matches!(waiting, Err(ChasmError::ExecutionNotFound)));
+        assert!(matches!(poll().await, Err(ChasmError::ExecutionNotFound)));
+    }
+
+    #[tokio::test]
     async fn reference_resolves_the_current_run_from_the_pointer() {
         let fx = fixture();
         let typed = TypedEngine::<Counter>::new(fx.engine.clone());

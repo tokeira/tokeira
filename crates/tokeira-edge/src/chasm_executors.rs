@@ -13,12 +13,14 @@ use std::{
 use async_trait::async_trait;
 use prost::Message as _;
 use tokeira_chasm::{
-    BusinessIdPolicy, ChasmError, ComponentRef, ExecutionKey, ScheduledTask, StartActivityTask,
-    Task, TaskId, TaskOutcome, VersionedTransition, task_type_id_for_fqn,
+    BusinessIdPolicy, ChasmError, Component as _, ComponentRef, ExecutionKey, ScheduledTask,
+    StartActivityTask, Task, TaskId, TaskOutcome, VersionedTransition, archetype_id_for_fqn,
+    task_type_id_for_fqn,
 };
 use tokeira_chasm_activity::{
-    ActivityCallback, ActivityConfig, ActivityState, ActivityStatus, CallbackSpec, CallbackTarget,
-    DELIVER_CALLBACK_TASK_ID, DISPATCH_TASK_ID, DeliverCallback, DispatchTask, activity_callback,
+    ActivityCallback, ActivityConfig, ActivityExecution, ActivityState, ActivityStatus,
+    CallbackSpec, CallbackTarget, DELIVER_CALLBACK_TASK_ID, DISPATCH_TASK_ID, DeliverCallback,
+    DispatchTask, activity_callback,
     callbacks::{decode_task_id, encode_task_id},
     non_retryable_delivery_failure, retryable_delivery_failure,
     statemachine::terminal_outcome,
@@ -44,6 +46,7 @@ use crate::{
         retry_policy_fields, start_activity,
     },
     errors::EdgeError,
+    grpc::payload_limits,
     namespace_cache::NamespaceCache,
     search_attribute_admission,
     workflow_service::VisibilityApi,
@@ -247,7 +250,9 @@ fn activity_completion(state: &ActivityState) -> anyhow::Result<NexusCompletion>
         Failure::decode(state.outcome_failure())?
     };
     let canceled = state.status() == ActivityStatus::Canceled;
-    if canceled && failure.failure_info.is_none() {
+    // The close stores the parts of these two failures, not their encoded form
+    // (chasm/lib/activity/statemachine.go:301-313,363-376 @ v1.32.0).
+    if canceled {
         failure.failure_info = Some(FailureInfo::CanceledFailureInfo(
             tokeira_proto::failure::CanceledFailureInfo {
                 identity: state.cancel_identity.clone(),
@@ -258,6 +263,12 @@ fn activity_completion(state: &ActivityState) -> anyhow::Result<NexusCompletion>
                         state.canceled_details.as_slice(),
                     )?)
                 },
+            },
+        ));
+    } else if state.status() == ActivityStatus::Terminated {
+        failure.failure_info = Some(FailureInfo::TerminatedFailureInfo(
+            tokeira_proto::failure::TerminatedFailureInfo {
+                identity: state.terminate_identity.clone(),
             },
         ));
     }
@@ -480,9 +491,30 @@ impl StartActivityExecutor {
         self
     }
 
+    /// Whether this task's activity runs already. A parent holds its start until
+    /// the child reports back, and every rebuild runs the start again. Release
+    /// 0.9.1 started children without a limit on their user metadata, so refusing
+    /// such a repeat would tell the parent that its running child failed.
+    async fn already_started(
+        &self,
+        engine: &ChasmEngine,
+        key: &ExecutionKey,
+        task_id: TaskId,
+        request: &StartActivityTask,
+    ) -> Result<bool, EdgeError> {
+        let archetype = archetype_id_for_fqn(ActivityExecution::FQN);
+        let current = engine
+            .current_run(&key.namespace_id, archetype, &request.activity_id)
+            .await
+            .map_err(|error| EdgeError::Internal(error.to_string()))?;
+        Ok(current.is_some_and(|run| run.request_id == start_request_id(key, task_id)))
+    }
+
     async fn validate_metadata(
         &self,
+        engine: &ChasmEngine,
         key: &ExecutionKey,
+        task_id: TaskId,
         request: &StartActivityTask,
     ) -> Result<(), EdgeError> {
         for (field, value) in [
@@ -505,15 +537,20 @@ impl StartActivityExecutor {
                 )?,
             )
         };
-        if !request.user_metadata.is_empty() {
-            UserMetadata::decode(request.user_metadata.as_slice()).map_err(|error| {
-                EdgeError::BadRequest(format!("invalid user metadata: {error}"))
-            })?;
-        }
         // Staged starts bypass the public standalone-activity gate, so admission
-        // always runs, in the public start's order
-        // (`crate::search_attribute_admission`). User metadata has no semantic
-        // checks (chasm/lib/activity/validator.go:344-364 @ v1.31.0).
+        // always runs, in the public start's order: the user metadata's sizes, then
+        // the search attributes (`crate::search_attribute_admission`).
+        if !request.user_metadata.is_empty() {
+            let metadata =
+                UserMetadata::decode(request.user_metadata.as_slice()).map_err(|error| {
+                    EdgeError::BadRequest(format!("invalid user metadata: {error}"))
+                })?;
+            if let Err(reason) = payload_limits::check_activity_user_metadata(&metadata)
+                && !self.already_started(engine, key, task_id, request).await?
+            {
+                return Err(EdgeError::BadRequest(reason));
+            }
+        }
         let Some(attributes) = attributes else {
             return Ok(());
         };
@@ -648,7 +685,8 @@ impl SideEffectExecutor for StartActivityExecutor {
         let activity_id = request.activity_id.clone();
         let task_id = encode_task_id(task.id)?;
         let result = async {
-            self.validate_metadata(key, &request).await?;
+            self.validate_metadata(&engine, key, task.id, &request)
+                .await?;
             // A staged task is the engine's own start: it never asks the
             // start limit (`load-driven-admission`).
             start_activity(

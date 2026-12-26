@@ -209,10 +209,10 @@ pub fn record_nexus_completion_preprocess_error(namespace: &str) {
 
 /// Record one Nexus worker RPC at admission.
 ///
-/// Temporal v1.31.0 records this for poll and respond RPCs with the worker's
-/// client name and an internal-queue discriminator, independently of whether a
-/// long poll eventually finds work (`service/matching/handler.go:165-176,523-572
-/// @ v1.31.0`).
+/// Temporal v1.32.0 records this for poll and respond RPCs with the worker's
+/// client name and whether the queue's kind is an internal one, independently of
+/// whether a long poll eventually finds work
+/// (`service/matching/handler.go:160-174,526-578 @ v1.32.0`).
 pub fn record_nexus_task_request(
     namespace: &str,
     operation: &str,

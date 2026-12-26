@@ -488,6 +488,16 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       standalone and 206 pass / 1 skip for parity in all three runs (Ledger
       rows 6.33 and 14.63). The activity and client suites passed all 9 and 5
       tests respectively.
+  - [x] 4.11 Answer repeated cancel and terminate requests from the recorded request
+    ID and the status, make an ID where the request has none, keep the reason of an
+    immediate cancel as its details, terminate an open activity before its delete, and
+    check the user metadata of a component's start.
+    - _Requirements: 4.6, 18.4–18.11_
+    - DONE. Tests through the public calls cover every closed status with and without
+      a recorded cancel, a close that races with either call, and what `0.9.1`
+      stored. They also delete a scheduled, started, cancel-requested and completed
+      activity while calls wait for it. Executor tests cover both kinds of completion,
+      for a cancel and for a delete, and a child that `0.9.1` started over a limit.
 
 ## Task Dependency Graph
 
@@ -509,7 +519,8 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
   "4.1": ["3.5"], "4.2": ["3.5"], "4.3": ["3.5"], "4.4": ["4.3"],
   "4.5": ["3.5"], "4.6": ["4.5"], "4.7": ["3.5"], "4.8": ["4.2"],
   "4.9": ["4.8"],
-  "4.10": ["4.1", "4.2", "4.4", "4.6", "4.7", "4.9"]
+  "4.10": ["4.1", "4.2", "4.4", "4.6", "4.7", "4.9"],
+  "4.11": ["4.6"]
 }
 ```
 

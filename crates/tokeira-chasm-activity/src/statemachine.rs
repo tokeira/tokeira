@@ -197,14 +197,17 @@ pub enum ActivityEvent {
         /// Requesting identity.
         identity: String,
         /// The cancel request's `request_id`, stored for idempotency/conflict
-        /// detection on a repeated cancel (`activity.go:402-409 @ v1.31.0`).
+        /// detection on a repeated cancel
+        /// (`chasm/lib/activity/activity.go:947-967 @ v1.32.0`).
         request_id: String,
         /// The cancel reason, echoed on `info.canceled_reason`.
         reason: String,
     },
-    /// The cancel was acknowledged.
+    /// The cancel took effect: a worker acknowledged it, or no worker held the
+    /// activity when it was requested.
     Canceled {
-        /// Encoded `Payloads` supplied by the acknowledging worker.
+        /// Encoded `Payloads` for the canceled outcome: the worker's, or the
+        /// request's reason where no worker held the activity.
         details: Vec<u8>,
     },
     /// An operator terminated the activity.

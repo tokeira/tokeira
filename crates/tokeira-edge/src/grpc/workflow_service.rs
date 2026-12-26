@@ -399,9 +399,33 @@ impl WorkflowServiceGrpc {
             *request_id = self.inner.identities().next_uuid().to_string();
         }
         let limit = translate::MAX_ID_LENGTH_LIMIT;
-        validate_sa_request_metadata(true, limit, request_id, "")?;
+        validate_sa_request_metadata(limit, request_id, "")?;
         validate_sa_activity_id(activity_id, limit)?;
-        validate_sa_request_metadata(true, limit, "", identity)?;
+        validate_sa_request_metadata(limit, "", identity)?;
+        validate_sa_run_id(run_id)
+    }
+
+    /// The checks that cancelling and terminating a standalone activity share.
+    /// They make an ID for a request without one, so that two such requests are
+    /// never taken for one, and the refusal of the second can name the first
+    /// (chasm/lib/activity/validator.go:434-463,669-698,812-821 @ v1.32.0).
+    fn validate_sa_close_request(
+        &self,
+        bridge: &crate::chasm_activity::ActivityBridge,
+        activity_id: &str,
+        request_id: &mut String,
+        identity: &str,
+        run_id: &str,
+    ) -> Result<(), Status> {
+        if !bridge.is_enabled() {
+            return Ok(());
+        }
+        let limit = bridge.max_id_length();
+        validate_sa_activity_id(activity_id, limit)?;
+        if request_id.is_empty() {
+            *request_id = self.inner.identities().next_uuid().to_string();
+        }
+        validate_sa_request_metadata(limit, request_id, identity)?;
         validate_sa_run_id(run_id)
     }
 
@@ -1077,20 +1101,15 @@ fn validate_workflow_activity_run_id(run_id: &str) -> Result<(), Status> {
 }
 
 /// Validate the optional `request_id` and `identity` fields on a standalone-activity
-/// mutating request (cancel/terminate) against the id-length limit, with the
-/// verbatim v1.31.0 messages (`chasm/lib/activity/frontend.go @ v1.31.0`). Length is
-/// compared in bytes (Go `len(string)`). Skipped when standalone activities are
-/// disabled — the RPC then returns `Unimplemented` downstream. (`reason` is bound by
+/// mutating request against the id-length limit, with v1.32.0's messages
+/// (`chasm/lib/activity/validator.go:448-455,812-821 @ v1.32.0`). Length is
+/// compared in bytes (Go `len(string)`). (`reason` is bound by
 /// `BlobSizeLimitError`, which `validate_sa_reason` checks.)
 fn validate_sa_request_metadata(
-    enabled: bool,
     max_id_length: usize,
     request_id: &str,
     identity: &str,
 ) -> Result<(), Status> {
-    if !enabled {
-        return Ok(());
-    }
     if request_id.len() > max_id_length {
         return Err(Status::invalid_argument(format!(
             "request ID exceeds length limit. Length={} Limit={}",
@@ -4899,7 +4918,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             heartbeat_nanos,
         ] = translate::standalone_activity_options(&req, bridge.max_id_length())
             .map_err(proto_conversion_status)?;
-        validate_sa_request_metadata(true, bridge.max_id_length(), &req.request_id, &req.identity)?;
+        validate_sa_request_metadata(bridge.max_id_length(), &req.request_id, &req.identity)?;
         // Default the policies here. Unknown enum values fail only after frontend
         // validation (chasm/lib/activity/validator.go:233-242 and
         // chasm/lib/activity/handler.go:67-75 @ v1.32.0).
@@ -4911,21 +4930,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         ) {
             return Err(Status::invalid_argument("input exceeds length limit"));
         }
-        // Each bound applies to the encoded Payload, including its metadata,
-        // independently of the input limit (chasm/lib/activity/validator.go:416-432
-        // and common/dynamicconfig/constants.go:3550-3559 @ v1.32.0).
         if let Some(metadata) = &req.user_metadata {
-            for (field, payload, limit) in [
-                ("summary", metadata.summary.as_ref(), 400),
-                ("details", metadata.details.as_ref(), 20_000),
-            ] {
-                let size = payload_limits::encoded_size(payload);
-                if size > limit {
-                    return Err(Status::invalid_argument(format!(
-                        "user_metadata.{field} exceeds size limit. Length={size} Limit={limit}"
-                    )));
-                }
-            }
+            payload_limits::check_activity_user_metadata(metadata)
+                .map_err(Status::invalid_argument)?;
         }
         self.inner
             .validate_request_search_attributes(
@@ -5232,18 +5239,13 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 "request_cancel_activity_execution is not implemented; tracked in spec activity-executions-first-class",
             ));
         };
-        let req = request.into_inner();
-        validate_sa_ids(
-            bridge.is_enabled(),
-            bridge.max_id_length(),
+        let mut req = request.into_inner();
+        self.validate_sa_close_request(
+            bridge,
             &req.activity_id,
-            &req.run_id,
-        )?;
-        validate_sa_request_metadata(
-            bridge.is_enabled(),
-            bridge.max_id_length(),
-            &req.request_id,
+            &mut req.request_id,
             &req.identity,
+            &req.run_id,
         )?;
         validate_sa_reason(
             bridge.is_enabled(),
@@ -5278,18 +5280,13 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 "terminate_activity_execution is not implemented; tracked in spec activity-executions-first-class",
             ));
         };
-        let req = request.into_inner();
-        validate_sa_ids(
-            bridge.is_enabled(),
-            bridge.max_id_length(),
+        let mut req = request.into_inner();
+        self.validate_sa_close_request(
+            bridge,
             &req.activity_id,
-            &req.run_id,
-        )?;
-        validate_sa_request_metadata(
-            bridge.is_enabled(),
-            bridge.max_id_length(),
-            &req.request_id,
+            &mut req.request_id,
             &req.identity,
+            &req.run_id,
         )?;
         validate_sa_reason(
             bridge.is_enabled(),
@@ -7933,13 +7930,13 @@ mod tests {
             "activity ID exceeds length limit. Length=2 Limit=1"
         );
         assert_eq!(
-            validate_sa_request_metadata(true, 1, "r\0", "")
+            validate_sa_request_metadata(1, "r\0", "")
                 .unwrap_err()
                 .message(),
             "request ID exceeds length limit. Length=2 Limit=1"
         );
         assert_eq!(
-            validate_sa_request_metadata(true, 1, "", "i\0")
+            validate_sa_request_metadata(1, "", "i\0")
                 .unwrap_err()
                 .message(),
             "identity exceeds length limit. Length=2 Limit=1"
@@ -11078,6 +11075,97 @@ mod tests {
             let task = versioned_nexus_poll(&grpc, &broker, kind, normal_name).await;
             assert_eq!(task.is_some(), takes, "{kind:?}");
         }
+    }
+
+    // The label follows the queue's kind and never its name
+    // (service/matching/handler.go:162-174, common/primitives/task_queues.go:25-38 @ v1.32.0).
+    #[tokio::test(start_paused = true)]
+    async fn only_a_workers_command_queue_counts_as_internal_in_nexus_task_requests() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        // The operation and the label of each count.
+        let counted = |recorder: &DebuggingRecorder| {
+            let mut counted: Vec<_> = recorder
+                .snapshotter()
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(key, ..)| key.key().name() == crate::metrics::NEXUS_TASK_REQUESTS_TOTAL)
+                .map(|(key, _, _, value)| {
+                    let label = |name: &str| {
+                        let mut labels = key.key().labels();
+                        let label = labels.find(|label| label.key() == name).unwrap();
+                        label.value().to_owned()
+                    };
+                    assert_eq!(value, DebugValue::Counter(1));
+                    format!("{} {}", label("operation"), label("is_internal"))
+                })
+                .collect();
+            counted.sort();
+            counted
+        };
+        let (grpc, _broker) = nexus_test_service(Arc::new(PollNoneRuntime));
+        let named_like_internal = "/temporal-sys/queue";
+        // Each poll has its own recorder, so two swapped labels can't look right.
+        for (name, kind, expected) in [
+            (
+                "temporal-sys/worker-commands/key",
+                TaskQueueKind::WorkerCommands,
+                "PollNexusTaskQueue true",
+            ),
+            (
+                named_like_internal,
+                TaskQueueKind::Normal,
+                "PollNexusTaskQueue false",
+            ),
+        ] {
+            let mut request = nexus_poll_request("5S");
+            let queue = request.get_mut().task_queue.as_mut().unwrap();
+            queue.name = name.into();
+            queue.kind = kind as i32;
+            let recorder = DebuggingRecorder::new();
+            let _guard = ::metrics::set_default_local_recorder(&recorder);
+            grpc.poll_nexus_task_queue(request).await.unwrap();
+            assert_eq!(counted(&recorder), [expected]);
+        }
+        let recorder = DebuggingRecorder::new();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        // The count comes before the task is looked up.
+        let task_token = NexusTaskToken {
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
+            task_queue: named_like_internal.into(),
+            task_id: Uuid::new_v4().to_string(),
+        }
+        .encode()
+        .unwrap();
+        let completed = workflowservice::RespondNexusTaskCompletedRequest {
+            namespace: "default".into(),
+            task_token: task_token.clone(),
+            response: Some(nexus_v1::Response::default()),
+            ..Default::default()
+        };
+        let failed = workflowservice::RespondNexusTaskFailedRequest {
+            namespace: "default".into(),
+            task_token,
+            error: Some(nexus_v1::HandlerError::default()),
+            ..Default::default()
+        };
+        let errors = [
+            grpc.respond_nexus_task_completed(Request::new(completed))
+                .await
+                .unwrap_err(),
+            grpc.respond_nexus_task_failed(Request::new(failed))
+                .await
+                .unwrap_err(),
+        ];
+        assert_eq!(errors.map(|error| error.code()), [tonic::Code::NotFound; 2]);
+
+        assert_eq!(
+            counted(&recorder),
+            [
+                "RespondNexusTaskCompleted false",
+                "RespondNexusTaskFailed false"
+            ]
+        );
     }
 
     // The worker's credentials name the normal task queue. They don't cover what

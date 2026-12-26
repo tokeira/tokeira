@@ -1277,9 +1277,10 @@ impl Engine for ChasmEngine {
             // the check and the await is not a lost wakeup.
             let notified = notify.notified();
 
-            if let Some(outcome) = self.read_root(&req.key).await?
-                && outcome.execution_vt.staleness_check(&req.since) == Staleness::Advanced
-            {
+            // A deleted execution never advances again. Its waiters learn that now,
+            // not at their deadline (service/history/chasm_engine.go:707-744 @ v1.32.0).
+            let outcome = self.read_component(&req.key).await?;
+            if outcome.execution_vt.staleness_check(&req.since) == Staleness::Advanced {
                 return Ok(PollOutcome::Advanced(outcome));
             }
 

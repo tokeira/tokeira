@@ -874,6 +874,11 @@ impl NexusCompletionClient for HttpNexusCompletionClient {
         let mut request = self
             .http
             .post(url)
+            // An activity's close waits for this answer before it returns to its
+            // caller, so an address that never answers must not hold it for good
+            // (chasm/lib/callback/config.go:23-27, components/callbacks/config.go:18-22
+            // @ v1.32.0).
+            .timeout(NEXUS_REQUEST_TIMEOUT.unsigned_abs())
             .header(HEADER_OPERATION_STATE, completion.operation_state())
             .header(reqwest::header::USER_AGENT, NEXUS_USER_AGENT);
 
@@ -3028,6 +3033,36 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    // One request has ten seconds, and the sender then tries again
+    // (chasm/lib/callback/config.go:23-27, chasm/lib/callback/tasks.go:132-138 and
+    // chasm/lib/callback/invocable_outbound.go:90-96 @ v1.32.0).
+    #[tokio::test(start_paused = true)]
+    async fn a_completion_that_nobody_answers_ends_after_ten_seconds() {
+        // The system accepts the connection, and nothing reads from it.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let client = HttpNexusCompletionClient::new();
+        let sent = tokio::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            client.complete_operation(
+                &url,
+                "tok",
+                "operation-token",
+                NexusCompletion::Succeeded(empty_input()),
+                &[],
+            ),
+        )
+        .await
+        .expect("a completion request has a time limit")
+        .unwrap();
+        assert_eq!(sent.elapsed().as_secs(), 10);
+        let CompletionDeliveryOutcome::RetryableError { detail } = outcome else {
+            panic!("expected a retryable error, got {outcome:?}")
+        };
+        assert!(detail.contains("context deadline exceeded"), "{detail}");
     }
 
     #[tokio::test]

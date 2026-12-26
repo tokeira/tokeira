@@ -335,7 +335,8 @@ impl Fixture {
         )
         .unwrap()
     }
-    async fn ready_callback(&self) -> (ExecutionKey, ScheduledTask) {
+    /// A started activity that a Nexus caller waits for.
+    async fn awaited_activity(&self) -> ExecutionKey {
         let key = ExecutionKey::new(NAMESPACE, "activity", "run");
         let data = ActivityState {
             activity_id: "activity".into(),
@@ -343,7 +344,7 @@ impl Fixture {
             start_to_close_nanos: SEC,
             ..Default::default()
         };
-        let reference = TypedEngine::<ActivityExecution>::new(self.engine.clone())
+        TypedEngine::<ActivityExecution>::new(self.engine.clone())
             .start_with(
                 key.clone(),
                 data,
@@ -382,12 +383,15 @@ impl Fixture {
                 },
             )
             .await
-            .unwrap()
-            .reference;
+            .unwrap();
         self.bridge
             .record_started(key.clone(), 100 * SEC, "worker".into())
             .await
             .unwrap();
+        key
+    }
+    async fn ready_callback(&self) -> (ExecutionKey, ScheduledTask) {
+        let key = self.awaited_activity().await;
         let results = tokeira_proto::common::Payloads {
             payloads: vec![
                 tokeira_proto::common::Payload {
@@ -402,7 +406,7 @@ impl Fixture {
         }
         .encode_to_vec();
         self.bridge
-            .record_completed(reference.execution_key, results, "worker".into())
+            .record_completed(key.clone(), results, "worker".into())
             .await
             .unwrap();
         let task = self
@@ -858,6 +862,147 @@ async fn staged_start_is_idempotent_and_internal_delivery_resolves_parent_once()
     assert!(fixture.client.calls.lock().unwrap().is_empty());
 }
 
+/// The callbacks give the outcome that Describe reports: the request's reason,
+/// where no worker held the activity
+/// (`chasm/lib/activity/activity.go:527-590,979-997 @ v1.32.0`).
+#[tokio::test]
+async fn a_cancel_without_a_worker_gives_waiting_callers_its_reason() {
+    let details = tokeira_proto::common::Payloads {
+        payloads: vec![tokeira_proto::common::Payload {
+            metadata: BTreeMap::from([("encoding".into(), b"json/plain".to_vec())]),
+            data: br#""stop""#.to_vec(),
+            ..Default::default()
+        }],
+    };
+
+    let fixture = Fixture::new(None, false, Default::default());
+    let key = fixture.schedule_attempt(None).await;
+    fixture
+        .bridge
+        .request_cancel(key.clone(), "client".into(), "first".into(), "stop".into())
+        .await
+        .unwrap();
+    let completion = activity_completion(&fixture.state(&key).await).unwrap();
+    let NexusCompletion::Canceled(body) = completion else {
+        panic!("expected canceled Nexus completion");
+    };
+    let body = NexusCompletionFailureBody::decode(&body).unwrap();
+    assert_eq!(
+        Failure::decode(body.failure.data.as_slice()).unwrap(),
+        Failure {
+            message: "Activity canceled".into(),
+            failure_info: Some(FailureInfo::CanceledFailureInfo(
+                tokeira_proto::failure::CanceledFailureInfo {
+                    details: Some(details.clone()),
+                    identity: "client".into(),
+                },
+            )),
+            ..Default::default()
+        }
+    );
+
+    let fixture = Fixture::new(None, false, Default::default());
+    let (parent, task) = fixture.parent(staged_request(), false).await;
+    StartActivityExecutor::new(
+        Arc::downgrade(&fixture.engine),
+        ActivityConfig::default(),
+        1000,
+    )
+    .execute(&parent, &task)
+    .await
+    .unwrap();
+    let run = fixture.bridge.current_run(NAMESPACE, "child").await;
+    let key = ExecutionKey::new(NAMESPACE, "child", run.unwrap().unwrap());
+    fixture
+        .bridge
+        .request_cancel(key.clone(), "client".into(), "first".into(), "stop".into())
+        .await
+        .unwrap();
+    let root = fixture.engine.root_node(&key).await.unwrap().unwrap();
+    let delivery = root
+        .metadata
+        .outbox
+        .side_effect_tasks
+        .iter()
+        .find(|task| task.task_type_id == DELIVER_CALLBACK_TASK_ID)
+        .unwrap();
+    fixture.deliver.execute(&key, delivery).await.unwrap();
+    let root = fixture.engine.root_node(&parent).await.unwrap().unwrap();
+    let data = ParentData::decode(root.data.unwrap().as_slice()).unwrap();
+    assert_eq!(data.outcomes.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<TaskOutcome>(&data.outcomes[0]).unwrap(),
+        TaskOutcome::Canceled {
+            details: details.encode_to_vec()
+        }
+    );
+}
+
+/// Deleting a running activity terminates it first, so a caller that waits for it
+/// gets an outcome (`chasm/lib/activity/handler.go:296-317`,
+/// `service/history/chasm_engine.go:583-611`,
+/// `chasm/lib/activity/statemachine.go:301-308 @ v1.32.0`).
+#[tokio::test]
+async fn deleting_a_running_activity_answers_the_callers_that_wait_for_it() {
+    let fixture = Fixture::new(None, false, Default::default());
+    fixture
+        .mux
+        .register(Arc::new(DeliverCallbackExecutor::new(
+            Arc::downgrade(&fixture.engine),
+            fixture.client.clone(),
+            Default::default(),
+            Arc::new(NamespaceFixture {
+                result: None,
+                error: false,
+            }),
+        )))
+        .unwrap();
+
+    let awaited = fixture.awaited_activity().await;
+    fixture.bridge.delete(awaited.clone()).await.unwrap();
+    assert!(fixture.engine.root_node(&awaited).await.unwrap().is_none());
+    let calls = std::mem::take(&mut *fixture.client.calls.lock().unwrap());
+    let [
+        Call {
+            completion: NexusCompletion::Failed(body),
+            ..
+        },
+    ] = calls.as_slice()
+    else {
+        panic!("expected one failed completion, got {calls:?}");
+    };
+    let body = NexusCompletionFailureBody::decode(body).unwrap();
+    assert_eq!(
+        Failure::decode(body.failure.data.as_slice()).unwrap(),
+        Failure {
+            message: "Delete activity execution".into(),
+            failure_info: Some(FailureInfo::TerminatedFailureInfo(Default::default())),
+            ..Default::default()
+        }
+    );
+
+    let (parent, task) = fixture.parent(staged_request(), false).await;
+    StartActivityExecutor::new(
+        Arc::downgrade(&fixture.engine),
+        ActivityConfig::default(),
+        1000,
+    )
+    .execute(&parent, &task)
+    .await
+    .unwrap();
+    let run = fixture.bridge.current_run(NAMESPACE, "child").await;
+    let child = ExecutionKey::new(NAMESPACE, "child", run.unwrap().unwrap());
+    fixture.bridge.delete(child.clone()).await.unwrap();
+    assert!(fixture.engine.root_node(&child).await.unwrap().is_none());
+    let root = fixture.engine.root_node(&parent).await.unwrap().unwrap();
+    let data = ParentData::decode(root.data.unwrap().as_slice()).unwrap();
+    assert_eq!(data.outcomes.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<TaskOutcome>(&data.outcomes[0]).unwrap(),
+        TaskOutcome::Terminated
+    );
+}
+
 #[tokio::test]
 async fn internal_delivery_handles_already_applied_missing_and_rejected_targets() {
     for mode in 0..3 {
@@ -1245,6 +1390,108 @@ async fn staged_start_rejects_undecodable_user_metadata() {
     let mut request = staged_request();
     request.user_metadata = vec![0xff];
     assert_metadata_rejection(request, "invalid user metadata:").await;
+}
+
+/// User metadata whose summary and details encode to the given sizes.
+fn user_metadata(summary: usize, details: usize) -> Vec<u8> {
+    let payload = |size: usize| {
+        let mut value = tokeira_proto::common::Payload {
+            data: vec![b'x'; size],
+            ..Default::default()
+        };
+        value.data.truncate(2 * size - value.encoded_len());
+        assert_eq!(value.encoded_len(), size);
+        Some(value)
+    };
+    UserMetadata {
+        summary: payload(summary),
+        details: payload(details),
+    }
+    .encode_to_vec()
+}
+
+/// A component's start has a client's limits, checked before the search attributes
+/// (`chasm/lib/activity/validator.go:398-412,416-432 @ v1.32.0`).
+#[tokio::test]
+async fn staged_start_rejects_oversized_user_metadata() {
+    for (summary, details, cause) in [
+        (
+            401,
+            20_001,
+            "user_metadata.summary exceeds size limit. Length=401 Limit=400",
+        ),
+        (
+            400,
+            20_001,
+            "user_metadata.details exceeds size limit. Length=20001 Limit=20000",
+        ),
+    ] {
+        let mut request = staged_request();
+        request.user_metadata = user_metadata(summary, details);
+        request.search_attributes = attributes(&[("Unknown", vec![b'x'])]).encode_to_vec();
+        assert_metadata_rejection(request, cause).await;
+    }
+}
+
+/// Release 0.9.1 started children without these limits, and the parent's start runs
+/// again on every rebuild while its child runs. Only that child is exempt, and
+/// not another run that happens to have its activity ID.
+#[tokio::test]
+async fn repeated_staged_start_keeps_the_child_that_a_release_without_limits_started() {
+    for own_child in [true, false] {
+        let fixture = Fixture::new(None, false, Default::default());
+        let mut request = staged_request();
+        request.user_metadata = user_metadata(401, 20_001);
+        let (parent, task) = fixture.parent(request.clone(), false).await;
+        let request_id = if own_child {
+            start_request_id(&parent, task.id)
+        } else {
+            "another start".into()
+        };
+        let child = ExecutionKey::new(NAMESPACE, "child", "run");
+        TypedEngine::<ActivityExecution>::new(fixture.engine.clone())
+            .start_with(
+                child.clone(),
+                ActivityState {
+                    activity_id: "child".into(),
+                    task_queue: "queue".into(),
+                    user_metadata: request.user_metadata,
+                    ..Default::default()
+                },
+                Some(request_id),
+                BusinessIdPolicy::default(),
+                |component, ctx| component.apply(ActivityEvent::Scheduled, ctx),
+            )
+            .await
+            .unwrap();
+        let running = fixture.state(&child).await;
+        let held = fixture.engine.root_node(&parent).await.unwrap().unwrap();
+
+        StartActivityExecutor::new(
+            Arc::downgrade(&fixture.engine),
+            ActivityConfig::default(),
+            1000,
+        )
+        .execute(&parent, &task)
+        .await
+        .unwrap();
+
+        assert_eq!(fixture.state(&child).await, running);
+        let root = fixture.engine.root_node(&parent).await.unwrap().unwrap();
+        if own_child {
+            assert_eq!(root, held, "the parent still waits for its child");
+            continue;
+        }
+        assert!(root.metadata.outbox.side_effect_tasks.is_empty());
+        let data = ParentData::decode(root.data.unwrap().as_slice()).unwrap();
+        assert!(matches!(
+            serde_json::from_slice(&data.outcomes[0]).unwrap(),
+            TaskOutcome::Failed {
+                retryable: false,
+                ..
+            }
+        ));
+    }
 }
 
 #[tokio::test]
